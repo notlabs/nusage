@@ -1,10 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use usage::kdl::{KdlDocument, KdlNode};
 
 use crate::Diagnostic;
+use crate::mise::MiseWorkspace;
 
 /// What one command declares, beyond what usage's parse of it keeps: its nodes as written, their type annotations, and its description.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,10 +15,20 @@ pub struct Header {
     /// The command's own nodes, in order, with their verbatim text and annotations.
     /// For a script this is the whole header; for a `cmd` node of a spec file, its children other than nested `cmd`s.
     pub nodes: Vec<HeaderNode>,
+    /// Nodes expanded from `include file="..."` and `#MISE extends="..."`, preserving KDL type annotations
+    /// without altering the verbatim `nodes` emitted as `@usage` attributes.
+    pub extra_nodes: Vec<HeaderNode>,
     /// usage `about` or a `cmd`'s `help`: the description.
     pub about: Option<String>,
     /// usage `long_about`: the extra description.
     pub about_long: Option<String>,
+}
+
+impl Header {
+    /// Iterate the command's own nodes followed by nodes expanded from `include` and `#MISE extends`.
+    pub fn all_nodes(&self) -> impl Iterator<Item = &HeaderNode> {
+        self.nodes.iter().chain(self.extra_nodes.iter())
+    }
 }
 
 /// One node of a declaration.
@@ -215,6 +226,140 @@ pub fn sidecar(script: &Path, texts: &Texts) -> Option<(PathBuf, String)> {
     Some((file, text))
 }
 
+/// Extract `#MISE extends="<template>"` from leading comment directives in a script.
+fn mise_extends(source: &str) -> Option<String> {
+    let mut mise_toml = String::new();
+    for line in source.lines().skip(1) {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("#MISE")
+            .or_else(|| trimmed.strip_prefix("#[MISE]"))
+            .or_else(|| trimmed.strip_prefix("# [MISE]"))
+        {
+            mise_toml.push_str(rest.trim());
+            mise_toml.push('\n');
+        } else if trimmed.starts_with('#') || trimmed.is_empty() {
+            continue;
+        } else {
+            break;
+        }
+    }
+    if mise_toml.is_empty() {
+        return None;
+    }
+    toml::from_str::<toml::Value>(&mise_toml)
+        .ok()
+        .and_then(|v| {
+            v.get("extends")
+                .and_then(|e| e.as_str())
+                .map(str::to_string)
+        })
+}
+
+/// Expand `include file="..."` nodes recursively to collect `HeaderNode`s (preserving KDL type annotations)
+/// and, when `inline_kdl` is true, produce self-contained KDL whose relative includes have already been resolved.
+pub(crate) fn expand_included_nodes(
+    doc: &KdlDocument,
+    base_dir: &Path,
+    texts: &Texts,
+    visited: &mut BTreeSet<PathBuf>,
+    extra: &mut Vec<HeaderNode>,
+) {
+    for node in doc.nodes() {
+        if node.name().value() != "include" {
+            continue;
+        }
+        let Some(file) = node
+            .entries()
+            .iter()
+            .find(|e| e.name().is_some_and(|n| n.value() == "file"))
+            .and_then(|e| e.value().as_string())
+        else {
+            continue;
+        };
+        let target = {
+            let p = Path::new(file);
+            let joined = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                base_dir.join(p)
+            };
+            std::path::absolute(&joined).unwrap_or(joined)
+        };
+        if !visited.insert(target.clone()) {
+            continue;
+        }
+        let text = match texts.get(&target) {
+            Some(t) => t.clone(),
+            None => match fs::read_to_string(&target) {
+                Ok(t) => t,
+                Err(_) => continue,
+            },
+        };
+        let Ok(inc_doc) = text.parse::<KdlDocument>() else {
+            continue;
+        };
+        let line_of = |offset: usize| text[..offset.min(text.len())].matches('\n').count() + 1;
+        for inc_node in inc_doc.nodes() {
+            if inc_node.name().value() != "include" {
+                extra.push(header_node(inc_node, &text, line_of));
+            }
+        }
+        let inc_dir = target.parent().unwrap_or(base_dir);
+        expand_included_nodes(&inc_doc, inc_dir, texts, visited, extra);
+    }
+}
+
+/// Inline relative `include file="..."` inside a template's KDL against `template_dir` so `usage`
+/// resolves them cleanly when the template KDL is prepended to a script in another directory.
+fn inline_template_includes(
+    kdl: &str,
+    template_dir: &Path,
+    texts: &Texts,
+    visited: &mut BTreeSet<PathBuf>,
+) -> String {
+    let Ok(doc) = kdl.parse::<KdlDocument>() else {
+        return kdl.to_string();
+    };
+    let mut out = String::new();
+    for node in doc.nodes() {
+        let span = node.span();
+        let text = kdl[span.offset()..span.offset() + span.len()].trim();
+        if node.name().value() == "include"
+            && let Some(file) = node
+                .entries()
+                .iter()
+                .find(|e| e.name().is_some_and(|n| n.value() == "file"))
+                .and_then(|e| e.value().as_string())
+        {
+            let p = Path::new(file);
+            let joined = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                template_dir.join(p)
+            };
+            let target = std::path::absolute(&joined).unwrap_or(joined);
+            if visited.insert(target.clone()) {
+                let inc_text = texts
+                    .get(&target)
+                    .cloned()
+                    .or_else(|| fs::read_to_string(&target).ok());
+                if let Some(inc_text) = inc_text {
+                    let inc_dir = target.parent().unwrap_or(template_dir);
+                    out.push_str(&inline_template_includes(
+                        &inc_text, inc_dir, texts, visited,
+                    ));
+                    out.push('\n');
+                    continue;
+                }
+            }
+        }
+        out.push_str(text);
+        out.push('\n');
+    }
+    out
+}
+
 fn read(path: &Path, subcommand: Option<&str>, texts: &Texts) -> Result<ScriptHeader, Diagnostic> {
     let source = match texts.get(path) {
         Some(text) => text.clone(),
@@ -236,18 +381,19 @@ fn read(path: &Path, subcommand: Option<&str>, texts: &Texts) -> Result<ScriptHe
         }
         None => (path.to_path_buf(), header),
     };
-    let path = spec_path.as_path();
+    let spec_path_ref = spec_path.as_path();
     // Byte offset of each joined line's start, to map node spans back to script lines.
     let mut offsets = Vec::with_capacity(lines.len());
-    let mut kdl = String::new();
+    let mut own_kdl = String::new();
     for (line, text) in &lines {
-        offsets.push((kdl.len(), *line));
-        kdl.push_str(text);
-        kdl.push('\n');
+        offsets.push((own_kdl.len(), *line));
+        own_kdl.push_str(text);
+        own_kdl.push('\n');
     }
     let first_line = lines.first().map(|(line, _)| *line).unwrap_or(1);
-    let mut doc: KdlDocument = kdl.parse().map_err(|err| {
-        Diagnostic::new(path, format!("header is not valid KDL: {err}")).at_line(first_line)
+    let own_doc: KdlDocument = own_kdl.parse().map_err(|err| {
+        Diagnostic::new(spec_path_ref, format!("header is not valid KDL: {err}"))
+            .at_line(first_line)
     })?;
     let line_of = |offset: usize| {
         offsets
@@ -257,19 +403,65 @@ fn read(path: &Path, subcommand: Option<&str>, texts: &Texts) -> Result<ScriptHe
             .map(|(_, line)| *line)
             .unwrap_or(first_line)
     };
-    let nodes = doc
+    let nodes: Vec<HeaderNode> = own_doc
         .nodes()
         .iter()
-        .map(|node| header_node(node, &kdl, line_of))
+        .map(|node| header_node(node, &own_kdl, line_of))
         .collect();
+
+    let mut extra_nodes = Vec::new();
+    let mut visited = BTreeSet::new();
+    if let Ok(abs) = std::path::absolute(spec_path_ref) {
+        visited.insert(abs);
+    }
+    let spec_dir = spec_path_ref.parent().unwrap_or(Path::new("."));
+    expand_included_nodes(&own_doc, spec_dir, texts, &mut visited, &mut extra_nodes);
+
+    // If the script has `#MISE extends="<template>"`, prepend the template's `usage` KDL
+    // (matching mise's template-before-task merge order) and collect its typed HeaderNodes.
+    let mut kdl = String::new();
+    if let Some(template_name) = mise_extends(&source)
+        && let Some(workspace) = MiseWorkspace::discover(path)
+        && let Some(template) = workspace.template(&template_name)
+        && let Some(tpl_usage) = &template.usage
+    {
+        let mut tpl_visited = BTreeSet::new();
+        let inlined =
+            inline_template_includes(tpl_usage, &template.source_dir, texts, &mut tpl_visited);
+        if let Ok(tpl_doc) = inlined.parse::<KdlDocument>() {
+            let tpl_line_of =
+                |offset: usize| inlined[..offset.min(inlined.len())].matches('\n').count() + 1;
+            for node in tpl_doc.nodes() {
+                if node.name().value() != "include" {
+                    extra_nodes.push(header_node(node, &inlined, tpl_line_of));
+                }
+            }
+        }
+        kdl.push_str(&inlined);
+        if !kdl.ends_with('\n') {
+            kdl.push('\n');
+        }
+    }
+    // Inline relative `include`s in the KDL fed to `usage` so flags declared before `include`
+    // (including flags inherited via `#MISE extends`) are never overwritten by `usage-lib`'s include merge,
+    // while `header.nodes` keeps the verbatim `include` directives.
+    let mut own_visited = BTreeSet::new();
+    if let Ok(abs) = std::path::absolute(spec_path_ref) {
+        own_visited.insert(abs);
+    }
+    let inlined_own = inline_template_includes(&own_kdl, spec_dir, texts, &mut own_visited);
+    kdl.push_str(&inlined_own);
+
     let rejected = |err: usage::error::UsageErr| {
-        Diagnostic::new(path, format!("usage rejects the header: {err}")).at_line(first_line)
+        Diagnostic::new(spec_path_ref, format!("usage rejects the header: {err}"))
+            .at_line(first_line)
     };
     let (spec, cmd, about, about_long) = match subcommand {
         None => {
-            let mut spec = usage::Spec::parse_str_with_path(&kdl, path).map_err(rejected)?;
+            let mut spec =
+                usage::Spec::parse_str_with_path(&kdl, spec_path_ref).map_err(rejected)?;
             // A name usage takes from the file is the sidecar's; the script's is the default.
-            let file_name = path
+            let file_name = spec_path_ref
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or("");
@@ -283,17 +475,22 @@ fn read(path: &Path, subcommand: Option<&str>, texts: &Texts) -> Result<ScriptHe
             (spec, cmd, about, about_long)
         }
         Some(name) => {
-            for node in doc.nodes_mut() {
+            let mut merged_doc: KdlDocument = kdl.parse().map_err(|err| {
+                Diagnostic::new(spec_path_ref, format!("header is not valid KDL: {err}"))
+                    .at_line(first_line)
+            })?;
+            for node in merged_doc.nodes_mut() {
                 match node.name().value() {
                     "about" => node.set_name("help"),
                     "long_about" => node.set_name("long_help"),
                     _ => {}
                 }
             }
-            let wrapped = format!("name \"_\"\nbin \"_\"\ncmd {name:?} {{\n{doc}}}\n");
-            let spec = usage::Spec::parse_str_with_path(&wrapped, path).map_err(rejected)?;
+            let wrapped = format!("name \"_\"\nbin \"_\"\ncmd {name:?} {{\n{merged_doc}}}\n");
+            let spec =
+                usage::Spec::parse_str_with_path(&wrapped, spec_path_ref).map_err(rejected)?;
             let cmd = spec.cmd.subcommands.get(name).cloned().ok_or_else(|| {
-                Diagnostic::new(path, "usage did not read the header as a command")
+                Diagnostic::new(spec_path_ref, "usage did not read the header as a command")
             })?;
             let (about, about_long) = (cmd.help.clone(), cmd.help_long.clone());
             (spec, cmd, about, about_long)
@@ -301,18 +498,19 @@ fn read(path: &Path, subcommand: Option<&str>, texts: &Texts) -> Result<ScriptHe
     };
     let mut nested = BTreeMap::new();
     crate::tree::collect_cmd_headers(
-        doc.nodes(),
+        own_doc.nodes(),
         &crate::CommandPath::root(),
         &cmd,
-        path,
-        &kdl,
+        spec_path_ref,
+        &own_kdl,
         &line_of,
         &mut nested,
     )?;
     Ok(ScriptHeader {
         header: Header {
-            path: path.to_path_buf(),
+            path: spec_path_ref.to_path_buf(),
             nodes,
+            extra_nodes,
             about,
             about_long,
         },
@@ -421,5 +619,62 @@ mod tests {
         fs::write(&path, "#USAGE bin \"t\"\n").unwrap();
         let err = read_header(&path).unwrap_err();
         assert!(err.message.contains("shebang"), "{err}");
+    }
+
+    #[test]
+    fn preserves_type_annotations_across_include_and_mise_extends() {
+        let dir = dir_of("mise-extends");
+        let conf = dir.join(".config").join("mise").join("conf.d");
+        let tasks = dir.join(".config").join("mise").join("tasks").join("fs");
+        fs::create_dir_all(&conf).unwrap();
+        fs::create_dir_all(&tasks).unwrap();
+        fs::write(
+            conf.join("file.toml"),
+            r#"
+[task_templates.file]
+tags = ["node"]
+usage = """
+arg (path)"<path>"
+flag "--assert"
+"""
+"#,
+        )
+        .unwrap();
+        fs::write(conf.join("shared.usage.kdl"), "flag (int)\"--limit <n>\"\n").unwrap();
+        let script = tasks.join("file.nu");
+        fs::write(
+            &script,
+            "#!/usr/bin/env nus\n#MISE extends=\"file\"\n#USAGE include file=\"../../conf.d/shared.usage.kdl\"\n#USAGE flag \"--content <text>\"\n",
+        )
+        .unwrap();
+
+        let read = read_header(&script).unwrap();
+        assert_eq!(
+            read.cmd
+                .args
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>(),
+            ["path"]
+        );
+        let flag_names: Vec<_> = read.cmd.flags.iter().map(|f| f.name.as_str()).collect();
+        assert!(flag_names.contains(&"assert"), "{flag_names:?}");
+        assert!(flag_names.contains(&"limit"), "{flag_names:?}");
+        assert!(flag_names.contains(&"content"), "{flag_names:?}");
+
+        let path_node = read
+            .header
+            .all_nodes()
+            .find(|n| n.name == "arg" && n.first.as_deref() == Some("<path>"))
+            .unwrap();
+        assert_eq!(path_node.value_type(), Some("path"));
+        let limit_node = read
+            .header
+            .all_nodes()
+            .find(|n| n.name == "flag" && n.first.as_deref() == Some("--limit <n>"))
+            .unwrap();
+        assert_eq!(limit_node.value_type(), Some("int"));
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }

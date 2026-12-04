@@ -412,11 +412,15 @@ impl<'a> Writer<'a> {
             name: Ident::new("usage")?,
             value: usage_record(command)?,
         });
+        let mut run_args = vec![Expr::Str(self.path(&script))];
+        if nusage_nu::main_takes_arg(&source) {
+            run_args.push(Expr::Var(Ident::new("usage")?));
+        }
         body.push(Stmt::Pipeline(vec![
             Expr::Var(Ident::new("in")?),
             Expr::Call {
                 name: CommandName::new("run")?,
-                args: vec![Expr::Str(self.path(&script))],
+                args: run_args,
             },
         ]));
         Ok(body)

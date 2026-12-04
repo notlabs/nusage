@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command as Process;
 
 use nu_protocol::{Record, Span, Value};
-use nusage_model::{Execution, Param, ParamKind, value_from_text};
+use nusage_model::{Command, Execution, Param, ParamKind, TaskType, value_from_text};
 use nusage_spec::Diagnostic;
 use usage::parse::{ParseOutput, ParseValue};
 
@@ -27,13 +27,61 @@ pub enum Parsed {
 /// Parse the arguments against the script's header, as usage does, into the record a shim would build.
 /// In a tree, the arguments may select a subcommand of the script's command, as usage routes them, by name, alias or `default_subcommand`: the record is then that command's, and [`interpret`] runs its script.
 pub fn parse(script: &Path, args: &[String]) -> Result<Parsed, Diagnostic> {
-    Ok(route(script, args)?.0)
+    Ok(route_with(script, args, false)?.0)
 }
 
 /// [`parse`], with the script of the command the arguments selected: the one to run.
 pub fn route(script: &Path, args: &[String]) -> Result<(Parsed, PathBuf), Diagnostic> {
+    let (parsed, run, _) = route_with(script, args, true)?;
+    Ok((parsed, run))
+}
+
+/// Rewrite caller-relative script paths in `choices run=` (e.g. `./list.nu`) against `script_dir`
+/// when they name an executable/nusage script beside the caller, matching `calls.rs` path resolution.
+fn resolve_relative_choices(cmd: &mut usage::SpecCommand, script_dir: &Path) {
+    let rewrite = |choices: &mut Option<usage::SpecChoices>| {
+        let Some(c) = choices.as_mut() else { return };
+        let Some(run) = c.run.as_deref() else { return };
+        let mut parts = run.split_whitespace();
+        let Some(first) = parts.next() else { return };
+        let candidate = if first.starts_with("./") || first.starts_with("../") {
+            Some((first, parts.collect::<Vec<_>>()))
+        } else {
+            None
+        };
+        if let Some((rel, rest)) = candidate {
+            let abs =
+                std::path::absolute(script_dir.join(rel)).unwrap_or_else(|_| script_dir.join(rel));
+            if abs.is_file() && crate::calls::is_nusage_script(&abs) {
+                let mut rebuilt = nusage_nu::word(&abs.to_string_lossy());
+                for arg in rest {
+                    rebuilt.push(' ');
+                    rebuilt.push_str(arg);
+                }
+                c.run = Some(rebuilt);
+            }
+        }
+    };
+    for arg in &mut cmd.args {
+        rewrite(&mut arg.choices);
+    }
+    for flag in &mut cmd.flags {
+        if let Some(arg) = flag.arg.as_mut() {
+            rewrite(&mut arg.choices);
+        }
+    }
+    for sub in cmd.subcommands.values_mut() {
+        resolve_relative_choices(sub, script_dir);
+    }
+}
+
+fn route_with(
+    script: &Path,
+    args: &[String],
+    run_choices: bool,
+) -> Result<(Parsed, PathBuf, Option<Command>), Diagnostic> {
     let (root, path) = crate::calls::place_in_tree(script)?;
-    let assembled = nusage_spec::assemble(&root)?;
+    let mut assembled = nusage_spec::assemble(&root)?;
     let tree = nusage_model::model(&assembled)?;
     let command = tree
         .commands
@@ -45,19 +93,36 @@ pub fn route(script: &Path, args: &[String]) -> Result<(Parsed, PathBuf), Diagno
                 format!("the tree at {} has no command `{path}`", root.display()),
             )
         })?;
+    if run_choices
+        && assembled.providers.is_empty()
+        && let Some(dir) = script.parent()
+    {
+        resolve_relative_choices(&mut assembled.spec.cmd, dir);
+    }
     let mut argv = vec![assembled.spec.bin.clone()];
     argv.extend(path.words().iter().cloned());
     argv.extend(args.iter().cloned());
-    // usage would run a `choices run=` command to check a value; here that command is a
-    // Nushell script, and the shim does not check either.
-    let parser = usage::parse::Parser::new(&assembled.spec).without_running_commands();
+    // `parse` inspects argv offline without running `choices run=` commands; `interpret` runs them
+    // unless the tree resolves `choices run=` to sibling `.nu` providers.
+    let parser = usage::parse::Parser::new(&assembled.spec);
+    let parser = if run_choices && assembled.providers.is_empty() {
+        parser
+    } else {
+        parser.without_running_commands()
+    };
     let parsed = match parser.parse(&argv) {
         Ok(parsed) => parsed,
         // usage renders help as the error for `--help`; anything else is a usage error.
         Err(err) if args.iter().any(|arg| arg == "--help" || arg == "-h") => {
-            return Ok((Parsed::Help(err.to_string()), script.to_path_buf()));
+            return Ok((Parsed::Help(err.to_string()), script.to_path_buf(), None));
         }
-        Err(err) => return Ok((Parsed::Rejected(err.to_string()), script.to_path_buf())),
+        Err(err) => {
+            return Ok((
+                Parsed::Rejected(err.to_string()),
+                script.to_path_buf(),
+                None,
+            ));
+        }
     };
     // The command usage selected, which the script's own when nothing routed deeper.
     let mut selected: &[String] = &parsed.cmd.full_cmd;
@@ -76,12 +141,12 @@ pub fn route(script: &Path, args: &[String]) -> Result<(Parsed, PathBuf), Diagno
         // The interpreter runs scripts; a spec's commands never reach it.
         Execution::External | Execution::Request(_) | Execution::Service => script.to_path_buf(),
     };
-    Ok((Parsed::Record(record), run))
+    Ok((Parsed::Record(record), run, Some(command.clone())))
 }
 
 /// Run the script with the arguments; the exit code is the script's, or 0 after printing help, or 2 when usage rejects the arguments.
 pub fn interpret(script: &Path, args: &[String]) -> Result<i32, Diagnostic> {
-    let (parsed, run) = route(script, args)?;
+    let (parsed, run, command) = route_with(script, args, true)?;
     let record = match parsed {
         Parsed::Help(page) => {
             println!("{page}");
@@ -95,7 +160,7 @@ pub fn interpret(script: &Path, args: &[String]) -> Result<i32, Diagnostic> {
     };
     let path = std::path::absolute(&run)
         .map_err(|err| Diagnostic::new(script, format!("cannot resolve: {err}")))?;
-    let code = program(&path, &record)?;
+    let code = program(&path, &record, command.as_ref())?;
     let mut nu = Process::new(crate::nu::real_nu());
     // The script's `$in` is standard input when something is piped in, read only if the
     // script reads it. A terminal, a socket or a closed descriptor gives the script no input.
@@ -111,9 +176,57 @@ pub fn interpret(script: &Path, args: &[String]) -> Result<i32, Diagnostic> {
     })
 }
 
-/// What the interpreter hands `nu` for the script at `script` with `record` as its `$usage`: the modules its calls get ([`crate::modules`]), the definitions of the scripts it calls, `source`d from a file named by its contents, then the record and the script `run` with the input.
-/// The definitions are written once for each of their contents, so a command line holds no more than the record and two paths.
-pub fn program(script: &Path, record: &Value) -> Result<String, Diagnostic> {
+fn task_parse_call(tt: &TaskType, raw_var: &str) -> String {
+    let module = nusage_nu::word(&tt.module.to_string_lossy());
+    match &tt.kind_arg {
+        Some(kind) => {
+            let kind_word = nusage_nu::word(kind);
+            format!("(do {{ use {module} parse; parse {kind_word} {raw_var} }})")
+        }
+        None => format!("(do {{ use {module} parse; parse {raw_var} }})"),
+    }
+}
+
+fn resolve_task_value_block(task_types: &[TaskType], raw_var: &str) -> String {
+    if task_types.len() == 1 {
+        return task_parse_call(&task_types[0], raw_var);
+    }
+    let branches: Vec<String> = task_types
+        .iter()
+        .map(|tt| {
+            let call = task_parse_call(tt, raw_var);
+            format!(
+                "(try {{ {{ok: true, val: {call}}} }} catch {{|__e| {{ok: false, err: $__e.msg}} }})"
+            )
+        })
+        .collect();
+    format!(
+        "(do {{ let __res = [{}]; let __hits = ($__res | where ok); if ($__hits | length) == 1 {{ $__hits.0.val }} else if ($__hits | length) > 1 {{ error make --unspanned {{msg: $\"ambiguous value ({raw_var}) matched multiple task types\"}} }} else {{ error make --unspanned {{msg: ($__res | get err | str join '; ')}} }} }})",
+        branches.join(" ")
+    )
+}
+
+fn emit_task_resolution(code: &mut String, section: &str, param: &Param) {
+    if param.task_types.is_empty() {
+        return;
+    }
+    let field = &param.var;
+    let is_list = matches!(param.kind, ParamKind::Rest | ParamKind::Repeated);
+    if is_list {
+        let parsed = resolve_task_value_block(&param.task_types, "$__item");
+        code.push_str(&format!(
+            "let usage = ($usage | upsert {section}.{field} ($usage.{section}.{field} | each {{|__item| {parsed} }}))\n"
+        ));
+    } else {
+        let parsed = resolve_task_value_block(&param.task_types, "$__v");
+        code.push_str(&format!(
+            "let usage = ($usage | upsert {section}.{field} (let __v = $usage.{section}.{field}; if $__v != null {{ {parsed} }} else {{ null }}))\n"
+        ));
+    }
+}
+
+/// What the interpreter hands `nu` for the script at `script` with `record` as its `$usage`: the modules its calls get ([`crate::modules`]), the definitions of the scripts it calls, `source`d from a file named by its contents, then the record (with task-backed KDL types resolved in-process) and the script `run` with the input.
+fn program(script: &Path, record: &Value, command: Option<&Command>) -> Result<String, Diagnostic> {
     let mut code = String::new();
     let definitions = crate::prelude::runtime(script)?;
     if !definitions.is_empty() {
@@ -126,10 +239,27 @@ pub fn program(script: &Path, record: &Value) -> Result<String, Diagnostic> {
         ));
     }
     code.push_str(&format!("let usage = {}\n", nusage_nu::nuon(record)));
-    code.push_str(&format!(
-        "$in | run {}\n",
-        nusage_nu::word(&script.to_string_lossy())
-    ));
+    if let Some(cmd) = command {
+        for param in &cmd.positionals {
+            emit_task_resolution(&mut code, "args", param);
+        }
+        for param in &cmd.flags {
+            emit_task_resolution(&mut code, "flags", param);
+        }
+    }
+    let takes_arg =
+        std::fs::read_to_string(script).is_ok_and(|src| nusage_nu::main_takes_arg(&src));
+    if takes_arg {
+        code.push_str(&format!(
+            "$in | run {} $usage\n",
+            nusage_nu::word(&script.to_string_lossy())
+        ));
+    } else {
+        code.push_str(&format!(
+            "$in | run {}\n",
+            nusage_nu::word(&script.to_string_lossy())
+        ));
+    }
     Ok(code)
 }
 
@@ -276,7 +406,13 @@ fn usage_record(command: &nusage_model::Command, parsed: &ParseOutput) -> Result
 
 fn positional_value(param: &Param, found: Option<&ParseValue>) -> Result<Value, String> {
     let span = Span::unknown();
-    let typed = |text: &str| value_from_text(text, &param.ty);
+    let typed = |text: &str| {
+        if !param.task_types.is_empty() {
+            Ok(Value::string(text, span))
+        } else {
+            value_from_text(text, &param.ty)
+        }
+    };
     Ok(match (param.kind, found) {
         (ParamKind::Rest, None) => Value::list(Vec::new(), span),
         (ParamKind::Rest, Some(ParseValue::MultiString(items))) => Value::list(
@@ -320,7 +456,13 @@ fn as_bound(value: &ParseValue) -> Value {
 
 fn flag_value(param: &Param, found: Option<&ParseValue>) -> Result<Value, String> {
     let span = Span::unknown();
-    let typed = |text: &str| value_from_text(text, &param.ty);
+    let typed = |text: &str| {
+        if !param.task_types.is_empty() {
+            Ok(Value::string(text, span))
+        } else {
+            value_from_text(text, &param.ty)
+        }
+    };
     Ok(match (param.kind, found) {
         (ParamKind::Switch, None) => Value::bool(false, span),
         (ParamKind::Switch, Some(ParseValue::Bool(on))) => Value::bool(*on, span),

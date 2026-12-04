@@ -3809,6 +3809,7 @@ dependencies = [
  "indexmap",
  "serde",
  "thiserror 2.0.21",
+ "toml",
  "usage-lib",
 ]
 

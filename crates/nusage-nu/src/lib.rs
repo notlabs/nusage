@@ -12,7 +12,10 @@ mod printer;
 mod syntax;
 
 pub use calls::{ScriptCall, Word, script_calls};
-pub use check::{Decl, DeclArg, DeclFlag, check_module, reserved_variable, signatures};
+pub use check::{
+    Decl, DeclArg, DeclFlag, check_module, exported_return_type, main_takes_arg, reserved_variable,
+    signatures,
+};
 pub use literal::{Value, check_default, default_text, nuon};
 pub use printer::{print, print_line};
 pub use syntax::*;

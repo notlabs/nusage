@@ -124,6 +124,31 @@ fn with_module<T>(
     )))
 }
 
+/// Whether a script defines `def main` taking at least one positional argument (e.g. `def main [usage]`),
+/// so the script can be both imported as a Nushell module (`use`) and run via `run <script> $usage`.
+pub fn main_takes_arg(source: &str) -> bool {
+    let mut working_set = StateWorkingSet::new(&ENGINE);
+    nu_parser::parse(&mut working_set, None, source.as_bytes(), false);
+    let Some(id) = working_set.find_decl(b"main") else {
+        return false;
+    };
+    let sig = working_set.get_decl(id).signature();
+    !sig.required_positional.is_empty() || !sig.optional_positional.is_empty()
+}
+
+/// Read the declared output type of an exported command (such as `export def parse [...]: nothing -> path`)
+/// from a Nushell module's source text, returning `None` if absent or `any`.
+pub fn exported_return_type(source: &str, name: &str) -> Option<String> {
+    let mut working_set = StateWorkingSet::new(&ENGINE);
+    nu_parser::parse(&mut working_set, None, source.as_bytes(), false);
+    let id = working_set.find_decl(name.as_bytes())?;
+    let sig = working_set.get_decl(id).signature();
+    sig.input_output_types.iter().find_map(|(_, out)| {
+        let s = out.to_string();
+        (!matches!(s.as_str(), "any" | "nothing")).then_some(s)
+    })
+}
+
 /// Whether Nushell reserves the name for one of its own variables, such as `env`, `in` and `nu`, so that no parameter can be called that. nu-parser keeps the list private; it is asked through `let`.
 pub fn reserved_variable(name: &str) -> bool {
     let mut working_set = StateWorkingSet::new(&ENGINE);

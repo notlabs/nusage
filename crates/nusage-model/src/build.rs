@@ -3,12 +3,13 @@ use std::sync::LazyLock;
 
 use nu_protocol::engine::{EngineState, StateWorkingSet};
 use nu_protocol::{Span, Type};
+use nusage_spec::mise::{MiseWorkspace, ResolvedTask};
 use nusage_spec::{Assembled, CommandPath, Diagnostic, Header, HeaderNode, Source};
 use usage::{SpecArg, SpecCommand, SpecComplete, SpecFlag, SpecOutput};
 
 use crate::{
     Body, Command, CommandTree, Completer, Conversion, Decoder, Execution, Framing, NuType, Param,
-    ParamKind, Request, Service, Structured, Value, Wire,
+    ParamKind, Request, Service, Structured, TaskType, Value, Wire,
 };
 
 /// Header nodes that have a native place in the module and so do not become attributes.
@@ -335,11 +336,13 @@ impl Context<'_> {
     ) -> Result<Param, Diagnostic> {
         let node = arg_node(level.header, arg);
         let found = self.completer_for(arg, level, &arg.name)?;
-        let ty = NuType(
-            node.and_then(|n| n.value_type())
-                .map(str::to_string)
-                .unwrap_or_else(|| conventional_type(arg, &found)),
-        );
+        let (ty, task_types) = resolve_param_type(
+            node.and_then(|n| n.value_type()),
+            arg,
+            &found,
+            level.header,
+            node,
+        )?;
         let kind = if arg.var || repeats {
             ParamKind::Rest
         } else if arg.required {
@@ -352,7 +355,7 @@ impl Context<'_> {
             _ => arg
                 .default
                 .first()
-                .map(|text| typed_default(text, &ty, level.header, node))
+                .map(|text| param_default(text, &ty, !task_types.is_empty(), level.header, node))
                 .transpose()?,
         };
         let key = snake(&arg.name);
@@ -362,6 +365,7 @@ impl Context<'_> {
             key,
             kind,
             ty,
+            task_types,
             long: None,
             short: None,
             completer: found.map(|(completer, _)| completer),
@@ -446,10 +450,11 @@ impl Context<'_> {
         let node = flag_node(level.header, flag);
         let long = flag.long.first().cloned();
         let short = flag.short.first().copied();
-        let (kind, ty, default, completer) = match (&flag.arg, flag.count, flag.var) {
+        let (kind, ty, task_types, default, completer) = match (&flag.arg, flag.count, flag.var) {
             (None, true, _) => (
                 ParamKind::Count,
                 NuType("int".into()),
+                Vec::new(),
                 Some(Value::int(0, Span::unknown())),
                 None,
             ),
@@ -460,26 +465,31 @@ impl Context<'_> {
                     .first()
                     .map(|text| typed_default(text, &ty, level.header, node))
                     .transpose()?;
-                (ParamKind::Switch, ty, default, None)
+                (ParamKind::Switch, ty, Vec::new(), default, None)
             }
             (Some(arg), _, repeated) => {
                 let found = self.completer_for(arg, level, &flag.name)?;
-                let ty = NuType(
-                    node.and_then(|n| n.value_type())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| conventional_type(arg, &found)),
-                );
+                let (ty, task_types) = resolve_param_type(
+                    node.and_then(|n| n.value_type()),
+                    arg,
+                    &found,
+                    level.header,
+                    node,
+                )?;
                 let completer = found.map(|(completer, _)| completer);
                 // A flag given several times, or one taking several values, is a list.
                 if repeated || arg.var {
                     let defaults = flag
                         .default
                         .iter()
-                        .map(|text| typed_default(text, &ty, level.header, node))
+                        .map(|text| {
+                            param_default(text, &ty, !task_types.is_empty(), level.header, node)
+                        })
                         .collect::<Result<Vec<_>, _>>()?;
                     (
                         ParamKind::Repeated,
                         ty,
+                        task_types,
                         Some(Value::list(defaults, Span::unknown())),
                         completer,
                     )
@@ -487,9 +497,11 @@ impl Context<'_> {
                     let default = flag
                         .default
                         .first()
-                        .map(|text| typed_default(text, &ty, level.header, node))
+                        .map(|text| {
+                            param_default(text, &ty, !task_types.is_empty(), level.header, node)
+                        })
                         .transpose()?;
-                    (ParamKind::Valued, ty, default, completer)
+                    (ParamKind::Valued, ty, task_types, default, completer)
                 }
             }
         };
@@ -500,6 +512,7 @@ impl Context<'_> {
             key,
             kind,
             ty,
+            task_types,
             long,
             short,
             completer,
@@ -527,17 +540,8 @@ impl Context<'_> {
             return Ok(Some((Completer::Command((*provider).clone()), None)));
         }
         if let Some(choices) = &arg.choices {
-            if let Some(run) = &choices.run {
-                return match self.assembled.source {
-                    Source::Binary => Ok(Some((Completer::Spec, None))),
-                    Source::Scripts { .. } => Err(Diagnostic::new(
-                        &header.path,
-                        format!(
-                            "`choices run=\"{run}\"` is not a script in this tree; a script's \
-                             choices come from a sibling `.nu` provider"
-                        ),
-                    )),
-                };
+            if choices.run.is_some() {
+                return Ok(Some((Completer::Spec, None)));
             }
             if choices.env().is_some() {
                 return Err(Diagnostic::new(
@@ -551,33 +555,19 @@ impl Context<'_> {
         }
         // A `complete` on the argument, or one naming it, as usage resolves them.
         match self.assembled.spec.completer(cmd, arg) {
-            Some(complete) => spec_completer(complete, &arg.name, header, &self.assembled.source),
+            Some(complete) => Ok(spec_completer(complete, &self.assembled.source)),
             None => Ok(None),
         }
     }
 }
 
-/// A `complete` node: usage completes it, for a binary.
-/// A script's choices come from a sibling provider, except a bare `type=`, which only says what the value is.
-fn spec_completer(
-    complete: &SpecComplete,
-    name: &str,
-    header: &Header,
-    source: &Source,
-) -> Result<Found, Diagnostic> {
+/// A `complete` node: usage completes it, for binaries and scripts (`run=` or `type=`).
+fn spec_completer(complete: &SpecComplete, source: &Source) -> Found {
     let ty = complete.type_.clone();
     match source {
-        Source::Binary => Ok(Some((Completer::Spec, ty))),
-        Source::Scripts { .. } if complete.run.is_none() => {
-            Ok(ty.map(|ty| (Completer::Spec, Some(ty))))
-        }
-        Source::Scripts { .. } => Err(Diagnostic::new(
-            &header.path,
-            format!(
-                "`complete \"{name}\" run=...` is not supported for scripts; name a sibling \
-                 `.nu` provider with `choices run=` instead"
-            ),
-        )),
+        Source::Binary => Some((Completer::Spec, ty)),
+        Source::Scripts { .. } if complete.run.is_some() => Some((Completer::Spec, ty)),
+        Source::Scripts { .. } => ty.map(|ty| (Completer::Spec, Some(ty))),
     }
 }
 
@@ -640,8 +630,191 @@ fn conventional_type(arg: &SpecArg, found: &Found) -> String {
     .to_string()
 }
 
+/// True when a type token is a colon-scoped mise task name (e.g. `env:bin`, `fs:file`, `forge:issue`).
+fn is_task_type_name(token: &str) -> bool {
+    let trimmed = token.trim();
+    !trimmed.is_empty()
+        && trimmed.contains(':')
+        && !trimmed.contains('<')
+        && !trimmed.contains('>')
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_'))
+}
+
+/// Split top-level comma-separated members inside `oneof<...>`, respecting nested `<...>`.
+fn split_type_args(inner: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(inner[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+/// Resolve a KDL parameter type annotation: either a plain Nushell type, a task-backed type
+/// `(scope:task)` (`ReturnType<task<scope:task>>`), or a `oneof<...>` containing task types.
+fn resolve_param_type(
+    raw_ty: Option<&str>,
+    arg: &SpecArg,
+    found: &Found,
+    header: &Header,
+    node: Option<&HeaderNode>,
+) -> Result<(NuType, Vec<TaskType>), Diagnostic> {
+    let Some(raw) = raw_ty.map(str::trim) else {
+        return Ok((NuType(conventional_type(arg, found)), Vec::new()));
+    };
+    if is_task_type_name(raw) {
+        let (tt, nu_ty) = resolve_task_type(raw, header, node)?;
+        return Ok((NuType(nu_ty), vec![tt]));
+    }
+    if let Some(inner) = raw.strip_prefix("oneof<").and_then(|s| s.strip_suffix('>')) {
+        let members = split_type_args(inner);
+        if members.iter().any(|m| is_task_type_name(m)) {
+            let mut task_types = Vec::new();
+            let mut nu_members = Vec::new();
+            for m in members {
+                if is_task_type_name(m) {
+                    let (tt, nu_ty) = resolve_task_type(m, header, node)?;
+                    task_types.push(tt);
+                    if !nu_members.contains(&nu_ty) {
+                        nu_members.push(nu_ty);
+                    }
+                } else {
+                    let owned = m.to_string();
+                    if !nu_members.contains(&owned) {
+                        nu_members.push(owned);
+                    }
+                }
+            }
+            let combined = if nu_members.len() == 1 {
+                nu_members.remove(0)
+            } else {
+                format!("oneof<{}>", nu_members.join(", "))
+            };
+            return Ok((NuType(combined), task_types));
+        }
+    }
+    Ok((NuType(raw.to_string()), Vec::new()))
+}
+
+fn resolve_task_type(
+    task_name: &str,
+    header: &Header,
+    node: Option<&HeaderNode>,
+) -> Result<(TaskType, String), Diagnostic> {
+    let at = |msg: String| {
+        let d = Diagnostic::new(&header.path, msg);
+        match node {
+            Some(n) => d.at_line(n.line),
+            None => d,
+        }
+    };
+    let workspace = MiseWorkspace::discover(&header.path).ok_or_else(|| {
+        at(format!(
+            "task type `{task_name}` requires an enclosing mise workspace"
+        ))
+    })?;
+    let resolved = workspace.resolve_task(task_name).ok_or_else(|| {
+        at(format!(
+            "task type `{task_name}` does not resolve to a mise task in {}",
+            workspace.root.display()
+        ))
+    })?;
+    match resolved {
+        ResolvedTask::File { path } => {
+            let nu_ty = file_task_return_type(&path).unwrap_or_else(|| "string".to_string());
+            Ok((
+                TaskType {
+                    task: task_name.to_string(),
+                    module: path,
+                    kind_arg: None,
+                },
+                nu_ty,
+            ))
+        }
+        ResolvedTask::Template {
+            task,
+            module,
+            usage,
+            ..
+        } => {
+            let nu_ty = usage
+                .as_deref()
+                .and_then(kdl_output_type)
+                .or_else(|| file_task_return_type(&module))
+                .unwrap_or_else(|| "record".to_string());
+            Ok((
+                TaskType {
+                    task,
+                    module,
+                    kind_arg: Some(task_name.to_string()),
+                },
+                nu_ty,
+            ))
+        }
+    }
+}
+
+fn file_task_return_type(path: &std::path::Path) -> Option<String> {
+    if let Ok(sh) = nusage_spec::read_header(path)
+        && let Some(ty) = sh
+            .header
+            .all_nodes()
+            .find(|n| n.name == "output")
+            .and_then(|n| n.value_type())
+    {
+        return Some(ty.to_string());
+    }
+    let source = std::fs::read_to_string(path).ok()?;
+    nusage_nu::exported_return_type(&source, "parse")
+}
+
+fn kdl_output_type(kdl: &str) -> Option<String> {
+    let doc: usage::kdl::KdlDocument = kdl.parse().ok()?;
+    for node in doc.nodes() {
+        if node.name().value() == "output"
+            && let Some(ty) = node
+                .entries()
+                .iter()
+                .find(|e| e.name().is_none())
+                .and_then(|e| e.ty())
+        {
+            return Some(ty.value().to_string());
+        }
+    }
+    None
+}
+
+fn param_default(
+    text: &str,
+    ty: &NuType,
+    is_task_type: bool,
+    header: &Header,
+    node: Option<&HeaderNode>,
+) -> Result<Value, Diagnostic> {
+    if is_task_type {
+        // Task-backed defaults are raw string inputs resolved by the task's `parse` at runtime.
+        return Ok(Value::string(text, Span::unknown()));
+    }
+    typed_default(text, ty, header, node)
+}
+
 fn arg_node<'a>(header: &'a Header, arg: &SpecArg) -> Option<&'a HeaderNode> {
-    header.nodes.iter().find(|node| {
+    header.all_nodes().find(|node| {
         node.name == "arg"
             && node
                 .first
@@ -663,7 +836,7 @@ fn placeholder_name(first: &str) -> String {
 }
 
 fn flag_node<'a>(header: &'a Header, flag: &SpecFlag) -> Option<&'a HeaderNode> {
-    header.nodes.iter().find(|node| {
+    header.all_nodes().find(|node| {
         node.name == "flag"
             && node.first.as_deref().is_some_and(|first| {
                 first.split_whitespace().any(|word| {
@@ -683,7 +856,6 @@ fn default_output(outputs: &[SpecOutput]) -> Option<&SpecOutput> {
 }
 
 /// The declaration of the named output in effect: the deepest command in the chain that declares an output by that name, else the root, whose declaration holds the spec's top-level outputs.
-/// A declaration usage expanded from another file has no node.
 fn output_node<'a>(chain: &[Level<'a>], name: &str) -> Option<&'a HeaderNode> {
     let declaring = chain
         .iter()
@@ -692,8 +864,7 @@ fn output_node<'a>(chain: &[Level<'a>], name: &str) -> Option<&'a HeaderNode> {
         .or_else(|| chain.first())?;
     declaring
         .header
-        .nodes
-        .iter()
+        .all_nodes()
         .find(|node| node.name == "output" && node.first.as_deref() == Some(name))
 }
 
@@ -979,6 +1150,7 @@ mod tests {
         Header {
             path: "spec.kdl".into(),
             nodes: Vec::new(),
+            extra_nodes: Vec::new(),
             about: None,
             about_long: None,
         }

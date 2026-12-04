@@ -371,3 +371,205 @@ fn nested_local_commands_and_explicit_externals_do_not_import_packages() {
     std::fs::remove_dir_all(dir).unwrap();
     std::fs::remove_dir_all(package).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn standalone_scripts_support_shell_choices_run_and_complete_run() {
+    let dir = scripts(&[
+        (
+            "choices.nu",
+            r#"#!/usr/bin/env nus
+#USAGE arg "<id>"
+#USAGE complete "id" run="printf 'alpha\nbeta\n'"
+#USAGE flag "--target <target>" {
+#USAGE   choices run="printf 'alpha\nbeta\n'"
+#USAGE }
+[$usage.args.id ($usage.flags.target | default "")] | to nuon
+"#,
+        ),
+        (
+            "nu-cmd-choices.nu",
+            r#"#!/usr/bin/env nus
+#USAGE arg "<item>" {
+#USAGE   choices run="nu ./list.nu"
+#USAGE }
+$usage.args.item
+"#,
+        ),
+        ("list.nu", "print \"one\\ntwo\"\n"),
+    ]);
+    let Some(ok) = nus(&dir, "choices.nu", &["novel", "--target", "beta"], None) else {
+        return;
+    };
+    assert!(ok.status.success(), "{ok:?}");
+    assert_eq!(stdout(&ok), "[novel, beta]");
+
+    let bad = nus(&dir, "choices.nu", &["novel", "--target", "nope"], None).unwrap();
+    assert_eq!(bad.status.code(), Some(2), "{bad:?}");
+
+    // `nus parse` stays offline and parses the argv without executing `choices run=`.
+    let parsed = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "parse",
+            &dir.join("choices.nu").to_string_lossy(),
+            "--",
+            "novel",
+            "--target",
+            "nope",
+        ])
+        .output()
+        .unwrap();
+    assert!(parsed.status.success(), "{parsed:?}");
+
+    let nu_ok = nus(&dir, "nu-cmd-choices.nu", &["two"], None).unwrap();
+    assert!(nu_ok.status.success(), "{nu_ok:?}");
+    assert_eq!(stdout(&nu_ok), "two");
+
+    let nu_bad = nus(&dir, "nu-cmd-choices.nu", &["three"], None).unwrap();
+    assert_eq!(nu_bad.status.code(), Some(2), "{nu_bad:?}");
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn module_scripts_mise_extends_and_task_type_annotations_work_end_to_end() {
+    let dir = scripts(&[
+        (
+            ".config/mise/conf.d/core.toml",
+            r#"
+[task_templates.resource]
+tags = ["node"]
+usage = """
+arg "<name>"
+flag "--assert"
+"""
+
+[task_templates.change]
+tags = ["node"]
+file = ".config/mise/lib/change.nu"
+usage = """
+arg "<id>"
+flag "--assert"
+"""
+
+[tasks."demo:item"]
+extends = "change"
+usage = """
+output ("record<kind: string, id: string>")"nuon" default=#true
+"""
+"#,
+        ),
+        (
+            ".config/mise/lib/change.nu",
+            r#"#!/usr/bin/env nus
+export def parse [kind: string, raw: string]: nothing -> record<kind: string, id: string> {
+  if ($raw | str starts-with "BAD") { error make --unspanned {msg: $"unknown ($kind): ($raw)"} }
+  {kind: $kind, id: $raw}
+}
+export def render [node: record<kind: string, id: string>]: nothing -> string {
+  $"\(($node.kind) ($node.id)\)"
+}
+def main [usage] { $usage }
+"#,
+        ),
+        (
+            ".config/mise/tasks/env/bin.nu",
+            r#"#!/usr/bin/env nus
+#MISE extends="resource"
+#USAGE output (path)"nuon" default=#true
+
+export def parse [raw: string]: nothing -> path {
+  let found = (which $raw)
+  if ($found | is-empty) { error make --unspanned {msg: $"executable not found: ($raw)"} }
+  $found.0.path
+}
+
+export def render [p: path]: nothing -> string {
+  $p | path basename
+}
+
+export def choices [prefix: string = ""]: nothing -> list<string> {
+  ["nu"] | where {|x| $x | str starts-with $prefix }
+}
+
+def main [usage] {
+  let resolved = (parse $usage.args.name)
+  if not $usage.flags.assert { $resolved }
+}
+"#,
+        ),
+        (
+            ".config/mise/tasks/app/open.nu",
+            r#"#!/usr/bin/env nus
+#USAGE flag (env:bin)"--bin <name>" default="nu"
+#USAGE flag ("oneof<demo:item, env:bin>")"--target <ref>"
+
+def main [usage] {
+  {bin_exists: ($usage.flags.bin | path exists), target: $usage.flags.target} | to nuon
+}
+"#,
+        ),
+    ]);
+
+    // 1. `#MISE extends="resource"` + `def main [usage]`: bare call resolves `nu`, `--assert` succeeds silently.
+    let Some(bin_ok) = nus(&dir, ".config/mise/tasks/env/bin.nu", &["nu"], None) else {
+        return;
+    };
+    assert!(bin_ok.status.success(), "{bin_ok:?}");
+    assert!(stdout(&bin_ok).contains("nu"), "{bin_ok:?}");
+
+    let bin_assert = nus(
+        &dir,
+        ".config/mise/tasks/env/bin.nu",
+        &["nu", "--assert"],
+        None,
+    )
+    .unwrap();
+    assert!(bin_assert.status.success(), "{bin_assert:?}");
+    assert_eq!(stdout(&bin_assert), "");
+
+    // 2. Task-backed KDL type `(env:bin)` and union `oneof<demo:item, env:bin>` resolve in-process.
+    let open_ok = nus(
+        &dir,
+        ".config/mise/tasks/app/open.nu",
+        &["--target", "ITEM-1"],
+        None,
+    )
+    .unwrap();
+    assert!(open_ok.status.success(), "{open_ok:?}");
+    assert_eq!(
+        stdout(&open_ok),
+        "{bin_exists: true, target: {kind: \"demo:item\", id: \"ITEM-1\"}}"
+    );
+
+    // 3. Invalid `(env:bin)` fails before `open.nu` runs.
+    let open_bad = nus(
+        &dir,
+        ".config/mise/tasks/app/open.nu",
+        &["--bin", "definitely-not-a-real-binary-xyz"],
+        None,
+    )
+    .unwrap();
+    assert!(!open_bad.status.success(), "{open_bad:?}");
+    let stderr = String::from_utf8_lossy(&open_bad.stderr);
+    assert!(stderr.contains("executable not found"), "{stderr}");
+
+    // 4. `nus prelude` types `$usage.flags.bin` as `path` and `$usage.flags.target` as `oneof<...>`.
+    let prelude = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "prelude",
+            &dir.join(".config/mise/tasks/app/open.nu").to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(prelude.status.success(), "{prelude:?}");
+    let prelude_line = stdout(&prelude);
+    assert!(prelude_line.contains("bin: path"), "{prelude_line}");
+    assert!(
+        prelude_line.contains("record<kind: string, id: string>"),
+        "{prelude_line}"
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -179,6 +179,19 @@ pub fn reader_for(media_type: &str) -> Option<&'static str> {
     })
 }
 
+/// A task-backed semantic type named in a KDL type annotation, such as `(env:bin)` or `(forge:issue)`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct TaskType {
+    /// The mise task name, e.g. `env:bin`, `fs:file`, `forge:issue`.
+    pub task: String,
+    /// Absolute path to the `.nu` module exporting `parse`, `render`, and `choices`.
+    pub module: PathBuf,
+    /// For declarative template-backed tasks (e.g. `extends = "change"`), the task kind name
+    /// passed as the first argument to the template module's `parse`/`render`/`choices`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind_arg: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct Param {
     /// The name usage gave it: `target`, `dry-run`.
@@ -190,6 +203,10 @@ pub struct Param {
     pub kind: ParamKind,
     /// The value's type. For `Rest` and `Repeated`, the element type.
     pub ty: NuType,
+    /// Task-backed semantic type(s) resolved from a colon-scoped KDL type annotation (`(env:bin)`,
+    /// `(fs:file)`, `oneof<forge:issue, forge:pr>`). Empty for plain Nushell types.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub task_types: Vec<TaskType>,
     /// The flag's long name as the binary spells it, without dashes: `dry-run`.
     /// `None` for positionals. The Nushell spelling is [`Param::nushell_long`].
     pub long: Option<String>,

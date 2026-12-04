@@ -10,6 +10,7 @@ mod args;
 mod error;
 mod header;
 pub mod http;
+pub mod mise;
 mod overlay;
 mod tree;
 

@@ -298,11 +298,24 @@ fn assemble_spec_text(
         .filter(|node| node.name().value() != "cmd")
         .map(|node| header_node(node, &text, line_of))
         .collect();
+    let mut root_extra = Vec::new();
+    let mut visited = std::collections::BTreeSet::new();
+    if let Ok(abs) = std::path::absolute(path) {
+        visited.insert(abs);
+    }
+    crate::header::expand_included_nodes(
+        &doc,
+        path.parent().unwrap_or(Path::new(".")),
+        &Texts::new(),
+        &mut visited,
+        &mut root_extra,
+    );
     headers.insert(
         CommandPath::root(),
         Header {
             path: path.to_path_buf(),
             nodes: root_nodes,
+            extra_nodes: root_extra,
             about: spec.about.clone(),
             about_long: spec.about_long.clone(),
         },
@@ -341,6 +354,7 @@ fn fill_headers(
         headers.entry(child.clone()).or_insert_with(|| Header {
             path: file.to_path_buf(),
             nodes: Vec::new(),
+            extra_nodes: Vec::new(),
             about: sub.help.clone(),
             about_long: sub.help_long.clone(),
         });
@@ -382,6 +396,7 @@ pub(crate) fn collect_cmd_headers(
             Header {
                 path: path.to_path_buf(),
                 nodes: own_nodes,
+                extra_nodes: Vec::new(),
                 about: cmd.help.clone(),
                 about_long: cmd.help_long.clone(),
             },
@@ -566,17 +581,7 @@ fn resolve_providers(out: &mut Assembled) -> Result<(), Diagnostic> {
                 .find(|(_, body)| normalize(body) == target)
                 .map(|(path, _)| path.clone());
             let Some(provider) = provider else {
-                let line = header
-                    .nodes
-                    .iter()
-                    .find(|node| node.text.contains(run))
-                    .map(|node| node.line)
-                    .unwrap_or(1);
-                return Err(Diagnostic::new(
-                    &header.path,
-                    format!("`choices run=\"{run}\"` does not name a script in this tree"),
-                )
-                .at_line(line));
+                continue;
             };
             providers.push(Provider {
                 consumer: path.clone(),
