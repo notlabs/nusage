@@ -21,7 +21,7 @@ auto = true
 run = "mise run --no-deps //:build"
 
 [task_config]
-includes = [".mise/tasks"]
+includes = [".mise/tasks", ".config/mise/tasks"]
 global_inputs = ["mise.toml"]
 # A task that declares what it reads, and what it writes or that it writes nothing, keeps
 # its result in mise's task cache.
@@ -34,6 +34,8 @@ cache = { enabled = true, env = [
 ] }
 
 [tools]
+# Bootstrap `nus` before `//:build` places this checkout's own binary first on PATH.
+"github:notlabs/nusage" = "0.1.2-dev.249"
 # Infrastructure uses the committed catalog modules with these binaries.
 # The mise package records no tool version; min_version above gates CLI support.
 gh = "2.103.3"
@@ -51,9 +53,13 @@ MBX_TARGET_ROOT = "{{config_root}}/.cache/mbx-targets"
 # file's list wherever it is set.
 MISE_IGNORED_CONFIG_PATHS = "{{env.MBX_TARGET_ROOT}}{% if os() == 'windows' %};{% else %}:{% endif %}{{config_root}}/target"
 
+[tasks."scopes:check"]
+description = "Run scope checks registered by active bri-proto slices"
+depends = [{ task = "*:scope:check", optional = true }]
+
 [tasks.check]
 description = "The root's own checks"
-depends = [":lint", ":test"]
+depends = [":lint", ":test", ":scopes:check"]
 
 [tools."http:nutest"]
 version = "1.2.0"

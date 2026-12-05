@@ -111,10 +111,10 @@ def "spec edits select downstream crates and tool consumers" [] {
 }
 
 @test
-def "openapi edits select only its crate and package among those kinds" [] {
+def "openapi edits select only its crate among cargo and catalog projects" [] {
     isolated openapi {|_| append-file crates/openapi-usage/src/main.rs "\n// acceptance\n" } {|result, graph|
-        contains $result ['cargo:openapi-usage' 'catalog:typesafe']
-        excludes $result ($graph | where {|p| (($p.id | str starts-with 'cargo:') and $p.id != 'cargo:openapi-usage') or (($p.id | str starts-with 'catalog:') and $p.id != 'catalog:typesafe') } | get id)
+        contains $result ['cargo:openapi-usage']
+        excludes $result ($graph | where {|p| (($p.id | str starts-with 'cargo:') and $p.id != 'cargo:openapi-usage') or ($p.id | str starts-with 'catalog:') } | get id)
     }
 }
 
