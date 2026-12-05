@@ -7,6 +7,7 @@ use usage::SpecCommand;
 use usage::kdl::{KdlDocument, KdlNode};
 
 use crate::args::OutputArgs;
+use crate::effect::{CommandEffects, EffectSpec};
 use crate::header::{header_node, read_header_in, read_subcommand_header_in, strip_decodes};
 use crate::{Diagnostic, Header, Texts};
 
@@ -74,6 +75,8 @@ pub struct Assembled {
     pub providers: Vec<Provider>,
     /// The words that ask for an output where usage's `select` cannot say them: each `nusage-args`, by the command whose `output` declared it.
     pub output_args: OutputArgs,
+    /// Static effect & external-authority metadata declared via `nusage-effect`, by command path.
+    pub effects: CommandEffects,
     /// The HTTP mapping, when the spec describes a service: what each command's call sends.
     pub http: Option<crate::http::Http>,
 }
@@ -100,6 +103,25 @@ impl Assembled {
             }
             words.pop()?;
         }
+    }
+
+    /// Effective `nusage-effect` for `path`: inherits from the nearest ancestor declaring one,
+    /// falling back to the HTTP mapping's request method when this spec describes an HTTP service.
+    pub fn effect(&self, path: &CommandPath) -> Option<EffectSpec> {
+        let mut words = path.words().to_vec();
+        loop {
+            if let Some(found) = self.effects.get(&CommandPath(words.clone())) {
+                return Some(found.clone());
+            }
+            if words.is_empty() {
+                break;
+            }
+            words.pop();
+        }
+        self.http
+            .as_ref()
+            .and_then(|http| http.commands.get(path))
+            .map(|req| EffectSpec::from_http_method(&req.method))
     }
 }
 
@@ -190,6 +212,7 @@ fn assemble_from(
         headers,
         providers: Vec::new(),
         output_args: OutputArgs::new(),
+        effects: CommandEffects::new(),
         http: None,
     };
     resolve_providers(&mut out)?;
@@ -220,6 +243,7 @@ fn assemble_single(path: &Path, texts: &Texts) -> Result<Assembled, Diagnostic> 
         headers,
         providers: Vec::new(),
         output_args: OutputArgs::new(),
+        effects: CommandEffects::new(),
         http: None,
     };
     resolve_providers(&mut out)?;
@@ -260,10 +284,11 @@ fn assemble_spec_text(
         crate::overlay::merge(&mut doc, &overlay_doc);
     }
     let output_args = crate::args::lift(&mut doc, path)?;
-    // With overlays, or words taken out, the text usage reads is the document as it now is,
+    let effects = crate::effect::lift(&mut doc, path)?;
+    // With overlays, or words/effects taken out, the text usage reads is the document as it now is,
     // re-parsed so that node spans are its; a diagnostic's line then counts in that document
     // rather than the file.
-    let (text, doc) = if overlays.is_empty() && output_args.is_empty() {
+    let (text, doc) = if overlays.is_empty() && output_args.is_empty() && effects.is_empty() {
         (text, doc)
     } else {
         let merged = doc.to_string();
@@ -338,6 +363,7 @@ fn assemble_spec_text(
         headers,
         providers: Vec::new(),
         output_args,
+        effects,
         http: None,
     })
 }

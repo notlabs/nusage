@@ -8,6 +8,7 @@
 mod calls;
 mod check;
 mod literal;
+pub mod plan;
 mod printer;
 mod syntax;
 

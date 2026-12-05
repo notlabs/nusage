@@ -17,6 +17,7 @@ mod interpret;
 mod lsp;
 mod modules;
 mod nu;
+mod plan;
 mod prelude;
 mod shim;
 mod switch_overlay;
@@ -26,6 +27,7 @@ use std::path::{Path, PathBuf};
 
 pub use inspect::inspect;
 pub use interpret::{Parsed, interpret, parse, route};
+pub use plan::{PlanOptions, plan};
 pub use validate::validate;
 
 pub use nusage_spec::Diagnostic;

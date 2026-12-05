@@ -355,6 +355,7 @@ mod tests {
             clause: None,
             attributes: vec![],
             execution: Execution::External,
+            effect: None,
             is_provider: false,
         }
     }

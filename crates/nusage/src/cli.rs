@@ -35,6 +35,7 @@ pub enum Commands {
     Parse(Parse),
     Prelude(Prelude),
     Inspect(Inspect),
+    Plan(Plan),
     Validate(Validate),
 }
 
@@ -289,6 +290,87 @@ impl Run for Inspect {
             "{}",
             serde_json::to_string_pretty(&inspection).map_err(|e| e.to_string())?
         );
+        Ok(())
+    }
+}
+
+/// Statically audit effects, external authorities, mise tools, and `@const` purity, and partially evaluate a script into its canonical residual Nushell program
+///
+/// Combines Phase A (AST-based effect/authority/tool-graph audit using `.usage.kdl` `nusage-effect` metadata) with Phase B (invocation-time partial evaluation folding concrete arguments and stripping dead branches).
+/// Put the script's concrete CLI arguments after `--`, or supply structured bindings with `--args-json`.
+#[derive(Args)]
+pub struct Plan {
+    /// The script file path, or a colon-scoped mise task name (e.g. `knowledge:export`)
+    script: PathBuf,
+    /// Additional `.usage.kdl` effect catalog files to load on top of workspace discovery
+    #[usage(long)]
+    spec: Vec<PathBuf>,
+    /// Additional declared tool names on top of workspace mise `[tools]`
+    #[usage(long)]
+    tool: Vec<String>,
+    /// Concrete `$env` / template var override as `KEY=VALUE` (JSON literal or plain string)
+    #[usage(long)]
+    var: Vec<String>,
+    /// Explicit JSON object of argument bindings (overrides CLI arg parsing)
+    #[usage(long)]
+    args_json: Option<String>,
+    /// Explicit workspace root directory (auto-discovered when absent)
+    #[usage(long)]
+    workspace: Option<PathBuf>,
+    /// Print only the canonical residual Nushell script instead of the JSON report
+    #[usage(long)]
+    residual: bool,
+    /// Exit non-zero if any error diagnostic, undeclared tool, or `unknown` effect verdict is found
+    #[usage(long)]
+    strict: bool,
+    /// Concrete arguments to bind against the script's `#USAGE` header
+    args: Vec<String>,
+}
+
+impl Run for Plan {
+    type Output = Result<(), String>;
+
+    fn run(self) -> Self::Output {
+        let mut vars = std::collections::BTreeMap::new();
+        for raw in &self.var {
+            let (k, v) = crate::plan::parse_kv(raw)?;
+            vars.insert(k, v);
+        }
+        let args_json = match &self.args_json {
+            Some(raw) => match serde_json::from_str::<serde_json::Value>(raw) {
+                Ok(serde_json::Value::Object(map)) => Some(map),
+                Ok(_) => return Err("--args-json must be a JSON object".into()),
+                Err(err) => return Err(format!("invalid --args-json: {err}")),
+            },
+            None => None,
+        };
+        let options = crate::PlanOptions {
+            specs: self.spec,
+            tools: self.tool,
+            vars,
+            args_json,
+            cli_args: self.args,
+            workspace_root: self.workspace,
+        };
+        let report = crate::plan(&self.script, &options).map_err(|e| e.to_string())?;
+        if self.residual {
+            if !report.partial_eval.residual_script.is_empty() {
+                println!("{}", report.partial_eval.residual_script);
+            }
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            );
+        }
+        if self.strict {
+            let has_err = report.diagnostics.iter().any(|d| d.level == "error");
+            let has_undeclared = !report.static_audit.tools.undeclared.is_empty();
+            let is_unknown = report.partial_eval.verdict == "unknown";
+            if has_err || has_undeclared || is_unknown {
+                std::process::exit(1);
+            }
+        }
         Ok(())
     }
 }

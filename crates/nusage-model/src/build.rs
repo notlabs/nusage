@@ -301,6 +301,7 @@ impl Context<'_> {
             structured,
             attributes,
             execution,
+            effect: self.assembled.effect(&path),
             is_provider,
         });
 

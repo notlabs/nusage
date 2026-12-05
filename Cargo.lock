@@ -3788,6 +3788,10 @@ dependencies = [
  "nu-protocol",
  "nu-utils",
  "nuon",
+ "nusage-spec",
+ "serde",
+ "serde_json",
+ "toml",
 ]
 
 [[package]]

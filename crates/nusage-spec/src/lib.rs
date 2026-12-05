@@ -7,6 +7,7 @@
 //! A spec's `nusage-args` hold what usage's grammar cannot, the words that ask for an output, and are taken out before usage reads it.
 
 mod args;
+pub mod effect;
 mod error;
 mod header;
 pub mod http;
@@ -15,6 +16,7 @@ mod overlay;
 mod tree;
 
 pub use args::{NODE as ARGS_NODE, OutputArgs, flag_word};
+pub use effect::{CommandEffects, EffectKind, EffectSpec, NODE as EFFECT_NODE};
 pub use error::Diagnostic;
 pub use header::{
     Header, HeaderNode, ScriptHeader, Texts, read_header, read_header_in, read_subcommand_header,

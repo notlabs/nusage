@@ -46,13 +46,21 @@ pub enum ResolvedTask {
     },
 }
 
-/// Discovered mise configuration root and its task templates, tasks, and task directories.
+/// Discovered mise configuration root and its task templates, tasks, tools, vars, and task directories.
 #[derive(Debug, Clone)]
 pub struct MiseWorkspace {
     pub root: PathBuf,
     pub templates: BTreeMap<String, TemplateSpec>,
     pub tasks: BTreeMap<String, TaskSpec>,
     pub task_dirs: Vec<PathBuf>,
+    /// Normalized binary names declared in workspace `[tools]` tables.
+    pub tools: Vec<String>,
+    /// Template `[vars]` declared across workspace mise configs.
+    pub vars: BTreeMap<String, String>,
+    /// Discovered Nushell module library directories (`NU_LIB_DIRS` + `.config/nu/lib`).
+    pub nu_lib_dirs: Vec<PathBuf>,
+    /// Canonical `.usage.kdl` files discovered under `.config/mise/conf.d/` and `.mise/conf.d/`.
+    pub usage_specs: Vec<PathBuf>,
 }
 
 impl MiseWorkspace {
@@ -72,6 +80,9 @@ impl MiseWorkspace {
         let mut templates = BTreeMap::new();
         let mut tasks = BTreeMap::new();
         let mut extra_task_dirs = Vec::new();
+        let mut tools: Vec<String> = vec!["mise".into(), "nu".into()];
+        let mut vars = BTreeMap::new();
+        let mut nu_lib_dirs: Vec<PathBuf> = Vec::new();
 
         for cfg in config_files(root) {
             let Ok(text) = fs::read_to_string(&cfg) else {
@@ -120,6 +131,43 @@ impl MiseWorkspace {
                 }
             }
 
+            if let Some(table) = val.get("tools").and_then(|v| v.as_table()) {
+                for key in table.keys() {
+                    for bin in normalize_mise_tool(key) {
+                        if !tools.contains(&bin) {
+                            tools.push(bin);
+                        }
+                    }
+                }
+            }
+
+            if let Some(table) = val.get("vars").and_then(|v| v.as_table()) {
+                for (k, v) in table {
+                    if let Some(s) = v.as_str() {
+                        vars.insert(k.clone(), expand_config_root(s, root));
+                    } else if let Some(b) = v.as_bool() {
+                        vars.insert(k.clone(), b.to_string());
+                    } else if let Some(n) = v.as_integer() {
+                        vars.insert(k.clone(), n.to_string());
+                    }
+                }
+            }
+
+            if let Some(env_table) = val.get("env").and_then(|v| v.as_table())
+                && let Some(raw_dirs) = env_table.get("NU_LIB_DIRS").and_then(|v| v.as_str())
+            {
+                let expanded = expand_config_root(raw_dirs, root);
+                for part in expanded.split([':', ';']) {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() && !trimmed.contains("{{") {
+                        let p = resolve_rel(root, trimmed);
+                        if !nu_lib_dirs.contains(&p) {
+                            nu_lib_dirs.push(p);
+                        }
+                    }
+                }
+            }
+
             if let Some(table) = val.get("tasks").and_then(|v| v.as_table()) {
                 for (name, entry) in table {
                     let Some(t) = entry.as_table() else {
@@ -159,11 +207,23 @@ impl MiseWorkspace {
         ];
         task_dirs.extend(extra_task_dirs);
 
+        let default_lib = root.join(".config").join("nu").join("lib");
+        if default_lib.is_dir() && !nu_lib_dirs.contains(&default_lib) {
+            nu_lib_dirs.push(default_lib);
+        }
+        tools.sort();
+        tools.dedup();
+        let usage_specs = discover_usage_specs(root);
+
         MiseWorkspace {
             root: root.to_path_buf(),
             templates,
             tasks,
             task_dirs,
+            tools,
+            vars,
+            nu_lib_dirs,
+            usage_specs,
         }
     }
 
@@ -282,4 +342,69 @@ fn string_list(val: Option<&toml::Value>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Normalize a mise `[tools]` key (e.g. `github:notlabs/nusage`, `npm:rulesync`, `jujutsu`)
+/// into candidate binary names that scripts may invoke.
+pub fn normalize_mise_tool(raw: &str) -> Vec<String> {
+    let base = raw
+        .rsplit_once(':')
+        .map(|(_, rest)| rest)
+        .unwrap_or(raw)
+        .rsplit_once('/')
+        .map(|(_, name)| name)
+        .unwrap_or_else(|| raw.rsplit_once(':').map(|(_, r)| r).unwrap_or(raw))
+        .trim()
+        .to_string();
+    let mut out = Vec::new();
+    if !base.is_empty() {
+        out.push(base.clone());
+    }
+    for alias in match base.as_str() {
+        "jujutsu" => &["jj"][..],
+        "ripgrep" => &["rg"][..],
+        "nodejs" | "node" => &["node", "npm", "npx"][..],
+        "nushell" => &["nu"][..],
+        "nusage" => &["nus"][..],
+        "maven" => &["mvn"][..],
+        "rust" => &["cargo", "rustc", "rustfmt"][..],
+        "mr-boxington" => &["mbx"][..],
+        "python" => &["python3", "python"][..],
+        _ => &[][..],
+    } {
+        if !out.iter().any(|s| s == alias) {
+            out.push((*alias).to_string());
+        }
+    }
+    out
+}
+
+fn discover_usage_specs(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for base in [
+        root.join(".config").join("mise").join("conf.d"),
+        root.join(".mise").join("conf.d"),
+    ] {
+        collect_usage_kdl(&base, &mut out);
+    }
+    out.sort();
+    out
+}
+
+fn collect_usage_kdl(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_usage_kdl(&p, out);
+        } else if p.is_file()
+            && p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".usage.kdl"))
+        {
+            out.push(p);
+        }
+    }
 }

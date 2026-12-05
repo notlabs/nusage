@@ -16,6 +16,10 @@ nu-utils.workspace = true
 nu-parser.workspace = true
 nu-cmd-lang.workspace = true
 nu-command.workspace = true
+nusage-spec.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
 
 [lints]
 workspace = true

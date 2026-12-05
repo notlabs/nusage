@@ -1,0 +1,211 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bri.local/arch/contracts/plan-report.schema.json",
+  "title": "Architecture Nushell Effect Audit and Partial-Evaluation Plan",
+  "description": "Structured JSON report emitted by `arch:plan`: static effect/authority/tool-graph audit (Phase A) plus invocation-time partial evaluation and canonical residual Nushell program (Phase B).",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "script",
+    "entrypoint",
+    "state_model",
+    "static_audit",
+    "partial_eval",
+    "diagnostics"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "const": 1 },
+    "script": { "type": "string", "minLength": 1 },
+    "entrypoint": { "type": "string", "minLength": 1 },
+    "state_model": {
+      "type": "object",
+      "required": ["state", "transition", "verdict", "cell_kind", "cacheable", "auto_converge"],
+      "additionalProperties": false,
+      "properties": {
+        "state": { "type": "string" },
+        "transition": { "type": "string" },
+        "verdict": { "type": "string", "enum": ["pure", "workspace", "observe", "mutate", "unknown"] },
+        "cell_kind": { "type": "string", "enum": ["derivation", "observation", "impure", "unknown"] },
+        "cacheable": { "type": "boolean" },
+        "auto_converge": { "type": "boolean" }
+      }
+    },
+    "static_audit": {
+      "type": "object",
+      "required": [
+        "verdict",
+        "must_effects",
+        "may_effects",
+        "gates",
+        "tools",
+        "env_reads",
+        "mise_task_calls",
+        "const_functions"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "verdict": { "type": "string", "enum": ["pure", "workspace", "observe", "mutate", "unknown"] },
+        "must_effects": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/effect_entry" }
+        },
+        "may_effects": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/effect_entry" }
+        },
+        "gates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["guard", "kind", "line"],
+            "additionalProperties": false,
+            "properties": {
+              "guard": { "type": "string" },
+              "kind": { "type": "string", "enum": ["if", "match", "try", "loop"] },
+              "line": { "type": "integer", "minimum": 1 }
+            }
+          }
+        },
+        "tools": {
+          "type": "object",
+          "required": ["declared_must", "declared_may", "undeclared", "escaped", "dynamic"],
+          "additionalProperties": false,
+          "properties": {
+            "declared_must": { "type": "array", "items": { "type": "string" } },
+            "declared_may": { "type": "array", "items": { "type": "string" } },
+            "undeclared": { "type": "array", "items": { "type": "string" } },
+            "escaped": { "type": "array", "items": { "type": "string" } },
+            "dynamic": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "env_reads": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "conditional", "line"],
+            "additionalProperties": false,
+            "properties": {
+              "name": { "type": "string" },
+              "conditional": { "type": "boolean" },
+              "guard": { "type": ["string", "null"] },
+              "line": { "type": "integer", "minimum": 1 }
+            }
+          }
+        },
+        "mise_task_calls": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["task", "conditional", "dynamic", "line"],
+            "additionalProperties": false,
+            "properties": {
+              "task": { "type": "string" },
+              "conditional": { "type": "boolean" },
+              "guard": { "type": ["string", "null"] },
+              "dynamic": { "type": "boolean" },
+              "line": { "type": "integer", "minimum": 1 }
+            }
+          }
+        },
+        "const_functions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "declared_const", "inferred_pure", "violations"],
+            "additionalProperties": false,
+            "properties": {
+              "name": { "type": "string" },
+              "declared_const": { "type": "boolean" },
+              "inferred_pure": { "type": "boolean" },
+              "violations": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        }
+      }
+    },
+    "partial_eval": {
+      "type": "object",
+      "required": [
+        "bindings",
+        "pruned_branches",
+        "folded_const_calls",
+        "verdict",
+        "cell_kind",
+        "cacheable",
+        "auto_converge",
+        "concrete_calls",
+        "concrete_reads",
+        "concrete_writes",
+        "concrete_mise_tasks",
+        "residual_script",
+        "residual_parses"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "bindings": { "type": "object" },
+        "pruned_branches": { "type": "integer", "minimum": 0 },
+        "folded_const_calls": { "type": "integer", "minimum": 0 },
+        "verdict": { "type": "string", "enum": ["pure", "workspace", "observe", "mutate", "unknown"] },
+        "cell_kind": { "type": "string", "enum": ["derivation", "observation", "impure", "unknown"] },
+        "cacheable": { "type": "boolean" },
+        "auto_converge": { "type": "boolean" },
+        "concrete_calls": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["phase", "kind", "authority", "command", "args", "escaped", "line"],
+            "additionalProperties": false,
+            "properties": {
+              "phase": { "type": "string", "enum": ["must", "may"] },
+              "kind": { "type": "string", "enum": ["pure", "read", "write", "observe", "mutate", "delegate", "unknown"] },
+              "authority": { "type": "string" },
+              "command": { "type": "string" },
+              "args": { "type": "array", "items": { "type": "string" } },
+              "escaped": { "type": "boolean" },
+              "guard": { "type": ["string", "null"] },
+              "line": { "type": "integer", "minimum": 1 }
+            }
+          }
+        },
+        "concrete_reads": { "type": "array", "items": { "type": "string" } },
+        "concrete_writes": { "type": "array", "items": { "type": "string" } },
+        "concrete_mise_tasks": { "type": "array", "items": { "type": "string" } },
+        "residual_script": { "type": "string" },
+        "residual_parses": { "type": "boolean" }
+      }
+    },
+    "diagnostics": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["level", "code", "message", "line"],
+        "additionalProperties": false,
+        "properties": {
+          "level": { "type": "string", "enum": ["info", "warn", "error"] },
+          "code": { "type": "string", "minLength": 1 },
+          "message": { "type": "string", "minLength": 1 },
+          "line": { "type": "integer", "minimum": 0 }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "effect_entry": {
+      "type": "object",
+      "required": ["kind", "authority", "command", "escaped", "line"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "type": "string", "enum": ["pure", "read", "write", "observe", "mutate", "delegate", "unknown"] },
+        "authority": { "type": "string" },
+        "command": { "type": "string" },
+        "args_summary": { "type": "string" },
+        "escaped": { "type": "boolean" },
+        "guard": { "type": ["string", "null"] },
+        "reads": { "type": "array", "items": { "type": "string" } },
+        "writes": { "type": "array", "items": { "type": "string" } },
+        "line": { "type": "integer", "minimum": 1 }
+      }
+    }
+  }
+}

@@ -9,7 +9,7 @@ mod build;
 pub use build::{Identifier, identifier, model, nu_shape, nu_type, value_from_text};
 pub use nu_protocol::Value;
 pub use nusage_spec::http::{Auth, Location};
-pub use nusage_spec::{CommandPath, Diagnostic};
+pub use nusage_spec::{CommandPath, Diagnostic, EffectKind, EffectSpec};
 pub use nushell_schema::{Conversion, Fill, NuType, Shape};
 
 use std::path::PathBuf;
@@ -85,6 +85,9 @@ pub struct Command {
     /// Header nodes carried verbatim, in header order.
     pub attributes: Vec<String>,
     pub execution: Execution,
+    /// Static effect & authority metadata declared via `nusage-effect` or derived from `.http.kdl`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effect: Option<EffectSpec>,
     /// Whether another command names this one as a completion provider.
     pub is_provider: bool,
 }
