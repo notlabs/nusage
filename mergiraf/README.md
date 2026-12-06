@@ -6,6 +6,6 @@ The first says what the Nushell profile merges and what stays a conflict.
 
 When both sides add to a record written on one line, Mergiraf separates the additions with a newline; `jj fix` runs nufmt afterwards.
 A file the grammar cannot parse gets the ordinary line-based merge.
-A conflict in a generated `catalog/lib/*/mod.nu` is not merged: take either side and run `mise run //catalog:generate`.
+Generated CLI modules are regenerated from their colocated `.usage.kdl` specs rather than merged.
 
 The patches are offered under Mergiraf's license, GPL-3.0-only; nothing else of Mergiraf is kept in this repository.

@@ -97,6 +97,65 @@ impl Checker<'_> {
         let provider = self.providers.iter().any(|path| path == words);
         let mut note = |what: String| findings.push(format!("`{def}`: {what}"));
 
+        // Flags: what usage accepts here, less the hidden, the builtin and the output
+        // selectors, which the wrapper passes itself: a `select`, and the flags an output's
+        // `nusage-args` name.
+        let outputs = usage::effective_outputs_ref(self.spec, chain.iter().copied());
+        let path = CommandPath(words.to_vec());
+        let named: Vec<String> = outputs
+            .iter()
+            .filter_map(|output| self.assembled.output_args(&path, &output.name))
+            .flatten()
+            .filter_map(|word| nusage_spec::flag_word(word))
+            .map(str::to_string)
+            .collect();
+        let selectors: Vec<String> = outputs
+            .iter()
+            .filter_map(|output| output.select.clone())
+            .chain(usage::effective_select_ref(self.spec, chain))
+            .map(|select| select.trim_start_matches('-').to_string())
+            .collect();
+        let selects = |flag: &SpecFlag| {
+            selectors.contains(&flag.name)
+                || named.iter().any(|name| {
+                    flag.long.contains(name)
+                        || (name.chars().count() == 1
+                            && flag.short.contains(&name.chars().next().unwrap()))
+                })
+        };
+        let mut expected_flags: Vec<(String, Option<char>, bool, bool)> = Vec::new();
+        let mut taken_vars: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let available = if provider {
+            Vec::new()
+        } else {
+            usage::available_flags(chain)
+        };
+        for flag in available {
+            if flag.hide || flag.builtin || selects(&flag) {
+                continue;
+            }
+            taken_vars.insert(identifier(&flag.name).var);
+            let long = self.flag_long(&flag);
+            let completer = flag
+                .arg
+                .as_ref()
+                .is_some_and(|arg| self.completes(cmd, arg));
+            expected_flags.push((
+                long,
+                flag.short.first().copied(),
+                flag.arg.is_some() || flag.count,
+                completer,
+            ));
+            if let Some(negate) = &flag.negate {
+                expected_flags.push((
+                    negate.trim_start_matches('-').to_string(),
+                    None,
+                    false,
+                    false,
+                ));
+            }
+        }
+
         // Positionals: the command's or its clause's, a clause's one positional repeating.
         let repeats = cmd
             .clause
@@ -112,7 +171,7 @@ impl Checker<'_> {
                 .map(|arg| (arg, true)),
         ) {
             let expected = Expected {
-                name: identifier(&arg.name).var,
+                name: nusage_model::disambiguate_var(&identifier(&arg.name).var, &mut taken_vars),
                 completer: self.completes(cmd, arg),
             };
             if arg.var || (in_clause && repeats) {
@@ -172,63 +231,6 @@ impl Checker<'_> {
                 "rest parameter `{}` is not in the spec",
                 found.name
             )),
-        }
-
-        // Flags: what usage accepts here, less the hidden, the builtin and the output
-        // selectors, which the wrapper passes itself: a `select`, and the flags an output's
-        // `nusage-args` name.
-        let outputs = usage::effective_outputs_ref(self.spec, chain.iter().copied());
-        let path = CommandPath(words.to_vec());
-        let named: Vec<String> = outputs
-            .iter()
-            .filter_map(|output| self.assembled.output_args(&path, &output.name))
-            .flatten()
-            .filter_map(|word| nusage_spec::flag_word(word))
-            .map(str::to_string)
-            .collect();
-        let selectors: Vec<String> = outputs
-            .iter()
-            .filter_map(|output| output.select.clone())
-            .chain(usage::effective_select_ref(self.spec, chain))
-            .map(|select| select.trim_start_matches('-').to_string())
-            .collect();
-        let selects = |flag: &SpecFlag| {
-            selectors.contains(&flag.name)
-                || named.iter().any(|name| {
-                    flag.long.contains(name)
-                        || (name.chars().count() == 1
-                            && flag.short.contains(&name.chars().next().unwrap()))
-                })
-        };
-        let mut expected_flags: Vec<(String, Option<char>, bool, bool)> = Vec::new();
-        let available = if provider {
-            Vec::new()
-        } else {
-            usage::available_flags(chain)
-        };
-        for flag in available {
-            if flag.hide || flag.builtin || selects(&flag) {
-                continue;
-            }
-            let long = self.flag_long(&flag);
-            let completer = flag
-                .arg
-                .as_ref()
-                .is_some_and(|arg| self.completes(cmd, arg));
-            expected_flags.push((
-                long,
-                flag.short.first().copied(),
-                flag.arg.is_some() || flag.count,
-                completer,
-            ));
-            if let Some(negate) = &flag.negate {
-                expected_flags.push((
-                    negate.trim_start_matches('-').to_string(),
-                    None,
-                    false,
-                    false,
-                ));
-            }
         }
         for (long, short, takes_value, completer) in &expected_flags {
             let Some(found) = decl.flags.iter().find(|flag| &flag.long == long) else {

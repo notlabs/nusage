@@ -36,8 +36,6 @@ cache = { enabled = true, env = [
 [tools]
 # Bootstrap `nus` before `//:build` places this checkout's own binary first on PATH.
 "github:notlabs/nusage" = "0.1.2-dev.249"
-# Infrastructure uses the committed catalog modules with these binaries.
-# The mise package records no tool version; min_version above gates CLI support.
 gh = "2.103.3"
 docker-compose = "5.6.1"
 # usage's source, for its argv corpus, which the tests pose to the interpreter's parser.
@@ -132,7 +130,6 @@ sources = [
   "!.git/**",
   "!.jj/**",
   "!.rumdl_cache/**",
-  "!catalog/dist/**",
 ]
 outputs = []
 

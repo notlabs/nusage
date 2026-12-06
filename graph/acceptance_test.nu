@@ -15,9 +15,7 @@ def isolated [label: string, change: closure, verify: closure, --refuses] {
     let outcome = try {
         do {
             cd $repository
-            # Full sparsity skips JJ's initial sparse-pattern mutation. The ignored
-            # source workspace stays untouched; checkout happens only below.
-            checked jj --ignore-working-copy workspace add --no-colocate --sparse-patterns full --name $name --revision @ $workspace | ignore
+            checked jj workspace add --no-colocate --sparse-patterns full --name $name --revision @ $workspace | ignore
         }
         let row = with-env {
             MISE_TRUSTED_CONFIG_PATHS: $workspace
@@ -32,7 +30,6 @@ def isolated [label: string, change: closure, verify: closure, --refuses] {
         } {
             cd $workspace
             hide-env --ignore-errors MBX_TARGET_ROOT NUSAGE_GRAPH_ACTIVE MISE_TASK_NAME MISE_TASK_DIR MISE_CONFIG_ROOT MISE_PROJECT_ROOT GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG GIT_CONFIG_COUNT
-            checked jj workspace update-stale | ignore
             assert not ('.git' | path exists) 'The JJ workspace must not inherit Git metadata'
             checked git init --quiet | ignore
             assert equal ((checked git rev-parse --show-toplevel) | str trim | path expand) $workspace
@@ -111,10 +108,10 @@ def "spec edits select downstream crates and tool consumers" [] {
 }
 
 @test
-def "openapi edits select only its crate among cargo and catalog projects" [] {
+def "openapi edits select only its crate among cargo projects" [] {
     isolated openapi {|_| append-file crates/openapi-usage/src/main.rs "\n// acceptance\n" } {|result, graph|
         contains $result ['cargo:openapi-usage']
-        excludes $result ($graph | where {|p| (($p.id | str starts-with 'cargo:') and $p.id != 'cargo:openapi-usage') or ($p.id | str starts-with 'catalog:') } | get id)
+        excludes $result ($graph | where {|p| ($p.id | str starts-with 'cargo:') and $p.id != 'cargo:openapi-usage' } | get id)
     }
 }
 
@@ -127,24 +124,6 @@ def "fixture edits schedule only the nusage test and verification" [] {
         let fixture = $tasks | where {|task| $task.name in $scheduled } | get depends | flatten | sort
         assert equal $fixture ['//crates/nusage:test' '//crates/nusage:verify-fixtures']
         {scheduled: $fixture}
-    }
-}
-
-@test
-def "gh exporter manifest and source select its Go project and package" [] {
-    for file in [go.mod main.go] {
-        isolated $"gh-($file)" {|_| append-file ($'catalog/packages/gh/spec/($file)') "\n// acceptance\n" } {|result, graph|
-            let go = $graph | where root == 'catalog/packages/gh/spec' | get id.0
-            contains $result [$go 'catalog:gh']
-            excludes $result (['catalog:jj' 'catalog:mise'] ++ ($graph | where id =~ '^cargo:' | get id))
-        }
-    }
-}
-
-@test
-def "jj package edits select only that package" [] {
-    isolated jj {|_| append-file catalog/packages/jj/jj.usage.kdl "\n// acceptance\n" } {|result, _|
-        assert equal (selected $result) ['catalog:jj']
     }
 }
 

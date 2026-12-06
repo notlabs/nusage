@@ -2,7 +2,7 @@ name: Set up mise and the project graph
 description: Link the local graph plugin before loading the project environment
 inputs:
   version:
-    description: Mise version matching the catalog baseline
+    description: Mise version to install
     default: 2026.11.4
 runs:
   using: composite

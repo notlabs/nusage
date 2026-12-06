@@ -21,8 +21,8 @@ def main [root: path = ".", --discovery: path] {
             ($p.GoFiles? | default []) ++ ($p.TestGoFiles? | default []) ++ ($p.XTestGoFiles? | default []) | each {|file| input ($p.Dir | path join $file) }
         } | flatten) ++ [(input ($project.root | path join go.mod)) (input ($project.root | path join go.sum))]
     } | flatten
-    $records ++ [
-        (input 'go.work')
+    let go_work = if ($root | path join 'go.work' | path exists) { [(input 'go.work')] } else { [] }
+    $records ++ $go_work ++ [
         (input ($here | path join package.gotmpl))
         (input ($here | path join provider.nu))
         (input ($here | path join ../common.nu | path expand --no-symlink))

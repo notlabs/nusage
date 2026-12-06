@@ -1,49 +1,27 @@
 #!/usr/bin/env nus
-#USAGE arg "<project>" help="A project whose mise config names notlabs/nusage tools"
-#MISE description="Install this checkout's builds into mise as the nusage versions a project names"
-#MISE depends=["//catalog:pack"]
-# For each tool of this repository the project's config names, `mise link` installs this
-# checkout's build under the version the project asks for: `github:notlabs/nusage` is the
-# built `nus`, and `packslip:github.com/notlabs/nusage/catalog/<tool>` the package
-# `//catalog:pack` wrote. The project's files stay as they will be once the releases exist;
-# only this machine's mise holds the links, and `mise install` treats them as installed. A
-# link goes when its version is uninstalled (`mise uninstall <tool>@<version>`); the release
-# then installs in its place. The binaries point directly to target/install; catalog archives are extracted under catalog/dist/links.
-
+#USAGE arg "<project>" help="A project whose mise config names github:notlabs/nusage"
+#MISE description="Install this checkout's build into mise as the nusage version a project names"
+#MISE depends=["//:build"]
+# For `github:notlabs/nusage` in the project's config, `mise link` installs this checkout's
+# built `nus` under the version the project asks for. The project's files stay as they will be
+# once the release exists; only this machine's mise holds the link, and `mise install` treats it
+# as installed. A link goes when its version is uninstalled (`mise uninstall <tool>@<version>`).
 
 let root = $env.MISE_PROJECT_ROOT? | default $env.PWD
 let project = $usage.args.project | path expand
-let links = $root | path join catalog dist links
-
-const PREFIX = "packslip:github.com/notlabs/nusage/catalog/"
 
 let wanted = do {
     cd $project
-    mise ls --current
+    mise ls --current --json | from json
 } | transpose tool installs | each {|row|
     {tool: $row.tool, version: ($row.installs | get requested_version | compact | first)}
-} | where {|row| $row.tool == "github:notlabs/nusage" or ($row.tool | str starts-with $PREFIX) }
+} | where {|row| $row.tool == "github:notlabs/nusage" }
 if ($wanted | is-empty) {
-    error make --unspanned {msg: $"($project) names no notlabs/nusage tool in its mise config"}
+    error make --unspanned {msg: $"($project) names no github:notlabs/nusage tool in its mise config"}
 }
 
-let packed = open ($root | path join catalog dist packages packages.json)
-
 let linked = $wanted | each {|row|
-    let dir = if $row.tool == "github:notlabs/nusage" {
-        $root | path join target install
-    } else {
-        let dir = $links | path join ($row.tool | str replace --all --regex '[^A-Za-z0-9.-]+' '-') $row.version
-        rm --recursive --force $dir
-        mkdir $dir
-        let name = $row.tool | str replace $PREFIX ""
-        let package = $packed | where name == $name
-        if ($package | is-empty) {
-            error make --unspanned {msg: $"($row.tool): no catalog entry `($name)` with a version to pack"}
-        }
-        ^tar --extract --gzip --file ($root | path join catalog $package.0.archive) --directory $dir
-        $dir
-    }
+    let dir = $root | path join target install
     mise link --force $"($row.tool)@($row.version)" $dir
     $"($row.tool)@($row.version)"
 }

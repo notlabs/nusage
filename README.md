@@ -4,7 +4,6 @@ Typed Nushell commands from usage-annotated scripts, and typed wrappers from the
 The command is `nus`, and so is the shebang, `#!/usr/bin/env nus`. Early development.
 
 - `crates/`: `nus` and its crates; `nus --help` for the CLI, and each crate's documentation, `cargo doc --workspace --no-deps`, for what it is.
-- `catalog/`: a generated module package per tool under `catalog/packages/`, each released as `packslip:github.com/notlabs/nusage/catalog/<tool>`.
 - `mergiraf/`: Mergiraf, the structural merge tool `jj resolve` runs here, built with patches that teach it Nushell.
 
 ## Scripts
@@ -50,9 +49,8 @@ A shell that starts with mise's environment already set has it taken out first; 
 
 ## Development
 
-Infrastructure entrypoints use explicit relative imports of the committed catalog modules.
 The root includes `share/nusage.toml` for tool pins and the `nu` wrapper.
-Libraries and Nutest suites use relative imports because Nushell parses them without a script prelude; no catalog bootstrap release or `NU_LIB_DIRS` is needed.
+External CLI specs and overlays live colocated inside their owning `bri` slices rather than in a central catalog.
 The built `target/install/bin/nus` is on the development PATH; `//:build` refreshes it.
 
 After linking the plugin, `mise tasks ls --all` refuses once while writing the graph; run it again.
@@ -64,7 +62,6 @@ The user-facing `share/nusage.toml` still installs the released tool.
 Run tasks normally:
 
 ```sh
-mise run '//catalog/...:check'
 mise run //crates/nusage-spec:check
 ```
 
@@ -85,7 +82,6 @@ Infrastructure tests are co-located `*_test.nu` suites run by Nutest; each confi
 
 ```sh
 mise run //:test
-mise run //catalog:test
 ```
 
 `//graph:test`, included in the root check, tests the affected-selection matrix in isolated JJ workspaces with independent Git baselines.

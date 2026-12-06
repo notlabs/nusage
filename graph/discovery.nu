@@ -17,10 +17,9 @@ export def discover [root: string, tasks: list<any>] {
     } | flatten | uniq-by root file | sort-by root file
     let declared_ids = $configs | each {|c| $c.data.monorepo?.projects? | default {} | columns } | flatten | uniq
     let declared = $graph | where {|p| $p.id in $declared_ids and $p.id not-in ($native | get id) } | select id root
-    let registered = $configs | where {|c| $c.data._?.nusage?.project? != null or $c.data._?.nusage?.catalog? != null } | each {|c|
-        let kind = if $c.data._.nusage.catalog? != null { "catalog" } else { "nu" }
+    let registered = $configs | where {|c| $c.data._?.nusage?.project? != null } | each {|c|
         let name = if $c.root == "." { "root" } else { $c.root | path basename }
-        {id: $"($kind):($name)", root: $c.root}
+        {id: $"nu:($name)", root: $c.root}
     } | uniq | where {|c| not ($native ++ $declared | any {|p| $p.root == $c.root }) }
     let projects = $native ++ $declared ++ $registered
     let duplicates = $projects | group-by id | values | where {|group| ($group | length) > 1 }

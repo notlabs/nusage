@@ -14,7 +14,7 @@ patterns = ["glob:'**/*.rs'"]
 [fix.tools.nufmt]
 command = ["nufmt", "--stdin"]
 patterns = [
-  "glob:'**/*.nu' ~ glob:'**/expected/*.nu' ~ glob:'catalog/lib/*/mod.nu'",
+  "glob:'**/*.nu' ~ glob:'**/expected/*.nu'",
 ]
 
 [fix.tools.taplo]
@@ -37,6 +37,6 @@ patterns = ["glob:'**/*.md'", "glob:'**/*.rs'"]
 
 # Conflicts: `jj resolve` runs the Mergiraf `mergiraf/` builds, by jj's own configuration of
 # the tool. What it cannot merge keeps its markers, for `jj resolve --tool :builtin` or an
-# editor; a generated module under catalog/lib is regenerated, not merged.
+# editor; generated modules are regenerated rather than merged.
 [ui]
 merge-editor = "mergiraf"

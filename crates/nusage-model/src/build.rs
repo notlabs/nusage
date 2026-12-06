@@ -110,7 +110,7 @@ impl Context<'_> {
             .clause
             .as_ref()
             .is_some_and(|clause| clause.args.len() == 1);
-        let positionals = cmd
+        let mut positionals = cmd
             .args
             .iter()
             .map(|arg| (arg, false))
@@ -232,6 +232,8 @@ impl Context<'_> {
                 (output, structured, flags)
             }
         };
+
+        disambiguate_positionals(&mut positionals, &flags);
 
         if is_provider {
             if !positionals.is_empty() || !cmd.flags.is_empty() {
@@ -599,6 +601,31 @@ fn variable(key: &str) -> String {
         format!("{key}_")
     } else {
         key.to_string()
+    }
+}
+
+/// Disambiguate a positional variable name against names already claimed by flags or earlier positionals.
+/// Nushell 0.117+ rejects a `def` whose positional parameter shares a name with a `--flag`.
+pub fn disambiguate_var(var: &str, taken: &mut std::collections::HashSet<String>) -> String {
+    if taken.insert(var.to_string()) {
+        return var.to_string();
+    }
+    let base = var.trim_end_matches('_');
+    let mut candidate = format!("{base}_arg");
+    let mut idx = 2usize;
+    while nusage_nu::reserved_variable(&candidate) || !taken.insert(candidate.clone()) {
+        candidate = format!("{base}_arg_{idx}");
+        idx += 1;
+    }
+    candidate
+}
+
+/// Disambiguate positional variable names that collide with a flag or earlier positional on the same command.
+fn disambiguate_positionals(positionals: &mut [Param], flags: &[Param]) {
+    let mut taken: std::collections::HashSet<String> =
+        flags.iter().map(|flag| flag.var.clone()).collect();
+    for pos in positionals.iter_mut() {
+        pos.var = disambiguate_var(&pos.var, &mut taken);
     }
 }
 
@@ -1197,6 +1224,32 @@ mod tests {
         assert_eq!(snake("a.b/c"), "a_b_c");
         assert_eq!(snake("1st"), "_1st");
         assert_eq!(snake("--x"), "x");
+    }
+
+    #[test]
+    fn positional_colliding_with_flag_is_disambiguated() {
+        let spec = r#"
+name "demo"
+bin "demo"
+flag "-E --env <ENV>" global=#true
+cmd "edit" {
+    flag "--tag <TAG>"
+    arg "<tag>"
+    arg "<env>"
+}
+"#;
+        let assembled = nusage_spec::assemble_text("demo", spec).unwrap();
+        let tree = model(&assembled).unwrap();
+        let edit = tree
+            .commands
+            .iter()
+            .find(|c| c.path.words() == ["edit"])
+            .unwrap();
+        let pos_vars: Vec<&str> = edit.positionals.iter().map(|p| p.var.as_str()).collect();
+        let flag_vars: Vec<&str> = edit.flags.iter().map(|f| f.var.as_str()).collect();
+        assert_eq!(pos_vars, vec!["tag_arg", "env_arg"]);
+        assert!(flag_vars.contains(&"tag"));
+        assert!(flag_vars.contains(&"env_"));
     }
 
     #[test]

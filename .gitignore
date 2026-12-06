@@ -5,8 +5,6 @@ target
 /.rumdl_cache/
 /mise.local.toml
 /.mise.local.toml
-/catalog/dist/
 
-/go.work.sum
 /.mise/conf.d/_projects.toml
 /crates/*/.mise/conf.d/_cargo.toml
