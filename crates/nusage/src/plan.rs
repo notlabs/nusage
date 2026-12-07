@@ -64,6 +64,7 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
     // Build effect catalog: built-in defaults -> workspace `.usage.kdl` specs -> explicit `--spec`.
     let mut catalog = EffectCatalog::with_defaults();
     let mut declared_tools: Vec<String> = Vec::new();
+    let mut tool_specs: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut nu_lib_dirs: Vec<PathBuf> = Vec::new();
     let mut vars: BTreeMap<String, JVal> = BTreeMap::new();
     let mut workspace_root = options.workspace_root.clone();
@@ -76,16 +77,44 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
             catalog.load_spec_file(spec_path);
         }
         declared_tools.extend(ws.tools.iter().cloned());
+        tool_specs.extend(ws.tool_specs.clone());
         nu_lib_dirs.extend(ws.nu_lib_dirs.iter().cloned());
+        for (k, v) in &ws.env {
+            vars.insert(k.clone(), JVal::String(v.clone()));
+        }
         for (k, v) in &ws.vars {
             vars.insert(k.clone(), JVal::String(v.clone()));
+        }
+    }
+    // Overlay exact installed versions from `NUS_TOOLS` (NUON record `{tool: "ver"}`) when present.
+    if let Ok(raw_tools) = std::env::var(crate::modules::TOOLS)
+        && let Ok(val) = nuon::from_nuon(&raw_tools, None)
+        && let Ok(rec) = val.as_record()
+    {
+        for (k, v) in rec.iter() {
+            if let Ok(ver) = v.as_str() {
+                for bin in nusage_spec::mise::normalize_mise_tool(k) {
+                    let spec_key = tool_specs
+                        .get(&bin)
+                        .map(|(sk, _)| sk.clone())
+                        .unwrap_or_else(|| k.clone());
+                    tool_specs.insert(bin, (spec_key, ver.to_string()));
+                }
+            }
         }
     }
     for spec_path in &options.specs {
         catalog.load_spec_file(spec_path);
     }
     for tool in &options.tools {
-        if !declared_tools.contains(tool) {
+        if let Some((key, ver)) = tool.split_once('=') {
+            for bin in nusage_spec::mise::normalize_mise_tool(key) {
+                if !declared_tools.contains(&bin) {
+                    declared_tools.push(bin.clone());
+                }
+                tool_specs.insert(bin, (key.to_string(), ver.to_string()));
+            }
+        } else if !declared_tools.contains(tool) {
             declared_tools.push(tool.clone());
         }
     }
@@ -118,6 +147,7 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
         args,
         vars,
         declared_tools,
+        tool_specs,
         nu_lib_dirs,
         workspace_root,
         catalog,

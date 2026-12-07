@@ -31,6 +31,8 @@ pub struct PlanInput {
     pub vars: BTreeMap<String, serde_json::Value>,
     /// Declared tools from workspace `mise` configuration.
     pub declared_tools: Vec<String>,
+    /// Mapping from normalized binary name (e.g. `jj`, `nus`, `mergiraf`) to `(mise_tool_key, version)`.
+    pub tool_specs: BTreeMap<String, (String, String)>,
     /// Additional `NU_LIB_DIRS` for native `nu_parser` `use` module resolution.
     pub nu_lib_dirs: Vec<PathBuf>,
     /// Workspace root path (for workspace-containment FS checks).
@@ -143,6 +145,8 @@ pub struct PartialEval {
     pub concrete_reads: Vec<String>,
     pub concrete_writes: Vec<String>,
     pub concrete_mise_tasks: Vec<String>,
+    pub concrete_tools: BTreeMap<String, String>,
+    pub concrete_env: BTreeMap<String, serde_json::Value>,
     pub residual_script: String,
     pub residual_parses: bool,
 }
@@ -173,6 +177,8 @@ pub(crate) struct MiseHeader {
     pub tags: Vec<String>,
     pub sources: Vec<String>,
     pub outputs: Vec<String>,
+    pub tools: BTreeMap<String, String>,
+    pub env: BTreeMap<String, String>,
 }
 
 /// Parsed program state held over a single `EngineState` / `StateWorkingSet`.
@@ -276,6 +282,30 @@ pub(crate) fn parse_mise_header(source: &str) -> MiseHeader {
                         .filter_map(|v| v.as_str().map(str::to_string)),
                 );
             }
+            if let Some(tbl) = val.get("tools").and_then(|v| v.as_table()) {
+                for (k, v) in tbl {
+                    if let Some(ver) = v.as_str() {
+                        header.tools.insert(k.clone(), ver.to_string());
+                    } else if let Some(ver) = v
+                        .as_table()
+                        .and_then(|t| t.get("version"))
+                        .and_then(|s| s.as_str())
+                    {
+                        header.tools.insert(k.clone(), ver.to_string());
+                    }
+                }
+            }
+            if let Some(tbl) = val.get("env").and_then(|v| v.as_table()) {
+                for (k, v) in tbl {
+                    if let Some(s) = v.as_str() {
+                        header.env.insert(k.clone(), s.to_string());
+                    } else if let Some(b) = v.as_bool() {
+                        header.env.insert(k.clone(), b.to_string());
+                    } else if let Some(n) = v.as_integer() {
+                        header.env.insert(k.clone(), n.to_string());
+                    }
+                }
+            }
         }
     }
     header
@@ -372,6 +402,7 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
         &input.catalog,
         &input.args,
         &input.vars,
+        &input.tool_specs,
         &workspace_root,
     );
     diagnostics.extend(peval_diags);

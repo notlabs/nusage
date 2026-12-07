@@ -70,8 +70,12 @@ if $usage.flags.live {
     );
     assert_eq!(report_offline.partial_eval.concrete_writes, vec!["merged.kdl"]);
     assert_eq!(
+        report_offline.partial_eval.concrete_tools,
+        std::collections::BTreeMap::from([("mergiraf".into(), "0.16.0".into())])
+    );
+    assert_eq!(
         report_offline.partial_eval.residual_script,
-        "mergiraf merge a.kdl b.kdl c.kdl -o merged.kdl"
+        "#MISE tools={mergiraf=\"0.16.0\"}\n#MISE sources=[\"a.kdl\", \"b.kdl\", \"c.kdl\"]\n#MISE outputs=[\"merged.kdl\"]\nmergiraf merge a.kdl b.kdl c.kdl -o merged.kdl"
     );
     assert!(report_offline.partial_eval.residual_parses);
 
@@ -89,8 +93,12 @@ if $usage.flags.live {
     assert!(!report_live.partial_eval.cacheable);
     assert_eq!(report_live.partial_eval.concrete_writes, vec!["snap.edn"]);
     assert_eq!(
+        report_live.partial_eval.concrete_tools,
+        std::collections::BTreeMap::from([("demo".into(), "1.0.0".into())])
+    );
+    assert_eq!(
         report_live.partial_eval.residual_script,
-        "demo export --file snap.edn"
+        "#MISE tools={demo=\"1.0.0\"}\n#MISE outputs=[\"snap.edn\"]\ndemo export --file snap.edn"
     );
     assert!(report_live.partial_eval.residual_parses);
 

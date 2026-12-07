@@ -138,6 +138,8 @@
         "concrete_reads",
         "concrete_writes",
         "concrete_mise_tasks",
+        "concrete_tools",
+        "concrete_env",
         "residual_script",
         "residual_parses"
       ],
@@ -171,6 +173,11 @@
         "concrete_reads": { "type": "array", "items": { "type": "string" } },
         "concrete_writes": { "type": "array", "items": { "type": "string" } },
         "concrete_mise_tasks": { "type": "array", "items": { "type": "string" } },
+        "concrete_tools": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "concrete_env": { "type": "object" },
         "residual_script": { "type": "string" },
         "residual_parses": { "type": "boolean" }
       }

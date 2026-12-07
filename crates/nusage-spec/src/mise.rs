@@ -55,6 +55,10 @@ pub struct MiseWorkspace {
     pub task_dirs: Vec<PathBuf>,
     /// Normalized binary names declared in workspace `[tools]` tables.
     pub tools: Vec<String>,
+    /// Mapping from normalized binary name (e.g. `jj`, `nus`, `mergiraf`) to `(mise_tool_key, version)`.
+    pub tool_specs: BTreeMap<String, (String, String)>,
+    /// Static `[env]` entries declared across workspace mise configs (non-template values).
+    pub env: BTreeMap<String, String>,
     /// Template `[vars]` declared across workspace mise configs.
     pub vars: BTreeMap<String, String>,
     /// Discovered Nushell module library directories (`NU_LIB_DIRS` + `.config/nu/lib`).
@@ -81,6 +85,8 @@ impl MiseWorkspace {
         let mut tasks = BTreeMap::new();
         let mut extra_task_dirs = Vec::new();
         let mut tools: Vec<String> = vec!["mise".into(), "nu".into()];
+        let mut tool_specs: BTreeMap<String, (String, String)> = BTreeMap::new();
+        let mut env: BTreeMap<String, String> = BTreeMap::new();
         let mut vars = BTreeMap::new();
         let mut nu_lib_dirs: Vec<PathBuf> = Vec::new();
 
@@ -132,10 +138,14 @@ impl MiseWorkspace {
             }
 
             if let Some(table) = val.get("tools").and_then(|v| v.as_table()) {
-                for key in table.keys() {
+                for (key, spec_val) in table {
+                    let version = extract_tool_version(spec_val);
                     for bin in normalize_mise_tool(key) {
                         if !tools.contains(&bin) {
-                            tools.push(bin);
+                            tools.push(bin.clone());
+                        }
+                        if let Some(ref ver) = version {
+                            tool_specs.insert(bin, (key.clone(), ver.clone()));
                         }
                     }
                 }
@@ -153,16 +163,28 @@ impl MiseWorkspace {
                 }
             }
 
-            if let Some(env_table) = val.get("env").and_then(|v| v.as_table())
-                && let Some(raw_dirs) = env_table.get("NU_LIB_DIRS").and_then(|v| v.as_str())
-            {
-                let expanded = expand_config_root(raw_dirs, root);
-                for part in expanded.split([':', ';']) {
-                    let trimmed = part.trim();
-                    if !trimmed.is_empty() && !trimmed.contains("{{") {
-                        let p = resolve_rel(root, trimmed);
-                        if !nu_lib_dirs.contains(&p) {
-                            nu_lib_dirs.push(p);
+            if let Some(env_table) = val.get("env").and_then(|v| v.as_table()) {
+                for (k, v) in env_table {
+                    if let Some(raw_val) = v.as_str() {
+                        let expanded = expand_config_root(raw_val, root);
+                        if !expanded.contains("{{") {
+                            env.insert(k.clone(), expanded);
+                        }
+                    } else if let Some(b) = v.as_bool() {
+                        env.insert(k.clone(), b.to_string());
+                    } else if let Some(n) = v.as_integer() {
+                        env.insert(k.clone(), n.to_string());
+                    }
+                }
+                if let Some(raw_dirs) = env_table.get("NU_LIB_DIRS").and_then(|v| v.as_str()) {
+                    let expanded = expand_config_root(raw_dirs, root);
+                    for part in expanded.split([':', ';']) {
+                        let trimmed = part.trim();
+                        if !trimmed.is_empty() && !trimmed.contains("{{") {
+                            let p = resolve_rel(root, trimmed);
+                            if !nu_lib_dirs.contains(&p) {
+                                nu_lib_dirs.push(p);
+                            }
                         }
                     }
                 }
@@ -221,6 +243,8 @@ impl MiseWorkspace {
             tasks,
             task_dirs,
             tools,
+            tool_specs,
+            env,
             vars,
             nu_lib_dirs,
             usage_specs,
@@ -342,6 +366,26 @@ fn string_list(val: Option<&toml::Value>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn extract_tool_version(val: &toml::Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        return Some(s.to_string());
+    }
+    if let Some(tbl) = val.as_table() {
+        return tbl
+            .get("version")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+    }
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            if let Some(ver) = extract_tool_version(item) {
+                return Some(ver);
+            }
+        }
+    }
+    None
 }
 
 /// Normalize a mise `[tools]` key (e.g. `github:notlabs/nusage`, `npm:rulesync`, `jujutsu`)

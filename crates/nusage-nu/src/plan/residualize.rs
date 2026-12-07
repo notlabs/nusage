@@ -84,6 +84,7 @@ struct PevalState {
     reads: BTreeSet<String>,
     writes: BTreeSet<String>,
     mise_tasks: BTreeSet<String>,
+    env_reads: BTreeMap<String, JVal>,
     pruned_branches: usize,
     folded_const_calls: usize,
     statements: Vec<String>,
@@ -106,6 +107,7 @@ pub(crate) fn partial_eval(
     catalog: &EffectCatalog,
     args: &serde_json::Map<String, JVal>,
     vars: &BTreeMap<String, JVal>,
+    tool_specs: &BTreeMap<String, (String, String)>,
     workspace_root: &str,
 ) -> (PartialEval, Vec<PlanDiagnostic>) {
     let mut scope = EnvScope::default();
@@ -161,7 +163,48 @@ pub(crate) fn partial_eval(
             .iter()
             .map(|c| (c.kind, c.authority.as_str())),
     );
-    let residual_script = state.statements.join("\n");
+
+    // Collect exact tools pinned on the residual: explicit `#MISE tools` plus every tool
+    // actually called in the live residual whose version is known in `tool_specs`.
+    let mut concrete_tools: BTreeMap<String, String> = prog.mise_header.tools.clone();
+    for call in &state.calls {
+        if let Some(head) = call.command.split_whitespace().next() {
+            let bin = head.trim_start_matches('^');
+            if let Some((spec_key, version)) = tool_specs.get(bin) {
+                concrete_tools.insert(spec_key.clone(), version.clone());
+            }
+        }
+    }
+
+    // Collect concrete `$env` reads captured during live residual evaluation plus explicit `#MISE env`.
+    let mut concrete_env: BTreeMap<String, JVal> = prog
+        .mise_header
+        .env
+        .iter()
+        .map(|(k, v)| (k.clone(), JVal::String(v.clone())))
+        .collect();
+    for (k, v) in &state.env_reads {
+        concrete_env.insert(k.clone(), v.clone());
+    }
+
+    let mut all_reads = state.reads.clone();
+    for s in &prog.mise_header.sources {
+        all_reads.insert(s.clone());
+    }
+    let mut all_writes = state.writes.clone();
+    for o in &prog.mise_header.outputs {
+        all_writes.insert(o.clone());
+    }
+    let concrete_reads: Vec<String> = all_reads.into_iter().collect();
+    let concrete_writes: Vec<String> = all_writes.into_iter().collect();
+
+    let residual_script = assemble_residual_script(
+        &concrete_tools,
+        &concrete_env,
+        &concrete_reads,
+        &concrete_writes,
+        &state.statements,
+    );
     let residual_parses = verify_residual_parses(&residual_script, prog);
 
     let peval = PartialEval {
@@ -173,9 +216,11 @@ pub(crate) fn partial_eval(
         cacheable: cls.cacheable,
         auto_converge: cls.auto_converge,
         concrete_calls: state.calls,
-        concrete_reads: state.reads.into_iter().collect(),
-        concrete_writes: state.writes.into_iter().collect(),
+        concrete_reads,
+        concrete_writes,
         concrete_mise_tasks: state.mise_tasks.into_iter().collect(),
+        concrete_tools,
+        concrete_env,
         residual_script,
         residual_parses,
     };
@@ -528,6 +573,7 @@ fn eval_full_cell_path(
             PathMember::Int { .. } => return AbsVal::Unknown(Some(ctx.prog.span_text(expr.span))),
         };
         if let Some(val) = ctx.env_vars.get(key) {
+            state.env_reads.insert(key.to_string(), val.clone());
             return apply_cell_path(val, &fcp.tail[1..])
                 .map(AbsVal::Known)
                 .unwrap_or_else(|| AbsVal::Unknown(Some(ctx.prog.span_text(expr.span))));
@@ -1591,6 +1637,78 @@ fn format_ext_arg(arg: &str) -> String {
     }
 }
 
+fn format_toml_key(key: &str) -> String {
+    let bare = !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if bare {
+        key.to_string()
+    } else {
+        serde_json::to_string(key).unwrap_or_else(|_| format!("\"{key}\""))
+    }
+}
+
+fn format_toml_inline_table(entries: &BTreeMap<String, String>) -> String {
+    let pairs: Vec<String> = entries
+        .iter()
+        .map(|(k, v)| {
+            let val = serde_json::to_string(v).unwrap_or_else(|_| format!("\"{v}\""));
+            format!("{}={val}", format_toml_key(k))
+        })
+        .collect();
+    format!("{{{}}}", pairs.join(", "))
+}
+
+fn format_toml_string_array(items: &[String]) -> String {
+    let vals: Vec<String> = items
+        .iter()
+        .map(|s| serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\"")))
+        .collect();
+    format!("[{}]", vals.join(", "))
+}
+
+/// Assemble the canonical executable residual Nushell script, embedding `#MISE` provenance
+/// headers (`tools`, `env`, `sources`, `outputs`) directly above the residual statements so the
+/// executed artifact and cache invalidation key are one and the same.
+fn assemble_residual_script(
+    concrete_tools: &BTreeMap<String, String>,
+    concrete_env: &BTreeMap<String, JVal>,
+    concrete_reads: &[String],
+    concrete_writes: &[String],
+    statements: &[String],
+) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    if !concrete_tools.is_empty() {
+        lines.push(format!(
+            "#MISE tools={}",
+            format_toml_inline_table(concrete_tools)
+        ));
+    }
+    let env_strings: BTreeMap<String, String> = concrete_env
+        .iter()
+        .filter(|(_, v)| !v.is_null())
+        .map(|(k, v)| (k.clone(), jval_to_plain_string(v)))
+        .collect();
+    if !env_strings.is_empty() {
+        lines.push(format!("#MISE env={}", format_toml_inline_table(&env_strings)));
+    }
+    if !concrete_reads.is_empty() {
+        lines.push(format!(
+            "#MISE sources={}",
+            format_toml_string_array(concrete_reads)
+        ));
+    }
+    if !concrete_writes.is_empty() {
+        lines.push(format!(
+            "#MISE outputs={}",
+            format_toml_string_array(concrete_writes)
+        ));
+    }
+    lines.extend(statements.iter().cloned());
+    lines.join("\n")
+}
+
 /// Verify the emitted canonical residual script parses cleanly in `nu_parser`.
 fn verify_residual_parses(residual: &str, _prog: &ParsedProgram<'_>) -> bool {
     if residual.trim().is_empty() {
@@ -1630,12 +1748,17 @@ def main [--live, --mode: string = "graph"] {
         args.insert("live".into(), JVal::Bool(false));
         args.insert("mode".into(), JVal::String("graph".into()));
 
+        let mut tool_specs = BTreeMap::new();
+        tool_specs.insert("mergiraf".into(), ("mergiraf".into(), "0.16.0".into()));
+        tool_specs.insert("jj".into(), ("jujutsu".into(), "0.47.1".into()));
+
         let report = plan_script(&PlanInput {
             file: None,
             source: src.into(),
             args,
             vars: BTreeMap::new(),
             declared_tools: vec!["mergiraf".into(), "jj".into()],
+            tool_specs: tool_specs.clone(),
             nu_lib_dirs: Vec::new(),
             workspace_root: None,
             catalog: EffectCatalog::with_defaults(),
@@ -1656,9 +1779,15 @@ def main [--live, --mode: string = "graph"] {
             vec!["base.toml", "left.toml", "right.toml"]
         );
         assert_eq!(report.partial_eval.concrete_writes, vec!["merged.toml"]);
+        // Only `mergiraf` is called in this branch (`jj` was pruned), and no `$env` was read.
+        assert_eq!(
+            report.partial_eval.concrete_tools,
+            BTreeMap::from([("mergiraf".into(), "0.16.0".into())])
+        );
+        assert!(report.partial_eval.concrete_env.is_empty());
         assert_eq!(
             report.partial_eval.residual_script,
-            "mergiraf merge base.toml left.toml right.toml -o merged.toml"
+            "#MISE tools={mergiraf=\"0.16.0\"}\n#MISE sources=[\"base.toml\", \"left.toml\", \"right.toml\"]\n#MISE outputs=[\"merged.toml\"]\nmergiraf merge base.toml left.toml right.toml -o merged.toml"
         );
         assert!(
             report.partial_eval.residual_parses,
@@ -1666,7 +1795,7 @@ def main [--live, --mode: string = "graph"] {
             report.partial_eval.residual_script
         );
 
-        // Branch 2: --live=true, env ARCH_OUT="live.json" -> folds @const build-url, verdict=observe!
+        // Branch 2: --live=true, env ARCH_OUT="live.json" -> folds @const build-url, captures ARCH_OUT in #MISE env!
         let mut args2 = serde_json::Map::new();
         args2.insert("live".into(), JVal::Bool(true));
         let mut vars2 = BTreeMap::new();
@@ -1678,6 +1807,7 @@ def main [--live, --mode: string = "graph"] {
             args: args2,
             vars: vars2,
             declared_tools: vec!["mergiraf".into(), "jj".into()],
+            tool_specs,
             nu_lib_dirs: Vec::new(),
             workspace_root: None,
             catalog: EffectCatalog::with_defaults(),
@@ -1687,11 +1817,67 @@ def main [--live, --mode: string = "graph"] {
         assert_eq!(report2.partial_eval.cell_kind, "observation");
         assert!(!report2.partial_eval.cacheable);
         assert_eq!(report2.partial_eval.folded_const_calls, 1);
+        assert!(report2.partial_eval.concrete_tools.is_empty());
+        assert_eq!(
+            report2.partial_eval.concrete_env,
+            BTreeMap::from([("ARCH_OUT".into(), JVal::String("live.json".into()))])
+        );
         assert_eq!(
             report2.partial_eval.residual_script,
-            "http get \"https://api.example.com/v1/items\" | save --force \"live.json\""
+            "#MISE env={ARCH_OUT=\"live.json\"}\n#MISE outputs=[\"live.json\"]\nhttp get \"https://api.example.com/v1/items\" | save --force \"live.json\""
         );
         assert!(report2.partial_eval.residual_parses);
+    }
+
+    #[test]
+    fn residual_merges_explicit_mise_tools_and_env_with_inferred_calls() {
+        let src = r#"#!/usr/bin/env nus
+#MISE tools={jq="1.7.1"}
+#MISE env={TZ="UTC"}
+
+mergiraf merge a.toml b.toml c.toml -o ($env.OUT_PATH)
+"#;
+        let mut tool_specs = BTreeMap::new();
+        tool_specs.insert("mergiraf".into(), ("mergiraf".into(), "0.16.0".into()));
+        let mut vars = BTreeMap::new();
+        vars.insert("OUT_PATH".into(), JVal::String("out.toml".into()));
+        vars.insert("UNUSED_VAR".into(), JVal::String("ignored".into()));
+
+        let report = plan_script(&PlanInput {
+            file: None,
+            source: src.into(),
+            args: serde_json::Map::new(),
+            vars,
+            declared_tools: vec!["mergiraf".into(), "jq".into()],
+            tool_specs,
+            nu_lib_dirs: Vec::new(),
+            workspace_root: None,
+            catalog: EffectCatalog::with_defaults(),
+        });
+
+        assert_eq!(
+            report.partial_eval.concrete_tools,
+            BTreeMap::from([
+                ("jq".into(), "1.7.1".into()),
+                ("mergiraf".into(), "0.16.0".into()),
+            ])
+        );
+        assert_eq!(
+            report.partial_eval.concrete_env,
+            BTreeMap::from([
+                ("OUT_PATH".into(), JVal::String("out.toml".into())),
+                ("TZ".into(), JVal::String("UTC".into())),
+            ])
+        );
+        assert!(report.partial_eval.residual_script.contains("#MISE tools={jq=\"1.7.1\", mergiraf=\"0.16.0\"}"));
+        assert!(report.partial_eval.residual_script.contains("#MISE env={OUT_PATH=\"out.toml\", TZ=\"UTC\"}"));
+        assert!(report.partial_eval.residual_parses);
+
+        // Round-trip `#MISE` header parsing on the emitted residual itself.
+        let parsed = super::super::parse_mise_header(&report.partial_eval.residual_script);
+        assert_eq!(parsed.tools, report.partial_eval.concrete_tools);
+        assert_eq!(parsed.env.get("TZ").map(String::as_str), Some("UTC"));
+        assert_eq!(parsed.env.get("OUT_PATH").map(String::as_str), Some("out.toml"));
     }
 
     #[test]
@@ -1713,6 +1899,7 @@ def main [--items: list<string> = ["a.txt", "b.txt"]] {
             args: serde_json::Map::new(),
             vars: BTreeMap::new(),
             declared_tools: vec!["jj".into()],
+            tool_specs: BTreeMap::new(),
             nu_lib_dirs: Vec::new(),
             workspace_root: None,
             catalog: EffectCatalog::with_defaults(),
@@ -1750,6 +1937,7 @@ def main [] {
             args: serde_json::Map::new(),
             vars: BTreeMap::new(),
             declared_tools: vec!["jj".into()],
+            tool_specs: BTreeMap::new(),
             nu_lib_dirs: Vec::new(),
             workspace_root: None,
             catalog: EffectCatalog::with_defaults(),
