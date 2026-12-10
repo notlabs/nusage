@@ -116,10 +116,9 @@ impl Run for Validate {
         let lines = args.has_flag("lines");
         let cwd = std::path::PathBuf::from(cx.cwd()?);
         let schema_path = cwd.join(&schema.item);
-        let text = std::fs::read_to_string(&schema_path).map_err(|err| {
-            LabeledError::new(format!("{}: {err}", schema_path.display()))
-                .with_label("the schema", schema.span)
-        })?;
+        let (text, spec_lines) = crate::validate::resolve_schema(&schema_path)
+            .map_err(|err| LabeledError::new(err).with_label("the schema", schema.span))?;
+        let lines = lines || spec_lines;
         let schema_json: serde_json::Value = serde_json::from_str(&text).map_err(|err| {
             LabeledError::new(format!("{}: {err}", schema_path.display()))
                 .with_label("not JSON", schema.span)

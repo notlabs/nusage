@@ -78,9 +78,9 @@ pub struct Command {
     pub positionals: Vec<Param>,
     /// Flags: inherited globals outermost first, then the command's own, in declaration order.
     pub flags: Vec<Param>,
-    /// The output type: for a script, the annotation on its default `output`; for a binary, what its structured output decodes to, `string` for a text command.
+    /// The output type: for a script, the type derived from its default `output` schema or annotation; for a binary, what its structured output decodes to, `string` for a text command.
     pub output: Option<NuType>,
-    /// A binary command's structured output, which its wrapper selects and decodes; `None` for a script or a text command.
+    /// A command's structured output contract (schema, framing, selector, decoder, derived type); present for binaries/services with a structured output and for scripts declaring a schema-backed `output`.
     pub structured: Option<Structured>,
     /// usage `clause`: the name of the command's repeatable group of flags and positionals, whose members are the parameters marked [`Param::clause`].
     pub clause: Option<String>,

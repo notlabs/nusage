@@ -107,3 +107,105 @@ fn a_service_model_carries_the_requests() {
         "datetime"
     );
 }
+
+#[test]
+fn a_script_output_schema_derives_its_nu_type_and_structured_contract() {
+    let dir =
+        std::env::temp_dir().join(format!("nusage-model-script-schema-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let schema = r#"{
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "required": ["verdict", "score"],
+      "additionalProperties": false,
+      "properties": {
+        "verdict": {"enum": ["pass", "escalate", "fail"]},
+        "score": {"type": "number", "minimum": 0, "maximum": 1}
+      }
+    }"#;
+    std::fs::write(dir.join("report.schema.json"), schema).unwrap();
+    let default_script = dir.join("audit.nu");
+    std::fs::write(
+        &default_script,
+        r#"#!/usr/bin/env nus
+#USAGE output "json" framing="json" default=#true {
+#USAGE   schema file="report.schema.json"
+#USAGE }
+{verdict: "pass", score: 0.9} | to json --raw
+"#,
+    )
+    .unwrap();
+
+    let tree = model(&[default_script.to_str().unwrap()]);
+    let root = at(&tree, &["commands"]).into_list().unwrap().remove(0);
+    assert_eq!(
+        at(&root, &["output"]).coerce_string().unwrap(),
+        "record<verdict: string, score: float>"
+    );
+    assert!(
+        at(&root, &["structured", "schema"])
+            .coerce_string()
+            .unwrap()
+            .contains("\"escalate\"")
+    );
+
+    // Secondary selectable JSON output keeps --json flag and leaves default output untyped.
+    let selectable_script = dir.join("dual.nu");
+    std::fs::write(
+        &selectable_script,
+        r#"#!/usr/bin/env nus
+#USAGE flag "--json" help="Emit JSON report"
+#USAGE output "human" default=#true
+#USAGE output "json" framing="json" select="--json" {
+#USAGE   schema file="report.schema.json"
+#USAGE }
+"ok"
+"#,
+    )
+    .unwrap();
+
+    let dual = model(&[selectable_script.to_str().unwrap()]);
+    let dual_root = at(&dual, &["commands"]).into_list().unwrap().remove(0);
+    assert!(at(&dual_root, &["output"]).is_nothing());
+    let flags = at(&dual_root, &["flags"]).into_list().unwrap();
+    assert!(
+        flags
+            .iter()
+            .any(|f| at(f, &["usage_name"]).coerce_string().unwrap() == "json")
+    );
+    assert_eq!(
+        at(&dual_root, &["structured", "args"]).into_list().unwrap(),
+        vec![Value::test_string("--json")]
+    );
+    assert_eq!(
+        at(&dual_root, &["structured", "ty"])
+            .coerce_string()
+            .unwrap(),
+        "record<verdict: string, score: float>"
+    );
+
+    // Declaring both a type annotation and a schema on the same output is refused.
+    let conflict_script = dir.join("conflict.nu");
+    std::fs::write(
+        &conflict_script,
+        r#"#!/usr/bin/env nus
+#USAGE output ("record<verdict: string>")"json" framing="json" default=#true {
+#USAGE   schema file="report.schema.json"
+#USAGE }
+{}
+"#,
+    )
+    .unwrap();
+    let bad = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args(["model", conflict_script.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        stderr.contains("both a schema and a type annotation"),
+        "{stderr}"
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}

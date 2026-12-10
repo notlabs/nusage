@@ -131,7 +131,7 @@ impl Checker<'_> {
             usage::available_flags(chain)
         };
         for flag in available {
-            if flag.hide || flag.builtin || selects(&flag) {
+            if flag.hide || flag.builtin || (self.binary && selects(&flag)) {
                 continue;
             }
             taken_vars.insert(identifier(&flag.name).var);

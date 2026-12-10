@@ -196,9 +196,10 @@ impl Context<'_> {
         let outputs = usage::effective_outputs_ref(&self.assembled.spec, cmds.iter().copied());
         let (output, structured, flags) = match &execution {
             Execution::Script(_) => {
-                let output = default_output(&outputs)
-                    .and_then(|output| output_annotation(&chain, &output.name));
-                (output, None, flags)
+                let select = usage::effective_select_ref(&self.assembled.spec, &cmds);
+                let (output, structured) = script_output(&outputs, select.as_deref(), &chain)
+                    .map_err(|message| Diagnostic::new(&header.path, message))?;
+                (output, structured, flags)
             }
             _ => {
                 let select = usage::effective_select_ref(&self.assembled.spec, &cmds);
@@ -925,6 +926,111 @@ fn flag_named(flag: &Param, selector: &str) -> bool {
     let name = selector.trim_start_matches('-');
     flag.long.as_deref() == Some(name)
         || (name.chars().count() == 1 && flag.short == name.chars().next())
+}
+
+/// The output contract of a script: either derived from its default `output` schema/annotation,
+/// or carrying a secondary selectable schema-backed output (e.g. `select="--json"`) without
+/// altering the script's default return type or stripping its selector flags.
+fn script_output(
+    outputs: &[SpecOutput],
+    command_select: Option<&str>,
+    chain: &[Level<'_>],
+) -> Result<(Option<NuType>, Option<Structured>), String> {
+    let select_args = |output: &SpecOutput| -> Vec<String> {
+        if output.default {
+            Vec::new()
+        } else if let Some(switch) = &output.select {
+            vec![switch.clone()]
+        } else if let Some(flag) = command_select {
+            vec![flag.to_string(), output.name.clone()]
+        } else {
+            Vec::new()
+        }
+    };
+    if let Some(out) = default_output(outputs) {
+        let annotation = output_annotation(chain, &out.name);
+        if out.schema.is_some() {
+            let structured = schema_structured(out, Vec::new(), chain)?;
+            return Ok((structured.ty.clone(), Some(structured)));
+        }
+        let secondary = outputs
+            .iter()
+            .filter(|o| o.name != out.name && o.schema.is_some())
+            .find(|o| o.framing == usage::Framing::Json)
+            .or_else(|| {
+                outputs
+                    .iter()
+                    .find(|o| o.name != out.name && o.schema.is_some())
+            });
+        let structured = match secondary {
+            Some(other) => Some(schema_structured(other, select_args(other), chain)?),
+            None => None,
+        };
+        return Ok((annotation, structured));
+    }
+    let chosen = outputs
+        .iter()
+        .filter(|o| o.schema.is_some())
+        .find(|o| o.framing == usage::Framing::Json)
+        .or_else(|| outputs.iter().find(|o| o.schema.is_some()));
+    match chosen {
+        Some(out) => Ok((None, Some(schema_structured(out, select_args(out), chain)?))),
+        None => Ok((None, None)),
+    }
+}
+
+fn schema_structured(
+    output: &SpecOutput,
+    args: Vec<String>,
+    chain: &[Level<'_>],
+) -> Result<Structured, String> {
+    if output_annotation(chain, &output.name).is_some() {
+        return Err(format!(
+            "output `{}` has both a schema and a type annotation; declare one",
+            output.name
+        ));
+    }
+    let schema = output
+        .schema
+        .as_deref()
+        .expect("schema_structured requires output.schema");
+    let framing = match output.framing {
+        usage::Framing::Json => Framing::Json,
+        usage::Framing::Jsonl => Framing::Jsonl,
+        usage::Framing::Text => Framing::Text,
+    };
+    let decoder = match decoder_of(output, chain) {
+        Some(decoder) if !decoder.is_json() => {
+            return Err(format!(
+                "output `{}` has a schema, which describes JSON, but is not decoded by `from json`; annotate its Nushell type instead",
+                output.name
+            ));
+        }
+        Some(decoder) => decoder,
+        None => Decoder::From {
+            format: "json".to_string(),
+            objects: framing == Framing::Jsonl,
+        },
+    };
+    let shape = nushell_schema::shape(schema)
+        .map_err(|why| format!("the schema of output `{}`: {why}", output.name))?;
+    let ty = match framing {
+        Framing::Jsonl => match shape.ty.0.strip_prefix("record<") {
+            Some(rest) => NuType(format!("table<{rest}")),
+            None => NuType(format!("list<{}>", shape.ty.0)),
+        },
+        _ => shape.ty,
+    };
+    Ok(Structured {
+        name: output.name.clone(),
+        schema: Some(schema.to_string()),
+        args,
+        framing,
+        decoder,
+        ty: Some(ty),
+        fills: shape.fills,
+        conversions: shape.conversions,
+    })
 }
 
 /// The structured output a wrapper asks for, among those that have a decoder: the default output, else the first `json` output that is selectable, else the first selectable one; `None` for a text command.

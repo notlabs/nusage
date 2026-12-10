@@ -573,3 +573,129 @@ def main [usage] {
 
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn script_output_schema_validates_runtime_outputs_and_shim_generation() {
+    let schema = r#"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["verdict", "score"],
+  "additionalProperties": false,
+  "properties": {
+    "verdict": {"enum": ["pass", "escalate", "fail"]},
+    "score": {"type": "number", "minimum": 0, "maximum": 1}
+  }
+}"#;
+    let dir = scripts(&[
+        ("report.schema.json", schema),
+        (
+            "audit.nu",
+            r#"#!/usr/bin/env nus
+#USAGE flag "--verdict <v>" default="pass"
+#USAGE flag "--score <n>" default="0.9"
+#USAGE flag "--as-record"
+#USAGE output "json" framing="json" default=#true {
+#USAGE   schema file="report.schema.json"
+#USAGE }
+let rec = {verdict: $usage.flags.verdict, score: ($usage.flags.score | into float)}
+if $usage.flags.as_record {
+  $rec
+} else {
+  $rec | to json --raw
+}
+"#,
+        ),
+        (
+            "dual.nu",
+            r#"#!/usr/bin/env nus
+#USAGE flag "--json"
+#USAGE flag "--bad"
+#USAGE output "human" default=#true
+#USAGE output "json" framing="json" select="--json" {
+#USAGE   schema file="report.schema.json"
+#USAGE }
+if $usage.flags.json {
+  if $usage.flags.bad {
+    {verdict: "bogus", score: 2.0} | to json --raw
+  } else {
+    {verdict: "escalate", score: 0.55} | to json --raw
+  }
+} else {
+  "human summary"
+}
+"#,
+        ),
+    ]);
+
+    // 1. Valid JSON string output passes runtime schema validation.
+    let Some(ok_json) = nus(&dir, "audit.nu", &[], None) else {
+        return;
+    };
+    assert!(ok_json.status.success(), "{ok_json:?}");
+    assert_eq!(stdout(&ok_json), r#"{"verdict":"pass","score":0.9}"#);
+
+    // 2. Valid native Nushell record return value also passes runtime validation.
+    let ok_rec = nus(&dir, "audit.nu", &["--as-record"], None).unwrap();
+    assert!(ok_rec.status.success(), "{ok_rec:?}");
+
+    // 3. Invalid enum / out-of-range float fails runtime schema validation.
+    let bad_val = nus(
+        &dir,
+        "audit.nu",
+        &["--verdict", "maybe", "--score", "1.5"],
+        None,
+    )
+    .unwrap();
+    assert!(!bad_val.status.success(), "{bad_val:?}");
+    let bad_err = String::from_utf8_lossy(&bad_val.stderr);
+    assert!(
+        bad_err.contains("output does not match declared schema"),
+        "{bad_err}"
+    );
+
+    // 4. Selectable `--json` output: human mode is unvalidated, `--json` validates.
+    let human = nus(&dir, "dual.nu", &[], None).unwrap();
+    assert!(human.status.success(), "{human:?}");
+    assert_eq!(stdout(&human), "human summary");
+
+    let dual_ok = nus(&dir, "dual.nu", &["--json"], None).unwrap();
+    assert!(dual_ok.status.success(), "{dual_ok:?}");
+    assert_eq!(stdout(&dual_ok), r#"{"verdict":"escalate","score":0.55}"#);
+
+    let dual_bad = nus(&dir, "dual.nu", &["--json", "--bad"], None).unwrap();
+    assert!(!dual_bad.status.success(), "{dual_bad:?}");
+    let dual_err = String::from_utf8_lossy(&dual_bad.stderr);
+    assert!(
+        dual_err.contains("output does not match declared schema"),
+        "{dual_err}"
+    );
+
+    // 5. `nus validate <script.nu> -` resolves the schema directly from the script header.
+    let mut val_cmd = Command::new(env!("CARGO_BIN_EXE_nus"));
+    val_cmd
+        .args(["validate", dir.join("audit.nu").to_str().unwrap(), "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = val_cmd.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"verdict":"pass","score":0.8}"#)
+        .unwrap();
+    let val_ok = child.wait_with_output().unwrap();
+    assert!(val_ok.status.success(), "{val_ok:?}");
+
+    // 6. `nus generate` produces a conforming shim typed from the JSON Schema and preserves `--json`.
+    let generated = nusage::generate(&dir.join("audit.nu"), None).unwrap();
+    assert!(
+        generated.contains("nothing -> record<verdict: string, score: float>"),
+        "{generated}"
+    );
+    let dual_generated = nusage::generate(&dir.join("dual.nu"), None).unwrap();
+    assert!(dual_generated.contains("--json"), "{dual_generated}");
+
+    std::fs::remove_dir_all(dir).unwrap();
+}

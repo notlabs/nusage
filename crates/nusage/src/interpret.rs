@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command as Process;
 
 use nu_protocol::{Record, Span, Value};
-use nusage_model::{Command, Execution, Param, ParamKind, TaskType, value_from_text};
+use nusage_model::{
+    Command, Execution, Framing, Param, ParamKind, Structured, TaskType, value_from_text,
+};
 use nusage_spec::Diagnostic;
 use usage::parse::{ParseOutput, ParseValue};
 
@@ -249,18 +251,84 @@ fn program(script: &Path, record: &Value, command: Option<&Command>) -> Result<S
     }
     let takes_arg =
         std::fs::read_to_string(script).is_ok_and(|src| nusage_nu::main_takes_arg(&src));
-    if takes_arg {
-        code.push_str(&format!(
-            "$in | run {} $usage\n",
+    let run_expr = if takes_arg {
+        format!(
+            "$in | run {} $usage",
             nusage_nu::word(&script.to_string_lossy())
+        )
+    } else {
+        format!("$in | run {}", nusage_nu::word(&script.to_string_lossy()))
+    };
+    if let Some(structured) = command.and_then(|cmd| active_schema(cmd, record))
+        && let Some(schema) = structured.schema.as_deref()
+    {
+        let schema_file = written_schema(schema).map_err(|err| {
+            Diagnostic::new(script, format!("cannot keep its output schema: {err}"))
+        })?;
+        let nus_exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "nus".to_string());
+        let is_jsonl = structured.framing == Framing::Jsonl;
+        let doc_expr = if is_jsonl {
+            "if ($__nusage_out | describe) == \"string\" { $__nusage_out } else { $__nusage_out | each { to json --raw } | str join (char nl) }"
+        } else {
+            "if ($__nusage_out | describe) == \"string\" { $__nusage_out } else { $__nusage_out | to json --raw }"
+        };
+        let lines_flag = if is_jsonl { " --lines" } else { "" };
+        code.push_str(&format!(
+            "let __nusage_out = ({run_expr})\n\
+             if $__nusage_out != null {{\n\
+               let __nusage_doc = ({doc_expr})\n\
+               let __nusage_chk = ($__nusage_doc | ^{nus} validate{lines_flag} {schema} - | complete)\n\
+               if $__nusage_chk.exit_code != 0 {{\n\
+                 error make --unspanned {{msg: $\"output does not match declared schema:\\n($__nusage_chk.stderr | str trim)\"}}\n\
+               }}\n\
+             }}\n\
+             $__nusage_out\n",
+            nus = nusage_nu::word(&nus_exe),
+            schema = nusage_nu::word(&schema_file.to_string_lossy()),
         ));
     } else {
-        code.push_str(&format!(
-            "$in | run {}\n",
-            nusage_nu::word(&script.to_string_lossy())
-        ));
+        code.push_str(&run_expr);
+        code.push('\n');
     }
     Ok(code)
+}
+
+/// Whether `command`'s schema-backed structured output is active for the parsed `$usage` record.
+fn active_schema<'a>(command: &'a Command, record: &Value) -> Option<&'a Structured> {
+    let structured = command.structured.as_ref()?;
+    structured.schema.as_ref()?;
+    if structured.args.is_empty() {
+        return Some(structured);
+    }
+    let flags_val = record.get_data_by_key("flags")?;
+    let selector = structured.args[0].trim_start_matches('-');
+    let flag = command.flags.iter().find(|f| {
+        f.long.as_deref() == Some(selector)
+            || (selector.chars().count() == 1 && f.short == selector.chars().next())
+    })?;
+    let val = flags_val.get_data_by_key(&flag.key)?;
+    match structured.args.as_slice() {
+        [_] => matches!(val, Value::Bool { val: true, .. }).then_some(structured),
+        [_, expected] => (val.as_str().ok() == Some(expected.as_str())).then_some(structured),
+        _ => None,
+    }
+}
+
+/// Write a script's output JSON Schema into the content-addressed cache for runtime validation.
+fn written_schema(text: &str) -> std::io::Result<PathBuf> {
+    let dir = crate::common::cache_dir().join("nusage").join("schemas");
+    let name = crate::common::fnv1a(text.bytes());
+    let file = dir.join(format!("{name}.schema.json"));
+    if std::fs::read_to_string(&file).ok().as_deref() == Some(text) {
+        return Ok(file);
+    }
+    std::fs::create_dir_all(&dir)?;
+    let partial = dir.join(format!(".{name}.{}", std::process::id()));
+    std::fs::write(&partial, text)?;
+    std::fs::rename(&partial, &file)?;
+    Ok(file)
 }
 
 /// `text` in the user's cache, in a file named by what it holds: written when no file holds it yet, beside it first and then moved, so a run reading it never sees half of it.
