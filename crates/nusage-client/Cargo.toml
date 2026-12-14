@@ -1,0 +1,37 @@
+[package]
+name = "nusage-client"
+description = "Persistent protocol-client runtime (JSON-RPC 2.0 / ACP, WebSocket, MCP via rmcp, Protobuf & gRPC via prost-reflect + tonic)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+base64 = "0.22"
+bytes = "1"
+futures-util = "0.3"
+http = "1"
+humantime = "2"
+prost = "0.14"
+prost-reflect = { version = "0.16", features = ["serde"] }
+prost-types = "0.14"
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls"] }
+rmcp = { version = "3.13", default-features = false, features = ["client", "server", "transport-child-process", "transport-streamable-http-client-reqwest", "transport-streamable-http-server", "reqwest"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "process", "io-util", "net", "time"] }
+tokio-stream = "0.1"
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+tokio-util = "0.7"
+tonic = { version = "0.14", default-features = false, features = ["transport", "channel", "tls-webpki-roots"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tonic = { version = "0.14", features = ["server", "router"] }
+
+[lints]
+workspace = true

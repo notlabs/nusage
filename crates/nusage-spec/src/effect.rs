@@ -1,8 +1,6 @@
-//! `nusage-effect`: static effect & external-authority metadata lifted from canonical `.usage.kdl`
-//! specs before `usage` parses them.
+//! `nusage-effect`: static effect & external-authority metadata lifted from canonical `.usage.kdl` specs before `usage` parses them.
 //!
-//! Effect kinds form a monotone lattice:
-//! `pure (0) < read/workspace (1) < write/workspace (2) < observe(authority) (3) < mutate(authority) (4) < unknown (5)`
+//! Effect kinds form a monotone lattice: `pure (0) < read/workspace (1) < write/workspace (2) < observe(authority) (3) < mutate(authority) (4) < unknown (5)`
 //!
 //! ```kdl
 //! cmd "jj" {
@@ -70,8 +68,7 @@ impl EffectKind {
         }
     }
 
-    /// Monotone lattice rank: `0 = pure`, `1 = workspace read / delegate`, `2 = workspace write`,
-    /// `3 = observe`, `4 = mutate`, `5 = unknown`.
+    /// Monotone lattice rank: `0 = pure`, `1 = workspace read / delegate`, `2 = workspace write`, `3 = observe`, `4 = mutate`, `5 = unknown`.
     pub fn rank(self, authority: &str) -> u8 {
         match self {
             Self::Pure => 0,
@@ -138,8 +135,7 @@ pub(crate) fn lift(doc: &mut KdlDocument, file: &Path) -> Result<CommandEffects,
     Ok(found)
 }
 
-/// Parse `nusage-effect` declarations from a standalone KDL catalog or `.usage.kdl` file without
-/// running `usage::Spec` validation (supports multi-tool catalog files with multiple top-level `cmd`s).
+/// Parse `nusage-effect` declarations from a standalone KDL catalog or `.usage.kdl` file without running `usage::Spec` validation (supports multi-tool catalog files with multiple top-level `cmd`s).
 pub fn parse_catalog_kdl(kdl: &str, file: &Path) -> Result<CommandEffects, Diagnostic> {
     let mut doc: KdlDocument = kdl
         .parse()

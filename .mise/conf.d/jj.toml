@@ -1,5 +1,5 @@
 [tools]
-jujutsu = "prefix:0.47"
+jujutsu = "0.48.0"
 
 # jj reads `.config/jj` slices and this repository's `jj.toml` after the user's own configuration,
 # in the order jj itself reads it; a path that does not exist is passed over.

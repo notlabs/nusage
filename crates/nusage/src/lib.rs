@@ -8,6 +8,7 @@ mod activate;
 mod binary;
 mod calls;
 pub mod cli;
+pub mod cli_clients;
 pub mod commands;
 mod common;
 mod conform;
@@ -19,6 +20,7 @@ mod modules;
 mod nu;
 mod plan;
 mod prelude;
+mod protocol;
 mod shim;
 mod switch_overlay;
 mod validate;
@@ -27,7 +29,10 @@ use std::path::{Path, PathBuf};
 
 pub use inspect::inspect;
 pub use interpret::{Parsed, interpret, parse, route};
-pub use plan::{PlanOptions, plan};
+pub use nusage_nu::plan::{
+    AnalysisKind, EffectStatus, MiseContext, MiseTaskContext, PipelineInput,
+};
+pub use plan::{PlanOptions, parse_context_json, plan};
 pub use validate::validate;
 
 pub use nusage_spec::Diagnostic;
@@ -50,18 +55,52 @@ pub fn generate_with(
     overlays: &[PathBuf],
     http: Option<&Path>,
 ) -> Result<String, Diagnostic> {
+    // A caller asking for a string has nowhere to put a second file.
+    Ok(render(source, out, overlays, http, None)?.module)
+}
+
+/// A binary that delegates completion to Usage travels with its assembled spec.
+struct Generated {
+    module: String,
+    completions: Option<(PathBuf, String)>,
+}
+
+fn render(
+    source: &Path,
+    out: Option<&Path>,
+    overlays: &[PathBuf],
+    http: Option<&Path>,
+    sidecar: Option<PathBuf>,
+) -> Result<Generated, Diagnostic> {
     let assembled = assemble(source, overlays, http)?;
     let tree = nusage_model::model(&assembled)?;
-    // Paths inside the module, a shim's `run` and a binary's spec, are relative to where it
-    // will be written.
+    let mut completions = None;
     let base = match out {
         Some(out) => out.parent().map(Path::to_path_buf).unwrap_or_default(),
         None => std::env::current_dir().map_err(|err| Diagnostic::new(source, err.to_string()))?,
     };
+    let completion_spec = if matches!(assembled.source, Source::Binary) && binary::needs_spec(&tree)
+    {
+        let kdl = binary::completion_kdl(&assembled.spec);
+        if let Some(path) = sidecar {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| Diagnostic::new(&path, "expected a UTF-8 completion filename"))?
+                .to_owned();
+            completions = Some((path, kdl));
+            Some(binary::CompletionSpec::File(name))
+        } else {
+            Some(binary::CompletionSpec::Inline(kdl))
+        }
+    } else {
+        None
+    };
     let module = match &assembled.source {
         Source::Scripts { .. } => shim::module(&tree, &base),
-        Source::Binary if tree.service.is_some() => http::module(&tree),
-        Source::Binary => binary::module(&tree, &common::relative(&base, source)),
+        Source::Binary if tree.service.is_some() => http::module(&tree, completion_spec),
+        Source::Binary if tree.protocol.is_some() => protocol::module(&tree, completion_spec),
+        Source::Binary => binary::module(&tree, completion_spec),
     }
     .map_err(|err| Diagnostic::new(source, err.to_string()))?;
     let text = nusage_nu::print(&module);
@@ -84,7 +123,10 @@ pub fn generate_with(
             ),
         ));
     }
-    Ok(text)
+    Ok(Generated {
+        module: text,
+        completions,
+    })
 }
 
 /// Check a module written for the source, with overlays, against the spec as usage reads it: every command the spec shows is a definition with the spec's positionals, flags and completers, named as the generator names them, with its description once. [`generate`] checks what it writes the same way.
@@ -116,14 +158,82 @@ pub fn check(
     }
 }
 
-/// The source assembled, with the overlays, and the HTTP mapping when there is one.
+/// Statically check a Nushell script for typed-error (`nusage-error`) match exhaustiveness, unhandled `Result` values, and undeclared escaping errors (plus header/call diagnostics for `#!/usr/bin/env nus` scripts).
+pub fn check_script(script: &Path, specs: &[PathBuf]) -> Result<(), Diagnostic> {
+    let abs = std::path::absolute(script)
+        .map_err(|err| Diagnostic::new(script, format!("cannot resolve path: {err}")))?;
+    let source = std::fs::read_to_string(&abs)
+        .map_err(|err| Diagnostic::new(&abs, format!("cannot read: {err}")))?;
+
+    let mut findings: Vec<String> = Vec::new();
+    let mut check_src = source.clone();
+    if calls::names_nusage(&source) {
+        let analysis = prelude::analyze(&abs, &source, &nusage_spec::Texts::new())?;
+        if let Some(header) = analysis.header {
+            findings.push(format!("header: {header}"));
+        }
+        if let Some(why) = analysis.modules {
+            findings.push(format!("modules: {why}"));
+        }
+        for call_finding in analysis.calls.findings {
+            let line = source[..call_finding.span.start.min(source.len())]
+                .matches('\n')
+                .count()
+                + 1;
+            findings.push(format!("line {line}: {}", call_finding.message));
+        }
+        check_src = match source.split_once('\n') {
+            Some((_, rest)) => format!("{}\n{rest}", analysis.line),
+            None => analysis.line,
+        };
+    }
+
+    let mut catalog = nusage_nu::plan::EffectCatalog::with_defaults();
+    let mut nu_lib_dirs = Vec::new();
+    if let Some(ws) = nusage_spec::mise::MiseWorkspace::discover(&abs) {
+        for spec_path in &ws.usage_specs {
+            catalog.load_spec_file(spec_path);
+        }
+        nu_lib_dirs.extend(ws.nu_lib_dirs);
+    }
+    for spec_path in specs {
+        catalog.load_spec_file(spec_path);
+    }
+
+    let error_diags = nusage_nu::plan::check_script_errors_with_header(
+        &check_src,
+        &source,
+        Some(&abs),
+        &nu_lib_dirs,
+        &catalog,
+    );
+    for diag in error_diags {
+        if diag.level == "error" {
+            findings.push(format!(
+                "line {} [{}]: {}",
+                diag.line, diag.code, diag.message
+            ));
+        }
+    }
+
+    if findings.is_empty() {
+        Ok(())
+    } else {
+        Err(Diagnostic::new(
+            &abs,
+            format!("script check failed:\n  {}", findings.join("\n  ")),
+        ))
+    }
+}
+
+/// The source assembled, with overlays and any protocol mapping (`.http.kdl`, `.graphql.kdl`, `.rpc.kdl`, `.mcp.kdl`, or `.grpc.kdl`).
 fn assemble(
     source: &Path,
     overlays: &[PathBuf],
-    http: Option<&Path>,
+    protocol: Option<&Path>,
 ) -> Result<nusage_spec::Assembled, Diagnostic> {
-    match http {
-        Some(http) => nusage_spec::assemble_http(source, overlays, http),
+    match protocol {
+        Some(path) => nusage_spec::assemble_protocol(source, overlays, path),
         None => nusage_spec::assemble_with(source, overlays),
     }
 }

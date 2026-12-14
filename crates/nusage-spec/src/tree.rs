@@ -8,7 +8,10 @@ use usage::kdl::{KdlDocument, KdlNode};
 
 use crate::args::OutputArgs;
 use crate::effect::{CommandEffects, EffectSpec};
+use crate::errors::{CommandErrors, ErrorSpec};
 use crate::header::{header_node, read_header_in, read_subcommand_header_in, strip_decodes};
+use crate::input::{CommandInputs, InputSpec};
+use crate::require::{CommandRequirements, RequirementSpec};
 use crate::{Diagnostic, Header, Texts};
 
 /// A command's place in the tree: subcommand names outermost first, empty at the root.
@@ -77,8 +80,16 @@ pub struct Assembled {
     pub output_args: OutputArgs,
     /// Static effect & external-authority metadata declared via `nusage-effect`, by command path.
     pub effects: CommandEffects,
-    /// The HTTP mapping, when the spec describes a service: what each command's call sends.
+    /// Declared capability requirements lifted from `nusage-require`, by command path.
+    pub requirements: CommandRequirements,
+    /// Declared typed pipeline inputs lifted from `nusage-input`, by command path.
+    pub inputs: CommandInputs,
+    /// Declared expected failure variants lifted from `nusage-error`, by command path.
+    pub errors: CommandErrors,
+    /// The HTTP mapping, when the spec describes an HTTP service: what each command's call sends.
     pub http: Option<crate::http::Http>,
+    /// A non-HTTP protocol mapping (GraphQL, OpenRPC/JSON-RPC/ACP, MCP, gRPC/Protobuf).
+    pub protocol: Option<crate::protocol::Protocol>,
 }
 
 impl Assembled {
@@ -105,8 +116,7 @@ impl Assembled {
         }
     }
 
-    /// Effective `nusage-effect` for `path`: inherits from the nearest ancestor declaring one,
-    /// falling back to the HTTP mapping's request method when this spec describes an HTTP service.
+    /// Effective `nusage-effect` for `path`: inherits from the nearest ancestor declaring one, falling back to the HTTP mapping's request method when this spec describes an HTTP service.
     pub fn effect(&self, path: &CommandPath) -> Option<EffectSpec> {
         let mut words = path.words().to_vec();
         loop {
@@ -118,10 +128,36 @@ impl Assembled {
             }
             words.pop();
         }
-        self.http
+        if let Some(effect) = self
+            .http
             .as_ref()
             .and_then(|http| http.commands.get(path))
             .map(|req| EffectSpec::from_http_method(&req.method))
+        {
+            return Some(effect);
+        }
+        self.protocol.as_ref().and_then(|proto| proto.effect(path))
+    }
+
+    /// Effective `nusage-error` variants for `path`, resolving ancestor inheritance, overrides, and `hide=#true` suppressions.
+    pub fn errors(&self, path: &CommandPath) -> Result<Vec<ErrorSpec>, Diagnostic> {
+        let file = self
+            .headers
+            .get(path)
+            .or_else(|| self.headers.get(&CommandPath::root()))
+            .map(|h| h.path.as_path())
+            .unwrap_or_else(|| Path::new("<spec>"));
+        crate::errors::effective_errors(&self.errors, path, file)
+    }
+
+    /// Effective `nusage-input` contract for `path`, inheriting from ancestors unless hidden.
+    pub fn input(&self, path: &CommandPath) -> Option<InputSpec> {
+        crate::input::effective_input(&self.inputs, path)
+    }
+
+    /// Effective `nusage-require` capability requirements for `path`, resolving ancestor inheritance, overrides, and `hide=#true` suppressions.
+    pub fn requirements(&self, path: &CommandPath) -> Vec<RequirementSpec> {
+        crate::require::effective_requirements(&self.requirements, path)
     }
 }
 
@@ -151,6 +187,26 @@ pub fn assemble_http(
         ));
     }
     assembled.http = Some(crate::http::read_http(http)?);
+    Ok(assembled)
+}
+
+/// [`assemble_with`], with any protocol sidecar mapping (`.http.kdl`, `.graphql.kdl`, `.rpc.kdl`, `.mcp.kdl`, or `.grpc.kdl`).
+pub fn assemble_protocol(
+    source: &Path,
+    overlays: &[PathBuf],
+    protocol_file: &Path,
+) -> Result<Assembled, Diagnostic> {
+    let mut assembled = assemble_from(source, overlays, &Texts::new())?;
+    if !matches!(assembled.source, Source::Binary) {
+        return Err(Diagnostic::new(
+            protocol_file,
+            "a protocol mapping goes with a spec file; scripts have nothing to map",
+        ));
+    }
+    match crate::protocol::read_protocol(protocol_file)? {
+        crate::protocol::Protocol::Http(http) => assembled.http = Some(http),
+        other => assembled.protocol = Some(other),
+    }
     Ok(assembled)
 }
 
@@ -187,6 +243,10 @@ fn assemble_from(
     }
     let mut bodies = BTreeMap::new();
     let mut headers = BTreeMap::new();
+    let mut effects = CommandEffects::new();
+    let mut requirements = CommandRequirements::new();
+    let mut inputs = CommandInputs::new();
+    let mut errors = CommandErrors::new();
     let root = CommandPath::root();
     let root_header = group_header(source, texts)?;
     let mut spec = root_header.spec.clone();
@@ -196,10 +256,20 @@ fn assemble_from(
         spec.bin = name;
     }
     spec.cmd.name = spec.bin.clone();
-    let discovered = children(source, &root, &mut bodies, &mut headers, texts)?;
+    let mut lifted = LiftedScriptMeta {
+        effects: &mut effects,
+        requirements: &mut requirements,
+        inputs: &mut inputs,
+        errors: &mut errors,
+    };
+    let discovered = children(source, &root, &mut bodies, &mut headers, &mut lifted, texts)?;
     spec.cmd.subcommands.extend(discovered);
     bodies.insert(root.clone(), source.join("mod.nu"));
     insert_nested(&root, &root_header.nested, &mut headers);
+    insert_nested_effects(&root, &root_header.effects, &mut effects);
+    insert_nested_requirements(&root, &root_header.requirements, &mut requirements);
+    insert_nested_inputs(&root, &root_header.inputs, &mut inputs);
+    insert_nested_errors(&root, &root_header.errors, &mut errors);
     let file = root_header.header.path.clone();
     headers.insert(root.clone(), root_header.header);
     resolve_mounts(&mut spec, &file)?;
@@ -212,8 +282,12 @@ fn assemble_from(
         headers,
         providers: Vec::new(),
         output_args: OutputArgs::new(),
-        effects: CommandEffects::new(),
+        effects,
+        requirements,
+        inputs,
+        errors,
         http: None,
+        protocol: None,
     };
     resolve_providers(&mut out)?;
     Ok(out)
@@ -243,8 +317,12 @@ fn assemble_single(path: &Path, texts: &Texts) -> Result<Assembled, Diagnostic> 
         headers,
         providers: Vec::new(),
         output_args: OutputArgs::new(),
-        effects: CommandEffects::new(),
+        effects: script.effects,
+        requirements: script.requirements,
+        inputs: script.inputs,
+        errors: script.errors,
         http: None,
+        protocol: None,
     };
     resolve_providers(&mut out)?;
     Ok(out)
@@ -283,12 +361,25 @@ fn assemble_spec_text(
             .map_err(|err| Diagnostic::new(overlay, format!("not valid KDL: {err}")))?;
         crate::overlay::merge(&mut doc, &overlay_doc);
     }
+    let overlay_dirs: Vec<PathBuf> = overlays
+        .iter()
+        .filter_map(|p| p.parent().map(Path::to_path_buf))
+        .collect();
     let output_args = crate::args::lift(&mut doc, path)?;
     let effects = crate::effect::lift(&mut doc, path)?;
-    // With overlays, or words/effects taken out, the text usage reads is the document as it now is,
-    // re-parsed so that node spans are its; a diagnostic's line then counts in that document
-    // rather than the file.
-    let (text, doc) = if overlays.is_empty() && output_args.is_empty() && effects.is_empty() {
+    let requirements = crate::require::lift(&mut doc, path)?;
+    let inputs = crate::input::lift(&mut doc, path, &overlay_dirs)?;
+    let errors = crate::errors::lift(&mut doc, path, &overlay_dirs)?;
+    // With overlays, or lifted nusage-* nodes taken out, the text usage reads is the document as
+    // it now is, re-parsed so that node spans are its; a diagnostic's line then counts in that
+    // document rather than the file.
+    let (text, doc) = if overlays.is_empty()
+        && output_args.is_empty()
+        && effects.is_empty()
+        && requirements.is_empty()
+        && inputs.is_empty()
+        && errors.is_empty()
+    {
         (text, doc)
     } else {
         let merged = doc.to_string();
@@ -364,7 +455,11 @@ fn assemble_spec_text(
         providers: Vec::new(),
         output_args,
         effects,
+        requirements,
+        inputs,
+        errors,
         http: None,
+        protocol: None,
     })
 }
 
@@ -414,7 +509,16 @@ pub(crate) fn collect_cmd_headers(
         let children = node.children().map(|doc| doc.nodes()).unwrap_or(&[]);
         let own_nodes = children
             .iter()
-            .filter(|child| child.name().value() != "cmd")
+            .filter(|child| {
+                !matches!(
+                    child.name().value(),
+                    "cmd"
+                        | crate::errors::NODE
+                        | crate::input::NODE
+                        | crate::effect::NODE
+                        | crate::require::NODE
+                )
+            })
             .map(|child| header_node(child, text, line_of))
             .collect();
         headers.insert(
@@ -443,6 +547,13 @@ fn group_header(dir: &Path, texts: &Texts) -> Result<crate::ScriptHeader, Diagno
     read_header_in(&mod_nu, texts)
 }
 
+struct LiftedScriptMeta<'a> {
+    effects: &'a mut CommandEffects,
+    requirements: &'a mut CommandRequirements,
+    inputs: &'a mut CommandInputs,
+    errors: &'a mut CommandErrors,
+}
+
 /// The subcommands under `dir`, in name order: `x.nu` is the command `x`, a subdirectory with a `mod.nu` is a group.
 /// Other entries are ignored.
 fn children(
@@ -450,6 +561,7 @@ fn children(
     parent: &CommandPath,
     bodies: &mut BTreeMap<CommandPath, PathBuf>,
     headers: &mut BTreeMap<CommandPath, Header>,
+    lifted: &mut LiftedScriptMeta<'_>,
     texts: &Texts,
 ) -> Result<indexmap::IndexMap<String, SpecCommand>, Diagnostic> {
     let mut entries: Vec<PathBuf> = fs::read_dir(dir)
@@ -472,7 +584,7 @@ fn children(
         } else if entry.is_dir() && entry.join("mod.nu").is_file() {
             let script = read_subcommand_header_in(&entry.join("mod.nu"), &name, texts)?;
             let path = parent.child(&name);
-            let nested = children(&entry, &path, bodies, headers, texts)?;
+            let nested = children(&entry, &path, bodies, headers, lifted, texts)?;
             (script, entry.join("mod.nu"), nested)
         } else {
             continue;
@@ -483,10 +595,65 @@ fn children(
         cmd.subcommands.extend(nested);
         bodies.insert(path.clone(), body);
         insert_nested(&path, &script.nested, headers);
+        insert_nested_effects(&path, &script.effects, lifted.effects);
+        insert_nested_requirements(&path, &script.requirements, lifted.requirements);
+        insert_nested_inputs(&path, &script.inputs, lifted.inputs);
+        insert_nested_errors(&path, &script.errors, lifted.errors);
         headers.insert(path, script.header);
         subcommands.insert(name, cmd);
     }
     Ok(subcommands)
+}
+
+fn insert_nested_effects(at: &CommandPath, nested: &CommandEffects, effects: &mut CommandEffects) {
+    for (relative, spec) in nested {
+        let path = relative
+            .words()
+            .iter()
+            .fold(at.clone(), |path, word| path.child(word));
+        effects.insert(path, spec.clone());
+    }
+}
+
+fn insert_nested_requirements(
+    at: &CommandPath,
+    nested: &CommandRequirements,
+    requirements: &mut CommandRequirements,
+) {
+    for (relative, specs) in nested {
+        let path = relative
+            .words()
+            .iter()
+            .fold(at.clone(), |path, word| path.child(word));
+        requirements
+            .entry(path)
+            .or_default()
+            .extend(specs.iter().cloned());
+    }
+}
+
+fn insert_nested_inputs(at: &CommandPath, nested: &CommandInputs, inputs: &mut CommandInputs) {
+    for (relative, spec) in nested {
+        let path = relative
+            .words()
+            .iter()
+            .fold(at.clone(), |path, word| path.child(word));
+        inputs.insert(path, spec.clone());
+    }
+}
+
+/// A script's own `nusage-error` declarations, placed under its path.
+fn insert_nested_errors(at: &CommandPath, nested: &CommandErrors, errors: &mut CommandErrors) {
+    for (relative, specs) in nested {
+        let path = relative
+            .words()
+            .iter()
+            .fold(at.clone(), |path, word| path.child(word));
+        errors
+            .entry(path)
+            .or_default()
+            .extend(specs.iter().cloned());
+    }
 }
 
 /// A script's own declarations of the commands its spec declares below it, under its path.

@@ -24,6 +24,8 @@ pub struct Options {
     pub name: Option<String>,
     /// The spec's `bin`: the name when absent.
     pub bin: Option<String>,
+    /// Extract documented non-2xx HTTP error responses into [`Transformed::errors_overlay`] (`nusage-error` nodes + bundled error schemas) while keeping [`Transformed::spec`] pure canonical Usage KDL.
+    pub typed_errors: bool,
 }
 
 /// The spec and what goes beside it.
@@ -33,6 +35,8 @@ pub struct Transformed {
     pub spec: String,
     /// The HTTP mapping, as KDL: `base`, `auth`, and a `cmd` per command with its method, path template, where each parameter goes and its body.
     pub http: String,
+    /// Optional `nusage-error` overlay KDL generated when `options.typed_errors` is enabled and at least one operation documents a non-2xx HTTP response.
+    pub errors_overlay: Option<String>,
     /// Each schema the spec and the mapping name, by the path they name it with, relative to the spec: `schemas/<cmd>.schema.json` for a command's output, `schemas/<cmd>.body.schema.json` for its request body.
     pub schemas: BTreeMap<String, Value>,
 }
@@ -104,6 +108,7 @@ pub fn transform(document: &Value, options: &Options) -> Result<Transformed, Err
     http.extend(auths(&doc));
 
     let mut schemas = BTreeMap::new();
+    let mut error_nodes: Vec<Node> = Vec::new();
     let mut names: Vec<String> = Vec::new();
     for (path, item) in &doc.paths {
         let item: PathItem =
@@ -126,9 +131,21 @@ pub fn transform(document: &Value, options: &Options) -> Result<Transformed, Err
                 name = format!("{name}-{method}");
             }
             names.push(name.clone());
-            let command = Command::read(&doc, &at, &name, method, path, &item, &operation)?;
+            let command = Command::read(
+                &doc,
+                &at,
+                &name,
+                method,
+                path,
+                &item,
+                &operation,
+                options.typed_errors,
+            )?;
             spec.push(command.spec_node());
             http.push(command.http_node());
+            if let Some(err_cmd) = command.errors_overlay_node() {
+                error_nodes.push(err_cmd);
+            }
             for (file, schema) in command.schemas {
                 let mut schema = schema;
                 if is_30 {
@@ -141,6 +158,7 @@ pub fn transform(document: &Value, options: &Options) -> Result<Transformed, Err
     Ok(Transformed {
         spec: document_text(&spec),
         http: document_text(&http),
+        errors_overlay: (!error_nodes.is_empty()).then(|| document_text(&error_nodes)),
         schemas,
     })
 }
@@ -250,7 +268,16 @@ struct Command {
     body: Option<Body>,
     /// The output schema's file, when a 2xx response is JSON.
     output: Option<String>,
+    /// Extracted non-2xx HTTP error responses, when `options.typed_errors` is enabled.
+    errors: Vec<ErrorResponse>,
     schemas: Vec<(String, Value)>,
+}
+
+struct ErrorResponse {
+    status: u16,
+    tag: String,
+    help: Option<String>,
+    schema: Option<String>,
 }
 
 /// A parameter as the spec spells it and as the wire names it.
@@ -293,6 +320,7 @@ impl Command {
         path: &str,
         item: &PathItem,
         operation: &Operation,
+        typed_errors: bool,
     ) -> Result<Command, Error> {
         // The path item's parameters apply to every operation; an operation's own override
         // them by name and location.
@@ -375,6 +403,48 @@ impl Command {
                 output = Some(file);
             }
         }
+        let mut errors = Vec::new();
+        if typed_errors {
+            let mut entries: Vec<(u16, &Value)> = operation
+                .responses
+                .iter()
+                .filter_map(|(k, v)| {
+                    let status: u16 = k.parse().ok()?;
+                    ((100..=599).contains(&status) && !(200..=299).contains(&status))
+                        .then_some((status, v))
+                })
+                .collect();
+            entries.sort_by_key(|(status, _)| *status);
+            for (status, raw_response) in entries {
+                let resolved = resolve(doc, at, raw_response, "responses")?;
+                let help = resolved
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(line)
+                    .filter(|s| !s.is_empty());
+                let content: Content =
+                    serde_json::from_value(resolved).map_err(|err| Error::Operation {
+                        at: at.to_string(),
+                        what: format!("error response {status}: {err}"),
+                    })?;
+                let schema = content
+                    .content
+                    .iter()
+                    .find(|(media, _)| is_json(media))
+                    .and_then(|(_, media_type)| media_type.get("schema"))
+                    .map(|schema| {
+                        let file = format!("schemas/{name}.error.{status}.schema.json");
+                        schemas.push((file.clone(), bundle(doc, at, schema)));
+                        file
+                    });
+                errors.push(ErrorResponse {
+                    status,
+                    tag: http_status_tag(status),
+                    help,
+                    schema,
+                });
+            }
+        }
         let schemas = schemas
             .into_iter()
             .map(|(file, schema)| schema.map(|schema| (file, schema)))
@@ -393,6 +463,7 @@ impl Command {
             flags,
             body,
             output,
+            errors,
             schemas,
         })
     }
@@ -453,6 +524,28 @@ impl Command {
             cmd = cmd.child(output);
         }
         cmd
+    }
+
+    fn errors_overlay_node(&self) -> Option<Node> {
+        if self.errors.is_empty() {
+            return None;
+        }
+        let mut cmd = Node::new("cmd").arg(&self.name);
+        for err in &self.errors {
+            let mut node = Node::new("nusage-error")
+                .arg(&err.tag)
+                .prop_int("status", i64::from(err.status));
+            if let Some(help) = &err.help {
+                node = node.prop("help", help);
+            }
+            if let Some(file) = &err.schema {
+                node = node
+                    .prop("framing", "json")
+                    .child(Node::new("schema").prop("file", file));
+            }
+            cmd = cmd.child(node);
+        }
+        Some(cmd)
     }
 
     fn http_node(&self) -> Node {
@@ -723,6 +816,7 @@ enum Entry {
     /// `(ty)"text"`: a string with a type annotation.
     Typed(&'static str, String),
     Bool(bool),
+    Int(i64),
 }
 
 impl Node {
@@ -763,6 +857,11 @@ impl Node {
     /// `key=#true`.
     fn flag(mut self, key: &str) -> Node {
         self.props.push((key.to_string(), Entry::Bool(true)));
+        self
+    }
+
+    fn prop_int(mut self, key: &str, value: i64) -> Node {
+        self.props.push((key.to_string(), Entry::Int(value)));
         self
     }
 
@@ -808,7 +907,33 @@ impl Entry {
             }
             Entry::Bool(true) => out.push_str("#true"),
             Entry::Bool(false) => out.push_str("#false"),
+            Entry::Int(n) => out.push_str(&n.to_string()),
         }
+    }
+}
+
+fn http_status_tag(status: u16) -> String {
+    match status {
+        400 => "BadRequest".into(),
+        401 => "Unauthorized".into(),
+        402 => "PaymentRequired".into(),
+        403 => "Forbidden".into(),
+        404 => "NotFound".into(),
+        405 => "MethodNotAllowed".into(),
+        408 => "RequestTimeout".into(),
+        409 => "Conflict".into(),
+        410 => "Gone".into(),
+        412 => "PreconditionFailed".into(),
+        413 => "PayloadTooLarge".into(),
+        415 => "UnsupportedMediaType".into(),
+        422 => "UnprocessableEntity".into(),
+        429 => "TooManyRequests".into(),
+        500 => "InternalServerError".into(),
+        501 => "NotImplemented".into(),
+        502 => "BadGateway".into(),
+        503 => "ServiceUnavailable".into(),
+        504 => "GatewayTimeout".into(),
+        other => format!("Http{other}"),
     }
 }
 

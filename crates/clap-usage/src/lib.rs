@@ -10,13 +10,26 @@
 
 use std::process::ExitCode;
 
+pub use usage::SpecComplete;
+
 /// The spec of `command` as the binary `bin` at `version`, as KDL.
 ///
 /// clap's name for a command need not be the binary's, and the version is the binary's `main` to add.
 /// The text must read back through usage as the spec it was printed from: a generator reads the file, not the command, and should see what clap said.
 pub fn spec(command: clap::Command, bin: &str, version: &str) -> Result<String, String> {
+    spec_with(command, bin, version, &|_| None)
+}
+
+fn spec_with(
+    command: clap::Command,
+    bin: &str,
+    version: &str,
+    provider: &impl Fn(&clap::Arg) -> Option<usage::SpecComplete>,
+) -> Result<String, String> {
     let command = command.bin_name(bin).version(version.to_owned());
-    let text = usage::Spec::from(&command).to_string();
+    let mut spec = usage::Spec::from(&command);
+    attach_providers(&command, &mut spec.cmd, provider);
+    let text = spec.to_string();
     let read: usage::Spec = text
         .parse()
         .map_err(|err| format!("usage cannot read the spec it printed: {err}"))?;
@@ -37,14 +50,50 @@ pub fn spec(command: clap::Command, bin: &str, version: &str) -> Result<String, 
     Ok(text)
 }
 
+// Usage converts positionals and flags in declaration order, with a separate list
+// for each. Attach a provider to that exact argument, even when two values have
+// the same placeholder (e.g. NAME for both a new and an existing resource).
+fn attach_providers(
+    command: &clap::Command,
+    spec: &mut usage::SpecCommand,
+    provider: &impl Fn(&clap::Arg) -> Option<usage::SpecComplete>,
+) {
+    let mut args = spec.args.iter_mut();
+    let mut flags = spec.flags.iter_mut();
+    for arg in command.get_arguments() {
+        let value = if arg.is_positional() {
+            args.next()
+        } else {
+            flags.next().and_then(|flag| flag.arg.as_mut())
+        };
+        if let Some(value) = value
+            && value.choices.is_none()
+            && value.complete.is_none()
+        {
+            value.complete = provider(arg);
+        }
+    }
+    for child in command.get_subcommands() {
+        attach_providers(child, &mut spec.subcommands[child.get_name()], provider);
+    }
+}
+
 /// An extractor's `main`: prints the spec of `command` for the binary and version its arguments name, `<bin> <version>`.
 pub fn main(command: clap::Command) -> ExitCode {
+    main_with(command, |_| None)
+}
+
+/// Like [`main`], for binaries which expose dynamic completion through clap argument extensions.
+pub fn main_with(
+    command: clap::Command,
+    provider: impl Fn(&clap::Arg) -> Option<usage::SpecComplete>,
+) -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [bin, version] = args.as_slice() else {
         eprintln!("usage: extractor <bin> <version>");
         return ExitCode::from(2);
     };
-    match spec(command, bin, version) {
+    match spec_with(command, bin, version, &provider) {
         Ok(text) => {
             print!("{text}");
             ExitCode::SUCCESS
@@ -86,6 +135,32 @@ mod tests {
                     .arg(Arg::new("verbose").short('v').action(ArgAction::Count))
                     .arg(Arg::new("paths").num_args(1..).action(ArgAction::Append)),
             )
+    }
+
+    #[test]
+    fn providers_follow_the_argument_even_when_value_names_are_shared() {
+        let command = Command::new("example").subcommand(
+            Command::new("rename")
+                .arg(Arg::new("old").value_name("NAME").required(true))
+                .arg(Arg::new("new").value_name("NAME").required(true))
+                .arg(Arg::new("remote").long("remote").value_name("NAME"))
+                .arg(Arg::new("color").long("color").value_parser(["yes", "no"])),
+        );
+        let text = super::spec_with(command, "ex", "1.2.3", &|arg| {
+            let id = arg.get_id().as_str();
+            (id != "new").then(|| usage::SpecComplete::new(id).run(format!("list-{id}")))
+        })
+        .unwrap();
+        let read: usage::Spec = text.parse().unwrap();
+        let rename = &read.cmd.subcommands["rename"];
+        let run = |arg: &usage::SpecArg| arg.complete.as_ref().and_then(|c| c.run.clone());
+        assert_eq!(run(&rename.args[0]).as_deref(), Some("list-old"));
+        assert_eq!(run(&rename.args[1]), None);
+        assert_eq!(
+            run(rename.flags[0].arg.as_ref().unwrap()).as_deref(),
+            Some("list-remote")
+        );
+        assert_eq!(run(rename.flags[1].arg.as_ref().unwrap()), None);
     }
 
     #[test]

@@ -1,0 +1,17 @@
+# The extractor has its own lock so building nus never builds JJ.
+[workspace]
+
+[package]
+name = "jj-spec"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata.clap-spec]
+bin = "jj"
+crate = "jj-cli"
+
+[dependencies]
+clap-spec = { package = "clap-usage", path = ".." }
+jj-cli = "=0.48.0"
+clap_complete = { version = "4.6", features = ["unstable-dynamic"] }

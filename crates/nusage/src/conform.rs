@@ -134,8 +134,11 @@ impl Checker<'_> {
             if flag.hide || flag.builtin || (self.binary && selects(&flag)) {
                 continue;
             }
-            taken_vars.insert(identifier(&flag.name).var);
-            let long = self.flag_long(&flag);
+            taken_vars.insert(nusage_model::flag_variable(
+                flag.long.first().map(String::as_str),
+                &flag.name,
+            ));
+            let long = crate::common::nu_flag_name(&flag);
             let completer = flag
                 .arg
                 .as_ref()
@@ -184,6 +187,14 @@ impl Checker<'_> {
             } else {
                 optional.push(expected);
             }
+        }
+        // A mount has no fixed signature to copy. Its arguments must be
+        // accepted and completed even when no project was present at build time.
+        if self.binary && !cmd.mounts.is_empty() && cmd.args.is_empty() && cmd.clause.is_none() {
+            rest = Some(Expected {
+                name: nusage_model::disambiguate_var("args", &mut taken_vars),
+                completer: true,
+            });
         }
         for (kind, expected, found) in [
             ("required", &required, &decl.required),
@@ -291,21 +302,6 @@ impl Checker<'_> {
             .as_ref()
             .is_some_and(|choices| choices.run.is_some() || !choices.choices.is_empty());
         choices || (self.binary && self.spec.completer(cmd, arg).is_some())
-    }
-
-    /// The flag's long name as the definition spells it.
-    fn flag_long(&self, flag: &SpecFlag) -> String {
-        let id = identifier(&flag.name);
-        let long = flag
-            .long
-            .first()
-            .cloned()
-            .unwrap_or_else(|| flag.name.clone());
-        if id.var != id.key {
-            format!("{long}_")
-        } else {
-            long
-        }
     }
 }
 

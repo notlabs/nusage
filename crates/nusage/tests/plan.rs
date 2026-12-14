@@ -1,12 +1,19 @@
 //! End-to-end integration tests for `nusage::plan` (`nus plan`):
+//!
 //! - workspace `.usage.kdl` `nusage-effect` auto-discovery
 //! - side-effect-free `#USAGE` argument parsing into `$usage`
 //! - Phase A static effect/authority/tool-graph audit + Phase B partial evaluation & residualization
 //! - Draft 2020-12 JSON Schema conformance against `schemas/plan-report.schema.json`
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::process::Command;
 
-use nusage::{PlanOptions, plan, validate};
+use nusage::{
+    AnalysisKind, EffectStatus, MiseContext, MiseTaskContext, PlanOptions, parse_context_json,
+    plan, validate,
+};
+use serde_json::json;
 
 #[test]
 fn plan_routes_usage_args_discovers_kdl_effects_and_matches_schema() {
@@ -20,8 +27,9 @@ fn plan_routes_usage_args_discovers_kdl_effects_and_matches_schema() {
         "[tools]\ndemo = \"1.0.0\"\nmergiraf = \"0.16.0\"\n",
     )
     .unwrap();
+    let demo_spec = dir.join(".config/mise/conf.d/demo/demo.usage.kdl");
     std::fs::write(
-        dir.join(".config/mise/conf.d/demo/demo.usage.kdl"),
+        &demo_spec,
         r#"name "demo"
 bin "demo"
 nusage-effect "observe" authority="store:demo"
@@ -50,25 +58,44 @@ if $usage.flags.live {
     )
     .unwrap();
 
+    let ctx = MiseContext {
+        workspace_root: Some(dir.clone()),
+        selected_tools: BTreeMap::from([
+            ("demo".into(), "1.0.0".into()),
+            ("mergiraf".into(), "0.16.0".into()),
+        ]),
+        usage_specs: vec![demo_spec],
+        ..Default::default()
+    };
+
     // 1. Offline mode (--live omitted -> false): prunes `demo export` and classifies as pure!
     let report_offline = plan(
         &script,
         &PlanOptions {
             cli_args: vec!["--out".into(), "merged.kdl".into()],
+            context: Some(ctx.clone()),
             ..Default::default()
         },
     )
     .unwrap();
+    assert_eq!(report_offline.schema_version, 2);
     assert_eq!(report_offline.static_audit.verdict, "observe");
     assert_eq!(report_offline.partial_eval.verdict, "pure");
-    assert_eq!(report_offline.partial_eval.cell_kind, "derivation");
-    assert!(report_offline.partial_eval.cacheable);
+    assert_eq!(report_offline.analysis.kind, AnalysisKind::Closed);
+    assert_eq!(
+        report_offline.analysis.effect_status,
+        EffectStatus::EffectFree
+    );
+    assert!(report_offline.analysis.pure);
     assert_eq!(report_offline.partial_eval.pruned_branches, 1);
     assert_eq!(
         report_offline.partial_eval.concrete_reads,
         vec!["a.kdl", "b.kdl", "c.kdl"]
     );
-    assert_eq!(report_offline.partial_eval.concrete_writes, vec!["merged.kdl"]);
+    assert_eq!(
+        report_offline.partial_eval.concrete_writes,
+        vec!["merged.kdl"]
+    );
     assert_eq!(
         report_offline.partial_eval.concrete_tools,
         std::collections::BTreeMap::from([("mergiraf".into(), "0.16.0".into())])
@@ -84,13 +111,15 @@ if $usage.flags.live {
         &script,
         &PlanOptions {
             cli_args: vec!["--live".into(), "--out".into(), "snap.edn".into()],
+            context: Some(ctx),
             ..Default::default()
         },
     )
     .unwrap();
     assert_eq!(report_live.partial_eval.verdict, "observe");
-    assert_eq!(report_live.partial_eval.cell_kind, "observation");
-    assert!(!report_live.partial_eval.cacheable);
+    assert_eq!(report_live.analysis.kind, AnalysisKind::Closed);
+    assert_eq!(report_live.analysis.effect_status, EffectStatus::Effectful);
+    assert!(!report_live.analysis.pure);
     assert_eq!(report_live.partial_eval.concrete_writes, vec!["snap.edn"]);
     assert_eq!(
         report_live.partial_eval.concrete_tools,
@@ -112,6 +141,610 @@ if $usage.flags.live {
     .unwrap();
     let findings = validate(&schema, &[report_path], false).unwrap();
     assert!(findings.is_empty(), "schema findings: {findings:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn assert_matches_plan_schema(
+    report: &nusage_nu::plan::PlanReport,
+    dir: &std::path::Path,
+    name: &str,
+) {
+    let schema = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("schemas/plan-report.schema.json");
+    let report_path = dir.join(format!("{name}.json"));
+    std::fs::write(&report_path, serde_json::to_string_pretty(report).unwrap()).unwrap();
+    let findings = validate(&schema, &[report_path], false).unwrap();
+    assert!(findings.is_empty(), "{name} schema findings: {findings:?}");
+}
+
+#[test]
+fn requirement_discharge_closes_analysis_without_erasing_external_effects() {
+    let dir = std::env::temp_dir().join(format!("nusage-plan-req-eff-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".config/mise/conf.d/gh")).unwrap();
+    std::fs::create_dir_all(dir.join("scripts")).unwrap();
+
+    std::fs::write(
+        dir.join(".config/mise/conf.d/tools.toml"),
+        "[tools]\ngh = \"2.70.0\"\n",
+    )
+    .unwrap();
+    let gh_spec = dir.join(".config/mise/conf.d/gh/gh.usage.kdl");
+    std::fs::write(
+        &gh_spec,
+        r#"name "gh"
+bin "gh"
+cmd "pr" {
+    nusage-require "credential:github" env="GH_TOKEN" help="GitHub API token"
+    cmd "list" {
+        nusage-effect "observe" authority="network"
+    }
+}
+"#,
+    )
+    .unwrap();
+    let script = dir.join("scripts/prs.nu");
+    std::fs::write(&script, "#!/usr/bin/env nus\ngh pr list\n").unwrap();
+
+    let gh_ctx = MiseContext {
+        workspace_root: Some(dir.clone()),
+        selected_tools: BTreeMap::from([("gh".into(), "2.70.0".into())]),
+        usage_specs: vec![gh_spec],
+        ..Default::default()
+    };
+
+    // 1. Without credential capability or GH_TOKEN: Open + Effectful, NOT Pure.
+    let rep_open = plan(
+        &script,
+        &PlanOptions {
+            context: Some(gh_ctx.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rep_open.analysis.kind, AnalysisKind::Open);
+    assert_eq!(rep_open.analysis.effect_status, EffectStatus::Effectful);
+    assert!(!rep_open.analysis.pure);
+    assert!(
+        rep_open
+            .analysis
+            .still_requires
+            .iter()
+            .any(|r| r.capability == "credential:github")
+    );
+    assert_eq!(rep_open.analysis.remaining_effects.len(), 1);
+    assert_eq!(
+        rep_open.analysis.remaining_effects[0].operation,
+        "observe:network:gh pr list"
+    );
+    assert_matches_plan_schema(&rep_open, &dir, "open-effectful");
+
+    // 2. Supplying `credential:github` discharges the requirement (Open -> Closed),
+    //    while the network effect REMAINS intact (Effectful, pure == false)!
+    let rep_closed = plan(
+        &script,
+        &PlanOptions {
+            capabilities: vec!["credential:github".into()],
+            context: Some(gh_ctx),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rep_closed.analysis.kind, AnalysisKind::Closed);
+    assert_eq!(rep_closed.analysis.effect_status, EffectStatus::Effectful);
+    assert!(!rep_closed.analysis.pure);
+    assert!(rep_closed.analysis.still_requires.is_empty());
+    assert_eq!(rep_closed.analysis.remaining_effects.len(), 1);
+    assert_matches_plan_schema(&rep_closed, &dir, "closed-effectful");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn external_mise_context_preserves_public_task_and_template_binding_separately_from_helper() {
+    let dir = std::env::temp_dir().join(format!("nusage-plan-mise-ctx-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".config/review")).unwrap();
+
+    let helper = dir.join(".config/review/criterion.nu");
+    std::fs::write(
+        &helper,
+        r#"#!/usr/bin/env nus
+#USAGE arg "<question>"
+#USAGE flag "--format <fmt>" default="nuon"
+mergiraf merge a.toml b.toml c.toml -o out.toml
+"#,
+    )
+    .unwrap();
+
+    // Parse raw `mise tasks info --json` shape directly via `parse_context_json`.
+    let findings_json = json!({
+        "name": "review:architecture:criterion:findings",
+        "tags": ["ownership", "essential"],
+        "source": dir.join(".config/mise/config.review.toml").to_string_lossy(),
+        "config_sources": [dir.join(".config/mise/config.review.toml").to_string_lossy()],
+        "dir": dir.to_string_lossy(),
+        "file": null,
+        "run": [
+            "nus .config/review/criterion.nu --format={{ usage.format | quote }} -- {{ vars.question | quote }}"
+        ],
+        "usage_spec": {
+            "name": "review:architecture:criterion:findings",
+            "bin": "review:architecture:criterion:findings",
+            "unknown_flags": null,
+            "cmd": {
+                "name": "review:architecture:criterion:findings",
+                "args": [],
+                "flags": [
+                    {
+                        "name": "format",
+                        "usage": "--format <format>",
+                        "long": ["format"],
+                        "arg": {
+                            "name": "format",
+                            "usage": "<format>",
+                            "required": true,
+                            "choices": {
+                                "choices": ["nu", "nuon", "yaml"]
+                            }
+                        },
+                        "default": ["nu"]
+                    },
+                    {
+                        "name": "packet-dir",
+                        "usage": "--packet-dir <directory>",
+                        "long": ["packet-dir"],
+                        "arg": {
+                            "name": "directory",
+                            "usage": "<directory>",
+                            "required": true
+                        },
+                        "default": [""]
+                    }
+                ]
+            }
+        }
+    });
+    let mut findings_ctx = parse_context_json(&findings_json.to_string()).unwrap();
+    findings_ctx.active_profiles = vec!["review.architecture".into()];
+    findings_ctx
+        .selected_tools
+        .insert("mergiraf".into(), "0.16.0".into());
+
+    // Valid control: `review:architecture:criterion:findings --format=nuon` with its own context.
+    // Preserves public task identity and authoritative Usage bindings without scraping `run`.
+    let report = plan(
+        std::path::Path::new("review:architecture:criterion:findings"),
+        &PlanOptions {
+            cli_args: vec!["--format=nuon".into()],
+            context: Some(findings_ctx.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        report.call.public_task.as_deref(),
+        Some("review:architecture:criterion:findings")
+    );
+    assert_eq!(report.call.tags, vec!["ownership", "essential"]);
+    assert_eq!(report.call.helper_script, None);
+    assert_eq!(report.call.bound_arguments["flags"]["format"], "nuon");
+    assert_eq!(report.call.bound_arguments["flags"]["packet_dir"], "");
+    assert_eq!(report.context.active_profiles, vec!["review.architecture"]);
+    assert!(
+        report
+            .analysis
+            .still_requires
+            .iter()
+            .any(|r| r.capability == "mise:run-expansion"),
+        "expected explicit mise:run-expansion requirement: {:?}",
+        report.analysis.still_requires
+    );
+    assert_eq!(report.analysis.kind, AnalysisKind::Unsupported);
+    assert_eq!(report.analysis.effect_status, EffectStatus::Unknown);
+    assert_eq!(report.partial_eval.verdict, "unknown");
+    assert!(!report.analysis.pure);
+    assert_matches_plan_schema(&report, &dir, "mise-context-task");
+
+    // Finding 3 regression: `--nonexistent` and invalid choice must be rejected by Usage BEFORE
+    // presenting any bound arguments!
+    let err_nonexistent = plan(
+        std::path::Path::new("review:architecture:criterion:findings"),
+        &PlanOptions {
+            cli_args: vec!["--nonexistent".into()],
+            context: Some(findings_ctx.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err_nonexistent.message.contains("invalid arguments")
+            && err_nonexistent.message.contains("--nonexistent"),
+        "expected Usage rejection for --nonexistent, got: {err_nonexistent}"
+    );
+
+    let err_bad_fmt = plan(
+        std::path::Path::new("review:architecture:criterion:findings"),
+        &PlanOptions {
+            cli_args: vec!["--format=xml".into()],
+            context: Some(findings_ctx.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err_bad_fmt.message.contains("invalid arguments")
+            && err_bad_fmt.message.contains("Invalid choice"),
+        "expected Usage choice rejection for --format=xml, got: {err_bad_fmt}"
+    );
+
+    // Finding 3 regression: `review:review:outcome` valid (`pass`) vs missing arg vs invalid choice!
+    let outcome_json = json!({
+        "name": "review:review:outcome",
+        "dir": dir.to_string_lossy(),
+        "file": null,
+        "run": [
+            "{% if usage.observation == \"pass\" %}exit 0{% else %}exit 1{% endif %}"
+        ],
+        "usage_spec": {
+            "name": "review:review:outcome",
+            "bin": "review:review:outcome",
+            "unknown_flags": "error",
+            "cmd": {
+                "name": "review:review:outcome",
+                "args": [
+                    {
+                        "name": "observation",
+                        "usage": "<observation>",
+                        "required": true,
+                        "choices": {
+                            "choices": ["pass", "fail", "escalate", "incomplete", "unchanged", "uncovered"]
+                        }
+                    }
+                ],
+                "flags": []
+            }
+        }
+    });
+    let outcome_ctx = parse_context_json(&outcome_json.to_string()).unwrap();
+
+    let rep_outcome_pass = plan(
+        std::path::Path::new("review:review:outcome"),
+        &PlanOptions {
+            cli_args: vec!["pass".into()],
+            context: Some(outcome_ctx.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        rep_outcome_pass.call.public_task.as_deref(),
+        Some("review:review:outcome")
+    );
+    assert_eq!(
+        rep_outcome_pass.call.bound_arguments["args"]["observation"],
+        "pass"
+    );
+    assert_eq!(rep_outcome_pass.analysis.kind, AnalysisKind::Unsupported);
+    assert_eq!(
+        rep_outcome_pass.analysis.effect_status,
+        EffectStatus::Unknown
+    );
+
+    let err_missing_obs = plan(
+        std::path::Path::new("review:review:outcome"),
+        &PlanOptions {
+            cli_args: vec![],
+            context: Some(outcome_ctx.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err_missing_obs.message.contains("invalid arguments")
+            && err_missing_obs.message.contains("Missing required arg"),
+        "expected Missing required arg for review:review:outcome, got: {err_missing_obs}"
+    );
+
+    let err_bad_obs = plan(
+        std::path::Path::new("review:review:outcome"),
+        &PlanOptions {
+            cli_args: vec!["no-such-verdict".into()],
+            context: Some(outcome_ctx),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err_bad_obs.message.contains("invalid arguments")
+            && err_bad_obs.message.contains("Invalid choice"),
+        "expected Invalid choice for no-such-verdict, got: {err_bad_obs}"
+    );
+
+    // Finding 4 regression: requesting `review:architecture:criterion:findings` with
+    // `review:architecture:criterion:authority`'s context (same helper) MUST diagnose mismatch!
+    let mut authority_json = findings_json.clone();
+    authority_json["name"] = json!("review:architecture:criterion:authority");
+    authority_json["usage_spec"]["name"] = json!("review:architecture:criterion:authority");
+    authority_json["usage_spec"]["bin"] = json!("review:architecture:criterion:authority");
+    let authority_ctx = parse_context_json(&authority_json.to_string()).unwrap();
+
+    let err_mismatch = plan(
+        std::path::Path::new("review:architecture:criterion:findings"),
+        &PlanOptions {
+            cli_args: vec!["--format=nuon".into()],
+            context: Some(authority_ctx.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err_mismatch.message.contains("context task mismatch")
+            && err_mismatch
+                .message
+                .contains("review:architecture:criterion:findings")
+            && err_mismatch
+                .message
+                .contains("review:architecture:criterion:authority"),
+        "expected explicit context task mismatch diagnostic, got: {err_mismatch}"
+    );
+
+    // Requesting the direct helper file with a run-backed task context must also diagnose mismatch.
+    let err_file_vs_run = plan(
+        &helper,
+        &PlanOptions {
+            cli_args: vec!["q1".into()],
+            context: Some(authority_ctx),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err_file_vs_run.message.contains("context task mismatch"),
+        "expected context mismatch for direct helper + run-backed task, got: {err_file_vs_run}"
+    );
+
+    // Direct helper file with missing required `<question>` must also be rejected by Usage!
+    let err_direct_missing = plan(&helper, &PlanOptions::default()).unwrap_err();
+    assert!(
+        err_direct_missing.message.contains("invalid arguments")
+            && err_direct_missing.message.contains("Missing required arg"),
+        "expected Usage rejection on direct script with missing arg, got: {err_direct_missing}"
+    );
+
+    // File-backed task via explicit `MiseContext` preserves public task separately from helper.
+    let file_ctx = MiseContext {
+        task: Some(MiseTaskContext {
+            name: "review:file:task".into(),
+            tags: vec!["custom".into()],
+            dir: Some(dir.clone()),
+            file: Some(PathBuf::from(".config/review/criterion.nu")),
+            ..Default::default()
+        }),
+        selected_tools: BTreeMap::from([("mergiraf".into(), "0.16.0".into())]),
+        ..Default::default()
+    };
+    let rep_file = plan(
+        std::path::Path::new("review:file:task"),
+        &PlanOptions {
+            cli_args: vec!["q1".into()],
+            context: Some(file_ctx.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        rep_file.call.public_task.as_deref(),
+        Some("review:file:task")
+    );
+    assert_eq!(
+        rep_file.call.helper_script.as_deref(),
+        Some(helper.to_string_lossy().as_ref())
+    );
+    assert_eq!(rep_file.analysis.kind, AnalysisKind::Closed);
+    assert_eq!(rep_file.analysis.effect_status, EffectStatus::EffectFree);
+    assert!(rep_file.analysis.pure);
+    assert_matches_plan_schema(&rep_file, &dir, "mise-context-file-task");
+
+    // Passing the matching file path with its own file-backed task context succeeds too.
+    let rep_file_by_path = plan(
+        &helper,
+        &PlanOptions {
+            cli_args: vec!["q1".into()],
+            context: Some(file_ctx),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        rep_file_by_path.call.public_task.as_deref(),
+        Some("review:file:task")
+    );
+    assert_eq!(
+        rep_file_by_path.call.helper_script.as_deref(),
+        Some(helper.to_string_lossy().as_ref())
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn planner_soundness_counterexample_regressions_and_strict_cli() {
+    let dir = std::env::temp_dir().join(format!("nusage-plan-regressions-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("lib")).unwrap();
+
+    // Shared `lib/ctx.nu` reading `$env.MISE_TASK_NAME` and `lib/helper.nu` using `$in` (`Expr::Collect`),
+    // `do $compute`, `view source`, `^nu`, and `mv`.
+    std::fs::write(
+        dir.join("lib/ctx.nu"),
+        r#"def main [] {
+    if ($env.MISE_TASK_NAME? | is-empty) { error make {msg: "missing task"} }
+    { task: $env.MISE_TASK_NAME }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("lib/helper.nu"),
+        r#"export def replay [prog: path] {
+    ^nu -n $prog --format nuon
+}
+export def materialize [dest: path, compute: closure] {
+    let data = $in
+    let src = (view source $compute)
+    let res = ($data | do $compute)
+    $src | save --force "staged.tmp"
+    mv --force "staged.tmp" $dest
+}
+"#,
+    )
+    .unwrap();
+
+    // Counterexample 4 pattern: executing an unknown program via `^nu` must stay Unknown/Unsupported.
+    let replay_script = dir.join("replay.nu");
+    std::fs::write(
+        &replay_script,
+        r#"#!/usr/bin/env nus
+#USAGE arg "<program>"
+#USAGE flag "--format <fmt>" default="yaml"
+use lib/helper.nu
+let result = (helper replay $usage.args.program)
+match $usage.flags.format {
+    yaml => { $result | to yaml }
+    _ => { $result | to nuon }
+}
+"#,
+    )
+    .unwrap();
+    let rep_replay = plan(
+        &replay_script,
+        &PlanOptions {
+            cli_args: vec!["example.nu".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rep_replay.analysis.kind, AnalysisKind::Unsupported);
+    assert_eq!(rep_replay.analysis.effect_status, EffectStatus::Unknown);
+    assert!(!rep_replay.analysis.pure);
+    assert_matches_plan_schema(&rep_replay, &dir, "replay");
+
+    // Counterexample 5 pattern: `run lib/ctx.nu` + unresolved return value must NOT become empty pure!
+    let criterion_script = dir.join("criterion.nu");
+    std::fs::write(
+        &criterion_script,
+        r#"#!/usr/bin/env nus
+#USAGE arg "<q>"
+let ctx = (run lib/ctx.nu)
+$"($ctx.task):($usage.args.q)"
+"#,
+    )
+    .unwrap();
+    let rep_crit = plan(
+        &criterion_script,
+        &PlanOptions {
+            cli_args: vec!["q1".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rep_crit.analysis.kind, AnalysisKind::Unsupported);
+    assert!(!rep_crit.analysis.pure);
+    assert!(
+        rep_crit
+            .analysis
+            .still_requires
+            .iter()
+            .any(|r| r.capability == "env:MISE_TASK_NAME"),
+        "expected env:MISE_TASK_NAME requirement: {:?}",
+        rep_crit.analysis.still_requires
+    );
+    assert_matches_plan_schema(&rep_crit, &dir, "criterion");
+
+    // Counterexample 2 & 6 pattern: pipeline into `$in`-collecting helper with `save`, `mv`, `do`, `view source`.
+    let scale_script = dir.join("scale.nu");
+    std::fs::write(
+        &scale_script,
+        r#"#!/usr/bin/env nus
+#USAGE arg "<id>"
+use lib/helper.nu
+open "data.nuon" | helper materialize $"residuals/($usage.args.id).nu" {|x| $x }
+"#,
+    )
+    .unwrap();
+    let rep_scale = plan(
+        &scale_script,
+        &PlanOptions {
+            cli_args: vec!["example".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rep_scale.analysis.kind, AnalysisKind::Unsupported);
+    assert_eq!(rep_scale.analysis.effect_status, EffectStatus::Unknown);
+    assert!(!rep_scale.analysis.pure);
+    assert!(
+        rep_scale
+            .partial_eval
+            .concrete_reads
+            .contains(&"data.nuon".to_string())
+    );
+    assert!(
+        rep_scale
+            .partial_eval
+            .concrete_writes
+            .contains(&"residuals/example.nu".to_string()),
+        "expected concrete write residuals/example.nu, got {:?}",
+        rep_scale.partial_eval.concrete_writes
+    );
+    assert!(
+        rep_scale.diagnostics.iter().any(|d| d.level == "error"),
+        "expected blocking error diagnostic: {:?}",
+        rep_scale.diagnostics
+    );
+    assert_matches_plan_schema(&rep_scale, &dir, "scale");
+
+    // Verify CLI `nus plan --strict` exits non-zero on every unsupported script AND handles
+    // `--input-json null` cleanly!
+    let nus_exe = PathBuf::from(env!("CARGO_BIN_EXE_nus"));
+    for s in [&replay_script, &criterion_script, &scale_script] {
+        let out = Command::new(&nus_exe)
+            .args(["plan", "--strict"])
+            .arg(s)
+            .args(["--", "arg1"])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "expected --strict to fail on {}:\n{}",
+            s.display(),
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    let nullable = dir.join("nullable.nu");
+    std::fs::write(
+        &nullable,
+        "#!/usr/bin/env nus\n#NUSAGE nusage-input (\"oneof<int, nothing>\")\"v\" required=#true\nif $in == null { 10 } else { $in }\n",
+    )
+    .unwrap();
+    let out_null = Command::new(&nus_exe)
+        .args(["plan", "--strict", "--input-json", "null"])
+        .arg(&nullable)
+        .output()
+        .unwrap();
+    assert!(
+        out_null.status.success(),
+        "expected --strict --input-json null to succeed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out_null.stdout),
+        String::from_utf8_lossy(&out_null.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out_null.stdout).unwrap();
+    assert_eq!(parsed["call"]["pipeline_input"]["state"], "present");
+    assert_eq!(parsed["call"]["pipeline_input"]["value"], json!(null));
+    assert_eq!(parsed["analysis"]["pure"], true);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

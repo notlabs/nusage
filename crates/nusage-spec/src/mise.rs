@@ -1,7 +1,6 @@
 //! Reading mise task templates and task declarations from an enclosing workspace.
 //!
-//! Used by `#MISE extends="..."` header assembly and colon-scoped task type annotations
-//! such as `(env:bin)` or `(forge:issue)` without shelling out to `mise` on every parse.
+//! Used by `#MISE extends="..."` header assembly and colon-scoped task type annotations such as `(env:bin)` or `(forge:issue)` without shelling out to `mise` on every parse.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -35,8 +34,7 @@ pub struct TaskSpec {
 pub enum ResolvedTask {
     /// A file-backed `.nu` task script (exporting `parse`, `render`, `choices` directly).
     File { path: PathBuf },
-    /// A declarative TOML task extending a template whose backing `.nu` module implements
-    /// `parse <kind> <raw>`, `render <kind> <val>`, and `choices <kind>`.
+    /// A declarative TOML task extending a template whose backing `.nu` module implements `parse <kind> <raw>`, `render <kind> <val>`, and `choices <kind>`.
     Template {
         task: String,
         template: String,
@@ -388,8 +386,7 @@ fn extract_tool_version(val: &toml::Value) -> Option<String> {
     None
 }
 
-/// Normalize a mise `[tools]` key (e.g. `github:notlabs/nusage`, `npm:rulesync`, `jujutsu`)
-/// into candidate binary names that scripts may invoke.
+/// Normalize a mise `[tools]` key (e.g. `github:notlabs/nusage`, `npm:rulesync`, `jujutsu`) into candidate binary names that scripts may invoke.
 pub fn normalize_mise_tool(raw: &str) -> Vec<String> {
     let base = raw
         .rsplit_once(':')

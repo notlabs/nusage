@@ -209,3 +209,113 @@ fn a_script_output_schema_derives_its_nu_type_and_structured_contract() {
 
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn uppercase_short_only_and_mixed_case_flags_generate_and_conform() {
+    let dir = std::env::temp_dir().join(format!("nusage-flag-case-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let spec = dir.join("casey.usage.kdl");
+    let out = dir.join("casey.nu");
+    std::fs::write(
+        &spec,
+        r#"name "casey"
+bin "casey"
+cmd "run" {
+    flag "-b <branch>"
+    flag "-B <branch>"
+    flag "-Z <flag>" var=#true
+    flag "--Foo-Bar <val>"
+}
+"#,
+    )
+    .unwrap();
+
+    let generated = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "generate",
+            spec.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        generated.status.success(),
+        "generate failed: {}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    let chk = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args(["check", spec.to_str().unwrap(), out.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk.status.success(),
+        "check failed: {}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn binary_completer_expands_preceding_list_flags_for_usage() {
+    let dir = std::env::temp_dir().join(format!("nusage-list-flag-ctx-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let spec = dir.join("scope.usage.kdl");
+    let out = dir.join("scope.nu");
+    std::fs::write(
+        &spec,
+        r##"name "scope"
+bin "scope"
+cmd "run" {
+    flag "-p --pkg <pkg>" var=#true
+    arg "<task>"
+}
+complete "task" run=#"""
+{% for word in words %}{% if loop.index < words | length and (word == "-p" or word == "--pkg") %}echo "task-{{ words[loop.index] }}"
+{% endif %}{% endfor %}
+"""#
+"##,
+    )
+    .unwrap();
+
+    let generated = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "generate",
+            spec.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        generated.status.success(),
+        "generate failed: {}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+
+    let nu = Command::new("nu")
+        .args([
+            "-n",
+            "-c",
+            &format!(
+                "use '{}' *; 'scope run -p [alpha beta] ' | commandline complete --detailed | get value | to json -r",
+                out.display()
+            ),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        nu.status.success(),
+        "nu completion failed: {}",
+        String::from_utf8_lossy(&nu.stderr)
+    );
+    let got = String::from_utf8_lossy(&nu.stdout);
+    assert_eq!(got.trim(), r#"["task-alpha","task-beta"]"#);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}

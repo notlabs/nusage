@@ -17,10 +17,14 @@ bench = false
 
 [dependencies]
 nusage.workspace = true
+nusage-client.workspace = true
 nusage-plugin.workspace = true
 
 [dev-dependencies]
 nusage-plugin = { workspace = true, features = ["test"] }
+prost = "0.14"
+prost-types = "0.14"
+serde_json.workspace = true
 
 [lints]
 workspace = true

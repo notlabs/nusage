@@ -46,6 +46,8 @@ pub struct Analysis {
     pub header: Option<Diagnostic>,
     /// Why the script cannot have a module its calls name ([`crate::modules`]), which the interpreter would refuse it for.
     pub modules: Option<String>,
+    /// Static typed-error (`nusage-error`) match exhaustiveness and propagation diagnostics.
+    pub error_diagnostics: Vec<nusage_nu::plan::PlanDiagnostic>,
 }
 
 /// The analysis of the script at `script` as `source` has it, with the other scripts it reads as `texts` has them: an editor's, saved or not.
@@ -106,12 +108,32 @@ pub fn analyze(script: &Path, source: &str, texts: &Texts) -> Result<Analysis, D
         line.push_str(&nusage_nu::print_line(def));
         shadows.push((start..line.len(), shadow.target.clone()));
     }
+    let mut error_catalog = nusage_nu::plan::EffectCatalog::default();
+    let mut nu_lib_dirs = Vec::new();
+    if let Some(ws) = nusage_spec::mise::MiseWorkspace::discover(script) {
+        for spec_path in &ws.usage_specs {
+            error_catalog.load_spec_file(spec_path);
+        }
+        nu_lib_dirs.extend(ws.nu_lib_dirs);
+    }
+    let check_src = match source.split_once('\n') {
+        Some((_, rest)) => format!("{line}\n{rest}"),
+        None => line.clone(),
+    };
+    let error_diagnostics = nusage_nu::plan::check_script_errors_with_header(
+        &check_src,
+        source,
+        Some(script),
+        &nu_lib_dirs,
+        &error_catalog,
+    );
     Ok(Analysis {
         line,
         shadows,
         calls,
         header,
         modules,
+        error_diagnostics,
     })
 }
 

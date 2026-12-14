@@ -707,3 +707,41 @@ fn an_unsaved_callee_can_add_a_package_dependency() {
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn lsp_publishes_non_exhaustive_typed_error_diagnostic() {
+    let dir = std::env::temp_dir().join(format!("nusage-lsp-errors-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let spec_path = dir.join("gate.usage.kdl");
+    std::fs::write(
+        &spec_path,
+        r#"name "gate"
+bin "gate"
+cmd "check" {
+    nusage-error "Missing" code=2 channel="none"
+}
+"#,
+    )
+    .unwrap();
+    let mod_path = dir.join("gate.nu");
+    let generated = nusage::generate_with(&spec_path, Some(&mod_path), &[], None).unwrap();
+    std::fs::write(&mod_path, generated).unwrap();
+
+    let text = format!(
+        "#!/usr/bin/env nus\nuse {:?} *\nmatch (gate check) {{\n    {{ _tag: \"Ok\", value: $v }} => $v\n}}\n",
+        mod_path.to_string_lossy()
+    );
+    let Some((_, diagnostics)) = session(&text, None, &[]) else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    let messages = said(&diagnostics);
+    assert!(
+        messages.iter().any(|(line, msg)| *line == 2
+            && msg.contains("non-exhaustive match")
+            && msg.contains("Missing")),
+        "{messages:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

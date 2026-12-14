@@ -9,19 +9,31 @@
 mod args;
 pub mod effect;
 mod error;
+pub mod errors;
 mod header;
 pub mod http;
+pub mod input;
+mod merge;
 pub mod mise;
 mod overlay;
+pub mod protocol;
+pub mod require;
 mod tree;
 
 pub use args::{NODE as ARGS_NODE, OutputArgs, flag_word};
 pub use effect::{CommandEffects, EffectKind, EffectSpec, NODE as EFFECT_NODE};
 pub use error::Diagnostic;
+pub use errors::{CommandErrors, ErrorChannel, ErrorMatcher, ErrorSpec, NODE as ERROR_NODE};
 pub use header::{
     Header, HeaderNode, ScriptHeader, Texts, read_header, read_header_in, read_subcommand_header,
 };
+pub use input::{
+    CommandInputs, ENCODE as INPUT_ENCODE_NODE, InputSpec, NODE as INPUT_NODE,
+    VIA as INPUT_VIA_NODE,
+};
+pub use merge::merge_kdl;
+pub use require::{CommandRequirements, NODE as REQUIRE_NODE, RequirementSpec};
 pub use tree::{
-    Assembled, CommandPath, Provider, Source, assemble, assemble_http, assemble_in, assemble_text,
-    assemble_with, command_at,
+    Assembled, CommandPath, Provider, Source, assemble, assemble_http, assemble_in,
+    assemble_protocol, assemble_text, assemble_with, command_at,
 };

@@ -1,9 +1,18 @@
-# clap
+# Reading a Usage spec from Clap
 
-The usage spec of a binary that ships none, read from the clap command its crate builds, as jj-cli builds jj's.
-The extractor is a binary crate in a workspace of its own under `../../catalog/packages/<bin>/spec/`: its `Cargo.toml` names the binary and its crate under `[package.metadata.clap-spec]` and depends on `clap-spec = { package = "clap-usage", path = "../../../../crates/clap-usage" }` and on the crate at `=<version>`, with the features its release is built with; its `main.rs` passes the crate's command, with whatever the binary's own `main` adds to it, to `clap_spec::main`.
-The entry is `spec = { clap = "spec" }`.
+An extractor builds the same Clap command as the binary on PATH.
+It has its own Cargo workspace and lockfile so building `nus` does not build the external CLI.
+Run the JJ extractor from the repository root with the desired output path.
 
-`spec.nu` moves the extractor to the version of the binary on PATH, builds and runs it, and writes the spec with the extractor's `Cargo.lock`.
-Compiling the crate is slow, so the spec is committed and written again only for a new version.
-A crate whose command is private to its `main` needs a fork that makes it a library function; `spec.nu` does not move a fork.
+```sh
+nus crates/clap-usage/spec.nu crates/clap-usage/jj --out jj.usage.kdl
+```
+
+`spec.nu` reads `[package.metadata.clap-spec]`, pins the registry dependency to the installed version and writes the spec when the version changes.
+Use `--force` after changing the extractor. Git and path dependencies are only checked.
+
+Use `clap_spec::main` for static commands.
+The [JJ extractor](jj/src/main.rs) uses `main_with` to attach a Usage completer to each argument with a Clap provider.
+JJ supplies the live values and descriptions on Tab.
+The Fish protocol is a tab-separated output format and requires no Fish installation.
+Keep local adjustments in overlays so the base spec can be regenerated.

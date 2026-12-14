@@ -3,17 +3,24 @@
 //! A wrapper's body hands `nus request` what the mapping says the call sends, the path parameters, query and headers from its typed parameters and the body from its input, and decodes the response as a binary wrapper decodes an output, with the same helper and the same hold to the schema when decoding fails.
 //! The root says where the service is.
 
-use nusage_model::{Auth, Body, Command, CommandTree, Execution, Location, Request, Service};
+use nusage_model::{
+    Auth, Body, Command, CommandTree, ErrorMatcher, Execution, Location, Request, Service,
+};
 use nusage_nu::{CommandName, Def, Expr, Ident, Item, Module, Params, Stmt, SyntaxError, Type};
 
-use crate::binary::{DECODED, HELPERS, call, decode_stages};
+use crate::binary::{
+    CompletionSpec, DECODED, HELPERS, RESULT_HELPERS, call, decode_stages, defect_expr, err_record,
+    err_value_expr, needs_decoded, needs_result_helpers, ok_record, ok_value_expr, spec_completer,
+};
 use crate::common::{Target, attr_usage_alias, doc_of, nu_params, usage_attrs};
 
 /// The helpers that make a request, carried by every service module.
 const REQUEST: &str = include_str!("http-helpers.nu");
+/// Structured status+body request helper carried when any command declares `nusage-error`.
+const REQUEST_RAW: &str = include_str!("http-result-helpers.nu");
 
 /// The module for a service: the helpers, then a wrapper per command.
-pub fn module(tree: &CommandTree) -> Result<Module, SyntaxError> {
+pub fn module(tree: &CommandTree, spec: Option<CompletionSpec>) -> Result<Module, SyntaxError> {
     let service = tree.service.as_ref().ok_or_else(|| {
         SyntaxError("the HTTP target wraps a spec with an HTTP mapping".to_string())
     })?;
@@ -21,13 +28,17 @@ pub fn module(tree: &CommandTree) -> Result<Module, SyntaxError> {
         Item::Verbatim(HELPERS.to_string()),
         Item::Verbatim(REQUEST.to_string()),
     ];
-    if tree.commands.iter().any(|command| {
-        command
-            .structured
-            .as_ref()
-            .is_some_and(|s| s.schema.is_some())
-    }) {
+    if tree.commands.iter().any(Command::has_errors) {
+        items.push(Item::Verbatim(REQUEST_RAW.to_string()));
+    }
+    if let Some(spec) = spec {
+        items.push(Item::Verbatim(spec_completer(&tree.bin, spec)));
+    }
+    if needs_decoded(tree) {
         items.push(Item::Verbatim(DECODED.to_string()));
+    }
+    if needs_result_helpers(tree) {
+        items.push(Item::Verbatim(RESULT_HELPERS.to_string()));
     }
     for command in &tree.commands {
         let def = wrapper(tree, service, command)
@@ -74,7 +85,12 @@ fn wrapper(tree: &CommandTree, service: &Service, command: &Command) -> Result<D
                 )?])],
             });
         }
-        Execution::Script(_) | Execution::External => {
+        Execution::Script(_)
+        | Execution::External
+        | Execution::Graphql(_)
+        | Execution::Rpc(_)
+        | Execution::Mcp(_)
+        | Execution::Grpc(_) => {
             return Err(SyntaxError(
                 "not a request of the service; the HTTP target only wraps those".to_string(),
             ));
@@ -95,50 +111,119 @@ fn wrapper(tree: &CommandTree, service: &Service, command: &Command) -> Result<D
         Some(Body { ty: None, .. }) => Type::new("any")?,
         None => Type::new("nothing")?,
     };
-    let output = match &command.output {
+    let output = match command.result_type() {
         Some(output) => Type::new(output.as_str())?,
         None => Type::new("string")?,
     };
-    // Then the decoding, as a binary wrapper's. A decoded output binds the response first,
-    // and a `let` does not pass the wrapper's input on, so the body is bound before it.
-    let body = match &command.structured {
-        Some(structured) if structured.schema.is_some() => {
-            let schema: serde_json::Value =
-                serde_json::from_str(structured.schema.as_deref().unwrap_or_default())
-                    .map_err(|err| SyntaxError(format!("the output's schema: {err}")))?;
-            let text = Ident::new("text")?;
-            let mut args = vec![
-                Expr::Var(text.clone()),
-                Expr::Str(schema.to_string()),
-                Expr::Closure(Box::new(Expr::Pipeline(decode_stages(structured)?))),
-            ];
-            if structured.framing == nusage_model::Framing::Jsonl {
-                args.push(Expr::Str("--lines".into()));
-            }
-            let mut body = Vec::new();
-            let carried = if request.body.is_some() {
-                let bound = Ident::new("body")?;
-                body.push(Stmt::Let {
-                    name: bound.clone(),
-                    value: Expr::Var(Ident::new("in")?),
-                });
-                bound
-            } else {
-                Ident::new("in")?
-            };
-            let run = call(
-                "nus request",
-                vec![request_record(tree, service, base, request, carried)?],
-            )?;
-            body.push(Stmt::Let {
-                name: text,
-                value: run,
+    // When `nusage-error` variants are declared, capture status + body via `nus request-raw` so
+    // 2xx becomes `Ok`, declared statuses become `Err`, and undeclared statuses or schema
+    // mismatches raise a `Defect` (`error make`).
+    let body = if command.has_errors() {
+        let mut stmts = Vec::new();
+        let carried = if request.body.is_some() {
+            let bound = Ident::new("body")?;
+            stmts.push(Stmt::Let {
+                name: bound.clone(),
+                value: Expr::Var(Ident::new("in")?),
             });
-            body.push(Stmt::Pipeline(vec![call("nus decoded", args)?]));
-            body
+            bound
+        } else {
+            Ident::new("in")?
+        };
+        let resp = Ident::new("resp")?;
+        stmts.push(Stmt::Let {
+            name: resp.clone(),
+            value: call(
+                "nus request-raw",
+                vec![request_record(tree, service, base, request, carried)?],
+            )?,
+        });
+        let resp_body = Expr::Cell {
+            var: resp.clone(),
+            path: vec!["body".into()],
+        };
+        let mut arms = Vec::with_capacity(command.errors.len() + 2);
+        let ok_val = ok_value_expr(resp_body.clone(), command.structured.as_ref())?;
+        arms.push(("200..299".to_string(), ok_record(ok_val)));
+        for variant in &command.errors {
+            let Some(ErrorMatcher::HttpStatus { status }) = &variant.matcher else {
+                return Err(SyntaxError(format!(
+                    "HTTP error `{}` requires a status code matcher",
+                    variant.tag
+                )));
+            };
+            let data = err_value_expr(resp_body.clone(), variant)?;
+            arms.push((status.to_string(), err_record(&variant.tag, data)));
         }
-        Some(structured) => {
-            let run = call(
+        arms.push((
+            "$status".to_string(),
+            defect_expr(
+                r#"$"($resp.method | str uppercase) ($resp.url) answered undeclared status ($status)\n($resp.body)""#,
+            )?,
+        ));
+        stmts.push(Stmt::Pipeline(vec![Expr::Match {
+            scrutinee: Box::new(Expr::Cell {
+                var: resp,
+                path: vec!["status".into()],
+            }),
+            arms,
+        }]));
+        stmts
+    } else {
+        // Then the decoding, as a binary wrapper's. A decoded output binds the response first,
+        // and a `let` does not pass the wrapper's input on, so the body is bound before it.
+        match &command.structured {
+            Some(structured) if structured.schema.is_some() => {
+                let schema: serde_json::Value =
+                    serde_json::from_str(structured.schema.as_deref().unwrap_or_default())
+                        .map_err(|err| SyntaxError(format!("the output's schema: {err}")))?;
+                let text = Ident::new("text")?;
+                let mut args = vec![
+                    Expr::Var(text.clone()),
+                    Expr::Str(schema.to_string()),
+                    Expr::Closure(Box::new(Expr::Pipeline(decode_stages(structured)?))),
+                ];
+                if structured.framing == nusage_model::Framing::Jsonl {
+                    args.push(Expr::Str("--lines".into()));
+                }
+                let mut body = Vec::new();
+                let carried = if request.body.is_some() {
+                    let bound = Ident::new("body")?;
+                    body.push(Stmt::Let {
+                        name: bound.clone(),
+                        value: Expr::Var(Ident::new("in")?),
+                    });
+                    bound
+                } else {
+                    Ident::new("in")?
+                };
+                let run = call(
+                    "nus request",
+                    vec![request_record(tree, service, base, request, carried)?],
+                )?;
+                body.push(Stmt::Let {
+                    name: text,
+                    value: run,
+                });
+                body.push(Stmt::Pipeline(vec![call("nus decoded", args)?]));
+                body
+            }
+            Some(structured) => {
+                let run = call(
+                    "nus request",
+                    vec![request_record(
+                        tree,
+                        service,
+                        base,
+                        request,
+                        Ident::new("in")?,
+                    )?],
+                )?;
+                let mut stages = vec![run];
+                stages.extend(decode_stages(structured)?);
+                vec![Stmt::Pipeline(stages)]
+            }
+            None => vec![Stmt::Pipeline(vec![call(
                 "nus request",
                 vec![request_record(
                     tree,
@@ -147,21 +232,8 @@ fn wrapper(tree: &CommandTree, service: &Service, command: &Command) -> Result<D
                     request,
                     Ident::new("in")?,
                 )?],
-            )?;
-            let mut stages = vec![run];
-            stages.extend(decode_stages(structured)?);
-            vec![Stmt::Pipeline(stages)]
+            )?])],
         }
-        None => vec![Stmt::Pipeline(vec![call(
-            "nus request",
-            vec![request_record(
-                tree,
-                service,
-                base,
-                request,
-                Ident::new("in")?,
-            )?],
-        )?])],
     };
     Ok(Def {
         export: true,

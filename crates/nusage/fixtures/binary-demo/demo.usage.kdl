@@ -8,15 +8,24 @@ cmd "install" help="Install a plugin" {
     arg "<plugin>" help="Plugin to install"
     arg "[version]" help="Version to install" default="latest"
     flag "-g --global" help="Install for every project"
-    flag "-d --dir <dir>" help="Install into this directory"
+    flag "-d --dir <dir>" require_equals=#true help="Install into this directory"
     flag "--env <env>" help="Environment to install into"
 }
 
 cmd "run" help="Run a task" {
-    arg "<task>" help="Task to run"
+    arg "<task>" double_dash=automatic help="Task to run"
     arg "[args]..." help="Arguments for the task"
     flag "-e --set <var>" help="Variable to set, repeatable" var=#true
     complete "task" descriptions=#true run="echo \"build:Build it\ntest:Test it\""
+}
+
+cmd "dispatch" help="Run a command found in the current project" {
+    mount run="echo 'cmd build { arg <target> { choices dev prod } }'"
+}
+
+cmd "reload" help="Replace a session's command" {
+    arg "[session]"
+    arg "[command]..." double_dash=required
 }
 
 cmd "status" help="Show status" {

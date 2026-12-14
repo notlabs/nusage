@@ -5,19 +5,26 @@ use std::fs;
 use std::path::Path;
 
 use nusage_spec::effect::parse_catalog_kdl;
-use nusage_spec::{CommandPath, EffectKind, EffectSpec};
+use nusage_spec::errors::{effective_errors, parse_catalog_kdl as parse_errors_catalog_kdl};
+use nusage_spec::require::{
+    effective_requirements, parse_catalog_kdl as parse_requirements_catalog_kdl,
+};
+use nusage_spec::{
+    CommandErrors, CommandPath, CommandRequirements, EffectKind, EffectSpec, ErrorSpec,
+    RequirementSpec,
+};
 
-/// Monotone classification derived from a set of effect entries.
+/// Monotone effect classification derived from a set of effect entries.
+/// Policy decisions (caching, auto-convergence, gating) belong to Mise/Bri, not nusage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Classification {
     pub verdict: String,
-    pub cell_kind: String,
-    pub cacheable: bool,
-    pub auto_converge: bool,
 }
 
-/// Map a set of `(kind, authority)` pairs onto the top-level verdict & `cell` classification.
-pub fn classify_effects<'a>(effects: impl IntoIterator<Item = (EffectKind, &'a str)>) -> Classification {
+/// Map a set of `(kind, authority)` pairs onto the top-level effect verdict.
+pub fn classify_effects<'a>(
+    effects: impl IntoIterator<Item = (EffectKind, &'a str)>,
+) -> Classification {
     let mut max_rank = 0u8;
     for (kind, auth) in effects {
         let r = kind.rank(auth);
@@ -25,37 +32,15 @@ pub fn classify_effects<'a>(effects: impl IntoIterator<Item = (EffectKind, &'a s
             max_rank = r;
         }
     }
-    match max_rank {
-        0 => Classification {
-            verdict: "pure".into(),
-            cell_kind: "derivation".into(),
-            cacheable: true,
-            auto_converge: true,
-        },
-        1 | 2 => Classification {
-            verdict: "workspace".into(),
-            cell_kind: "derivation".into(),
-            cacheable: true,
-            auto_converge: true,
-        },
-        3 => Classification {
-            verdict: "observe".into(),
-            cell_kind: "observation".into(),
-            cacheable: false,
-            auto_converge: false,
-        },
-        4 => Classification {
-            verdict: "mutate".into(),
-            cell_kind: "impure".into(),
-            cacheable: false,
-            auto_converge: false,
-        },
-        _ => Classification {
-            verdict: "unknown".into(),
-            cell_kind: "unknown".into(),
-            cacheable: false,
-            auto_converge: false,
-        },
+    let verdict = match max_rank {
+        0 => "pure",
+        1 | 2 => "workspace",
+        3 => "observe",
+        4 => "mutate",
+        _ => "unknown",
+    };
+    Classification {
+        verdict: verdict.into(),
     }
 }
 
@@ -103,6 +88,10 @@ pub fn lookup_builtin_effect(
         "which" => Some((EffectKind::Read, "workspace")),
         "input" | "input list" | "input listen" => Some((EffectKind::Observe, "stdin")),
         "run-external" => Some((EffectKind::Unknown, "external:dynamic")),
+        "run" => Some((EffectKind::Unknown, "nu:run")),
+        "do" | "view source" | "source" | "source-env" | "overlay use" | "eval" => {
+            Some((EffectKind::Unknown, "nu:dynamic"))
+        }
         _ if cmd_name.starts_with("http ") => Some((EffectKind::Observe, "network")),
         _ if cmd_name.starts_with("random ") => Some((EffectKind::Observe, "rng")),
         _ if cmd_name.starts_with("sys ") => Some((EffectKind::Observe, "host")),
@@ -129,7 +118,9 @@ pub fn lookup_builtin_effect(
                 EffectKind::Read
             },
             authority: if ext { "external-fs" } else { "workspace" }.into(),
-            reads: concrete_path.map(|p| vec![p.to_string()]).unwrap_or_default(),
+            reads: concrete_path
+                .map(|p| vec![p.to_string()])
+                .unwrap_or_default(),
             writes: Vec::new(),
         };
     }
@@ -144,7 +135,9 @@ pub fn lookup_builtin_effect(
             },
             authority: if ext { "external-fs" } else { "workspace" }.into(),
             reads: Vec::new(),
-            writes: concrete_path.map(|p| vec![p.to_string()]).unwrap_or_default(),
+            writes: concrete_path
+                .map(|p| vec![p.to_string()])
+                .unwrap_or_default(),
         };
     }
 
@@ -167,25 +160,39 @@ pub struct ResolvedCliEffect {
     pub writes: Vec<String>,
 }
 
-/// Merged CLI effect catalog keyed by command word sequence (e.g. `["jj", "git", "fetch"]`).
+/// Merged CLI effect, requirement, and declared-error catalog keyed by command word sequence (e.g. `["jj", "git", "fetch"]`).
 #[derive(Debug, Clone, Default)]
 pub struct EffectCatalog {
     entries: BTreeMap<CommandPath, EffectSpec>,
+    requirements: CommandRequirements,
+    errors: CommandErrors,
 }
 
 impl EffectCatalog {
     /// Create a catalog pre-seeded with standard workspace & core CLI effects.
     pub fn with_defaults() -> Self {
         let mut cat = Self::default();
-        let _ = cat.load_kdl(DEFAULT_CATALOG_KDL, Path::new("<builtin-catalog.usage.kdl>"));
+        let _ = cat.load_kdl(
+            DEFAULT_CATALOG_KDL,
+            Path::new("<builtin-catalog.usage.kdl>"),
+        );
         cat
     }
 
-    /// Merge `nusage-effect` declarations from a KDL string (either a multi-tool catalog or a
-    /// single binary's `.usage.kdl`).
+    /// Merge `nusage-effect`, `nusage-require`, and `nusage-error` declarations from a KDL string (either a multi-tool catalog or a single binary's `.usage.kdl`).
     pub fn load_kdl(&mut self, kdl: &str, file: &Path) -> Result<(), nusage_spec::Diagnostic> {
         let parsed = parse_catalog_kdl(kdl, file)?;
         self.entries.extend(parsed);
+        if let Ok(parsed_reqs) = parse_requirements_catalog_kdl(kdl, file) {
+            for (path, specs) in parsed_reqs {
+                self.requirements.entry(path).or_default().extend(specs);
+            }
+        }
+        if let Ok(parsed_errors) = parse_errors_catalog_kdl(kdl, file) {
+            for (path, specs) in parsed_errors {
+                self.errors.entry(path).or_default().extend(specs);
+            }
+        }
         Ok(())
     }
 
@@ -223,6 +230,71 @@ impl EffectCatalog {
         );
     }
 
+    /// Insert declared error tags for a command path directly (useful in tests).
+    pub fn insert_errors(&mut self, words: &[&str], tags: &[&str]) {
+        let path = CommandPath(words.iter().map(|s| (*s).to_string()).collect());
+        let specs: Vec<ErrorSpec> = tags
+            .iter()
+            .map(|tag| ErrorSpec {
+                tag: (*tag).to_string(),
+                help: None,
+                matcher: None,
+                ty: None,
+                framing: None,
+                media_type: None,
+                schema: None,
+                decode: None,
+                hide: false,
+                line: 0,
+            })
+            .collect();
+        self.errors.entry(path).or_default().extend(specs);
+    }
+
+    /// Resolve effective declared `nusage-error` tags for `(bin, args)` using ancestor inheritance (up to 4 leading non-flag subcommand words).
+    pub fn resolve_errors(&self, bin: &str, args: &[String]) -> Vec<String> {
+        if self.errors.is_empty() {
+            return Vec::new();
+        }
+        let subwords: Vec<String> = args
+            .iter()
+            .take_while(|a| !a.starts_with('-') && !a.starts_with('$') && *a != "<unknown>")
+            .take(4)
+            .cloned()
+            .collect();
+        let mut full = Vec::with_capacity(subwords.len() + 1);
+        full.push(bin.to_string());
+        full.extend(subwords);
+        let path = CommandPath(full);
+        match effective_errors(&self.errors, &path, Path::new("<catalog>")) {
+            Ok(resolved) => resolved.into_iter().map(|e| e.tag).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Insert declared capability requirements for a command path directly (useful in tests).
+    pub fn insert_requirements(&mut self, words: &[&str], reqs: Vec<RequirementSpec>) {
+        let path = CommandPath(words.iter().map(|s| (*s).to_string()).collect());
+        self.requirements.entry(path).or_default().extend(reqs);
+    }
+
+    /// Resolve effective declared `nusage-require` capabilities for `(bin, args)` using ancestor inheritance (up to 4 leading non-flag subcommand words).
+    pub fn resolve_requirements(&self, bin: &str, args: &[String]) -> Vec<RequirementSpec> {
+        if self.requirements.is_empty() {
+            return Vec::new();
+        }
+        let subwords: Vec<String> = args
+            .iter()
+            .take_while(|a| !a.starts_with('-') && !a.starts_with('$') && *a != "<unknown>")
+            .take(4)
+            .cloned()
+            .collect();
+        let mut full = Vec::with_capacity(subwords.len() + 1);
+        full.push(bin.to_string());
+        full.extend(subwords);
+        effective_requirements(&self.requirements, &CommandPath(full))
+    }
+
     /// Check whether a root binary name is known in this catalog.
     pub fn has_bin(&self, bin: &str) -> bool {
         self.entries
@@ -230,8 +302,7 @@ impl EffectCatalog {
             .any(|p| p.words().first().is_some_and(|w| w == bin))
     }
 
-    /// Resolve a CLI invocation `(bin, args)` using longest subcommand prefix match and bind any
-    /// `reads`/`writes` argument/flag selectors against concrete `args`.
+    /// Resolve a CLI invocation `(bin, args)` using longest subcommand prefix match and bind any `reads`/`writes` argument/flag selectors against concrete `args`.
     pub fn resolve(&self, bin: &str, args: &[String]) -> ResolvedCliEffect {
         let subwords: Vec<String> = args
             .iter()
@@ -330,11 +401,12 @@ fn bind_io_specs(selectors: &[String], tail: &[String]) -> Vec<String> {
                     push_unique(&mut bound, v);
                 }
             }
-        } else if in_flag_group && sel.starts_with('-') {
-            if let Some(vals) = flag_values.get(sel) {
-                for v in vals {
-                    push_unique(&mut bound, v);
-                }
+        } else if in_flag_group
+            && sel.starts_with('-')
+            && let Some(vals) = flag_values.get(sel)
+        {
+            for v in vals {
+                push_unique(&mut bound, v);
             }
         }
     }
@@ -421,8 +493,8 @@ cmd "likec4" {
 
 cmd "curl" { nusage-effect "observe" authority="network" }
 cmd "mktemp" { nusage-effect "write" authority="workspace" }
-cmd "node" { nusage-effect "read" authority="workspace" reads="arg:0" }
-cmd "nu" { nusage-effect "read" authority="workspace" }
+cmd "node" { nusage-effect "unknown" authority="external:interpreter" }
+cmd "nu" { nusage-effect "unknown" authority="external:interpreter" }
 cmd "rg" { nusage-effect "read" authority="workspace" }
 cmd "fd" { nusage-effect "read" authority="workspace" }
 "#;

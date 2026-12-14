@@ -512,6 +512,18 @@ impl Document {
                 "message": finding.message,
             }));
         }
+        for diag in &analysis.error_diagnostics {
+            let line = diag.line.saturating_sub(1);
+            let width = units(self.line(line), encoding);
+            let severity = if diag.level == "error" { 1 } else { 2 };
+            found.push(json!({
+                "range": {"start": {"line": line, "character": 0}, "end": {"line": line, "character": width}},
+                "severity": severity,
+                "code": diag.code,
+                "source": "nus",
+                "message": diag.message,
+            }));
+        }
         found
     }
 

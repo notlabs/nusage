@@ -15,8 +15,7 @@ pub struct Header {
     /// The command's own nodes, in order, with their verbatim text and annotations.
     /// For a script this is the whole header; for a `cmd` node of a spec file, its children other than nested `cmd`s.
     pub nodes: Vec<HeaderNode>,
-    /// Nodes expanded from `include file="..."` and `#MISE extends="..."`, preserving KDL type annotations
-    /// without altering the verbatim `nodes` emitted as `@usage` attributes.
+    /// Nodes expanded from `include file="..."` and `#MISE extends="..."`, preserving KDL type annotations without altering the verbatim `nodes` emitted as `@usage` attributes.
     pub extra_nodes: Vec<HeaderNode>,
     /// usage `about` or a `cmd`'s `help`: the description.
     pub about: Option<String>,
@@ -69,6 +68,14 @@ pub struct ScriptHeader {
     pub cmd: usage::SpecCommand,
     /// The declarations of the commands the spec's own `cmd` nodes declare below this one, by their path under it.
     pub nested: BTreeMap<crate::CommandPath, Header>,
+    /// Declared `nusage-error` variants lifted from this script's header (and nested `cmd` blocks).
+    pub errors: crate::errors::CommandErrors,
+    /// Declared `nusage-input` contracts lifted from this script's header (and nested `cmd` blocks).
+    pub inputs: crate::input::CommandInputs,
+    /// Declared `nusage-effect` annotations lifted from this script's header (and nested `cmd` blocks).
+    pub effects: crate::effect::CommandEffects,
+    /// Declared `nusage-require` capability requirements lifted from this script's header.
+    pub requirements: crate::require::CommandRequirements,
 }
 
 /// Lines that open or continue a header. Only the `#` comment prefix: these are Nushell files.
@@ -78,10 +85,114 @@ fn header_line(line: &str) -> Option<&str> {
         .or_else(|| line.strip_prefix("# [USAGE]"))
 }
 
+/// Lines that declare nusage-only extensions (`nusage-input`, `nusage-error`, `nusage-effect`, `nusage-require`) outside `#USAGE`, so Mise and raw `usage` parse `#USAGE` without warnings or dropped contracts.
+fn nusage_header_line(line: &str) -> Option<&str> {
+    line.strip_prefix("#NUSAGE")
+        .or_else(|| line.strip_prefix("#[NUSAGE]"))
+        .or_else(|| line.strip_prefix("# [NUSAGE]"))
+}
+
 fn blank_comment(line: &str) -> bool {
     line.strip_prefix('#')
         .map(|rest| rest.trim().is_empty())
         .unwrap_or(false)
+}
+
+/// Extract `#NUSAGE` extension lines (with 1-based line numbers) from a script's leading comment header block, stopping at the first code line.
+/// Rejects `#NUSAGE` interleaved inside a `#USAGE` block so Mise and raw `usage` always see one contiguous `#USAGE` block.
+pub fn extract_nusage_lines(path: &Path, source: &str) -> Result<Vec<(usize, String)>, Diagnostic> {
+    let mut lines = Vec::new();
+    let mut seen_usage = false;
+    let mut seen_nusage_after_usage = false;
+    for (index, line) in source.lines().enumerate() {
+        let trimmed = line.trim();
+        if index == 0 && trimmed.starts_with("#!") {
+            continue;
+        }
+        if let Some(rest) = nusage_header_line(line) {
+            if seen_usage {
+                seen_nusage_after_usage = true;
+            }
+            lines.push((index + 1, rest.trim().to_string()));
+        } else if header_line(line).is_some() {
+            if seen_nusage_after_usage {
+                return Err(Diagnostic::new(
+                    path,
+                    "do not interleave `#NUSAGE` between `#USAGE` lines (Mise and `usage` read one contiguous `#USAGE` block); place `#NUSAGE` either before or after the `#USAGE` block",
+                )
+                .at_line(index + 1));
+            }
+            seen_usage = true;
+        } else if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        } else {
+            break;
+        }
+    }
+    Ok(lines)
+}
+
+fn is_nusage_extension_node(name: &str) -> bool {
+    matches!(
+        name,
+        crate::errors::NODE | crate::input::NODE | crate::effect::NODE | crate::require::NODE
+    )
+}
+
+fn validate_nusage_only_nodes(
+    nodes: &[KdlNode],
+    path: &Path,
+    line_of: &impl Fn(usize) -> usize,
+) -> Result<(), Diagnostic> {
+    for node in nodes {
+        let name = node.name().value();
+        if is_nusage_extension_node(name) {
+            continue;
+        }
+        if name == "cmd" {
+            if let Some(children) = node.children() {
+                validate_nusage_only_nodes(children.nodes(), path, line_of)?;
+            }
+            continue;
+        }
+        return Err(Diagnostic::new(
+            path,
+            format!(
+                "`#NUSAGE` only accepts nusage extension nodes (`{}`, `{}`, `{}`, `{}`); declare `{name}` in `#USAGE`",
+                crate::input::NODE,
+                crate::errors::NODE,
+                crate::effect::NODE,
+                crate::require::NODE,
+            ),
+        )
+        .at_line(line_of(node.span().offset())));
+    }
+    Ok(())
+}
+
+fn reject_nusage_nodes_in_usage_header(
+    nodes: &[KdlNode],
+    path: &Path,
+    line_of: &impl Fn(usize) -> usize,
+) -> Result<(), Diagnostic> {
+    for node in nodes {
+        let name = node.name().value();
+        if is_nusage_extension_node(name) {
+            return Err(Diagnostic::new(
+                path,
+                format!(
+                    "declare `{name}` in `#NUSAGE` lines instead of `#USAGE` so Mise and raw `usage` parse `#USAGE` without warnings or dropped contracts"
+                ),
+            )
+            .at_line(line_of(node.span().offset())));
+        }
+        if name == "cmd"
+            && let Some(children) = node.children()
+        {
+            reject_nusage_nodes_in_usage_header(children.nodes(), path, line_of)?;
+        }
+    }
+    Ok(())
 }
 
 /// The header lines of a script, each with its 1-based line number, as usage reads them: a shebang first, then `#USAGE` lines, blank comment lines allowed between them, stopping at the first other line.
@@ -256,8 +367,7 @@ fn mise_extends(source: &str) -> Option<String> {
         })
 }
 
-/// Expand `include file="..."` nodes recursively to collect `HeaderNode`s (preserving KDL type annotations)
-/// and, when `inline_kdl` is true, produce self-contained KDL whose relative includes have already been resolved.
+/// Expand `include file="..."` nodes recursively to collect `HeaderNode`s (preserving KDL type annotations) and, when `inline_kdl` is true, produce self-contained KDL whose relative includes have already been resolved.
 pub(crate) fn expand_included_nodes(
     doc: &KdlDocument,
     base_dir: &Path,
@@ -310,8 +420,7 @@ pub(crate) fn expand_included_nodes(
     }
 }
 
-/// Inline relative `include file="..."` inside a template's KDL against `template_dir` so `usage`
-/// resolves them cleanly when the template KDL is prepended to a script in another directory.
+/// Inline relative `include file="..."` inside a template's KDL against `template_dir` so `usage` resolves them cleanly when the template KDL is prepended to a script in another directory.
 fn inline_template_includes(
     kdl: &str,
     template_dir: &Path,
@@ -367,19 +476,21 @@ fn read(path: &Path, subcommand: Option<&str>, texts: &Texts) -> Result<ScriptHe
             .map_err(|err| Diagnostic::new(path, format!("cannot read: {err}")))?,
     };
     let header = extract(path, &source)?;
+    let nusage_lines = extract_nusage_lines(path, &source)?;
     // As usage reads a script: the hidden spec beside it when there is one, in place of its
     // header, else its header. Either is read with its own path, which a relative `include`
     // is relative to.
-    let (spec_path, lines) = match sidecar(path, texts) {
+    let used_sidecar = sidecar(path, texts);
+    let (spec_path, lines, is_inline_script_header) = match used_sidecar {
         Some((file, text)) => {
             let lines = text
                 .lines()
                 .enumerate()
                 .map(|(index, line)| (index + 1, line.to_string()))
                 .collect();
-            (file, lines)
+            (file, lines, false)
         }
-        None => (path.to_path_buf(), header),
+        None => (path.to_path_buf(), header, true),
     };
     let spec_path_ref = spec_path.as_path();
     // Byte offset of each joined line's start, to map node spans back to script lines.
@@ -403,9 +514,13 @@ fn read(path: &Path, subcommand: Option<&str>, texts: &Texts) -> Result<ScriptHe
             .map(|(_, line)| *line)
             .unwrap_or(first_line)
     };
+    if is_inline_script_header {
+        reject_nusage_nodes_in_usage_header(own_doc.nodes(), spec_path_ref, &line_of)?;
+    }
     let nodes: Vec<HeaderNode> = own_doc
         .nodes()
         .iter()
+        .filter(|node| !is_nusage_extension_node(node.name().value()))
         .map(|node| header_node(node, &own_kdl, line_of))
         .collect();
 
@@ -452,6 +567,65 @@ fn read(path: &Path, subcommand: Option<&str>, texts: &Texts) -> Result<ScriptHe
     let inlined_own = inline_template_includes(&own_kdl, spec_dir, texts, &mut own_visited);
     kdl.push_str(&inlined_own);
 
+    let mut merged_doc: KdlDocument = kdl.parse().map_err(|err| {
+        Diagnostic::new(spec_path_ref, format!("header is not valid KDL: {err}"))
+            .at_line(first_line)
+    })?;
+    let mut effects = crate::effect::lift(&mut merged_doc, spec_path_ref)?;
+    let mut inputs = crate::input::lift(&mut merged_doc, spec_path_ref, &[])?;
+    let mut requirements = crate::require::lift(&mut merged_doc, spec_path_ref)?;
+    let mut errors = crate::errors::lift(&mut merged_doc, spec_path_ref, &[])?;
+    let mut for_usage = merged_doc.clone();
+    let stripped_decodes = strip_decodes(&mut for_usage);
+    let lifted_any = !effects.is_empty()
+        || !inputs.is_empty()
+        || !requirements.is_empty()
+        || !errors.is_empty()
+        || stripped_decodes;
+    let usage_kdl = if lifted_any {
+        for_usage.to_string()
+    } else {
+        kdl.clone()
+    };
+
+    // Parse `#NUSAGE` extension lines from the script itself, validating that only `nusage-*`
+    // extension nodes appear there so `#USAGE` remains canonical for Mise and raw `usage`.
+    if !nusage_lines.is_empty() {
+        let mut nusage_offsets = Vec::with_capacity(nusage_lines.len());
+        let mut nusage_kdl = String::new();
+        for (line, text) in &nusage_lines {
+            nusage_offsets.push((nusage_kdl.len(), *line));
+            nusage_kdl.push_str(text);
+            nusage_kdl.push('\n');
+        }
+        let nusage_first_line = nusage_lines.first().map(|(l, _)| *l).unwrap_or(1);
+        let mut nusage_doc: KdlDocument = nusage_kdl.parse().map_err(|err| {
+            Diagnostic::new(path, format!("`#NUSAGE` header is not valid KDL: {err}"))
+                .at_line(nusage_first_line)
+        })?;
+        let nusage_line_of = |offset: usize| {
+            nusage_offsets
+                .iter()
+                .take_while(|(start, _)| *start <= offset)
+                .last()
+                .map(|(_, line)| *line)
+                .unwrap_or(nusage_first_line)
+        };
+        validate_nusage_only_nodes(nusage_doc.nodes(), path, &nusage_line_of)?;
+        let n_effects = crate::effect::lift(&mut nusage_doc, path)?;
+        let n_inputs = crate::input::lift(&mut nusage_doc, path, &[])?;
+        let n_requirements = crate::require::lift(&mut nusage_doc, path)?;
+        let n_errors = crate::errors::lift(&mut nusage_doc, path, &[])?;
+        effects.extend(n_effects);
+        inputs.extend(n_inputs);
+        for (p, reqs) in n_requirements {
+            requirements.entry(p).or_default().extend(reqs);
+        }
+        for (p, errs) in n_errors {
+            errors.entry(p).or_default().extend(errs);
+        }
+    }
+
     let rejected = |err: usage::error::UsageErr| {
         Diagnostic::new(spec_path_ref, format!("usage rejects the header: {err}"))
             .at_line(first_line)
@@ -459,7 +633,7 @@ fn read(path: &Path, subcommand: Option<&str>, texts: &Texts) -> Result<ScriptHe
     let (spec, cmd, about, about_long) = match subcommand {
         None => {
             let mut spec =
-                usage::Spec::parse_str_with_path(&kdl, spec_path_ref).map_err(rejected)?;
+                usage::Spec::parse_str_with_path(&usage_kdl, spec_path_ref).map_err(rejected)?;
             // A name usage takes from the file is the sidecar's; the script's is the default.
             let file_name = spec_path_ref
                 .file_name()
@@ -475,18 +649,14 @@ fn read(path: &Path, subcommand: Option<&str>, texts: &Texts) -> Result<ScriptHe
             (spec, cmd, about, about_long)
         }
         Some(name) => {
-            let mut merged_doc: KdlDocument = kdl.parse().map_err(|err| {
-                Diagnostic::new(spec_path_ref, format!("header is not valid KDL: {err}"))
-                    .at_line(first_line)
-            })?;
-            for node in merged_doc.nodes_mut() {
+            for node in for_usage.nodes_mut() {
                 match node.name().value() {
                     "about" => node.set_name("help"),
                     "long_about" => node.set_name("long_help"),
                     _ => {}
                 }
             }
-            let wrapped = format!("name \"_\"\nbin \"_\"\ncmd {name:?} {{\n{merged_doc}}}\n");
+            let wrapped = format!("name \"_\"\nbin \"_\"\ncmd {name:?} {{\n{for_usage}}}\n");
             let spec =
                 usage::Spec::parse_str_with_path(&wrapped, spec_path_ref).map_err(rejected)?;
             let cmd = spec.cmd.subcommands.get(name).cloned().ok_or_else(|| {
@@ -514,10 +684,14 @@ fn read(path: &Path, subcommand: Option<&str>, texts: &Texts) -> Result<ScriptHe
             about,
             about_long,
         },
-        kdl,
+        kdl: usage_kdl,
         spec,
         cmd,
         nested,
+        errors,
+        inputs,
+        effects,
+        requirements,
     })
 }
 
@@ -674,6 +848,67 @@ flag "--assert"
             .find(|n| n.name == "flag" && n.first.as_deref() == Some("--limit <n>"))
             .unwrap();
         assert_eq!(limit_node.value_type(), Some("int"));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn nusage_header_lines_keep_usage_canonical_and_reject_misplaced_nodes() {
+        let dir = dir_of("nusage-header");
+        let good = dir.join("nullable-in.nu");
+        fs::write(
+            &good,
+            "#!/usr/bin/env nus\n\
+             #MISE description=\"Nullable hook\"\n\
+             #USAGE output (int)\"result\" default=#true\n\
+             #NUSAGE nusage-input (\"oneof<record<x: int>, nothing>\")\"payload\" framing=\"json\" required=#true\n\
+             #NUSAGE nusage-require \"hook-event\"\n\
+             if $in == null { 0 } else { $in.x }\n",
+        )
+        .unwrap();
+        let read = read_header(&good).unwrap();
+        assert_eq!(read.spec.outputs.len(), 1);
+        assert_eq!(read.spec.outputs[0].name, "result");
+        assert!(read.spec.outputs[0].default);
+        assert!(!read.kdl.contains("nusage-input"));
+        let inp = crate::input::effective_input(&read.inputs, &crate::CommandPath::root()).unwrap();
+        assert_eq!(inp.name, "payload");
+        assert_eq!(inp.framing.as_deref(), Some("json"));
+        assert!(inp.required);
+        let reqs =
+            crate::require::effective_requirements(&read.requirements, &crate::CommandPath::root());
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].capability, "hook-event");
+
+        // Reject `nusage-input` placed in `#USAGE` where Mise/Usage would choke on it.
+        let bad_in_usage = dir.join("bad-usage.nu");
+        fs::write(
+            &bad_in_usage,
+            "#!/usr/bin/env nus\n#USAGE nusage-input \"payload\"\n$in\n",
+        )
+        .unwrap();
+        let err = read_header(&bad_in_usage).unwrap_err();
+        assert!(err.message.contains("#NUSAGE"), "{err}");
+
+        // Reject standard Usage nodes duplicated in `#NUSAGE`.
+        let bad_in_nusage = dir.join("bad-nusage.nu");
+        fs::write(
+            &bad_in_nusage,
+            "#!/usr/bin/env nus\n#NUSAGE flag \"--foo\"\n$usage\n",
+        )
+        .unwrap();
+        let err = read_header(&bad_in_nusage).unwrap_err();
+        assert!(err.message.contains("declare `flag` in `#USAGE`"), "{err}");
+
+        // Reject `#NUSAGE` interleaved between two `#USAGE` lines (breaks Mise's contiguous block).
+        let bad_interleaved = dir.join("bad-interleaved.nu");
+        fs::write(
+            &bad_interleaved,
+            "#!/usr/bin/env nus\n#USAGE flag \"--a\"\n#NUSAGE nusage-input \"x\"\n#USAGE flag \"--b\"\n$usage\n",
+        )
+        .unwrap();
+        let err = read_header(&bad_interleaved).unwrap_err();
+        assert!(err.message.contains("interleave"), "{err}");
 
         fs::remove_dir_all(dir).unwrap();
     }

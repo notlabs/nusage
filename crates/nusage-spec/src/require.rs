@@ -1,0 +1,384 @@
+//! `nusage-require`: capability requirements lifted from canonical `.usage.kdl` specs, overlays, and `#USAGE` script headers before `usage` parses them.
+//!
+//! Requirements are strictly separate from [`crate::effect::EffectSpec`]:
+//!
+//! - `nusage-require` describes what the host context must supply (`credential:github`, `env:MISE_TASK_NAME`, `task-context`, `network`, etc.).
+//! - `nusage-effect` describes what execution may perform (`observe network`, `write workspace`, etc.).
+//!
+//! Supplying a capability satisfies a requirement (moving an `OpenAnalysis` toward `ClosedAnalysis`) without erasing external effects.
+//!
+//! ```kdl
+//! cmd "pr" {
+//!     nusage-require "credential:github" env="GH_TOKEN" help="GitHub API token"
+//!     cmd "list" {
+//!         nusage-effect "observe" authority="network"
+//!     }
+//! }
+//! ```
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use usage::kdl::{KdlDocument, KdlNode};
+
+use crate::{CommandPath, Diagnostic};
+
+/// The KDL node name lifted from command scopes before `usage` reads the spec.
+pub const NODE: &str = "nusage-require";
+
+/// One declared `nusage-require` capability on a command or script header.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub struct RequirementSpec {
+    /// Capability identifier (e.g. `"credential:github"`, `"task-context"`, `"env:GH_TOKEN"`).
+    pub capability: String,
+    /// Optional environment variable name that satisfies this capability when supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
+    /// Optional human-readable description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help: Option<String>,
+    /// When `true`, suppresses an ancestor's requirement of the same capability name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hide: bool,
+    /// 1-based line number in the declaring source, when known.
+    #[serde(default)]
+    pub line: usize,
+}
+
+impl RequirementSpec {
+    /// Canonical single-line `@usage` attribute spelling carried on generated Nu definitions.
+    pub fn attr_text(&self) -> String {
+        let mut out = format!("{NODE} {:?}", self.capability);
+        if let Some(env) = &self.env {
+            out.push_str(&format!(" env={env:?}"));
+        }
+        out
+    }
+}
+
+/// Declared `nusage-require` nodes keyed by command path (empty path = spec root).
+pub type CommandRequirements = BTreeMap<CommandPath, Vec<RequirementSpec>>;
+
+/// Resolve effective `nusage-require` capabilities for `path` by walking ancestors root -> `path`.
+/// Child declarations with the same `capability` override ancestors; `hide=#true` suppresses one.
+pub fn effective_requirements(
+    all: &CommandRequirements,
+    path: &CommandPath,
+) -> Vec<RequirementSpec> {
+    let mut resolved: Vec<RequirementSpec> = Vec::new();
+    let words = path.words();
+    for depth in 0..=words.len() {
+        let ancestor = CommandPath(words[..depth].to_vec());
+        let Some(entries) = all.get(&ancestor) else {
+            continue;
+        };
+        for spec in entries {
+            if spec.hide {
+                resolved.retain(|existing| existing.capability != spec.capability);
+            } else if let Some(existing) = resolved
+                .iter_mut()
+                .find(|existing| existing.capability == spec.capability)
+            {
+                *existing = spec.clone();
+            } else {
+                resolved.push(spec.clone());
+            }
+        }
+    }
+    resolved
+}
+
+/// Lift every `nusage-require` node out of `doc` (root and nested `cmd` blocks) before `usage` reads it.
+pub(crate) fn lift(doc: &mut KdlDocument, file: &Path) -> Result<CommandRequirements, Diagnostic> {
+    let mut found = CommandRequirements::new();
+    lift_nodes(doc.nodes_mut(), &CommandPath::root(), file, &mut found)?;
+    Ok(found)
+}
+
+/// Parse `nusage-require` declarations from a standalone KDL catalog or `.usage.kdl` file.
+pub fn parse_catalog_kdl(kdl: &str, file: &Path) -> Result<CommandRequirements, Diagnostic> {
+    let mut doc: KdlDocument = kdl
+        .parse()
+        .map_err(|err| Diagnostic::new(file, format!("not valid KDL: {err}")))?;
+    let bin = doc.nodes().iter().find_map(|node| {
+        (node.name().value() == "bin")
+            .then(|| first_arg(node))
+            .flatten()
+    });
+    let raw = lift(&mut doc, file)?;
+    if let Some(bin_name) = bin {
+        let mut prefixed = CommandRequirements::new();
+        for (path, specs) in raw {
+            let mut words = Vec::with_capacity(path.words().len() + 1);
+            words.push(bin_name.clone());
+            words.extend(path.words().iter().cloned());
+            prefixed.insert(CommandPath(words), specs);
+        }
+        Ok(prefixed)
+    } else {
+        Ok(raw)
+    }
+}
+
+/// Parse declared `#NUSAGE nusage-require` capabilities directly from a script's source text.
+pub fn parse_script_header_requirements(
+    source: &str,
+    file: &Path,
+) -> Result<Vec<RequirementSpec>, Diagnostic> {
+    let lines = crate::header::extract_nusage_lines(file, source)?;
+    if lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut kdl = String::new();
+    for (_, text) in &lines {
+        kdl.push_str(text);
+        kdl.push('\n');
+    }
+    let mut doc: KdlDocument = kdl.parse().map_err(|err| {
+        Diagnostic::new(file, format!("`#NUSAGE` header is not valid KDL: {err}"))
+    })?;
+    let found = lift(&mut doc, file)?;
+    Ok(effective_requirements(&found, &CommandPath::root()))
+}
+
+fn lift_nodes(
+    nodes: &mut Vec<KdlNode>,
+    path: &CommandPath,
+    file: &Path,
+    found: &mut CommandRequirements,
+) -> Result<(), Diagnostic> {
+    let mut lifted: Vec<KdlNode> = Vec::new();
+    let mut kept: Vec<KdlNode> = Vec::new();
+    let mut place: Option<String> = None;
+
+    for mut node in nodes.drain(..) {
+        match node.name().value() {
+            NODE => {
+                if place.is_none() {
+                    place = node.format().map(|f| f.leading.clone());
+                }
+                lifted.push(node);
+            }
+            "cmd" => {
+                if let (Some(leading), Some(format)) = (place.take(), node.format_mut()) {
+                    format.leading = leading;
+                }
+                if let Some(name) = first_arg(&node) {
+                    let child_path = path.child(&name);
+                    if let Some(children) = node.children_mut() {
+                        lift_nodes(children.nodes_mut(), &child_path, file, found)?;
+                        if children.nodes().is_empty() {
+                            node.clear_children();
+                        }
+                    }
+                }
+                kept.push(node);
+            }
+            _ => {
+                if let (Some(leading), Some(format)) = (place.take(), node.format_mut()) {
+                    format.leading = leading;
+                }
+                kept.push(node);
+            }
+        }
+    }
+    *nodes = kept;
+
+    if lifted.is_empty() {
+        return Ok(());
+    }
+
+    let mut specs = Vec::with_capacity(lifted.len());
+    let mut seen = BTreeSet::new();
+    for node in &lifted {
+        let spec = parse_require_node(node, path, file)?;
+        if !seen.insert(spec.capability.clone()) {
+            return Err(at(
+                path,
+                file,
+                &format!(
+                    "capability `{}` declared more than once on the same command",
+                    spec.capability
+                ),
+            ));
+        }
+        specs.push(spec);
+    }
+    found.entry(path.clone()).or_default().extend(specs);
+    Ok(())
+}
+
+fn parse_require_node(
+    node: &KdlNode,
+    path: &CommandPath,
+    file: &Path,
+) -> Result<RequirementSpec, Diagnostic> {
+    if node.children().is_some() {
+        return Err(at(
+            path,
+            file,
+            "takes a capability string and properties, not children",
+        ));
+    }
+    let mut capability: Option<String> = None;
+    let mut env: Option<String> = None;
+    let mut help: Option<String> = None;
+    let mut hide = false;
+
+    for entry in node.entries() {
+        match entry.name() {
+            None => {
+                if capability.is_some() {
+                    return Err(at(
+                        path,
+                        file,
+                        "takes a single capability positional argument",
+                    ));
+                }
+                let Some(raw) = entry.value().as_string() else {
+                    return Err(at(
+                        path,
+                        file,
+                        &format!("capability must be a string, got `{}`", entry.value()),
+                    ));
+                };
+                if raw.trim().is_empty() || raw.contains(char::is_whitespace) {
+                    return Err(at(
+                        path,
+                        file,
+                        &format!(
+                            "capability `{raw}` must be a non-empty identifier without whitespace"
+                        ),
+                    ));
+                }
+                capability = Some(raw.to_string());
+            }
+            Some(prop) => match prop.value() {
+                "env" => {
+                    let Some(val) = entry.value().as_string() else {
+                        return Err(at(
+                            path,
+                            file,
+                            &format!("property `env` must be a string, got `{}`", entry.value()),
+                        ));
+                    };
+                    if val.trim().is_empty() {
+                        return Err(at(path, file, "property `env` must be non-empty"));
+                    }
+                    env = Some(val.to_string());
+                }
+                "help" => {
+                    let Some(val) = entry.value().as_string() else {
+                        return Err(at(
+                            path,
+                            file,
+                            &format!("property `help` must be a string, got `{}`", entry.value()),
+                        ));
+                    };
+                    help = Some(val.to_string());
+                }
+                "hide" => {
+                    let Some(val) = entry.value().as_bool() else {
+                        return Err(at(
+                            path,
+                            file,
+                            &format!("property `hide` must be a boolean, got `{}`", entry.value()),
+                        ));
+                    };
+                    hide = val;
+                }
+                other => {
+                    return Err(at(
+                        path,
+                        file,
+                        &format!("unknown property `{other}` (expected env, help, or hide)"),
+                    ));
+                }
+            },
+        }
+    }
+
+    let Some(capability) = capability else {
+        return Err(at(path, file, "missing capability name"));
+    };
+
+    Ok(RequirementSpec {
+        capability,
+        env,
+        help,
+        hide,
+        line: 0,
+    })
+}
+
+fn at(path: &CommandPath, file: &Path, what: &str) -> Diagnostic {
+    let command = if path.is_root() {
+        String::new()
+    } else {
+        format!("`{path}`: ")
+    };
+    Diagnostic::new(file, format!("{command}`{NODE}`: {what}"))
+}
+
+fn first_arg(node: &KdlNode) -> Option<String> {
+    node.entries()
+        .iter()
+        .find(|entry| entry.name().is_none())
+        .and_then(|entry| entry.value().as_string().map(str::to_string))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lifts_requirements_and_resolves_inheritance() {
+        let src = r#"name "gh"
+bin "gh"
+nusage-require "credential:github" env="GH_TOKEN" help="GitHub auth"
+cmd "pr" {
+    nusage-require "network"
+    cmd "list" {
+        nusage-effect "observe" authority="network"
+    }
+    cmd "help-local" {
+        nusage-require "network" hide=#true
+        nusage-require "credential:github" hide=#true
+    }
+}
+"#;
+        let mut doc: KdlDocument = src.parse().unwrap();
+        let found = lift(&mut doc, Path::new("gh.usage.kdl")).unwrap();
+        let rest = doc.to_string();
+        assert!(!rest.contains(NODE), "{rest}");
+
+        let list_reqs =
+            effective_requirements(&found, &CommandPath::root().child("pr").child("list"));
+        let caps: Vec<&str> = list_reqs.iter().map(|r| r.capability.as_str()).collect();
+        assert_eq!(caps, ["credential:github", "network"]);
+        assert_eq!(list_reqs[0].env.as_deref(), Some("GH_TOKEN"));
+
+        let local_reqs =
+            effective_requirements(&found, &CommandPath::root().child("pr").child("help-local"));
+        assert!(local_reqs.is_empty());
+    }
+
+    #[test]
+    fn rejects_invalid_require_nodes() {
+        for (src, expected) in [
+            (r#"nusage-require"#, "missing capability"),
+            (r#"nusage-require "has space""#, "without whitespace"),
+            (r#"nusage-require "net" bogus="1""#, "unknown property"),
+            (
+                r#"nusage-require "net"; nusage-require "net""#,
+                "more than once",
+            ),
+        ] {
+            let mut doc: KdlDocument = src.parse().unwrap();
+            let err = lift(&mut doc, Path::new("spec.kdl")).unwrap_err();
+            assert!(err.to_string().contains(expected), "{src}: {err}");
+        }
+    }
+}

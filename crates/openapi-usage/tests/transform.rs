@@ -93,6 +93,7 @@ fn the_name_is_the_titles_word_unless_said() {
         &Options {
             name: Some("pets".into()),
             bin: Some("petctl".into()),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -118,4 +119,35 @@ fn what_is_not_read_says_so() {
         transform(&doc, &Options::default()),
         Err(openapi_usage::Error::Reference { .. })
     ));
+}
+
+#[test]
+fn typed_errors_extracts_non_2xx_responses_into_errors_overlay() {
+    let transformed = transform(
+        &petstore(),
+        &Options {
+            typed_errors: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let overlay = transformed
+        .errors_overlay
+        .as_deref()
+        .expect("petstore 404 response extracted");
+    assert!(
+        overlay.contains(r#"nusage-error "NotFound" status=404"#),
+        "{overlay}"
+    );
+    assert!(
+        overlay.contains(r#"schema file="schemas/show-pet-by-id.error.404.schema.json""#),
+        "{overlay}"
+    );
+    assert!(
+        transformed
+            .schemas
+            .contains_key("schemas/show-pet-by-id.error.404.schema.json")
+    );
+    // Base spec stays pure canonical Usage KDL without `nusage-error`.
+    assert!(!transformed.spec.contains("nusage-error"));
 }

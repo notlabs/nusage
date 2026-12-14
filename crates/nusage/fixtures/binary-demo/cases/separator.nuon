@@ -1,0 +1,5 @@
+{
+    cmd: [reload],
+    invoke: "demo reload x -v 1 ...[diff --stat -- 'two words']",
+    argv: [reload, x, --verbose, --, diff, --stat, --, "two words"],
+}

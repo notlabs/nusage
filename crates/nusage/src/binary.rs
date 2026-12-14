@@ -5,8 +5,8 @@
 
 use nu_protocol::{Span, Value};
 use nusage_model::{
-    Command, CommandTree, Completer, Conversion, Decoder, Execution, Fill, Framing, Param,
-    ParamKind, Structured,
+    Command, CommandTree, Completer, Conversion, Decoder, Encoder, ErrorChannel, ErrorMatcher,
+    ErrorVariant, Execution, Fill, Framing, Param, ParamKind, Structured, StructuredInput,
 };
 use nusage_nu::{
     CommandName, Def, Expr, Ident, Infix, Item, Module, Param as NuParam, Params, Stmt,
@@ -19,28 +19,83 @@ use crate::common::{SPEC_COMPLETER, Target, attr_usage_alias, doc_of, nu_params,
 pub(crate) const HELPERS: &str = include_str!("binary-helpers.nu");
 /// The helper that holds a failed decode to the output's schema, carried when a wrapper decodes a JSON document that has one.
 pub(crate) const DECODED: &str = include_str!("binary-decoded.nu");
+/// Strict schema validation helper carried when a command declaring `nusage-error` validates success or error payloads so schema mismatches always raise `Defect`.
+pub(crate) const RESULT_HELPERS: &str = include_str!("result-helpers.nu");
+/// Strict stdin schema validation helper carried when a command declares a schema-backed `nusage-input` contract.
+pub(crate) const INPUT_HELPERS: &str = include_str!("input-helpers.nu");
 
-/// The module for a binary: the helpers, the completer when a parameter wants one, then a wrapper per command.
-/// `spec` is the spec file's path relative to the module's directory, for the completer, which runs usage's against it.
-pub fn module(tree: &CommandTree, spec: &str) -> Result<Module, SyntaxError> {
-    let mut items = vec![Item::Verbatim(HELPERS.to_string())];
-    let wants_completer = tree.commands.iter().any(|command| {
+pub(crate) fn needs_decoded(tree: &CommandTree) -> bool {
+    tree.commands.iter().any(|command| {
+        !command.has_errors()
+            && command
+                .structured
+                .as_ref()
+                .is_some_and(|s| s.schema.is_some())
+    })
+}
+
+pub(crate) fn needs_result_helpers(tree: &CommandTree) -> bool {
+    tree.commands
+        .iter()
+        .any(|command| command.has_errors() && command.has_schema())
+}
+
+pub(crate) fn needs_input_helpers(tree: &CommandTree) -> bool {
+    tree.commands.iter().any(Command::has_input_schema)
+}
+
+pub enum CompletionSpec {
+    File(String),
+    Inline(String),
+}
+
+/// Usage completes the words typed in Nu, before the wrapper converts them to the executable's argv.
+/// Accept `--in_ value` even for a binary that requires `--in=value`.
+/// Keep the original names for selectors and conflicts.
+pub fn completion_kdl(spec: &usage::Spec) -> String {
+    fn accept_nu_flags(cmd: &mut usage::SpecCommand) {
+        let clause = cmd.clause.iter_mut().flat_map(|clause| &mut clause.flags);
+        for flag in cmd.flags.iter_mut().chain(clause) {
+            flag.require_equals = false;
+            let long = crate::common::nu_flag_name(flag);
+            if !flag.long.is_empty() && !flag.long.contains(&long) {
+                flag.long.push(long.clone());
+                flag.hidden_aliases.push(long);
+            }
+        }
+        for child in cmd.subcommands.values_mut() {
+            accept_nu_flags(child);
+        }
+    }
+    let mut spec = spec.clone();
+    accept_nu_flags(&mut spec.cmd);
+    spec.to_string()
+}
+
+pub fn needs_spec(tree: &CommandTree) -> bool {
+    tree.commands.iter().any(|command| {
         command
             .positionals
             .iter()
             .chain(command.flags.iter())
             .any(|param| param.completer == Some(Completer::Spec))
-    });
-    if wants_completer {
+    })
+}
+
+/// The module for a binary: the helpers, the completer when a parameter wants one, then a wrapper per command.
+pub fn module(tree: &CommandTree, spec: Option<CompletionSpec>) -> Result<Module, SyntaxError> {
+    let mut items = vec![Item::Verbatim(HELPERS.to_string())];
+    if let Some(spec) = spec {
         items.push(Item::Verbatim(spec_completer(&tree.bin, spec)));
     }
-    if tree.commands.iter().any(|command| {
-        command
-            .structured
-            .as_ref()
-            .is_some_and(|s| s.schema.is_some())
-    }) {
+    if needs_decoded(tree) {
         items.push(Item::Verbatim(DECODED.to_string()));
+    }
+    if needs_result_helpers(tree) {
+        items.push(Item::Verbatim(RESULT_HELPERS.to_string()));
+    }
+    if needs_input_helpers(tree) {
+        items.push(Item::Verbatim(INPUT_HELPERS.to_string()));
     }
     for command in &tree.commands {
         let def = wrapper(tree, command)
@@ -53,28 +108,25 @@ pub fn module(tree: &CommandTree, spec: &str) -> Result<Module, SyntaxError> {
     })
 }
 
-/// usage's completer as a Nushell one: the words typed so far go to `usage complete-word` against the spec this module was generated from, which runs the spec's `complete` commands with their templates rendered and completes `type=` paths.
-/// Nothing when the `usage` CLI is not installed.
-/// Nushell hands a completer a record of where the cursor is; its `command` field is the words of the call so far, the one being completed last, with the call's name as one word: `demo install`, or `main` for the binary itself. usage wants the binary's words, so the name is split and `main` becomes the binary.
-fn spec_completer(bin: &str, spec: &str) -> String {
+/// Bind the binary and its Usage spec to Nu's parameter completer.
+pub(crate) fn spec_completer(bin: &str, spec: CompletionSpec) -> String {
+    let (source, args) = match spec {
+        CompletionSpec::File(name) => (
+            format!("(path self | path dirname | path join {})", word(&name)),
+            "$spec",
+        ),
+        // Feed stdin, since a spec can exceed the OS limit for one argument.
+        CompletionSpec::Inline(kdl) => (word(&kdl), r#""-" $spec"#),
+    };
     format!(
-        r#"# Completions from usage's own completer, against the spec this module was generated
-# from, with the words typed so far. Nothing when the `usage` CLI is not installed.
-def "{SPEC_COMPLETER}" [place: record] {{
-    const spec = (path self | path dirname | path join {spec})
-    if (which usage | is-empty) {{
-        return []
-    }}
-    let name = $place.command | first
-    let command = if $name == "main" {{ [{bin}] }} else {{ $name | split row " " }}
-    let words = $place.command | skip 1
-    (^usage complete-word -f $spec --shell nu -- ...$command ...$words | complete).stdout
-    | lines
-    | each {{|line| $line | split column "	" value description | into record }}
+        r#"{candidates}
+def "{SPEC_COMPLETER}" [place: record, buffer: string] {{
+    const spec = {source}
+    nus candidates $place $buffer {bin} {args}
 }}
 "#,
+        candidates = include_str!("binary-complete.nu"),
         bin = word(bin),
-        spec = word(spec)
     )
 }
 
@@ -91,14 +143,22 @@ fn wrapper(tree: &CommandTree, command: &Command) -> Result<Def, SyntaxError> {
         format!("{} {}", tree.bin, command.path)
     };
     let (params, argv) = params_and_argv(command, Target::Binary)?;
-    let io = match &command.output {
-        Some(output) => Some((Type::new("nothing")?, Type::new(output.as_str())?)),
-        None => None,
+    let io = match (command.input.as_ref(), command.result_type()) {
+        (Some(_), Some(output)) => Some((
+            Type::new(command.input_type().as_str())?,
+            Type::new(output.as_str())?,
+        )),
+        (Some(_), None) => Some((
+            Type::new(command.input_type().as_str())?,
+            Type::new("string")?,
+        )),
+        (None, Some(output)) => Some((Type::new("nothing")?, Type::new(output.as_str())?)),
+        (None, None) => None,
     };
 
     // `^demo status --format json ...(nus argv [$a ...$rest] {--flag: $flag})`: the
     // selector words come first, so a `--` the caller passes still comes after them.
-    let mut args: Vec<Expr> = command
+    let prefix_args: Vec<Expr> = command
         .path
         .words()
         .iter()
@@ -110,44 +170,118 @@ fn wrapper(tree: &CommandTree, command: &Command) -> Result<Def, SyntaxError> {
         )
         .map(|w| Expr::Str(w.clone()))
         .collect();
-    args.push(Expr::Spread(Box::new(argv)));
-    let run = Expr::External {
-        name: tree.bin.clone(),
-        args,
+
+    let (prelude_stmts, run_expr, run_with_complete) = if let Some(input) = &command.input {
+        build_input_invocation(&tree.bin, &prefix_args, argv, input)?
+    } else {
+        let mut args = prefix_args;
+        args.push(Expr::Spread(Box::new(argv)));
+        let run = Expr::External {
+            name: tree.bin.clone(),
+            args,
+        };
+        let complete = Expr::Group(Box::new(Expr::Pipeline(vec![
+            run.clone(),
+            call("complete", vec![])?,
+        ])));
+        (Vec::new(), run, complete)
     };
 
-    // Then `| from json | into datetime at` for a structured output. An output with a
-    // schema is decoded by `nus decoded`, which holds the output to the schema when
-    // decoding fails, line by line for JSON lines.
-    let body = match &command.structured {
-        Some(structured) if structured.schema.is_some() => {
-            let schema: serde_json::Value =
-                serde_json::from_str(structured.schema.as_deref().unwrap_or_default())
-                    .map_err(|err| SyntaxError(format!("the output's schema: {err}")))?;
-            let text = Ident::new("text")?;
-            let mut args = vec![
-                Expr::Var(text.clone()),
-                Expr::Str(schema.to_string()),
-                Expr::Closure(Box::new(Expr::Pipeline(decode_stages(structured)?))),
-            ];
-            if structured.framing == Framing::Jsonl {
-                args.push(Expr::Str("--lines".into()));
-            }
-            vec![
-                Stmt::Let {
+    // When `nusage-error` variants are declared, capture process exit status and streams so
+    // exit 0 becomes `Ok`, declared exit codes become `Err`, and any undeclared code or schema
+    // mismatch raises a `Defect` (`error make`).
+    let mut body = prelude_stmts;
+    if command.has_errors() {
+        let ran = Ident::new("ran")?;
+        let stdout_cell = Expr::Cell {
+            var: ran.clone(),
+            path: vec!["stdout".into()],
+        };
+        let stderr_cell = Expr::Cell {
+            var: ran.clone(),
+            path: vec!["stderr".into()],
+        };
+        let mut arms = Vec::with_capacity(command.errors.len() + 2);
+        let ok_val = ok_value_expr(stdout_cell.clone(), command.structured.as_ref())?;
+        arms.push(("0".to_string(), ok_record(ok_val)));
+
+        for variant in &command.errors {
+            let Some(ErrorMatcher::ExitCode { code, channel }) = &variant.matcher else {
+                return Err(SyntaxError(format!(
+                    "binary error `{}` requires an exit code matcher",
+                    variant.tag
+                )));
+            };
+            let data = match channel {
+                ErrorChannel::None => Expr::Raw("null".into()),
+                ErrorChannel::Stdout => err_value_expr(stdout_cell.clone(), variant)?,
+                ErrorChannel::Stderr => err_value_expr(stderr_cell.clone(), variant)?,
+            };
+            arms.push((code.to_string(), err_record(&variant.tag, data)));
+        }
+
+        let label = escape_nu_interp(&name);
+        arms.push((
+            "$code".to_string(),
+            defect_expr(&format!(
+                r#"$"({label}) exited with undeclared code ($code)\n($ran.stderr | str trim)""#
+            ))?,
+        ));
+
+        body.push(Stmt::Let {
+            name: ran.clone(),
+            value: run_with_complete,
+        });
+        body.push(Stmt::Pipeline(vec![Expr::Match {
+            scrutinee: Box::new(Expr::Cell {
+                var: ran,
+                path: vec!["exit_code".into()],
+            }),
+            arms,
+        }]));
+    } else {
+        // Then `| from json | into datetime at` for a structured output. An output with a
+        // schema is decoded by `nus decoded`, which holds the output to the schema when
+        // decoding fails, line by line for JSON lines.
+        match &command.structured {
+            Some(structured) if structured.schema.is_some() => {
+                let schema: serde_json::Value =
+                    serde_json::from_str(structured.schema.as_deref().unwrap_or_default())
+                        .map_err(|err| SyntaxError(format!("the output's schema: {err}")))?;
+                let text = Ident::new("text")?;
+                let mut args = vec![
+                    Expr::Var(text.clone()),
+                    Expr::Str(schema.to_string()),
+                    Expr::Closure(Box::new(Expr::Pipeline(decode_stages(structured)?))),
+                ];
+                if structured.framing == Framing::Jsonl {
+                    args.push(Expr::Str("--lines".into()));
+                }
+                body.push(Stmt::Let {
                     name: text,
-                    value: run,
-                },
-                Stmt::Pipeline(vec![call("nus decoded", args)?]),
-            ]
+                    value: run_expr,
+                });
+                body.push(Stmt::Pipeline(vec![call("nus decoded", args)?]));
+            }
+            Some(structured) => {
+                if command.input.is_some() {
+                    let out = Ident::new("__nusage_out")?;
+                    body.push(Stmt::Let {
+                        name: out.clone(),
+                        value: run_expr,
+                    });
+                    let mut stages = vec![Expr::Var(out)];
+                    stages.extend(decode_stages(structured)?);
+                    body.push(Stmt::Pipeline(stages));
+                } else {
+                    let mut stages = vec![run_expr];
+                    stages.extend(decode_stages(structured)?);
+                    body.push(Stmt::Pipeline(stages));
+                }
+            }
+            None => body.push(Stmt::Pipeline(vec![run_expr])),
         }
-        Some(structured) => {
-            let mut stages = vec![run];
-            stages.extend(decode_stages(structured)?);
-            vec![Stmt::Pipeline(stages)]
-        }
-        None => vec![Stmt::Pipeline(vec![run])],
-    };
+    }
     Ok(Def {
         export: true,
         doc: doc_of(command),
@@ -157,6 +291,185 @@ fn wrapper(tree: &CommandTree, command: &Command) -> Result<Def, SyntaxError> {
         io,
         body,
     })
+}
+
+/// Build prelude statements and execution expressions (`run_expr`, `run_with_complete`) for a binary command declaring `nusage-input`: captures `$in`, enforces `replaces` mutual exclusion, appends `via` words when stdin is supplied, encodes/validates stdin, and pipes it to `^bin`.
+fn build_input_invocation(
+    bin: &str,
+    prefix_args: &[Expr],
+    argv_expr: Expr,
+    input: &StructuredInput,
+) -> Result<(Vec<Stmt>, Expr, Expr), SyntaxError> {
+    let in_var = Ident::new("__nusage_in")?;
+    let argv_var = Ident::new("__nusage_argv")?;
+    let doc_var = Ident::new("__nusage_doc")?;
+    let nothing = || Expr::Literal(Value::nothing(Span::unknown()));
+    let has_in = Expr::Infix {
+        lhs: Box::new(Expr::Var(in_var.clone())),
+        op: Infix::Ne,
+        rhs: Box::new(nothing()),
+    };
+
+    let mut prelude = vec![Stmt::Let {
+        name: in_var.clone(),
+        value: Expr::Var(Ident::new("in")?),
+    }];
+
+    if let Some(rep) = &input.replaces {
+        let rep_var = Ident::new(&rep.var)?;
+        let both_present = Expr::Group(Box::new(Expr::Infix {
+            lhs: Box::new(has_in.clone()),
+            op: Infix::And,
+            rhs: Box::new(Expr::Infix {
+                lhs: Box::new(Expr::Var(rep_var)),
+                op: Infix::Ne,
+                rhs: Box::new(nothing()),
+            }),
+        }));
+        let msg = serde_json::to_string(&format!(
+            "cannot supply both pipeline input and `{}`",
+            rep.spec_ref
+        ))
+        .unwrap_or_else(|_| "\"cannot supply both pipeline input and replaced argument\"".into());
+        prelude.push(Stmt::Pipeline(vec![Expr::If {
+            cond: Box::new(both_present),
+            then: Box::new(defect_expr(&msg)?),
+            otherwise: Box::new(nothing()),
+        }]));
+    }
+
+    prelude.push(Stmt::Let {
+        name: argv_var.clone(),
+        value: Expr::Group(Box::new(argv_expr)),
+    });
+
+    if !input.via.is_empty() {
+        let via_list = Expr::List(input.via.iter().cloned().map(Expr::Str).collect());
+        let appended = Expr::Pipeline(vec![
+            Expr::Var(argv_var.clone()),
+            call("append", vec![via_list])?,
+        ]);
+        let updated_argv = if input.required {
+            Expr::Group(Box::new(appended))
+        } else {
+            Expr::If {
+                cond: Box::new(has_in.clone()),
+                then: Box::new(appended),
+                otherwise: Box::new(Expr::Var(argv_var.clone())),
+            }
+        };
+        prelude.push(Stmt::Let {
+            name: argv_var.clone(),
+            value: updated_argv,
+        });
+    }
+
+    let mut call_args = prefix_args.to_vec();
+    call_args.push(Expr::Spread(Box::new(Expr::Var(argv_var))));
+    let ext = Expr::External {
+        name: bin.to_string(),
+        args: call_args,
+    };
+    let encoded_expr = encode_input_expr(Expr::Var(in_var), input)?;
+
+    if input.required {
+        prelude.push(Stmt::Let {
+            name: doc_var.clone(),
+            value: encoded_expr,
+        });
+        let run_expr = Expr::Group(Box::new(Expr::Pipeline(vec![
+            Expr::Var(doc_var.clone()),
+            ext.clone(),
+        ])));
+        let run_complete = Expr::Group(Box::new(Expr::Pipeline(vec![
+            Expr::Var(doc_var),
+            ext,
+            call("complete", vec![])?,
+        ])));
+        Ok((prelude, run_expr, run_complete))
+    } else {
+        let then_run = Expr::Block(vec![
+            Stmt::Let {
+                name: doc_var.clone(),
+                value: encoded_expr.clone(),
+            },
+            Stmt::Pipeline(vec![Expr::Var(doc_var.clone()), ext.clone()]),
+        ]);
+        let then_complete = Expr::Block(vec![
+            Stmt::Let {
+                name: doc_var.clone(),
+                value: encoded_expr,
+            },
+            Stmt::Pipeline(vec![
+                Expr::Var(doc_var),
+                ext.clone(),
+                call("complete", vec![])?,
+            ]),
+        ]);
+        let run_expr = Expr::If {
+            cond: Box::new(has_in.clone()),
+            then: Box::new(then_run),
+            otherwise: Box::new(ext.clone()),
+        };
+        let run_complete = Expr::If {
+            cond: Box::new(has_in),
+            then: Box::new(then_complete),
+            otherwise: Box::new(Expr::Pipeline(vec![ext, call("complete", vec![])?])),
+        };
+        Ok((prelude, run_expr, run_complete))
+    }
+}
+
+/// Encode a Nushell value expression into stdin text per `input.encoder`, enforcing strict JSON Schema validation when `input.schema` is declared.
+fn encode_input_expr(val: Expr, input: &StructuredInput) -> Result<Expr, SyntaxError> {
+    let raw_doc = match &input.encoder {
+        Encoder::To { format, lines } if format == "json" && *lines => {
+            Expr::Group(Box::new(Expr::Pipeline(vec![
+                val,
+                call(
+                    "each",
+                    vec![Expr::Closure(Box::new(Expr::Infix {
+                        lhs: Box::new(Expr::Group(Box::new(Expr::Pipeline(vec![
+                            Expr::Var(Ident::new("in")?),
+                            call("to json", vec![Expr::Str("--raw".into())])?,
+                        ])))),
+                        op: Infix::Add,
+                        rhs: Box::new(Expr::Raw("(char nl)".into())),
+                    }))],
+                )?,
+                call("str join", vec![])?,
+            ])))
+        }
+        Encoder::To { format, .. } if format == "json" => {
+            Expr::Group(Box::new(Expr::Pipeline(vec![
+                val,
+                call("to json", vec![Expr::Str("--raw".into())])?,
+            ])))
+        }
+        Encoder::To { format, .. } => Expr::Group(Box::new(Expr::Pipeline(vec![
+            val,
+            call(&format!("to {format}"), vec![])?,
+        ]))),
+        Encoder::Pipeline(pipeline) => Expr::Group(Box::new(Expr::Pipeline(vec![
+            val,
+            Expr::Raw(pipeline.clone()),
+        ]))),
+        Encoder::Raw => Expr::Group(Box::new(Expr::Pipeline(vec![
+            val,
+            call("into string", vec![])?,
+        ]))),
+    };
+    if let Some(schema_text) = &input.schema {
+        let schema: serde_json::Value = serde_json::from_str(schema_text)
+            .map_err(|err| SyntaxError(format!("the input's schema: {err}")))?;
+        let mut args = vec![raw_doc, Expr::Str(schema.to_string())];
+        if input.framing == Framing::Jsonl {
+            args.push(Expr::Str("--lines".into()));
+        }
+        Ok(Expr::Group(Box::new(call("nus encoded-strict", args)?)))
+    } else {
+        Ok(raw_doc)
+    }
 }
 
 /// A wrapper's parameters, and the argv they make: `nus argv [$a ...$rest] {--flag: $flag}`.
@@ -183,7 +496,18 @@ pub(crate) fn params_and_argv(
         .map(|param| nu_params(param, target))
         .collect::<Result<Vec<_>, _>>()?
         .concat();
-    let positionals = positionals
+    // The binary stops parsing its own flags at a forwarding boundary. Keep
+    // the suffix intact, including words that look like flags of the parent.
+    use usage::SpecDoubleDashChoices as Dash;
+    let boundary = positionals
+        .iter()
+        .enumerate()
+        .find_map(|(i, p)| match p.double_dash {
+            Dash::Optional => None,
+            Dash::Required => Some((i, true)),
+            Dash::Automatic | Dash::Preserve => Some((i, false)),
+        });
+    let mut positionals = positionals
         .iter()
         .map(|param| {
             let var = Expr::Var(Ident::new(&param.var)?);
@@ -210,9 +534,17 @@ pub(crate) fn params_and_argv(
             ));
         }
     }
+    let forwarded = boundary.map(|(i, separate)| (positionals.split_off(i), separate));
     let mut argv_args = vec![Expr::List(positionals), Expr::Record(flags)];
     if !scoped.is_empty() {
         argv_args.push(Expr::Record(scoped));
+    }
+    if let Some((tail, separate)) = forwarded {
+        argv_args.push(Expr::Str("--forward".into()));
+        argv_args.push(Expr::List(tail));
+        if separate {
+            argv_args.push(Expr::Str("--separate".into()));
+        }
     }
     Ok((params, call("nus argv", argv_args)?))
 }
@@ -230,18 +562,139 @@ fn flag_value(param: &Param) -> Result<Expr, SyntaxError> {
     ]))))
 }
 
-/// The flag as the binary spells it: `--dry-run`, or `-v` for a short-only flag.
+/// The flag as the binary spells it, including the separator when the value must be appended to the same word.
 fn flag_word(param: &Param) -> String {
-    match (&param.long, param.short) {
+    let mut word = match (&param.long, param.short) {
         (Some(long), _) => format!("--{long}"),
         (None, Some(short)) => format!("-{short}"),
         (None, None) => format!("--{}", param.usage_name),
+    };
+    if param.require_equals {
+        word.push('=');
+    }
+    word
+}
+
+/// Build `{_tag: "Ok", value: <value>}`.
+pub(crate) fn ok_record(value: Expr) -> Expr {
+    Expr::Record(vec![
+        ("_tag".into(), Expr::Str("Ok".into())),
+        ("value".into(), value),
+    ])
+}
+
+/// Build `{_tag: "Err", error: {_tag: "<tag>", data: <data>}}`.
+pub(crate) fn err_record(tag: &str, data: Expr) -> Expr {
+    Expr::Record(vec![
+        ("_tag".into(), Expr::Str("Err".into())),
+        (
+            "error".into(),
+            Expr::Record(vec![
+                ("_tag".into(), Expr::Str(tag.to_string())),
+                ("data".into(), data),
+            ]),
+        ),
+    ])
+}
+
+/// Build `error make --unspanned {msg: <msg_expr>}` for raising a `Defect`.
+pub(crate) fn defect_expr(msg_expr_raw: &str) -> Result<Expr, SyntaxError> {
+    call(
+        "error make",
+        vec![
+            Expr::Str("--unspanned".into()),
+            Expr::Record(vec![("msg".into(), Expr::Raw(msg_expr_raw.to_string()))]),
+        ],
+    )
+}
+
+/// Escape text embedded inside a Nushell `$"..."` interpolated string.
+pub(crate) fn escape_nu_interp(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '(' => out.push_str("\\("),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Decode a raw string expression for the `Ok` value of a `Result`-returning command, enforcing strict schema validation whenever a JSON Schema is declared.
+pub(crate) fn ok_value_expr(
+    raw: Expr,
+    structured: Option<&Structured>,
+) -> Result<Expr, SyntaxError> {
+    let Some(structured) = structured else {
+        return Ok(raw);
+    };
+    decode_with_optional_schema(
+        raw,
+        structured.schema.as_deref(),
+        structured.framing,
+        decode_stages(structured)?,
+    )
+}
+
+/// Decode a raw string expression for an `ErrorVariant`'s `data` field, enforcing strict schema validation whenever a JSON Schema is declared.
+pub(crate) fn err_value_expr(raw: Expr, variant: &ErrorVariant) -> Result<Expr, SyntaxError> {
+    let Some(structured) = &variant.structured else {
+        return Ok(raw);
+    };
+    decode_with_optional_schema(
+        raw,
+        structured.schema.as_deref(),
+        structured.framing,
+        decode_pipeline(
+            &structured.decoder,
+            &structured.fills,
+            &structured.conversions,
+        )?,
+    )
+}
+
+fn decode_with_optional_schema(
+    raw: Expr,
+    schema: Option<&str>,
+    framing: Framing,
+    stages: Vec<Expr>,
+) -> Result<Expr, SyntaxError> {
+    if let Some(schema_text) = schema {
+        let schema: serde_json::Value = serde_json::from_str(schema_text)
+            .map_err(|err| SyntaxError(format!("the schema: {err}")))?;
+        let mut args = vec![
+            raw,
+            Expr::Str(schema.to_string()),
+            Expr::Closure(Box::new(Expr::Pipeline(stages))),
+        ];
+        if framing == Framing::Jsonl {
+            args.push(Expr::Str("--lines".into()));
+        }
+        Ok(Expr::Group(Box::new(call("nus decoded-strict", args)?)))
+    } else {
+        let mut pipeline = vec![raw];
+        pipeline.extend(stages);
+        Ok(Expr::Group(Box::new(Expr::Pipeline(pipeline))))
     }
 }
 
 /// The decoder, `from json` or the reader for the media type or the pipeline the output states; then what the schema or annotation declares and the text cannot carry: first `default null` for each property the schema does not require, so the field is there to read; then each conversion at its cell path, `into <ty> <path>` where the value is text or a count of bytes, else an `update` whose closure counts the unit and leaves `null` alone where the value may be one.
 pub(crate) fn decode_stages(structured: &Structured) -> Result<Vec<Expr>, SyntaxError> {
-    let mut stages = vec![match &structured.decoder {
+    decode_pipeline(
+        &structured.decoder,
+        &structured.fills,
+        &structured.conversions,
+    )
+}
+
+pub(crate) fn decode_pipeline(
+    decoder: &Decoder,
+    fills: &[Fill],
+    conversions: &[Conversion],
+) -> Result<Vec<Expr>, SyntaxError> {
+    let mut stages = vec![match decoder {
         Decoder::From { format, objects } => {
             let args = if *objects {
                 vec![Expr::Str("--objects".into())]
@@ -255,9 +708,8 @@ pub(crate) fn decode_stages(structured: &Structured) -> Result<Vec<Expr>, Syntax
     // A value that may itself be null, with fields to fill or convert under it: asked
     // once, and everything under it runs on anything else.
     let under_null = |nullable: &[usize]| nullable.first() == Some(&0);
-    let nullable_value = structured.fills.iter().any(|f| under_null(&f.nullable))
-        || structured
-            .conversions
+    let nullable_value = fills.iter().any(|f| under_null(&f.nullable))
+        || conversions
             .iter()
             .any(|c| under_null(&c.nullable) && !c.path.is_empty());
     let within = |nullable: &[usize]| -> Vec<usize> {
@@ -268,13 +720,13 @@ pub(crate) fn decode_stages(structured: &Structured) -> Result<Vec<Expr>, Syntax
         }
     };
     let mut under = Vec::new();
-    for fill in &structured.fills {
+    for fill in fills {
         under.push(fill_stage(&Fill {
             path: fill.path.clone(),
             nullable: within(&fill.nullable),
         })?);
     }
-    for conversion in &structured.conversions {
+    for conversion in conversions {
         under.push(conversion_stage(&Conversion {
             nullable: within(&conversion.nullable),
             ..conversion.clone()

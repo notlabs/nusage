@@ -24,6 +24,27 @@ Type annotations such as `arg (int)"<n>"` are kept from the header and the sidec
 
 `nus inspect script.nu | from json` gives the calls the analyzer resolves and its findings without running the script, as `crates/nusage/schemas/inspection.schema.json` describes.
 
+## Binary completions
+
+`nus generate tool.usage.kdl --overlay tool.overlay.kdl --out tool.nu` writes `tool.completions.kdl` beside the module when a parameter uses Usage's completer.
+Move both files together. The KDL contains the assembled spec, including the overlays.
+Generating to stdout embeds the spec in the module. Single-value static choices are built in.
+Dynamic and list completions use `usage` on PATH.
+Providers run in the current directory, so a mounted command such as `mise run` sees the project's tasks and their arguments.
+Enter repeatable flags as Nu lists, for example `jj log -r [main @]`.
+To pass flags through to a child command, spread its arguments, as in `mise run build ...[--release]`.
+
+## Merging Usage specs
+
+`nus merge-kdl previous.kdl regenerated.kdl edited.kdl --out merged.kdl` merges two edits of the same spec.
+Keep the previous generated version as the common ancestor.
+Generate the new version into a separate file. Without `--out` the result goes to stdout.
+Ambiguous changes leave the destination untouched.
+
+With `nus` on PATH, registering `[merge-tools.kdl]` (`program = "nus"`, `merge-args = ["merge-kdl", "$base", "$left", "$right", "--out", "$output"]`) in JJ config enables `jj resolve --tool kdl tool.usage.kdl`.
+The merger reads KDL syntax only.
+Run `nus generate` on the merged spec to check its interface and refresh the derived files.
+
 ## Editors
 
 `nus lsp` is Nushell's language server with nusage's view of a script: `$usage` and its type, and each call of another script held to that script's header.
@@ -50,6 +71,8 @@ A shell that starts with mise's environment already set has it taken out first; 
 ## Development
 
 The root includes `share/nusage.toml` for tool pins and the `nu` wrapper.
+To upgrade Usage, set `vars.nusage_usage_version` there and run `mise run usage:sync`.
+The root tests run `mise run usage:sync --check` to verify the CLI, source corpus and both Cargo lockfiles against that release.
 External CLI specs and overlays live colocated inside their owning `bri` slices rather than in a central catalog.
 The built `target/install/bin/nus` is on the development PATH; `//:build` refreshes it.
 
@@ -58,8 +81,7 @@ Run `mise run //:build` to install the local binaries, then `mise install --mono
 The build runs `cargo build --workspace --locked` once and copies the workspace's binary artifacts from Cargo's JSON messages into `target/install/bin`, including Nushell plugins.
 Mise tracks the Cargo workspace inputs and installed binaries so an unchanged build is skipped.
 The local binaries are build products on PATH; `[deps.nus]` refreshes them through `//:build`.
-The user-facing `share/nusage.toml` still installs the released tool.
-Run tasks normally:
+The user-facing `share/nusage.toml` still installs the released tool. Run tasks normally:
 
 ```sh
 mise run //crates/nusage-spec:check
@@ -70,7 +92,11 @@ The first run is cold; reruns reuse the container and its warm tool and Cargo ca
 
 The environment plugin discovers `//graph/...:provider` tasks, runs them under Nu, and projects their records into ignored crate task fragments and `.mise/conf.d/_projects.toml`.
 A changed project graph is written and the command refuses with `project graph changed; run the command again`; the next command reads it.
-Mise caches the hook's result against provider input records in its env cache. This needs a session key, supplied automatically by `mise activate` and inside `mise exec` and tasks. A bare shell without activation recomputes the graph on every command. Set `MISE_ENV_CACHE=0` to force a recompute; the plugin has no cache of its own. `//graph:check` validates provider JSON Lines against the output contract through `nus validate` after the tool is built.
+Mise caches the hook's result against provider input records in its env cache.
+This needs a session key, supplied automatically by `mise activate` and inside `mise exec` and tasks.
+A bare shell without activation recomputes the graph on every command.
+Set `MISE_ENV_CACHE=0` to force a recompute; the plugin has no cache of its own.
+`//graph:check` validates provider JSON Lines against the output contract through `nus validate` after the tool is built.
 
 Each crate's check runs its tests, Clippy and documentation checks, with transitive Cargo inputs; the `nusage` crate's also holds `nus` to the fixtures.
 `mise run //...:check` checks every project; `//:build` installs the distributed binaries.

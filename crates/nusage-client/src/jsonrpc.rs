@@ -1,0 +1,1038 @@
+//! Unified full-duplex JSON-RPC 2.0 client over HTTP, persistent stdio (NDJSON or LSP Content-Length), and persistent WebSocket.
+//!
+//! Powers OpenRPC, ACP (`agy acp`, `copilot --acp`), flat-session CDP (`sessionId` top-level multiplexing), and the WebMCP bridge.
+//!
+//! Persistent stdio and WebSocket transports run a background reader task that routes responses by `id` (enabling concurrent multiplexed requests) while capturing every server-pushed notification in a sequence-numbered ring buffer + broadcast channel (`events`, `wait_event`, `call_streaming`, and live subscriptions).
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdout, Command};
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+use crate::Error;
+
+const MAX_BUFFERED_EVENTS: usize = 2048;
+
+/// Framing for stdio JSON-RPC 2.0 streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Framing {
+    Ndjson,
+    ContentLength,
+}
+
+impl Framing {
+    pub fn parse(s: &str) -> Result<Self, Error> {
+        match s {
+            "ndjson" | "jsonl" | "" => Ok(Self::Ndjson),
+            "content-length" | "lsp" => Ok(Self::ContentLength),
+            other => Err(Error::Invalid(format!(
+                "unsupported JSON-RPC framing `{other}` (expected ndjson or content-length)"
+            ))),
+        }
+    }
+}
+
+/// Returns `true` when `url` looks like a Chrome DevTools Protocol WebSocket endpoint (`/devtools/browser/...`, `/devtools/page/...`, etc.).
+///
+/// Chrome CDP strictly rejects `"jsonrpc": "2.0"` in outbound request frames with `-32600`.
+pub fn is_cdp_ws_url(url: &str) -> bool {
+    url.contains("/devtools/")
+}
+
+/// Transport specifier for a JSON-RPC 2.0 / CDP endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Target {
+    Http {
+        url: String,
+        headers: BTreeMap<String, String>,
+    },
+    Stdio {
+        command: String,
+        args: Vec<String>,
+        framing: Framing,
+    },
+    Ws {
+        url: String,
+        headers: BTreeMap<String, String>,
+        /// Omit `"jsonrpc": "2.0"` from outbound WebSocket frames (required by Chrome CDP; automatically enabled when `url` contains `/devtools/`).
+        omit_jsonrpc: bool,
+    },
+}
+
+impl Target {
+    /// Construct a WebSocket RPC target, automatically omitting `"jsonrpc": "2.0"` when `url` points to a Chrome DevTools Protocol (`/devtools/...`) endpoint.
+    pub fn ws(url: impl Into<String>, headers: BTreeMap<String, String>) -> Self {
+        let url = url.into();
+        let omit_jsonrpc = is_cdp_ws_url(&url);
+        Self::Ws {
+            url,
+            headers,
+            omit_jsonrpc,
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        match self {
+            Target::Http { url, .. } => format!("http:{url}"),
+            Target::Stdio { command, args, .. } => {
+                if args.is_empty() {
+                    format!("stdio:{command}")
+                } else {
+                    format!("stdio:{command} {}", args.join(" "))
+                }
+            }
+            Target::Ws { url, .. } => format!("ws:{url}"),
+        }
+    }
+}
+
+/// A server-pushed JSON-RPC 2.0 notification/event (e.g. CDP `Page.loadEventFired`, `WebMCP.toolsAdded`, or ACP `session/update`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RpcEvent {
+    /// Monotonically increasing sequence number within the connection (1-based).
+    pub seq: u64,
+    /// Notification method name.
+    pub method: String,
+    /// Notification `params` payload (`null` when omitted).
+    pub params: Value,
+    /// Optional top-level `sessionId` (flat-session CDP multiplexing).
+    #[serde(rename = "sessionId", skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+/// Result of a streaming JSON-RPC 2.0 request: all notifications observed while the request was in flight, followed by the final JSON-RPC `result`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StreamedCall {
+    pub events: Vec<RpcEvent>,
+    pub result: Value,
+}
+
+type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, Error>>>>>;
+type CloseHook = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+/// Shared full-duplex persistent JSON-RPC 2.0 / CDP connection (stdio or WebSocket).
+#[derive(Clone)]
+pub struct RpcConnection {
+    outbound: mpsc::UnboundedSender<Value>,
+    next_id: Arc<AtomicU64>,
+    pending: PendingMap,
+    events: Arc<Mutex<VecDeque<RpcEvent>>>,
+    next_seq: Arc<AtomicU64>,
+    event_tx: broadcast::Sender<RpcEvent>,
+    alive: Arc<AtomicBool>,
+    killer: CloseHook,
+    omit_jsonrpc: bool,
+}
+
+impl RpcConnection {
+    fn spawn_stdio(command: &str, args: &[String], framing: Framing) -> Result<Self, Error> {
+        let mut cmd = Command::new(command);
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        let mut child = cmd.spawn()?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| Error::Invalid("failed to capture child stdin".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| Error::Invalid("failed to capture child stdout".into()))?;
+
+        let (outbound, mut out_rx) = mpsc::unbounded_channel::<Value>();
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let events = Arc::new(Mutex::new(VecDeque::with_capacity(128)));
+        let next_seq = Arc::new(AtomicU64::new(1));
+        let (event_tx, _) = broadcast::channel(512);
+        let alive = Arc::new(AtomicBool::new(true));
+
+        let killer_child = Arc::new(Mutex::new(Some(child)));
+        let killer_ref = killer_child.clone();
+        let killer: Box<dyn FnOnce() + Send> = Box::new(move || {
+            if let Ok(mut guard) = killer_ref.try_lock()
+                && let Some(mut c) = guard.take()
+            {
+                let _ = c.start_kill();
+            }
+        });
+
+        // Writer task
+        let alive_w = alive.clone();
+        tokio::spawn(async move {
+            while let Some(msg) = out_rx.recv().await {
+                let Ok(body) = serde_json::to_vec(&msg) else {
+                    continue;
+                };
+                let write_res: std::io::Result<()> = async {
+                    match framing {
+                        Framing::Ndjson => {
+                            stdin.write_all(&body).await?;
+                            stdin.write_all(b"\n").await?;
+                        }
+                        Framing::ContentLength => {
+                            let header = format!("Content-Length: {}\r\n\r\n", body.len());
+                            stdin.write_all(header.as_bytes()).await?;
+                            stdin.write_all(&body).await?;
+                        }
+                    }
+                    stdin.flush().await
+                }
+                .await;
+                if write_res.is_err() {
+                    alive_w.store(false, Ordering::SeqCst);
+                    break;
+                }
+            }
+        });
+
+        // Reader task
+        let pending_r = pending.clone();
+        let events_r = events.clone();
+        let next_seq_r = next_seq.clone();
+        let event_tx_r = event_tx.clone();
+        let alive_r = alive.clone();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(stdout);
+            let close_reason = loop {
+                match read_stdio_frame(&mut reader, framing).await {
+                    Ok(msg) => {
+                        dispatch_incoming(msg, &pending_r, &events_r, &next_seq_r, &event_tx_r)
+                            .await;
+                    }
+                    Err(err) => break err.to_string(),
+                }
+            };
+            alive_r.store(false, Ordering::SeqCst);
+            fail_all_pending(&pending_r, &close_reason).await;
+            if let Some(mut c) = killer_child.lock().await.take() {
+                let _ = c.start_kill();
+            }
+        });
+
+        Ok(Self {
+            outbound,
+            next_id: Arc::new(AtomicU64::new(1)),
+            pending,
+            events,
+            next_seq,
+            event_tx,
+            alive,
+            killer: Arc::new(Mutex::new(Some(killer))),
+            omit_jsonrpc: false,
+        })
+    }
+
+    async fn connect_ws(
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        omit_jsonrpc: bool,
+    ) -> Result<Self, Error> {
+        let mut req = url
+            .into_client_request()
+            .map_err(|e| Error::Ws(e.to_string()))?;
+        for (k, v) in headers {
+            let name = http::header::HeaderName::from_bytes(k.as_bytes())
+                .map_err(|e| Error::Invalid(e.to_string()))?;
+            let val = http::header::HeaderValue::from_str(v)
+                .map_err(|e| Error::Invalid(e.to_string()))?;
+            req.headers_mut().insert(name, val);
+        }
+        let (stream, _) = tokio_tungstenite::connect_async(req)
+            .await
+            .map_err(|e| Error::Ws(e.to_string()))?;
+        let (mut sink, mut source) = stream.split();
+
+        let (outbound, mut out_rx) = mpsc::unbounded_channel::<Value>();
+        let (pong_tx, mut pong_rx) = mpsc::unbounded_channel::<Message>();
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let events = Arc::new(Mutex::new(VecDeque::with_capacity(128)));
+        let next_seq = Arc::new(AtomicU64::new(1));
+        let (event_tx, _) = broadcast::channel(512);
+        let alive = Arc::new(AtomicBool::new(true));
+
+        let close_pong = pong_tx.clone();
+        let killer: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let _ = close_pong.send(Message::Close(None));
+        });
+
+        // Writer task
+        let alive_w = alive.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    Some(ctrl) = pong_rx.recv() => {
+                        let is_close = matches!(ctrl, Message::Close(_));
+                        if sink.send(ctrl).await.is_err() || is_close {
+                            alive_w.store(false, Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                    msg = out_rx.recv() => {
+                        let Some(msg) = msg else { break; };
+                        let Ok(text) = serde_json::to_string(&msg) else { continue; };
+                        if sink.send(Message::Text(text.into())).await.is_err() {
+                            alive_w.store(false, Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        // Reader task
+        let pending_r = pending.clone();
+        let events_r = events.clone();
+        let next_seq_r = next_seq.clone();
+        let event_tx_r = event_tx.clone();
+        let alive_r = alive.clone();
+        tokio::spawn(async move {
+            let mut close_reason = "WebSocket stream ended".to_string();
+            while let Some(frame) = source.next().await {
+                match frame {
+                    Ok(Message::Text(txt)) => {
+                        if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                            dispatch_incoming(val, &pending_r, &events_r, &next_seq_r, &event_tx_r)
+                                .await;
+                        }
+                    }
+                    Ok(Message::Binary(bin)) => {
+                        if let Ok(val) = serde_json::from_slice::<Value>(&bin) {
+                            dispatch_incoming(val, &pending_r, &events_r, &next_seq_r, &event_tx_r)
+                                .await;
+                        }
+                    }
+                    Ok(Message::Ping(p)) => {
+                        let _ = pong_tx.send(Message::Pong(p));
+                    }
+                    Ok(Message::Close(_)) => {
+                        close_reason = "WebSocket closed".to_string();
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        close_reason = format!("WebSocket error: {err}");
+                        break;
+                    }
+                }
+            }
+            alive_r.store(false, Ordering::SeqCst);
+            fail_all_pending(&pending_r, &close_reason).await;
+        });
+
+        Ok(Self {
+            outbound,
+            next_id: Arc::new(AtomicU64::new(1)),
+            pending,
+            events,
+            next_seq,
+            event_tx,
+            alive,
+            killer: Arc::new(Mutex::new(Some(killer))),
+            omit_jsonrpc: omit_jsonrpc || is_cdp_ws_url(url),
+        })
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+
+    pub fn current_seq(&self) -> u64 {
+        self.next_seq.load(Ordering::SeqCst).saturating_sub(1)
+    }
+
+    /// Subscribe to live server-pushed notifications.
+    pub fn subscribe(&self) -> broadcast::Receiver<RpcEvent> {
+        self.event_tx.subscribe()
+    }
+
+    /// Send a JSON-RPC request and await its matched response.
+    pub async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+    ) -> Result<Value, Error> {
+        if !self.is_alive() {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "JSON-RPC connection is closed",
+            )));
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(id, tx);
+        let payload = build_request(Some(id), method, params, session_id, self.omit_jsonrpc);
+        if self.outbound.send(payload).is_err() {
+            self.pending.lock().await.remove(&id);
+            self.alive.store(false, Ordering::SeqCst);
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "JSON-RPC outbound channel closed",
+            )));
+        }
+        rx.await.map_err(|_| {
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "JSON-RPC connection closed before response arrived",
+            ))
+        })?
+    }
+
+    /// Send a JSON-RPC request and capture all server notifications emitted while it runs.
+    pub async fn request_streaming(
+        &self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+    ) -> Result<StreamedCall, Error> {
+        let mut rx = self.subscribe();
+        let start_seq = self.current_seq();
+        let req_fut = self.request(method, params, session_id);
+        tokio::pin!(req_fut);
+
+        let mut collected = Vec::new();
+        let result = loop {
+            tokio::select! {
+                res = &mut req_fut => break res?,
+                ev = rx.recv() => {
+                    match ev {
+                        Ok(event) if event.seq > start_seq => {
+                            if session_id.is_none_or(|sid| event.session_id.as_deref() == Some(sid)) {
+                                collected.push(event);
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => {}
+                    }
+                }
+            }
+        };
+        // Drain any notifications already queued right before the response arrived.
+        while let Ok(event) = rx.try_recv() {
+            if event.seq > start_seq
+                && session_id.is_none_or(|sid| event.session_id.as_deref() == Some(sid))
+            {
+                collected.push(event);
+            }
+        }
+        Ok(StreamedCall {
+            events: collected,
+            result,
+        })
+    }
+
+    /// Send a JSON-RPC notification (no `id`, no response expected).
+    pub async fn notify(
+        &self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+    ) -> Result<(), Error> {
+        if !self.is_alive() {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "JSON-RPC connection is closed",
+            )));
+        }
+        let payload = build_request(None, method, params, session_id, self.omit_jsonrpc);
+        self.outbound.send(payload).map_err(|_| {
+            self.alive.store(false, Ordering::SeqCst);
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "JSON-RPC outbound channel closed",
+            ))
+        })
+    }
+
+    /// Return buffered notifications after `after_seq`, optionally filtered by method prefix & sessionId.
+    pub async fn events_since(
+        &self,
+        after_seq: u64,
+        method_prefix: Option<&str>,
+        session_id: Option<&str>,
+        limit: usize,
+    ) -> Vec<RpcEvent> {
+        let guard = self.events.lock().await;
+        guard
+            .iter()
+            .filter(|ev| ev.seq > after_seq)
+            .filter(|ev| method_prefix.is_none_or(|p| ev.method.starts_with(p)))
+            .filter(|ev| session_id.is_none_or(|s| ev.session_id.as_deref() == Some(s)))
+            .take(limit.max(1))
+            .cloned()
+            .collect()
+    }
+
+    /// Wait for the next notification matching `method` (exact match or `*` / prefix ending with `*`), checking buffered events after `after_seq` first when provided.
+    pub async fn wait_event(
+        &self,
+        method: &str,
+        after_seq: Option<u64>,
+        session_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<RpcEvent, Error> {
+        let mut rx = self.subscribe();
+        let min_seq = after_seq.unwrap_or_else(|| self.current_seq());
+        if after_seq.is_some() {
+            let guard = self.events.lock().await;
+            if let Some(found) = guard.iter().find(|ev| {
+                ev.seq > min_seq
+                    && event_method_matches(&ev.method, method)
+                    && session_id.is_none_or(|s| ev.session_id.as_deref() == Some(s))
+            }) {
+                return Ok(found.clone());
+            }
+        }
+        let fut = async {
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        if ev.seq > min_seq
+                            && event_method_matches(&ev.method, method)
+                            && session_id.is_none_or(|s| ev.session_id.as_deref() == Some(s))
+                        {
+                            return Ok(ev);
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        return Err(Error::Io(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "JSON-RPC event stream closed",
+                        )));
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(timeout, fut).await.map_err(|_| {
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("timed out waiting for JSON-RPC event `{method}`"),
+            ))
+        })?
+    }
+
+    /// Close the connection / terminate the child process.
+    pub async fn close(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+        if let Some(kill) = self.killer.lock().await.take() {
+            kill();
+        }
+    }
+}
+
+fn event_method_matches(actual: &str, pattern: &str) -> bool {
+    if pattern.is_empty() || pattern == "*" {
+        return true;
+    }
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        actual.starts_with(prefix)
+    } else {
+        actual == pattern
+    }
+}
+
+async fn read_stdio_frame(
+    reader: &mut BufReader<ChildStdout>,
+    framing: Framing,
+) -> Result<Value, Error> {
+    match framing {
+        Framing::Ndjson => loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await?;
+            if n == 0 {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "JSON-RPC stdio server closed stdout",
+                )));
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            return Ok(serde_json::from_str(trimmed)?);
+        },
+        Framing::ContentLength => {
+            let mut content_length: Option<usize> = None;
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).await?;
+                if n == 0 {
+                    return Err(Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "JSON-RPC stdio server closed stdout while reading headers",
+                    )));
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v.trim().parse().ok();
+                }
+            }
+            let len = content_length.ok_or_else(|| {
+                Error::Invalid("missing Content-Length header on stdio JSON-RPC frame".into())
+            })?;
+            let mut buf = vec![0u8; len];
+            reader.read_exact(&mut buf).await?;
+            Ok(serde_json::from_slice(&buf)?)
+        }
+    }
+}
+
+async fn dispatch_incoming(
+    msg: Value,
+    pending: &Mutex<HashMap<u64, oneshot::Sender<Result<Value, Error>>>>,
+    events: &Mutex<VecDeque<RpcEvent>>,
+    next_seq: &AtomicU64,
+    event_tx: &broadcast::Sender<RpcEvent>,
+) {
+    if let Some(id) = extract_id(&msg)
+        && let Some(tx) = pending.lock().await.remove(&id)
+    {
+        let _ = tx.send(extract_result(msg));
+        return;
+    }
+    // Per JSON-RPC 2.0 §5 (`"id": null`) and Chrome CDP (id-less `-32600` frames), protocol-level
+    // errors can arrive without a correlatable numeric `id`. Fail pending requests with the wire
+    // error instead of silently dropping the frame and hanging `request()` forever.
+    if msg.get("error").is_some_and(|e| !e.is_null()) && msg.get("method").is_none() {
+        let (code, message, data) = match extract_result(msg) {
+            Err(Error::Rpc {
+                code,
+                message,
+                data,
+            }) => (code, message, data),
+            _ => (-32000, "unknown JSON-RPC error".to_string(), None),
+        };
+        let drained: Vec<_> = pending.lock().await.drain().collect();
+        for (_, tx) in drained {
+            let _ = tx.send(Err(Error::Rpc {
+                code,
+                message: message.clone(),
+                data: data.clone(),
+            }));
+        }
+        return;
+    }
+    if let Some(method) = msg.get("method").and_then(Value::as_str) {
+        let event = RpcEvent {
+            seq: next_seq.fetch_add(1, Ordering::SeqCst),
+            method: method.to_string(),
+            params: msg.get("params").cloned().unwrap_or(Value::Null),
+            session_id: msg
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+        };
+        {
+            let mut buf = events.lock().await;
+            if buf.len() >= MAX_BUFFERED_EVENTS {
+                buf.pop_front();
+            }
+            buf.push_back(event.clone());
+        }
+        let _ = event_tx.send(event);
+    }
+}
+
+async fn fail_all_pending(
+    pending: &Mutex<HashMap<u64, oneshot::Sender<Result<Value, Error>>>>,
+    reason: &str,
+) {
+    let drained: Vec<_> = pending.lock().await.drain().collect();
+    for (_, tx) in drained {
+        let _ = tx.send(Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            reason.to_string(),
+        ))));
+    }
+}
+
+/// Persistent JSON-RPC 2.0 session pool.
+#[derive(Clone)]
+pub struct RpcPool {
+    http: reqwest::Client,
+    http_id: Arc<AtomicU64>,
+    conns: Arc<Mutex<HashMap<Target, RpcConnection>>>,
+}
+
+impl Default for RpcPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RpcPool {
+    pub fn new() -> Self {
+        Self {
+            http: reqwest::Client::new(),
+            http_id: Arc::new(AtomicU64::new(1)),
+            conns: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Connect or retrieve a live persistent [`RpcConnection`] for a stdio or WebSocket target.
+    pub async fn connect(&self, target: &Target) -> Result<RpcConnection, Error> {
+        let mut map = self.conns.lock().await;
+        if let Some(existing) = map.get(target)
+            && existing.is_alive()
+        {
+            return Ok(existing.clone());
+        }
+        let conn = match target {
+            Target::Stdio {
+                command,
+                args,
+                framing,
+            } => RpcConnection::spawn_stdio(command, args, *framing)?,
+            Target::Ws {
+                url,
+                headers,
+                omit_jsonrpc,
+            } => RpcConnection::connect_ws(url, headers, *omit_jsonrpc).await?,
+            Target::Http { .. } => {
+                return Err(Error::Invalid(
+                    "HTTP JSON-RPC is stateless; persistent connection requires stdio or ws".into(),
+                ));
+            }
+        };
+        map.insert(target.clone(), conn.clone());
+        Ok(conn)
+    }
+
+    /// Check whether a pooled stdio/WS connection for `target` exists and is currently alive.
+    pub async fn is_connected_alive(&self, target: &Target) -> bool {
+        self.conns
+            .lock()
+            .await
+            .get(target)
+            .is_some_and(RpcConnection::is_alive)
+    }
+
+    /// Invoke a JSON-RPC 2.0 method and return its `result` JSON value.
+    pub async fn call(&self, target: &Target, method: &str, params: Value) -> Result<Value, Error> {
+        self.call_with_session(target, method, params, None).await
+    }
+
+    /// Invoke a JSON-RPC 2.0 method with an optional top-level `sessionId` (flat-session CDP).
+    pub async fn call_with_session(
+        &self,
+        target: &Target,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+    ) -> Result<Value, Error> {
+        match target {
+            Target::Http { url, headers } => {
+                let id = self.http_id.fetch_add(1, Ordering::Relaxed);
+                let payload = build_request(Some(id), method, params, session_id, false);
+                let mut req = self.http.post(url).json(&payload);
+                for (k, v) in headers {
+                    req = req.header(k.as_str(), v.as_str());
+                }
+                let resp = req.send().await.map_err(|e| Error::Http(e.to_string()))?;
+                let status = resp.status();
+                let body = resp.text().await.map_err(|e| Error::Http(e.to_string()))?;
+                if !status.is_success() {
+                    return Err(Error::Http(format!("POST {url} answered {status}: {body}")));
+                }
+                let val: Value = serde_json::from_str(&body)?;
+                extract_result(val)
+            }
+            Target::Stdio { .. } | Target::Ws { .. } => {
+                let conn = self.connect(target).await?;
+                match conn.request(method, params.clone(), session_id).await {
+                    Ok(v) => Ok(v),
+                    Err(Error::Io(_)) | Err(Error::Ws(_)) if !conn.is_alive() => {
+                        self.conns.lock().await.remove(target);
+                        let fresh = self.connect(target).await?;
+                        fresh.request(method, params, session_id).await
+                    }
+                    Err(other) => Err(other),
+                }
+            }
+        }
+    }
+
+    /// Invoke a JSON-RPC 2.0 method and return all notifications observed while it executes plus its final result (ACP `session/prompt`, CDP navigation/evaluation).
+    pub async fn call_streaming(
+        &self,
+        target: &Target,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+    ) -> Result<StreamedCall, Error> {
+        match target {
+            Target::Http { url, headers } => {
+                // If hitting a `nus bridge --kind rpc`, call its `/rpc/stream` endpoint.
+                let stream_url = if let Some(base) = url.trim_end_matches('/').strip_suffix("/rpc")
+                {
+                    format!("{base}/rpc/stream")
+                } else {
+                    return Ok(StreamedCall {
+                        events: Vec::new(),
+                        result: self
+                            .call_with_session(target, method, params, session_id)
+                            .await?,
+                    });
+                };
+                let id = self.http_id.fetch_add(1, Ordering::Relaxed);
+                let payload = build_request(Some(id), method, params, session_id, false);
+                let mut req = self.http.post(&stream_url).json(&payload);
+                for (k, v) in headers {
+                    req = req.header(k.as_str(), v.as_str());
+                }
+                let resp = req.send().await.map_err(|e| Error::Http(e.to_string()))?;
+                let status = resp.status();
+                let body = resp.text().await.map_err(|e| Error::Http(e.to_string()))?;
+                if !status.is_success() {
+                    return Err(Error::Http(format!(
+                        "POST {stream_url} answered {status}: {body}"
+                    )));
+                }
+                let val: Value = serde_json::from_str(&body)?;
+                if let Some(err) = val.get("error")
+                    && !err.is_null()
+                {
+                    return Err(extract_result(val).unwrap_err());
+                }
+                let events: Vec<RpcEvent> = serde_json::from_value(
+                    val.get("events").cloned().unwrap_or(Value::Array(vec![])),
+                )?;
+                let result = val.get("result").cloned().unwrap_or(Value::Null);
+                Ok(StreamedCall { events, result })
+            }
+            Target::Stdio { .. } | Target::Ws { .. } => {
+                let conn = self.connect(target).await?;
+                conn.request_streaming(method, params, session_id).await
+            }
+        }
+    }
+
+    /// Send a JSON-RPC 2.0 notification (no response expected).
+    pub async fn notify(&self, target: &Target, method: &str, params: Value) -> Result<(), Error> {
+        self.notify_with_session(target, method, params, None).await
+    }
+
+    /// Send a JSON-RPC 2.0 notification with an optional top-level `sessionId`.
+    pub async fn notify_with_session(
+        &self,
+        target: &Target,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+    ) -> Result<(), Error> {
+        match target {
+            Target::Http { url, headers } => {
+                let payload = build_request(None, method, params, session_id, false);
+                let mut req = self.http.post(url).json(&payload);
+                for (k, v) in headers {
+                    req = req.header(k.as_str(), v.as_str());
+                }
+                let resp = req.send().await.map_err(|e| Error::Http(e.to_string()))?;
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    return Err(Error::Http(format!("POST {url} answered {status}: {body}")));
+                }
+                Ok(())
+            }
+            Target::Stdio { .. } | Target::Ws { .. } => {
+                let conn = self.connect(target).await?;
+                conn.notify(method, params, session_id).await
+            }
+        }
+    }
+
+    /// Fetch buffered notifications from a persistent stdio/WS connection (or HTTP bridge `/rpc/events`).
+    pub async fn events_since(
+        &self,
+        target: &Target,
+        after_seq: u64,
+        method_prefix: Option<&str>,
+        session_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RpcEvent>, Error> {
+        match target {
+            Target::Http { url, headers } => {
+                let base = url
+                    .trim_end_matches('/')
+                    .strip_suffix("/rpc")
+                    .unwrap_or(url.trim_end_matches('/'));
+                let mut req = self.http.get(format!("{base}/rpc/events")).query(&[
+                    ("after", after_seq.to_string()),
+                    ("limit", limit.to_string()),
+                ]);
+                if let Some(m) = method_prefix {
+                    req = req.query(&[("method", m)]);
+                }
+                if let Some(s) = session_id {
+                    req = req.query(&[("sessionId", s)]);
+                }
+                for (k, v) in headers {
+                    req = req.header(k.as_str(), v.as_str());
+                }
+                let resp = req.send().await.map_err(|e| Error::Http(e.to_string()))?;
+                let status = resp.status();
+                let body = resp.text().await.map_err(|e| Error::Http(e.to_string()))?;
+                if !status.is_success() {
+                    return Err(Error::Http(format!(
+                        "GET {base}/rpc/events answered {status}: {body}"
+                    )));
+                }
+                Ok(serde_json::from_str(&body)?)
+            }
+            Target::Stdio { .. } | Target::Ws { .. } => {
+                let conn = self.connect(target).await?;
+                Ok(conn
+                    .events_since(after_seq, method_prefix, session_id, limit)
+                    .await)
+            }
+        }
+    }
+
+    /// Wait for the next matching server-pushed event.
+    pub async fn wait_event(
+        &self,
+        target: &Target,
+        method: &str,
+        after_seq: Option<u64>,
+        session_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<RpcEvent, Error> {
+        match target {
+            Target::Http { url, headers } => {
+                let base = url
+                    .trim_end_matches('/')
+                    .strip_suffix("/rpc")
+                    .unwrap_or(url.trim_end_matches('/'));
+                let body = json!({
+                    "method": method,
+                    "after": after_seq,
+                    "sessionId": session_id,
+                    "timeout_ms": timeout.as_millis() as u64,
+                });
+                let mut req = self.http.post(format!("{base}/rpc/wait-event")).json(&body);
+                for (k, v) in headers {
+                    req = req.header(k.as_str(), v.as_str());
+                }
+                let resp = req.send().await.map_err(|e| Error::Http(e.to_string()))?;
+                let status = resp.status();
+                let text = resp.text().await.map_err(|e| Error::Http(e.to_string()))?;
+                if !status.is_success() {
+                    return Err(Error::Http(format!(
+                        "POST {base}/rpc/wait-event answered {status}: {text}"
+                    )));
+                }
+                Ok(serde_json::from_str(&text)?)
+            }
+            Target::Stdio { .. } | Target::Ws { .. } => {
+                let conn = self.connect(target).await?;
+                conn.wait_event(method, after_seq, session_id, timeout)
+                    .await
+            }
+        }
+    }
+
+    /// List currently pooled persistent JSON-RPC sessions.
+    pub async fn sessions(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .conns
+            .lock()
+            .await
+            .keys()
+            .map(Target::describe)
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Close all pooled sessions (or those matching a substring filter).
+    pub async fn close(&self, filter: Option<&str>) -> usize {
+        let mut map = self.conns.lock().await;
+        let keys: Vec<Target> = map
+            .keys()
+            .filter(|k| filter.is_none_or(|f| k.describe().contains(f)))
+            .cloned()
+            .collect();
+        let mut closed = 0usize;
+        for k in keys {
+            if let Some(conn) = map.remove(&k) {
+                conn.close().await;
+                closed += 1;
+            }
+        }
+        closed
+    }
+}
+
+fn build_request(
+    id: Option<u64>,
+    method: &str,
+    params: Value,
+    session_id: Option<&str>,
+    omit_jsonrpc: bool,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    if !omit_jsonrpc {
+        obj.insert("jsonrpc".into(), Value::String("2.0".into()));
+    }
+    if let Some(id) = id {
+        obj.insert("id".into(), json!(id));
+    }
+    obj.insert("method".into(), Value::String(method.to_string()));
+    if !params.is_null() {
+        obj.insert("params".into(), params);
+    }
+    if let Some(sid) = session_id
+        && !sid.is_empty()
+    {
+        obj.insert("sessionId".into(), Value::String(sid.to_string()));
+    }
+    Value::Object(obj)
+}
+
+fn extract_id(msg: &Value) -> Option<u64> {
+    match msg.get("id") {
+        Some(Value::Number(n)) => n.as_u64(),
+        Some(Value::String(s)) => s.parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn extract_result(msg: Value) -> Result<Value, Error> {
+    if let Some(err) = msg.get("error")
+        && !err.is_null()
+    {
+        let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32000);
+        let message = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown JSON-RPC error")
+            .to_string();
+        let data = err.get("data").cloned();
+        return Err(Error::Rpc {
+            code,
+            message,
+            data,
+        });
+    }
+    Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+}

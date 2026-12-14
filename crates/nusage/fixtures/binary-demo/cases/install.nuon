@@ -2,6 +2,6 @@
 # `--env_` and the binary still receives `--env`. The count and the switch forward as usual.
 {
     cmd: [install],
-    invoke: "demo install p --env_ prod -g",
-    argv: [install, p, --global, --env, prod],
+    invoke: "demo install p --env_ prod -g --dir 'two words'",
+    argv: [install, p, --global, "--dir=two words", --env, prod],
 }

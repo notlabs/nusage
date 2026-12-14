@@ -11,6 +11,17 @@ use nusage_nu::{
 /// The binary module's completer, which runs usage's against the spec.
 pub const SPEC_COMPLETER: &str = "nus complete";
 
+/// The long spelling a Nu caller uses, including the escape for reserved variables like `$env` and `$in`.
+pub fn nu_flag_name(flag: &usage::SpecFlag) -> String {
+    let long = flag.long.first().unwrap_or(&flag.name);
+    let ident = long.replace('-', "_");
+    if nusage_nu::reserved_variable(&ident) {
+        format!("{long}_")
+    } else {
+        long.clone()
+    }
+}
+
 /// Which module a parameter is written for.
 /// In both, a counted flag is an `int` and a repeatable one a `list`, since a `def`'s flags cannot repeat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,9 +66,9 @@ pub fn restates(paragraph: &str, about: &str) -> bool {
     paragraph == about || paragraph.strip_suffix('.') == Some(about)
 }
 
-/// One `@usage` attribute per header node carried verbatim.
+/// One `@usage` attribute per header node carried verbatim, plus one per declared `nusage-input`, `nusage-require`, and `nusage-error`.
 pub fn usage_attrs(command: &Command) -> Result<Vec<Attr>, SyntaxError> {
-    command
+    let mut attrs: Vec<Attr> = command
         .attributes
         .iter()
         .map(|text| {
@@ -66,7 +77,26 @@ pub fn usage_attrs(command: &Command) -> Result<Vec<Attr>, SyntaxError> {
                 args: vec![text.clone()],
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>, SyntaxError>>()?;
+    if let Some(input) = &command.input {
+        attrs.push(Attr {
+            name: FlagName::new("usage")?,
+            args: vec![input.attr_text()],
+        });
+    }
+    for req in &command.requirements {
+        attrs.push(Attr {
+            name: FlagName::new("usage")?,
+            args: vec![req.attr_text()],
+        });
+    }
+    for variant in &command.errors {
+        attrs.push(Attr {
+            name: FlagName::new("usage")?,
+            args: vec![variant.attr_text()],
+        });
+    }
+    Ok(attrs)
 }
 
 /// A model parameter as Nushell parameters: the parameter itself, then the switch that negates it when usage declares one.
@@ -356,6 +386,9 @@ mod tests {
             attributes: vec![],
             execution: Execution::External,
             effect: None,
+            requirements: vec![],
+            input: None,
+            errors: vec![],
             is_provider: false,
         }
     }

@@ -7,13 +7,20 @@
 mod build;
 
 pub use build::{
-    Identifier, disambiguate_var, identifier, model, nu_shape, nu_type, value_from_text,
+    Identifier, disambiguate_var, flag_variable, identifier, model, nu_shape, nu_type,
+    value_from_text,
 };
 pub use nu_protocol::Value;
 pub use nusage_spec::http::{Auth, Location};
-pub use nusage_spec::{CommandPath, Diagnostic, EffectKind, EffectSpec};
+pub use nusage_spec::protocol::{
+    GrpcStreaming, McpOpKind, McpTransport, ParamStructure, RpcFraming, RpcTransport,
+};
+pub use nusage_spec::{
+    CommandPath, Diagnostic, EffectKind, EffectSpec, ErrorChannel, ErrorMatcher, RequirementSpec,
+};
 pub use nushell_schema::{Conversion, Fill, NuType, Shape};
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Every command of a script, tree or spec, in the order a module should define them: each command before its subcommands, and among siblings the completion providers first, so a parameter's completer is defined before the parameter that names it.
@@ -23,6 +30,105 @@ pub struct CommandTree {
     pub commands: Vec<Command>,
     /// The service the commands call, when the spec has an HTTP mapping: then every command's execution is a [`Execution::Request`], or [`Execution::Service`] for the root.
     pub service: Option<Service>,
+    /// A non-HTTP protocol service (GraphQL, OpenRPC/JSON-RPC/ACP, MCP, gRPC/Protobuf).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<ProtocolService>,
+}
+
+/// Service-level connection metadata for non-HTTP protocol mappings.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProtocolService {
+    Graphql {
+        endpoint: Option<String>,
+        auths: Vec<Auth>,
+    },
+    Rpc {
+        transport: RpcTransport,
+        endpoint: Option<String>,
+        command: Option<String>,
+        args: Vec<String>,
+        framing: RpcFraming,
+        omit_jsonrpc: bool,
+        auths: Vec<Auth>,
+    },
+    Mcp {
+        transport: McpTransport,
+        endpoint: Option<String>,
+        command: Option<String>,
+        args: Vec<String>,
+        auths: Vec<Auth>,
+    },
+    Grpc {
+        endpoint: Option<String>,
+        descriptor: Option<String>,
+        reflection: bool,
+        auths: Vec<Auth>,
+    },
+}
+
+/// A resolved parameter binding: wire name + Nushell variable name.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ResolvedParam {
+    pub wire: String,
+    pub var: String,
+}
+
+/// A resolved `$in` pipeline body binding.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ResolvedBody {
+    pub wire: Option<String>,
+    pub ty: Option<NuType>,
+    pub required: bool,
+}
+
+/// Resolved GraphQL command execution.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct GraphqlCall {
+    pub operation: String,
+    pub field: Option<String>,
+    pub document: Option<String>,
+    pub default_selection: Option<String>,
+    pub selections: BTreeMap<String, String>,
+    pub select_var: Option<String>,
+    pub fields_var: Option<String>,
+    pub raw: bool,
+    pub query_var: Option<String>,
+    pub variables_var: Option<String>,
+    pub vars: Vec<ResolvedParam>,
+    pub body_var: Option<ResolvedBody>,
+}
+
+/// Resolved JSON-RPC 2.0 / OpenRPC / ACP command execution.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RpcCall {
+    pub method: String,
+    pub param_structure: ParamStructure,
+    pub notification: bool,
+    pub params: Vec<ResolvedParam>,
+    pub body: Option<ResolvedBody>,
+}
+
+/// Resolved MCP command execution.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct McpCall {
+    pub kind: McpOpKind,
+    pub target: Option<String>,
+    pub uri_var: Option<String>,
+    pub args: Vec<ResolvedParam>,
+    pub body: Option<ResolvedBody>,
+}
+
+/// Resolved gRPC / Protobuf command execution.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct GrpcCall {
+    pub service: String,
+    pub method: String,
+    pub request: String,
+    pub response: String,
+    pub streaming: GrpcStreaming,
+    pub fields: Vec<ResolvedParam>,
+    pub body: Option<ResolvedBody>,
 }
 
 /// An HTTP service: where it is, and how it authenticates a call.
@@ -90,8 +196,226 @@ pub struct Command {
     /// Static effect & authority metadata declared via `nusage-effect` or derived from `.http.kdl`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effect: Option<EffectSpec>,
+    /// Declared capability requirements (`nusage-require`), distinct from `effect`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requirements: Vec<RequirementSpec>,
+    /// Declared typed stdin / pipeline-input contract (`nusage-input`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<StructuredInput>,
+    /// Declared expected failure variants (`nusage-error`).
+    /// Empty when the command returns bare `output`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<ErrorVariant>,
     /// Whether another command names this one as a completion provider.
     pub is_provider: bool,
+}
+
+impl Command {
+    /// Whether this command declares any expected error variants (`Result` return contract).
+    pub fn has_errors(&self) -> bool {
+        !self.errors.is_empty()
+    }
+
+    /// Whether this command's success output or any declared error variant carries a JSON Schema.
+    pub fn has_schema(&self) -> bool {
+        self.structured.as_ref().is_some_and(|s| s.schema.is_some())
+            || self
+                .errors
+                .iter()
+                .any(|e| e.structured.as_ref().is_some_and(|s| s.schema.is_some()))
+    }
+
+    /// Whether this command's declared `nusage-input` carries a JSON Schema.
+    pub fn has_input_schema(&self) -> bool {
+        self.input.as_ref().is_some_and(|i| i.schema.is_some())
+    }
+
+    /// Effective Nushell pipeline input type of this command:
+    ///
+    /// - When `self.input` is `None`: `nothing` (no declared pipeline input).
+    /// - When `required == true`: `input.ty`.
+    /// - When `required == false`: `oneof<input.ty, nothing>` (unless already nullable/`any`).
+    pub fn input_type(&self) -> NuType {
+        let Some(input) = &self.input else {
+            return NuType("nothing".into());
+        };
+        if input.required
+            || matches!(input.ty.as_str(), "any" | "nothing")
+            || (input.ty.as_str().starts_with("oneof<") && input.ty.as_str().contains("nothing"))
+        {
+            input.ty.clone()
+        } else {
+            NuType(format!("oneof<{}, nothing>", input.ty.as_str()))
+        }
+    }
+
+    /// Effective Nushell return type of this command:
+    ///
+    /// - When `self.errors.is_empty()`: unchanged `self.output`.
+    /// - When `!self.errors.is_empty()`: `oneof<record<_tag: string, value: <Ok>>, record<_tag: string, error: <ErrUnion>>>` where `<ErrUnion>` is a single `record<_tag: string, data: <P>>` when all variants share one payload shape, or `oneof<record<_tag: string, data: <P1>>, ...>` when distinct shapes exist.
+    pub fn result_type(&self) -> Option<NuType> {
+        if self.errors.is_empty() {
+            return self.output.clone();
+        }
+        let ok_ty = match &self.output {
+            Some(ty) => ty.as_str(),
+            None if matches!(self.execution, Execution::Script(_)) => "any",
+            None => "string",
+        };
+        let mut err_members: Vec<String> = Vec::new();
+        for variant in &self.errors {
+            let member = format!(
+                "record<_tag: string, data: {}>",
+                variant.payload_type.as_str()
+            );
+            if !err_members.contains(&member) {
+                err_members.push(member);
+            }
+        }
+        let err_union = if err_members.len() == 1 {
+            err_members.remove(0)
+        } else {
+            format!("oneof<{}>", err_members.join(", "))
+        };
+        Some(NuType(format!(
+            "oneof<record<_tag: string, value: {ok_ty}>, record<_tag: string, error: {err_union}>>"
+        )))
+    }
+}
+
+/// How a binary wrapper encodes a typed pipeline value onto standard input.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Encoder {
+    /// `to <format>` (with compact JSON / JSONL when `lines` is true).
+    To { format: String, lines: bool },
+    /// Custom Nushell pipeline from `nusage-encode "..."`.
+    Pipeline(String),
+    /// Plain string / raw text (`into string`).
+    Raw,
+}
+
+/// Target parameter replaced by stdin when pipeline input is supplied (`replaces="arg:file"`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct InputReplacement {
+    /// Original spec reference (`"arg:file"` or `"flag:--input"`).
+    pub spec_ref: String,
+    /// Nushell variable name of the replaced positional or flag.
+    pub var: String,
+}
+
+/// Lowered typed pipeline-input contract (`nusage-input`) attached to a [`Command`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct StructuredInput {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
+    /// Resolved JSON Schema text, when declared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    pub framing: Framing,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    pub encoder: Encoder,
+    /// Nushell type of a present pipeline input value.
+    pub ty: NuType,
+    /// Whether pipeline input must be supplied (false allows absent / `nothing`).
+    pub required: bool,
+    /// Extra argv words passed to a binary when stdin is supplied (e.g. `["-"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub via: Vec<String>,
+    /// Optional parameter replaced by stdin when piped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<InputReplacement>,
+}
+
+impl StructuredInput {
+    /// Canonical single-line `@usage` attribute spelling for generated Nu definitions.
+    pub fn attr_text(&self) -> String {
+        let mut out = format!("{} {:?}", nusage_spec::INPUT_NODE, self.name);
+        let framing = match self.framing {
+            Framing::Text => "text",
+            Framing::Json => "json",
+            Framing::Jsonl => "jsonl",
+        };
+        out.push_str(&format!(" framing={framing:?}"));
+        if let Some(mt) = &self.media_type {
+            out.push_str(&format!(" media_type={mt:?}"));
+        }
+        if self.required {
+            out.push_str(" required=#true");
+        }
+        if !self.via.is_empty() {
+            out.push_str(&format!(" via={:?}", self.via.join(" ")));
+        }
+        if let Some(rep) = &self.replaces {
+            out.push_str(&format!(" replaces={:?}", rep.spec_ref));
+        }
+        out
+    }
+}
+
+/// A declared expected failure variant (`nusage-error`) lowered onto a command.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ErrorVariant {
+    /// Discriminator tag in `{ _tag: "Err", error: { _tag: "<tag>", data: <payload> } }`.
+    pub tag: String,
+    /// Optional documentation from `help="..."`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
+    /// Wire matcher mapping a process/transport failure to this variant (`None` for scripts).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matcher: Option<ErrorMatcher>,
+    /// Structured decoding contract when the payload is decoded (JSON/media-type/pipeline).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub structured: Option<StructuredError>,
+    /// Nushell type of the `data` field in `{ _tag: "<tag>", data: ... }`.
+    pub payload_type: NuType,
+}
+
+impl ErrorVariant {
+    /// Canonical single-line `@usage` attribute spelling for generated Nu definitions.
+    pub fn attr_text(&self) -> String {
+        let mut out = format!("{} {:?}", nusage_spec::ERROR_NODE, self.tag);
+        match &self.matcher {
+            Some(ErrorMatcher::ExitCode { code, channel }) => {
+                out.push_str(&format!(" code={code} channel=\"{}\"", channel.as_str()));
+            }
+            Some(ErrorMatcher::HttpStatus { status }) => {
+                out.push_str(&format!(" status={status}"));
+            }
+            Some(ErrorMatcher::RpcCode { code }) => {
+                out.push_str(&format!(" rpc_code={code}"));
+            }
+            Some(ErrorMatcher::GrpcStatus { status }) => {
+                out.push_str(&format!(" grpc_status={status:?}"));
+            }
+            None => {}
+        }
+        if let Some(s) = &self.structured {
+            let framing = match s.framing {
+                Framing::Text => "text",
+                Framing::Json => "json",
+                Framing::Jsonl => "jsonl",
+            };
+            out.push_str(&format!(" framing={framing:?}"));
+        }
+        out
+    }
+}
+
+/// Structured decoding & validation contract for an [`ErrorVariant`] payload.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct StructuredError {
+    /// Draft 2020-12 JSON Schema text, when declared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    pub framing: Framing,
+    pub decoder: Decoder,
+    /// Optional properties filled with `null` so record reads never fail on missing optional keys.
+    pub fills: Vec<Fill>,
+    /// Post-decode conversions (datetimes, durations, filesizes, binary).
+    pub conversions: Vec<Conversion>,
 }
 
 /// What runs when the command is called.
@@ -104,7 +428,15 @@ pub enum Execution {
     External,
     /// A request of the tree's [`Service`], whose response is the command's output.
     Request(Request),
-    /// The service itself, as the root of a spec with an HTTP mapping: nothing is called, and the wrapper says where the service is.
+    /// A GraphQL operation of the tree's protocol service.
+    Graphql(GraphqlCall),
+    /// A JSON-RPC 2.0 / OpenRPC / ACP call of the tree's protocol service.
+    Rpc(RpcCall),
+    /// An MCP call of the tree's protocol service.
+    Mcp(McpCall),
+    /// A gRPC / Protobuf call of the tree's protocol service.
+    Grpc(GrpcCall),
+    /// The service itself, as the root (or namespace group) of a spec with a protocol mapping: nothing is called, and the wrapper says where the service is.
     Service,
 }
 
@@ -191,8 +523,7 @@ pub struct TaskType {
     pub task: String,
     /// Absolute path to the `.nu` module exporting `parse`, `render`, and `choices`.
     pub module: PathBuf,
-    /// For declarative template-backed tasks (e.g. `extends = "change"`), the task kind name
-    /// passed as the first argument to the template module's `parse`/`render`/`choices`.
+    /// For declarative template-backed tasks (e.g. `extends = "change"`), the task kind name passed as the first argument to the template module's `parse`/`render`/`choices`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind_arg: Option<String>,
 }
@@ -206,10 +537,14 @@ pub struct Param {
     /// The Nushell variable: the key, with a trailing `_` when Nushell reserves the name for itself (`env_` for `--env`), since no parameter can be called `env`.
     pub var: String,
     pub kind: ParamKind,
+    /// Where this positional starts forwarding words to another command.
+    pub double_dash: usage::SpecDoubleDashChoices,
+    /// The binary accepts this flag's value only in the same word, after '='.
+    pub require_equals: bool,
     /// The value's type. For `Rest` and `Repeated`, the element type.
     pub ty: NuType,
-    /// Task-backed semantic type(s) resolved from a colon-scoped KDL type annotation (`(env:bin)`,
-    /// `(fs:file)`, `oneof<forge:issue, forge:pr>`). Empty for plain Nushell types.
+    /// Task-backed semantic type(s) resolved from a colon-scoped KDL type annotation (`(env:bin)`, `(fs:file)`, `oneof<forge:issue, forge:pr>`).
+    /// Empty for plain Nushell types.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub task_types: Vec<TaskType>,
     /// The flag's long name as the binary spells it, without dashes: `dry-run`.
@@ -245,7 +580,8 @@ impl Param {
     /// The flag's long name as Nushell spells it: the binary's, with a trailing `_` when the variable needed one (`--env_` for `--env`); the short form is untouched either way.
     pub fn nushell_long(&self) -> Option<String> {
         let long = self.long.as_ref()?;
-        Some(if self.var != self.key {
+        let ident = long.replace('-', "_");
+        Some(if self.var != ident {
             format!("{long}_")
         } else {
             long.clone()

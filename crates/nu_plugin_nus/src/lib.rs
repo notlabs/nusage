@@ -16,6 +16,13 @@ impl NusagePlugin {
             commands: Commands::new()?,
         })
     }
+
+    /// The plugin backed by an explicit [`nusage_client::ClientPool`].
+    pub fn with_pool(pool: nusage_client::ClientPool) -> Result<Self, String> {
+        Ok(NusagePlugin {
+            commands: Commands::with_pool(pool)?,
+        })
+    }
 }
 
 impl Plugin for NusagePlugin {

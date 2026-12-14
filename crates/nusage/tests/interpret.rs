@@ -699,3 +699,135 @@ if $usage.flags.json {
 
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn merge_kdl_cannot_be_shadowed_by_a_file_and_writes_only_on_success() {
+    let dir = scripts(&[
+        ("merge-kdl", "error make {msg: 'unexpected script'}"),
+        ("base", "cmd show\n"),
+        ("left", "cmd show\ncomplete foo run=\"a\"\n"),
+        ("right", "cmd show\ncomplete bar run=\"b\"\n"),
+        ("conflict", "cmd show\ncomplete foo run=\"c\"\n"),
+        ("out", "original"),
+    ]);
+    let merge = |right: &str| {
+        Command::new(env!("CARGO_BIN_EXE_nus"))
+            .current_dir(&dir)
+            .args(["merge-kdl", "base", "left", right, "--out", "out"])
+            .output()
+            .unwrap()
+    };
+    for right in ["conflict", "missing"] {
+        assert!(!merge(right).status.success());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("out")).unwrap(),
+            "original"
+        );
+    }
+    let output = merge("right");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("out")).unwrap(),
+        "cmd show\ncomplete foo run=\"a\"\ncomplete bar run=\"b\"\n"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn binary_completions_travel_with_the_module_and_include_overlays() {
+    for tool in ["nu", "usage"] {
+        if Command::new(tool).arg("--version").output().is_err() {
+            assert!(std::env::var_os("CI").is_none(), "{tool} is required in CI");
+            return;
+        }
+    }
+    let dir = scripts(&[
+        (
+            "src/tool.usage.kdl",
+            r#"name tool
+bin tool
+nusage-effect "read"
+cmd show {
+    arg "[name]"
+    flag "--config <path>" require_equals=#true
+    flag "--in <workspace>" require_equals=#true
+    flag "--remote <repo>" var=#true
+    flag "--state <state>" var=#true { choices stopped running }
+}
+"#,
+        ),
+        (
+            "src/tool.overlay.kdl",
+            r#"cmd show {
+    complete name run="test {{ words[3] | shell_quote }} = 'two words' && echo 'one:First item'" descriptions=#true
+    complete repo run="echo origin"
+    complete workspace run="echo academy"
+}
+"#,
+        ),
+    ]);
+    let generate = || {
+        Command::new(env!("CARGO_BIN_EXE_nus"))
+            .current_dir(&dir)
+            .args([
+                "generate",
+                "src/tool.usage.kdl",
+                "--overlay",
+                "src/tool.overlay.kdl",
+                "--out",
+                "stage/tool.nu",
+            ])
+            .output()
+            .unwrap()
+    };
+    std::fs::create_dir(dir.join("stage")).unwrap();
+    let sidecar = dir.join("stage/tool.completions.kdl");
+    std::fs::write(&sidecar, "handwritten").unwrap();
+    assert!(!generate().status.success());
+    assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "handwritten");
+    std::fs::remove_file(&sidecar).unwrap();
+    for _ in 0..2 {
+        let output = generate();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let spec = std::fs::read_to_string(&sidecar).unwrap();
+    assert!(!spec.contains("nusage-effect"));
+    assert!(spec.contains("complete name"));
+    std::fs::remove_dir_all(dir.join("src")).unwrap();
+    std::fs::rename(dir.join("stage"), dir.join("installed")).unwrap();
+
+    let line = "tool show --remote [é, or";
+    let output = Command::new("nu")
+        .current_dir(&dir)
+        .args([
+            "-n",
+            "-c",
+            &format!(
+                r#"
+            use installed/tool.nu *
+            let name = 'tool show --config "two words" o' | commandline complete --detailed | first
+            let attached = 'tool show --config="two words" o' | commandline complete --detailed | first
+            let remote = "{line}" | commandline complete --detailed | first
+            let workspace = 'tool show --config "two words" --in_ ac' | commandline complete --detailed | first
+            let state = 'tool show --state=[stopped ru' | commandline complete --detailed | first
+            [$name.value $name.description $attached.value $remote.value $remote.span $workspace.value $state.value] | to json -r
+        "#
+            ),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+        serde_json::json!(["one", "First item", "one", "origin", {"start":line.len()-2, "end":line.len()}, "academy", "running"])
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

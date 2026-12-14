@@ -463,11 +463,16 @@ fn names(shadows: &[Shadow]) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
-/// A script takes no input of its own and returns what its output declares.
+/// A script's pipeline signature: declared `nusage-input` (else `nothing`) -> declared output/Result.
 fn io(command: &Command) -> Result<Option<(Type, Type)>, SyntaxError> {
-    Ok(match &command.output {
-        Some(output) => Some((Type::new("nothing")?, Type::new(output.as_str())?)),
-        None => None,
+    Ok(match (command.input.as_ref(), command.result_type()) {
+        (Some(_), Some(output)) => Some((
+            Type::new(command.input_type().as_str())?,
+            Type::new(output.as_str())?,
+        )),
+        (Some(_), None) => Some((Type::new(command.input_type().as_str())?, Type::new("any")?)),
+        (None, Some(output)) => Some((Type::new("nothing")?, Type::new(output.as_str())?)),
+        (None, None) => None,
     })
 }
 

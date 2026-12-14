@@ -4,14 +4,17 @@
 use nusage_plugin::nu_plugin::{Plugin, PluginCommand};
 use nusage_plugin::{Adapter, CommandTree};
 
+mod clients;
 mod validate;
 
+pub use clients::ClientCommands;
 pub use validate::Validate;
 
 /// The commands, built from the CLI's spec.
 #[derive(Clone)]
 pub struct Commands {
     pub validate: Validate,
+    pub clients: ClientCommands,
 }
 
 impl Commands {
@@ -20,12 +23,25 @@ impl Commands {
         let tree = tree()?;
         Ok(Commands {
             validate: Validate::new(&tree)?,
+            clients: ClientCommands::new(&tree)?,
+        })
+    }
+
+    /// The commands backed by an explicit [`nusage_client::ClientPool`].
+    pub fn with_pool(pool: nusage_client::ClientPool) -> Result<Self, String> {
+        let tree = tree()?;
+        Ok(Commands {
+            validate: Validate::new(&tree)?,
+            clients: ClientCommands::with_pool(&tree, pool)?,
         })
     }
 
     /// The commands as a plugin's.
     pub fn adapters<P: Plugin + 'static>(&self) -> Vec<Box<dyn PluginCommand<Plugin = P>>> {
-        vec![Box::new(Adapter::new(self.validate.clone()))]
+        let mut out: Vec<Box<dyn PluginCommand<Plugin = P>>> =
+            vec![Box::new(Adapter::new(self.validate.clone()))];
+        out.extend(self.clients.adapters());
+        out
     }
 }
 

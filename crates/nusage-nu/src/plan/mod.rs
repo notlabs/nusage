@@ -1,12 +1,11 @@
-//! Native Rust Phase A (static effect, authority, gate, mise tool-graph, and `@const` audit)
-//! + Phase B (invocation-time partial evaluation and canonical residual Nushell emitter)
-//! built directly over `nu_parser` and `nu_protocol::ast`.
+//! Native Rust Phase A (static effect, requirement, authority, gate, mise tool-graph, and `@const` audit) and Phase B (invocation-time partial evaluation, tri-state `Analysis`, and canonical residual Nushell emitter) built directly over `nu_parser` and `nu_protocol::ast`.
 
 pub mod analyze;
 pub mod catalog;
+pub mod errors;
 pub mod residualize;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -17,6 +16,89 @@ use nusage_spec::EffectKind;
 
 use crate::check::ENGINE;
 pub use catalog::{Classification, EffectCatalog, classify_effects};
+pub use errors::{check_script_errors, check_script_errors_with_header};
+
+/// Explicit pipeline input association: distinguishes an absent pipeline input from a supplied finite `null` value (`nusage.tonto`: *"A finite input can itself be null.
+/// Its absence is a missing association."*).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PipelineInput {
+    #[default]
+    Absent,
+    Present {
+        value: serde_json::Value,
+    },
+}
+
+/// Public Mise task metadata projected from the host (`mise tasks info --json` compatible).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MiseTaskContext {
+    /// Public task name (e.g. `"nusage:mise:capture"`, `"review:architecture:criterion:findings"`).
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Primary config fragment defining the task (`source` in `mise tasks info --json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// All active config fragments contributing to this task (`config_sources`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_sources: Vec<String>,
+    /// Optional template name when the task extends a Mise template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    /// Task working directory (`dir`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<PathBuf>,
+    /// Backing script file when the task is file-backed (`file`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<PathBuf>,
+    /// Task `run` command lines when the task is run/template-backed (`run`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tools: BTreeMap<String, String>,
+    /// Resolved Usage spec JSON emitted by Mise (`usage_spec`), when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_spec: Option<serde_json::Value>,
+}
+
+/// Host-supplied activation context (`SuppliedContext` / `MiseContext`).
+///
+/// Activation, config discovery, caching, gates, and routing belong to the host (Mise).
+/// When supplied, `nusage` treats this context as authoritative instead of rediscovering config files or inferring active profiles from file presence.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MiseContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<MiseTaskContext>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_profiles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_fragments: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub selected_tools: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, serde_json::Value>,
+    /// Capabilities provided by the host (e.g. `"credential:github"`, `"network"`, `"task-context"`).
+    /// Providing a capability discharges a matching `Requirement` without erasing any `Effect`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nu_lib_dirs: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usage_specs: Vec<PathBuf>,
+}
 
 /// Structured inputs to [`plan_script`].
 #[derive(Debug, Clone, Default)]
@@ -27,40 +109,135 @@ pub struct PlanInput {
     pub source: String,
     /// Concrete invocation arguments: either `$usage` record `{args: ..., flags: ...}` or `main` params.
     pub args: serde_json::Map<String, serde_json::Value>,
+    /// Explicit pipeline input association (`Absent` vs `Present { value }`, where `value` may be `null`).
+    pub pipeline_input: PipelineInput,
+    /// Whether the caller already validated `pipeline_input` against the command's full declared `nusage-input` contract (including any external JSON Schema file and native Nu input type).
+    pub input_validated: bool,
     /// Concrete `$env` / template var overrides for partial evaluation.
     pub vars: BTreeMap<String, serde_json::Value>,
-    /// Declared tools from workspace `mise` configuration.
+    /// Capabilities provided by the host context (discharges `nusage-require`, never erases `nusage-effect`).
+    pub capabilities: Vec<String>,
+    /// Optional external Mise activation context preserving public task identity and template bindings.
+    pub context: Option<MiseContext>,
+    /// Declared tools from workspace/host `mise` configuration.
     pub declared_tools: Vec<String>,
     /// Mapping from normalized binary name (e.g. `jj`, `nus`, `mergiraf`) to `(mise_tool_key, version)`.
     pub tool_specs: BTreeMap<String, (String, String)>,
-    /// Additional `NU_LIB_DIRS` for native `nu_parser` `use` module resolution.
+    /// Additional `NU_LIB_DIRS` for native `nu_parser` `use` and `run` resolution.
     pub nu_lib_dirs: Vec<PathBuf>,
-    /// Workspace root path (for workspace-containment FS checks).
+    /// Workspace root path (for workspace-containment FS checks and relative `run` resolution).
     pub workspace_root: Option<PathBuf>,
-    /// Loaded effect catalog (builtin defaults + workspace/CLI `.usage.kdl` specs).
+    /// Loaded effect/requirement/error catalog (builtin defaults + workspace/CLI `.usage.kdl` specs).
     pub catalog: EffectCatalog,
+    /// Additional unresolved requirements carried from a host wrapper (e.g. unexpanded Mise `run` template vars).
+    pub external_requirements: Vec<RequirementEntry>,
+    /// Additional unsupported analysis reasons carried from a host wrapper (e.g. unexpanded complex Tera run template).
+    pub external_unsupported: Vec<String>,
 }
 
-/// Complete Phase A + Phase B report matching `plan-report.schema.json` (schema_version = 1).
+/// Complete Phase A + Phase B report matching `plan-report.schema.json` (`schema_version = 2`).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PlanReport {
     pub schema_version: u32,
     pub script: String,
     pub entrypoint: String,
-    pub state_model: StateModel,
+    pub call: CallRepresentation,
+    pub context: SuppliedContextSummary,
+    pub analysis: Analysis,
     pub static_audit: StaticAudit,
     pub partial_eval: PartialEval,
     pub diagnostics: Vec<PlanDiagnostic>,
 }
 
+/// Preserved call binding (`CallRepresentation` / `BoundCall`), keeping public Mise task identity separate from any underlying helper script.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct StateModel {
-    pub state: String,
-    pub transition: String,
-    pub verdict: String,
-    pub cell_kind: String,
-    pub cacheable: bool,
-    pub auto_converge: bool,
+pub struct CallRepresentation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_script: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_run: Vec<String>,
+    pub bound_arguments: serde_json::Map<String, serde_json::Value>,
+    pub pipeline_input: PipelineInput,
+}
+
+/// Summary of the host-supplied context (`SuppliedContext` / `MiseContext`) used for analysis.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct SuppliedContextSummary {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_profiles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_fragments: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provided_capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub selected_tools: BTreeMap<String, String>,
+}
+
+/// Disjoint complete partition of [`Analysis`] (`nusage.tonto`: `analysisKinds`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnalysisKind {
+    Open,
+    Closed,
+    Unsupported,
+}
+
+/// Orthogonal effect classification (`nusage.tonto`: `knownEffects` plus unknown).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectStatus {
+    EffectFree,
+    Effectful,
+    Unknown,
+}
+
+/// A capability requirement (`nusage.tonto`: `Requirement`) that must be supplied by host context.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct RequirementEntry {
+    pub capability: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub line: usize,
+}
+
+/// One remaining concrete effect (`nusage.tonto`: `Effect`) on an [`EffectStatus::Effectful`] analysis.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EffectSummary {
+    pub operation: String,
+    pub kind: EffectKind,
+    pub authority: String,
+    pub command: String,
+    pub line: usize,
+}
+
+/// Tri-state analysis result orthogonal to effectivity (`nusage.tonto`: `Analysis`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Analysis {
+    pub kind: AnalysisKind,
+    pub effect_status: EffectStatus,
+    /// `PureAnalysis` (`Closed && EffectFree`).
+    /// Never true when `Open`, `Unsupported`, `Effectful`, or `Unknown`.
+    pub pure: bool,
+    /// Unsatisfied capability/env/input requirements (`stillRequires`).
+    #[serde(default)]
+    pub still_requires: Vec<RequirementEntry>,
+    /// Concrete non-pure effects that remain after partial evaluation (`remainingEffect`).
+    #[serde(default)]
+    pub remaining_effects: Vec<EffectSummary>,
+    /// Blocking reasons explaining why the analysis is `Unsupported`.
+    #[serde(default)]
+    pub unsupported_reasons: Vec<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -68,6 +245,8 @@ pub struct StaticAudit {
     pub verdict: String,
     pub must_effects: Vec<EffectEntry>,
     pub may_effects: Vec<EffectEntry>,
+    #[serde(default)]
+    pub requirements: Vec<RequirementEntry>,
     pub gates: Vec<Gate>,
     pub tools: ToolAudit,
     pub env_reads: Vec<EnvRead>,
@@ -138,9 +317,6 @@ pub struct PartialEval {
     pub pruned_branches: usize,
     pub folded_const_calls: usize,
     pub verdict: String,
-    pub cell_kind: String,
-    pub cacheable: bool,
-    pub auto_converge: bool,
     pub concrete_calls: Vec<ConcreteCall>,
     pub concrete_reads: Vec<String>,
     pub concrete_writes: Vec<String>,
@@ -188,6 +364,7 @@ pub(crate) struct ParsedProgram<'a> {
     pub base_offset: usize,
     pub preamble_len: usize,
     pub orig_source: String,
+    pub file: Option<PathBuf>,
     pub entrypoint_name: String,
     pub entrypoint_decl: Option<DeclId>,
     pub local_decls: Vec<DeclId>,
@@ -251,6 +428,42 @@ pub(crate) fn build_engine(file: Option<&Path>, nu_lib_dirs: &[PathBuf]) -> Engi
     engine_state
 }
 
+/// Resolve a `run <target>` relative path against the calling script's directory, `workspace_root`, `nu_lib_dirs`, and `NU_LIB_DIRS` (matching Nushell's `run` lookup).
+pub(crate) fn resolve_run_script(
+    raw: &str,
+    caller_file: Option<&Path>,
+    workspace_root: &str,
+    nu_lib_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        return p.is_file().then(|| p.to_path_buf());
+    }
+    let mut candidates = Vec::new();
+    if let Some(dir) = caller_file.and_then(Path::parent) {
+        candidates.push(dir.join(p));
+    }
+    if !workspace_root.is_empty() {
+        candidates.push(Path::new(workspace_root).join(p));
+    }
+    for dir in nu_lib_dirs {
+        candidates.push(dir.join(p));
+    }
+    if let Ok(env_dirs) = std::env::var("NU_LIB_DIRS") {
+        for part in env_dirs.split([':', ';']) {
+            if !part.is_empty() {
+                candidates.push(Path::new(part).join(p));
+            }
+        }
+    }
+    for cand in candidates {
+        if cand.is_file() {
+            return Some(std::path::absolute(&cand).unwrap_or(cand));
+        }
+    }
+    None
+}
+
 /// Parse `#MISE tags=[...]`, `sources=[...]`, `outputs=[...]` comment lines.
 pub(crate) fn parse_mise_header(source: &str) -> MiseHeader {
     let mut header = MiseHeader::default();
@@ -265,22 +478,19 @@ pub(crate) fn parse_mise_header(source: &str) -> MiseHeader {
         let rest = rest.trim();
         if let Ok(val) = toml::from_str::<toml::Value>(rest) {
             if let Some(arr) = val.get("tags").and_then(|v| v.as_array()) {
-                header.tags.extend(
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(str::to_string)),
-                );
+                header
+                    .tags
+                    .extend(arr.iter().filter_map(|v| v.as_str().map(str::to_string)));
             }
             if let Some(arr) = val.get("sources").and_then(|v| v.as_array()) {
-                header.sources.extend(
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(str::to_string)),
-                );
+                header
+                    .sources
+                    .extend(arr.iter().filter_map(|v| v.as_str().map(str::to_string)));
             }
             if let Some(arr) = val.get("outputs").and_then(|v| v.as_array()) {
-                header.outputs.extend(
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(str::to_string)),
-                );
+                header
+                    .outputs
+                    .extend(arr.iter().filter_map(|v| v.as_str().map(str::to_string)));
             }
             if let Some(tbl) = val.get("tools").and_then(|v| v.as_table()) {
                 for (k, v) in tbl {
@@ -311,8 +521,7 @@ pub(crate) fn parse_mise_header(source: &str) -> MiseHeader {
     header
 }
 
-/// Parse a script with an attribute preamble (`attr const`, `attr usage`, `attr mise`, and a
-/// placeholder `let usage = {}` when the script references `$usage` directly).
+/// Parse a script with an attribute preamble (`attr const`, `attr usage`, `attr mise`, and a placeholder `let usage = {}` when the script references `$usage` directly).
 pub(crate) fn parse_program<'a>(
     engine_state: &'a EngineState,
     source: &str,
@@ -345,8 +554,6 @@ pub(crate) fn parse_program<'a>(
         let decl_id = DeclId::new(id);
         let decl = working_set.get_decl(decl_id);
         if let Some(bid) = decl.block_id() {
-            // Only treat declarations defined directly in this script (not imported via `use`)
-            // as local defs or the script's own `main` entrypoint.
             let blk = working_set.get_block(bid);
             let in_this_file = blk.span.is_some_and(|s| {
                 s.start >= base_offset && s.end <= base_offset + full_source.len()
@@ -372,6 +579,7 @@ pub(crate) fn parse_program<'a>(
         base_offset,
         preamble_len,
         orig_source: source.to_string(),
+        file: file.map(Path::to_path_buf),
         entrypoint_name,
         entrypoint_decl,
         local_decls,
@@ -379,7 +587,7 @@ pub(crate) fn parse_program<'a>(
     }
 }
 
-/// Run the full Phase A static audit + Phase B partial evaluation & residualization on a script.
+/// Run the full Phase A static audit + Phase B partial evaluation, tri-state `Analysis`, and residualization on a script.
 pub fn plan_script(input: &PlanInput) -> PlanReport {
     let engine_state = build_engine(input.file.as_deref(), &input.nu_lib_dirs);
     let program = parse_program(&engine_state, &input.source, input.file.as_deref());
@@ -389,60 +597,593 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    let (static_audit, pure_decls, mut diagnostics) = analyze::analyze_static(
+    let file_ref = input
+        .file
+        .as_deref()
+        .unwrap_or_else(|| Path::new("<inline>"));
+    let declared_input = nusage_spec::input::parse_script_header_input(&input.source, file_ref)
+        .ok()
+        .flatten();
+    let declared_reqs =
+        nusage_spec::require::parse_script_header_requirements(&input.source, file_ref)
+            .unwrap_or_default();
+
+    let (mut static_audit, pure_decls, mut diagnostics, static_unsupported, reads_top_level_in) =
+        analyze::analyze_static(
+            &program,
+            &input.catalog,
+            &input.declared_tools,
+            &workspace_root,
+            &input.nu_lib_dirs,
+            declared_input.is_some(),
+        );
+
+    for req in &declared_reqs {
+        push_requirement(
+            &mut static_audit.requirements,
+            RequirementEntry {
+                capability: req.capability.clone(),
+                env: req.env.clone(),
+                source: Some("nusage-require".into()),
+                detail: req.help.clone(),
+                line: req.line,
+            },
+        );
+    }
+
+    diagnostics.extend(errors::check_program_errors(
         &program,
         &input.catalog,
-        &input.declared_tools,
-        &workspace_root,
-    );
+        input.file.as_deref(),
+    ));
 
-    let (partial_eval, peval_diags) = residualize::partial_eval(
+    // Validate supplied `PipelineInput::Present` against the declared `nusage-input` contract
+    // using native Nushell type semantics BEFORE binding it as `Known` in partial evaluation.
+    let mut input_unsupported: Vec<String> = Vec::new();
+    let effective_pipeline_input = match &input.pipeline_input {
+        PipelineInput::Absent => PipelineInput::Absent,
+        PipelineInput::Present { value } => match &declared_input {
+            Some(inp) if input.input_validated => PipelineInput::Present {
+                value: value.clone(),
+            },
+            Some(inp) => {
+                if inp.schema.is_some() {
+                    input_unsupported.push(format!(
+                        "pipeline input `{}` declares a JSON Schema that was not validated before partial evaluation",
+                        inp.name
+                    ));
+                    PipelineInput::Absent
+                } else if let Some(ty_str) = declared_input_type_str(inp) {
+                    match check_pipeline_input_type(value, &ty_str) {
+                        InputTypeCheck::Valid => PipelineInput::Present {
+                            value: value.clone(),
+                        },
+                        InputTypeCheck::Mismatch { expected, actual } => {
+                            let msg = format!(
+                                "invalid pipeline input `{}`: expected `{expected}`, got `{actual}`",
+                                inp.name
+                            );
+                            diagnostics.push(PlanDiagnostic {
+                                level: "error".into(),
+                                code: "invalid_pipeline_input".into(),
+                                message: msg.clone(),
+                                line: inp.line,
+                            });
+                            input_unsupported.push(msg);
+                            PipelineInput::Absent
+                        }
+                        InputTypeCheck::Unprovable(reason) => {
+                            input_unsupported.push(reason);
+                            PipelineInput::Absent
+                        }
+                    }
+                } else {
+                    input_unsupported.push(format!(
+                        "pipeline input `{}` type could not be proven statically",
+                        inp.name
+                    ));
+                    PipelineInput::Absent
+                }
+            }
+            None => {
+                // Never bind undeclared stdin as a known pure input.
+                input_unsupported.push(
+                    "pipeline input was supplied but script declares no `nusage-input`".into(),
+                );
+                PipelineInput::Absent
+            }
+        },
+    };
+
+    let peval_out = residualize::partial_eval(
         &program,
         &pure_decls,
         &input.catalog,
         &input.args,
+        &effective_pipeline_input,
         &input.vars,
         &input.tool_specs,
         &workspace_root,
+        &input.nu_lib_dirs,
+        declared_input.as_ref(),
     );
-    diagnostics.extend(peval_diags);
+    let partial_eval = peval_out.partial_eval;
+    diagnostics.extend(peval_out.diagnostics);
+
+    // Collect blocking unsupported reasons across host wrapper, input validation, static audit, and partial eval.
+    let mut unsupported_reasons: Vec<String> = Vec::new();
+    let mut push_unsupported = |reason: String| {
+        if !reason.is_empty() && !unsupported_reasons.contains(&reason) {
+            unsupported_reasons.push(reason);
+        }
+    };
+    for r in &input.external_unsupported {
+        push_unsupported(r.clone());
+    }
+    for r in input_unsupported {
+        push_unsupported(r);
+    }
+    for r in static_unsupported {
+        push_unsupported(r);
+    }
+    for r in peval_out.unsupported_reasons {
+        push_unsupported(r);
+    }
 
     if !partial_eval.residual_parses {
+        let detail = peval_out
+            .residual_parse_error
+            .unwrap_or_else(|| "emitted residual Nushell script failed parse validation".into());
         diagnostics.push(PlanDiagnostic {
-            level: "warn".into(),
-            code: "residual_parse_warning".into(),
-            message: "Emitted residual Nushell script reported a parse error on round-trip check"
-                .into(),
+            level: "error".into(),
+            code: "residual_parse_error".into(),
+            message: format!("Emitted residual Nushell script failed parse check: {detail}"),
             line: 0,
         });
+        push_unsupported(format!(
+            "emitted residual Nushell script does not parse: {detail}"
+        ));
+    }
+
+    // Build set of provided capabilities from `input.capabilities` + `input.context.capabilities`.
+    let mut provided_caps: BTreeSet<String> = input.capabilities.iter().cloned().collect();
+    if let Some(ctx) = &input.context {
+        provided_caps.extend(ctx.capabilities.iter().cloned());
+        if ctx.task.is_some() {
+            provided_caps.insert("task-context".into());
+        }
+    }
+    let is_satisfied = |req: &RequirementEntry| -> bool {
+        if provided_caps.contains(&req.capability) {
+            return true;
+        }
+        if let Some(env_key) = &req.env
+            && input.vars.contains_key(env_key)
+        {
+            return true;
+        }
+        if let Some(env_key) = req.capability.strip_prefix("env:")
+            && input.vars.contains_key(env_key)
+        {
+            return true;
+        }
+        false
+    };
+
+    // Collect unsatisfied requirements (stillRequires).
+    let mut still_requires: Vec<RequirementEntry> = Vec::new();
+    for req in &input.external_requirements {
+        if !is_satisfied(req) {
+            push_requirement(&mut still_requires, req.clone());
+        }
+    }
+    for req in &declared_reqs {
+        let entry = RequirementEntry {
+            capability: req.capability.clone(),
+            env: req.env.clone(),
+            source: Some("nusage-require".into()),
+            detail: req.help.clone(),
+            line: req.line,
+        };
+        if !is_satisfied(&entry) {
+            push_requirement(&mut still_requires, entry);
+        }
+    }
+    for req in peval_out.missing_requirements {
+        if !is_satisfied(&req) {
+            push_requirement(&mut still_requires, req);
+        }
+    }
+    // Check declared `nusage-input` requirement vs explicit `PipelineInput::Absent`.
+    if let Some(ref inp) = declared_input
+        && inp.required
+        && matches!(input.pipeline_input, PipelineInput::Absent)
+    {
+        push_requirement(
+            &mut still_requires,
+            RequirementEntry {
+                capability: format!("input:{}", inp.name),
+                env: None,
+                source: Some("nusage-input".into()),
+                detail: Some(format!(
+                    "command declares required `nusage-input \"{}\"` but no pipeline input was supplied",
+                    inp.name
+                )),
+                line: inp.line,
+            },
+        );
+    }
+    // Undeclared `$in` read is NEVER silently treated as a declared input.
+    if reads_top_level_in && declared_input.is_none() {
+        let entry = RequirementEntry {
+            capability: "stdin:undeclared".into(),
+            env: None,
+            source: Some("undeclared_in".into()),
+            detail: Some("script reads `$in` without declaring `nusage-input`".into()),
+            line: 1,
+        };
+        push_requirement(&mut static_audit.requirements, entry.clone());
+        if !is_satisfied(&entry) {
+            push_requirement(&mut still_requires, entry);
+        }
+    }
+    // Live CLI invocations: attach any `nusage-require` declarations from the catalog.
+    for call in &partial_eval.concrete_calls {
+        let head = call
+            .command
+            .split_whitespace()
+            .next()
+            .unwrap_or(&call.command)
+            .trim_start_matches('^');
+        let mut full_args: Vec<String> = call
+            .command
+            .split_whitespace()
+            .skip(1)
+            .map(str::to_string)
+            .collect();
+        full_args.extend(call.args.iter().cloned());
+        for req in input.catalog.resolve_requirements(head, &full_args) {
+            let entry = RequirementEntry {
+                capability: req.capability,
+                env: req.env,
+                source: Some(format!("command:{}", call.command)),
+                detail: req.help,
+                line: call.line,
+            };
+            if !is_satisfied(&entry) {
+                push_requirement(&mut still_requires, entry);
+            }
+        }
+    }
+
+    // Collect remaining concrete effects and unknown-effect flag (orthogonal to requirements!).
+    let mut remaining_effects: Vec<EffectSummary> = Vec::new();
+    let mut has_unknown_effect = false;
+    for call in &partial_eval.concrete_calls {
+        match call.kind {
+            EffectKind::Pure => {}
+            EffectKind::Unknown => {
+                has_unknown_effect = true;
+            }
+            other => {
+                remaining_effects.push(EffectSummary {
+                    operation: format!("{}:{}:{}", other.as_str(), call.authority, call.command),
+                    kind: other,
+                    authority: call.authority.clone(),
+                    command: call.command.clone(),
+                    line: call.line,
+                });
+            }
+        }
+    }
+
+    // Emit blocking `unsupported_analysis` diagnostics for every unsupported reason (skipping the
+    // residual parse reason when `residual_parse_error` was already recorded).
+    for reason in &unsupported_reasons {
+        if reason.starts_with("emitted residual Nushell script does not parse:") {
+            continue;
+        }
+        diagnostics.push(PlanDiagnostic {
+            level: "error".into(),
+            code: "unsupported_analysis".into(),
+            message: reason.clone(),
+            line: 0,
+        });
+    }
+
+    let kind = if !unsupported_reasons.is_empty() {
+        AnalysisKind::Unsupported
+    } else if !still_requires.is_empty() {
+        AnalysisKind::Open
+    } else {
+        AnalysisKind::Closed
+    };
+
+    let effect_status = if has_unknown_effect {
+        EffectStatus::Unknown
+    } else if !remaining_effects.is_empty() {
+        EffectStatus::Effectful
+    } else if kind == AnalysisKind::Unsupported {
+        // Unsupported analysis cannot prove the computation effect-free.
+        EffectStatus::Unknown
+    } else {
+        EffectStatus::EffectFree
+    };
+
+    let pure = kind == AnalysisKind::Closed && effect_status == EffectStatus::EffectFree;
+
+    let (public_task, template, mut tags, task_run) =
+        match input.context.as_ref().and_then(|c| c.task.as_ref()) {
+            Some(t) => (
+                Some(t.name.clone()),
+                t.template.clone(),
+                t.tags.clone(),
+                t.run.clone(),
+            ),
+            None => (None, None, Vec::new(), Vec::new()),
+        };
+    for tag in &program.mise_header.tags {
+        if !tags.contains(tag) {
+            tags.push(tag.clone());
+        }
+    }
+
+    let mut partial_eval = partial_eval;
+    if input.file.is_none() && effect_status == EffectStatus::Unknown {
+        if static_audit.verdict == "pure" {
+            static_audit.verdict = "unknown".into();
+        }
+        if partial_eval.verdict == "pure" {
+            partial_eval.verdict = "unknown".into();
+        }
     }
 
     let script_label = input
         .file
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned())
+        .or_else(|| public_task.clone())
         .unwrap_or_else(|| "<inline>".into());
-    let transition = input
+
+    let helper_script = input
         .file
         .as_ref()
-        .and_then(|p| p.file_name())
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| program.entrypoint_name.clone());
+        .map(|p| p.to_string_lossy().into_owned());
+    let call = CallRepresentation {
+        public_task,
+        template,
+        tags,
+        helper_script,
+        task_run,
+        bound_arguments: input.args.clone(),
+        pipeline_input: input.pipeline_input.clone(),
+    };
+
+    let mut selected_tools = BTreeMap::new();
+    for (spec_key, ver) in input.tool_specs.values() {
+        selected_tools.insert(spec_key.clone(), ver.clone());
+    }
+    let (active_profiles, active_fragments) = match &input.context {
+        Some(ctx) => {
+            let mut frags = ctx.active_fragments.clone();
+            if let Some(t) = &ctx.task {
+                for src in &t.config_sources {
+                    if !frags.contains(src) {
+                        frags.push(src.clone());
+                    }
+                }
+                if let Some(src) = &t.source
+                    && !frags.contains(src)
+                {
+                    frags.push(src.clone());
+                }
+            }
+            for (k, v) in &ctx.selected_tools {
+                selected_tools.insert(k.clone(), v.clone());
+            }
+            (ctx.active_profiles.clone(), frags)
+        }
+        None => (Vec::new(), Vec::new()),
+    };
+
+    let context_summary = SuppliedContextSummary {
+        active_profiles,
+        active_fragments,
+        provided_capabilities: provided_caps.into_iter().collect(),
+        selected_tools,
+    };
 
     PlanReport {
-        schema_version: 1,
+        schema_version: 2,
         script: script_label,
         entrypoint: program.entrypoint_name.clone(),
-        state_model: StateModel {
-            state: "jj-revset".into(),
-            transition,
-            verdict: partial_eval.verdict.clone(),
-            cell_kind: partial_eval.cell_kind.clone(),
-            cacheable: partial_eval.cacheable,
-            auto_converge: partial_eval.auto_converge,
+        call,
+        context: context_summary,
+        analysis: Analysis {
+            kind,
+            effect_status,
+            pure,
+            still_requires,
+            remaining_effects,
+            unsupported_reasons,
         },
         static_audit,
         partial_eval,
         diagnostics,
+    }
+}
+
+pub(crate) fn push_requirement(list: &mut Vec<RequirementEntry>, entry: RequirementEntry) {
+    if !list
+        .iter()
+        .any(|existing| existing.capability == entry.capability)
+    {
+        list.push(entry);
+    }
+}
+
+/// Outcome of checking a finite JSON pipeline value against a declared Nushell input type using `nu_parser` and native `nu_protocol::CompareTypes::is_assignable_to`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputTypeCheck {
+    /// Value satisfies the declared native Nushell type.
+    Valid,
+    /// Value violates the declared native Nushell type.
+    Mismatch { expected: String, actual: String },
+    /// Type could not be proven natively (e.g. unparseable type or opaque non-JSON Nu type).
+    Unprovable(String),
+}
+
+/// Check a finite JSON value against a Nushell input type expression (e.g. `"oneof<record<x: int>, nothing>"`) using `nu_parser` and native `Value::is_assignable_to` — the same check Nushell's own engine executes at runtime.
+pub fn check_pipeline_input_type(value: &serde_json::Value, ty_str: &str) -> InputTypeCheck {
+    use nu_protocol::CompareTypes;
+
+    let expected = match parse_nu_type(ty_str) {
+        Ok(ty) => ty,
+        Err(reason) => return InputTypeCheck::Unprovable(reason),
+    };
+    if let Some(opaque) = find_unprovable_nu_type(&expected) {
+        return InputTypeCheck::Unprovable(format!(
+            "cannot prove JSON pipeline input against opaque Nushell type `{opaque}` inside `{ty_str}`"
+        ));
+    }
+    let nu_val = jval_to_nu_value(value);
+    if nu_val.is_assignable_to(&expected) {
+        InputTypeCheck::Valid
+    } else {
+        InputTypeCheck::Mismatch {
+            expected: expected.to_string(),
+            actual: nu_val.get_type().to_string(),
+        }
+    }
+}
+
+fn parse_nu_type(ty_str: &str) -> Result<nu_protocol::Type, String> {
+    let engine = nu_cmd_lang::create_default_context();
+    let mut working_set = nu_protocol::engine::StateWorkingSet::new(&engine);
+    let src = format!("def __nusage_type_probe []: {ty_str} -> any {{ $in }}\n");
+    let _ = nu_parser::parse(&mut working_set, None, src.as_bytes(), false);
+    if let Some(err) = working_set.parse_errors.first() {
+        return Err(format!(
+            "cannot parse declared Nushell input type `{ty_str}`: {err}"
+        ));
+    }
+    let decl_id = working_set
+        .find_decl(b"__nusage_type_probe")
+        .ok_or_else(|| format!("Nushell failed to resolve declared input type `{ty_str}`"))?;
+    let sig = working_set.get_decl(decl_id).signature();
+    sig.input_output_types
+        .first()
+        .map(|(in_ty, _)| in_ty.clone())
+        .ok_or_else(|| format!("Nushell produced no input signature type for `{ty_str}`"))
+}
+
+fn find_unprovable_nu_type(ty: &nu_protocol::Type) -> Option<String> {
+    use nu_protocol::Type;
+    match ty {
+        Type::Block | Type::CellPath | Type::Closure | Type::Custom(_) | Type::Error => {
+            Some(ty.to_string())
+        }
+        Type::List(inner) => find_unprovable_nu_type(inner),
+        Type::Record(cols) | Type::Table(cols) => cols
+            .iter()
+            .find_map(|(_, col_ty)| find_unprovable_nu_type(col_ty)),
+        Type::OneOf(oneof) => oneof.iter().find_map(find_unprovable_nu_type),
+        _ => None,
+    }
+}
+
+fn jval_to_nu_value(val: &serde_json::Value) -> nu_protocol::Value {
+    let span = nu_protocol::Span::unknown();
+    match val {
+        serde_json::Value::Null => nu_protocol::Value::nothing(span),
+        serde_json::Value::Bool(b) => nu_protocol::Value::bool(*b, span),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                nu_protocol::Value::int(i, span)
+            } else if let Some(u) = n.as_u64() {
+                i64::try_from(u)
+                    .map(|i| nu_protocol::Value::int(i, span))
+                    .unwrap_or_else(|_| nu_protocol::Value::float(u as f64, span))
+            } else {
+                nu_protocol::Value::float(n.as_f64().unwrap_or(0.0), span)
+            }
+        }
+        serde_json::Value::String(s) => nu_protocol::Value::string(s.clone(), span),
+        serde_json::Value::Array(arr) => {
+            nu_protocol::Value::list(arr.iter().map(jval_to_nu_value).collect(), span)
+        }
+        serde_json::Value::Object(obj) => {
+            let mut rec = nu_protocol::Record::new();
+            for (k, v) in obj {
+                rec.push(k.clone(), jval_to_nu_value(v));
+            }
+            nu_protocol::Value::record(rec, span)
+        }
+    }
+}
+
+fn declared_input_type_str(inp: &nusage_spec::InputSpec) -> Option<String> {
+    let base = if let Some(ty) = &inp.ty {
+        ty.clone()
+    } else if inp.schema.is_some() {
+        return None;
+    } else if inp.framing.as_deref() == Some("jsonl") {
+        "list<any>".to_string()
+    } else if inp.framing.as_deref() == Some("json") || inp.media_type.is_some() {
+        "any".to_string()
+    } else {
+        "string".to_string()
+    };
+    if inp.required
+        || matches!(base.as_str(), "any" | "nothing")
+        || (base.starts_with("oneof<") && base.contains("nothing"))
+    {
+        Some(base)
+    } else {
+        Some(format!("oneof<{base}, nothing>"))
+    }
+}
+
+#[cfg(test)]
+mod input_type_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn native_nu_input_type_check_matches_runtime_semantics() {
+        let ty = "oneof<record<x: int>, nothing>";
+        assert_eq!(
+            check_pipeline_input_type(&json!({"x": 42}), ty),
+            InputTypeCheck::Valid
+        );
+        assert_eq!(
+            check_pipeline_input_type(&json!({"x": 42, "extra": "ok"}), ty),
+            InputTypeCheck::Valid
+        );
+        assert_eq!(
+            check_pipeline_input_type(&json!(null), ty),
+            InputTypeCheck::Valid
+        );
+
+        for invalid in [
+            json!({"x": "42"}),
+            json!({}),
+            json!("wrong"),
+            json!({"x": null}),
+        ] {
+            assert!(
+                matches!(
+                    check_pipeline_input_type(&invalid, ty),
+                    InputTypeCheck::Mismatch { .. }
+                ),
+                "expected mismatch for {invalid}, got {:?}",
+                check_pipeline_input_type(&invalid, ty)
+            );
+        }
+
+        assert!(matches!(
+            check_pipeline_input_type(&json!({}), "closure"),
+            InputTypeCheck::Unprovable(_)
+        ));
     }
 }

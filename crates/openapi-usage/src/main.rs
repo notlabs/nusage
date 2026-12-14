@@ -23,6 +23,9 @@ struct OpenapiUsage {
     /// The spec's `bin`: the name when absent
     #[usage(long)]
     bin: Option<String>,
+    /// Extract non-2xx error responses into `<name>.errors.overlay.kdl` + bundled error schemas
+    #[usage(long)]
+    typed_errors: bool,
 }
 
 fn main() -> ExitCode {
@@ -52,6 +55,7 @@ fn run(cli: OpenapiUsage) -> Result<(), String> {
     let options = openapi_usage::Options {
         name: cli.name,
         bin: cli.bin,
+        typed_errors: cli.typed_errors,
     };
     let transformed =
         openapi_usage::transform(&document, &options).map_err(|err| err.to_string())?;
@@ -74,6 +78,9 @@ fn run(cli: OpenapiUsage) -> Result<(), String> {
     };
     write(out.join(format!("{name}.usage.kdl")), transformed.spec)?;
     write(out.join(format!("{name}.http.kdl")), transformed.http)?;
+    if let Some(overlay) = transformed.errors_overlay {
+        write(out.join(format!("{name}.errors.overlay.kdl")), overlay)?;
+    }
     for (file, schema) in transformed.schemas {
         let text = serde_json::to_string_pretty(&schema).map_err(|err| err.to_string())?;
         write(out.join(file), format!("{text}\n"))?;

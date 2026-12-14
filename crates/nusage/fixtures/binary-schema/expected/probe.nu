@@ -13,7 +13,11 @@ def "nus word" []: any -> string {
 # preceded by the clause-scoped flags, then the other flags. A flag goes by its value: a
 # switch once when on, a count that many times, a list once per item with its value, any
 # other value once with its value; null and false add nothing.
-def "nus argv" [positionals: list<any>, flags: record, scoped: record = {}]: nothing -> list<string> {
+def "nus argv" [
+    positionals: list<any>, flags: record, scoped: record = {}
+    --forward: list<any>  # The remaining words belong to the invoked command.
+    --separate            # Its first argument requires a literal --.
+]: nothing -> list<string> {
     let scoped = $scoped | nus flag-words
     let words = $positionals | compact | each { nus word }
     let instances = if ($words | is-empty) {
@@ -21,7 +25,10 @@ def "nus argv" [positionals: list<any>, flags: record, scoped: record = {}]: not
     } else {
         $words | each {|word| $scoped ++ [$word] } | flatten
     }
-    $instances ++ ($flags | nus flag-words)
+    let argv = $instances ++ ($flags | nus flag-words)
+    if $forward == null { return $argv }
+    let tail = $forward | compact | each { nus word }
+    if $separate and ($tail | is-not-empty) { $argv ++ [--] ++ $tail } else { $argv ++ $tail }
 }
 
 def "nus flag-words" []: record -> list<string> {
@@ -29,9 +36,14 @@ def "nus flag-words" []: record -> list<string> {
         match ($flag.value | describe --detailed | get type) {
             bool => (if $flag.value { [$flag.name] } else { [] })
             int => (0..<$flag.value | each { $flag.name })
-            list => ($flag.value | each {|value| [$flag.name ($value | nus word)] } | flatten)
             nothing => []
-            _ => [$flag.name ($flag.value | nus word)]
+            _ => {
+                let attached = $flag.name | str ends-with '='
+                [$flag.value] | flatten | each {|value|
+                    let word = $value | nus word
+                    if $attached { [($flag.name + $word)] } else { [$flag.name $word] }
+                } | flatten
+            }
         }
     } | flatten
 }

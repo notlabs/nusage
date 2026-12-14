@@ -1,34 +1,99 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://bri.local/arch/contracts/plan-report.schema.json",
-  "title": "Architecture Nushell Effect Audit and Partial-Evaluation Plan",
-  "description": "Structured JSON report emitted by `arch:plan`: static effect/authority/tool-graph audit (Phase A) plus invocation-time partial evaluation and canonical residual Nushell program (Phase B).",
+  "$id": "https://notlabs.dev/domains/nusage/plan-report.schema.json",
+  "title": "Nusage Effect, Requirement, and Tri-State Analysis Plan Report",
+  "description": "Structured JSON report emitted by `nus plan`: bound call representation, host-supplied context summary, tri-state Analysis (Open/Closed/Unsupported orthogonal to EffectFree/Effectful/Unknown), static audit (Phase A), and invocation-time partial evaluation (Phase B). Policy decisions (caching, gates, routing, specialization vs capture) belong to Mise and Bri.",
   "type": "object",
   "required": [
     "schema_version",
     "script",
     "entrypoint",
-    "state_model",
+    "call",
+    "context",
+    "analysis",
     "static_audit",
     "partial_eval",
     "diagnostics"
   ],
   "additionalProperties": false,
   "properties": {
-    "schema_version": { "const": 1 },
+    "schema_version": { "const": 2 },
     "script": { "type": "string", "minLength": 1 },
     "entrypoint": { "type": "string", "minLength": 1 },
-    "state_model": {
+    "call": {
       "type": "object",
-      "required": ["state", "transition", "verdict", "cell_kind", "cacheable", "auto_converge"],
+      "required": ["bound_arguments", "pipeline_input"],
       "additionalProperties": false,
       "properties": {
-        "state": { "type": "string" },
-        "transition": { "type": "string" },
-        "verdict": { "type": "string", "enum": ["pure", "workspace", "observe", "mutate", "unknown"] },
-        "cell_kind": { "type": "string", "enum": ["derivation", "observation", "impure", "unknown"] },
-        "cacheable": { "type": "boolean" },
-        "auto_converge": { "type": "boolean" }
+        "public_task": { "type": "string", "minLength": 1 },
+        "template": { "type": "string", "minLength": 1 },
+        "tags": { "type": "array", "items": { "type": "string" } },
+        "helper_script": { "type": "string", "minLength": 1 },
+        "task_run": { "type": "array", "items": { "type": "string" } },
+        "bound_arguments": { "type": "object" },
+        "pipeline_input": {
+          "oneOf": [
+            {
+              "type": "object",
+              "required": ["state"],
+              "additionalProperties": false,
+              "properties": {
+                "state": { "const": "absent" }
+              }
+            },
+            {
+              "type": "object",
+              "required": ["state", "value"],
+              "additionalProperties": false,
+              "properties": {
+                "state": { "const": "present" },
+                "value": {}
+              }
+            }
+          ]
+        }
+      }
+    },
+    "context": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "active_profiles": { "type": "array", "items": { "type": "string" } },
+        "active_fragments": { "type": "array", "items": { "type": "string" } },
+        "provided_capabilities": { "type": "array", "items": { "type": "string" } },
+        "selected_tools": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
+    "analysis": {
+      "type": "object",
+      "required": [
+        "kind",
+        "effect_status",
+        "pure",
+        "still_requires",
+        "remaining_effects",
+        "unsupported_reasons"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "type": "string", "enum": ["open", "closed", "unsupported"] },
+        "effect_status": { "type": "string", "enum": ["effect_free", "effectful", "unknown"] },
+        "pure": { "type": "boolean" },
+        "still_requires": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/requirement_entry" }
+        },
+        "remaining_effects": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/effect_summary" }
+        },
+        "unsupported_reasons": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
       }
     },
     "static_audit": {
@@ -37,6 +102,7 @@
         "verdict",
         "must_effects",
         "may_effects",
+        "requirements",
         "gates",
         "tools",
         "env_reads",
@@ -53,6 +119,10 @@
         "may_effects": {
           "type": "array",
           "items": { "$ref": "#/$defs/effect_entry" }
+        },
+        "requirements": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/requirement_entry" }
         },
         "gates": {
           "type": "array",
@@ -131,9 +201,6 @@
         "pruned_branches",
         "folded_const_calls",
         "verdict",
-        "cell_kind",
-        "cacheable",
-        "auto_converge",
         "concrete_calls",
         "concrete_reads",
         "concrete_writes",
@@ -149,9 +216,6 @@
         "pruned_branches": { "type": "integer", "minimum": 0 },
         "folded_const_calls": { "type": "integer", "minimum": 0 },
         "verdict": { "type": "string", "enum": ["pure", "workspace", "observe", "mutate", "unknown"] },
-        "cell_kind": { "type": "string", "enum": ["derivation", "observation", "impure", "unknown"] },
-        "cacheable": { "type": "boolean" },
-        "auto_converge": { "type": "boolean" },
         "concrete_calls": {
           "type": "array",
           "items": {
@@ -198,6 +262,30 @@
     }
   },
   "$defs": {
+    "requirement_entry": {
+      "type": "object",
+      "required": ["capability", "line"],
+      "additionalProperties": false,
+      "properties": {
+        "capability": { "type": "string", "minLength": 1 },
+        "env": { "type": "string" },
+        "source": { "type": "string" },
+        "detail": { "type": "string" },
+        "line": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "effect_summary": {
+      "type": "object",
+      "required": ["operation", "kind", "authority", "command", "line"],
+      "additionalProperties": false,
+      "properties": {
+        "operation": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string", "enum": ["pure", "read", "write", "observe", "mutate", "delegate", "unknown"] },
+        "authority": { "type": "string" },
+        "command": { "type": "string" },
+        "line": { "type": "integer", "minimum": 1 }
+      }
+    },
     "effect_entry": {
       "type": "object",
       "required": ["kind", "authority", "command", "escaped", "line"],

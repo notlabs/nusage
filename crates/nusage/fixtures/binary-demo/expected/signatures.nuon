@@ -1,6 +1,6 @@
 [
-  [name,           signatures,                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         attributes];
-  [demo,           {
+  [name,            signatures,                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         attributes];
+  [demo,            {
       nothing: [
         [parameter_name, parameter_type, syntax_shape, is_optional, short_flag, description, completion, parameter_default];
         [null,           input,          nothing,      false,       null,       null,        null,       null],
@@ -12,7 +12,19 @@
       [usage, "flag \"-v --verbose\" help=\"Say more\" global=#true count=#true"],
       [usage, "complete \"plugin\" run=\"echo \\\"plugin-1\\nplugin-2\\nplugin-3\\\"\""]
     ]],
-  ["demo events",  {
+  ["demo dispatch", {
+      nothing: [
+        [parameter_name, parameter_type, syntax_shape, is_optional, short_flag, description, completion,     parameter_default];
+        [null,           input,          nothing,      false,       null,       null,        null,           null],
+        [args,           rest,           string,       true,        null,       "",          "nus complete", null],
+        [verbose,        named,          int,          true,        v,          "Say more",  null,           null],
+        [null,           output,         string,       false,       null,       null,        null,           null]
+      ]
+    },                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   [
+      [name,  value];
+      [usage, "mount run=\"echo 'cmd build { arg <target> { choices dev prod } }'\""]
+    ]],
+  ["demo events",   {
       nothing: [
         [parameter_name, parameter_type, syntax_shape,                        is_optional, short_flag, description, completion, parameter_default];
         [null,           input,          nothing,                             false,       null,       null,        null,       null],
@@ -25,7 +37,7 @@
       [usage, "output \"text\" default=#true"],
       [usage, "output (\"table<at: datetime, kind: string>\")\"jsonl\" framing=\"jsonl\" select=\"--json\""]
     ]],
-  ["demo install", {
+  ["demo install",  {
       nothing: [
         [parameter_name, parameter_type, syntax_shape, is_optional, short_flag, description,                   completion,     parameter_default];
         [null,           input,          nothing,      false,       null,       null,                          null,           null],
@@ -42,10 +54,24 @@
       [usage, "arg \"<plugin>\" help=\"Plugin to install\""],
       [usage, "arg \"[version]\" help=\"Version to install\" default=\"latest\""],
       [usage, "flag \"-g --global\" help=\"Install for every project\""],
-      [usage, "flag \"-d --dir <dir>\" help=\"Install into this directory\""],
+      [usage, "flag \"-d --dir <dir>\" require_equals=#true help=\"Install into this directory\""],
       [usage, "flag \"--env <env>\" help=\"Environment to install into\""]
     ]],
-  ["demo run",     {
+  ["demo reload",   {
+      nothing: [
+        [parameter_name, parameter_type, syntax_shape, is_optional, short_flag, description, completion, parameter_default];
+        [null,           input,          nothing,      false,       null,       null,        null,       null],
+        [session,        positional,     string,       true,        null,       "",          null,       null],
+        [command,        rest,           string,       true,        null,       "",          null,       null],
+        [verbose,        named,          int,          true,        v,          "Say more",  null,       null],
+        [null,           output,         string,       false,       null,       null,        null,       null]
+      ]
+    },                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       [
+      [name,  value];
+      [usage, "arg \"[session]\""],
+      [usage, "arg \"[command]...\" double_dash=required"]
+    ]],
+  ["demo run",      {
       nothing: [
         [parameter_name, parameter_type, syntax_shape, is_optional, short_flag, description,                   completion,     parameter_default];
         [null,           input,          nothing,      false,       null,       null,                          null,           null],
@@ -57,12 +83,12 @@
       ]
     },                                                                                                                                                                                                                                                                             [
       [name,  value];
-      [usage, "arg \"<task>\" help=\"Task to run\""],
+      [usage, "arg \"<task>\" double_dash=automatic help=\"Task to run\""],
       [usage, "arg \"[args]...\" help=\"Arguments for the task\""],
       [usage, "flag \"-e --set <var>\" help=\"Variable to set, repeatable\" var=#true"],
       [usage, "complete \"task\" descriptions=#true run=\"echo \\\"build:Build it\\ntest:Test it\\\"\""]
     ]],
-  ["demo status",  {
+  ["demo status",   {
       nothing: [
         [parameter_name, parameter_type, syntax_shape,                            is_optional, short_flag, description, completion, parameter_default];
         [null,           input,          nothing,                                 false,       null,       null,        null,       null],
@@ -76,7 +102,7 @@
       [usage, "output (\"record<ok: bool, tasks: list<string>>\")\"json\" framing=\"json\" help=\"One report object\""],
       [usage, "select \"--format\""]
     ]],
-  ["demo tag",     {
+  ["demo tag",      {
       nothing: [
         [parameter_name, parameter_type, syntax_shape, is_optional, short_flag, description,                       completion, parameter_default];
         [null,           input,          nothing,      false,       null,       null,                              null,       null],

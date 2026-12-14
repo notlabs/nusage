@@ -11,7 +11,8 @@ use std::process::Command as Process;
 
 use nu_protocol::{Record, Span, Value};
 use nusage_model::{
-    Command, Execution, Framing, Param, ParamKind, Structured, TaskType, value_from_text,
+    Command, Encoder, Execution, Framing, Param, ParamKind, Structured, StructuredInput, TaskType,
+    value_from_text,
 };
 use nusage_spec::Diagnostic;
 use usage::parse::{ParseOutput, ParseValue};
@@ -38,8 +39,7 @@ pub fn route(script: &Path, args: &[String]) -> Result<(Parsed, PathBuf), Diagno
     Ok((parsed, run))
 }
 
-/// Rewrite caller-relative script paths in `choices run=` (e.g. `./list.nu`) against `script_dir`
-/// when they name an executable/nusage script beside the caller, matching `calls.rs` path resolution.
+/// Rewrite caller-relative script paths in `choices run=` (e.g. `./list.nu`) against `script_dir` when they name an executable/nusage script beside the caller, matching `calls.rs` path resolution.
 fn resolve_relative_choices(cmd: &mut usage::SpecCommand, script_dir: &Path) {
     let rewrite = |choices: &mut Option<usage::SpecChoices>| {
         let Some(c) = choices.as_mut() else { return };
@@ -141,7 +141,13 @@ fn route_with(
     let run = match &command.execution {
         Execution::Script(body) => body.clone(),
         // The interpreter runs scripts; a spec's commands never reach it.
-        Execution::External | Execution::Request(_) | Execution::Service => script.to_path_buf(),
+        Execution::External
+        | Execution::Request(_)
+        | Execution::Graphql(_)
+        | Execution::Rpc(_)
+        | Execution::Mcp(_)
+        | Execution::Grpc(_)
+        | Execution::Service => script.to_path_buf(),
     };
     Ok((Parsed::Record(record), run, Some(command.clone())))
 }
@@ -160,13 +166,24 @@ pub fn interpret(script: &Path, args: &[String]) -> Result<i32, Diagnostic> {
         }
         Parsed::Record(record) => record,
     };
+    let has_stdin = stdin_is_stream() || (!cfg!(unix) && !std::io::stdin().is_terminal());
+    if let Some(input) = command.as_ref().and_then(|c| c.input.as_ref())
+        && input.required
+        && !has_stdin
+    {
+        eprintln!(
+            "missing required stdin input `{}`: no input stream provided",
+            input.name
+        );
+        return Ok(2);
+    }
     let path = std::path::absolute(&run)
         .map_err(|err| Diagnostic::new(script, format!("cannot resolve: {err}")))?;
-    let code = program(&path, &record, command.as_ref())?;
+    let code = program(&path, &record, command.as_ref(), has_stdin)?;
     let mut nu = Process::new(crate::nu::real_nu());
     // The script's `$in` is standard input when something is piped in, read only if the
     // script reads it. A terminal, a socket or a closed descriptor gives the script no input.
-    if stdin_is_stream() || (!cfg!(unix) && !std::io::stdin().is_terminal()) {
+    if has_stdin {
         nu.arg("--stdin");
     }
     nu.arg("-c").arg(code);
@@ -228,7 +245,12 @@ fn emit_task_resolution(code: &mut String, section: &str, param: &Param) {
 }
 
 /// What the interpreter hands `nu` for the script at `script` with `record` as its `$usage`: the modules its calls get ([`crate::modules`]), the definitions of the scripts it calls, `source`d from a file named by its contents, then the record (with task-backed KDL types resolved in-process) and the script `run` with the input.
-fn program(script: &Path, record: &Value, command: Option<&Command>) -> Result<String, Diagnostic> {
+fn program(
+    script: &Path,
+    record: &Value,
+    command: Option<&Command>,
+    has_stdin: bool,
+) -> Result<String, Diagnostic> {
     let mut code = String::new();
     let definitions = crate::prelude::runtime(script)?;
     if !definitions.is_empty() {
@@ -249,15 +271,26 @@ fn program(script: &Path, record: &Value, command: Option<&Command>) -> Result<S
             emit_task_resolution(&mut code, "flags", param);
         }
     }
+    let mut stdin_var = "$in".to_string();
+    if has_stdin
+        && let Some(cmd) = command
+        && let Some(input) = cmd.input.as_ref()
+    {
+        emit_input_boundary(&mut code, script, cmd, input)?;
+        stdin_var = "$__nusage_in".to_string();
+    }
     let takes_arg =
         std::fs::read_to_string(script).is_ok_and(|src| nusage_nu::main_takes_arg(&src));
     let run_expr = if takes_arg {
         format!(
-            "$in | run {} $usage",
+            "{stdin_var} | run {} $usage",
             nusage_nu::word(&script.to_string_lossy())
         )
     } else {
-        format!("$in | run {}", nusage_nu::word(&script.to_string_lossy()))
+        format!(
+            "{stdin_var} | run {}",
+            nusage_nu::word(&script.to_string_lossy())
+        )
     };
     if let Some(structured) = command.and_then(|cmd| active_schema(cmd, record))
         && let Some(schema) = structured.schema.as_deref()
@@ -293,6 +326,162 @@ fn program(script: &Path, record: &Value, command: Option<&Command>) -> Result<S
         code.push('\n');
     }
     Ok(code)
+}
+
+/// Decode and validate standard input at the interpreter runtime boundary according to the command's declared `nusage-input` contract (framing, requiredness, JSON Schema, and Nu type).
+///
+/// Distinguishes missing required stream (handled before exec), empty pipe, malformed wire input, schema violations, type mismatches, and valid finite values including JSON `null`.
+fn emit_input_boundary(
+    code: &mut String,
+    script: &Path,
+    command: &Command,
+    input: &StructuredInput,
+) -> Result<(), Diagnostic> {
+    let input_ty = command.input_type();
+    let ty_str = input_ty.as_str();
+    let check_type = ty_str != "any";
+    if check_type {
+        code.push_str(&format!(
+            "def __nusage_check_input []: {ty_str} -> any {{ $in }}\n"
+        ));
+    }
+
+    let name_lit = serde_json::to_string(&input.name).unwrap_or_else(|_| "\"stdin\"".into());
+    let ty_lit = serde_json::to_string(ty_str).unwrap_or_else(|_| "\"any\"".into());
+    code.push_str("let __nusage_in_raw = ($in | into string)\n");
+
+    let (empty_expr, format_label, decode_expr, validate_lines, validate_from_decoded) = match (
+        input.framing,
+        &input.encoder,
+    ) {
+        (Framing::Json, _) => (
+            "($__nusage_in_raw | str trim | is-empty)",
+            "json".to_string(),
+            format!(
+                "try {{ $__nusage_in_raw | from json }} catch {{|__e| print --stderr (\"malformed json on stdin for input \" + {name_lit} + \": \" + $__e.msg); exit 2 }}"
+            ),
+            false,
+            false,
+        ),
+        (Framing::Jsonl, _) => (
+            "($__nusage_in_raw | str trim | is-empty)",
+            "jsonl".to_string(),
+            format!(
+                "$__nusage_in_raw | lines | where {{ ($in | str trim | is-not-empty) }} | each {{|__line| try {{ $__line | from json }} catch {{|__e| print --stderr (\"malformed jsonl on stdin for input \" + {name_lit} + \": \" + $__e.msg); exit 2 }} }}"
+            ),
+            true,
+            false,
+        ),
+        (
+            Framing::Text,
+            Encoder::To {
+                format,
+                lines: false,
+            },
+        ) => (
+            "($__nusage_in_raw | str trim | is-empty)",
+            format.clone(),
+            format!(
+                "try {{ $__nusage_in_raw | from {format} }} catch {{|__e| print --stderr (\"malformed {format} on stdin for input \" + {name_lit} + \": \" + $__e.msg); exit 2 }}"
+            ),
+            false,
+            true,
+        ),
+        (Framing::Text, _) => {
+            let (empty, label, decode, from_decoded) = match input.ty.as_str() {
+                "int" => (
+                    "($__nusage_in_raw | str trim | is-empty)",
+                    "int".to_string(),
+                    format!(
+                        "try {{ $__nusage_in_raw | str trim | into int }} catch {{|__e| print --stderr (\"malformed int on stdin for input \" + {name_lit} + \": \" + $__e.msg); exit 2 }}"
+                    ),
+                    true,
+                ),
+                "float" => (
+                    "($__nusage_in_raw | str trim | is-empty)",
+                    "float".to_string(),
+                    format!(
+                        "try {{ $__nusage_in_raw | str trim | into float }} catch {{|__e| print --stderr (\"malformed float on stdin for input \" + {name_lit} + \": \" + $__e.msg); exit 2 }}"
+                    ),
+                    true,
+                ),
+                "bool" => (
+                    "($__nusage_in_raw | str trim | is-empty)",
+                    "bool".to_string(),
+                    format!(
+                        "try {{ $__nusage_in_raw | str trim | into bool }} catch {{|__e| print --stderr (\"malformed bool on stdin for input \" + {name_lit} + \": \" + $__e.msg); exit 2 }}"
+                    ),
+                    true,
+                ),
+                _ => (
+                    "($__nusage_in_raw | is-empty)",
+                    "text".to_string(),
+                    "$__nusage_in_raw".to_string(),
+                    false,
+                ),
+            };
+            (empty, label, decode, false, from_decoded)
+        }
+    };
+
+    code.push_str(&format!("let __nusage_in_empty = {empty_expr}\n"));
+    if input.required {
+        let hint = if format_label == "json" {
+            " (expected json value; pass `null` explicitly for JSON null)"
+        } else {
+            ""
+        };
+        let empty_msg = serde_json::to_string(&format!(
+            "empty stdin pipe for required input `{}`{hint}",
+            input.name
+        ))
+        .unwrap_or_else(|_| "\"empty stdin pipe\"".into());
+        code.push_str(&format!(
+            "if $__nusage_in_empty {{\n  print --stderr {empty_msg}\n  exit 2\n}}\n"
+        ));
+        code.push_str(&format!("let __nusage_in = ({decode_expr})\n"));
+    } else {
+        code.push_str(&format!(
+            "let __nusage_in = if $__nusage_in_empty {{ null }} else {{ {decode_expr} }}\n"
+        ));
+    }
+
+    if let Some(schema) = input.schema.as_deref() {
+        let schema_file = written_schema(schema).map_err(|err| {
+            Diagnostic::new(script, format!("cannot keep its input schema: {err}"))
+        })?;
+        let nus_exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "nus".to_string());
+        let lines_flag = if validate_lines { " --lines" } else { "" };
+        let doc_expr = if validate_from_decoded {
+            "$__nusage_in | to json --raw"
+        } else {
+            "$__nusage_in_raw"
+        };
+        code.push_str(&format!(
+            "if not $__nusage_in_empty {{\n\
+               let __nusage_in_chk = (({doc_expr}) | ^{nus} validate{lines_flag} {schema} - | complete)\n\
+               if $__nusage_in_chk.exit_code != 0 {{\n\
+                 print --stderr (\"input \" + {name_lit} + \" does not match declared schema:\\n\" + ($__nusage_in_chk.stderr | str trim))\n\
+                 exit 2\n\
+               }}\n\
+             }}\n",
+            nus = nusage_nu::word(&nus_exe),
+            schema = nusage_nu::word(&schema_file.to_string_lossy()),
+        ));
+    }
+
+    if check_type {
+        code.push_str(&format!(
+            "let __nusage_in = (try {{ $__nusage_in | __nusage_check_input }} catch {{|__e|\n\
+               print --stderr (\"invalid input type for \" + {name_lit} + \": expected \" + {ty_lit} + \", got \" + ($__nusage_in | describe))\n\
+               exit 2\n\
+             }})\n"
+        ));
+    }
+
+    Ok(())
 }
 
 /// Whether `command`'s schema-backed structured output is active for the parsed `$usage` record.

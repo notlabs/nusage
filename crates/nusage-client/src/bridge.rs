@@ -1,0 +1,2088 @@
+//! Self-expiring local HTTP bridge daemon for stateful protocol sessions.
+//!
+//! Supervised by Pitchfork (or run standalone for testing), a single `nus bridge` process owns one persistent upstream session and exposes it over loopback HTTP so shells, subshells, `usage complete-word` / `mount run=`, `mise` tasks, and agents all share it:
+//!
+//! - **MCP (`--kind mcp`)**: standard Streamable HTTP MCP at `/mcp` (via `rmcp`'s native `StreamableHttpService`), cached Usage KDL at `GET /usage.kdl` (invalidated automatically when the upstream emits `notifications/{tools,resources,prompts}/list_changed`), and `GET /catalog`.
+//! - **WebMCP (`--kind webmcp`)**: connects to a Chromium CDP WebSocket endpoint, enables `WebMCP`, translates `WebMCP.toolsAdded`/`toolsRemoved` and `WebMCP.invokeTool`/`toolResponded` into the exact same Streamable HTTP `/mcp` + auto-invalidated `GET /usage.kdl` surface.
+//! - **JSON-RPC / ACP / CDP (`--kind rpc`)**: standard JSON-RPC 2.0 over HTTP at `POST /rpc` (supporting top-level `sessionId` multiplexing), `POST /rpc/stream` (captures server notifications during a request), `GET /rpc/events` (buffered ring log), and `POST /rpc/wait-event`.
+//! - **WebSocket (`--kind ws`)**: keeps one persistent WebSocket upstream open and exposes `POST /ws/send` and `POST /ws/recv`.
+//!
+//! Hardening:
+//!
+//! - Validates loopback `Host` headers to block DNS-rebinding attacks.
+//! - Generates a per-bridge random bearer token by default (`require_auth = true`), written atomically to `--endpoint-file` with `0600` permissions on Unix.
+//! - Reports `503 Service Unavailable` on `GET /health` and initiates clean shutdown if the upstream process or socket terminates, preventing zombie bridges.
+//! - Shuts down cleanly (`exit 0`) after `idle_timeout` without activity.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::Write as _;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use axum::extract::{Query, Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::Engine as _;
+use rmcp::handler::client::ClientHandler;
+use rmcp::handler::server::ServerHandler;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ClientConfig, CompleteRequestParams,
+    CompleteResult, ContentBlock, ErrorCode, ErrorData, GetPromptRequestParams, GetPromptResponse,
+    Implementation, JsonObject, ListPromptsResult, ListResourceTemplatesResult,
+    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams,
+    ReadResourceResponse, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
+};
+use rmcp::service::{
+    NotificationContext, RequestContext, RoleClient, RoleServer, RunningService, ServiceExt,
+};
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::process::Command;
+use tokio::sync::{Mutex, RwLock, oneshot};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::Error;
+use crate::jsonrpc::{RpcConnection, RpcPool, Target as RpcTarget};
+use crate::mcp::{Introspected, McpTarget};
+use crate::ws::{WsFrame, WsKey, WsPool};
+
+/// Callback projecting an introspected MCP catalog into self-contained Usage KDL for `/usage.kdl`.
+pub type KdlRenderer = Arc<dyn Fn(&Introspected) -> String + Send + Sync>;
+
+/// Metadata written to `--endpoint-file` and stdout once a bridge is bound and ready.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BridgeEndpoint {
+    pub kind: String,
+    pub url: String,
+    pub target: String,
+    pub pid: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+/// Configuration common to every bridge mode.
+#[derive(Clone)]
+pub struct BridgeConfig {
+    /// Address to listen on (e.g. `127.0.0.1:0` or `127.0.0.1:9126`).
+    pub listen: String,
+    /// Shutdown cleanly after this long without HTTP activity (`None` disables idle expiry).
+    pub idle_timeout: Option<Duration>,
+    /// Optional path where [`BridgeEndpoint`] JSON is written atomically (`0600` on Unix).
+    pub endpoint_file: Option<PathBuf>,
+    /// Whether to install OS signal handlers (`SIGINT` / `SIGTERM`) for graceful shutdown.
+    pub handle_signals: bool,
+    /// Require a bearer token on all bridge HTTP requests (default `true`).
+    pub require_auth: bool,
+    /// Optional explicit bearer token; when `None` and `require_auth` is true, a random UUID token is generated automatically.
+    pub auth_token: Option<String>,
+}
+
+impl Default for BridgeConfig {
+    fn default() -> Self {
+        Self {
+            listen: "127.0.0.1:0".to_string(),
+            idle_timeout: Some(Duration::from_secs(600)),
+            endpoint_file: None,
+            handle_signals: true,
+            require_auth: true,
+            auth_token: None,
+        }
+    }
+}
+
+impl BridgeConfig {
+    fn resolve_token(&self) -> Option<String> {
+        if !self.require_auth {
+            return None;
+        }
+        Some(
+            self.auth_token
+                .clone()
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| {
+                    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+                }),
+        )
+    }
+}
+
+/// Handle to a running in-process bridge (useful for embedding and tests).
+pub struct RunningBridge {
+    pub endpoint: BridgeEndpoint,
+    pub addr: SocketAddr,
+    cancel: CancellationToken,
+    join: tokio::task::JoinHandle<Result<(), Error>>,
+}
+
+impl RunningBridge {
+    /// Request graceful shutdown and wait for the bridge task to exit.
+    pub async fn shutdown(self) -> Result<(), Error> {
+        self.cancel.cancel();
+        self.join
+            .await
+            .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?
+    }
+
+    /// Wait until the bridge stops on its own (e.g. idle timeout, upstream crash, or signal).
+    pub async fn wait(self) -> Result<(), Error> {
+        self.join
+            .await
+            .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?
+    }
+}
+
+/// Tracks last request activity for idle timeout expiry.
+#[derive(Clone)]
+struct ActivityTracker {
+    started: Instant,
+    last_activity_ms: Arc<AtomicU64>,
+    idle_timeout: Option<Duration>,
+    cancel: CancellationToken,
+}
+
+impl ActivityTracker {
+    fn new(idle_timeout: Option<Duration>, cancel: CancellationToken) -> Self {
+        Self {
+            started: Instant::now(),
+            last_activity_ms: Arc::new(AtomicU64::new(0)),
+            idle_timeout,
+            cancel,
+        }
+    }
+
+    fn touch(&self) {
+        let now = self.started.elapsed().as_millis() as u64;
+        self.last_activity_ms.store(now, Ordering::Relaxed);
+    }
+
+    fn idle_ms(&self) -> u64 {
+        let now = self.started.elapsed().as_millis() as u64;
+        let last = self.last_activity_ms.load(Ordering::Relaxed);
+        now.saturating_sub(last)
+    }
+
+    fn spawn_watchdog(&self) {
+        let Some(limit) = self.idle_timeout else {
+            return;
+        };
+        if limit.is_zero() {
+            return;
+        }
+        let tracker = self.clone();
+        let tick = (limit / 4).clamp(Duration::from_millis(25), Duration::from_secs(1));
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(tick);
+            loop {
+                tokio::select! {
+                    _ = tracker.cancel.cancelled() => break,
+                    _ = interval.tick() => {
+                        if Duration::from_millis(tracker.idle_ms()) >= limit {
+                            tracker.cancel.cancel();
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+// ============================================================================
+// Security middleware: loopback Host validation + constant-time Bearer auth
+// ============================================================================
+
+#[derive(Clone)]
+struct AuthGuard {
+    token: Option<Arc<String>>,
+}
+
+async fn guard_middleware(State(guard): State<AuthGuard>, req: Request, next: Next) -> Response {
+    if let Some(host) = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        && !is_loopback_host(host)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "bridge accepts loopback Host headers only" })),
+        )
+            .into_response();
+    }
+
+    if let Some(expected) = &guard.token {
+        let presented = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "));
+        if !presented.is_some_and(|p| constant_time_eq(p.as_bytes(), expected.as_bytes())) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "missing or invalid bridge bearer token" })),
+            )
+                .into_response();
+        }
+    }
+
+    next.run(req).await
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    let host_only = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        trimmed.split(':').next().unwrap_or("")
+    };
+    let lower = host_only.to_ascii_lowercase();
+    lower == "127.0.0.1" || lower == "::1" || lower == "localhost" || lower.ends_with(".localhost")
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn spawn_signal_handler(cancel: CancellationToken) {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = tokio::signal::ctrl_c() => { cancel.cancel(); }
+                _ = async {
+                    if let Some(ref mut s) = sigterm {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => { cancel.cancel(); }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = tokio::signal::ctrl_c() => { cancel.cancel(); }
+            }
+        }
+    });
+}
+
+fn write_endpoint_file(path: &Path, endpoint: &BridgeEndpoint) -> Result<(), Error> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let bytes = serde_json::to_vec_pretty(endpoint)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+async fn bind_listener(listen: &str) -> Result<(TcpListener, SocketAddr), Error> {
+    let listener = TcpListener::bind(listen)
+        .await
+        .map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("bind {listen}: {e}"))))?;
+    let addr = listener.local_addr()?;
+    Ok((listener, addr))
+}
+
+// ============================================================================
+// MCP Bridge: Streamable HTTP (/mcp) + cached /usage.kdl + /catalog + /health
+// ============================================================================
+
+#[derive(Default)]
+struct McpCache {
+    catalog: Option<Introspected>,
+    usage_kdl: Option<String>,
+}
+
+#[derive(Clone)]
+struct BridgeClientHandler {
+    cache: Arc<RwLock<McpCache>>,
+}
+
+impl ClientHandler for BridgeClientHandler {
+    fn get_info(&self) -> ClientConfig {
+        let mut info = ClientConfig::default();
+        info.client_info = Implementation::new("nusage-bridge", env!("CARGO_PKG_VERSION"));
+        info
+    }
+
+    async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
+        let mut guard = self.cache.write().await;
+        guard.catalog = None;
+        guard.usage_kdl = None;
+    }
+
+    async fn on_resource_list_changed(&self, _context: NotificationContext<RoleClient>) {
+        let mut guard = self.cache.write().await;
+        guard.catalog = None;
+        guard.usage_kdl = None;
+    }
+
+    async fn on_prompt_list_changed(&self, _context: NotificationContext<RoleClient>) {
+        let mut guard = self.cache.write().await;
+        guard.catalog = None;
+        guard.usage_kdl = None;
+    }
+}
+
+#[derive(Clone)]
+struct McpBridgeState {
+    upstream: Arc<RunningService<RoleClient, BridgeClientHandler>>,
+    cache: Arc<RwLock<McpCache>>,
+    renderer: KdlRenderer,
+    tracker: ActivityTracker,
+    endpoint: BridgeEndpoint,
+}
+
+impl McpBridgeState {
+    async fn introspected(&self) -> Result<Introspected, Error> {
+        if let Some(cat) = self.cache.read().await.catalog.clone() {
+            return Ok(cat);
+        }
+        let tools = self
+            .upstream
+            .list_all_tools()
+            .await
+            .map_err(|e| Error::Mcp(format!("tools/list failed: {e}")))?;
+        let resources = self.upstream.list_all_resources().await.unwrap_or_default();
+        let prompts = self.upstream.list_all_prompts().await.unwrap_or_default();
+        let cat = Introspected {
+            tools,
+            resources,
+            prompts,
+        };
+        let mut guard = self.cache.write().await;
+        guard.catalog = Some(cat.clone());
+        Ok(cat)
+    }
+
+    async fn usage_kdl(&self) -> Result<String, Error> {
+        if let Some(kdl) = self.cache.read().await.usage_kdl.clone() {
+            return Ok(kdl);
+        }
+        let cat = self.introspected().await?;
+        let kdl = (self.renderer)(&cat);
+        let mut guard = self.cache.write().await;
+        guard.usage_kdl = Some(kdl.clone());
+        Ok(kdl)
+    }
+}
+
+fn service_err_to_mcp(err: rmcp::ServiceError) -> ErrorData {
+    match err {
+        rmcp::ServiceError::McpError(data) => data,
+        other => ErrorData::new(ErrorCode::INTERNAL_ERROR, other.to_string(), None),
+    }
+}
+
+#[derive(Clone)]
+struct McpProxyHandler {
+    state: McpBridgeState,
+}
+
+impl ServerHandler for McpProxyHandler {
+    fn get_info(&self) -> ServerConfig {
+        let mut info = ServerConfig::default();
+        if let Some(peer) = self.state.upstream.peer_info() {
+            info.capabilities = peer.capabilities.clone();
+            if let Some(si) = &peer.server_info {
+                info.server_info = si.clone();
+            }
+            info.instructions = peer.instructions.clone();
+        } else {
+            info.capabilities.tools = Some(Default::default());
+            info.server_info = Implementation::new("nusage-mcp-bridge", env!("CARGO_PKG_VERSION"));
+        }
+        info
+    }
+
+    async fn list_tools(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        self.state.tracker.touch();
+        self.state
+            .upstream
+            .list_tools(request)
+            .await
+            .map_err(service_err_to_mcp)
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        self.state.tracker.touch();
+        self.state
+            .upstream
+            .call_tool_once(request)
+            .await
+            .map_err(service_err_to_mcp)
+    }
+
+    async fn list_resources(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        self.state.tracker.touch();
+        self.state
+            .upstream
+            .list_resources(request)
+            .await
+            .map_err(service_err_to_mcp)
+    }
+
+    async fn list_resource_templates(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, ErrorData> {
+        self.state.tracker.touch();
+        self.state
+            .upstream
+            .list_resource_templates(request)
+            .await
+            .map_err(service_err_to_mcp)
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        self.state.tracker.touch();
+        self.state
+            .upstream
+            .read_resource_once(request)
+            .await
+            .map_err(service_err_to_mcp)
+    }
+
+    async fn list_prompts(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, ErrorData> {
+        self.state.tracker.touch();
+        self.state
+            .upstream
+            .list_prompts(request)
+            .await
+            .map_err(service_err_to_mcp)
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, ErrorData> {
+        self.state.tracker.touch();
+        let res = self
+            .state
+            .upstream
+            .get_prompt(request)
+            .await
+            .map_err(service_err_to_mcp)?;
+        Ok(GetPromptResponse::Complete(res))
+    }
+
+    async fn complete(
+        &self,
+        request: CompleteRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CompleteResult, ErrorData> {
+        self.state.tracker.touch();
+        self.state
+            .upstream
+            .complete(request)
+            .await
+            .map_err(service_err_to_mcp)
+    }
+}
+
+async fn connect_mcp_upstream(
+    target: &McpTarget,
+    handler: BridgeClientHandler,
+) -> Result<RunningService<RoleClient, BridgeClientHandler>, Error> {
+    match target {
+        McpTarget::Stdio { command, args } => {
+            let mut cmd = Command::new(command);
+            cmd.args(args);
+            let transport = TokioChildProcess::new(cmd)
+                .map_err(|e| Error::Mcp(format!("spawn `{command}`: {e}")))?;
+            handler
+                .serve(transport)
+                .await
+                .map_err(|e| Error::Mcp(format!("MCP stdio initialize failed: {e}")))
+        }
+        McpTarget::Http { url, headers } => {
+            let mut cfg = StreamableHttpClientTransportConfig::with_uri(url.as_str());
+            let mut custom = HashMap::new();
+            for (k, v) in headers {
+                if k.eq_ignore_ascii_case("authorization")
+                    && let Some(token) = v
+                        .strip_prefix("Bearer ")
+                        .or_else(|| v.strip_prefix("bearer "))
+                {
+                    cfg.auth_header = Some(token.to_string());
+                } else {
+                    let name = http::header::HeaderName::from_bytes(k.as_bytes())
+                        .map_err(|e| Error::Invalid(e.to_string()))?;
+                    let val = http::header::HeaderValue::from_str(v)
+                        .map_err(|e| Error::Invalid(e.to_string()))?;
+                    custom.insert(name, val);
+                }
+            }
+            cfg.custom_headers = custom;
+            let transport = StreamableHttpClientTransport::from_config(cfg);
+            handler
+                .serve(transport)
+                .await
+                .map_err(|e| Error::Mcp(format!("MCP HTTP initialize failed: {e}")))
+        }
+        McpTarget::WebMcp { .. } => Err(Error::Invalid(
+            "use `start_webmcp` (`--kind webmcp`) for WebMCP targets".into(),
+        )),
+    }
+}
+
+async fn mcp_health(State(state): State<McpBridgeState>) -> Response {
+    if state.upstream.is_closed() {
+        state.tracker.cancel.cancel();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "kind": "mcp",
+                "error": "upstream MCP server closed",
+            })),
+        )
+            .into_response();
+    }
+    Json(json!({
+        "ok": true,
+        "kind": "mcp",
+        "target": state.endpoint.target,
+        "url": state.endpoint.url,
+        "mcp_url": format!("{}/mcp", state.endpoint.url),
+        "usage_kdl_url": format!("{}/usage.kdl", state.endpoint.url),
+        "pid": state.endpoint.pid,
+        "idle_ms": state.tracker.idle_ms(),
+        "idle_timeout_ms": state.endpoint.idle_timeout_ms,
+    }))
+    .into_response()
+}
+
+async fn mcp_usage_kdl(State(state): State<McpBridgeState>) -> Response {
+    state.tracker.touch();
+    match state.usage_kdl().await {
+        Ok(kdl) => (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            )],
+            kdl,
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn mcp_catalog(State(state): State<McpBridgeState>) -> Response {
+    state.tracker.touch();
+    match state.introspected().await {
+        Ok(cat) => Json(json!({
+            "tools": cat.tools,
+            "resources": cat.resources,
+            "prompts": cat.prompts,
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// Start an MCP Streamable HTTP + cached `/usage.kdl` bridge bound to `config.listen`.
+pub async fn start_mcp(
+    target: McpTarget,
+    renderer: KdlRenderer,
+    config: BridgeConfig,
+) -> Result<RunningBridge, Error> {
+    let cache = Arc::new(RwLock::new(McpCache::default()));
+    let handler = BridgeClientHandler {
+        cache: cache.clone(),
+    };
+    let upstream = Arc::new(connect_mcp_upstream(&target, handler).await?);
+
+    let (listener, addr) = bind_listener(&config.listen).await?;
+    let cancel = CancellationToken::new();
+    let tracker = ActivityTracker::new(config.idle_timeout, cancel.clone());
+    tracker.spawn_watchdog();
+    if config.handle_signals {
+        spawn_signal_handler(cancel.clone());
+    }
+
+    // Monitor upstream health so a crashed child exits the bridge promptly.
+    {
+        let up = upstream.clone();
+        let ct = cancel.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(250));
+            loop {
+                tokio::select! {
+                    _ = ct.cancelled() => break,
+                    _ = interval.tick() => {
+                        if up.is_closed() {
+                            ct.cancel();
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    let token = config.resolve_token();
+    let endpoint = BridgeEndpoint {
+        kind: "mcp".to_string(),
+        url: format!("http://{addr}"),
+        target: target.describe(),
+        pid: std::process::id(),
+        idle_timeout_ms: config.idle_timeout.map(|d| d.as_millis() as u64),
+        token: token.clone(),
+    };
+    if let Some(ref path) = config.endpoint_file {
+        write_endpoint_file(path, &endpoint)?;
+    }
+
+    let state = McpBridgeState {
+        upstream: upstream.clone(),
+        cache,
+        renderer,
+        tracker,
+        endpoint: endpoint.clone(),
+    };
+
+    let mut http_cfg = StreamableHttpServerConfig::default();
+    http_cfg.legacy_session_mode = false;
+    http_cfg.json_response = true;
+    http_cfg.cancellation_token = cancel.child_token();
+    let proxy_state = state.clone();
+    let mcp_service = StreamableHttpService::new(
+        move || {
+            Ok(McpProxyHandler {
+                state: proxy_state.clone(),
+            })
+        },
+        Arc::new(LocalSessionManager::default()),
+        http_cfg,
+    );
+
+    let guard = AuthGuard {
+        token: token.map(Arc::new),
+    };
+    let app = Router::new()
+        .route("/health", get(mcp_health))
+        .route("/usage.kdl", get(mcp_usage_kdl))
+        .route("/catalog", get(mcp_catalog))
+        .nest_service("/mcp", mcp_service)
+        .with_state(state)
+        .layer(middleware::from_fn_with_state(guard, guard_middleware));
+
+    let endpoint_file = config.endpoint_file.clone();
+    let shutdown_cancel = cancel.clone();
+    let join = tokio::spawn(async move {
+        let server = axum::serve(listener, app)
+            .with_graceful_shutdown(async move { shutdown_cancel.cancelled().await });
+        let res = server.await.map_err(Error::Io);
+        if let Ok(owned) = Arc::try_unwrap(upstream) {
+            let _ = owned.cancel().await;
+        }
+        if let Some(path) = endpoint_file {
+            let _ = std::fs::remove_file(path);
+        }
+        res
+    });
+
+    Ok(RunningBridge {
+        endpoint,
+        addr,
+        cancel,
+        join,
+    })
+}
+
+// ============================================================================
+// WebMCP -> MCP Bridge: CDP WebMCP domain exposed as standard Streamable HTTP /mcp + /usage.kdl
+// ============================================================================
+
+const MAX_EARLY_INVOCATION_RESPONSES: usize = 256;
+
+#[derive(Clone)]
+struct WebMcpEntry {
+    tool_id: String,
+    has_explicit_tool_id: bool,
+    frame_id: String,
+    seq: u64,
+    mcp_tool: Tool,
+}
+
+#[derive(Default)]
+struct InvocationBook {
+    waiters: HashMap<String, oneshot::Sender<Value>>,
+    early: HashMap<String, Value>,
+    early_order: VecDeque<String>,
+}
+
+impl InvocationBook {
+    fn deliver(&mut self, invocation_id: &str, payload: Value) {
+        if let Some(tx) = self.waiters.remove(invocation_id) {
+            let _ = tx.send(payload);
+            return;
+        }
+        if !self.early.contains_key(invocation_id) {
+            self.early_order.push_back(invocation_id.to_string());
+        }
+        self.early.insert(invocation_id.to_string(), payload);
+        while self.early.len() > MAX_EARLY_INVOCATION_RESPONSES {
+            if let Some(oldest) = self.early_order.pop_front() {
+                self.early.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn take_or_register(
+        &mut self,
+        invocation_id: String,
+    ) -> Result<Value, oneshot::Receiver<Value>> {
+        if let Some(payload) = self.early.remove(&invocation_id) {
+            return Ok(payload);
+        }
+        let (tx, rx) = oneshot::channel();
+        self.waiters.insert(invocation_id, tx);
+        Err(rx)
+    }
+
+    fn cancel(&mut self, invocation_id: &str) {
+        self.waiters.remove(invocation_id);
+        self.early.remove(invocation_id);
+    }
+}
+
+#[derive(Clone)]
+struct WebMcpState {
+    conn: RpcConnection,
+    session_id: Option<String>,
+    /// Keyed by CDP `toolId` so removing an older registration never clobbers a newly registered tool with the same `name`.
+    tools: Arc<RwLock<BTreeMap<String, WebMcpEntry>>>,
+    usage_kdl: Arc<RwLock<Option<String>>>,
+    invocations: Arc<Mutex<InvocationBook>>,
+    renderer: KdlRenderer,
+    tracker: ActivityTracker,
+    endpoint: BridgeEndpoint,
+}
+
+impl WebMcpState {
+    async fn active_tools(&self) -> Vec<Tool> {
+        let guard = self.tools.read().await;
+        // Deduplicate by MCP tool name, keeping the latest registration by `seq`.
+        let mut by_name: BTreeMap<&str, &WebMcpEntry> = BTreeMap::new();
+        for entry in guard.values() {
+            let name = entry.mcp_tool.name.as_ref();
+            let replace = by_name.get(name).is_none_or(|prev| entry.seq >= prev.seq);
+            if replace {
+                by_name.insert(name, entry);
+            }
+        }
+        by_name.into_values().map(|e| e.mcp_tool.clone()).collect()
+    }
+
+    async fn lookup_tool(&self, name: &str) -> Option<WebMcpEntry> {
+        let guard = self.tools.read().await;
+        guard
+            .values()
+            .filter(|e| e.mcp_tool.name.as_ref() == name)
+            .max_by_key(|e| e.seq)
+            .cloned()
+    }
+
+    async fn introspected(&self) -> Introspected {
+        Introspected {
+            tools: self.active_tools().await,
+            resources: Vec::new(),
+            prompts: Vec::new(),
+        }
+    }
+
+    async fn usage_kdl(&self) -> String {
+        if let Some(cached) = self.usage_kdl.read().await.clone() {
+            return cached;
+        }
+        let intro = self.introspected().await;
+        let kdl = (self.renderer)(&intro);
+        *self.usage_kdl.write().await = Some(kdl.clone());
+        kdl
+    }
+}
+
+fn cdp_tool_to_entry(val: &Value, seq: u64) -> Option<WebMcpEntry> {
+    let name = val.get("name").and_then(Value::as_str)?.to_string();
+    let desc = val
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let frame_id = val
+        .get("frameId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let (tool_id, has_explicit_tool_id) = match val.get("toolId").and_then(Value::as_str) {
+        Some(id) if !id.is_empty() => (id.to_string(), true),
+        _ => (format!("{frame_id}:{name}"), false),
+    };
+
+    let schema_val = val
+        .get("inputSchema")
+        .or_else(|| val.get("input_schema"))
+        .cloned()
+        .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+    let schema_obj: JsonObject = match schema_val {
+        Value::Object(map) => map,
+        _ => {
+            let mut m = JsonObject::new();
+            m.insert("type".into(), Value::String("object".into()));
+            m
+        }
+    };
+
+    let mut tool = Tool::new(name, desc, Arc::new(schema_obj));
+    if let Some(Value::Object(out_map)) = val.get("outputSchema") {
+        tool.output_schema = Some(Arc::new(out_map.clone()));
+    }
+    if let Some(Value::Object(ann_obj)) = val.get("annotations") {
+        let read_only = ann_obj.get("readOnly").and_then(Value::as_bool);
+        let consequential = ann_obj.get("consequential").and_then(Value::as_bool);
+        if read_only.is_some() || consequential.is_some() {
+            let mut ann = ToolAnnotations::new();
+            ann.read_only_hint = read_only;
+            ann.destructive_hint = consequential;
+            tool.annotations = Some(ann);
+        }
+    }
+
+    Some(WebMcpEntry {
+        tool_id,
+        has_explicit_tool_id,
+        frame_id,
+        seq,
+        mcp_tool: tool,
+    })
+}
+
+fn webmcp_error_message(payload: &Value) -> Option<String> {
+    let status = payload.get("status").and_then(Value::as_str);
+    let error_text = payload
+        .get("errorText")
+        .and_then(Value::as_str)
+        .or_else(|| payload.get("error").and_then(Value::as_str))
+        .filter(|s| !s.is_empty());
+    let exception = payload.get("exception").filter(|v| !v.is_null());
+    let failed_status = matches!(status, Some("Error") | Some("Canceled"));
+
+    if !failed_status && error_text.is_none() && exception.is_none() {
+        return None;
+    }
+    if let Some(msg) = error_text {
+        return Some(msg.to_string());
+    }
+    if let Some(ex) = exception {
+        if let Some(desc) = ex
+            .get("description")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(desc.to_string());
+        }
+        if let Some(val) = ex.get("value") {
+            return Some(match val {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            });
+        }
+        return Some(ex.to_string());
+    }
+    Some(format!(
+        "WebMCP tool invocation {}",
+        status.unwrap_or("Error")
+    ))
+}
+
+#[derive(Clone)]
+struct WebMcpProxyHandler {
+    state: WebMcpState,
+}
+
+impl ServerHandler for WebMcpProxyHandler {
+    fn get_info(&self) -> ServerConfig {
+        let mut caps = ServerCapabilities::default();
+        caps.tools = Some(Default::default());
+        let mut info = ServerConfig::default();
+        info.capabilities = caps;
+        info.server_info = Implementation::new("nusage-webmcp-bridge", env!("CARGO_PKG_VERSION"));
+        info
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        self.state.tracker.touch();
+        let tools = self.state.active_tools().await;
+        Ok(ListToolsResult::with_all_items(tools))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        self.state.tracker.touch();
+        let Some(entry) = self.state.lookup_tool(request.name.as_ref()).await else {
+            return Err(ErrorData::new(
+                ErrorCode::INVALID_PARAMS,
+                format!("unknown WebMCP tool `{}`", request.name),
+                None,
+            ));
+        };
+
+        let input = Value::Object(request.arguments.unwrap_or_default());
+        // Upstream CDP `WebMCP.invokeTool` requires `{ frameId, toolId | toolName, input }`
+        // with strictly one of `toolId` or `toolName`.
+        let params = if entry.has_explicit_tool_id {
+            json!({
+                "frameId": entry.frame_id,
+                "toolId": entry.tool_id,
+                "input": input,
+            })
+        } else {
+            json!({
+                "frameId": entry.frame_id,
+                "toolName": entry.mcp_tool.name.as_ref(),
+                "input": input,
+            })
+        };
+
+        let invoke_resp = self
+            .state
+            .conn
+            .request(
+                "WebMCP.invokeTool",
+                params,
+                self.state.session_id.as_deref(),
+            )
+            .await
+            .map_err(|err| {
+                ErrorData::new(
+                    ErrorCode::INTERNAL_ERROR,
+                    format!("WebMCP.invokeTool failed: {err}"),
+                    None,
+                )
+            })?;
+
+        let Some(invocation_id) = invoke_resp
+            .get("invocationId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+        else {
+            return Err(ErrorData::new(
+                ErrorCode::INTERNAL_ERROR,
+                format!("WebMCP.invokeTool returned no invocationId: {invoke_resp}"),
+                None,
+            ));
+        };
+
+        let wait = self
+            .state
+            .invocations
+            .lock()
+            .await
+            .take_or_register(invocation_id.clone());
+
+        let payload = match wait {
+            Ok(early_payload) => early_payload,
+            Err(rx) => match tokio::time::timeout(Duration::from_secs(60), rx).await {
+                Ok(Ok(val)) => val,
+                Ok(Err(_)) => {
+                    return Err(ErrorData::new(
+                        ErrorCode::INTERNAL_ERROR,
+                        "WebMCP response channel closed",
+                        None,
+                    ));
+                }
+                Err(_) => {
+                    self.state.invocations.lock().await.cancel(&invocation_id);
+                    // Best-effort cancel upstream invocation so browser execution doesn't linger.
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        self.state.conn.request(
+                            "WebMCP.cancelInvocation",
+                            json!({ "invocationId": invocation_id }),
+                            self.state.session_id.as_deref(),
+                        ),
+                    )
+                    .await;
+                    return Err(ErrorData::new(
+                        ErrorCode::INTERNAL_ERROR,
+                        format!(
+                            "timed out waiting for WebMCP.toolResponded (invocationId={invocation_id})"
+                        ),
+                        None,
+                    ));
+                }
+            },
+        };
+
+        if let Some(err_msg) = webmcp_error_message(&payload) {
+            return Ok(CallToolResponse::from(CallToolResult::error(vec![
+                ContentBlock::text(err_msg),
+            ])));
+        }
+        let output = payload.get("output");
+        let text = match output {
+            Some(Value::String(s)) => s.clone(),
+            Some(other) => serde_json::to_string(other).unwrap_or_else(|_| other.to_string()),
+            None => String::new(),
+        };
+        let mut res = CallToolResult::success(vec![ContentBlock::text(text)]);
+        if let Some(val @ Value::Object(_)) = output {
+            res.structured_content = Some(val.clone());
+        }
+        Ok(CallToolResponse::from(res))
+    }
+}
+
+async fn webmcp_health(State(state): State<WebMcpState>) -> Response {
+    if !state.conn.is_alive() {
+        state.tracker.cancel.cancel();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "kind": "webmcp",
+                "error": "upstream CDP WebSocket closed",
+            })),
+        )
+            .into_response();
+    }
+    let tool_count = state.active_tools().await.len();
+    Json(json!({
+        "ok": true,
+        "kind": "webmcp",
+        "target": state.endpoint.target,
+        "url": state.endpoint.url,
+        "mcp_url": format!("{}/mcp", state.endpoint.url),
+        "usage_kdl_url": format!("{}/usage.kdl", state.endpoint.url),
+        "tool_count": tool_count,
+        "pid": state.endpoint.pid,
+        "idle_ms": state.tracker.idle_ms(),
+        "idle_timeout_ms": state.endpoint.idle_timeout_ms,
+    }))
+    .into_response()
+}
+
+async fn webmcp_usage_kdl(State(state): State<WebMcpState>) -> Response {
+    state.tracker.touch();
+    let kdl = state.usage_kdl().await;
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        )],
+        kdl,
+    )
+        .into_response()
+}
+
+async fn webmcp_catalog(State(state): State<WebMcpState>) -> Response {
+    state.tracker.touch();
+    let cat = state.introspected().await;
+    Json(json!({
+        "tools": cat.tools,
+        "resources": cat.resources,
+        "prompts": cat.prompts,
+    }))
+    .into_response()
+}
+
+/// Start a WebMCP-over-CDP → MCP Streamable HTTP bridge bound to `config.listen`.
+pub async fn start_webmcp(
+    cdp_ws_url: String,
+    headers: BTreeMap<String, String>,
+    session_id: Option<String>,
+    renderer: KdlRenderer,
+    config: BridgeConfig,
+) -> Result<RunningBridge, Error> {
+    let pool = RpcPool::new();
+    let cdp_target = RpcTarget::Ws {
+        url: cdp_ws_url.clone(),
+        headers,
+        // Chrome CDP strictly rejects `"jsonrpc": "2.0"` in outbound request frames.
+        omit_jsonrpc: true,
+    };
+    let conn = pool.connect(&cdp_target).await?;
+
+    let tools = Arc::new(RwLock::new(BTreeMap::<String, WebMcpEntry>::new()));
+    let tool_seq = Arc::new(AtomicU64::new(1));
+    let usage_kdl = Arc::new(RwLock::new(None::<String>));
+    let invocations = Arc::new(Mutex::new(InvocationBook::default()));
+
+    // Subscribe BEFORE enabling WebMCP so initial `WebMCP.toolsAdded` events are never missed.
+    let mut rx = conn.subscribe();
+    let cancel = CancellationToken::new();
+
+    {
+        let tools_bg = tools.clone();
+        let seq_bg = tool_seq.clone();
+        let kdl_bg = usage_kdl.clone();
+        let invocations_bg = invocations.clone();
+        let sid_filter = session_id.clone();
+        let ct = cancel.clone();
+        let conn_bg = conn.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = ct.cancelled() => break,
+                    ev = rx.recv() => {
+                        let Ok(event) = ev else {
+                            if !conn_bg.is_alive() {
+                                ct.cancel();
+                                break;
+                            }
+                            continue;
+                        };
+                        if let Some(ref wanted_sid) = sid_filter
+                            && event.session_id.as_deref() != Some(wanted_sid.as_str())
+                        {
+                            continue;
+                        }
+                        match event.method.as_str() {
+                            "WebMCP.toolsAdded" => {
+                                if let Some(arr) = event.params.get("tools").and_then(Value::as_array) {
+                                    let mut map = tools_bg.write().await;
+                                    for item in arr {
+                                        let seq = seq_bg.fetch_add(1, Ordering::Relaxed);
+                                        if let Some(entry) = cdp_tool_to_entry(item, seq) {
+                                            map.insert(entry.tool_id.clone(), entry);
+                                        }
+                                    }
+                                    *kdl_bg.write().await = None;
+                                }
+                            }
+                            "WebMCP.toolsRemoved" => {
+                                if let Some(arr) = event
+                                    .params
+                                    .get("tools")
+                                    .or_else(|| event.params.get("toolNames"))
+                                    .and_then(Value::as_array)
+                                {
+                                    let mut map = tools_bg.write().await;
+                                    for item in arr {
+                                        if let Some(tid) = item
+                                            .get("toolId")
+                                            .and_then(Value::as_str)
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            map.remove(tid);
+                                        } else if let Some(name) = item
+                                            .as_str()
+                                            .or_else(|| item.get("name").and_then(Value::as_str))
+                                        {
+                                            let frame = item.get("frameId").and_then(Value::as_str);
+                                            map.retain(|_, entry| {
+                                                let name_matches =
+                                                    entry.mcp_tool.name.as_ref() == name;
+                                                let frame_matches = frame
+                                                    .is_none_or(|f| entry.frame_id == f);
+                                                !(name_matches && frame_matches)
+                                            });
+                                        }
+                                    }
+                                    *kdl_bg.write().await = None;
+                                }
+                            }
+                            "WebMCP.toolResponded" => {
+                                if let Some(inv_id) = event
+                                    .params
+                                    .get("invocationId")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToOwned::to_owned)
+                                {
+                                    invocations_bg.lock().await.deliver(&inv_id, event.params);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // Enable the CDP WebMCP domain (ignore if an upstream test server doesn't return fields).
+    let _ = conn
+        .request("WebMCP.enable", json!({}), session_id.as_deref())
+        .await?;
+
+    let (listener, addr) = bind_listener(&config.listen).await?;
+    let tracker = ActivityTracker::new(config.idle_timeout, cancel.clone());
+    tracker.spawn_watchdog();
+    if config.handle_signals {
+        spawn_signal_handler(cancel.clone());
+    }
+
+    // Monitor upstream CDP socket health.
+    {
+        let c = conn.clone();
+        let ct = cancel.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(250));
+            loop {
+                tokio::select! {
+                    _ = ct.cancelled() => break,
+                    _ = interval.tick() => {
+                        if !c.is_alive() {
+                            ct.cancel();
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    let token = config.resolve_token();
+    let endpoint = BridgeEndpoint {
+        kind: "webmcp".to_string(),
+        url: format!("http://{addr}"),
+        target: format!("cdp:{cdp_ws_url}"),
+        pid: std::process::id(),
+        idle_timeout_ms: config.idle_timeout.map(|d| d.as_millis() as u64),
+        token: token.clone(),
+    };
+    if let Some(ref path) = config.endpoint_file {
+        write_endpoint_file(path, &endpoint)?;
+    }
+
+    let state = WebMcpState {
+        conn: conn.clone(),
+        session_id,
+        tools,
+        usage_kdl,
+        invocations,
+        renderer,
+        tracker,
+        endpoint: endpoint.clone(),
+    };
+
+    let mut http_cfg = StreamableHttpServerConfig::default();
+    http_cfg.legacy_session_mode = false;
+    http_cfg.json_response = true;
+    http_cfg.cancellation_token = cancel.child_token();
+    let proxy_state = state.clone();
+    let mcp_service = StreamableHttpService::new(
+        move || {
+            Ok(WebMcpProxyHandler {
+                state: proxy_state.clone(),
+            })
+        },
+        Arc::new(LocalSessionManager::default()),
+        http_cfg,
+    );
+
+    let guard = AuthGuard {
+        token: token.map(Arc::new),
+    };
+    let app = Router::new()
+        .route("/health", get(webmcp_health))
+        .route("/usage.kdl", get(webmcp_usage_kdl))
+        .route("/catalog", get(webmcp_catalog))
+        .nest_service("/mcp", mcp_service)
+        .with_state(state)
+        .layer(middleware::from_fn_with_state(guard, guard_middleware));
+
+    let endpoint_file = config.endpoint_file.clone();
+    let shutdown_cancel = cancel.clone();
+    let join = tokio::spawn(async move {
+        let server = axum::serve(listener, app)
+            .with_graceful_shutdown(async move { shutdown_cancel.cancelled().await });
+        let res = server.await.map_err(Error::Io);
+        conn.close().await;
+        if let Some(path) = endpoint_file {
+            let _ = std::fs::remove_file(path);
+        }
+        res
+    });
+
+    Ok(RunningBridge {
+        endpoint,
+        addr,
+        cancel,
+        join,
+    })
+}
+
+// ============================================================================
+// JSON-RPC / ACP / CDP Bridge:
+//   POST /rpc, POST /rpc/stream, GET /rpc/events, POST /rpc/wait-event, GET /health
+// ============================================================================
+
+#[derive(Clone)]
+struct RpcBridgeState {
+    pool: RpcPool,
+    target: RpcTarget,
+    tracker: ActivityTracker,
+    endpoint: BridgeEndpoint,
+}
+
+#[derive(Debug, Deserialize)]
+struct EventsQuery {
+    #[serde(default)]
+    after: u64,
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(rename = "sessionId", default)]
+    session_id: Option<String>,
+    #[serde(default = "default_events_limit")]
+    limit: usize,
+}
+
+fn default_events_limit() -> usize {
+    200
+}
+
+#[derive(Debug, Deserialize)]
+struct WaitEventBody {
+    method: String,
+    #[serde(default)]
+    after: Option<u64>,
+    #[serde(rename = "sessionId", default)]
+    session_id: Option<String>,
+    #[serde(default = "default_wait_timeout_ms")]
+    timeout_ms: u64,
+}
+
+fn default_wait_timeout_ms() -> u64 {
+    30_000
+}
+
+async fn rpc_health(State(state): State<RpcBridgeState>) -> Response {
+    if !matches!(state.target, RpcTarget::Http { .. })
+        && !state.pool.is_connected_alive(&state.target).await
+    {
+        state.tracker.cancel.cancel();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "kind": "rpc",
+                "error": "upstream JSON-RPC connection closed",
+            })),
+        )
+            .into_response();
+    }
+    Json(json!({
+        "ok": true,
+        "kind": "rpc",
+        "target": state.endpoint.target,
+        "url": state.endpoint.url,
+        "rpc_url": format!("{}/rpc", state.endpoint.url),
+        "pid": state.endpoint.pid,
+        "idle_ms": state.tracker.idle_ms(),
+        "idle_timeout_ms": state.endpoint.idle_timeout_ms,
+    }))
+    .into_response()
+}
+
+async fn rpc_dispatch(State(state): State<RpcBridgeState>, Json(body): Json<Value>) -> Response {
+    state.tracker.touch();
+    let Some(method) = body.get("method").and_then(Value::as_str) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": body.get("id").cloned().unwrap_or(Value::Null),
+                "error": { "code": -32600, "message": "missing JSON-RPC `method`" }
+            })),
+        )
+            .into_response();
+    };
+    let params = body.get("params").cloned().unwrap_or(Value::Null);
+    let session_id = body.get("sessionId").and_then(Value::as_str);
+    let id = body.get("id").cloned();
+
+    match id {
+        None => match state
+            .pool
+            .notify_with_session(&state.target, method, params, session_id)
+            .await
+        {
+            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Err(err) => (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32000, "message": err.to_string() }
+                })),
+            )
+                .into_response(),
+        },
+        Some(req_id) => match state
+            .pool
+            .call_with_session(&state.target, method, params, session_id)
+            .await
+        {
+            Ok(result) => Json(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": result,
+            }))
+            .into_response(),
+            Err(Error::Rpc {
+                code,
+                message,
+                data,
+            }) => {
+                let mut err_obj = json!({ "code": code, "message": message });
+                if let Some(d) = data {
+                    err_obj["data"] = d;
+                }
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": err_obj,
+                }))
+                .into_response()
+            }
+            Err(err) => (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": { "code": -32000, "message": err.to_string() }
+                })),
+            )
+                .into_response(),
+        },
+    }
+}
+
+async fn rpc_stream(State(state): State<RpcBridgeState>, Json(body): Json<Value>) -> Response {
+    state.tracker.touch();
+    let Some(method) = body.get("method").and_then(Value::as_str) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": body.get("id").cloned().unwrap_or(Value::Null),
+                "error": { "code": -32600, "message": "missing JSON-RPC `method`" }
+            })),
+        )
+            .into_response();
+    };
+    let params = body.get("params").cloned().unwrap_or(Value::Null);
+    let session_id = body.get("sessionId").and_then(Value::as_str);
+    let req_id = body.get("id").cloned().unwrap_or(Value::Null);
+
+    match state
+        .pool
+        .call_streaming(&state.target, method, params, session_id)
+        .await
+    {
+        Ok(streamed) => Json(json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "events": streamed.events,
+            "result": streamed.result,
+        }))
+        .into_response(),
+        Err(Error::Rpc {
+            code,
+            message,
+            data,
+        }) => {
+            let mut err_obj = json!({ "code": code, "message": message });
+            if let Some(d) = data {
+                err_obj["data"] = d;
+            }
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": err_obj,
+            }))
+            .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": { "code": -32000, "message": err.to_string() }
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn rpc_events(State(state): State<RpcBridgeState>, Query(q): Query<EventsQuery>) -> Response {
+    state.tracker.touch();
+    match state
+        .pool
+        .events_since(
+            &state.target,
+            q.after,
+            q.method.as_deref(),
+            q.session_id.as_deref(),
+            q.limit,
+        )
+        .await
+    {
+        Ok(events) => Json(events).into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn rpc_wait_event(
+    State(state): State<RpcBridgeState>,
+    Json(req): Json<WaitEventBody>,
+) -> Response {
+    state.tracker.touch();
+    match state
+        .pool
+        .wait_event(
+            &state.target,
+            &req.method,
+            req.after,
+            req.session_id.as_deref(),
+            Duration::from_millis(req.timeout_ms),
+        )
+        .await
+    {
+        Ok(ev) => Json(ev).into_response(),
+        Err(Error::Io(io)) if io.kind() == std::io::ErrorKind::TimedOut => (
+            StatusCode::REQUEST_TIMEOUT,
+            Json(json!({ "error": io.to_string() })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// Start a JSON-RPC 2.0 HTTP bridge forwarding `POST /rpc`, `/rpc/stream`, `/rpc/events`, and `/rpc/wait-event` to a persistent stdio/WS target.
+pub async fn start_rpc(target: RpcTarget, config: BridgeConfig) -> Result<RunningBridge, Error> {
+    let pool = RpcPool::new();
+    // Connect eagerly for persistent transports so readiness guarantees a live upstream and
+    // server-pushed events begin buffering immediately.
+    if !matches!(target, RpcTarget::Http { .. }) {
+        let _ = pool.connect(&target).await?;
+    }
+
+    let (listener, addr) = bind_listener(&config.listen).await?;
+    let cancel = CancellationToken::new();
+    let tracker = ActivityTracker::new(config.idle_timeout, cancel.clone());
+    tracker.spawn_watchdog();
+    if config.handle_signals {
+        spawn_signal_handler(cancel.clone());
+    }
+
+    if !matches!(target, RpcTarget::Http { .. }) {
+        let p = pool.clone();
+        let t = target.clone();
+        let ct = cancel.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(250));
+            loop {
+                tokio::select! {
+                    _ = ct.cancelled() => break,
+                    _ = interval.tick() => {
+                        if !p.is_connected_alive(&t).await {
+                            ct.cancel();
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    let token = config.resolve_token();
+    let endpoint = BridgeEndpoint {
+        kind: "rpc".to_string(),
+        url: format!("http://{addr}"),
+        target: target.describe(),
+        pid: std::process::id(),
+        idle_timeout_ms: config.idle_timeout.map(|d| d.as_millis() as u64),
+        token: token.clone(),
+    };
+    if let Some(ref path) = config.endpoint_file {
+        write_endpoint_file(path, &endpoint)?;
+    }
+
+    let state = RpcBridgeState {
+        pool: pool.clone(),
+        target,
+        tracker,
+        endpoint: endpoint.clone(),
+    };
+    let guard = AuthGuard {
+        token: token.map(Arc::new),
+    };
+    let app = Router::new()
+        .route("/health", get(rpc_health))
+        .route("/rpc", post(rpc_dispatch))
+        .route("/rpc/stream", post(rpc_stream))
+        .route("/rpc/events", get(rpc_events))
+        .route("/rpc/wait-event", post(rpc_wait_event))
+        .with_state(state)
+        .layer(middleware::from_fn_with_state(guard, guard_middleware));
+
+    let endpoint_file = config.endpoint_file.clone();
+    let shutdown_cancel = cancel.clone();
+    let join = tokio::spawn(async move {
+        let server = axum::serve(listener, app)
+            .with_graceful_shutdown(async move { shutdown_cancel.cancelled().await });
+        let res = server.await.map_err(Error::Io);
+        let _ = pool.close(None).await;
+        if let Some(path) = endpoint_file {
+            let _ = std::fs::remove_file(path);
+        }
+        res
+    });
+
+    Ok(RunningBridge {
+        endpoint,
+        addr,
+        cancel,
+        join,
+    })
+}
+
+// ============================================================================
+// WebSocket Bridge: POST /ws/send + POST /ws/recv + GET /health
+// ============================================================================
+
+#[derive(Clone)]
+struct WsBridgeState {
+    pool: WsPool,
+    key: WsKey,
+    alive: Arc<AtomicBool>,
+    tracker: ActivityTracker,
+    endpoint: BridgeEndpoint,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WsSendRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary_base64: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WsRecvRequest {
+    #[serde(default = "default_recv_count")]
+    pub count: usize,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+fn default_recv_count() -> usize {
+    1
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum WsBridgeFrame {
+    Text { data: String },
+    Binary { data_base64: String },
+    Closed,
+}
+
+async fn ws_health(State(state): State<WsBridgeState>) -> Response {
+    if !state.alive.load(Ordering::SeqCst) {
+        state.tracker.cancel.cancel();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "kind": "ws",
+                "error": "upstream WebSocket closed",
+            })),
+        )
+            .into_response();
+    }
+    Json(json!({
+        "ok": true,
+        "kind": "ws",
+        "target": state.endpoint.target,
+        "url": state.endpoint.url,
+        "pid": state.endpoint.pid,
+        "idle_ms": state.tracker.idle_ms(),
+        "idle_timeout_ms": state.endpoint.idle_timeout_ms,
+    }))
+    .into_response()
+}
+
+async fn ws_send(State(state): State<WsBridgeState>, Json(req): Json<WsSendRequest>) -> Response {
+    state.tracker.touch();
+    let res = if let Some(text) = req.text {
+        state.pool.send_text(&state.key, text).await
+    } else if let Some(b64) = req.binary_base64 {
+        match base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
+            Ok(bytes) => state.pool.send_binary(&state.key, bytes).await,
+            Err(e) => Err(Error::Invalid(format!("invalid binary_base64: {e}"))),
+        }
+    } else {
+        Err(Error::Invalid(
+            "expected `text` or `binary_base64` in /ws/send body".into(),
+        ))
+    };
+    match res {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(err) => {
+            state.alive.store(false, Ordering::SeqCst);
+            state.tracker.cancel.cancel();
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn ws_recv(State(state): State<WsBridgeState>, Json(req): Json<WsRecvRequest>) -> Response {
+    state.tracker.touch();
+    match state
+        .pool
+        .recv(&state.key, req.count.max(1), req.timeout_ms)
+        .await
+    {
+        Ok(frames) => {
+            if frames.iter().any(|f| matches!(f, WsFrame::Closed)) {
+                state.alive.store(false, Ordering::SeqCst);
+                state.tracker.cancel.cancel();
+            }
+            let encoded: Vec<WsBridgeFrame> = frames
+                .into_iter()
+                .map(|f| match f {
+                    WsFrame::Text(data) => WsBridgeFrame::Text { data },
+                    WsFrame::Binary(bytes) => WsBridgeFrame::Binary {
+                        data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+                    },
+                    WsFrame::Closed => WsBridgeFrame::Closed,
+                })
+                .collect();
+            Json(encoded).into_response()
+        }
+        Err(err) => {
+            state.alive.store(false, Ordering::SeqCst);
+            state.tracker.cancel.cancel();
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Start a WebSocket HTTP bridge keeping one persistent upstream WebSocket open.
+pub async fn start_ws(key: WsKey, config: BridgeConfig) -> Result<RunningBridge, Error> {
+    let pool = WsPool::new();
+    pool.connect(&key).await?;
+
+    let (listener, addr) = bind_listener(&config.listen).await?;
+    let cancel = CancellationToken::new();
+    let tracker = ActivityTracker::new(config.idle_timeout, cancel.clone());
+    tracker.spawn_watchdog();
+    if config.handle_signals {
+        spawn_signal_handler(cancel.clone());
+    }
+
+    let token = config.resolve_token();
+    let endpoint = BridgeEndpoint {
+        kind: "ws".to_string(),
+        url: format!("http://{addr}"),
+        target: key.url.clone(),
+        pid: std::process::id(),
+        idle_timeout_ms: config.idle_timeout.map(|d| d.as_millis() as u64),
+        token: token.clone(),
+    };
+    if let Some(ref path) = config.endpoint_file {
+        write_endpoint_file(path, &endpoint)?;
+    }
+
+    let state = WsBridgeState {
+        pool: pool.clone(),
+        key,
+        alive: Arc::new(AtomicBool::new(true)),
+        tracker,
+        endpoint: endpoint.clone(),
+    };
+    let guard = AuthGuard {
+        token: token.map(Arc::new),
+    };
+    let app = Router::new()
+        .route("/health", get(ws_health))
+        .route("/ws/send", post(ws_send))
+        .route("/ws/recv", post(ws_recv))
+        .with_state(state)
+        .layer(middleware::from_fn_with_state(guard, guard_middleware));
+
+    let endpoint_file = config.endpoint_file.clone();
+    let shutdown_cancel = cancel.clone();
+    let join = tokio::spawn(async move {
+        let server = axum::serve(listener, app)
+            .with_graceful_shutdown(async move { shutdown_cancel.cancelled().await });
+        let res = server.await.map_err(Error::Io);
+        let _ = pool.close(None).await;
+        if let Some(path) = endpoint_file {
+            let _ = std::fs::remove_file(path);
+        }
+        res
+    });
+
+    Ok(RunningBridge {
+        endpoint,
+        addr,
+        cancel,
+        join,
+    })
+}
+
+// ============================================================================
+// Client helpers for talking to a bridge (with optional Bearer auth)
+// ============================================================================
+
+fn with_bearer(req: reqwest::RequestBuilder, token: Option<&str>) -> reqwest::RequestBuilder {
+    match token {
+        Some(t) if !t.is_empty() => req.bearer_auth(t),
+        _ => req,
+    }
+}
+
+/// Send a text frame through a running WebSocket bridge (`POST <url>/ws/send`).
+pub async fn ws_bridge_send_text(
+    bridge_url: &str,
+    token: Option<&str>,
+    text: String,
+) -> Result<(), Error> {
+    ws_bridge_send(
+        bridge_url,
+        token,
+        WsSendRequest {
+            text: Some(text),
+            binary_base64: None,
+        },
+    )
+    .await
+}
+
+/// Send a binary frame through a running WebSocket bridge (`POST <url>/ws/send`).
+pub async fn ws_bridge_send_binary(
+    bridge_url: &str,
+    token: Option<&str>,
+    bytes: Vec<u8>,
+) -> Result<(), Error> {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    ws_bridge_send(
+        bridge_url,
+        token,
+        WsSendRequest {
+            text: None,
+            binary_base64: Some(encoded),
+        },
+    )
+    .await
+}
+
+async fn ws_bridge_send(
+    bridge_url: &str,
+    token: Option<&str>,
+    req: WsSendRequest,
+) -> Result<(), Error> {
+    let client = reqwest::Client::new();
+    let resp = with_bearer(
+        client
+            .post(format!("{}/ws/send", bridge_url.trim_end_matches('/')))
+            .json(&req),
+        token,
+    )
+    .send()
+    .await
+    .map_err(|e| Error::Ws(format!("bridge /ws/send failed: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(Error::Ws(format!("bridge /ws/send HTTP {status}: {body}")));
+    }
+    Ok(())
+}
+
+/// Receive frames through a running WebSocket bridge (`POST <url>/ws/recv`).
+pub async fn ws_bridge_recv(
+    bridge_url: &str,
+    token: Option<&str>,
+    count: usize,
+    timeout_ms: Option<u64>,
+) -> Result<Vec<WsFrame>, Error> {
+    let client = reqwest::Client::new();
+    let resp = with_bearer(
+        client
+            .post(format!("{}/ws/recv", bridge_url.trim_end_matches('/')))
+            .json(&WsRecvRequest { count, timeout_ms }),
+        token,
+    )
+    .send()
+    .await
+    .map_err(|e| Error::Ws(format!("bridge /ws/recv failed: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(Error::Ws(format!("bridge /ws/recv HTTP {status}: {body}")));
+    }
+    let frames: Vec<WsBridgeFrame> = resp
+        .json()
+        .await
+        .map_err(|e| Error::Ws(format!("invalid /ws/recv JSON: {e}")))?;
+    let mut out = Vec::with_capacity(frames.len());
+    for frame in frames {
+        match frame {
+            WsBridgeFrame::Text { data } => out.push(WsFrame::Text(data)),
+            WsBridgeFrame::Binary { data_base64 } => {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(data_base64.as_bytes())
+                    .map_err(|e| Error::Ws(format!("invalid frame base64: {e}")))?;
+                out.push(WsFrame::Binary(bytes));
+            }
+            WsBridgeFrame::Closed => out.push(WsFrame::Closed),
+        }
+    }
+    Ok(out)
+}
+
+/// Fetch cached self-contained Usage KDL from a running MCP/WebMCP bridge (`GET <url>/usage.kdl`).
+pub async fn fetch_usage_kdl(bridge_url: &str, token: Option<&str>) -> Result<String, Error> {
+    let client = reqwest::Client::new();
+    let resp = with_bearer(
+        client.get(format!("{}/usage.kdl", bridge_url.trim_end_matches('/'))),
+        token,
+    )
+    .send()
+    .await
+    .map_err(|e| Error::Http(format!("bridge /usage.kdl failed: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(Error::Http(format!(
+            "bridge /usage.kdl HTTP {status}: {body}"
+        )));
+    }
+    resp.text()
+        .await
+        .map_err(|e| Error::Http(format!("read /usage.kdl body: {e}")))
+}
+
+/// Build an `Authorization: Bearer <token>` header map for talking to an authenticated bridge.
+pub fn bearer_headers(token: Option<&str>) -> BTreeMap<String, String> {
+    let mut headers = BTreeMap::new();
+    if let Some(t) = token
+        && !t.is_empty()
+    {
+        headers.insert("Authorization".to_string(), format!("Bearer {t}"));
+    }
+    headers
+}
+
+/// Parse a human-readable idle duration (`10m`, `30s`, `0s` / `none` / `off` for disabled).
+pub fn parse_idle_duration(raw: &str) -> Result<Option<Duration>, Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed == "0"
+    {
+        return Ok(None);
+    }
+    let dur = humantime::parse_duration(trimmed)
+        .map_err(|e| Error::Invalid(format!("invalid idle duration `{trimmed}`: {e}")))?;
+    if dur.is_zero() {
+        Ok(None)
+    } else {
+        Ok(Some(dur))
+    }
+}

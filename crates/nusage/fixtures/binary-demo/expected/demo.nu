@@ -13,7 +13,11 @@ def "nus word" []: any -> string {
 # preceded by the clause-scoped flags, then the other flags. A flag goes by its value: a
 # switch once when on, a count that many times, a list once per item with its value, any
 # other value once with its value; null and false add nothing.
-def "nus argv" [positionals: list<any>, flags: record, scoped: record = {}]: nothing -> list<string> {
+def "nus argv" [
+    positionals: list<any>, flags: record, scoped: record = {}
+    --forward: list<any>  # The remaining words belong to the invoked command.
+    --separate            # Its first argument requires a literal --.
+]: nothing -> list<string> {
     let scoped = $scoped | nus flag-words
     let words = $positionals | compact | each { nus word }
     let instances = if ($words | is-empty) {
@@ -21,7 +25,10 @@ def "nus argv" [positionals: list<any>, flags: record, scoped: record = {}]: not
     } else {
         $words | each {|word| $scoped ++ [$word] } | flatten
     }
-    $instances ++ ($flags | nus flag-words)
+    let argv = $instances ++ ($flags | nus flag-words)
+    if $forward == null { return $argv }
+    let tail = $forward | compact | each { nus word }
+    if $separate and ($tail | is-not-empty) { $argv ++ [--] ++ $tail } else { $argv ++ $tail }
 }
 
 def "nus flag-words" []: record -> list<string> {
@@ -29,26 +36,146 @@ def "nus flag-words" []: record -> list<string> {
         match ($flag.value | describe --detailed | get type) {
             bool => (if $flag.value { [$flag.name] } else { [] })
             int => (0..<$flag.value | each { $flag.name })
-            list => ($flag.value | each {|value| [$flag.name ($value | nus word)] } | flatten)
             nothing => []
-            _ => [$flag.name ($flag.value | nus word)]
+            _ => {
+                let attached = $flag.name | str ends-with '='
+                [$flag.value] | flatten | each {|value|
+                    let word = $value | nus word
+                    if $attached { [($flag.name + $word)] } else { [$flag.name $word] }
+                } | flatten
+            }
         }
     } | flatten
 }
 
-# Completions from usage's own completer, against the spec this module was generated
-# from, with the words typed so far. Nothing when the `usage` CLI is not installed.
-def "nus complete" [place: record] {
-    const spec = (path self | path dirname | path join "../demo.usage.kdl")
-    if (which usage | is-empty) {
-        return []
-    }
+# Usage reads either a file by the module or the inline spec on stdin with -f -.
+def "nus candidates" [
+    place: record, buffer: string, bin: string, file: string, spec?: string
+] {
+    if (which usage | is-empty) { return [] }
     let name = $place.command | first
-    let command = if $name == "main" { [demo] } else { $name | split row " " }
-    let words = $place.command | skip 1
-    (^usage complete-word -f $spec --shell nu -- ...$command ...$words | complete).stdout
+    let command = if $name == "main" { [$bin] } else { $name | split row " " }
+
+    # Nu gives us source tokens. Split --config="two words" only for flags the
+    # parser recognized, and decode literal strings without evaluating expressions.
+    let flags = ast -f $buffer | where shape == shape_flag | get content
+    let words = $place.command | skip 1 | each {|word|
+        let pair = $word | split row -n 2 '='
+        if $pair.0 in $flags { $pair } else { [$word] }
+    } | flatten | each {|word|
+        if $word =~ "^['\"]" {
+            try { $word | from nuon } catch { $word }
+        } else if $word =~ '^`.*`$' {
+            $word | str trim --char '`'
+        } else { $word }
+    }
+
+    # Expand completed Nu list flags (`-F [a b]` -> `-F a -F b`) before passing
+    # words to Usage, keeping the word under the cursor intact.
+    let head = $words | drop
+    mut prior = []
+    mut idx = 0
+    while $idx < ($head | length) {
+        let word = $head | get $idx
+        let next = $head | get -o ($idx + 1)
+        let items = if ($word in $flags) and ($next != null) and ($next =~ '^\[.*\]$') {
+            try { $next | from nuon } catch { null }
+        }
+        if ($items != null) and (($items | describe --detailed | get type) == list) {
+            $prior = ($prior | append ($items | each {|v| [$word ($v | into string)] } | flatten))
+            $idx += 2
+        } else {
+            $prior = ($prior | append $word)
+            $idx += 1
+        }
+    }
+    let words = $prior | append ($words | last)
+
+    # A list flag is one token in Nu. Complete only the element under the
+    # cursor, keeping earlier elements and their separators in place.
+    let list = ($place.shape | str starts-with "list<") and ($words | last | str starts-with "[")
+    let prefix = if $list {
+        let part = ast -f ($words | last) | last
+        if $part.shape == "shape_list" { "" } else { $part.content }
+    }
+    let argv = if $list { $words | drop | append $prefix } else { $words }
+    let matches = ($spec | ^usage complete-word -f $file --shell nu -- ...$command ...$argv | complete).stdout
     | lines
-    | each {|line| $line | split column "	" value description | into record }
+    | each {|line| $line | split column (char tab) value description | into record }
+    if not $list { return $matches }
+
+    let span = {start: ($place.cursor - ($prefix | str length --utf-8-bytes)), end: $place.cursor}
+    {completions: ($matches | each {|m| $m | insert span $span }), options: {filter: false}}
+}
+
+def "nus complete" [place: record, buffer: string] {
+    const spec = "name demo
+bin demo
+about \"A demo CLI\"
+flag \"-v --verbose\" help=\"Say more\" global=#true count=#true
+complete plugin run=#\"\"\"
+echo \"plugin-1
+plugin-2
+plugin-3\"
+\"\"\"#
+cmd install help=\"Install a plugin\" {
+    flag \"-g --global\" help=\"Install for every project\"
+    flag \"-d --dir\" help=\"Install into this directory\" {
+        arg <dir>
+    }
+    flag --env help=\"Environment to install into\" {
+        alias \"--env_\" hide=#true
+        arg <env>
+    }
+    arg <plugin> help=\"Plugin to install\"
+    arg \"[version]\" help=\"Version to install\" required=#false default=latest
+}
+cmd run help=\"Run a task\" {
+    flag \"-e --set\" help=\"Variable to set, repeatable\" var=#true {
+        arg <var>
+    }
+    arg <task> help=\"Task to run\" double_dash=automatic
+    arg \"[args]…\" help=\"Arguments for the task\" required=#false var=#true
+    complete task run=#\"\"\"
+echo \"build:Build it
+test:Test it\"
+\"\"\"# descriptions=#true
+}
+cmd dispatch help=\"Run a command found in the current project\" {
+    mount run=\"echo 'cmd build { arg <target> { choices dev prod } }'\"
+}
+cmd reload help=\"Replace a session's command\" {
+    arg \"[session]\" required=#false
+    arg \"[-- command]…\" required=#false var=#true
+}
+cmd status help=\"Show status\" {
+    flag --format help=\"Output format\" {
+        arg <format> {
+            choices {
+                choice human help=\"A readable report\"
+                choice json help=\"One report object\"
+            }
+        }
+    }
+    output human help=\"A readable report\" default=#true
+    output json framing=json help=\"One report object\"
+    select \"--format\"
+}
+cmd events help=\"Stream events\" {
+    flag --json help=\"One JSON object per line\"
+    output text default=#true
+    output jsonl framing=jsonl select=--json
+}
+cmd tag help=\"Tag items\" {
+    clause items {
+        flag \"-l --label\" help=\"Label for the item that follows\" {
+            arg <label>
+        }
+        arg <item> help=\"Item to tag\"
+    }
+}
+"
+    nus candidates $place $buffer demo "-" $spec
 }
 
 # A demo CLI
@@ -64,7 +191,7 @@ export def main [
 @usage 'arg "<plugin>" help="Plugin to install"'
 @usage 'arg "[version]" help="Version to install" default="latest"'
 @usage 'flag "-g --global" help="Install for every project"'
-@usage 'flag "-d --dir <dir>" help="Install into this directory"'
+@usage 'flag "-d --dir <dir>" require_equals=#true help="Install into this directory"'
 @usage 'flag "--env <env>" help="Environment to install into"'
 export def "demo install" [
     plugin: string@"nus complete",  # Plugin to install
@@ -77,13 +204,13 @@ export def "demo install" [
     ^demo install ...(nus argv [$plugin $version] {
         --verbose: $verbose
         --global: $global
-        --dir: $dir
+        "--dir=": $dir
         --env: $env_
     })
 }
 
 # Run a task
-@usage 'arg "<task>" help="Task to run"'
+@usage 'arg "<task>" double_dash=automatic help="Task to run"'
 @usage 'arg "[args]..." help="Arguments for the task"'
 @usage 'flag "-e --set <var>" help="Variable to set, repeatable" var=#true'
 @usage 'complete "task" descriptions=#true run="echo \"build:Build it\ntest:Test it\""'
@@ -93,7 +220,27 @@ export def "demo run" [
     --verbose (-v): int,          # Say more
     --set (-e): list<string>,     # Variable to set, repeatable
 ]: nothing -> string {
-    ^demo run ...(nus argv [$task ...$args] {--verbose: $verbose, --set: $set})
+    ^demo run ...(nus argv [] {--verbose: $verbose, --set: $set} --forward [$task ...$args])
+}
+
+# Run a command found in the current project
+@usage r#'mount run="echo 'cmd build { arg <target> { choices dev prod } }'"'#
+export def "demo dispatch" [
+    ...args: string@"nus complete",
+    --verbose (-v): int,             # Say more
+]: nothing -> string {
+    ^demo dispatch ...(nus argv [] {--verbose: $verbose} --forward [...$args])
+}
+
+# Replace a session's command
+@usage 'arg "[session]"'
+@usage 'arg "[command]..." double_dash=required'
+export def "demo reload" [
+    session?: string,
+    ...command: string,
+    --verbose (-v): int,  # Say more
+]: nothing -> string {
+    ^demo reload ...(nus argv [$session] {--verbose: $verbose} --forward [...$command] --separate)
 }
 
 # Show status

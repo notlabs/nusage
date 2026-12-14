@@ -121,18 +121,7 @@ pub fn read_http(file: &Path) -> Result<Http, Diagnostic> {
                     Some(first_arg(node).ok_or_else(|| at("`base` names no URL".to_string()))?);
             }
             "auth" => {
-                let kind = first_arg(node).ok_or_else(|| at("`auth` names no kind".into()))?;
-                let name = || {
-                    prop(node, "name")
-                        .ok_or_else(|| at(format!("`auth \"{kind}\"` names no `name=`")))
-                };
-                http.auths.push(match kind.as_str() {
-                    "bearer" => Auth::Bearer,
-                    "basic" => Auth::Basic,
-                    "header" => Auth::Header(name()?),
-                    "query" => Auth::Query(name()?),
-                    other => Auth::Other(other.to_string()),
-                });
+                http.auths.push(parse_auth(node, file, &line_of)?);
             }
             "cmd" => read_cmd(
                 node,
@@ -237,17 +226,63 @@ fn read_cmd(
     Ok(())
 }
 
-fn first_arg(node: &KdlNode) -> Option<String> {
+pub(crate) fn parse_auth(
+    node: &KdlNode,
+    file: &Path,
+    line_of: &dyn Fn(&KdlNode) -> usize,
+) -> Result<Auth, Diagnostic> {
+    let at = |what: String| Diagnostic::new(file, what).at_line(line_of(node));
+    let kind = first_arg(node).ok_or_else(|| at("`auth` names no kind".into()))?;
+    let name =
+        || prop(node, "name").ok_or_else(|| at(format!("`auth \"{kind}\"` names no `name=`")));
+    Ok(match kind.as_str() {
+        "bearer" => Auth::Bearer,
+        "basic" => Auth::Basic,
+        "header" => Auth::Header(name()?),
+        "query" => Auth::Query(name()?),
+        other => Auth::Other(other.to_string()),
+    })
+}
+
+pub(crate) fn first_arg(node: &KdlNode) -> Option<String> {
     node.entries()
         .iter()
         .find(|entry| entry.name().is_none())
         .and_then(|entry| entry.value().as_string().map(str::to_string))
 }
 
-fn prop(node: &KdlNode, name: &str) -> Option<String> {
+pub(crate) fn prop(node: &KdlNode, name: &str) -> Option<String> {
     node.get(name)
         .and_then(|value| value.as_string())
         .map(str::to_string)
+}
+
+pub(crate) fn bool_prop(node: &KdlNode, name: &str) -> bool {
+    node.entries().iter().any(|entry| {
+        entry.name().map(|n| n.value()) == Some(name) && entry.value().as_bool() == Some(true)
+    })
+}
+
+pub(crate) fn read_schema_file(
+    node: &KdlNode,
+    file: &Path,
+    path: &CommandPath,
+    line_of: &dyn Fn(&KdlNode) -> usize,
+) -> Result<Option<String>, Diagnostic> {
+    let Some(relative) = prop(node, "schema") else {
+        return Ok(None);
+    };
+    let schema_file = file
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(&relative);
+    fs::read_to_string(&schema_file).map(Some).map_err(|err| {
+        Diagnostic::new(
+            file,
+            format!("`{path}`: schema {}: {err}", schema_file.display()),
+        )
+        .at_line(line_of(node))
+    })
 }
 
 #[cfg(test)]

@@ -43,9 +43,14 @@ fn def(command: &Command, base: &Path) -> Result<Def, SyntaxError> {
         .map(|param| nu_params(param, Target::Script))
         .collect::<Result<Vec<_>, _>>()?
         .concat();
-    let io = match &command.output {
-        Some(output) => Some((Type::new("nothing")?, Type::new(output.as_str())?)),
-        None => None,
+    let io = match (command.input.as_ref(), command.result_type()) {
+        (Some(_), Some(output)) => Some((
+            Type::new(command.input_type().as_str())?,
+            Type::new(output.as_str())?,
+        )),
+        (Some(_), None) => Some((Type::new(command.input_type().as_str())?, Type::new("any")?)),
+        (None, Some(output)) => Some((Type::new("nothing")?, Type::new(output.as_str())?)),
+        (None, None) => None,
     };
     let body = calls::script_body(command, Paths::From(base), &Texts::new())
         .map_err(|err| SyntaxError(err.to_string()))?;

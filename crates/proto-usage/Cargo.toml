@@ -1,0 +1,29 @@
+[package]
+name = "proto-usage"
+description = "A Protobuf FileDescriptorSet or live gRPC reflection endpoint as a canonical usage spec, with the .grpc.kdl mapping beside it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "proto-usage"
+path = "src/main.rs"
+
+[dependencies]
+nusage-client.workspace = true
+prost = "0.14"
+prost-reflect = "0.16"
+prost-types = "0.14"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+usage-rs.workspace = true
+
+[dev-dependencies]
+usage.workspace = true
+
+[lints]
+workspace = true

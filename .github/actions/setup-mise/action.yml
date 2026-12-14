@@ -3,7 +3,7 @@ description: Link the local graph plugin before loading the project environment
 inputs:
   version:
     description: Mise version to install
-    default: 2026.11.4
+    default: 2026.12.6
 runs:
   using: composite
   steps:

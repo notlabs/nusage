@@ -291,6 +291,13 @@ pub enum Expr {
         then: Box<Expr>,
         otherwise: Box<Expr>,
     },
+    /// `match scrutinee { pat => { body }, ... }`
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<(String, Expr)>,
+    },
+    /// `{ stmt1; stmt2; ... }`: a multi-statement block expression.
+    Block(Vec<Stmt>),
     /// `{ body }`: a closure with no parameters, run on its input.
     Closure(Box<Expr>),
     /// `{|param| body }`: a closure with one parameter.
@@ -304,6 +311,7 @@ pub enum Infix {
     And,
     Or,
     Eq,
+    Ne,
     Add,
     Mul,
 }
@@ -314,6 +322,7 @@ impl Infix {
             Infix::And => "and",
             Infix::Or => "or",
             Infix::Eq => "==",
+            Infix::Ne => "!=",
             Infix::Add => "+",
             Infix::Mul => "*",
         }

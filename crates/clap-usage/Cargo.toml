@@ -9,10 +9,7 @@ repository = "https://github.com/notlabs/nusage"
 publish = false
 
 [dependencies]
-# The version nusage reads specs with, so that what is written here is what it reads.
-usage = { package = "usage-lib", version = "7.1.3", default-features = false, features = [
-  "clap",
-] }
+usage = { workspace = true, features = ["clap"] }
 # `string`: the version is the extractor's argument, not a `&'static str`.
 clap = { version = "4.6", default-features = false, features = [
   "std",
@@ -21,3 +18,6 @@ clap = { version = "4.6", default-features = false, features = [
 
 [lib]
 name = "clap_spec"
+
+[lints]
+workspace = true

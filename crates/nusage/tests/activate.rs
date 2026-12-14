@@ -307,12 +307,25 @@ esac
 
 #[test]
 fn only_nushell_is_activated() {
+    let advertised = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .arg("__usage_spec__")
+        .output()
+        .unwrap();
+    assert!(advertised.status.success());
+    let spec: usage::Spec = String::from_utf8(advertised.stdout)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let shell = &spec.cmd.subcommands["activate"].args[0];
+    assert_eq!(shell.choices.as_ref().unwrap().choices, ["nu"]);
+
     let output = Command::new(env!("CARGO_BIN_EXE_nus"))
         .args(["activate", "bash"])
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("the shells are `nu`"));
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("bash") && error.contains("nu"), "{error}");
 }
 
 #[test]

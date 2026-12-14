@@ -16,9 +16,11 @@ fn main() -> ExitCode {
             }
         };
     }
-    // `nus <script> [args...]`, the shebang form: the first argument names a file. The
-    // subcommands are words, never files.
+    // `nus <script> [args...]`, the shebang form: the first argument names a file.
+    // A JJ merge must never interpret a repository file named `merge-kdl`.
+    // A script of that name remains callable by path (`./merge-kdl`).
     if let Some(first) = argv.get(1)
+        && first != "merge-kdl"
         && std::path::Path::new(first).is_file()
     {
         return match nusage::interpret(std::path::Path::new(first), &argv[2..]) {

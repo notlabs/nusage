@@ -1,0 +1,6 @@
+{
+    cmd: [dispatch],
+    complete: {line: "demo dispatch build ", expect: [dev prod]},
+    invoke: "demo dispatch build prod -v 1",
+    argv: [dispatch, --verbose, build, prod],
+}

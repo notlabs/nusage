@@ -296,7 +296,17 @@ fn expr_tokens(expr: &Expr, statement_value: bool) -> Tokens {
             then,
             otherwise,
         } => quote! {
-            if $(expr_tokens(cond, false)) { $(expr_tokens(then, false)) } else { $(expr_tokens(otherwise, false)) }
+            if $(expr_tokens(cond, false)) { $(block_body_tokens(then)) } else { $(block_body_tokens(otherwise)) }
+        },
+        Expr::Match { scrutinee, arms } => quote! {
+            match $(expr_tokens(scrutinee, false)) {
+                $(for (pat, body) in arms join (,$['\r']) => $pat => { $(block_body_tokens(body)) })
+            }
+        },
+        Expr::Block(stmts) => quote! {
+            {
+                $(for stmt in stmts join ($['\r']) => $(stmt_tokens(stmt)))
+            }
         },
         Expr::Closure(body) => quote!({ $(expr_tokens(body, false)) }),
         Expr::ClosureWith { param, body } => {
@@ -306,6 +316,15 @@ fn expr_tokens(expr: &Expr, statement_value: bool) -> Tokens {
             Expr::Var(_) => quote!(...$(expr_tokens(inner, false))),
             _ => quote!(...($(expr_tokens(inner, false)))),
         },
+    }
+}
+
+fn block_body_tokens(expr: &Expr) -> Tokens {
+    match expr {
+        Expr::Block(stmts) => quote! {
+            $(for stmt in stmts join ($['\r']) => $(stmt_tokens(stmt)))
+        },
+        other => expr_tokens(other, false),
     }
 }
 

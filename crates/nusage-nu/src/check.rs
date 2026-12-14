@@ -124,8 +124,7 @@ fn with_module<T>(
     )))
 }
 
-/// Whether a script defines `def main` taking at least one positional argument (e.g. `def main [usage]`),
-/// so the script can be both imported as a Nushell module (`use`) and run via `run <script> $usage`.
+/// Whether a script defines `def main` taking at least one positional argument (e.g. `def main [usage]`), so the script can be both imported as a Nushell module (`use`) and run via `run <script> $usage`.
 pub fn main_takes_arg(source: &str) -> bool {
     let mut working_set = StateWorkingSet::new(&ENGINE);
     nu_parser::parse(&mut working_set, None, source.as_bytes(), false);
@@ -136,8 +135,7 @@ pub fn main_takes_arg(source: &str) -> bool {
     !sig.required_positional.is_empty() || !sig.optional_positional.is_empty()
 }
 
-/// Read the declared output type of an exported command (such as `export def parse [...]: nothing -> path`)
-/// from a Nushell module's source text, returning `None` if absent or `any`.
+/// Read the declared output type of an exported command (such as `export def parse [...]: nothing -> path`) from a Nushell module's source text, returning `None` if absent or `any`.
 pub fn exported_return_type(source: &str, name: &str) -> Option<String> {
     let mut working_set = StateWorkingSet::new(&ENGINE);
     nu_parser::parse(&mut working_set, None, source.as_bytes(), false);

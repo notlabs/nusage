@@ -23,6 +23,9 @@ env:
   MBX_DISABLE: "1"
   MISE_TASK_CACHE: "off"
   MISE_LOCKED: "true"
+  # Release assembly rewrites Cargo.toml before cargo update refreshes Cargo.lock; skip graph
+  # discovery hooks so cargo wrappers do not reject the transient lock mismatch.
+  NUSAGE_GRAPH_ACTIVE: "1"
 
 jobs:
   tag:

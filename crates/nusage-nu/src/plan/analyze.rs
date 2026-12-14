@@ -1,7 +1,7 @@
-//! Phase A — Static Effect, Authority, Gate, Mise Tool-Graph, and `@const` Purity Analyzer
-//! directly on `nu_protocol::ast`.
+//! Phase A — Static Effect, Authority, Gate, Mise Tool-Graph, and `@const` Purity Analyzer directly on `nu_protocol::ast`.
 
 use std::collections::{BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
 
 use nu_protocol::ast::{
     Argument, Block, Call, Expr, Expression, ExternalArgument, ListItem, PathMember, RecordItem,
@@ -12,13 +12,15 @@ use nusage_spec::EffectKind;
 use super::catalog::{EffectCatalog, classify_effects, lookup_builtin_effect};
 use super::{
     ConstFunction, EffectEntry, EnvRead, Gate, MiseTaskCall, ParsedProgram, PlanDiagnostic,
-    StaticAudit, ToolAudit,
+    RequirementEntry, StaticAudit, ToolAudit, build_engine, parse_program, push_requirement,
+    resolve_run_script,
 };
 
 #[derive(Default)]
 struct AuditState {
     must_effects: Vec<EffectEntry>,
     may_effects: Vec<EffectEntry>,
+    requirements: Vec<RequirementEntry>,
     gates: Vec<Gate>,
     declared_must: BTreeSet<String>,
     declared_may: BTreeSet<String>,
@@ -28,6 +30,8 @@ struct AuditState {
     env_reads: Vec<EnvRead>,
     mise_task_calls: Vec<MiseTaskCall>,
     diagnostics: Vec<PlanDiagnostic>,
+    unsupported_reasons: Vec<String>,
+    reads_top_level_in: bool,
 }
 
 impl AuditState {
@@ -39,6 +43,12 @@ impl AuditState {
             self.may_effects.push(entry);
         }
     }
+
+    fn push_unsupported(&mut self, reason: String) {
+        if !reason.is_empty() && !self.unsupported_reasons.contains(&reason) {
+            self.unsupported_reasons.push(reason);
+        }
+    }
 }
 
 struct AuditCtx<'a> {
@@ -46,20 +56,35 @@ struct AuditCtx<'a> {
     catalog: &'a EffectCatalog,
     declared_tools: &'a [String],
     workspace_root: &'a str,
+    nu_lib_dirs: &'a [PathBuf],
     visiting: HashSet<DeclId>,
+    visited_files: HashSet<PathBuf>,
+    at_entrypoint_pipeline_head: bool,
 }
 
 /// Run Phase A static audit on `prog`.
-/// Returns `(StaticAudit, set of statically-proven pure DeclIds, diagnostics)`.
+/// Returns `(StaticAudit, statically-proven pure DeclIds, diagnostics, unsupported_reasons, reads_top_level_in)`.
 pub(crate) fn analyze_static(
     prog: &ParsedProgram<'_>,
     catalog: &EffectCatalog,
     declared_tools: &[String],
     workspace_root: &str,
-) -> (StaticAudit, HashSet<DeclId>, Vec<PlanDiagnostic>) {
+    nu_lib_dirs: &[PathBuf],
+    _has_declared_input: bool,
+) -> (
+    StaticAudit,
+    HashSet<DeclId>,
+    Vec<PlanDiagnostic>,
+    Vec<String>,
+    bool,
+) {
     let mut diagnostics = Vec::new();
     let mut const_functions = Vec::new();
     let mut pure_decls = HashSet::new();
+    let mut initial_files = HashSet::new();
+    if let Some(f) = &prog.file {
+        initial_files.insert(std::path::absolute(f).unwrap_or_else(|_| f.clone()));
+    }
 
     // 1. Analyze every local `def` for purity & verify `@const` assertions.
     for &decl_id in &prog.local_decls {
@@ -79,12 +104,19 @@ pub(crate) fn analyze_static(
             catalog,
             declared_tools,
             workspace_root,
+            nu_lib_dirs,
             visiting: HashSet::from([decl_id]),
+            visited_files: initial_files.clone(),
+            at_entrypoint_pipeline_head: false,
         };
         walk_block(&mut ctx, bid, None, &mut fn_state);
 
         let mut violations = Vec::new();
-        for eff in fn_state.must_effects.iter().chain(fn_state.may_effects.iter()) {
+        for eff in fn_state
+            .must_effects
+            .iter()
+            .chain(fn_state.may_effects.iter())
+        {
             if eff.kind != EffectKind::Pure {
                 violations.push(format!(
                     "{} ({}) via `{}` at line {}",
@@ -139,15 +171,18 @@ pub(crate) fn analyze_static(
         catalog,
         declared_tools,
         workspace_root,
+        nu_lib_dirs,
         visiting: HashSet::new(),
+        visited_files: initial_files,
+        at_entrypoint_pipeline_head: false,
     };
     if let Some(main_id) = prog.entrypoint_decl {
         if let Some(bid) = prog.working_set.get_decl(main_id).block_id() {
             ctx.visiting.insert(main_id);
-            walk_block(&mut ctx, bid, None, &mut state);
+            walk_entrypoint_block(&mut ctx, bid, None, &mut state);
         }
     } else {
-        walk_block_ref(&mut ctx, &prog.root_block, None, &mut state, true);
+        walk_block_ref(&mut ctx, &prog.root_block, None, &mut state, true, true);
     }
 
     let all_effects: Vec<(EffectKind, &str)> = state
@@ -184,6 +219,7 @@ pub(crate) fn analyze_static(
         verdict: cls.verdict,
         must_effects: state.must_effects,
         may_effects: state.may_effects,
+        requirements: state.requirements,
         gates: state.gates,
         tools: ToolAudit {
             declared_must: state.declared_must.into_iter().collect(),
@@ -197,7 +233,30 @@ pub(crate) fn analyze_static(
         const_functions,
     };
 
-    (static_audit, pure_decls, diagnostics)
+    (
+        static_audit,
+        pure_decls,
+        diagnostics,
+        state.unsupported_reasons,
+        state.reads_top_level_in,
+    )
+}
+
+fn walk_entrypoint_block(
+    ctx: &mut AuditCtx<'_>,
+    bid: BlockId,
+    guard: Option<&str>,
+    state: &mut AuditState,
+) {
+    let block = ctx.prog.working_set.get_block(bid).clone();
+    if block.pipelines.len() == 1
+        && block.pipelines[0].elements.len() == 1
+        && let Expr::Closure(inner) = block.pipelines[0].elements[0].expr.expr
+    {
+        walk_entrypoint_block(ctx, inner, guard, state);
+        return;
+    }
+    walk_block_ref(ctx, &block, guard, state, false, true);
 }
 
 fn join_guard(outer: Option<&str>, inner: &str) -> String {
@@ -209,7 +268,7 @@ fn join_guard(outer: Option<&str>, inner: &str) -> String {
 
 fn walk_block(ctx: &mut AuditCtx<'_>, bid: BlockId, guard: Option<&str>, state: &mut AuditState) {
     let block = ctx.prog.working_set.get_block(bid).clone();
-    walk_block_ref(ctx, &block, guard, state, false);
+    walk_block_ref(ctx, &block, guard, state, false, false);
 }
 
 fn walk_block_ref(
@@ -218,24 +277,60 @@ fn walk_block_ref(
     guard: Option<&str>,
     state: &mut AuditState,
     skip_preamble: bool,
+    is_entrypoint: bool,
 ) {
     let preamble_end = ctx.prog.base_offset + ctx.prog.preamble_len;
+    let prev_head = ctx.at_entrypoint_pipeline_head;
     for pipeline in &block.pipelines {
-        for elem in &pipeline.elements {
-            if skip_preamble && elem.expr.span.start < preamble_end {
+        for (idx, elem) in pipeline.elements.iter().enumerate() {
+            if skip_preamble && elem.expr.span.end <= preamble_end {
                 continue;
             }
+            if skip_preamble
+                && elem.expr.span.start < preamble_end
+                && let Expr::Collect(_, inner) = &elem.expr.expr
+                && let Expr::Block(bid) = inner.expr
+            {
+                let inner_blk = ctx.prog.working_set.get_block(bid).clone();
+                walk_block_ref(ctx, &inner_blk, guard, state, true, is_entrypoint);
+                continue;
+            }
+            ctx.at_entrypoint_pipeline_head = is_entrypoint && idx == 0;
             walk_expr(ctx, &elem.expr, guard, state);
         }
     }
+    ctx.at_entrypoint_pipeline_head = prev_head;
 }
 
-fn walk_expr(ctx: &mut AuditCtx<'_>, expr: &Expression, guard: Option<&str>, state: &mut AuditState) {
+fn walk_expr(
+    ctx: &mut AuditCtx<'_>,
+    expr: &Expression,
+    guard: Option<&str>,
+    state: &mut AuditState,
+) {
     match &expr.expr {
         Expr::AttributeBlock(ab) => {
             walk_expr(ctx, &ab.item, guard, state);
         }
-        Expr::Block(bid) | Expr::Closure(bid) | Expr::Subexpression(bid) | Expr::RowCondition(bid) => {
+        Expr::Var(vid) => {
+            if ctx.at_entrypoint_pipeline_head
+                && (*vid == nu_protocol::IN_VARIABLE_ID || ctx.prog.span_text(expr.span) == "$in")
+            {
+                state.reads_top_level_in = true;
+            }
+        }
+        Expr::Block(bid) | Expr::Subexpression(bid) => {
+            let block = ctx.prog.working_set.get_block(*bid).clone();
+            walk_block_ref(
+                ctx,
+                &block,
+                guard,
+                state,
+                false,
+                ctx.at_entrypoint_pipeline_head,
+            );
+        }
+        Expr::Closure(bid) | Expr::RowCondition(bid) => {
             walk_block(ctx, *bid, guard, state);
         }
         Expr::Keyword(kw) => {
@@ -298,12 +393,23 @@ fn walk_expr(ctx: &mut AuditCtx<'_>, expr: &Expression, guard: Option<&str>, sta
                     PathMember::String { val, .. } => val.clone(),
                     PathMember::Int { val, .. } => val.to_string(),
                 };
+                let line = ctx.prog.line_of(expr.span);
                 state.env_reads.push(EnvRead {
-                    name: key,
+                    name: key.clone(),
                     conditional: guard.is_some(),
                     guard: guard.map(str::to_string),
-                    line: ctx.prog.line_of(expr.span),
+                    line,
                 });
+                push_requirement(
+                    &mut state.requirements,
+                    RequirementEntry {
+                        capability: format!("env:{key}"),
+                        env: Some(key),
+                        source: Some("env_read".into()),
+                        detail: None,
+                        line,
+                    },
+                );
             } else {
                 walk_expr(ctx, &fcp.head, guard, state);
             }
@@ -330,7 +436,9 @@ fn walk_expr(ctx: &mut AuditCtx<'_>, expr: &Expression, guard: Option<&str>, sta
 
 fn is_env_var(ctx: &AuditCtx<'_>, expr: &Expression) -> bool {
     match &expr.expr {
-        Expr::Var(vid) => *vid == nu_protocol::ENV_VARIABLE_ID || ctx.prog.span_text(expr.span) == "$env",
+        Expr::Var(vid) => {
+            *vid == nu_protocol::ENV_VARIABLE_ID || ctx.prog.span_text(expr.span) == "$env"
+        }
         _ => false,
     }
 }
@@ -438,7 +546,10 @@ fn record_cli_invocation(
 
     // Validate binary against workspace `mise` tool graph.
     let declared = ctx.declared_tools.iter().any(|t| t == bin)
-        || matches!(bin, "sh" | "env" | "mktemp" | "cp" | "rm" | "mkdir" | "cat" | "true" | "false");
+        || matches!(
+            bin,
+            "sh" | "env" | "mktemp" | "cp" | "rm" | "mkdir" | "cat" | "true" | "false"
+        );
     if declared {
         if guard.is_none() {
             state.declared_must.insert(bin.to_string());
@@ -456,9 +567,20 @@ fn record_cli_invocation(
     }
 
     let resolved = ctx.catalog.resolve(bin, arg_strings);
-    let command_label = resolved
-        .matched_key
-        .unwrap_or_else(|| bin.to_string());
+    let command_label = resolved.matched_key.unwrap_or_else(|| bin.to_string());
+
+    for req in ctx.catalog.resolve_requirements(bin, arg_strings) {
+        push_requirement(
+            &mut state.requirements,
+            RequirementEntry {
+                capability: req.capability,
+                env: req.env,
+                source: Some(format!("command:{command_label}")),
+                detail: req.help,
+                line,
+            },
+        );
+    }
 
     state.push_effect(
         EffectEntry {
@@ -514,7 +636,7 @@ fn walk_call(
             return;
         }
         "if" => {
-            let cond = call.positional_iter().nth(0);
+            let cond = call.positional_iter().next();
             let cond_src = cond
                 .map(|c| ctx.prog.span_text(c.span))
                 .unwrap_or_else(|| "cond".into());
@@ -537,7 +659,7 @@ fn walk_call(
             return;
         }
         "match" => {
-            let scrut = call.positional_iter().nth(0);
+            let scrut = call.positional_iter().next();
             let scrut_src = scrut
                 .map(|s| ctx.prog.span_text(s.span))
                 .unwrap_or_else(|| "value".into());
@@ -561,7 +683,7 @@ fn walk_call(
                 line,
             });
             let try_guard = join_guard(guard, "try");
-            if let Some(body) = call.positional_iter().nth(0) {
+            if let Some(body) = call.positional_iter().next() {
                 walk_expr(ctx, body, Some(&try_guard), state);
             }
             if let Some(catch_e) = call.positional_iter().nth(1) {
@@ -590,7 +712,7 @@ fn walk_call(
             return;
         }
         "while" => {
-            let cond = call.positional_iter().nth(0);
+            let cond = call.positional_iter().next();
             let cond_src = cond
                 .map(|c| ctx.prog.span_text(c.span))
                 .unwrap_or_else(|| "while".into());
@@ -615,7 +737,7 @@ fn walk_call(
                 line,
             });
             let loop_guard = join_guard(guard, "loop");
-            if let Some(body) = call.positional_iter().nth(0) {
+            if let Some(body) = call.positional_iter().next() {
                 walk_expr(ctx, body, Some(&loop_guard), state);
             }
             return;
@@ -655,7 +777,8 @@ fn walk_call(
             for arg in &call.arguments {
                 match arg {
                     Argument::Positional(e) | Argument::Unknown(e) => {
-                        arg_strings.push(static_literal_string(e).unwrap_or_else(|| "<unknown>".into()));
+                        arg_strings
+                            .push(static_literal_string(e).unwrap_or_else(|| "<unknown>".into()));
                     }
                     Argument::Named((long, short, val)) => {
                         let flag = if !long.item.is_empty() {
@@ -667,7 +790,9 @@ fn walk_call(
                         };
                         arg_strings.push(flag);
                         if let Some(v) = val {
-                            arg_strings.push(static_literal_string(v).unwrap_or_else(|| "<unknown>".into()));
+                            arg_strings.push(
+                                static_literal_string(v).unwrap_or_else(|| "<unknown>".into()),
+                            );
                         }
                     }
                     Argument::Spread(_) => arg_strings.push("<unknown>".into()),
@@ -687,9 +812,118 @@ fn walk_call(
         return;
     }
 
+    // Handle `run <script>` by transitively auditing the target script when resolvable.
+    if name == "run" {
+        if let Some(target_e) = call.positional_iter().next()
+            && let Some(raw_path) = static_literal_string(target_e)
+            && let Some(resolved_path) = resolve_run_script(
+                &raw_path,
+                ctx.prog.file.as_deref(),
+                ctx.workspace_root,
+                ctx.nu_lib_dirs,
+            )
+        {
+            if ctx.visited_files.insert(resolved_path.clone()) {
+                if let Ok(child_src) = std::fs::read_to_string(&resolved_path) {
+                    audit_run_child(ctx, &resolved_path, &child_src, line, guard, state);
+                } else {
+                    state.push_unsupported(format!(
+                        "cannot read `run {raw_path}` target `{}`",
+                        resolved_path.display()
+                    ));
+                    state.push_effect(
+                        EffectEntry {
+                            kind: EffectKind::Unknown,
+                            authority: "nu:run".into(),
+                            command: "run".into(),
+                            args_summary: Some(raw_path),
+                            escaped: false,
+                            guard: None,
+                            reads: Vec::new(),
+                            writes: Vec::new(),
+                            line,
+                        },
+                        guard,
+                    );
+                }
+            }
+            return;
+        }
+        let target_src = call
+            .positional_iter()
+            .next()
+            .map(|e| ctx.prog.span_text(e.span))
+            .unwrap_or_else(|| "<unknown>".into());
+        state.push_unsupported(format!(
+            "`run {target_src}` target could not be statically resolved for analysis"
+        ));
+        state.push_effect(
+            EffectEntry {
+                kind: EffectKind::Unknown,
+                authority: "nu:run".into(),
+                command: "run".into(),
+                args_summary: Some(target_src),
+                escaped: false,
+                guard: None,
+                reads: Vec::new(),
+                writes: Vec::new(),
+                line,
+            },
+            guard,
+        );
+        return;
+    }
+
+    // Handle `do <closure>` — literal closures were already walked via arguments; dynamic closure
+    // values cannot be bounded statically.
+    if name == "do" {
+        let is_literal_closure = call
+            .positional_iter()
+            .next()
+            .is_some_and(|e| matches!(e.expr, Expr::Closure(_) | Expr::Block(_)));
+        if !is_literal_closure {
+            let target_src = call
+                .positional_iter()
+                .next()
+                .map(|e| ctx.prog.span_text(e.span))
+                .unwrap_or_else(|| "<unknown>".into());
+            state.push_unsupported(format!(
+                "dynamic closure invocation `do {target_src}` cannot be statically bounded"
+            ));
+            state.push_effect(
+                EffectEntry {
+                    kind: EffectKind::Unknown,
+                    authority: "nu:dynamic".into(),
+                    command: "do".into(),
+                    args_summary: Some(target_src),
+                    escaped: false,
+                    guard: None,
+                    reads: Vec::new(),
+                    writes: Vec::new(),
+                    line,
+                },
+                guard,
+            );
+        }
+        return;
+    }
+
     // Otherwise Nushell builtin: look up static builtin effect table.
-    let concrete_path = call.positional_iter().nth(0).and_then(static_literal_string);
+    let concrete_path = if matches!(name.as_str(), "mv" | "cp") {
+        call.positional_iter()
+            .last()
+            .and_then(static_literal_string)
+    } else {
+        call.positional_iter()
+            .next()
+            .and_then(static_literal_string)
+    };
     let eff = lookup_builtin_effect(&name, concrete_path.as_deref(), ctx.workspace_root);
+    if eff.kind == EffectKind::Unknown && eff.authority == "nu:dynamic" {
+        state.push_unsupported(format!(
+            "dynamic Nushell construct `{name}` cannot be statically analyzed"
+        ));
+    }
     if eff.kind != EffectKind::Pure {
         state.push_effect(
             EffectEntry {
@@ -705,6 +939,72 @@ fn walk_call(
             },
             guard,
         );
+    }
+}
+
+fn audit_run_child(
+    ctx: &AuditCtx<'_>,
+    child_path: &Path,
+    child_src: &str,
+    call_line: usize,
+    guard: Option<&str>,
+    state: &mut AuditState,
+) {
+    let child_engine = build_engine(Some(child_path), ctx.nu_lib_dirs);
+    let child_prog = parse_program(&child_engine, child_src, Some(child_path));
+    let mut child_state = AuditState::default();
+    let mut child_ctx = AuditCtx {
+        prog: &child_prog,
+        catalog: ctx.catalog,
+        declared_tools: ctx.declared_tools,
+        workspace_root: ctx.workspace_root,
+        nu_lib_dirs: ctx.nu_lib_dirs,
+        visiting: HashSet::new(),
+        visited_files: ctx.visited_files.clone(),
+        at_entrypoint_pipeline_head: false,
+    };
+    if let Some(main_id) = child_prog.entrypoint_decl {
+        if let Some(bid) = child_prog.working_set.get_decl(main_id).block_id() {
+            child_ctx.visiting.insert(main_id);
+            walk_block(&mut child_ctx, bid, guard, &mut child_state);
+        }
+    } else {
+        walk_block_ref(
+            &mut child_ctx,
+            &child_prog.root_block,
+            guard,
+            &mut child_state,
+            true,
+            false,
+        );
+    }
+    for mut eff in child_state.must_effects {
+        eff.line = call_line;
+        state.push_effect(eff, guard);
+    }
+    for mut eff in child_state.may_effects {
+        eff.line = call_line;
+        state.may_effects.push(eff);
+    }
+    for mut req in child_state.requirements {
+        req.line = call_line;
+        push_requirement(&mut state.requirements, req);
+    }
+    for mut er in child_state.env_reads {
+        er.line = call_line;
+        state.env_reads.push(er);
+    }
+    for mut mt in child_state.mise_task_calls {
+        mt.line = call_line;
+        state.mise_task_calls.push(mt);
+    }
+    state.declared_must.extend(child_state.declared_must);
+    state.declared_may.extend(child_state.declared_may);
+    state.undeclared.extend(child_state.undeclared);
+    state.escaped.extend(child_state.escaped);
+    state.dynamic.extend(child_state.dynamic);
+    for r in child_state.unsupported_reasons {
+        state.push_unsupported(r);
     }
 }
 

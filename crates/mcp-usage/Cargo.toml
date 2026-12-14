@@ -1,0 +1,27 @@
+[package]
+name = "mcp-usage"
+description = "An MCP server (stdio, Streamable HTTP, or snapshot JSON) as a canonical usage spec, with the .mcp.kdl mapping beside it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "mcp-usage"
+path = "src/main.rs"
+
+[dependencies]
+nusage-client.workspace = true
+rmcp = { version = "3.13", default-features = false, features = ["client"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+usage-rs.workspace = true
+
+[dev-dependencies]
+usage.workspace = true
+
+[lints]
+workspace = true

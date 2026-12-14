@@ -9,8 +9,7 @@ use nusage_model::Framing;
 use nushell_schema::validate::Schema;
 use serde_json::Value;
 
-/// Load the JSON Schema text (and whether its framing is JSON lines) from either a `.schema.json`
-/// file or a `.nu` nusage script / `.usage.kdl` spec declaring an output `schema`.
+/// Load the JSON Schema text (and whether its framing is JSON lines) from either a `.schema.json` file or a `.nu` nusage script / `.usage.kdl` spec declaring an output `schema`.
 pub(crate) fn resolve_schema(path: &Path) -> Result<(String, bool), String> {
     let is_nu = path.extension().is_some_and(|e| e == "nu") || crate::calls::is_nusage_script(path);
     let is_kdl = path

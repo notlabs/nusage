@@ -4,12 +4,17 @@ use std::sync::LazyLock;
 use nu_protocol::engine::{EngineState, StateWorkingSet};
 use nu_protocol::{Span, Type};
 use nusage_spec::mise::{MiseWorkspace, ResolvedTask};
-use nusage_spec::{Assembled, CommandPath, Diagnostic, Header, HeaderNode, Source};
+use nusage_spec::{
+    Assembled, CommandPath, Diagnostic, ErrorChannel, ErrorMatcher, ErrorSpec, Header, HeaderNode,
+    InputSpec, Source,
+};
 use usage::{SpecArg, SpecCommand, SpecComplete, SpecFlag, SpecOutput};
 
 use crate::{
-    Body, Command, CommandTree, Completer, Conversion, Decoder, Execution, Framing, NuType, Param,
-    ParamKind, Request, Service, Structured, TaskType, Value, Wire,
+    Body, Command, CommandTree, Completer, Conversion, Decoder, Encoder, ErrorVariant, Execution,
+    Framing, GraphqlCall, GrpcCall, InputReplacement, McpCall, NuType, Param, ParamKind,
+    ProtocolService, Request, ResolvedBody, ResolvedParam, RpcCall, Service, Structured,
+    StructuredError, StructuredInput, TaskType, Value, Wire,
 };
 
 /// Header nodes that have a native place in the module and so do not become attributes.
@@ -38,6 +43,35 @@ pub fn model(assembled: &Assembled) -> Result<CommandTree, Diagnostic> {
     };
     let mut commands = Vec::new();
     ctx.visit(&assembled.spec.cmd, CommandPath::root(), &[], &mut commands)?;
+    let protocol = assembled.protocol.as_ref().map(|p| match p {
+        nusage_spec::protocol::Protocol::Http(_) => unreachable!("HTTP stored in assembled.http"),
+        nusage_spec::protocol::Protocol::Graphql(g) => ProtocolService::Graphql {
+            endpoint: g.endpoint.clone(),
+            auths: g.auths.clone(),
+        },
+        nusage_spec::protocol::Protocol::Rpc(r) => ProtocolService::Rpc {
+            transport: r.transport,
+            endpoint: r.endpoint.clone(),
+            command: r.command.clone(),
+            args: r.args.clone(),
+            framing: r.framing,
+            omit_jsonrpc: r.omit_jsonrpc,
+            auths: r.auths.clone(),
+        },
+        nusage_spec::protocol::Protocol::Mcp(m) => ProtocolService::Mcp {
+            transport: m.transport,
+            endpoint: m.endpoint.clone(),
+            command: m.command.clone(),
+            args: m.args.clone(),
+            auths: m.auths.clone(),
+        },
+        nusage_spec::protocol::Protocol::Grpc(g) => ProtocolService::Grpc {
+            endpoint: g.endpoint.clone(),
+            descriptor: g.descriptor.clone(),
+            reflection: g.reflection,
+            auths: g.auths.clone(),
+        },
+    });
     Ok(CommandTree {
         bin: assembled.spec.bin.clone(),
         commands,
@@ -45,6 +79,7 @@ pub fn model(assembled: &Assembled) -> Result<CommandTree, Diagnostic> {
             base: http.base.clone(),
             auths: http.auths.clone(),
         }),
+        protocol,
     })
 }
 
@@ -122,6 +157,23 @@ impl Context<'_> {
             )
             .map(|(arg, clause)| self.positional(arg, here, clause, clause && repeats))
             .collect::<Result<Vec<_>, _>>()?;
+
+        // A binary mount supplies its subcommands in the caller's directory. Keep
+        // their argv open and let Usage discover them at completion time.
+        if matches!(execution, Execution::External)
+            && !cmd.mounts.is_empty()
+            && cmd.args.is_empty()
+            && cmd.clause.is_none()
+        {
+            let args = SpecArg::builder()
+                .name("args")
+                .var(true)
+                .double_dash(usage::SpecDoubleDashChoices::Automatic)
+                .build();
+            let mut tail = self.positional(&args, here, false, false)?;
+            tail.completer = Some(Completer::Spec);
+            positionals.push(tail);
+        }
 
         // The flags usage resolves for this command: its own, and the globals above it merged
         // by name, as the parser accepts them. usage lists them by name; here they go in
@@ -264,10 +316,11 @@ impl Context<'_> {
             }
         }
 
-        // With a mapping, a binary's command is a request of the service, resolved now that
+        // With a mapping, a binary's command is a call of the service, resolved now that
         // the parameters are known.
-        let execution = match (&execution, &self.assembled.http) {
-            (Execution::External, Some(http)) => match http.commands.get(&path) {
+        let has_visible_subs = cmd.subcommands.values().any(|sub| !sub.hide);
+        let execution = match (&execution, &self.assembled.http, &self.assembled.protocol) {
+            (Execution::External, Some(http), _) => match http.commands.get(&path) {
                 Some(request) => Execution::Request(self.request(
                     request,
                     &path,
@@ -275,7 +328,7 @@ impl Context<'_> {
                     &flags,
                     header,
                 )?),
-                None if path.is_root() => Execution::Service,
+                None if path.is_root() || has_visible_subs => Execution::Service,
                 None => {
                     return Err(Diagnostic::new(
                         &header.path,
@@ -283,8 +336,24 @@ impl Context<'_> {
                     ));
                 }
             },
+            (Execution::External, None, Some(proto)) => self.protocol_execution(
+                proto,
+                &path,
+                has_visible_subs,
+                &positionals,
+                &flags,
+                header,
+            )?,
             _ => execution,
         };
+
+        let raw_errors = self.assembled.errors(&path)?;
+        let errors = lower_errors(&raw_errors, &execution, &path, header)?;
+        let input = match self.assembled.input(&path) {
+            Some(spec) => lower_input(&spec, &execution, &positionals, &flags, &path, header)?,
+            None => None,
+        };
+        let requirements = self.assembled.requirements(&path);
 
         let attributes = header
             .nodes
@@ -305,6 +374,9 @@ impl Context<'_> {
             attributes,
             execution,
             effect: self.assembled.effect(&path),
+            requirements,
+            input,
+            errors,
             is_provider,
         });
 
@@ -365,6 +437,8 @@ impl Context<'_> {
         let key = snake(&arg.name);
         Ok(Param {
             usage_name: arg.name.clone(),
+            double_dash: arg.double_dash.clone(),
+            require_equals: false,
             var: variable(&key),
             key,
             kind,
@@ -450,6 +524,163 @@ impl Context<'_> {
         })
     }
 
+    fn protocol_execution(
+        &self,
+        proto: &nusage_spec::protocol::Protocol,
+        path: &CommandPath,
+        has_visible_subs: bool,
+        positionals: &[Param],
+        flags: &[Param],
+        header: &Header,
+    ) -> Result<Execution, Diagnostic> {
+        let lookup = |name: &str, is_arg: bool| -> Result<String, Diagnostic> {
+            let list = if is_arg { positionals } else { flags };
+            list.iter()
+                .find(|p| p.usage_name == name)
+                .or_else(|| {
+                    // Fallback across both when mapping didn't distinguish arg vs flag.
+                    positionals
+                        .iter()
+                        .chain(flags.iter())
+                        .find(|p| p.usage_name == name)
+                })
+                .map(|p| p.var.clone())
+                .ok_or_else(|| {
+                    Diagnostic::new(
+                        &header.path,
+                        format!("`{path}`: protocol mapping names parameter `{name}`, which the spec does not declare"),
+                    )
+                })
+        };
+        let resolve_bindings = |bindings: &[nusage_spec::protocol::ParamBinding]| -> Result<Vec<ResolvedParam>, Diagnostic> {
+            bindings
+                .iter()
+                .map(|b| {
+                    Ok(ResolvedParam {
+                        wire: b.wire.clone(),
+                        var: lookup(&b.param, b.is_arg)?,
+                    })
+                })
+                .collect()
+        };
+        let resolve_body = |body: &Option<nusage_spec::protocol::BodyBinding>| -> Result<Option<ResolvedBody>, Diagnostic> {
+            let Some(body) = body else {
+                return Ok(None);
+            };
+            let ty = match &body.schema {
+                Some(schema) => {
+                    let shape = nushell_schema::shape(schema).map_err(|why| {
+                        Diagnostic::new(
+                            &header.path,
+                            format!("`{path}`: the schema of the request body: {why}"),
+                        )
+                    })?;
+                    Some(required_columns(&shape.ty).map_err(|why| {
+                        Diagnostic::new(
+                            &header.path,
+                            format!("`{path}`: the type of the request body: {why}"),
+                        )
+                    })?)
+                }
+                None => None,
+            };
+            Ok(Some(ResolvedBody {
+                wire: body.wire.clone(),
+                ty,
+                required: body.required,
+            }))
+        };
+
+        match proto {
+            nusage_spec::protocol::Protocol::Http(_) => unreachable!(),
+            nusage_spec::protocol::Protocol::Graphql(gql) => match gql.commands.get(path) {
+                Some(op) => Ok(Execution::Graphql(GraphqlCall {
+                    operation: op.operation.clone(),
+                    field: op.field.clone(),
+                    document: op.document.clone(),
+                    default_selection: op.default_selection.clone(),
+                    selections: op.selections.clone(),
+                    select_var: op
+                        .select_flag
+                        .as_deref()
+                        .map(|f| lookup(f, false))
+                        .transpose()?,
+                    fields_var: op
+                        .fields_flag
+                        .as_deref()
+                        .map(|f| lookup(f, false))
+                        .transpose()?,
+                    raw: op.raw,
+                    query_var: op
+                        .query_arg
+                        .as_deref()
+                        .map(|a| lookup(a, true))
+                        .transpose()?,
+                    variables_var: op
+                        .variables_flag
+                        .as_deref()
+                        .map(|f| lookup(f, false))
+                        .transpose()?,
+                    vars: resolve_bindings(&op.vars)?,
+                    body_var: resolve_body(&op.body_var)?,
+                })),
+                None if path.is_root() || has_visible_subs => Ok(Execution::Service),
+                None => Err(Diagnostic::new(
+                    &header.path,
+                    format!("`{path}` has no operation in the GraphQL mapping"),
+                )),
+            },
+            nusage_spec::protocol::Protocol::Rpc(rpc) => match rpc.commands.get(path) {
+                Some(op) => Ok(Execution::Rpc(RpcCall {
+                    method: op.method.clone(),
+                    param_structure: op.param_structure,
+                    notification: op.notification,
+                    params: resolve_bindings(&op.params)?,
+                    body: resolve_body(&op.body)?,
+                })),
+                None if path.is_root() || has_visible_subs => Ok(Execution::Service),
+                None => Err(Diagnostic::new(
+                    &header.path,
+                    format!("`{path}` has no method in the RPC mapping"),
+                )),
+            },
+            nusage_spec::protocol::Protocol::Mcp(mcp) => match mcp.commands.get(path) {
+                Some(op) => Ok(Execution::Mcp(McpCall {
+                    kind: op.kind,
+                    target: op.target.clone(),
+                    uri_var: op
+                        .uri_param
+                        .as_deref()
+                        .map(|a| lookup(a, true))
+                        .transpose()?,
+                    args: resolve_bindings(&op.args)?,
+                    body: resolve_body(&op.body)?,
+                })),
+                None if path.is_root() || has_visible_subs => Ok(Execution::Service),
+                None => Err(Diagnostic::new(
+                    &header.path,
+                    format!("`{path}` has no binding in the MCP mapping"),
+                )),
+            },
+            nusage_spec::protocol::Protocol::Grpc(grpc) => match grpc.commands.get(path) {
+                Some(op) => Ok(Execution::Grpc(GrpcCall {
+                    service: op.service.clone(),
+                    method: op.method.clone(),
+                    request: op.request.clone(),
+                    response: op.response.clone(),
+                    streaming: op.streaming,
+                    fields: resolve_bindings(&op.fields)?,
+                    body: resolve_body(&op.body)?,
+                })),
+                None if path.is_root() || has_visible_subs => Ok(Execution::Service),
+                None => Err(Diagnostic::new(
+                    &header.path,
+                    format!("`{path}` has no RPC in the gRPC mapping"),
+                )),
+            },
+        }
+    }
+
     fn flag_param(&self, flag: &SpecFlag, level: Level<'_>) -> Result<Param, Diagnostic> {
         let node = flag_node(level.header, flag);
         let long = flag.long.first().cloned();
@@ -483,6 +714,12 @@ impl Context<'_> {
                 let completer = found.map(|(completer, _)| completer);
                 // A flag given several times, or one taking several values, is a list.
                 if repeated || arg.var {
+                    // Nu applies an inline choice to the whole list. The binary
+                    // completer replaces just the element under the cursor.
+                    let completer = match (&self.assembled.source, completer) {
+                        (Source::Binary, Some(Completer::Inline(_))) => Some(Completer::Spec),
+                        (_, other) => other,
+                    };
                     let defaults = flag
                         .default
                         .iter()
@@ -510,9 +747,12 @@ impl Context<'_> {
             }
         };
         let key = snake(&flag.name);
+        let var = flag_variable(long.as_deref(), &flag.name);
         Ok(Param {
             usage_name: flag.name.clone(),
-            var: variable(&key),
+            double_dash: usage::SpecDoubleDashChoices::Optional,
+            require_equals: flag.require_equals,
+            var,
             key,
             kind,
             ty,
@@ -645,6 +885,12 @@ pub fn identifier(usage_name: &str) -> Identifier {
     }
 }
 
+/// The Nushell variable a flag binds: its `--long` spelling (or usage name when short-only), with `-` replaced by `_` and ASCII case preserved (Nushell binds `--Z` to `$Z` and `--Foo-Bar` to `$Foo_Bar`), plus a trailing `_` when Nushell reserves the name.
+pub fn flag_variable(long: Option<&str>, usage_name: &str) -> String {
+    let raw = long.unwrap_or(usage_name).replace('-', "_");
+    variable(&raw)
+}
+
 /// usage's conventions: `<file>` and `<dir>` complete as paths, as does an argument whose `complete type=` says so.
 fn conventional_type(arg: &SpecArg, found: &Found) -> String {
     let typed = found
@@ -694,8 +940,7 @@ fn split_type_args(inner: &str) -> Vec<&str> {
     parts
 }
 
-/// Resolve a KDL parameter type annotation: either a plain Nushell type, a task-backed type
-/// `(scope:task)` (`ReturnType<task<scope:task>>`), or a `oneof<...>` containing task types.
+/// Resolve a KDL parameter type annotation: either a plain Nushell type, a task-backed type `(scope:task)` (`ReturnType<task<scope:task>>`), or a `oneof<...>` containing task types.
 fn resolve_param_type(
     raw_ty: Option<&str>,
     arg: &SpecArg,
@@ -928,9 +1173,7 @@ fn flag_named(flag: &Param, selector: &str) -> bool {
         || (name.chars().count() == 1 && flag.short == name.chars().next())
 }
 
-/// The output contract of a script: either derived from its default `output` schema/annotation,
-/// or carrying a secondary selectable schema-backed output (e.g. `select="--json"`) without
-/// altering the script's default return type or stripping its selector flags.
+/// The output contract of a script: either derived from its default `output` schema/annotation, or carrying a secondary selectable schema-backed output (e.g. `select="--json"`) without altering the script's default return type or stripping its selector flags.
 fn script_output(
     outputs: &[SpecOutput],
     command_select: Option<&str>,
@@ -1116,6 +1359,355 @@ fn structured_output<'a>(
         fills,
         conversions,
     }))
+}
+
+/// Lower a declared `nusage-input` contract onto a command, validating `replaces` targets and deriving the Nushell input type and stdin encoder.
+fn lower_input(
+    spec: &InputSpec,
+    execution: &Execution,
+    positionals: &[Param],
+    flags: &[Param],
+    path: &CommandPath,
+    header: &Header,
+) -> Result<Option<StructuredInput>, Diagnostic> {
+    if spec.hide || matches!(execution, Execution::Service) {
+        return Ok(None);
+    }
+    let at = |what: String| {
+        let cmd = if path.is_root() {
+            String::new()
+        } else {
+            format!("`{path}`: ")
+        };
+        let d = Diagnostic::new(&header.path, format!("{cmd}input `{}`: {what}", spec.name));
+        if spec.line > 0 {
+            d.at_line(spec.line)
+        } else {
+            d
+        }
+    };
+
+    let framing = match spec.framing.as_deref() {
+        Some("json") => Framing::Json,
+        Some("jsonl") => Framing::Jsonl,
+        Some("text") => Framing::Text,
+        None if spec.schema.is_some() => Framing::Json,
+        None => Framing::Text,
+        Some(other) => return Err(at(format!("unknown framing `{other}`"))),
+    };
+
+    let encoder = if let Some(pipeline) = &spec.encode {
+        Encoder::Pipeline(pipeline.clone())
+    } else if framing == Framing::Jsonl {
+        Encoder::To {
+            format: "json".to_string(),
+            lines: true,
+        }
+    } else if framing == Framing::Json {
+        Encoder::To {
+            format: "json".to_string(),
+            lines: false,
+        }
+    } else if let Some(format) = spec.media_type.as_deref().and_then(crate::reader_for) {
+        Encoder::To {
+            format: format.to_string(),
+            lines: false,
+        }
+    } else {
+        Encoder::Raw
+    };
+
+    let ty = if let Some(schema) = &spec.schema {
+        if framing == Framing::Text {
+            return Err(at(
+                "has a JSON schema, so framing cannot be `text`".to_string()
+            ));
+        }
+        let shape =
+            nushell_schema::shape(schema).map_err(|why| at(format!("the schema: {why}")))?;
+        let req_ty =
+            required_columns(&shape.ty).map_err(|why| at(format!("the schema type: {why}")))?;
+        match framing {
+            Framing::Jsonl => NuType(format!("list<{}>", req_ty.as_str())),
+            _ => req_ty,
+        }
+    } else if let Some(raw_ty) = &spec.ty {
+        let nu_ty = NuType(raw_ty.clone());
+        parse_type(&nu_ty).map_err(|err| at(format!("`{raw_ty}` is not a Nushell type: {err}")))?;
+        nu_ty
+    } else if framing == Framing::Jsonl {
+        NuType("list<any>".into())
+    } else if framing == Framing::Json
+        || spec
+            .media_type
+            .as_deref()
+            .and_then(crate::reader_for)
+            .is_some()
+    {
+        NuType("any".into())
+    } else {
+        NuType("string".into())
+    };
+
+    let replaces = match &spec.replaces {
+        None => None,
+        Some(raw) => {
+            let found = if let Some(name) = raw.strip_prefix("arg:") {
+                positionals
+                    .iter()
+                    .find(|p| p.usage_name == name || p.key == name || p.var == name)
+            } else if let Some(name) = raw.strip_prefix("flag:") {
+                let clean = name.trim_start_matches('-');
+                flags.iter().find(|f| {
+                    f.long.as_deref() == Some(clean)
+                        || f.usage_name == clean
+                        || f.key == clean
+                        || f.var == clean
+                        || (clean.chars().count() == 1 && f.short == clean.chars().next())
+                })
+            } else {
+                None
+            };
+            let Some(param) = found else {
+                return Err(at(format!(
+                    "`replaces=\"{raw}\"` names no declared parameter on this command"
+                )));
+            };
+            Some(InputReplacement {
+                spec_ref: raw.clone(),
+                var: param.var.clone(),
+            })
+        }
+    };
+
+    Ok(Some(StructuredInput {
+        name: spec.name.clone(),
+        doc: spec.help.clone(),
+        schema: spec.schema.clone(),
+        framing,
+        media_type: spec.media_type.clone(),
+        encoder,
+        ty,
+        required: spec.required,
+        via: spec.via.clone(),
+        replaces,
+    }))
+}
+
+/// Lower declared `nusage-error` variants onto a command, validating that wire matchers match the command's execution model and deriving payload types/decoders via the exact same schema pipeline as structured outputs.
+fn lower_errors(
+    specs: &[ErrorSpec],
+    execution: &Execution,
+    path: &CommandPath,
+    header: &Header,
+) -> Result<Vec<ErrorVariant>, Diagnostic> {
+    if specs.is_empty() || matches!(execution, Execution::Service) {
+        return Ok(Vec::new());
+    }
+    let at = |spec: &ErrorSpec, what: String| {
+        let cmd = if path.is_root() {
+            String::new()
+        } else {
+            format!("`{path}`: ")
+        };
+        let d = Diagnostic::new(&header.path, format!("{cmd}error `{}`: {what}", spec.tag));
+        if spec.line > 0 {
+            d.at_line(spec.line)
+        } else {
+            d
+        }
+    };
+    let mut variants = Vec::with_capacity(specs.len());
+    for spec in specs {
+        match (execution, &spec.matcher) {
+            (Execution::External, Some(ErrorMatcher::ExitCode { .. }))
+            | (Execution::Request(_), Some(ErrorMatcher::HttpStatus { .. }))
+            | (Execution::Rpc(_), Some(ErrorMatcher::RpcCode { .. }))
+            | (Execution::Grpc(_), Some(ErrorMatcher::GrpcStatus { .. }))
+            | (Execution::Script(_), None) => {}
+            (Execution::External, None) => {
+                return Err(at(
+                    spec,
+                    "a binary command error must declare `code=<1..=255>`".to_string(),
+                ));
+            }
+            (Execution::External, Some(_)) => {
+                return Err(at(
+                    spec,
+                    "a binary command error must match an exit `code`, not an HTTP/RPC/gRPC status"
+                        .to_string(),
+                ));
+            }
+            (Execution::Request(_), _) => {
+                return Err(at(
+                    spec,
+                    "an HTTP command error must declare a non-2xx `status=<code>`".to_string(),
+                ));
+            }
+            (Execution::Rpc(_), _) => {
+                return Err(at(
+                    spec,
+                    "a JSON-RPC command error must declare `rpc_code=<code>`".to_string(),
+                ));
+            }
+            (Execution::Grpc(_), _) => {
+                return Err(at(
+                    spec,
+                    "a gRPC command error must declare `grpc_status=\"<STATUS>\"`".to_string(),
+                ));
+            }
+            (Execution::Script(_), Some(_)) => {
+                return Err(at(
+                    spec,
+                    "a script `#NUSAGE nusage-error` declares a propagated/returned tag without a wire matcher"
+                        .to_string(),
+                ));
+            }
+            (Execution::Graphql(_) | Execution::Mcp(_), _) => {
+                return Err(at(
+                    spec,
+                    "wire error matchers are supported on binary, HTTP, JSON-RPC, gRPC, and script commands"
+                        .to_string(),
+                ));
+            }
+            (Execution::Service, _) => unreachable!(),
+        }
+
+        let is_none_channel = matches!(
+            spec.matcher,
+            Some(ErrorMatcher::ExitCode {
+                channel: ErrorChannel::None,
+                ..
+            })
+        );
+        if is_none_channel {
+            variants.push(ErrorVariant {
+                tag: spec.tag.clone(),
+                doc: spec.help.clone(),
+                matcher: spec.matcher.clone(),
+                structured: None,
+                payload_type: NuType("nothing".into()),
+            });
+            continue;
+        }
+
+        let framing = match spec.framing.as_deref() {
+            Some("json") => Framing::Json,
+            Some("jsonl") => Framing::Jsonl,
+            Some("text") => Framing::Text,
+            None if spec.schema.is_some() => Framing::Json,
+            None => Framing::Text,
+            Some(other) => {
+                return Err(at(spec, format!("unknown framing `{other}`")));
+            }
+        };
+
+        let decoder = if let Some(pipeline) = &spec.decode {
+            Some(Decoder::Pipeline(pipeline.clone()))
+        } else {
+            let objects = framing == Framing::Jsonl;
+            match spec.media_type.as_deref().and_then(crate::reader_for) {
+                Some(reader) => Some(Decoder::From {
+                    format: reader.to_string(),
+                    objects,
+                }),
+                None if objects || framing == Framing::Json => Some(Decoder::From {
+                    format: "json".to_string(),
+                    objects,
+                }),
+                None => None,
+            }
+        };
+
+        let (structured, payload_type) = if let Some(schema) = &spec.schema {
+            if framing == Framing::Text {
+                return Err(at(
+                    spec,
+                    "has a JSON schema, so framing cannot be `text`".to_string(),
+                ));
+            }
+            let dec = match decoder {
+                Some(d) if !d.is_json() => {
+                    return Err(at(
+                        spec,
+                        "has a schema, which describes JSON, but is not decoded by `from json`; annotate its Nushell type instead"
+                            .to_string(),
+                    ));
+                }
+                Some(d) => d,
+                None => Decoder::From {
+                    format: "json".to_string(),
+                    objects: framing == Framing::Jsonl,
+                },
+            };
+            let shape = nushell_schema::shape(schema)
+                .map_err(|why| at(spec, format!("the schema: {why}")))?;
+            let ty = match framing {
+                Framing::Jsonl => match shape.ty.0.strip_prefix("record<") {
+                    Some(rest) => NuType(format!("table<{rest}")),
+                    None => NuType(format!("list<{}>", shape.ty.0)),
+                },
+                _ => shape.ty,
+            };
+            (
+                Some(StructuredError {
+                    schema: Some(schema.clone()),
+                    framing,
+                    decoder: dec,
+                    fills: shape.fills,
+                    conversions: shape.conversions,
+                }),
+                ty,
+            )
+        } else if let Some(dec) = decoder {
+            let (ty, conversions) = match &spec.ty {
+                Some(raw_ty) => {
+                    let nu_ty = NuType(raw_ty.clone());
+                    let conv = conversions_for(&nu_ty).map_err(|why| at(spec, why))?;
+                    (nu_ty, conv)
+                }
+                None => (NuType("any".into()), Vec::new()),
+            };
+            (
+                Some(StructuredError {
+                    schema: None,
+                    framing,
+                    decoder: dec,
+                    fills: Vec::new(),
+                    conversions,
+                }),
+                ty,
+            )
+        } else {
+            let ty = match &spec.ty {
+                Some(raw_ty) => {
+                    let nu_ty = NuType(raw_ty.clone());
+                    parse_type(&nu_ty).map_err(|err| {
+                        at(spec, format!("`{raw_ty}` is not a Nushell type: {err}"))
+                    })?;
+                    nu_ty
+                }
+                None if matches!(execution, Execution::Script(_)) => NuType("any".into()),
+                None if matches!(execution, Execution::Rpc(_)) => {
+                    NuType("record<code: int, message: string, data: any>".into())
+                }
+                None if matches!(execution, Execution::Grpc(_)) => {
+                    NuType("record<status: string, message: string>".into())
+                }
+                None => NuType("string".into()),
+            };
+            (None, ty)
+        };
+
+        variants.push(ErrorVariant {
+            tag: spec.tag.clone(),
+            doc: spec.help.clone(),
+            matcher: spec.matcher.clone(),
+            structured,
+            payload_type,
+        });
+    }
+    Ok(variants)
 }
 
 /// What the annotation declares that JSON cannot carry: datetimes, durations, filesizes and binary, each at the cell path where it sits, converted after decoding.
@@ -1359,6 +1951,41 @@ cmd "edit" {
     }
 
     #[test]
+    fn flag_variables_preserve_case_for_nushell_bindings() {
+        let spec = r#"
+name "demo"
+bin "demo"
+cmd "run" {
+    flag "-b <branch>"
+    flag "-B <branch>"
+    flag "-Z <flag>" var=#true
+    flag "--Foo-Bar <val>"
+    flag "--env <val>"
+}
+"#;
+        let assembled = nusage_spec::assemble_text("demo", spec).unwrap();
+        let tree = model(&assembled).unwrap();
+        let run = tree
+            .commands
+            .iter()
+            .find(|c| c.path.words() == ["run"])
+            .unwrap();
+        let vars: Vec<&str> = run.flags.iter().map(|f| f.var.as_str()).collect();
+        let longs: Vec<Option<String>> = run.flags.iter().map(|f| f.nushell_long()).collect();
+        assert_eq!(vars, vec!["b", "B", "Z", "Foo_Bar", "env_"]);
+        assert_eq!(
+            longs,
+            vec![
+                None,
+                None,
+                None,
+                Some("Foo-Bar".into()),
+                Some("env_".into()),
+            ]
+        );
+    }
+
+    #[test]
     fn conversions_follow_the_annotation() {
         let paths = |ty: &str| -> Vec<(String, String)> {
             conversions_for(&NuType(ty.into()))
@@ -1405,5 +2032,65 @@ cmd "edit" {
                 .tables
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn lowers_typed_errors_and_builds_result_union_type() {
+        let spec = r#"name "tool"
+bin "tool"
+cmd "check" {
+    output "json" framing="json" default=#true {
+        schema "{\"type\":\"object\",\"required\":[\"ok\"],\"properties\":{\"ok\":{\"type\":\"boolean\"}}}"
+    }
+    nusage-error "ValidationFailed" code=2 channel="stdout" framing="json" {
+        schema "{\"type\":\"object\",\"required\":[\"issues\"],\"properties\":{\"issues\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}"
+    }
+    nusage-error "NotFound" code=3 channel="none"
+    nusage-error "Forbidden" code=4 channel="none"
+}
+cmd "plain" {
+    output "json" framing="json" default=#true
+}
+"#;
+        let assembled = nusage_spec::assemble_text("tool", spec).unwrap();
+        let tree = model(&assembled).unwrap();
+        let check = tree
+            .commands
+            .iter()
+            .find(|c| c.path == CommandPath::root().child("check"))
+            .unwrap();
+        assert_eq!(check.errors.len(), 3);
+        assert_eq!(check.errors[0].tag, "ValidationFailed");
+        assert_eq!(
+            check.errors[0].payload_type.as_str(),
+            "record<issues: list<string>>"
+        );
+        assert_eq!(check.errors[1].payload_type.as_str(), "nothing");
+        assert_eq!(check.errors[2].payload_type.as_str(), "nothing");
+        // NotFound and Forbidden share `record<_tag: string, data: nothing>`, deduplicated in oneof.
+        assert_eq!(
+            check.result_type().unwrap().as_str(),
+            "oneof<record<_tag: string, value: record<ok: bool>>, record<_tag: string, error: oneof<record<_tag: string, data: record<issues: list<string>>>, record<_tag: string, data: nothing>>>>"
+        );
+        let plain = tree
+            .commands
+            .iter()
+            .find(|c| c.path == CommandPath::root().child("plain"))
+            .unwrap();
+        assert!(plain.errors.is_empty());
+        assert_eq!(plain.result_type(), plain.output);
+    }
+
+    #[test]
+    fn rejects_mismatched_error_matcher_for_binary() {
+        let spec = r#"name "tool"
+bin "tool"
+cmd "get" {
+    nusage-error "NotFound" status=404
+}
+"#;
+        let assembled = nusage_spec::assemble_text("tool", spec).unwrap();
+        let err = model(&assembled).unwrap_err();
+        assert!(err.to_string().contains("exit `code`"), "{err}");
     }
 }

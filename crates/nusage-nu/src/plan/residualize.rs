@@ -1,7 +1,7 @@
-//! Phase B — Invocation-Time Partial Evaluator & Canonical Residual Nushell Emitter
-//! directly over `nu_protocol::ast`.
+//! Phase B — Invocation-Time Partial Evaluator & Canonical Residual Nushell Emitter directly over `nu_protocol::ast`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use nu_protocol::ast::{
     Argument, Block, Boolean, Call, Comparison, Expr, Expression, ExternalArgument, ListItem,
@@ -9,32 +9,35 @@ use nu_protocol::ast::{
 };
 use nu_protocol::engine::StateWorkingSet;
 use nu_protocol::{BlockId, DeclId, Value, VarId};
-use nusage_spec::EffectKind;
+use nusage_spec::{EffectKind, InputSpec};
 use serde_json::Value as JVal;
 
 use super::analyze::static_literal_string;
 use super::catalog::{EffectCatalog, classify_effects, lookup_builtin_effect};
-use super::{ConcreteCall, ParsedProgram, PartialEval, PlanDiagnostic};
-use crate::check::ENGINE;
+use super::{
+    ConcreteCall, ParsedProgram, PartialEval, PipelineInput, PlanDiagnostic, RequirementEntry,
+    build_engine, parse_program, push_requirement, resolve_run_script,
+};
 
 #[derive(Debug, Clone)]
 enum AbsVal {
     Known(JVal),
     Unknown(Option<String>),
+    Closure { bid: BlockId, source: String },
 }
 
 impl AbsVal {
     fn as_known(&self) -> Option<&JVal> {
         match self {
             Self::Known(v) => Some(v),
-            Self::Unknown(_) => None,
+            Self::Unknown(_) | Self::Closure { .. } => None,
         }
     }
 
     fn as_string_val(&self) -> Option<String> {
         match self {
             Self::Known(v) => Some(jval_to_plain_string(v)),
-            Self::Unknown(_) => None,
+            Self::Unknown(_) | Self::Closure { .. } => None,
         }
     }
 
@@ -50,6 +53,7 @@ impl AbsVal {
             Self::Known(v) => jval_to_nu_literal(v),
             Self::Unknown(Some(s)) if !s.is_empty() => s.clone(),
             Self::Unknown(_) => "null".to_string(),
+            Self::Closure { source, .. } => source.clone(),
         }
     }
 }
@@ -85,10 +89,20 @@ struct PevalState {
     writes: BTreeSet<String>,
     mise_tasks: BTreeSet<String>,
     env_reads: BTreeMap<String, JVal>,
+    missing_requirements: Vec<RequirementEntry>,
+    unsupported_reasons: Vec<String>,
     pruned_branches: usize,
     folded_const_calls: usize,
     statements: Vec<String>,
     diagnostics: Vec<PlanDiagnostic>,
+}
+
+impl PevalState {
+    fn push_unsupported(&mut self, reason: String) {
+        if !reason.is_empty() && !self.unsupported_reasons.contains(&reason) {
+            self.unsupported_reasons.push(reason);
+        }
+    }
 }
 
 struct PevalCtx<'a> {
@@ -97,24 +111,59 @@ struct PevalCtx<'a> {
     catalog: &'a EffectCatalog,
     env_vars: &'a BTreeMap<String, JVal>,
     workspace_root: &'a str,
+    nu_lib_dirs: &'a [PathBuf],
     inlining: HashSet<DeclId>,
+    visited_files: HashSet<PathBuf>,
 }
 
-/// Run Phase B partial evaluation on `prog` with concrete argument/var bindings.
+/// Output of Phase B partial evaluation, including missing requirements, unsupported reasons, and any residual parse error detail for tri-state `Analysis`.
+pub(crate) struct PartialEvalOutput {
+    pub partial_eval: PartialEval,
+    pub diagnostics: Vec<PlanDiagnostic>,
+    pub missing_requirements: Vec<RequirementEntry>,
+    pub unsupported_reasons: Vec<String>,
+    pub residual_parse_error: Option<String>,
+}
+
+/// Run Phase B partial evaluation on `prog` with concrete argument/var/pipeline bindings.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn partial_eval(
     prog: &ParsedProgram<'_>,
     pure_decls: &HashSet<DeclId>,
     catalog: &EffectCatalog,
     args: &serde_json::Map<String, JVal>,
+    pipeline_input: &PipelineInput,
     vars: &BTreeMap<String, JVal>,
     tool_specs: &BTreeMap<String, (String, String)>,
     workspace_root: &str,
-) -> (PartialEval, Vec<PlanDiagnostic>) {
+    nu_lib_dirs: &[PathBuf],
+    declared_input: Option<&InputSpec>,
+) -> PartialEvalOutput {
     let mut scope = EnvScope::default();
     let mut bindings = args.clone();
     for (k, v) in vars {
         bindings.insert(format!("env.{k}"), v.clone());
     }
+
+    // Bind explicit pipeline input association (`Absent` vs `Present { value }`, where `value` may be `null`).
+    let initial_pipe_in = match pipeline_input {
+        PipelineInput::Present { value } => {
+            let v = AbsVal::Known(value.clone());
+            scope.set(Some(nu_protocol::IN_VARIABLE_ID), Some("in"), v.clone());
+            Some(v)
+        }
+        PipelineInput::Absent => {
+            if let Some(inp) = declared_input
+                && !inp.required
+            {
+                let v = AbsVal::Known(JVal::Null);
+                scope.set(Some(nu_protocol::IN_VARIABLE_ID), Some("in"), v.clone());
+                Some(v)
+            } else {
+                None
+            }
+        }
+    };
 
     // Bind `$usage` record cleanly for scripts using `#!/usr/bin/env nus`.
     let usage_record = if args.contains_key("args") || args.contains_key("flags") {
@@ -137,6 +186,11 @@ pub(crate) fn partial_eval(
         }
     }
 
+    let mut initial_files = HashSet::new();
+    if let Some(f) = &prog.file {
+        initial_files.insert(std::path::absolute(f).unwrap_or_else(|_| f.clone()));
+    }
+
     let mut state = PevalState::default();
     let mut ctx = PevalCtx {
         prog,
@@ -144,25 +198,63 @@ pub(crate) fn partial_eval(
         catalog,
         env_vars: vars,
         workspace_root,
+        nu_lib_dirs,
         inlining: HashSet::new(),
+        visited_files: initial_files,
     };
 
-    if let Some(main_id) = prog.entrypoint_decl {
+    let (last_val, last_emitted) = if let Some(main_id) = prog.entrypoint_decl {
         if let Some(bid) = prog.working_set.get_decl(main_id).block_id() {
             ctx.inlining.insert(main_id);
-            let _ = eval_block(&mut ctx, bid, &mut scope, None, &mut state, false, true);
+            eval_def_body(
+                &mut ctx,
+                bid,
+                &mut scope,
+                initial_pipe_in.as_ref(),
+                None,
+                &mut state,
+                true,
+            )
+        } else {
+            (AbsVal::Known(JVal::Null), false)
         }
     } else {
         let root_block = prog.root_block.clone();
-        let _ = eval_block_ref(&mut ctx, &root_block, &mut scope, None, &mut state, true, true);
+        eval_block_ref(
+            &mut ctx,
+            &root_block,
+            &mut scope,
+            initial_pipe_in.as_ref(),
+            None,
+            &mut state,
+            true,
+            true,
+        )
+    };
+
+    // Never silently drop an unresolved runtime return value from the entrypoint!
+    if !last_emitted {
+        match &last_val {
+            AbsVal::Unknown(Some(expr_src)) if !expr_src.is_empty() => {
+                state.statements.push(expr_src.clone());
+            }
+            AbsVal::Unknown(_) | AbsVal::Closure { .. } => {
+                state.push_unsupported(
+                    "script returns an unresolved runtime value that was not preserved in the residual program"
+                        .into(),
+                );
+            }
+            AbsVal::Known(v)
+                if !v.is_null() && state.statements.is_empty() && state.calls.is_empty() =>
+            {
+                // A closed pure script returning a concrete non-null value keeps that value in its residual.
+                state.statements.push(jval_to_nu_literal(v));
+            }
+            AbsVal::Known(_) => {}
+        }
     }
 
-    let cls = classify_effects(
-        state
-            .calls
-            .iter()
-            .map(|c| (c.kind, c.authority.as_str())),
-    );
+    let cls = classify_effects(state.calls.iter().map(|c| (c.kind, c.authority.as_str())));
 
     // Collect exact tools pinned on the residual: explicit `#MISE tools` plus every tool
     // actually called in the live residual whose version is known in `tool_specs`.
@@ -205,16 +297,17 @@ pub(crate) fn partial_eval(
         &concrete_writes,
         &state.statements,
     );
-    let residual_parses = verify_residual_parses(&residual_script, prog);
+    let (residual_parses, residual_parse_error) =
+        match verify_residual_parses(&residual_script, prog, nu_lib_dirs) {
+            Ok(()) => (true, None),
+            Err(msg) => (false, Some(msg)),
+        };
 
-    let peval = PartialEval {
+    let partial_eval = PartialEval {
         bindings,
         pruned_branches: state.pruned_branches,
         folded_const_calls: state.folded_const_calls,
         verdict: cls.verdict,
-        cell_kind: cls.cell_kind,
-        cacheable: cls.cacheable,
-        auto_converge: cls.auto_converge,
         concrete_calls: state.calls,
         concrete_reads,
         concrete_writes,
@@ -225,7 +318,13 @@ pub(crate) fn partial_eval(
         residual_parses,
     };
 
-    (peval, state.diagnostics)
+    PartialEvalOutput {
+        partial_eval,
+        diagnostics: state.diagnostics,
+        missing_requirements: state.missing_requirements,
+        unsupported_reasons: state.unsupported_reasons,
+        residual_parse_error,
+    }
 }
 
 fn bind_signature_params(
@@ -270,6 +369,29 @@ fn bind_signature_params(
     }
 }
 
+/// Evaluate a custom `def` body block, unwrapping Nu 0.117+'s single-element `Expr::Closure(inner)` wrapper and binding incoming pipeline input (`$in`) into `scope`.
+fn eval_def_body(
+    ctx: &mut PevalCtx<'_>,
+    bid: BlockId,
+    scope: &mut EnvScope,
+    pipe_in: Option<&AbsVal>,
+    guard: Option<&str>,
+    state: &mut PevalState,
+    emit_stmt: bool,
+) -> (AbsVal, bool) {
+    if let Some(pin) = pipe_in {
+        scope.set(Some(nu_protocol::IN_VARIABLE_ID), Some("in"), pin.clone());
+    }
+    let block = ctx.prog.working_set.get_block(bid).clone();
+    if block.pipelines.len() == 1
+        && block.pipelines[0].elements.len() == 1
+        && let Expr::Closure(inner) = block.pipelines[0].elements[0].expr.expr
+    {
+        return eval_def_body(ctx, inner, scope, pipe_in, guard, state, emit_stmt);
+    }
+    eval_block_ref(ctx, &block, scope, pipe_in, guard, state, false, emit_stmt)
+}
+
 fn eval_block(
     ctx: &mut PevalCtx<'_>,
     bid: BlockId,
@@ -280,37 +402,81 @@ fn eval_block(
     emit_stmt: bool,
 ) -> AbsVal {
     let block = ctx.prog.working_set.get_block(bid).clone();
-    eval_block_ref(ctx, &block, scope, guard, state, skip_preamble, emit_stmt)
+    eval_block_ref(
+        ctx,
+        &block,
+        scope,
+        None,
+        guard,
+        state,
+        skip_preamble,
+        emit_stmt,
+    )
+    .0
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_block_ref(
     ctx: &mut PevalCtx<'_>,
     block: &Block,
     scope: &mut EnvScope,
+    initial_pipe_in: Option<&AbsVal>,
     guard: Option<&str>,
     state: &mut PevalState,
     skip_preamble: bool,
     emit_stmt: bool,
-) -> AbsVal {
+) -> (AbsVal, bool) {
     let preamble_end = ctx.prog.base_offset + ctx.prog.preamble_len;
     let mut last = AbsVal::Known(JVal::Null);
+    let mut last_emitted = false;
+    let mut first_real = true;
     for pipeline in &block.pipelines {
         if skip_preamble
             && pipeline
                 .elements
-                .first()
-                .is_some_and(|e| e.expr.span.start < preamble_end)
+                .last()
+                .is_some_and(|e| e.expr.span.end <= preamble_end)
         {
             continue;
         }
-        last = eval_pipeline(ctx, pipeline, scope, guard, state, emit_stmt);
+        if skip_preamble
+            && pipeline.elements.len() == 1
+            && pipeline.elements[0].expr.span.start < preamble_end
+            && let Expr::Collect(vid, inner) = &pipeline.elements[0].expr.expr
+            && let Expr::Block(bid) = inner.expr
+        {
+            if let Some(pin) = initial_pipe_in {
+                scope.set(Some(*vid), Some("in"), pin.clone());
+            }
+            let inner_blk = ctx.prog.working_set.get_block(bid).clone();
+            return eval_block_ref(
+                ctx,
+                &inner_blk,
+                scope,
+                initial_pipe_in,
+                guard,
+                state,
+                true,
+                emit_stmt,
+            );
+        }
+        let stmts_before = state.statements.len();
+        let pipe_seed = if first_real {
+            first_real = false;
+            initial_pipe_in
+        } else {
+            None
+        };
+        last = eval_pipeline(ctx, pipeline, pipe_seed, scope, guard, state, emit_stmt);
+        last_emitted = state.statements.len() > stmts_before;
     }
-    last
+    (last, last_emitted)
 }
 
 fn eval_pipeline(
     ctx: &mut PevalCtx<'_>,
     pipeline: &Pipeline,
+    initial_pipe_in: Option<&AbsVal>,
     scope: &mut EnvScope,
     guard: Option<&str>,
     state: &mut PevalState,
@@ -341,27 +507,43 @@ fn eval_pipeline(
                 return AbsVal::Known(JVal::Null);
             }
             if matches!(name, "let" | "mut" | "const") {
-                if let (Some(lhs), Some(rhs)) = (call.positional_iter().nth(0), call.positional_iter().nth(1)) {
+                if let (Some(lhs), Some(rhs)) =
+                    (call.positional_iter().next(), call.positional_iter().nth(1))
+                {
                     let (vid, vname) = var_decl_info(ctx, lhs);
                     let calls_before = state.calls.len();
                     let stmts_before = state.statements.len();
-                    let val = eval_expr(ctx, rhs, None, scope, guard, state, false);
+                    let val = eval_expr(ctx, rhs, initial_pipe_in, scope, guard, state, false);
                     let had_effects = state.calls.len() > calls_before;
                     let emitted_inlined = state.statements.len() > stmts_before;
                     if had_effects || matches!(val, AbsVal::Unknown(_)) {
-                        if emit_stmt && had_effects && !emitted_inlined && let Some(vn) = vname.as_deref() {
-                            if let AbsVal::Unknown(Some(s)) = &val
-                                && !s.is_empty()
-                                && !s.contains('$')
-                            {
-                                state.statements.push(format!("{name} {vn} = {s}"));
-                            }
+                        let mut emitted_binding = emitted_inlined;
+                        if emit_stmt
+                            && had_effects
+                            && !emitted_inlined
+                            && let Some(vn) = vname.as_deref()
+                            && let AbsVal::Unknown(Some(s)) = &val
+                            && !s.is_empty()
+                            && !s.contains('$')
+                        {
+                            state.statements.push(format!("{name} {vn} = {s}"));
+                            emitted_binding = true;
                         }
-                        scope.set(
-                            vid,
-                            vname.as_deref(),
-                            AbsVal::Unknown(vname.as_ref().map(|n| format!("${n}"))),
-                        );
+                        if emit_stmt && had_effects && !emitted_binding {
+                            let label = vname.as_deref().unwrap_or("_");
+                            state.push_unsupported(format!(
+                                "binding `${label}` depends on effectful/runtime computation that could not be reduced into a self-contained residual"
+                            ));
+                        }
+                        if !had_effects && matches!(val, AbsVal::Unknown(Some(_))) {
+                            scope.set(vid, vname.as_deref(), val);
+                        } else {
+                            scope.set(
+                                vid,
+                                vname.as_deref(),
+                                AbsVal::Unknown(vname.as_ref().map(|n| format!("${n}"))),
+                            );
+                        }
                     } else {
                         scope.set(vid, vname.as_deref(), val);
                     }
@@ -372,7 +554,7 @@ fn eval_pipeline(
     }
 
     // Evaluate pipeline stages left-to-right, tracking concrete value and residual segments.
-    let mut cur_val: Option<AbsVal> = None;
+    let mut cur_val: Option<AbsVal> = initial_pipe_in.cloned();
     let mut residual_stages: Vec<String> = Vec::new();
     let calls_before = state.calls.len();
     let stmts_before = state.statements.len();
@@ -397,7 +579,10 @@ fn eval_pipeline(
                 }
             }
             AbsVal::Unknown(res_txt) => {
-                if residual_stages.is_empty() && idx > 0 && let Some(prev) = &pipe_in {
+                if residual_stages.is_empty()
+                    && idx > 0
+                    && let Some(prev) = &pipe_in
+                {
                     residual_stages.push(prev.to_nu_expr());
                 }
                 if let Some(t) = res_txt
@@ -405,6 +590,9 @@ fn eval_pipeline(
                 {
                     residual_stages.push(t.clone());
                 }
+            }
+            AbsVal::Closure { .. } => {
+                // Never paste a raw closure literal directly as a pipeline stage.
             }
         }
         cur_val = Some(next);
@@ -422,6 +610,13 @@ fn eval_pipeline(
         return AbsVal::Unknown(Some(joined));
     }
 
+    if emit_stmt && produced_calls && !already_emitted_stmts {
+        state.push_unsupported(
+            "pipeline performs effects that could not be faithfully emitted into a self-contained residual"
+                .into(),
+        );
+    }
+
     final_val
 }
 
@@ -435,22 +630,37 @@ fn eval_expr(
     emit_stmt: bool,
 ) -> AbsVal {
     match &expr.expr {
-        Expr::AttributeBlock(ab) => eval_expr(ctx, &ab.item, pipe_in, scope, guard, state, emit_stmt),
+        Expr::AttributeBlock(ab) => {
+            eval_expr(ctx, &ab.item, pipe_in, scope, guard, state, emit_stmt)
+        }
         Expr::Nothing => AbsVal::Known(JVal::Null),
         Expr::Bool(b) => AbsVal::Known(JVal::Bool(*b)),
         Expr::Int(i) => AbsVal::Known(JVal::from(*i)),
-        Expr::Float(f) => AbsVal::Known(serde_json::Number::from_f64(*f).map(JVal::Number).unwrap_or(JVal::Null)),
+        Expr::Float(f) => AbsVal::Known(
+            serde_json::Number::from_f64(*f)
+                .map(JVal::Number)
+                .unwrap_or(JVal::Null),
+        ),
         Expr::String(s)
         | Expr::RawString(s)
         | Expr::Filepath(s, _)
         | Expr::Directory(s, _)
         | Expr::GlobPattern(s, _) => AbsVal::Known(JVal::String(s.clone())),
         Expr::Keyword(kw) => eval_expr(ctx, &kw.expr, pipe_in, scope, guard, state, emit_stmt),
+        Expr::Collect(vid, inner) => {
+            if let Some(pin) = pipe_in {
+                scope.set(Some(*vid), Some("in"), pin.clone());
+            } else if let Some(in_val) = scope.get(nu_protocol::IN_VARIABLE_ID, "in").cloned() {
+                scope.set(Some(*vid), Some("in"), in_val);
+            }
+            eval_expr(ctx, inner, pipe_in, scope, guard, state, emit_stmt)
+        }
         Expr::Var(vid) => {
             let name = ctx.prog.span_text(expr.span);
             if *vid == nu_protocol::IN_VARIABLE_ID || name == "$in" {
                 pipe_in
                     .cloned()
+                    .or_else(|| scope.get(*vid, "in").cloned())
                     .unwrap_or_else(|| AbsVal::Unknown(Some("$in".into())))
             } else if let Some(val) = scope.get(*vid, &name) {
                 val.clone()
@@ -458,7 +668,9 @@ fn eval_expr(
                 AbsVal::Unknown(Some(name))
             }
         }
-        Expr::FullCellPath(fcp) => eval_full_cell_path(ctx, expr, fcp, pipe_in, scope, guard, state),
+        Expr::FullCellPath(fcp) => {
+            eval_full_cell_path(ctx, expr, fcp, pipe_in, scope, guard, state)
+        }
         Expr::StringInterpolation(parts) | Expr::GlobInterpolation(parts, _) => {
             let mut all_known = true;
             let mut out = String::new();
@@ -543,9 +755,18 @@ fn eval_expr(
                 AbsVal::Unknown(Some(format!("not ({})", v.to_nu_expr())))
             }
         }
-        Expr::BinaryOp(lhs, op_expr, rhs) => eval_binary_op(ctx, lhs, op_expr, rhs, scope, guard, state),
-        Expr::Subexpression(bid) => eval_block(ctx, *bid, scope, guard, state, false, emit_stmt),
+        Expr::BinaryOp(lhs, op_expr, rhs) => {
+            eval_binary_op(ctx, lhs, op_expr, rhs, scope, guard, state)
+        }
+        Expr::Subexpression(bid) => {
+            let block = ctx.prog.working_set.get_block(*bid).clone();
+            eval_block_ref(ctx, &block, scope, pipe_in, guard, state, false, emit_stmt).0
+        }
         Expr::Block(bid) => eval_block(ctx, *bid, scope, guard, state, false, emit_stmt),
+        Expr::Closure(bid) => AbsVal::Closure {
+            bid: *bid,
+            source: ctx.prog.span_text(expr.span),
+        },
         Expr::ExternalCall(head, args) => {
             eval_external_call(ctx, expr, head, args, scope, guard, state, emit_stmt)
         }
@@ -574,10 +795,29 @@ fn eval_full_cell_path(
         };
         if let Some(val) = ctx.env_vars.get(key) {
             state.env_reads.insert(key.to_string(), val.clone());
-            return apply_cell_path(val, &fcp.tail[1..])
-                .map(AbsVal::Known)
-                .unwrap_or_else(|| AbsVal::Unknown(Some(ctx.prog.span_text(expr.span))));
+            return match apply_cell_path(val, &fcp.tail[1..]) {
+                Some(res) => AbsVal::Known(res),
+                None => {
+                    state.push_unsupported(format!(
+                        "cell-path access `{}` fails on concrete `$env.{key}` value",
+                        ctx.prog.span_text(expr.span)
+                    ));
+                    AbsVal::Unknown(None)
+                }
+            };
         }
+        push_requirement(
+            &mut state.missing_requirements,
+            RequirementEntry {
+                capability: format!("env:{key}"),
+                env: Some(key.to_string()),
+                source: Some("env_read".into()),
+                detail: Some(format!(
+                    "script reads `$env.{key}` which was not supplied in context"
+                )),
+                line: ctx.prog.line_of(expr.span),
+            },
+        );
         return AbsVal::Unknown(Some(ctx.prog.span_text(expr.span)));
     }
 
@@ -585,10 +825,17 @@ fn eval_full_cell_path(
     if fcp.tail.is_empty() {
         return head_val;
     }
-    if let Some(base) = head_val.as_known()
-        && let Some(res) = apply_cell_path(base, &fcp.tail)
-    {
-        return AbsVal::Known(res);
+    if let Some(base) = head_val.as_known() {
+        return match apply_cell_path(base, &fcp.tail) {
+            Some(res) => AbsVal::Known(res),
+            None => {
+                state.push_unsupported(format!(
+                    "cell-path access `{}` fails on concrete value",
+                    ctx.prog.span_text(expr.span)
+                ));
+                AbsVal::Unknown(None)
+            }
+        };
     }
     AbsVal::Unknown(Some(ctx.prog.span_text(expr.span)))
 }
@@ -781,6 +1028,7 @@ fn compare_num_or_str(l: &JVal, r: &JVal) -> Option<std::cmp::Ordering> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_external_call(
     ctx: &mut PevalCtx<'_>,
     expr: &Expression,
@@ -887,14 +1135,14 @@ fn record_concrete_cli(
     state: &mut PevalState,
     emit_stmt: bool,
 ) -> AbsVal {
-    if bin == "mise" && concrete_args.first().is_some_and(|a| a == "run") {
-        if let Some(task) = concrete_args
+    if bin == "mise"
+        && concrete_args.first().is_some_and(|a| a == "run")
+        && let Some(task) = concrete_args
             .iter()
             .skip(1)
             .find(|a| !a.starts_with('-') && *a != "<unknown>")
-        {
-            state.mise_tasks.insert(task.clone());
-        }
+    {
+        state.mise_tasks.insert(task.clone());
     }
 
     let resolved = ctx.catalog.resolve(bin, &concrete_args);
@@ -906,7 +1154,11 @@ fn record_concrete_cli(
     }
 
     let command_label = resolved.matched_key.unwrap_or_else(|| bin.to_string());
-    let prefix = if escaped { format!("^{bin}") } else { bin.to_string() };
+    let prefix = if escaped {
+        format!("^{bin}")
+    } else {
+        bin.to_string()
+    };
     let residual = if residual_args.is_empty() {
         prefix
     } else {
@@ -953,7 +1205,7 @@ fn eval_call(
             let body = if name == "while" {
                 call.positional_iter().nth(1)
             } else {
-                call.positional_iter().nth(0)
+                call.positional_iter().next()
             };
             let loop_guard = join_guard(guard, &name);
             if let Some(b) = body {
@@ -1013,8 +1265,10 @@ fn eval_call(
                 .is_none_or(|s| s.start < ctx.prog.base_offset)
         });
         if has_usage_attr || is_imported {
-            let mut concrete_args: Vec<String> = subwords.iter().map(|s| (*s).to_string()).collect();
-            let mut residual_args: Vec<String> = subwords.iter().map(|s| (*s).to_string()).collect();
+            let mut concrete_args: Vec<String> =
+                subwords.iter().map(|s| (*s).to_string()).collect();
+            let mut residual_args: Vec<String> =
+                subwords.iter().map(|s| (*s).to_string()).collect();
             for v in &pos_vals {
                 if let Some(s) = v.as_string_val() {
                     residual_args.push(format_ext_arg(&s));
@@ -1086,11 +1340,11 @@ fn eval_call(
     {
         let sig = decl.signature();
         let mut fn_scope = EnvScope::default();
-        let mut p_idx = 0usize;
-        for p in sig
+        for (p_idx, p) in sig
             .required_positional
             .iter()
             .chain(sig.optional_positional.iter())
+            .enumerate()
         {
             let val = pos_vals
                 .get(p_idx)
@@ -1102,17 +1356,16 @@ fn eval_call(
                 })
                 .unwrap_or(AbsVal::Known(JVal::Null));
             fn_scope.set(p.var_id, Some(&p.name), val);
-            p_idx += 1;
         }
         for f in &sig.named {
             if f.long == "help" {
                 continue;
             }
             let alt = f.long.replace('-', "_");
-            let val = match named_vals.get(&f.long).or_else(|| {
-                f.short
-                    .and_then(|c| named_vals.get(&c.to_string()))
-            }) {
+            let val = match named_vals
+                .get(&f.long)
+                .or_else(|| f.short.and_then(|c| named_vals.get(&c.to_string())))
+            {
                 Some(Some(v)) => v.clone(),
                 Some(None) => AbsVal::Known(JVal::Bool(true)),
                 None => f
@@ -1134,24 +1387,103 @@ fn eval_call(
         let all_known = pos_vals.iter().all(|v| v.as_known().is_some())
             && named_vals
                 .values()
-                .all(|v| v.as_ref().is_none_or(|a| a.as_known().is_some()));
+                .all(|v| v.as_ref().is_none_or(|a| a.as_known().is_some()))
+            && pipe_in.is_none_or(|p| p.as_known().is_some());
 
         if is_pure && all_known {
             ctx.inlining.insert(call.decl_id);
             let mut scratch = PevalState::default();
-            let result = eval_block(ctx, bid, &mut fn_scope, guard, &mut scratch, false, false);
+            let (result, _) =
+                eval_def_body(ctx, bid, &mut fn_scope, pipe_in, guard, &mut scratch, false);
             ctx.inlining.remove(&call.decl_id);
-            if result.as_known().is_some() && scratch.calls.is_empty() {
+            if result.as_known().is_some()
+                && scratch.calls.is_empty()
+                && scratch.unsupported_reasons.is_empty()
+                && scratch.missing_requirements.is_empty()
+            {
                 state.folded_const_calls += 1;
                 return result;
             }
         }
 
-        // Specialize effectful helper inline so callers see straight-line residual code!
+        // Specialize helper inline so callers see live calls, env reads, and effects cleanly.
+        let calls_before = state.calls.len();
+        let stmts_before = state.statements.len();
         ctx.inlining.insert(call.decl_id);
-        let res = eval_block(ctx, bid, &mut fn_scope, guard, state, false, emit_stmt);
+        let (res, _) = eval_def_body(ctx, bid, &mut fn_scope, pipe_in, guard, state, emit_stmt);
         ctx.inlining.remove(&call.decl_id);
+        let produced_calls = state.calls.len() > calls_before;
+        let emitted = state.statements.len() > stmts_before;
+        if produced_calls && !emitted && !emit_stmt {
+            state.push_unsupported(format!(
+                "helper `{name}` performs effects that could not be faithfully emitted into a self-contained residual"
+            ));
+        }
         return res;
+    }
+
+    // 2b. Handle `run <script>` by inspecting the target script's live requirements and effects.
+    if name == "run" {
+        let raw_target = pos_vals.first().and_then(|v| v.as_string_val());
+        if let Some(raw_path) = &raw_target
+            && let Some(resolved_path) = resolve_run_script(
+                raw_path,
+                ctx.prog.file.as_deref(),
+                ctx.workspace_root,
+                ctx.nu_lib_dirs,
+            )
+        {
+            if ctx.visited_files.insert(resolved_path.clone())
+                && let Ok(child_src) = std::fs::read_to_string(&resolved_path)
+            {
+                eval_run_child(ctx, &resolved_path, &child_src, line, guard, state);
+            }
+            state.push_unsupported(format!(
+                "`run {raw_path}` executes another script whose runtime result cannot be folded into a self-contained residual"
+            ));
+            return AbsVal::Unknown(Some(format_builtin_call(&name, &pos_vals, &named_vals)));
+        }
+        let target_label = raw_target.unwrap_or_else(|| "<unknown>".into());
+        state.calls.push(ConcreteCall {
+            phase: if guard.is_none() { "must" } else { "may" }.into(),
+            kind: EffectKind::Unknown,
+            authority: "nu:run".into(),
+            command: "run".into(),
+            args: vec![target_label.clone()],
+            escaped: false,
+            guard: guard.map(str::to_string),
+            line,
+        });
+        state.push_unsupported(format!(
+            "`run {target_label}` target could not be statically resolved"
+        ));
+        return AbsVal::Unknown(Some(format_builtin_call(&name, &pos_vals, &named_vals)));
+    }
+
+    // 2c. Handle dynamic closure invocation (`do`).
+    if name == "do" {
+        if let Some(AbsVal::Closure { bid, .. }) = pos_vals.first() {
+            let mut closure_scope = scope.clone();
+            let _ = eval_def_body(ctx, *bid, &mut closure_scope, pipe_in, guard, state, false);
+        }
+        state.calls.push(ConcreteCall {
+            phase: if guard.is_none() { "must" } else { "may" }.into(),
+            kind: EffectKind::Unknown,
+            authority: "nu:dynamic".into(),
+            command: "do".into(),
+            args: pos_vals
+                .iter()
+                .map(|v| v.as_string_val().unwrap_or_else(|| "<closure>".into()))
+                .collect(),
+            escaped: false,
+            guard: guard.map(str::to_string),
+            line,
+        });
+        state.push_unsupported(
+            "dynamic closure invocation `do` cannot be reduced into a self-contained residual"
+                .into(),
+        );
+        return AbsVal::Unknown(Some(format_builtin_call(&name, &pos_vals, &named_vals)));
     }
 
     // 3. Try folding pure Nushell builtins when inputs & args are concrete.
@@ -1160,10 +1492,19 @@ fn eval_call(
     }
 
     // 4. Builtin effect lookup (FS reads/writes, `http *`, `date now`, `random *`, etc.).
-    let concrete_path = pos_vals.first().and_then(|v| v.as_string_val());
+    let concrete_path = if matches!(name.as_str(), "mv" | "cp") {
+        pos_vals.last().and_then(|v| v.as_string_val())
+    } else {
+        pos_vals.first().and_then(|v| v.as_string_val())
+    };
     let eff = lookup_builtin_effect(&name, concrete_path.as_deref(), ctx.workspace_root);
     let residual_call = format_builtin_call(&name, &pos_vals, &named_vals);
 
+    if eff.kind == EffectKind::Unknown && eff.authority == "nu:dynamic" {
+        state.push_unsupported(format!(
+            "dynamic Nushell construct `{name}` cannot be reduced into a self-contained residual"
+        ));
+    }
     if eff.kind != EffectKind::Pure {
         for r in &eff.reads {
             state.reads.insert(r.clone());
@@ -1201,18 +1542,20 @@ fn eval_if(
     state: &mut PevalState,
     emit_stmt: bool,
 ) -> AbsVal {
-    let Some(cond_e) = call.positional_iter().nth(0) else {
+    let Some(cond_e) = call.positional_iter().next() else {
         return AbsVal::Known(JVal::Null);
     };
     let cond_val = eval_expr(ctx, cond_e, None, scope, guard, state, false);
     if let Some(b) = cond_val.as_bool() {
         state.pruned_branches += 1;
         return if b {
-            call.positional_iter().nth(1)
+            call.positional_iter()
+                .nth(1)
                 .map(|t| eval_expr(ctx, t, None, scope, guard, state, emit_stmt))
                 .unwrap_or(AbsVal::Known(JVal::Null))
         } else {
-            call.positional_iter().nth(2)
+            call.positional_iter()
+                .nth(2)
                 .map(|e| eval_expr(ctx, e, None, scope, guard, state, emit_stmt))
                 .unwrap_or(AbsVal::Known(JVal::Null))
         };
@@ -1223,21 +1566,62 @@ fn eval_if(
     let then_guard = join_guard(guard, &cond_src);
     let mut then_scope = scope.clone();
     let then_stmt_start = state.statements.len();
-    if let Some(t) = call.positional_iter().nth(1) {
-        eval_expr(ctx, t, None, &mut then_scope, Some(&then_guard), state, true);
+    let then_val = call
+        .positional_iter()
+        .nth(1)
+        .map(|t| {
+            eval_expr(
+                ctx,
+                t,
+                None,
+                &mut then_scope,
+                Some(&then_guard),
+                state,
+                true,
+            )
+        })
+        .unwrap_or(AbsVal::Known(JVal::Null));
+    let mut then_stmts: Vec<String> = state.statements.drain(then_stmt_start..).collect();
+    if then_stmts.is_empty()
+        && let Some(expr_str) = residual_value_expr(&then_val)
+    {
+        then_stmts.push(expr_str);
     }
-    let then_stmts: Vec<String> = state.statements.drain(then_stmt_start..).collect();
 
     let else_guard = join_guard(guard, &format!("not ({cond_src})"));
     let mut else_scope = scope.clone();
     let else_stmt_start = state.statements.len();
-    if let Some(e) = call.positional_iter().nth(2) {
-        eval_expr(ctx, e, None, &mut else_scope, Some(&else_guard), state, true);
+    let has_else = call.positional_iter().nth(2).is_some();
+    let else_val = call
+        .positional_iter()
+        .nth(2)
+        .map(|e| {
+            eval_expr(
+                ctx,
+                e,
+                None,
+                &mut else_scope,
+                Some(&else_guard),
+                state,
+                true,
+            )
+        })
+        .unwrap_or(AbsVal::Known(JVal::Null));
+    let mut else_stmts: Vec<String> = state.statements.drain(else_stmt_start..).collect();
+    if else_stmts.is_empty()
+        && has_else
+        && let Some(expr_str) = residual_value_expr(&else_val)
+    {
+        else_stmts.push(expr_str);
     }
-    let else_stmts: Vec<String> = state.statements.drain(else_stmt_start..).collect();
 
-    if emit_stmt && (!then_stmts.is_empty() || !else_stmts.is_empty()) {
-        let mut s = format!("if ({cond_src}) {{\n");
+    if !then_stmts.is_empty() || !else_stmts.is_empty() {
+        let cond_wrapped = if cond_src.starts_with('(') && cond_src.ends_with(')') {
+            cond_src
+        } else {
+            format!("({cond_src})")
+        };
+        let mut s = format!("if {cond_wrapped} {{\n");
         for line in &then_stmts {
             s.push_str(&format!("  {line}\n"));
         }
@@ -1249,10 +1633,21 @@ fn eval_if(
             }
             s.push('}');
         }
-        state.statements.push(s);
+        if emit_stmt {
+            state.statements.push(s.clone());
+        }
+        return AbsVal::Unknown(Some(s));
     }
 
     AbsVal::Unknown(None)
+}
+
+fn residual_value_expr(val: &AbsVal) -> Option<String> {
+    match val {
+        AbsVal::Known(v) if !v.is_null() => Some(jval_to_nu_literal(v)),
+        AbsVal::Unknown(Some(s)) if !s.is_empty() => Some(s.clone()),
+        _ => None,
+    }
 }
 
 fn eval_match(
@@ -1263,7 +1658,7 @@ fn eval_match(
     state: &mut PevalState,
     emit_stmt: bool,
 ) -> AbsVal {
-    let Some(scrut_e) = call.positional_iter().nth(0) else {
+    let Some(scrut_e) = call.positional_iter().next() else {
         return AbsVal::Known(JVal::Null);
     };
     let Some(arms_e) = call.positional_iter().nth(1) else {
@@ -1291,7 +1686,15 @@ fn eval_match(
         let pat_src = ctx.prog.span_text(pat.span);
         let arm_guard = join_guard(guard, &format!("match {pat_src}"));
         let mut arm_scope = scope.clone();
-        eval_expr(ctx, body, None, &mut arm_scope, Some(&arm_guard), state, emit_stmt);
+        eval_expr(
+            ctx,
+            body,
+            None,
+            &mut arm_scope,
+            Some(&arm_guard),
+            state,
+            emit_stmt,
+        );
     }
     AbsVal::Unknown(None)
 }
@@ -1329,7 +1732,7 @@ fn eval_for(
     state: &mut PevalState,
     emit_stmt: bool,
 ) -> AbsVal {
-    let Some(var_e) = call.positional_iter().nth(0) else {
+    let Some(var_e) = call.positional_iter().next() else {
         return AbsVal::Known(JVal::Null);
     };
     let Some(iter_e) = call.positional_iter().nth(1) else {
@@ -1358,7 +1761,15 @@ fn eval_for(
         vname.as_deref(),
         AbsVal::Unknown(vname.as_ref().map(|n| format!("${n}"))),
     );
-    eval_expr(ctx, body_e, None, &mut loop_scope, Some(&loop_guard), state, emit_stmt);
+    eval_expr(
+        ctx,
+        body_e,
+        None,
+        &mut loop_scope,
+        Some(&loop_guard),
+        state,
+        emit_stmt,
+    );
     AbsVal::Unknown(None)
 }
 
@@ -1372,13 +1783,22 @@ fn eval_try(
 ) -> AbsVal {
     let try_guard = join_guard(guard, "try");
     let res = call
-        .positional_iter().nth(0)
+        .positional_iter()
+        .next()
         .map(|b| eval_expr(ctx, b, None, scope, Some(&try_guard), state, emit_stmt))
         .unwrap_or(AbsVal::Known(JVal::Null));
     if let Some(catch_e) = call.positional_iter().nth(1) {
         let catch_guard = join_guard(guard, "catch");
         let mut catch_scope = scope.clone();
-        eval_expr(ctx, catch_e, None, &mut catch_scope, Some(&catch_guard), state, false);
+        eval_expr(
+            ctx,
+            catch_e,
+            None,
+            &mut catch_scope,
+            Some(&catch_guard),
+            state,
+            false,
+        );
     }
     res
 }
@@ -1626,10 +2046,9 @@ fn format_ext_arg(arg: &str) -> String {
     if arg.is_empty() {
         return "\"\"".into();
     }
-    let simple = arg
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | ':' | '@' | '=' | '+' | '-'))
-        && !arg.starts_with('$');
+    let simple = arg.chars().all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | ':' | '@' | '=' | '+' | '-')
+    }) && !arg.starts_with('$');
     if simple {
         arg.to_string()
     } else {
@@ -1668,9 +2087,7 @@ fn format_toml_string_array(items: &[String]) -> String {
     format!("[{}]", vals.join(", "))
 }
 
-/// Assemble the canonical executable residual Nushell script, embedding `#MISE` provenance
-/// headers (`tools`, `env`, `sources`, `outputs`) directly above the residual statements so the
-/// executed artifact and cache invalidation key are one and the same.
+/// Assemble the canonical executable residual Nushell script, embedding `#MISE` provenance headers (`tools`, `env`, `sources`, `outputs`) directly above the residual statements so the executed artifact and cache invalidation key are one and the same.
 fn assemble_residual_script(
     concrete_tools: &BTreeMap<String, String>,
     concrete_env: &BTreeMap<String, JVal>,
@@ -1691,7 +2108,10 @@ fn assemble_residual_script(
         .map(|(k, v)| (k.clone(), jval_to_plain_string(v)))
         .collect();
     if !env_strings.is_empty() {
-        lines.push(format!("#MISE env={}", format_toml_inline_table(&env_strings)));
+        lines.push(format!(
+            "#MISE env={}",
+            format_toml_inline_table(&env_strings)
+        ));
     }
     if !concrete_reads.is_empty() {
         lines.push(format!(
@@ -1709,19 +2129,97 @@ fn assemble_residual_script(
     lines.join("\n")
 }
 
-/// Verify the emitted canonical residual script parses cleanly in `nu_parser`.
-fn verify_residual_parses(residual: &str, _prog: &ParsedProgram<'_>) -> bool {
-    if residual.trim().is_empty() {
-        return true;
+fn eval_run_child(
+    ctx: &PevalCtx<'_>,
+    child_path: &Path,
+    child_src: &str,
+    call_line: usize,
+    guard: Option<&str>,
+    state: &mut PevalState,
+) {
+    let child_engine = build_engine(Some(child_path), ctx.nu_lib_dirs);
+    let child_prog = parse_program(&child_engine, child_src, Some(child_path));
+    let mut child_scope = EnvScope::default();
+    let mut child_state = PevalState::default();
+    let mut child_ctx = PevalCtx {
+        prog: &child_prog,
+        pure_decls: &HashSet::new(),
+        catalog: ctx.catalog,
+        env_vars: ctx.env_vars,
+        workspace_root: ctx.workspace_root,
+        nu_lib_dirs: ctx.nu_lib_dirs,
+        inlining: HashSet::new(),
+        visited_files: ctx.visited_files.clone(),
+    };
+    if let Some(main_id) = child_prog.entrypoint_decl {
+        let sig = child_prog.working_set.get_decl(main_id).signature();
+        bind_signature_params(&sig, &serde_json::Map::new(), &mut child_scope);
+        if let Some(bid) = child_prog.working_set.get_decl(main_id).block_id() {
+            child_ctx.inlining.insert(main_id);
+            let _ = eval_def_body(
+                &mut child_ctx,
+                bid,
+                &mut child_scope,
+                None,
+                guard,
+                &mut child_state,
+                false,
+            );
+        }
+    } else {
+        let root_block = child_prog.root_block.clone();
+        let _ = eval_block_ref(
+            &mut child_ctx,
+            &root_block,
+            &mut child_scope,
+            None,
+            guard,
+            &mut child_state,
+            true,
+            false,
+        );
     }
-    let mut working_set = StateWorkingSet::new(&ENGINE);
+    for mut call in child_state.calls {
+        call.line = call_line;
+        state.calls.push(call);
+    }
+    state.reads.extend(child_state.reads);
+    state.writes.extend(child_state.writes);
+    state.mise_tasks.extend(child_state.mise_tasks);
+    for (k, v) in child_state.env_reads {
+        state.env_reads.insert(k, v);
+    }
+    for mut req in child_state.missing_requirements {
+        req.line = call_line;
+        push_requirement(&mut state.missing_requirements, req);
+    }
+    for r in child_state.unsupported_reasons {
+        state.push_unsupported(r);
+    }
+}
+
+/// Verify the emitted canonical residual script parses cleanly in `nu_parser`.
+fn verify_residual_parses(
+    residual: &str,
+    prog: &ParsedProgram<'_>,
+    nu_lib_dirs: &[PathBuf],
+) -> Result<(), String> {
+    if residual.trim().is_empty() {
+        return Ok(());
+    }
+    let engine = build_engine(prog.file.as_deref(), nu_lib_dirs);
+    let mut working_set = StateWorkingSet::new(&engine);
     nu_parser::parse(&mut working_set, None, residual.as_bytes(), false);
-    working_set.parse_errors.is_empty()
+    if let Some(first) = working_set.parse_errors.first() {
+        Err(first.to_string())
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{PlanInput, plan_script};
+    use super::super::{AnalysisKind, EffectStatus, PlanInput, plan_script};
     use super::*;
 
     #[test]
@@ -1753,26 +2251,30 @@ def main [--live, --mode: string = "graph"] {
         tool_specs.insert("jj".into(), ("jujutsu".into(), "0.47.1".into()));
 
         let report = plan_script(&PlanInput {
-            file: None,
             source: src.into(),
             args,
-            vars: BTreeMap::new(),
             declared_tools: vec!["mergiraf".into(), "jj".into()],
             tool_specs: tool_specs.clone(),
-            nu_lib_dirs: Vec::new(),
-            workspace_root: None,
             catalog: EffectCatalog::with_defaults(),
+            ..PlanInput::default()
         });
 
         assert_eq!(report.static_audit.verdict, "observe");
-        assert!(report.static_audit.tools.escaped.contains(&"jj".to_string()));
+        assert!(
+            report
+                .static_audit
+                .tools
+                .escaped
+                .contains(&"jj".to_string())
+        );
         assert_eq!(report.static_audit.const_functions.len(), 1);
         assert!(report.static_audit.const_functions[0].declared_const);
         assert!(report.static_audit.const_functions[0].inferred_pure);
 
         assert_eq!(report.partial_eval.verdict, "pure");
-        assert_eq!(report.partial_eval.cell_kind, "derivation");
-        assert!(report.partial_eval.cacheable);
+        assert_eq!(report.analysis.kind, AnalysisKind::Closed);
+        assert_eq!(report.analysis.effect_status, EffectStatus::EffectFree);
+        assert!(report.analysis.pure);
         assert!(report.partial_eval.pruned_branches >= 2);
         assert_eq!(
             report.partial_eval.concrete_reads,
@@ -1802,20 +2304,19 @@ def main [--live, --mode: string = "graph"] {
         vars2.insert("ARCH_OUT".into(), JVal::String("live.json".into()));
 
         let report2 = plan_script(&PlanInput {
-            file: None,
             source: src.into(),
             args: args2,
             vars: vars2,
             declared_tools: vec!["mergiraf".into(), "jj".into()],
             tool_specs,
-            nu_lib_dirs: Vec::new(),
-            workspace_root: None,
             catalog: EffectCatalog::with_defaults(),
+            ..PlanInput::default()
         });
 
         assert_eq!(report2.partial_eval.verdict, "observe");
-        assert_eq!(report2.partial_eval.cell_kind, "observation");
-        assert!(!report2.partial_eval.cacheable);
+        assert_eq!(report2.analysis.kind, AnalysisKind::Closed);
+        assert_eq!(report2.analysis.effect_status, EffectStatus::Effectful);
+        assert!(!report2.analysis.pure);
         assert_eq!(report2.partial_eval.folded_const_calls, 1);
         assert!(report2.partial_eval.concrete_tools.is_empty());
         assert_eq!(
@@ -1844,15 +2345,12 @@ mergiraf merge a.toml b.toml c.toml -o ($env.OUT_PATH)
         vars.insert("UNUSED_VAR".into(), JVal::String("ignored".into()));
 
         let report = plan_script(&PlanInput {
-            file: None,
             source: src.into(),
-            args: serde_json::Map::new(),
             vars,
             declared_tools: vec!["mergiraf".into(), "jq".into()],
             tool_specs,
-            nu_lib_dirs: Vec::new(),
-            workspace_root: None,
             catalog: EffectCatalog::with_defaults(),
+            ..PlanInput::default()
         });
 
         assert_eq!(
@@ -1869,15 +2367,28 @@ mergiraf merge a.toml b.toml c.toml -o ($env.OUT_PATH)
                 ("TZ".into(), JVal::String("UTC".into())),
             ])
         );
-        assert!(report.partial_eval.residual_script.contains("#MISE tools={jq=\"1.7.1\", mergiraf=\"0.16.0\"}"));
-        assert!(report.partial_eval.residual_script.contains("#MISE env={OUT_PATH=\"out.toml\", TZ=\"UTC\"}"));
+        assert!(
+            report
+                .partial_eval
+                .residual_script
+                .contains("#MISE tools={jq=\"1.7.1\", mergiraf=\"0.16.0\"}")
+        );
+        assert!(
+            report
+                .partial_eval
+                .residual_script
+                .contains("#MISE env={OUT_PATH=\"out.toml\", TZ=\"UTC\"}")
+        );
         assert!(report.partial_eval.residual_parses);
 
         // Round-trip `#MISE` header parsing on the emitted residual itself.
         let parsed = super::super::parse_mise_header(&report.partial_eval.residual_script);
         assert_eq!(parsed.tools, report.partial_eval.concrete_tools);
         assert_eq!(parsed.env.get("TZ").map(String::as_str), Some("UTC"));
-        assert_eq!(parsed.env.get("OUT_PATH").map(String::as_str), Some("out.toml"));
+        assert_eq!(
+            parsed.env.get("OUT_PATH").map(String::as_str),
+            Some("out.toml")
+        );
     }
 
     #[test]
@@ -1894,24 +2405,41 @@ def main [--items: list<string> = ["a.txt", "b.txt"]] {
 }
 "#;
         let report = plan_script(&PlanInput {
-            file: None,
             source: src.into(),
-            args: serde_json::Map::new(),
-            vars: BTreeMap::new(),
             declared_tools: vec!["jj".into()],
-            tool_specs: BTreeMap::new(),
-            nu_lib_dirs: Vec::new(),
-            workspace_root: None,
             catalog: EffectCatalog::with_defaults(),
+            ..PlanInput::default()
         });
 
         assert_eq!(report.partial_eval.verdict, "workspace");
-        assert!(report.partial_eval.cacheable);
+        assert_eq!(report.analysis.kind, AnalysisKind::Closed);
+        assert_eq!(report.analysis.effect_status, EffectStatus::Effectful);
+        assert!(!report.analysis.pure);
         assert!(report.partial_eval.residual_script.contains("if ("));
-        assert!(report.partial_eval.residual_script.contains("open \"a.txt\""));
-        assert!(report.partial_eval.residual_script.contains("open \"b.txt\""));
-        assert!(report.partial_eval.concrete_reads.contains(&"a.txt".to_string()));
-        assert!(report.partial_eval.concrete_reads.contains(&"b.txt".to_string()));
+        assert!(
+            report
+                .partial_eval
+                .residual_script
+                .contains("open \"a.txt\"")
+        );
+        assert!(
+            report
+                .partial_eval
+                .residual_script
+                .contains("open \"b.txt\"")
+        );
+        assert!(
+            report
+                .partial_eval
+                .concrete_reads
+                .contains(&"a.txt".to_string())
+        );
+        assert!(
+            report
+                .partial_eval
+                .concrete_reads
+                .contains(&"b.txt".to_string())
+        );
         assert!(
             report.partial_eval.residual_parses,
             "residual did not parse:\n{}",
@@ -1932,15 +2460,10 @@ def main [] {
 }
 "#;
         let report = plan_script(&PlanInput {
-            file: None,
             source: src.into(),
-            args: serde_json::Map::new(),
-            vars: BTreeMap::new(),
             declared_tools: vec!["jj".into()],
-            tool_specs: BTreeMap::new(),
-            nu_lib_dirs: Vec::new(),
-            workspace_root: None,
             catalog: EffectCatalog::with_defaults(),
+            ..PlanInput::default()
         });
 
         assert!(
@@ -1964,5 +2487,7 @@ def main [] {
                 .contains(&"mystery-tool".to_string())
         );
         assert_eq!(report.partial_eval.verdict, "unknown");
+        assert_eq!(report.analysis.effect_status, EffectStatus::Unknown);
+        assert!(!report.analysis.pure);
     }
 }
