@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -273,6 +273,18 @@ fn assemble_from(
     if !source.is_dir() {
         return Err(Diagnostic::new(source, "not a file or a directory"));
     }
+    assemble_directory(source, texts, context, &BTreeSet::new())
+}
+
+/// Assemble a directory with a host-selected set of deferred script files.
+/// Deferring a group's `mod.nu` defers the entire group.
+/// The root and its declarations are always checked together.
+pub fn assemble_directory(
+    source: &Path,
+    texts: &Texts,
+    context: Option<&SpecContext>,
+    deferred: &BTreeSet<PathBuf>,
+) -> Result<Assembled, Diagnostic> {
     let mut bodies = BTreeMap::new();
     let mut headers = BTreeMap::new();
     let mut effects = CommandEffects::new();
@@ -289,6 +301,7 @@ fn assemble_from(
     }
     spec.cmd.name = spec.bin.clone();
     let mut lifted = LiftedScriptMeta {
+        deferred,
         bodies: &mut bodies,
         headers: &mut headers,
         effects: &mut effects,
@@ -585,6 +598,7 @@ fn group_header(
 }
 
 struct LiftedScriptMeta<'a> {
+    deferred: &'a BTreeSet<PathBuf>,
     bodies: &'a mut BTreeMap<CommandPath, PathBuf>,
     headers: &'a mut BTreeMap<CommandPath, Header>,
     effects: &'a mut CommandEffects,
@@ -620,6 +634,9 @@ fn children(
         } else {
             continue;
         };
+        if lifted.deferred.contains(&body) {
+            continue;
+        }
         let path = parent.child(&name);
         let Some(script) = read_subcommand_header_in(&body, &name, texts, context)? else {
             continue;
@@ -718,9 +735,9 @@ fn insert_nested(
     }
 }
 
-/// A file owns the declarations below it up to the next file. Static
-/// declarations need module exports. Mounted commands are delegated to the
-/// script that mounted them and can be discovered only at invocation time.
+/// A file owns the declarations below it up to the next file.
+/// Static declarations need module exports.
+/// Mounted commands delegate to the script that mounted them.
 fn script_source(
     spec: &mut usage::Spec,
     header: &Path,

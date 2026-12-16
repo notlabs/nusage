@@ -205,7 +205,7 @@ fn runs_with_nusage(path: &Path, texts: &Texts) -> bool {
 /// The command the script is in its tree, and the commands below it, each with the words that select it after the script.
 fn commands_of(script: &Path, texts: &Texts) -> Result<Vec<(Vec<String>, Command)>, Diagnostic> {
     let (root, path) = place_in_tree(script)?;
-    let (_, tree) = crate::mise_host::assemble_and_model(&root, texts, None)?;
+    let (_, tree) = crate::mise_host::assemble_for_command(&root, &path, texts, None)?;
     let depth = path.words().len();
     Ok(tree
         .commands

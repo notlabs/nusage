@@ -36,7 +36,7 @@ pub use merge::merge_kdl;
 pub use mise::{SpecContext, SuppliedTaskType, SuppliedTemplate};
 pub use require::{CommandRequirements, NODE as REQUIRE_NODE, RequirementSpec};
 pub use tree::{
-    Assembled, CommandPath, Provider, Source, assemble, assemble_http, assemble_in,
-    assemble_in_with_context, assemble_protocol, assemble_text, assemble_with,
+    Assembled, CommandPath, Provider, Source, assemble, assemble_directory, assemble_http,
+    assemble_in, assemble_in_with_context, assemble_protocol, assemble_text, assemble_with,
     assemble_with_context, command_at, is_task_type_name, task_type_refs,
 };

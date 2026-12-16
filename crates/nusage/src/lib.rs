@@ -227,8 +227,8 @@ pub fn check_script_with_context(
             None => analysis.line,
         };
     } else if calls::has_script_parent(&abs) {
-        let (root, _) = calls::place_in_tree(&abs)?;
-        mise_host::assemble_and_model(&root, &nusage_spec::Texts::new(), spec_context)?;
+        let (root, path) = calls::place_in_tree(&abs)?;
+        mise_host::assemble_for_command(&root, &path, &nusage_spec::Texts::new(), spec_context)?;
     }
 
     let mut catalog = nusage_nu::plan::EffectCatalog::with_defaults();

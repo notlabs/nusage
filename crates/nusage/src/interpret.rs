@@ -110,7 +110,7 @@ fn route_with(
 ) -> Result<(Parsed, PathBuf, Option<Selected>), Diagnostic> {
     let (root, path) = crate::calls::place_in_tree(script)?;
     let (mut assembled, tree) =
-        crate::mise_host::assemble_and_model(&root, &Texts::new(), context)?;
+        crate::mise_host::assemble_for_command(&root, &path, &Texts::new(), context)?;
     tree.commands
         .iter()
         .find(|command| command.path == path)

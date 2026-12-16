@@ -134,6 +134,72 @@ fn a_script_runs_as_nushell_runs_one() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn direct_commands_do_not_require_sibling_templates() {
+    let dir = scripts(&[
+        (
+            "tools/mod.nu",
+            "#!/usr/bin/env nus\n#USAGE subcommand_required #true\n",
+        ),
+        (
+            "tools/local.nu",
+            "#!/usr/bin/env nus\n#USAGE arg (int)\"<id>\"\n$usage.args.id + 1\n",
+        ),
+        (
+            "tools/hosted.nu",
+            "#!/usr/bin/env nus\n#MISE extends=\"project\"\n$usage\n",
+        ),
+        (
+            "tools/nested/mod.nu",
+            "#!/usr/bin/env nus\n#MISE extends=\"parent\"\n",
+        ),
+        ("tools/nested/child.nu", "#!/usr/bin/env nus\n$usage\n"),
+        ("caller.nu", "#!/usr/bin/env nus\n./tools/local.nu 41\n"),
+    ]);
+    let Ok(nu) = Command::new("nu")
+        .args(["-n", "-c", "$nu.current-exe"])
+        .output()
+    else {
+        assert_ne!(std::env::var("CI").as_deref(), Ok("true"));
+        return;
+    };
+    std::os::unix::fs::symlink(stdout(&nu), dir.join("nu")).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_nus"))
+            .current_dir(&dir)
+            .env_clear()
+            .env("PATH", &dir)
+            .env("HOME", &dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [&["tools/local.nu", "41"][..], &["caller.nu"]] {
+        let output = run(args);
+        assert_eq!(stdout(&output), "42", "{output:?}");
+    }
+    let check = run(&["check", "tools/local.nu"]);
+    assert!(check.status.success(), "{check:?}");
+    let plan = run(&["plan", "--strict", "tools/local.nu", "--", "41"]);
+    assert!(plan.status.success(), "{plan:?}");
+    let report: nusage_nu::plan::PlanReport = serde_json::from_slice(&plan.stdout).unwrap();
+    assert_eq!(report.partial_eval.residual_script.trim(), "42");
+    for (args, template) in [
+        (&["tools/hosted.nu"][..], "project"),
+        (&["tools/nested/child.nu"], "parent"),
+        (&["check", "tools"], "project"),
+    ] {
+        let output = run(args);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(template),
+            "{output:?}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn calls_may_go_round() {
     let dir = scripts(&[(

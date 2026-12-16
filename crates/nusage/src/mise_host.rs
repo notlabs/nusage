@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
 
-use nusage_model::CommandTree;
+use nusage_model::{CommandPath, CommandTree};
 use nusage_spec::{
     Assembled, Diagnostic, SpecContext, SuppliedTaskType, SuppliedTemplate, Texts,
     assemble_in_with_context, script_mise_extends, task_type_refs,
@@ -296,10 +296,9 @@ fn require_resolved_template_usage(
 
 fn resolve_live_templates(
     root: &Path,
-    texts: &Texts,
+    refs: Vec<(PathBuf, String, usize)>,
     cached: &mut Option<Vec<MiseListedTask>>,
 ) -> Result<BTreeMap<String, SuppliedTemplate>, Diagnostic> {
-    let refs = collect_extends_refs(root, texts);
     if refs.is_empty() {
         return Ok(BTreeMap::new());
     }
@@ -492,7 +491,7 @@ pub fn assemble_script(
         return assemble_in_with_context(root, texts, Some(ctx));
     }
     let mut cached = None;
-    let templates = resolve_live_templates(root, texts, &mut cached)?;
+    let templates = resolve_live_templates(root, collect_extends_refs(root, texts), &mut cached)?;
     let ctx = SpecContext {
         templates,
         task_types: BTreeMap::new(),
@@ -506,18 +505,50 @@ pub fn assemble_and_model(
     texts: &Texts,
     explicit: Option<&SpecContext>,
 ) -> Result<(Assembled, CommandTree), Diagnostic> {
+    assemble_for_command(root, &CommandPath::root(), texts, explicit)
+}
+
+/// A direct file invocation fixes the command prefix before Usage parses argv.
+/// Only its ancestors and descendants can supply inherited templates.
+/// Keep ordinary siblings available, notably `choices run` providers.
+pub(crate) fn assemble_for_command(
+    root: &Path,
+    requested: &CommandPath,
+    texts: &Texts,
+    explicit: Option<&SpecContext>,
+) -> Result<(Assembled, CommandTree), Diagnostic> {
+    let mut refs = collect_extends_refs(root, texts);
+    let mut deferred = BTreeSet::new();
+    if !requested.is_root() {
+        for (file, _, _) in &refs {
+            let (_, path) = crate::calls::place_in_tree(file)?;
+            if !requested.words().starts_with(path.words())
+                && !path.words().starts_with(requested.words())
+            {
+                deferred.insert(file.clone());
+            }
+        }
+        refs.retain(|(file, _, _)| !deferred.contains(file));
+    }
+    let assemble = |context| {
+        if deferred.is_empty() {
+            assemble_in_with_context(root, texts, context)
+        } else {
+            nusage_spec::assemble_directory(root, texts, context, &deferred)
+        }
+    };
     if let Some(ctx) = explicit {
-        let assembled = assemble_in_with_context(root, texts, Some(ctx))?;
+        let assembled = assemble(Some(ctx))?;
         let tree = nusage_model::model_with_context(&assembled, Some(ctx))?;
         return Ok((assembled, tree));
     }
     let mut cached = None;
-    let templates = resolve_live_templates(root, texts, &mut cached)?;
+    let templates = resolve_live_templates(root, refs, &mut cached)?;
     let mut ctx = SpecContext {
         templates,
         task_types: BTreeMap::new(),
     };
-    let assembled = assemble_in_with_context(root, texts, (!ctx.is_empty()).then_some(&ctx))?;
+    let assembled = assemble((!ctx.is_empty()).then_some(&ctx))?;
     let task_types = resolve_live_task_types(root, &assembled, &mut cached)?;
     ctx.task_types = task_types;
     let tree = nusage_model::model_with_context(&assembled, (!ctx.is_empty()).then_some(&ctx))?;

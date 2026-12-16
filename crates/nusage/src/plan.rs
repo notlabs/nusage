@@ -811,8 +811,12 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
         } else {
             path
         };
-        let (assembled, tree) =
-            crate::mise_host::assemble_and_model(&root, &Texts::new(), explicit_spec_ctx.as_ref())?;
+        let (assembled, tree) = crate::mise_host::assemble_for_command(
+            &root,
+            &target,
+            &Texts::new(),
+            explicit_spec_ctx.as_ref(),
+        )?;
         let command = tree
             .commands
             .into_iter()

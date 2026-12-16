@@ -204,7 +204,7 @@ fn command_of(
     spec_context: Option<&SpecContext>,
 ) -> Result<(Command, bool), Diagnostic> {
     let (root, path) = calls::place_in_tree(script)?;
-    let (_, tree) = mise_host::assemble_and_model(&root, texts, spec_context)?;
+    let (_, tree) = mise_host::assemble_for_command(&root, &path, texts, spec_context)?;
     let commands = tree.commands;
     let command = commands
         .iter()

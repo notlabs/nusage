@@ -23,8 +23,13 @@ pub(crate) fn resolve_schema(path: &Path) -> Result<(String, bool), String> {
             (path.to_path_buf(), nusage_spec::CommandPath::root())
         };
         let (_, tree) = if is_nu {
-            crate::mise_host::assemble_and_model(&root, &nusage_spec::Texts::new(), None)
-                .map_err(|err| format!("{}: {err}", path.display()))?
+            crate::mise_host::assemble_for_command(
+                &root,
+                &cmd_path,
+                &nusage_spec::Texts::new(),
+                None,
+            )
+            .map_err(|err| format!("{}: {err}", path.display()))?
         } else {
             let assembled =
                 nusage_spec::assemble(&root).map_err(|err| format!("{}: {err}", path.display()))?;
