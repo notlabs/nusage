@@ -11,7 +11,7 @@ use std::process::Command as Process;
 
 use nu_protocol::{Record, Span, Value};
 use nusage_model::{
-    Command, Encoder, Execution, Framing, Param, ParamKind, Structured, StructuredInput, TaskType,
+    Command, Encoder, Framing, Param, ParamKind, Structured, StructuredInput, TaskType,
     value_from_text,
 };
 use nusage_spec::{Diagnostic, SpecContext, Texts};
@@ -42,12 +42,18 @@ pub fn parse_with_context(
     Ok(route_offline(script, args, context)?.0)
 }
 
-/// Keep the selected body and its input contract together with the offline parse.
+/// The selected command and its original input declaration for planning.
+/// Both come from the assembled tree, including sidecars and inherited contracts.
+pub(crate) struct Selected {
+    pub command: Command,
+    pub input: Option<nusage_spec::InputSpec>,
+}
+
 pub(crate) fn route_offline(
     script: &Path,
     args: &[String],
     context: Option<&SpecContext>,
-) -> Result<(Parsed, Option<Command>), Diagnostic> {
+) -> Result<(Parsed, Option<Selected>), Diagnostic> {
     let (parsed, _, command) = route_with(script, args, false, context)?;
     Ok((parsed, command))
 }
@@ -101,12 +107,11 @@ fn route_with(
     args: &[String],
     run_choices: bool,
     context: Option<&SpecContext>,
-) -> Result<(Parsed, PathBuf, Option<Command>), Diagnostic> {
+) -> Result<(Parsed, PathBuf, Option<Selected>), Diagnostic> {
     let (root, path) = crate::calls::place_in_tree(script)?;
     let (mut assembled, tree) =
         crate::mise_host::assemble_and_model(&root, &Texts::new(), context)?;
-    let command = tree
-        .commands
+    tree.commands
         .iter()
         .find(|command| command.path == path)
         .ok_or_else(|| {
@@ -155,26 +160,27 @@ fn route_with(
         .commands
         .iter()
         .find(|candidate| candidate.path.words() == selected)
-        .unwrap_or(command);
+        .ok_or_else(|| {
+            Diagnostic::new(script, format!("no command for `{}`", selected.join(" ")))
+        })?;
     let record =
         usage_record(command, &parsed).map_err(|message| Diagnostic::new(script, message))?;
-    let run = match &command.execution {
-        Execution::Script(body) => body.clone(),
-        // The interpreter runs scripts; a spec's commands never reach it.
-        Execution::External
-        | Execution::Request(_)
-        | Execution::Graphql(_)
-        | Execution::Rpc(_)
-        | Execution::Mcp(_)
-        | Execution::Grpc(_)
-        | Execution::Service => script.to_path_buf(),
+    let run = command
+        .execution
+        .script()
+        .ok_or_else(|| Diagnostic::new(script, format!("`{}` needs a subcommand", command.path)))?
+        .to_path_buf();
+    let selected = Selected {
+        command: command.clone(),
+        input: assembled.input(&command.path),
     };
-    Ok((Parsed::Record(record), run, Some(command.clone())))
+    Ok((Parsed::Record(record), run, Some(selected)))
 }
 
 /// Run the script with the arguments; the exit code is the script's, or 0 after printing help, or 2 when usage rejects the arguments.
 pub fn interpret(script: &Path, args: &[String]) -> Result<i32, Diagnostic> {
     let (parsed, run, command) = route_with(script, args, true, None)?;
+    let command = command.map(|selected| selected.command);
     let record = match parsed {
         Parsed::Help(page) => {
             println!("{page}");
@@ -299,30 +305,31 @@ fn program(
             emit_task_resolution(&mut code, "flags", param);
         }
     }
-    let mut stdin_var = "$in".to_string();
+    let mut stdin_var = "in";
     if has_stdin
         && let Some(cmd) = command
         && let Some(input) = cmd.input.as_ref()
     {
         emit_input_boundary(&mut code, script, cmd, input)?;
-        stdin_var = "$__nusage_in".to_string();
+        stdin_var = "__nusage_in";
     }
     let source =
         std::fs::read_to_string(script).map_err(|err| Diagnostic::new(script, err.to_string()))?;
     let takes_arg = nusage_nu::script_bindings_at(script, &source)
         .map_err(|err| Diagnostic::new(script, err.to_string()))?
         .main_takes_arg;
-    let run_expr = if takes_arg {
-        format!(
-            "{stdin_var} | run {} $usage",
-            nusage_nu::word(&script.to_string_lossy())
-        )
-    } else {
-        format!(
-            "{stdin_var} | run {}",
-            nusage_nu::word(&script.to_string_lossy())
-        )
-    };
+    let invocation = crate::calls::invocation(
+        script.to_string_lossy().into_owned(),
+        command.and_then(|cmd| cmd.execution.handler()),
+        takes_arg,
+        stdin_var,
+    )
+    .map_err(|why| Diagnostic::new(script, why.to_string()))?;
+    let run_expr = nusage_nu::print(&nusage_nu::Module {
+        preamble: invocation,
+        items: Vec::new(),
+    });
+    let run_expr = run_expr.trim();
     if let Some(structured) = command.and_then(|cmd| active_schema(cmd, record))
         && let Some(schema) = structured.schema.as_deref()
     {
@@ -353,7 +360,7 @@ fn program(
             schema = nusage_nu::word(&schema_file.to_string_lossy()),
         ));
     } else {
-        code.push_str(&run_expr);
+        code.push_str(run_expr);
         code.push('\n');
     }
     Ok(code)

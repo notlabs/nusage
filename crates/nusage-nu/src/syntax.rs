@@ -238,8 +238,11 @@ pub enum Completer {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
-    /// `use PATH *`: import a module's commands into this scope.
-    Use { path: String },
+    /// Import one command, or all exports when `member` is absent.
+    Use {
+        path: String,
+        member: Option<CommandName>,
+    },
     /// `alias NAME = TARGET`
     Alias {
         name: CommandName,

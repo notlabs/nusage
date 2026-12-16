@@ -1,8 +1,10 @@
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+use nu_protocol::ast::{Expr, PathMember, Traverse};
 use nu_protocol::engine::{EngineState, StateWorkingSet};
-use nu_protocol::{DeclId, Span, Type, Value, VarId};
+use nu_protocol::{Span, Type, Value, VarId};
 
 use crate::SyntaxError;
 
@@ -14,7 +16,7 @@ pub(crate) static ENGINE: LazyLock<EngineState> =
 /// `dir` is where the module file will live, for what the parser resolves at parse time: `run`'s path, and `path self`, which is the file's own.
 /// The error names the line of generated Nushell at fault.
 pub fn check_module(name: &str, source: &str, dir: Option<&Path>) -> Result<(), SyntaxError> {
-    with_module(name, source, dir, |_| ())
+    with_module(name, source, dir, false, |_, _| ())
 }
 
 /// A definition of a parsed module, as Nushell sees it: what `scope commands` reports.
@@ -48,16 +50,22 @@ pub struct DeclFlag {
 /// The definitions the module declares, as Nushell parses them, after [`check_module`]'s check.
 /// Nushell's own `--help` flag is left out.
 pub fn signatures(name: &str, source: &str, dir: Option<&Path>) -> Result<Vec<Decl>, SyntaxError> {
-    with_module(name, source, dir, |working_set| {
-        (ENGINE.num_decls()..working_set.num_decls())
-            .map(|id| {
-                let sig = working_set.get_decl(DeclId::new(id)).signature();
+    with_module(name, source, dir, false, |working_set, module| {
+        // Imports, private helpers and scripts parsed by `run` can all declare
+        // names such as `main`. Only the module's own exports form its API.
+        module
+            .decls
+            .iter()
+            .map(|(name, id)| (name.as_slice(), *id))
+            .chain(module.main.map(|id| (b"main".as_slice(), id)))
+            .map(|(name, id)| {
+                let sig = working_set.get_decl(id).signature();
                 let arg = |arg: &nu_protocol::PositionalArg| DeclArg {
                     name: arg.name.clone(),
                     completer: arg.completion.is_some(),
                 };
                 Decl {
-                    name: sig.name.clone(),
+                    name: String::from_utf8_lossy(name).into_owned(),
                     description: sig.description.clone(),
                     extra_description: sig.extra_description.clone(),
                     required: sig.required_positional.iter().map(arg).collect(),
@@ -80,12 +88,172 @@ pub fn signatures(name: &str, source: &str, dir: Option<&Path>) -> Result<Vec<De
     })
 }
 
+/// A public command and the definition it resolves to, including `export use`.
+pub struct Handler {
+    pub file: PathBuf,
+    pub definition: String,
+    pub parameter: Type,
+    /// Literal paths rooted in the handler's argument, tracked by Nu variable identity.
+    pub fields: Vec<Vec<String>>,
+}
+
+/// Read a handler module without evaluating it.
+/// Public names belong to Usage and private definitions remain ordinary Nu helpers.
+pub fn handlers(file: &Path, source: &str) -> Result<BTreeMap<String, Handler>, SyntaxError> {
+    let stem = file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| SyntaxError("expected a UTF-8 module name".into()))?;
+    with_module(stem, source, file.parent(), true, |ws, module| {
+        check_unique_exports(ws, module)?;
+        let mut handlers = BTreeMap::new();
+        for (export, id) in module
+            .decls
+            .iter()
+            .map(|(key, id)| (key.as_slice(), *id))
+            .chain(module.main.map(|id| (b"main".as_slice(), id)))
+        {
+            let name = String::from_utf8_lossy(export).into_owned();
+            let decl = ws.get_decl(id);
+            // A call prints the declaration's name as bare words. Let Nu
+            // distinguish words like `v2` from pipes, redirects or separators.
+            let (tokens, error) = nu_parser::lex(decl.name().as_bytes(), 0, &[], &[], false);
+            if error.is_some()
+                || tokens
+                    .iter()
+                    .any(|token| token.contents != nu_parser::TokenContents::Item)
+            {
+                return Err(SyntaxError(format!(
+                    "handler `{name}` needs a callable Nu command name"
+                )));
+            }
+            let sig = decl.signature();
+            let wrong = || {
+                SyntaxError(format!(
+                    "handler `{name}` must be a Nu definition taking one required usage record, e.g. `export def {} [usage] {{ ... }}`",
+                    crate::word(&name)
+                ))
+            };
+            let [param] = sig.required_positional.as_slice() else {
+                return Err(wrong());
+            };
+            if !matches!(param.shape.to_type(), Type::Any | Type::Record(_))
+                || !sig.optional_positional.is_empty()
+                || sig.rest_positional.is_some()
+                || sig.named.iter().any(|flag| flag.long != "help")
+            {
+                return Err(wrong());
+            }
+            let usage = param.var_id.ok_or_else(wrong)?;
+            let body = ws.get_block(decl.block_id().ok_or_else(wrong)?);
+            let origin = body
+                .span
+                .and_then(|span| ws.find_file_by_span(span))
+                .ok_or_else(wrong)?;
+            let mut fields = Vec::new();
+            body.flat_map(
+                ws,
+                &|expr| {
+                    if let Expr::FullCellPath(path) = &expr.expr
+                        && matches!(path.head.expr, Expr::Var(id) if id == usage)
+                    {
+                        let parts = path
+                            .tail
+                            .iter()
+                            .take(2)
+                            .map_while(|part| match part {
+                                PathMember::String { val, .. } => Some(val.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        return vec![parts];
+                    }
+                    Vec::new()
+                },
+                &mut fields,
+            );
+            handlers.insert(
+                name,
+                Handler {
+                    file: PathBuf::from(origin.name.as_ref()),
+                    definition: decl.name().into(),
+                    parameter: param.shape.to_type(),
+                    fields,
+                },
+            );
+        }
+        Ok(handlers)
+    })?
+}
+
+/// Nu allows a re-export to replace an earlier export.
+/// Inspect the statements before relying on the module's deduplicated declaration map.
+fn check_unique_exports(
+    ws: &StateWorkingSet<'_>,
+    module: &nu_protocol::Module,
+) -> Result<(), SyntaxError> {
+    let block = ws
+        .delta
+        .blocks
+        .iter()
+        .find(|block| block.span == module.span)
+        .ok_or_else(|| SyntaxError("cannot inspect handler module".into()))?;
+    let mut names = BTreeSet::new();
+    let mut add = |name: String| {
+        if names.insert(name.clone()) {
+            Ok(())
+        } else {
+            Err(SyntaxError(format!("duplicate handler `{name}`")))
+        }
+    };
+    for element in block.pipelines.iter().flat_map(|pipe| &pipe.elements) {
+        let expr = match &element.expr.expr {
+            Expr::AttributeBlock(attr) => &attr.item.expr,
+            expr => expr,
+        };
+        let Expr::Call(call) = expr else { continue };
+        match ws.get_decl(call.decl_id).name() {
+            "export def" | "export extern" | "export alias" => {
+                if let Some(name) = call
+                    .positional_iter()
+                    .next()
+                    .and_then(|expr| expr.as_string())
+                {
+                    add(name)?;
+                }
+            }
+            "export use" => {
+                if let Some(Expr::ImportPattern(pattern)) = call
+                    .get_parser_info("import_pattern")
+                    .map(|expr| &expr.expr)
+                    && let Some(id) = pattern.head.id
+                {
+                    let (imports, _) = ws.get_module(id).resolve_import_pattern(
+                        ws,
+                        id,
+                        &pattern.members,
+                        None,
+                        pattern.head.span,
+                        &mut Vec::new(),
+                    );
+                    for (name, _) in imports.decls {
+                        add(String::from_utf8_lossy(&name).into_owned())?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Parse the module as [`check_module`] describes and hand the parsed state to `read`, or the first parse error, naming the line of generated Nushell at fault.
 fn with_module<T>(
     name: &str,
     source: &str,
     dir: Option<&Path>,
-    read: impl FnOnce(&StateWorkingSet<'_>) -> T,
+    handlers: bool,
+    read: impl FnOnce(&StateWorkingSet<'_>, &nu_protocol::Module) -> T,
 ) -> Result<T, SyntaxError> {
     let mut engine_state = ENGINE.clone();
     // The parser resolves against `PWD` as an absolute path.
@@ -98,9 +266,13 @@ fn with_module<T>(
         Value::string(dir.to_string_lossy(), Span::unknown()),
     );
     let mut working_set = StateWorkingSet::new(&engine_state);
-    let wrapped = format!("module {name} {{\n{source}\n}}\n");
+    if handlers {
+        host_record(&mut working_set, "mise");
+    }
+    let wrapped = format!("module {} {{\n{source}\n}}\n", crate::word(name));
     // `use` pushes the module's file for `path self` to find; a bare parse must too.
     let file = dir.join(format!("{name}.nu"));
+    let offset = working_set.next_span_start();
     working_set
         .files
         .push(file.clone(), Span::unknown())
@@ -112,12 +284,20 @@ fn with_module<T>(
         false,
     );
     let Some(err) = working_set.parse_errors.first() else {
-        return Ok(read(&working_set));
+        let id = working_set
+            .find_module(name.as_bytes())
+            .ok_or_else(|| SyntaxError(format!("Nushell did not find module `{name}`")))?;
+        return Ok(read(&working_set, working_set.get_module(id)));
     };
     // The wrapper adds one line above the module's own.
-    let line = wrapped[..err.span().start.min(wrapped.len())]
+    let line = wrapped[..err.span().start.saturating_sub(offset).min(wrapped.len())]
         .matches('\n')
         .count();
+    if handlers {
+        return Err(SyntaxError(format!(
+            "invalid handler module at line {line}: {err} Static subcommands need `export def <name> [usage] {{ ... }}` or `export use`."
+        )));
+    }
     let text = wrapped.lines().nth(line).unwrap_or("").trim();
     Err(SyntaxError(format!(
         "Nushell does not parse the generated module (line {line}: `{text}`): {err}"

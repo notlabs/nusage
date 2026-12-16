@@ -6,7 +6,8 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use nusage_model::{Command, Param, ParamKind};
+use nusage_model::Command;
+pub use nusage_model::usage_type;
 use nusage_nu::{Def, Item, Module};
 use nusage_spec::{Diagnostic, SpecContext, Texts};
 
@@ -218,40 +219,6 @@ fn command_of(
     let runs = |other: &Command| other.execution == command.execution;
     let alone = commands.iter().filter(|other| runs(other)).count() == 1;
     Ok((command, alone))
-}
-
-/// The type of the `$usage` record the command's script sees: every declared name is there, an absent value `null` unless a default applies.
-pub fn usage_type(command: &Command) -> String {
-    let fields = |params: &[Param]| {
-        params
-            .iter()
-            .map(|param| format!("{}: {}", param.key, param_type(param)))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    format!(
-        "record<cmd: list<string>, args: record<{}>, flags: record<{}>>",
-        fields(&command.positionals),
-        fields(&command.flags)
-    )
-}
-
-fn param_type(param: &Param) -> String {
-    let ty = param.ty.as_str();
-    let or_null = || {
-        if param.default.is_some() {
-            ty.to_string()
-        } else {
-            format!("oneof<{ty}, nothing>")
-        }
-    };
-    match param.kind {
-        ParamKind::Required => ty.to_string(),
-        ParamKind::Optional | ParamKind::Valued => or_null(),
-        ParamKind::Rest | ParamKind::Repeated => format!("list<{ty}>"),
-        ParamKind::Switch => "bool".to_string(),
-        ParamKind::Count => "int".to_string(),
-    }
 }
 
 #[cfg(test)]

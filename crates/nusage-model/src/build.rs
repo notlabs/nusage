@@ -51,6 +51,7 @@ pub fn model_with_context(
     };
     let mut commands = Vec::new();
     ctx.visit(&assembled.spec.cmd, CommandPath::root(), &[], &mut commands)?;
+    crate::dispatch::resolve(assembled, &mut commands)?;
     let protocol = assembled.protocol.as_ref().map(|p| match p {
         nusage_spec::protocol::Protocol::Http(_) => unreachable!("HTTP stored in assembled.http"),
         nusage_spec::protocol::Protocol::Graphql(g) => ProtocolService::Graphql {
@@ -112,6 +113,7 @@ type Found = Option<(Completer, Option<String>)>;
 impl From<&SpecCommand> for CommandUsage {
     fn from(cmd: &SpecCommand) -> Self {
         Self {
+            hidden: cmd.hide,
             groups: cmd.groups.clone(),
             hidden_flags: Vec::new(),
             ancestors: Vec::new(),
@@ -148,6 +150,7 @@ fn waive_requirements(flag: &mut SpecFlag) {
 impl CommandUsage {
     fn for_path(cmd: &SpecCommand, ancestors: &[Level<'_>]) -> Self {
         let mut usage = Self::from(cmd);
+        usage.hidden |= ancestors.iter().any(|parent| parent.cmd.hide);
         let mut groups = Vec::new();
         for parent in ancestors {
             groups.extend(parent.cmd.groups.iter().cloned().map(|mut group| {
@@ -356,7 +359,7 @@ impl Context<'_> {
         // name, else the spec's top level.
         let outputs = usage::effective_outputs_ref(&self.assembled.spec, cmds.iter().copied());
         let (output, structured, flags) = match &execution {
-            Execution::Script(_) => {
+            Execution::Script(_) | Execution::Handler { .. } => {
                 let select = usage::effective_select_ref(&self.assembled.spec, &cmds);
                 let (output, structured) = script_output(&outputs, select.as_deref(), &chain)
                     .map_err(|message| Diagnostic::new(&header.path, message))?;
@@ -501,9 +504,10 @@ impl Context<'_> {
             .subcommands
             .iter()
             .partition(|(name, _)| self.providers.contains(&path.child(name)));
-        // What usage hides is not a command of the module; `^tool` still runs it.
+        // A hidden script still needs an implementation. External commands
+        // can be invoked directly through the binary.
         for (name, sub) in first.into_iter().chain(rest) {
-            if sub.hide {
+            if sub.hide && matches!(self.assembled.source, Source::Binary) {
                 continue;
             }
             self.visit(sub, path.child(name), &chain, out)?;
@@ -1601,7 +1605,7 @@ fn lower_errors(
             | (Execution::Request(_), Some(ErrorMatcher::HttpStatus { .. }))
             | (Execution::Rpc(_), Some(ErrorMatcher::RpcCode { .. }))
             | (Execution::Grpc(_), Some(ErrorMatcher::GrpcStatus { .. }))
-            | (Execution::Script(_), None) => {}
+            | (Execution::Script(_) | Execution::Handler { .. }, None) => {}
             (Execution::External, None) => {
                 return Err(at(
                     spec,
@@ -1633,7 +1637,7 @@ fn lower_errors(
                     "a gRPC command error must declare `grpc_status=\"<STATUS>\"`".to_string(),
                 ));
             }
-            (Execution::Script(_), Some(_)) => {
+            (Execution::Script(_) | Execution::Handler { .. }, Some(_)) => {
                 return Err(at(
                     spec,
                     "a script `#NUSAGE nusage-error` declares a propagated/returned tag without a wire matcher"
@@ -1647,7 +1651,7 @@ fn lower_errors(
                         .to_string(),
                 ));
             }
-            (Execution::Service, _) => unreachable!(),
+            (Execution::Service | Execution::Group, _) => unreachable!(),
         }
 
         let is_none_channel = matches!(
@@ -1764,7 +1768,7 @@ fn lower_errors(
                     })?;
                     nu_ty
                 }
-                None if matches!(execution, Execution::Script(_)) => NuType("any".into()),
+                None if execution.script().is_some() => NuType("any".into()),
                 None if matches!(execution, Execution::Rpc(_)) => {
                     NuType("record<code: int, message: string, data: any>".into())
                 }

@@ -41,6 +41,35 @@ Type annotations such as `arg (int)"<n>"` are kept from the header and the sidec
 
 `nus inspect script.nu | from json` gives the calls the analyzer resolves and its findings without running the script, as `crates/nusage/schemas/inspection.schema.json` describes.
 
+### Subcommands
+
+For static `cmd` declarations, export a Nu definition for each invocable path.
+Usage resolves aliases and defaults before the handler receives its record.
+
+```nu
+#!/usr/bin/env nus
+#USAGE subcommand_required #true
+#USAGE cmd "show" { alias "s"; arg (int)"<id>" }
+#USAGE cmd "list"
+
+export def show [usage] { $usage.args.id + 1 }
+export def list [usage] { [1 2 3] }
+```
+
+Save this as `items.nu`.
+Both `nus items.nu s 41` and `use items.nu; items show {args: {id: 41}}` return `42`.
+To split the module, move the header and `list` to `items/mod.nu`, replace the `show` definition there with `export use show.nu`, and put `export def main [usage] { $usage.args.id + 1 }` in `items/show.nu`.
+The same arguments work with `nus items/mod.nu s 41`.
+
+Use `export def main [usage]` for an invocable root and `export def "repo list" [usage]` for a nested command.
+A group with `subcommand_required #true` needs no handler of its own.
+Share logic through private `def` helpers.
+Commands supplied by a mount can share the mounting command's handler.
+
+`nus check items.nu` or `nus check items` checks coverage, signatures and direct reads such as `$usage.args.id` before execution.
+When migrating a top-level `if` or `match $usage.cmd` over static commands, move each branch into its corresponding export.
+Single-command scripts can still use `$usage` at the top level.
+
 ## Binary completions
 
 `nus generate tool.usage.kdl --overlay tool.overlay.kdl --out tool.nu` writes `tool.completions.kdl` beside the module when a parameter uses Usage's completer.

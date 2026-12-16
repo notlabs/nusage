@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
-use nusage_model::{Command, CommandPath, Execution};
+use nusage_model::{Command, CommandPath};
 use nusage_nu::{CommandName, Def, Expr, Ident, Params, ScriptCall, Stmt, SyntaxError, Type, Word};
 use nusage_spec::{Diagnostic, Texts};
 
@@ -178,6 +178,12 @@ pub fn is_nusage_script(path: &Path) -> bool {
     std::fs::read_to_string(path).is_ok_and(|source| names_nusage(&source))
 }
 
+/// A plain module may implement a command declared in its parent.
+pub(crate) fn has_script_parent(path: &Path) -> bool {
+    path.parent()
+        .is_some_and(|dir| is_nusage_script(&dir.join("mod.nu")))
+}
+
 /// Whether a script's text opens with a shebang naming nusage.
 pub fn names_nusage(source: &str) -> bool {
     source.lines().next().is_some_and(|line| {
@@ -205,6 +211,7 @@ fn commands_of(script: &Path, texts: &Texts) -> Result<Vec<(Vec<String>, Command
         .commands
         .into_iter()
         .filter(|command| command.path.words().starts_with(path.words()))
+        .filter(|command| command.exported())
         .map(|command| (command.path.words()[depth..].to_vec(), command))
         .collect())
 }
@@ -442,17 +449,12 @@ impl<'a> Writer<'a> {
                 value: Expr::Var(Ident::new("__nus_mise")?),
             });
         }
-        let mut run_args = vec![Expr::Str(self.path(&script))];
-        if bindings.main_takes_arg {
-            run_args.push(Expr::Var(Ident::new("usage")?));
-        }
-        body.push(Stmt::Pipeline(vec![
-            Expr::Var(Ident::new("in")?),
-            Expr::Call {
-                name: CommandName::new("run")?,
-                args: run_args,
-            },
-        ]));
+        body.extend(invocation(
+            self.path(&script),
+            command.execution.handler(),
+            bindings.main_takes_arg,
+            "in",
+        )?);
         Ok(body)
     }
 
@@ -475,15 +477,49 @@ impl<'a> Writer<'a> {
     }
 }
 
+/// Keep generated calls and the interpreter on the same Nu calling convention.
+pub(crate) fn invocation(
+    path: String,
+    handler: Option<&str>,
+    main_takes_arg: bool,
+    input: &str,
+) -> Result<Vec<Stmt>, SyntaxError> {
+    let mut body = Vec::new();
+    let (name, mut args) = match handler {
+        Some(name) if name != "main" => {
+            body.push(Stmt::Use {
+                path,
+                member: Some(CommandName::new(name)?),
+            });
+            (name, Vec::new())
+        }
+        _ => ("run", vec![Expr::Str(path)]),
+    };
+    if handler.is_some() || main_takes_arg {
+        args.push(Expr::Var(Ident::new("usage")?));
+    }
+    body.push(Stmt::Pipeline(vec![
+        Expr::Var(Ident::new(input)?),
+        Expr::Call {
+            name: CommandName::new(name)?,
+            args,
+        },
+    ]));
+    Ok(body)
+}
+
 /// The script a command runs.
 fn script_of(command: &Command) -> Result<PathBuf, Unwritten> {
-    match &command.execution {
-        Execution::Script(script) => Ok(script.clone()),
-        _ => Err(Unwritten::Syntax(SyntaxError(format!(
-            "`{}` is not a script's command",
-            command.path
-        )))),
-    }
+    command
+        .execution
+        .script()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| {
+            Unwritten::Syntax(SyntaxError(format!(
+                "`{}` is not a script's command",
+                command.path
+            )))
+        })
 }
 
 fn names(shadows: &[Shadow]) -> Vec<(String, PathBuf)> {

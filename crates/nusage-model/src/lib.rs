@@ -5,6 +5,8 @@
 //! It serializes, so a tool can show what a target is handed: `nus model` prints it.
 
 mod build;
+mod dispatch;
+pub use dispatch::usage_type;
 
 pub use build::{
     Identifier, disambiguate_var, flag_variable, identifier, model, model_with_context, nu_shape,
@@ -213,6 +215,11 @@ pub struct Command {
 }
 
 impl Command {
+    /// Hidden commands still participate in Usage dispatch and checking.
+    pub fn exported(&self) -> bool {
+        !self.usage.hidden && !matches!(self.execution, Execution::Group)
+    }
+
     /// Whether this command declares any expected error variants (`Result` return contract).
     pub fn has_errors(&self) -> bool {
         !self.errors.is_empty()
@@ -261,7 +268,7 @@ impl Command {
         }
         let ok_ty = match &self.output {
             Some(ty) => ty.as_str(),
-            None if matches!(self.execution, Execution::Script(_)) => "any",
+            None if self.execution.script().is_some() => "any",
             None => "string",
         };
         let mut err_members: Vec<String> = Vec::new();
@@ -426,6 +433,10 @@ pub struct StructuredError {
 pub enum Execution {
     /// `run` this script with `$usage` and `$in`.
     Script(PathBuf),
+    /// Call a specific exported Nu definition with the bound record and pipeline input.
+    Handler { script: PathBuf, name: String },
+    /// A namespace whose usage requires selecting a subcommand.
+    Group,
     /// The binary named by the spec, from `PATH`.
     External,
     /// A request of the tree's [`Service`], whose response is the command's output.
@@ -440,6 +451,22 @@ pub enum Execution {
     Grpc(GrpcCall),
     /// The service itself, as the root (or namespace group) of a spec with a protocol mapping: nothing is called, and the wrapper says where the service is.
     Service,
+}
+
+impl Execution {
+    pub fn script(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::Script(path) | Self::Handler { script: path, .. } => Some(path),
+            _ => None,
+        }
+    }
+
+    pub fn handler(&self) -> Option<&str> {
+        match self {
+            Self::Handler { name, .. } => Some(name),
+            _ => None,
+        }
+    }
 }
 
 /// The one output a binary command's wrapper asks for and decodes, as a Nushell command returns data and the binary itself, `^tool`, returns text: among the outputs that have a decoder, the default one, else the first `json` one a selector can ask for, else the first that can be asked for.
@@ -541,6 +568,8 @@ pub struct AncestorUsage {
 /// Rules that apply to the whole command, including groups from its ancestors.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct CommandUsage {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
     pub groups: Vec<usage::SpecGroup>,
     /// Hidden declarations remain valid relationship targets outside the Nu signature.
     #[serde(skip_serializing_if = "Vec::is_empty")]

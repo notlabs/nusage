@@ -332,8 +332,19 @@ pub(crate) fn read_subcommand_header_in(
     name: &str,
     texts: &Texts,
     context: Option<&SpecContext>,
-) -> Result<ScriptHeader, Diagnostic> {
-    read(path, Some(name), texts, context)
+) -> Result<Option<ScriptHeader>, Diagnostic> {
+    let source = script_text(path, texts)?;
+    // Plain Nu modules are discovered through `use`. Only scripts declare
+    // commands by their filename. Still diagnose a misplaced Usage header.
+    if !source.starts_with("#!")
+        && !source
+            .lines()
+            .any(|line| header_line(line).is_some() || nusage_header_line(line).is_some())
+        && sidecar(path, texts).is_none()
+    {
+        return Ok(None);
+    }
+    read_source(path, Some(name), texts, context, source).map(Some)
 }
 
 /// Read the script's own declared `#USAGE output (<type>)` annotation directly without resolving `#MISE extends`.
@@ -508,17 +519,30 @@ fn inline_template_includes(
     out
 }
 
+pub(crate) fn script_text(path: &Path, texts: &Texts) -> Result<String, Diagnostic> {
+    match texts.get(path) {
+        Some(text) => Ok(text.clone()),
+        None => fs::read_to_string(path)
+            .map_err(|err| Diagnostic::new(path, format!("cannot read: {err}"))),
+    }
+}
+
 fn read(
     path: &Path,
     subcommand: Option<&str>,
     texts: &Texts,
     context: Option<&SpecContext>,
 ) -> Result<ScriptHeader, Diagnostic> {
-    let source = match texts.get(path) {
-        Some(text) => text.clone(),
-        None => fs::read_to_string(path)
-            .map_err(|err| Diagnostic::new(path, format!("cannot read: {err}")))?,
-    };
+    read_source(path, subcommand, texts, context, script_text(path, texts)?)
+}
+
+fn read_source(
+    path: &Path,
+    subcommand: Option<&str>,
+    texts: &Texts,
+    context: Option<&SpecContext>,
+    source: String,
+) -> Result<ScriptHeader, Diagnostic> {
     let header = extract(path, &source)?;
     let nusage_lines = extract_nusage_lines(path, &source)?;
     // As usage reads a script: the hidden spec beside it when there is one, in place of its

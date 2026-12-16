@@ -93,6 +93,7 @@ pub fn statements(modules: &[PathBuf]) -> Vec<nusage_nu::Stmt> {
         .iter()
         .map(|dir| nusage_nu::Stmt::Use {
             path: dir.to_string_lossy().into_owned(),
+            member: None,
         })
         .collect()
 }

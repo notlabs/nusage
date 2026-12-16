@@ -86,6 +86,8 @@ fn wrapper(tree: &CommandTree, service: &Service, command: &Command) -> Result<D
             });
         }
         Execution::Script(_)
+        | Execution::Group
+        | Execution::Handler { .. }
         | Execution::External
         | Execution::Graphql(_)
         | Execution::Rpc(_)

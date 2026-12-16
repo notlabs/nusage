@@ -50,8 +50,9 @@ pub enum Commands {
 /// Write the module for a script, a tree of scripts, or a usage spec of a binary
 ///
 /// A script's interface is the `#USAGE` header at the top of the file.
-/// A directory is a tree: its `mod.nu` is the root command, each `x.nu` the subcommand `x`, each subdirectory with its own `mod.nu` a group.
-/// The module defines one typed command per script whose body hands the script its `$usage` record and `run`s it.
+/// A directory's `mod.nu` is the root. A script `x.nu` declares the subcommand `x`.
+/// Static `cmd` declarations select matching Nu exports, including `export use`.
+/// Each generated command passes its typed `$usage` record to the selected script or handler.
 /// A script that captures `$mise` also needs `nus` on PATH and the Mise task exports when called.
 /// A `.kdl` spec file describes a binary on PATH: the module defines a command per command of the binary that runs it and decodes its output; write it as `<bin>.nu` and `use <bin>.nu *`.
 #[derive(Args)]
@@ -176,10 +177,10 @@ impl Run for Model {
     }
 }
 
-/// Check a generated module against its spec, or statically check a Nushell script for typed-error exhaustiveness and propagation
+/// Check a generated module against its spec or check a script's handlers, calls and typed errors
 ///
 /// With two paths (`source` and `module`), every command the spec shows must be a definition with the spec's positionals, flags and completers, named as `generate` names them, with its description once.
-/// With one path (`source` alone, a `.nu` script), checks the script's header, calls, and typed-error (`nusage-error`) match exhaustiveness and propagation rules.
+/// With one script or directory, check the header, handler coverage and signatures, calls, and typed-error (`nusage-error`) match exhaustiveness and propagation rules.
 #[derive(Args)]
 pub struct Check {
     /// The script, the directory of scripts, or the `.kdl` spec file to check

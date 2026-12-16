@@ -90,7 +90,7 @@ pub(crate) fn analyze_static(
     for &decl_id in &prog.local_decls {
         let decl = prog.working_set.get_decl(decl_id);
         let name = decl.name().to_string();
-        if name == "main" {
+        if Some(decl_id) == prog.entrypoint_decl {
             continue;
         }
         let declared_const = decl.attributes().iter().any(|(k, _)| k == "const");

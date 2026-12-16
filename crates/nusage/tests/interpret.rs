@@ -747,6 +747,310 @@ fn generate_example(dir: &Path, script: &str) {
     assert!(output.status.success(), "{script}: {output:?}");
 }
 
+const ITEMS: &str = r#"#!/usr/bin/env nus
+#USAGE subcommand_required #true
+#USAGE cmd "show" { alias "s"; arg (int)"<id>" }
+#USAGE cmd "list"
+"#;
+
+#[test]
+fn usage_dispatch_is_the_same_for_inline_and_reexported_handlers() {
+    let inline = format!(
+        "{ITEMS}{}",
+        r#"def next [n] { $n + 1 }
+export def show [usage] { next $usage.args.id }
+export def list [usage] { $usage.cmd.0 }
+"#
+    );
+    let split = format!("{ITEMS}export use show.nu\nexport def list [usage] {{ $usage.cmd.0 }}\n");
+    let dir = scripts(&[
+        ("inline.nu", &inline),
+        ("items/mod.nu", &split),
+        (
+            "items/show.nu",
+            "export def main [usage] { $usage.args.id + 1 }\n",
+        ),
+        ("caller.nu", "#!/usr/bin/env nus\n./inline.nu show 41\n"),
+    ]);
+    let Some(caller) = nus(&dir, "caller.nu", &[], None) else {
+        return;
+    };
+    assert_eq!(stdout(&caller), "42", "{caller:?}");
+    for (script, source, module) in [
+        ("inline.nu", "inline.nu", "inline"),
+        ("items/mod.nu", "items", "items"),
+    ] {
+        let check = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .current_dir(&dir)
+            .args(["check", source])
+            .output()
+            .unwrap();
+        assert!(check.status.success(), "{check:?}");
+        for (args, expected) in [(&["s", "41"][..], "42"), (&["list"], "list")] {
+            let live = nus(&dir, script, args, None).unwrap();
+            assert_eq!(stdout(&live), expected, "{live:?}");
+        }
+        let native = generated_module(
+            &dir,
+            &[],
+            &format!("use {source}; {module} show {{args: {{id: 41}}}}"),
+        );
+        assert_eq!(stdout(&native), "42", "{native:?}");
+        generate_example(&dir, source);
+        let generated = generated_module(&dir, &[], "use example.nu; example show 41");
+        assert_eq!(stdout(&generated), "42", "{generated:?}");
+    }
+    let bound = r#"{"cmd":["show"],"args":{"id":41},"flags":{}}"#;
+    let task = serde_json::json!({
+        "name": "tools:items", "file": dir.join("inline.nu"), "dir": dir,
+        "usage_spec": {
+            "name": "tools:items", "bin": "tools:items",
+            "cmd": {"name": "tools:items", "subcommand_required": true, "subcommands": {
+                "show": {"name": "show", "args": [{"name": "id", "usage": "<id>", "required": true}]}
+            }}
+        }
+    }).to_string();
+    for (target, entrypoint) in [
+        (&["inline.nu", "--", "s", "41"][..], "show"),
+        (&["--args-json", bound, "inline.nu"], "show"),
+        (&["items/mod.nu", "--", "show", "41"], "main"),
+        (&["items/show.nu", "--", "41"], "main"),
+        (&["--args-json", bound, "items/mod.nu"], "main"),
+        (
+            &[
+                "--context-json",
+                task.as_str(),
+                "tools:items",
+                "--",
+                "show",
+                "41",
+            ],
+            "show",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .current_dir(&dir)
+            .args(["plan", "--strict"])
+            .args(target)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{target:?}: {output:?}");
+        let report: nusage_nu::plan::PlanReport = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report.entrypoint, entrypoint);
+        let replay = generated_module(&dir, &[], &report.partial_eval.residual_script);
+        assert_eq!(stdout(&replay), "42", "{target:?}: {replay:?}");
+    }
+    let missing = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(&dir)
+        .args([
+            "plan",
+            "--strict",
+            "--args-json",
+            r#"{"args":{},"flags":{}}"#,
+            "inline.nu",
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success(), "{missing:?}");
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("subcommand is required"));
+    let child = dir.join("items/show.nu");
+    std::fs::write(&child, "export def main [u] { $u.args.missing }\n").unwrap();
+    let err = nusage::check_script(&child, &[]).unwrap_err();
+    assert!(err.to_string().contains("$usage.args.missing"), "{err}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn dispatch_checks_every_handler_before_execution() {
+    let dir = scripts(&[("show.nu", "export def main [usage] { $usage.args.id }\n")]);
+    let good = "export def show [usage] { 'ran' | save mark.txt }\n";
+    let list = "export def list [usage] { $usage.cmd }\n";
+    for (body, expected) in [
+        (good.to_owned(), "missing handler `list`"),
+        (
+            format!("{good}{list}export def stale [usage] {{ null }}"),
+            "`stale` has no invocable",
+        ),
+        (
+            format!("{good}{list}export use show.nu"),
+            "duplicate handler `show`",
+        ),
+        (
+            format!("{good}export def list [x: int] {{ $x }}"),
+            "one required usage record",
+        ),
+        (
+            format!(
+                "export def show [u: record<args: record<id: string>>] {{ $u.args.id }}\n{list}"
+            ),
+            "but Usage supplies",
+        ),
+        (
+            format!("{good}export def list [u] {{ $u.args.id }}"),
+            "undeclared field `$usage.args.id`",
+        ),
+        (
+            format!("{good}export def list [u] {{ $u.flags.typo }}"),
+            "undeclared field `$usage.flags.typo`",
+        ),
+        (
+            "match $usage.cmd { [show] => 1 }".into(),
+            "invalid handler module",
+        ),
+    ] {
+        std::fs::write(dir.join("items.nu"), format!("{ITEMS}{body}\n")).unwrap();
+        for args in [&["check", "items.nu"][..], &["items.nu", "show", "41"]] {
+            let output = Command::new(env!("CARGO_BIN_EXE_nus"))
+                .current_dir(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "{body}: {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(expected),
+                "{body}: {output:?}"
+            );
+            assert!(!dir.join("mark.txt").exists());
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn sidecar_dispatch_uses_canonical_paths_and_only_invocable_parents() {
+    let dir = scripts(&[
+        (
+            ".tool.nu.usage.kdl",
+            r#"default_subcommand "show"
+default_subcommand_on_empty #true
+cmd "show"
+cmd "secret" hide=#true
+cmd "repo" subcommand_required=#true { cmd "list2" }
+"#,
+        ),
+        (
+            "tool.nu",
+            r#"#!/usr/bin/env nus
+export def main [usage] { "root" }
+export def show [usage] { "default" }
+export def secret [usage] { "hidden" }
+export def "repo list2" [usage] { $usage.cmd | str join " " }
+"#,
+        ),
+    ]);
+    for (args, expected) in [
+        (&[][..], "default"),
+        (&["--"], "root"),
+        (&["secret"], "hidden"),
+        (&["repo", "list2"], "repo list2"),
+    ] {
+        let Some(live) = nus(&dir, "tool.nu", args, None) else {
+            return;
+        };
+        assert_eq!(stdout(&live), expected, "{args:?}: {live:?}");
+    }
+    generate_example(&dir, "tool.nu");
+    assert!(
+        !std::fs::read_to_string(dir.join("example.nu"))
+            .unwrap()
+            .contains("def secret")
+    );
+    let generated = generated_module(&dir, &[], "use example.nu; example repo list2");
+    assert_eq!(stdout(&generated), "repo list2", "{generated:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn selected_handler_keeps_the_parents_input_contract_and_its_own_effects() {
+    let dir = scripts(&[
+        (
+            "suite/.mod.nu.usage.kdl",
+            r#"subcommand_required #true
+cmd "write" {
+    arg (int)"<id>"
+    nusage-input ("record<x: int>")"event" framing="json" required=#true
+}
+cmd "other"
+"#,
+        ),
+        (
+            "suite/mod.nu",
+            r#"#!/usr/bin/env nus
+export use write.nu
+export def other [usage] { "other" | save other.txt }
+"#,
+        ),
+        (
+            "suite/write.nu",
+            "export def main [u] { ($u.args.id + $in.x) | into string | save sum.txt }\n",
+        ),
+    ]);
+    let input = r#"{"x":40}"#;
+    let Some(live) = nus(&dir, "suite/mod.nu", &["write", "2"], Some(input)) else {
+        return;
+    };
+    assert!(live.status.success(), "{live:?}");
+    let file = dir.join("sum.txt");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "42");
+    std::fs::remove_file(&file).unwrap();
+    let plan = |payload: &str| {
+        Command::new(env!("CARGO_BIN_EXE_nus"))
+            .current_dir(&dir)
+            .args([
+                "plan",
+                "--strict",
+                "--input-json",
+                payload,
+                "suite/mod.nu",
+                "--",
+                "write",
+                "2",
+            ])
+            .output()
+            .unwrap()
+    };
+    let wrong = plan(r#"{"x":"40"}"#);
+    assert!(!wrong.status.success());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("invalid pipeline input"));
+    let output = plan(input);
+    assert!(output.status.success(), "{output:?}");
+    let report: nusage_nu::plan::PlanReport = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report.partial_eval.concrete_writes, ["sum.txt"]);
+    assert!(!file.exists());
+    let replay = generated_module(&dir, &[], &report.partial_eval.residual_script);
+    assert!(replay.status.success(), "{replay:?}");
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "42");
+    assert!(!dir.join("other.txt").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_mounted_subtree_delegates_to_one_handler_among_static_siblings() {
+    let dir = scripts(&[
+        ("tasks.kdl", "cmd \"build\" { flag \"--release\" }\n"),
+        (
+            "tool.nu",
+            r#"#!/usr/bin/env nus
+#USAGE subcommand_required #true
+#USAGE cmd "show"
+#USAGE cmd "tasks" { mount run="cat tasks.kdl" }
+export def show [usage] { "info" }
+export def tasks [usage] { $usage | to nuon }
+"#,
+        ),
+    ]);
+    let Some(live) = nus(&dir, "tool.nu", &["tasks", "build", "--release"], None) else {
+        return;
+    };
+    assert_eq!(
+        stdout(&live),
+        "{cmd: [tasks, build], args: {}, flags: {release: true}}",
+        "{live:?}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn generated_scripts_share_one_task_context_per_exported_call() {
     let dir = scripts(&[

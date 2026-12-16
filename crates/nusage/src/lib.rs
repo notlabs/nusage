@@ -176,6 +176,11 @@ pub fn check_script_with_context(
 ) -> Result<(), Diagnostic> {
     let abs = std::path::absolute(script)
         .map_err(|err| Diagnostic::new(script, format!("cannot resolve path: {err}")))?;
+    let abs = if abs.is_dir() {
+        abs.join("mod.nu")
+    } else {
+        abs
+    };
     let source = std::fs::read_to_string(&abs)
         .map_err(|err| Diagnostic::new(&abs, format!("cannot read: {err}")))?;
 
@@ -221,6 +226,9 @@ pub fn check_script_with_context(
             Some((_, rest)) => format!("{}\n{rest}", analysis.line),
             None => analysis.line,
         };
+    } else if calls::has_script_parent(&abs) {
+        let (root, _) = calls::place_in_tree(&abs)?;
+        mise_host::assemble_and_model(&root, &nusage_spec::Texts::new(), spec_context)?;
     }
 
     let mut catalog = nusage_nu::plan::EffectCatalog::with_defaults();

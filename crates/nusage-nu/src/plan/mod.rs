@@ -226,6 +226,15 @@ impl MiseContext {
     }
 }
 
+/// A Usage invocation already resolved by the host.
+/// A re-exported definition may live in a file without any of its command's Usage declarations.
+#[derive(Debug, Clone)]
+pub struct Invocation {
+    pub handler: Option<String>,
+    pub input: Option<nusage_spec::InputSpec>,
+    pub requirements: Vec<nusage_spec::RequirementSpec>,
+}
+
 /// Structured inputs to [`plan_script`].
 #[derive(Debug, Clone, Default)]
 pub struct PlanInput {
@@ -233,6 +242,7 @@ pub struct PlanInput {
     pub file: Option<PathBuf>,
     /// Raw Nushell script source text.
     pub source: String,
+    pub invocation: Option<Invocation>,
     /// Concrete invocation arguments: either `$usage` record `{args: ..., flags: ...}` or `main` params.
     pub args: serde_json::Map<String, serde_json::Value>,
     /// Explicit pipeline input association (`Absent` vs `Present { value }`, where `value` may be `null`).
@@ -715,7 +725,14 @@ pub(crate) fn parse_program<'a>(
 /// Run the full Phase A static audit + Phase B partial evaluation, tri-state `Analysis`, and residualization on a script.
 pub fn plan_script(input: &PlanInput) -> PlanReport {
     let engine_state = build_engine(input.file.as_deref(), &input.nu_lib_dirs);
-    let program = parse_program(&engine_state, &input.source, input.file.as_deref());
+    let mut program = parse_program(&engine_state, &input.source, input.file.as_deref());
+    if let Some(handler) = input.invocation.as_ref().and_then(|i| i.handler.as_ref()) {
+        program.entrypoint_decl = program
+            .working_set
+            .find_decl(handler.as_bytes())
+            .filter(|id| program.local_decls.contains(id));
+        program.entrypoint_name = handler.clone();
+    }
     let workspace_root = input
         .workspace_root
         .as_ref()
@@ -726,12 +743,16 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
         .file
         .as_deref()
         .unwrap_or_else(|| Path::new("<inline>"));
-    let declared_input = nusage_spec::input::parse_script_header_input(&input.source, file_ref)
-        .ok()
-        .flatten();
-    let declared_reqs =
-        nusage_spec::require::parse_script_header_requirements(&input.source, file_ref)
-            .unwrap_or_default();
+    let (declared_input, declared_reqs) = match &input.invocation {
+        Some(invocation) => (invocation.input.clone(), invocation.requirements.clone()),
+        None => (
+            nusage_spec::input::parse_script_header_input(&input.source, file_ref)
+                .ok()
+                .flatten(),
+            nusage_spec::require::parse_script_header_requirements(&input.source, file_ref)
+                .unwrap_or_default(),
+        ),
+    };
 
     let (mut static_audit, pure_decls, mut diagnostics, static_unsupported, reads_top_level_in) =
         analyze::analyze_static(
@@ -844,6 +865,11 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
             unsupported_reasons.push(reason);
         }
     };
+    if program.entrypoint_decl.is_none()
+        && let Some(handler) = input.invocation.as_ref().and_then(|i| i.handler.as_ref())
+    {
+        push_unsupported(format!("cannot resolve selected handler `{handler}`"));
+    }
     for r in &input.external_unsupported {
         push_unsupported(r.clone());
     }

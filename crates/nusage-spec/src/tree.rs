@@ -10,7 +10,7 @@ use crate::args::OutputArgs;
 use crate::effect::{CommandEffects, EffectSpec};
 use crate::errors::{CommandErrors, ErrorSpec};
 use crate::header::{
-    header_node, read_header_with_context, read_subcommand_header_in, strip_decodes,
+    header_node, read_header_with_context, read_subcommand_header_in, script_text, strip_decodes,
 };
 use crate::input::{CommandInputs, InputSpec};
 use crate::mise::SpecContext;
@@ -64,6 +64,8 @@ pub enum Source {
     /// Scripts: each command's body is a file.
     Scripts {
         bodies: BTreeMap<CommandPath, PathBuf>,
+        /// Files that declare static subcommands, with the editor's text when available.
+        modules: BTreeMap<CommandPath, String>,
     },
     /// A binary described by a spec file; Nushell runs it from `PATH`.
     Binary,
@@ -96,10 +98,19 @@ pub struct Assembled {
 }
 
 impl Assembled {
+    /// Usage can still select the parent with `--` when a default is set.
+    /// An external subcommand also executes in the parent.
+    pub fn is_group(&self, path: &CommandPath) -> bool {
+        matches!(self.source, Source::Scripts { .. })
+            && command_at(&self.spec.cmd, path).is_some_and(|cmd| {
+                cmd.subcommand_required && !cmd.subcommands.is_empty() && !cmd.external_subcommand
+            })
+    }
+
     /// The script that is the command's body, when the source is scripts.
     pub fn body(&self, path: &CommandPath) -> Option<&Path> {
         match &self.source {
-            Source::Scripts { bodies } => bodies.get(path).map(PathBuf::as_path),
+            Source::Scripts { bodies, .. } => bodies.get(path).map(PathBuf::as_path),
             Source::Binary => None,
         }
     }
@@ -278,21 +289,14 @@ fn assemble_from(
     }
     spec.cmd.name = spec.bin.clone();
     let mut lifted = LiftedScriptMeta {
+        bodies: &mut bodies,
+        headers: &mut headers,
         effects: &mut effects,
         requirements: &mut requirements,
         inputs: &mut inputs,
         errors: &mut errors,
     };
-    let discovered = children(
-        source,
-        &root,
-        &mut bodies,
-        &mut headers,
-        &mut lifted,
-        texts,
-        context,
-    )?;
-    spec.cmd.subcommands.extend(discovered);
+    children(source, &root, &mut spec.cmd, &mut lifted, texts, context)?;
     bodies.insert(root.clone(), source.join("mod.nu"));
     insert_nested(&root, &root_header.nested, &mut headers);
     insert_nested_effects(&root, &root_header.effects, &mut effects);
@@ -301,13 +305,11 @@ fn assemble_from(
     insert_nested_errors(&root, &root_header.errors, &mut errors);
     let file = root_header.header.path.clone();
     headers.insert(root.clone(), root_header.header);
-    resolve_mounts(&mut spec, &file)?;
-    spec.restamp();
+    let source = script_source(&mut spec, &file, bodies, texts)?;
     fill_headers(&spec.cmd, &root, &file, &mut headers);
-    inherit_bodies(&spec.cmd, &root, None, &mut bodies);
     let mut out = Assembled {
         spec,
-        source: Source::Scripts { bodies },
+        source,
         headers,
         providers: Vec::new(),
         output_args: OutputArgs::new(),
@@ -336,17 +338,15 @@ fn assemble_single(
     }
     spec.cmd.name = spec.bin.clone();
     let file = script.header.path.clone();
-    resolve_mounts(&mut spec, &file)?;
-    spec.restamp();
     let root = CommandPath::root();
     let mut headers = BTreeMap::from([(root.clone(), script.header)]);
     insert_nested(&root, &script.nested, &mut headers);
+    let bodies = BTreeMap::from([(root.clone(), path.to_path_buf())]);
+    let source = script_source(&mut spec, &file, bodies, texts)?;
     fill_headers(&spec.cmd, &root, &file, &mut headers);
-    let mut bodies = BTreeMap::from([(root.clone(), path.to_path_buf())]);
-    inherit_bodies(&spec.cmd, &root, None, &mut bodies);
     let mut out = Assembled {
         spec,
-        source: Source::Scripts { bodies },
+        source,
         headers,
         providers: Vec::new(),
         output_args: OutputArgs::new(),
@@ -585,62 +585,71 @@ fn group_header(
 }
 
 struct LiftedScriptMeta<'a> {
+    bodies: &'a mut BTreeMap<CommandPath, PathBuf>,
+    headers: &'a mut BTreeMap<CommandPath, Header>,
     effects: &'a mut CommandEffects,
     requirements: &'a mut CommandRequirements,
     inputs: &'a mut CommandInputs,
     errors: &'a mut CommandErrors,
 }
 
-/// The subcommands under `dir`, in name order: `x.nu` is the command `x`, a subdirectory with a `mod.nu` is a group.
-/// Other entries are ignored.
+/// Discover script commands alongside declarations owned by the group.
+/// Plain Nu modules are resolved by Nu's `export use`.
 fn children(
     dir: &Path,
     parent: &CommandPath,
-    bodies: &mut BTreeMap<CommandPath, PathBuf>,
-    headers: &mut BTreeMap<CommandPath, Header>,
+    group: &mut SpecCommand,
     lifted: &mut LiftedScriptMeta<'_>,
     texts: &Texts,
     context: Option<&SpecContext>,
-) -> Result<indexmap::IndexMap<String, SpecCommand>, Diagnostic> {
+) -> Result<(), Diagnostic> {
     let mut entries: Vec<PathBuf> = fs::read_dir(dir)
         .map_err(|err| Diagnostic::new(dir, format!("cannot list: {err}")))?
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .collect();
     entries.sort();
-    let mut subcommands = indexmap::IndexMap::new();
     for entry in entries {
         let name = file_stem(&entry)?;
-        let (script, body, nested) = if entry.is_file() {
+        let body = if entry.is_file() {
             if entry.extension().and_then(|ext| ext.to_str()) != Some("nu") || name == "mod" {
                 continue;
             }
-            (
-                read_subcommand_header_in(&entry, &name, texts, context)?,
-                entry.clone(),
-                indexmap::IndexMap::new(),
-            )
+            entry.clone()
         } else if entry.is_dir() && entry.join("mod.nu").is_file() {
-            let script = read_subcommand_header_in(&entry.join("mod.nu"), &name, texts, context)?;
-            let path = parent.child(&name);
-            let nested = children(&entry, &path, bodies, headers, lifted, texts, context)?;
-            (script, entry.join("mod.nu"), nested)
+            entry.join("mod.nu")
         } else {
             continue;
         };
         let path = parent.child(&name);
+        let Some(script) = read_subcommand_header_in(&body, &name, texts, context)? else {
+            continue;
+        };
+        if group.subcommands.contains_key(&name) {
+            // A plain Nu module re-exported by the parent implements its
+            // declaration. It must not replace the parent's Usage interface.
+            if lifted.bodies.contains_key(&path) || !script.kdl.trim().is_empty() {
+                return Err(Diagnostic::new(
+                    &body,
+                    format!("duplicate declaration of command `{path}`"),
+                ));
+            }
+            continue;
+        }
         let mut cmd = script.cmd.clone();
         cmd.name = name.clone();
-        cmd.subcommands.extend(nested);
-        bodies.insert(path.clone(), body);
-        insert_nested(&path, &script.nested, headers);
+        if entry.is_dir() {
+            children(&entry, &path, &mut cmd, lifted, texts, context)?;
+        }
+        lifted.bodies.insert(path.clone(), body);
+        insert_nested(&path, &script.nested, lifted.headers);
         insert_nested_effects(&path, &script.effects, lifted.effects);
         insert_nested_requirements(&path, &script.requirements, lifted.requirements);
         insert_nested_inputs(&path, &script.inputs, lifted.inputs);
         insert_nested_errors(&path, &script.errors, lifted.errors);
-        headers.insert(path, script.header);
-        subcommands.insert(name, cmd);
+        lifted.headers.insert(path, script.header);
+        group.subcommands.insert(name, cmd);
     }
-    Ok(subcommands)
+    Ok(())
 }
 
 fn insert_nested_effects(at: &CommandPath, nested: &CommandEffects, effects: &mut CommandEffects) {
@@ -709,8 +718,35 @@ fn insert_nested(
     }
 }
 
-/// The commands a script's spec declares below its own, in its header, by `include` or by `mount`, are the script's: it runs them, as usage runs a script for each of its commands, and reads which in `$usage.cmd`.
-/// A command keeps the script it has; one with none takes its parent's.
+/// A file owns the declarations below it up to the next file. Static
+/// declarations need module exports. Mounted commands are delegated to the
+/// script that mounted them and can be discovered only at invocation time.
+fn script_source(
+    spec: &mut usage::Spec,
+    header: &Path,
+    mut bodies: BTreeMap<CommandPath, PathBuf>,
+    texts: &Texts,
+) -> Result<Source, Diagnostic> {
+    let mut modules = BTreeMap::new();
+    for (path, file) in &bodies {
+        let Some(owner) = command_at(&spec.cmd, path) else {
+            continue;
+        };
+        if owner.subcommands.iter().any(|(name, child)| {
+            !bodies.contains_key(&path.child(name))
+                && (child.mounts.is_empty() || !child.subcommands.is_empty())
+        }) {
+            modules.insert(path.clone(), script_text(file, texts)?);
+        }
+    }
+    // Resolution consumes the mount declarations. Only authored paths above
+    // determine whether the file supplies handlers.
+    resolve_mounts(spec, header)?;
+    spec.restamp();
+    inherit_bodies(&spec.cmd, &CommandPath::root(), None, &mut bodies);
+    Ok(Source::Scripts { bodies, modules })
+}
+
 fn inherit_bodies(
     cmd: &SpecCommand,
     path: &CommandPath,
@@ -781,7 +817,7 @@ fn run_mount(run: &str) -> Result<String, String> {
 
 /// Resolve every `choices run="<path>.nu"` to the command whose body that path is.
 fn resolve_providers(out: &mut Assembled) -> Result<(), Diagnostic> {
-    let Source::Scripts { bodies } = &out.source else {
+    let Source::Scripts { bodies, .. } = &out.source else {
         return Ok(());
     };
     let mut providers = Vec::new();

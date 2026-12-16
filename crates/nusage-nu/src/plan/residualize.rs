@@ -179,10 +179,17 @@ pub(crate) fn partial_eval(
         .and_then(|ctx| ctx.binding.clone())
         .map(JVal::Object);
 
-    // Also bind direct `main` parameters from `args` + signature defaults.
+    // The host passes a single record to a Usage handler. Plain Nu entry
+    // points still receive individual parameters and signature defaults.
     if let Some(main_id) = prog.entrypoint_decl {
         let sig = prog.working_set.get_decl(main_id).signature();
-        bind_signature_params(&sig, args, &mut scope);
+        if input.invocation.is_some()
+            && let [param] = sig.required_positional.as_slice()
+        {
+            scope.set(param.var_id, AbsVal::Known(usage_record.clone()));
+        } else {
+            bind_signature_params(&sig, args, &mut scope);
+        }
     }
 
     let mut initial_files = HashSet::new();

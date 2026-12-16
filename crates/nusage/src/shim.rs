@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use nusage_model::{Command, CommandTree, Execution};
+use nusage_model::{Command, CommandTree};
 use nusage_nu::{CommandName, Def, Item, Module, Params, SyntaxError, Type};
 
 use nusage_spec::Texts;
@@ -16,6 +16,7 @@ pub fn module(tree: &CommandTree, base: &Path) -> Result<Module, SyntaxError> {
     let items = tree
         .commands
         .iter()
+        .filter(|command| command.exported())
         .map(|command| def(command, base).map(Item::Def))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Module {
@@ -25,7 +26,7 @@ pub fn module(tree: &CommandTree, base: &Path) -> Result<Module, SyntaxError> {
 }
 
 fn def(command: &Command, base: &Path) -> Result<Def, SyntaxError> {
-    if !matches!(command.execution, Execution::Script(_)) {
+    if command.execution.script().is_none() {
         return Err(SyntaxError(format!(
             "`{}` is an external command; the shim target only wraps scripts",
             command.path

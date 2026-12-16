@@ -71,9 +71,11 @@ impl Checker<'_> {
         } else {
             words.join(" ")
         };
-        match self.decls.get(&def) {
-            Some(decl) => self.definition(cmd, &chain, words, &def, decl, findings),
-            None => findings.push(format!("`{def}`: no definition")),
+        if !self.assembled.is_group(&CommandPath(words.to_vec())) {
+            match self.decls.get(&def) {
+                Some(decl) => self.definition(cmd, &chain, words, &def, decl, findings),
+                None => findings.push(format!("`{def}`: no definition")),
+            }
         }
         for (name, sub) in &cmd.subcommands {
             if sub.hide {

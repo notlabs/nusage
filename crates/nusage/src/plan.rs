@@ -738,16 +738,25 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
         None
     };
 
-    // 4. Bind concrete arguments: explicit `--args-json`, else authoritative Mise `usage_spec`
-    //    binding, else authoritative `interpret::parse` for `#!/usr/bin/env nus` scripts (always
-    //    rejecting invalid or missing required arguments before returning a report).
+    // A file task runs the actual nusage script with the original argv. Its
+    // Usage annotations supply types absent from Mise's public task JSON.
+    // A run-backed task instead owns its binding and may call a different CLI.
+    let is_script = script_opt.as_deref().is_some_and(|script| {
+        crate::calls::names_nusage(&source) || crate::calls::has_script_parent(script)
+    });
     let mut selected = None;
     let args = if let Some(ref explicit) = options.args_json {
         explicit.clone()
-    } else if let Some(task_args) = task_bound_args {
+    } else if let Some(task_args) = task_bound_args
+        && !(is_script
+            && context
+                .task
+                .as_ref()
+                .is_some_and(|task| task.file.is_some()))
+    {
         task_args
     } else if let Some(ref script) = script_opt
-        && crate::calls::is_nusage_script(script)
+        && is_script
     {
         let (parsed, command) =
             crate::interpret::route_offline(script, &options.cli_args, explicit_spec_ctx.as_ref())?;
@@ -782,9 +791,10 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
         .filter(|record| record.contains_key("args") || record.contains_key("flags"))
         .and_then(|record| record.get("cmd"));
     if selected.is_none()
-        && (bound_path.is_some() || matches!(options.pipeline_input, PipelineInput::Present { .. }))
+        && (options.args_json.is_some()
+            || matches!(options.pipeline_input, PipelineInput::Present { .. }))
         && let Some(ref script) = script_opt
-        && crate::calls::is_nusage_script(script)
+        && is_script
     {
         let (root, path) = crate::calls::place_in_tree(script)?;
         let target = if let Some(cmd) = bound_path {
@@ -801,24 +811,31 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
         } else {
             path
         };
-        let (_, tree) =
+        let (assembled, tree) =
             crate::mise_host::assemble_and_model(&root, &Texts::new(), explicit_spec_ctx.as_ref())?;
-        selected = Some(
-            tree.commands
-                .into_iter()
-                .find(|c| c.path == target)
-                .ok_or_else(|| {
-                    Diagnostic::new(script, format!("unknown bound command '{target}'"))
-                })?,
-        );
+        let command = tree
+            .commands
+            .into_iter()
+            .find(|c| c.path == target)
+            .ok_or_else(|| Diagnostic::new(script, format!("unknown bound command '{target}'")))?;
+        selected = Some(crate::interpret::Selected {
+            command,
+            input: assembled.input(&target),
+        });
     }
 
     // Analyze the body that owns the selected input contract for both binding paths.
-    if let Some(nusage_model::Execution::Script(run)) = selected.as_ref().map(|cmd| &cmd.execution)
-        && script_opt.as_ref() != Some(run)
-    {
-        source = read_source(run)?;
-        script_opt = Some(run.clone());
+    if let Some(selection) = &selected {
+        let run = selection.command.execution.script().ok_or_else(|| {
+            Diagnostic::new(
+                script_opt.as_deref().unwrap_or(Path::new("<inline>")),
+                "bound $usage.cmd must select an invocable command; a subcommand is required",
+            )
+        })?;
+        if script_opt.as_deref() != Some(run) {
+            source = read_source(run)?;
+            script_opt = Some(run.to_path_buf());
+        }
     }
 
     // 5. Validate any supplied `PipelineInput::Present` against the script's declared
@@ -827,7 +844,7 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
     let mut input_validated = false;
     if let PipelineInput::Present { value } = &options.pipeline_input
         && let Some(ref script) = script_opt
-        && let Some(cmd) = selected
+        && let Some(crate::interpret::Selected { command: cmd, .. }) = &selected
     {
         if let Some(ref input) = cmd.input {
             if let Some(schema_text) = input.schema.as_deref() {
@@ -878,6 +895,11 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
     Ok(plan_script(&PlanInput {
         file: script_opt,
         source,
+        invocation: selected.map(|s| nusage_nu::plan::Invocation {
+            handler: s.command.execution.handler().map(str::to_owned),
+            input: s.input,
+            requirements: s.command.requirements,
+        }),
         args,
         pipeline_input: options.pipeline_input.clone(),
         input_validated,
