@@ -750,6 +750,7 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
         crate::calls::names_nusage(&source) || crate::calls::has_script_parent(script)
     });
     let mut selected = None;
+    let mut usage = None;
     let mut args = if let Some(ref explicit) = options.args_json {
         explicit.clone()
     } else if let Some(task_args) = task_bound_args
@@ -768,7 +769,9 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
         match parsed {
             crate::Parsed::Record(val) => {
                 selected = command;
-                match nu_value_to_jval(&val) {
+                let json = nu_value_to_jval(&val);
+                usage = Some(val);
+                match json {
                     JVal::Object(map) => map,
                     _ => empty_usage_bindings(),
                 }
@@ -843,6 +846,7 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
             let JVal::Object(bound) = nu_value_to_jval(&record) else {
                 unreachable!("script bindings are records")
             };
+            usage = Some(record);
             args = bound;
         }
         external_unsupported.extend(crate::route::pending(
@@ -914,6 +918,8 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
         file: script_opt,
         source,
         invocation: selected.map(|s| nusage_nu::plan::Invocation {
+            usage,
+            pipeline: None,
             handler: s.command.execution.handler().map(str::to_owned),
             input: s.input,
             requirements: s.command.requirements,
