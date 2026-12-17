@@ -16,23 +16,15 @@ fn main() -> ExitCode {
             }
         };
     }
-    // `nus <script> [args...]`, the shebang form: the first argument names a file.
-    // Offline probes, merge drivers and generated modules must never
-    // interpret a same-named file in the caller's working directory.
+    // Let Usage handle every declared name, alias and option before probing the
+    // working directory. A same-named script remains addressable as ./name.
     if let Some(first) = argv.get(1)
-        && !matches!(
-            first.as_str(),
-            "merge-kdl"
-                | "mise-context"
-                | "mise-output"
-                | "observe"
-                | "explain"
-                | "model"
-                | "plan"
-                | "check"
-                | "inspect"
-                | "spec"
-        )
+        && !first.starts_with('-')
+        && first != "help"
+        && !Nusage::command()
+            .subcommands
+            .iter()
+            .any(|cmd| cmd.name == first || cmd.aliases.contains(&first.as_str()))
         && std::path::Path::new(first).is_file()
     {
         return match nusage::interpret(std::path::Path::new(first), &argv[2..]) {

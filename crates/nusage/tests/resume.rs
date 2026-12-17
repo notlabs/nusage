@@ -233,7 +233,7 @@ fn offline_subcommands_cannot_be_shadowed_by_local_scripts() {
     let workspace = tempfile::tempdir().unwrap();
     let dir = workspace.path();
     std::fs::write(dir.join("test.nu"), "#!/usr/bin/env nus\n$usage\n").unwrap();
-    for name in ["model", "explain", "plan"] {
+    for name in ["model", "explain", "plan", "parse"] {
         std::fs::write(
             dir.join(name),
             "#!/usr/bin/env nus\n#USAGE arg \"<s>\"\n'x' | save mark\n",
@@ -247,5 +247,38 @@ fn offline_subcommands_cannot_be_shadowed_by_local_scripts() {
         assert!(output.status.success(), "{output:?}");
         assert!(!output.stdout.is_empty());
         assert!(!dir.join("mark").exists());
+    }
+    let explicit = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .args(["./parse", "test.nu"])
+        .output()
+        .unwrap();
+    assert!(explicit.status.success(), "{explicit:?}");
+    assert!(dir.join("mark").exists());
+}
+
+#[test]
+fn cli_names_and_aliases_take_precedence_over_files() {
+    let workspace = tempfile::tempdir().unwrap();
+    let names = nusage::cli::Nusage::command()
+        .subcommands
+        .iter()
+        .flat_map(|cmd| std::iter::once(cmd.name).chain(cmd.aliases.iter().copied()))
+        .chain(["help", "--help", "--version"]);
+    for name in names {
+        std::fs::write(
+            workspace.path().join(name),
+            "#!/usr/bin/env nus\n#USAGE about \"shadow script\"\n",
+        )
+        .unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .current_dir(workspace.path())
+            .args([name, "--help"])
+            .output()
+            .unwrap();
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("shadow script"),
+            "{name}: {out:?}"
+        );
     }
 }
