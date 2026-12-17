@@ -9,6 +9,14 @@ use usage::{
     SpecFlag, SpecGroup, SpecOutput, SpecRequiredIfEq, SpecRequiresIf, UnknownFlags,
 };
 
+/// Mise starts another task at a standalone separator even in a variadic argument.
+pub(crate) fn single_task(args: &[String]) -> Result<(), &'static str> {
+    if args.iter().any(|arg| arg == ":::") {
+        return Err("expected one Mise task, `:::` starts another task");
+    }
+    Ok(())
+}
+
 pub(crate) fn resolve(
     target: &Path,
     supplied: Option<&MiseContext>,

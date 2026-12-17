@@ -37,6 +37,7 @@ pub enum Commands {
     MiseOutput(MiseOutput),
     Parse(Parse),
     Explain(Explain),
+    Observe(Observe),
     Prelude(Prelude),
     Inspect(Inspect),
     Search(Search),
@@ -466,6 +467,31 @@ impl Run for Explain {
             serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
         );
         Ok(())
+    }
+}
+
+/// Execute a script or Mise task and stream JSON Lines events.
+///
+/// Pass the target's arguments after `--`. The process inherits stdin.
+/// Output chunks are base64 encoded. The exit status follows the child.
+#[derive(Args)]
+pub struct Observe {
+    /// Run a task through Mise instead of a script through nus
+    #[usage(long)]
+    mise: bool,
+    /// Cancel the process group after this many milliseconds
+    #[usage(long)]
+    timeout_ms: Option<u64>,
+    /// Script file or, with --mise, a public task name
+    target: PathBuf,
+    /// Original argument words
+    args: Vec<String>,
+}
+
+impl Run for Observe {
+    type Output = Result<(), String>;
+    fn run(self) -> Self::Output {
+        crate::observe::run(&self.target, self.mise, &self.args, self.timeout_ms)
     }
 }
 

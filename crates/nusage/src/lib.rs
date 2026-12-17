@@ -22,6 +22,7 @@ mod mise_host;
 mod mise_output;
 mod modules;
 mod nu;
+mod observe;
 mod plan;
 mod prelude;
 mod protocol;
