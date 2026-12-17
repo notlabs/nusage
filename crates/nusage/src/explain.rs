@@ -10,7 +10,11 @@ use serde_json::{Value, json};
 use usage::error::UsageErr;
 use usage::parse::{ParseOutput, TokenBinding, TokenRole, ValueOrigin};
 
+#[cfg(test)]
+mod encode;
 mod occurrences;
+#[cfg(test)]
+use occurrences::Occurrence;
 
 pub(crate) fn script(
     script: &Path,
