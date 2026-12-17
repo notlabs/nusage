@@ -410,6 +410,9 @@ impl Run for Parse {
 /// Arguments and effective environment values can be sensitive.
 #[derive(Args)]
 pub struct Explain {
+    /// Ordered explicit fields as JSON {command: [...], fields: [{path: [...], value: "..."}]}
+    #[usage(long)]
+    draft_json: Option<String>,
     /// Usage KDL overlay to merge before inspecting a spec file
     #[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("kdl"))]
     overlay: Vec<PathBuf>,
@@ -437,28 +440,57 @@ impl Run for Explain {
 
     fn run(self) -> Self::Output {
         let context = read_context(self.context.as_deref(), self.context_json.as_deref())?;
+        let draft = self
+            .draft_json
+            .as_deref()
+            .map(serde_json::from_str::<crate::explain::Draft>)
+            .transpose()
+            .map_err(|why| format!("invalid --draft-json: {why}"))?;
+        if draft.is_some() && !self.args.is_empty() {
+            return Err("supply either draft fields or arguments".into());
+        }
+        let facts = context
+            .as_ref()
+            .map(crate::MiseContext::spec_context)
+            .unwrap_or_default();
         let mapping = self.protocol.as_deref().or(self.http.as_deref());
         let report = if self.script.extension().is_some_and(|ext| ext == "kdl") {
-            crate::explain::wrapper::wrapper(
-                &self.script,
-                &self.overlay,
-                mapping,
-                &self.args,
-                &context.unwrap_or_default().spec_context(),
-            )
+            let explain = |args: &[String]| {
+                crate::explain::wrapper::wrapper(&self.script, &self.overlay, mapping, args, &facts)
+            };
+            if let Some(draft) = draft {
+                let tree =
+                    crate::explain::wrapper::model(&self.script, &self.overlay, mapping, &facts)
+                        .map_err(|e| e.to_string())?;
+                draft.preview(&tree, &[], explain)
+            } else {
+                explain(&self.args)
+            }
         } else if mapping.is_some() || !self.overlay.is_empty() {
             return Err("overlays and protocol mappings require a spec file".into());
         } else if let Some(task) =
             crate::task_surface::Surface::resolve(&self.script, context.as_ref())
                 .map_err(|e| e.to_string())?
         {
-            task.explain(&self.args)
+            if let Some(draft) = draft {
+                let tree = task.tree().map_err(|e| e.to_string())?;
+                draft.preview(&tree, &[], |args| task.explain(args))
+            } else {
+                task.explain(&self.args)
+            }
         } else {
-            crate::explain::script(
-                &self.script,
-                &self.args,
-                &context.unwrap_or_default().spec_context(),
-            )
+            let explain = |args: &[String]| crate::explain::script(&self.script, args, &facts);
+            if let Some(draft) = draft {
+                let (root, prefix) =
+                    crate::calls::place_in_tree(&self.script).map_err(|e| e.to_string())?;
+                let asm =
+                    crate::declarations(&root, &[], None, &facts).map_err(|e| e.to_string())?;
+                let tree = nusage_model::model_with_context(&asm, Some(&facts))
+                    .map_err(|e| e.to_string())?;
+                draft.preview(&tree, prefix.words(), explain)
+            } else {
+                explain(&self.args)
+            }
         }
         .map_err(|e| e.to_string())?;
         println!(

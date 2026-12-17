@@ -11,8 +11,12 @@ use usage::error::UsageErr;
 use usage::parse::{ParseOutput, TokenBinding, TokenRole, ValueOrigin};
 
 mod diagnostics;
+mod draft;
+mod encode;
 mod occurrences;
 pub(crate) mod wrapper;
+pub(crate) use draft::Draft;
+use occurrences::Occurrence;
 
 pub(crate) fn script(
     script: &Path,

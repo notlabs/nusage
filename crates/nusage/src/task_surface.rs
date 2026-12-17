@@ -60,20 +60,24 @@ impl Surface {
         }))
     }
 
-    pub fn model(self) -> Result<String, Diagnostic> {
-        let target = Path::new(&self.task.name);
+    pub fn tree(&self) -> Result<nusage_model::CommandTree, Diagnostic> {
         let script = self
             .script
             .as_deref()
             .map(|path| nusage_spec::declare_in(path, &nusage_spec::Texts::new(), &self.facts))
             .transpose()?;
-        let tree = if self.task.usage_spec.is_none()
+        if self.task.usage_spec.is_none()
             && let Some(script) = &script
         {
-            nusage_model::model_with_context(script, Some(&self.facts))?
+            nusage_model::model_with_context(script, Some(&self.facts))
         } else {
-            TaskUsage::new(&self.task, &[])?.model(&self.facts, script)?
-        };
+            TaskUsage::new(&self.task, &[])?.model(&self.facts, script)
+        }
+    }
+
+    pub fn model(self) -> Result<String, Diagnostic> {
+        let target = Path::new(&self.task.name);
+        let tree = self.tree()?;
         let mut document = serde_json::to_value(tree).map_err(|err| {
             Diagnostic::new(target, format!("the model does not serialize: {err}"))
         })?;
