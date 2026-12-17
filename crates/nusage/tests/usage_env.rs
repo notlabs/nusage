@@ -76,7 +76,12 @@ $usage
         }
     }
     let ctx = json!({"usage_env":{"NUS_TEST_WEIGHT":"bad"}});
-    assert_eq!(inspect("explain", source, &ctx, &[])["valid"], false);
+    let bad = inspect("explain", source, &ctx, &[]);
+    assert_eq!(bad["valid"], false);
+    assert_eq!(bad["diagnostics"][0]["code"], "invalid_type");
+    assert_eq!(bad["diagnostics"][0]["path"], json!(["flags", "weight"]));
+    assert_eq!(bad["diagnostics"][0]["tokens"], json!([]));
+    assert_eq!(bad["draft"]["fields"], json!([]));
     let explicit = inspect("explain", source, &ctx, &["--weight=7"]);
     assert_eq!(explicit["usage"]["flags"]["weight"], 7);
     std::fs::remove_dir_all(dir).unwrap();

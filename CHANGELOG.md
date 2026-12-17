@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Inspect typed fields, ordered occurrences, provider dependencies and output alternatives with `nus explain` for scripts, Mise tasks and Usage KDL wrappers.
+- Edit and resume explicit fields with `--draft` or `--draft-json` in `explain` and `plan`. Supply `usage_env` to isolate argument defaults.
+- Run a script or one Mise task with `nus observe` for JSON Lines events, byte counts, cancellation and exit status.
+
+### Changed
+
+- A missing mount output in `nus explain` now produces a pending diagnostic. Check `valid` in the report before using the binding.
+
 ## [0.2.0](https://github.com/notlabs/nusage/compare/v0.1.1...v0.2.0) - 2026-12-17
 
 ### Migration from 0.1.1

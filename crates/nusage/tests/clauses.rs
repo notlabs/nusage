@@ -290,6 +290,25 @@ export def lookup [id: string]: nothing -> record<id: string> {
             "{strict:?}"
         );
     }
+    let partial = json(call(
+        "explain",
+        &[
+            "//assets:pack",
+            "--",
+            "--strength",
+            "0.6",
+            "a",
+            "--strength",
+            "bad",
+            "a",
+        ],
+    ));
+    assert_eq!(partial["valid"], false, "{partial}");
+    assert!(partial["usage"].is_null());
+    let issues = partial["diagnostics"].as_array().unwrap();
+    assert!(issues.iter().any(|d| d["code"] == "invalid_type"
+        && d["path"] == json!(["clauses", "loras", 1, "flags", "strength"])));
+    assert_eq!(issues.iter().filter(|d| d["code"] == "lookup").count(), 2);
     let omitted = json(call("explain", &["//assets:pack"]));
     assert_eq!(omitted["usage"]["clauses"]["loras"], json!([]), "{omitted}");
     assert!(!dir.join("effects").exists() && !dir.join("lookup-marker").exists());
