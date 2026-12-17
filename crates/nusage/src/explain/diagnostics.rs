@@ -65,7 +65,7 @@ pub(super) fn deferred(
     item
 }
 
-pub(super) fn issue(code: &str, severity: &str, message: impl ToString) -> Value {
+pub(crate) fn issue(code: &str, severity: &str, message: impl ToString) -> Value {
     json!({"code":code,"severity":severity,"message":message.to_string(),"tokens":[]})
 }
 
@@ -77,7 +77,43 @@ pub(super) fn locate(issue: &mut Value, field: &Value) {
     }
 }
 
-pub(super) fn native(error: &UsageErr, fields: &[Value]) -> Value {
+/// A refused flag can retain its declaration even when the value has no token role.
+pub(super) fn refusal(why: &str, tokens: &[usage::parse::TokenBinding], fields: &[Value]) -> Value {
+    use usage::parse::TokenRole;
+    let mut item = issue("refused", "error", why);
+    if let Some(t) = tokens.iter().find(|t| {
+        t.roles
+            .iter()
+            .any(|r| matches!(r, TokenRole::Refused { .. }))
+    }) {
+        item["tokens"] = json!([t.index]);
+        return item;
+    }
+    let Some((i, token)) = tokens
+        .iter()
+        .enumerate()
+        .rfind(|(_, t)| !t.roles.is_empty())
+    else {
+        return item;
+    };
+    if let Some(TokenRole::Flag { flag, .. }) = token.roles.last()
+        && flag.arg.as_ref().is_some_and(|a| a.required)
+    {
+        let target = json!(path("flags", &flag.name, None));
+        item["occurrence"] = json!(fields.iter().filter(|f| f["path"] == target).count());
+        item["path"] = target;
+        item["tokens"] = json!([token.index]);
+        if let Some((_, raw)) = token.word.split_once('=') {
+            item["value"] = json!(raw);
+        } else if let Some(value) = tokens.get(i + 1) {
+            item["value"] = json!(value.word);
+            item["tokens"] = json!([value.index]);
+        }
+    }
+    item
+}
+
+pub(super) fn native(error: &UsageErr, out: &usage::parse::ParseOutput, fields: &[Value]) -> Value {
     use UsageErr::*;
     let arg = |name: &str| Some(path("args", name, None));
     let flag = |name: &str| Some(path("flags", name, None));
@@ -108,7 +144,20 @@ pub(super) fn native(error: &UsageErr, fields: &[Value]) -> Value {
             item["group"] = json!(group);
             return item;
         }
-        InvalidFlag { token, .. } => ("invalid_flag", flag(token.trim_start_matches('-'))),
+        InvalidFlag { token, .. } => {
+            // Usage also uses this variant for conflicting positionals.
+            if let Some(decl) = out.available_flags.get(token) {
+                ("invalid_flag", flag(&decl.name))
+            } else if out
+                .cmds
+                .iter()
+                .any(|c| c.args.iter().any(|a| a.name == *token))
+            {
+                ("invalid_arg", arg(token))
+            } else {
+                ("invalid_flag", flag(token.trim_start_matches('-')))
+            }
+        }
         InvalidValue { name, value, .. } => {
             let mut item = issue("invalid_value", "error", error);
             let key = identifier(name).key;
@@ -173,8 +222,102 @@ pub(super) fn param<'a>(cmd: &'a Command, path: &[Value]) -> Option<&'a Param> {
     params.iter().find(|p| p.clause == row && key == &p.key)
 }
 
-/// Apply the same lexical conversions as script binding even if Usage has
-/// already reported a missing sibling. No provider, default or handler runs.
+/// Explicit references identify rows needing lookup even if other fields failed.
+pub(super) fn lookups(cmd: &Command, fields: &[Value]) -> Vec<crate::route::Pending> {
+    fields
+        .iter()
+        .filter_map(|field| {
+            let path = field["path"].as_array()?;
+            let p = param(cmd, path)?;
+            if p.task_types.is_empty() || !field["owner"].is_null() {
+                return None;
+            }
+            let row = if p.clause {
+                Some((path[1].as_str()?.to_owned(), path[2].as_u64()? as usize))
+            } else {
+                None
+            };
+            Some(crate::route::Pending::Field {
+                row,
+                section: if path[path.len() - 2] == "flags" {
+                    "flags"
+                } else {
+                    "args"
+                },
+                key: p.key.clone(),
+                lookup: true,
+            })
+        })
+        .collect()
+}
+
+/// Report each repeat without deciding whether it overrides or conflicts.
+/// Usage owns that decision, including for fields in partial drafts.
+pub(super) fn repetitions(cmd: &Command, fields: &[Value]) -> Vec<Value> {
+    fields
+        .iter()
+        .filter_map(|field| {
+            let p = param(cmd, field["path"].as_array()?)?;
+            if field["occurrence"].as_u64()? == 0
+                || !matches!(p.kind, ParamKind::Switch | ParamKind::Valued)
+                || !field["owner"].is_null()
+            {
+                return None;
+            }
+            let mut item = issue(
+                "repeated_scalar",
+                "warning",
+                "Multiple occurrences of a scalar flag",
+            );
+            locate(&mut item, field);
+            Some(item)
+        })
+        .collect()
+}
+
+/// Type check fallbacks without adding implicit occurrences to the draft.
+pub(super) fn fallback_types(
+    cmd: &Command,
+    out: &usage::parse::ParseOutput,
+    fields: &[Value],
+) -> Vec<Value> {
+    use usage::parse::ParseValue;
+    let mut implicit = Vec::new();
+    let mut add = |section: &str, name: &str, row, value: &ParseValue| {
+        let target = json!(path(section, name, row));
+        if fields.iter().any(|f| f["path"] == target) {
+            return;
+        }
+        let values = match value {
+            ParseValue::String(raw) => std::slice::from_ref(raw),
+            ParseValue::MultiString(values) => values.as_slice(),
+            _ => return,
+        };
+        for raw in values {
+            implicit.push(json!({"path":target,"value":raw,"tokens":[]}));
+        }
+    };
+    for (arg, value) in &out.args {
+        if !crate::route::scoped(out, "args", &arg.name) {
+            add("args", &arg.name, None, value);
+        }
+    }
+    for (flag, value) in &out.flags {
+        if !crate::route::scoped(out, "flags", &flag.name) {
+            add("flags", &flag.name, None, value);
+        }
+    }
+    for (name, rows) in &out.clause_flags {
+        for (i, flags) in rows.iter().enumerate() {
+            for (flag, value) in flags {
+                add("flags", &flag.name, Some((name.as_str(), i)), value);
+            }
+        }
+    }
+    types(cmd, &implicit)
+}
+
+/// Apply script conversions even when Usage already reported a missing sibling.
 pub(super) fn types(cmd: &Command, fields: &[Value]) -> Vec<Value> {
     let mut issues = Vec::new();
     for (index, field) in fields.iter().enumerate() {

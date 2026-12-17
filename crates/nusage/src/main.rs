@@ -17,10 +17,22 @@ fn main() -> ExitCode {
         };
     }
     // `nus <script> [args...]`, the shebang form: the first argument names a file.
-    // Commands invoked by a merge driver or generated module must never
+    // Offline probes, merge drivers and generated modules must never
     // interpret a same-named file in the caller's working directory.
     if let Some(first) = argv.get(1)
-        && !matches!(first.as_str(), "merge-kdl" | "mise-context" | "mise-output")
+        && !matches!(
+            first.as_str(),
+            "merge-kdl"
+                | "mise-context"
+                | "mise-output"
+                | "observe"
+                | "explain"
+                | "model"
+                | "plan"
+                | "check"
+                | "inspect"
+                | "spec"
+        )
         && std::path::Path::new(first).is_file()
     {
         return match nusage::interpret(std::path::Path::new(first), &argv[2..]) {

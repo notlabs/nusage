@@ -13,6 +13,10 @@ name = "nus"
 path = "src/main.rs"
 
 [dependencies]
+blake3 = "1"
+base64 = "0.22"
+process-wrap = { version = "11.1.0", features = ["tokio1"] }
+tokio = { version = "1", features = ["rt", "macros", "signal", "process", "io-util", "io-std", "time"] }
 usage.workspace = true
 nu-protocol.workspace = true
 nusage-client.workspace = true

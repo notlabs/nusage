@@ -455,6 +455,7 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
             }
         }
     } else {
+        crate::task::single_task(&options.cli_args).map_err(|why| Diagnostic::new(target, why))?;
         let task = crate::task::resolve(
             target,
             has_explicit_context.then_some(&context),

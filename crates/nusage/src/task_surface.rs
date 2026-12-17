@@ -60,6 +60,13 @@ impl Surface {
         }))
     }
 
+    /// Bind and plan the same native task description, even if discovery changes.
+    pub fn snapshot(&self) -> MiseContext {
+        let mut context = MiseContext::default();
+        task::activate(&mut context, self.task.clone());
+        context
+    }
+
     pub fn tree(&self) -> Result<nusage_model::CommandTree, Diagnostic> {
         let script = self
             .script
@@ -94,6 +101,21 @@ impl Surface {
             let usage = TaskUsage::new(&self.task, args)?;
             crate::explain::task(&usage, &self.facts, self.script.as_deref())?
         };
+        if let Err(why) = task::single_task(args) {
+            let mut issue = crate::explain::diagnostics::issue("multiple_tasks", "error", why);
+            issue["command"] = report["command"].clone();
+            let prefix = report["prefix_len"].as_u64().unwrap_or(1) as usize;
+            issue["tokens"] = json!(
+                args.iter()
+                    .enumerate()
+                    .filter_map(|(i, word)| (word == ":::").then_some(prefix + i))
+                    .collect::<Vec<_>>()
+            );
+            report["errors"].as_array_mut().unwrap().push(json!(why));
+            report["diagnostics"].as_array_mut().unwrap().push(issue);
+            report["valid"] = json!(false);
+            report["usage"] = Value::Null;
+        }
         report["task"] = self.identity;
         Ok(report)
     }

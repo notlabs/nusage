@@ -106,6 +106,12 @@ fn refused_partial_and_ill_typed_calls_do_not_publish_a_binding() {
         let report = explain(&script, args, None);
         assert_eq!(report["valid"], false);
         assert!(report["refused"].is_string());
+        let issue = &report["diagnostics"][0];
+        assert_eq!(issue["path"], json!(["flags", "format"]));
+        if args.len() == 3 {
+            assert_eq!(issue["value"], "bad");
+            assert_eq!(issue["tokens"], json!([3]));
+        }
         assert_eq!(report["fallbacks_applied"], false);
         assert!(report["usage"].is_null());
         assert_eq!(report["origins"]["args"]["file"][0]["tokens"], json!([1]));
@@ -195,6 +201,8 @@ fn groups_count_environment_and_explicit_values_but_not_defaults() {
         assert_eq!(report["valid"], false);
         assert!(report["refused"].is_null());
         assert!(report["errors"][0].as_str().unwrap().contains("source"));
+        assert_eq!(report["diagnostics"][0]["path"], json!(["flags", "zip"]));
+        assert_eq!(report["diagnostics"][0]["tokens"], json!([1]));
         assert!(report["usage"].is_null());
     }
     assert!(!dir.join("mark.txt").exists());
@@ -213,6 +221,11 @@ fn live_choices_stay_pending_and_mounts_need_facts() {
     .unwrap();
     let report = explain(&script, &["draft"], None);
     assert!(report["valid"].is_null() && report["usage"].is_null());
+    assert!(
+        report["dependencies"].as_array().unwrap().contains(
+            &json!({"kind":"choices_run","path":["args","name"],"source":"touch called"})
+        )
+    );
     assert!(
         report["pending"][0]
             .as_str()
@@ -234,10 +247,12 @@ fn live_choices_stay_pending_and_mounts_need_facts() {
             .unwrap()
     };
     let missing = run(&[]);
-    assert!(
-        !missing.status.success()
-            && String::from_utf8_lossy(&missing.stderr).contains("unresolved mount")
-    );
+    assert!(missing.status.success(), "{missing:?}");
+    let pending: Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert!(pending["valid"].is_null() && pending["usage"].is_null());
+    assert_eq!(pending["diagnostics"][0]["code"], "mount");
+    assert_eq!(pending["fallbacks_applied"], false);
+    assert!(pending["draft"].is_null());
     let supplied = run(&[
         "--context-json",
         r#"{"mount_outputs":{"touch called":"cmd list"}}"#,
@@ -289,6 +304,11 @@ flag "-v --verbose" count=#true
         let report = explain(&script, &[word], None);
         assert_eq!(native, expected, "{word}");
         assert_eq!(report["usage"]["flags"][key], native, "{word}");
+        if matches!(word, "--force=false" | "--color=false" | "--verbose=3") {
+            assert_eq!(report["editable"], false, "{report}");
+            assert!(report["draft"].is_null());
+            assert_eq!(report["argv"][1], word);
+        }
     }
     assert_eq!(
         explain(&script, &[], None)["usage"]["flags"]["force"],

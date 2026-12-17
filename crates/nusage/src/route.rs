@@ -87,7 +87,7 @@ impl Route {
 
 /// A sibling script supplies Nu suggestions. Leave every other choice to Usage.
 /// Match on the declaration so inherited, hidden and parent-only flags keep their meaning.
-fn prepare_choices(assembled: &mut Assembled, live: bool) {
+pub(crate) fn prepare_choices(assembled: &mut Assembled, live: bool) {
     let siblings: BTreeSet<_> = assembled.providers.iter().map(|p| p.key()).collect();
     for (path, header) in &assembled.headers {
         let Some(cmd) = path

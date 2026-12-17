@@ -96,8 +96,13 @@ mount run={} synopsis="[NAME]" overrides_default=#true
     assert_eq!(model["unresolved"][0]["kind"], "mount");
     assert_eq!(model["unresolved"][0]["name"], run);
     let missing = invoke(&snapshot, "explain", name, &args);
-    assert!(!missing.status.success(), "{missing:?}");
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("unresolved mount"));
+    let pending = document(missing, false);
+    assert!(
+        pending["valid"].is_null() && pending["usage"].is_null(),
+        "{pending}"
+    );
+    assert_eq!(pending["diagnostics"][0]["code"], "mount");
+    assert_eq!(pending["fallbacks_applied"], false);
 
     snapshot["mount_outputs"] = json!({(run): r#"cmd "leaf" { arg "<id>" }"#});
     let model = document(invoke(&snapshot, "model", name, &[]), true);

@@ -1,5 +1,4 @@
-//! Spell only the occurrences supplied by the caller. Usage still parses the
-//! resulting words, including defaults, constraints and command selection.
+//! Spell explicit occurrences for Usage to parse and validate.
 
 use super::Occurrence;
 use nusage_model::{Command, ParamUsage, identifier};
@@ -13,18 +12,6 @@ enum Parameter<'a> {
     Forward,
 }
 
-impl Parameter<'_> {
-    fn repeatable(&self) -> bool {
-        match self {
-            Self::Flag(flag) => {
-                flag.count || flag.var || flag.arg.as_ref().is_some_and(|arg| arg.var)
-            }
-            Self::Arg(arg) => arg.var,
-            Self::Forward => true,
-        }
-    }
-}
-
 struct Field<'a> {
     owner: &'a [String],
     clause: bool,
@@ -33,8 +20,8 @@ struct Field<'a> {
     param: Parameter<'a>,
 }
 
-/// Keep parent-only parameters at their original depth. Inherited global
-/// flags are available directly on the selected command.
+/// Keep parent-only parameters at their original depth.
+/// Inherited global flags are available directly on the selected command.
 fn declarations(cmd: &Command) -> Vec<Field<'_>> {
     let mut fields = Vec::new();
     for ancestor in &cmd.usage.ancestors {
@@ -57,6 +44,15 @@ fn declarations(cmd: &Command) -> Vec<Field<'_>> {
                 param: Parameter::Flag(flag),
             });
         }
+    }
+    for flag in &cmd.usage.hidden_flags {
+        fields.push(Field {
+            owner: cmd.path.words(),
+            clause: false,
+            section: "flags",
+            key: identifier(&flag.name).key,
+            param: Parameter::Flag(flag),
+        });
     }
     for param in cmd.positionals.iter().chain(&cmd.flags) {
         let (section, kind) = match &param.usage {
@@ -150,8 +146,7 @@ fn flag_word(flag: &SpecFlag, value: &str) -> Result<String, &'static str> {
     }
 }
 
-/// One command level or clause instance. Flag order is significant for
-/// overrides. Positional order comes from the declaration.
+/// Keep flag order for overrides and use declared positional order within each group.
 #[derive(Default)]
 struct Group<'a> {
     flags: Vec<String>,
@@ -160,8 +155,7 @@ struct Group<'a> {
 }
 
 impl Group<'_> {
-    /// A later positional must not silently fill an earlier slot. Also catch
-    /// incomplete rows before two instances can collapse into a single row.
+    /// Detect positional gaps and incomplete rows that would merge instances.
     fn check_positions(
         &self,
         cmd: &Command,
@@ -301,7 +295,9 @@ pub(super) fn encode(cmd: &Command, fields: &[Occurrence]) -> Result<Vec<String>
         } else {
             &mut levels[owner.len()]
         };
-        if !declaration.param.repeatable() && index > 0 {
+        // Repeating a positional could fill another slot. A named flag is
+        // unambiguous. Pass every occurrence through Usage's override policy.
+        if index > 0 && matches!(declaration.param, Parameter::Arg(arg) if !arg.var) {
             error("repeated_scalar", "This field accepts a single occurrence");
             continue;
         }

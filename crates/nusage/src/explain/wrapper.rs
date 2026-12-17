@@ -54,9 +54,9 @@ fn selector<'a>(tree: &'a CommandTree, out: &ParseOutput) -> Option<(usize, &'a 
         .chain(args)
         .filter_map(|word| out.available_flags.get(word.split('=').next()?))
         .any(|selector| {
-            out.tokens.iter().flat_map(|t| &t.roles).any(|role| {
-                matches!(role, TokenRole::Flag { flag, .. } if Arc::ptr_eq(selector, flag))
-            })
+            out.tokens.iter().flat_map(|t| &t.roles).any(
+                |role| matches!(role, TokenRole::Flag { flag, .. } if Arc::ptr_eq(selector, flag)),
+            )
         });
     if supplied {
         return None;
@@ -88,23 +88,13 @@ pub(crate) fn wrapper(
     argv.extend_from_slice(args);
     let original = argv.clone();
     let read = |spec: &usage::Spec, words: &[String]| {
-        let parser = || facts.offline_parser(spec);
-        match Trace::read(words, parser, |run| {
-            Diagnostic::new(source, format!("unresolved mount `{run}`"))
-        }) {
-            Ok(trace) => (trace, Vec::new()),
-            // A missing mount is pending. Preserve the parser's evidence up to
-            // that point without attributing the unconsumed words to the user.
-            Err(missing) => (
-                Trace {
-                    result: parser().explain_refused(words),
-                    refused: None,
-                },
-                vec![crate::route::Pending::Mount(missing.message)],
-            ),
-        }
+        Trace::read(
+            words,
+            || facts.offline_parser(spec),
+            |run| Diagnostic::new(source, format!("unresolved mount `{run}`")),
+        )
     };
-    let (mut trace, mut pending) = read(&assembled.spec, &argv);
+    let mut trace = read(&assembled.spec, &argv);
     if let Ok(out) = &trace.result {
         assembled.apply_route(&out.cmds)?;
     }
@@ -112,20 +102,17 @@ pub(crate) fn wrapper(
     let mut injected = 0..0;
     if let Ok(out) = &trace.result
         && trace.refused.is_none()
+        && trace.mount.is_none()
         && let Some((at, words)) = selector(&tree, out)
     {
         injected = at..at + words.len();
         argv.splice(at..at, words.iter().cloned());
-        (trace, pending) = read(&assembled.spec, &argv);
+        trace = read(&assembled.spec, &argv);
     }
-    let missing_mount = !pending.is_empty();
-    let mut report = trace.document(&argv, 1, None, pending, Some(&tree));
+    let mut report = trace.document(&argv, 1, None, Vec::new(), Some(&tree));
     report["mode"] = json!("wrapper");
     report["original_argv"] = json!(original);
     report["injected"] = json!(injected.clone().collect::<Vec<_>>());
-    if missing_mount {
-        report["fallbacks_applied"] = json!(false);
-    }
     // All trace indices address effective argv. Wrapper-owned selector values
     // must not become explicit occurrences on the next draft edit.
     if !injected.is_empty()
