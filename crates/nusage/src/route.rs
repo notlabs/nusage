@@ -1,12 +1,14 @@
 //! Ask Usage which declaration the original words select before resolving host facts.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use nusage_model::{CommandTree, model_with_context};
 use nusage_spec::{
-    Assembled, CommandPath, DependencyKind, Diagnostic, SpecContext, Texts, declare_in,
+    Assembled, CommandPath, DependencyKind, Diagnostic, ProviderKind, SpecContext, Texts,
+    declare_in,
 };
-use usage::parse::{ParseOutput, Parser, TokenRole};
+use usage::parse::{ParseOutput, ParseValue, Parser, TokenRole};
 
 /// Keep supplied outputs separate until Usage requests a mount for these words.
 pub(crate) struct Route {
@@ -17,6 +19,12 @@ pub(crate) struct Route {
 }
 
 impl Route {
+    /// Only invocation needs this view. Generation still sees the authored completers.
+    pub fn for_binding(mut self) -> Self {
+        prepare_choices(&mut self.assembled, self.live);
+        self
+    }
+
     pub fn parser(&self) -> Parser<'_> {
         let parser = Parser::new(&self.assembled.spec);
         if self.live {
@@ -77,6 +85,64 @@ impl Route {
             texts,
             &mut Vec::new(),
         )
+    }
+}
+
+/// A sibling script supplies Nu suggestions. Leave every other choice to Usage.
+/// Match on the declaration so inherited, hidden and parent-only flags keep their meaning.
+fn prepare_choices(assembled: &mut Assembled, live: bool) {
+    let siblings: BTreeSet<_> = assembled.providers.iter().map(|p| p.key()).collect();
+    for (path, header) in &assembled.headers {
+        let Some(cmd) = path
+            .words()
+            .iter()
+            .try_fold(&mut assembled.spec.cmd, |cmd, word| {
+                cmd.subcommands.get_mut(word)
+            })
+        else {
+            continue;
+        };
+        let prepare = |kind, name: &str, choices: &mut Option<usage::SpecChoices>| {
+            let Some(choices) = choices else { return };
+            if siblings.contains(&(path, kind, name)) {
+                // Even help can run a non-strict provider to list its values.
+                choices.run = None;
+                choices.strict = false;
+            } else if live && let Some(dir) = header.path.parent() {
+                resolve_relative_choices(choices, dir);
+            }
+        };
+        for arg in cmd
+            .args
+            .iter_mut()
+            .chain(cmd.clause.iter_mut().flat_map(|c| &mut c.args))
+        {
+            prepare(ProviderKind::Arg, &arg.name, &mut arg.choices);
+        }
+        for flag in cmd
+            .flags
+            .iter_mut()
+            .chain(cmd.clause.iter_mut().flat_map(|c| &mut c.flags))
+        {
+            if let Some(arg) = &mut flag.arg {
+                prepare(ProviderKind::Flag, &flag.name, &mut arg.choices);
+            }
+        }
+    }
+}
+
+/// Resolve a relative validator beside the script declaring it, retaining its shell arguments.
+fn resolve_relative_choices(choices: &mut usage::SpecChoices, dir: &Path) {
+    let Some(run) = choices.run() else { return };
+    let rel = run.split_whitespace().next().unwrap_or_default();
+    if !rel.starts_with("./") && !rel.starts_with("../") {
+        return;
+    }
+    let path = dir.join(rel);
+    let abs = std::path::absolute(&path).unwrap_or(path);
+    if abs.is_file() && crate::calls::is_nusage_script(&abs) {
+        let first = nusage_nu::word(&abs.to_string_lossy());
+        choices.run = Some(run.replacen(rel, &first, 1));
     }
 }
 
@@ -200,7 +266,7 @@ pub(crate) fn bound(
 ) -> Result<(Assembled, CommandTree), Diagnostic> {
     let empty = SpecContext::default();
     let facts = explicit.unwrap_or(&empty);
-    let assembled = nusage_spec::declare_for_record(root, texts, facts, path)?;
+    let mut assembled = nusage_spec::declare_for_record(root, texts, facts, path)?;
     if let Some(missing) = assembled
         .unresolved
         .iter()
@@ -208,46 +274,122 @@ pub(crate) fn bound(
     {
         return Err(missing.diagnostic());
     }
+    prepare_choices(&mut assembled, false);
     let tree = model_with_context(&assembled, Some(facts))?;
     Ok((assembled, tree))
 }
 
-/// Record any live work a successful offline parse could not establish.
+fn validator(arg: &usage::SpecArg) -> Option<&usage::SpecChoices> {
+    arg.choices
+        .as_ref()
+        .filter(|c| c.strict && c.run().is_some())
+}
+
+fn pending_choice(section: &str, key: &str) -> String {
+    format!("dynamic choices for $usage.{section}.{key} require a live provider")
+}
+
+/// Usage checks each occurrence, even a value replaced by a later word.
+/// Its bindings retain both the exact declaration and the values after delimiter splitting.
+pub(crate) fn pending_argv(out: &ParseOutput) -> Vec<String> {
+    let mut pending = BTreeSet::new();
+    let mut check = |section: &str, name: &str, arg: Option<&usage::SpecArg>, values: &[String]| {
+        if let Some(choices) = arg.and_then(validator)
+            && values.iter().any(|value| !choices.matches(value))
+        {
+            pending.insert(pending_choice(section, &nusage_model::identifier(name).key));
+        }
+    };
+    for role in out.tokens.iter().flat_map(|t| &t.roles) {
+        match role {
+            TokenRole::Value { flag, values, .. } => {
+                check("flags", &flag.name, flag.arg.as_ref(), values)
+            }
+            TokenRole::Arg { arg, values } | TokenRole::Sigil { arg, values, .. } => {
+                check("args", &arg.name, Some(arg), values);
+            }
+            _ => {}
+        }
+    }
+    // Defaults and environment values need no token to be bound.
+    fn strings(value: &ParseValue) -> &[String] {
+        match value {
+            ParseValue::String(s) => std::slice::from_ref(s),
+            ParseValue::MultiString(v) => v,
+            _ => &[],
+        }
+    }
+    for (arg, value) in &out.args {
+        check("args", &arg.name, Some(arg), strings(value));
+    }
+    for (flag, value) in &out.flags {
+        check("flags", &flag.name, flag.arg.as_ref(), strings(value));
+    }
+    pending.into_iter().collect()
+}
+
+/// A saved record can only establish facts about the values it retains.
 pub(crate) fn pending(
     command: &nusage_model::Command,
     record: &serde_json::Map<String, serde_json::Value>,
+    argv_checks: Option<&[String]>,
 ) -> Vec<String> {
-    use nusage_model::ParamUsage;
-    let mut pending = Vec::new();
-    for (section, params) in [("args", &command.positionals), ("flags", &command.flags)] {
-        for param in params {
-            let Some(value) = record.get(section).and_then(|v| v.get(&param.key)) else {
-                continue;
-            };
-            if value.is_null() || value.as_array().is_some_and(Vec::is_empty) {
-                continue;
-            }
-            if !param.task_types.is_empty() {
-                pending.push(format!(
-                    "task type conversion for $usage.{section}.{} requires a live provider",
-                    param.key
-                ));
-            }
-            let arg = match &param.usage {
-                Some(ParamUsage::Arg(arg)) => Some(&**arg),
-                Some(ParamUsage::Flag(flag)) => flag.arg.as_ref(),
-                None => None,
-            };
-            if arg
-                .and_then(|a| a.choices.as_ref())
-                .is_some_and(|c| c.strict && c.run.is_some())
+    use nusage_model::identifier;
+    let mut pending = argv_checks.unwrap_or_default().to_vec();
+    let mut check = |section: &str, key: &str, arg: Option<&usage::SpecArg>, task: bool| {
+        let Some(value) = record.get(section).and_then(|v| v.get(key)) else {
+            return;
+        };
+        if value.is_null() || value.as_array().is_some_and(Vec::is_empty) {
+            return;
+        }
+        if task {
+            pending.push(format!(
+                "task type conversion for $usage.{section}.{key} requires a live provider"
+            ));
+        }
+        if argv_checks.is_none()
+            && let Some(choices) = arg.and_then(validator)
+        {
+            // Usage accepts declared values and aliases before consulting run=.
+            let accepted = |v: &serde_json::Value| v.as_str().is_some_and(|s| choices.matches(s));
+            if !value
+                .as_array()
+                .map_or_else(|| accepted(value), |items| items.iter().all(accepted))
             {
-                pending.push(format!(
-                    "dynamic choices for $usage.{section}.{} require a live provider",
-                    param.key
-                ));
+                pending.push(pending_choice(section, key));
             }
         }
+    };
+    for (section, params) in [("args", &command.positionals), ("flags", &command.flags)] {
+        for param in params {
+            check(
+                section,
+                &param.key,
+                param.argument(),
+                !param.task_types.is_empty(),
+            );
+        }
+    }
+    if argv_checks.is_some() {
+        return pending;
+    }
+    // These are bound by Usage even though they have no Nu signature parameter.
+    let parents = &command.usage.ancestors;
+    for arg in parents.iter().flat_map(|parent| &parent.args) {
+        check("args", &identifier(&arg.name).key, Some(arg), false);
+    }
+    for flag in parents
+        .iter()
+        .flat_map(|parent| &parent.flags)
+        .chain(&command.usage.hidden_flags)
+    {
+        check(
+            "flags",
+            &identifier(&flag.name).key,
+            flag.arg.as_ref(),
+            false,
+        );
     }
     pending
 }

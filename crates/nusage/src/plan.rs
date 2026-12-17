@@ -825,6 +825,7 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
         selected = Some(crate::interpret::Selected {
             command,
             input: assembled.input(&target),
+            argv_checks: None,
         });
     }
 
@@ -844,7 +845,11 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
             };
             args = bound;
         }
-        external_unsupported.extend(crate::route::pending(&selection.command, &args));
+        external_unsupported.extend(crate::route::pending(
+            &selection.command,
+            &args,
+            selection.argv_checks.as_deref(),
+        ));
         if script_opt.as_deref() != Some(run) {
             source = read_source(run)?;
             script_opt = Some(run.to_path_buf());

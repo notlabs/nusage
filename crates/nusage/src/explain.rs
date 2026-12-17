@@ -10,9 +10,10 @@ use usage::parse::{ParseOutput, TokenBinding, TokenRole, ValueOrigin};
 
 /// Usage's indices address the full argv, with the caller's words starting at `prefix_len`.
 pub(crate) fn report(
-    mut route: crate::route::Route,
+    route: crate::route::Route,
     prefix_len: usize,
 ) -> Result<Value, crate::Diagnostic> {
+    let mut route = route.for_binding();
     // A hard refusal may leave just the tokens, or a partial parse before fallbacks.
     // A completed parse can still carry diagnostics, e.g. a group conflict.
     let (result, refused) = match route.parser().explain(&route.argv) {
@@ -87,7 +88,7 @@ fn binding(
     let record = crate::interpret::usage_record(command, out)?;
     let value = nusage_plugin::value::to_json(&record).map_err(|e| e.to_string())?;
     if let Some(fields) = value.as_object() {
-        *pending = crate::route::pending(command, fields);
+        *pending = crate::route::pending(command, fields, Some(&crate::route::pending_argv(out)));
     }
     Ok(value)
 }

@@ -47,6 +47,8 @@ pub fn parse_with_context(
 pub(crate) struct Selected {
     pub command: Command,
     pub input: Option<nusage_spec::InputSpec>,
+    /// Only an offline argv parse can say which occurrences still need a provider.
+    pub argv_checks: Option<Vec<String>>,
 }
 
 pub(crate) fn route_offline(
@@ -64,44 +66,6 @@ pub fn route(script: &Path, args: &[String]) -> Result<(Parsed, PathBuf), Diagno
     Ok((parsed, run))
 }
 
-/// Rewrite caller-relative script paths in `choices run=` (e.g. `./list.nu`) against `script_dir` when they name an executable/nusage script beside the caller, matching `calls.rs` path resolution.
-fn resolve_relative_choices(cmd: &mut usage::SpecCommand, script_dir: &Path) {
-    let rewrite = |choices: &mut Option<usage::SpecChoices>| {
-        let Some(c) = choices.as_mut() else { return };
-        let Some(run) = c.run.as_deref() else { return };
-        let mut parts = run.split_whitespace();
-        let Some(first) = parts.next() else { return };
-        let candidate = if first.starts_with("./") || first.starts_with("../") {
-            Some((first, parts.collect::<Vec<_>>()))
-        } else {
-            None
-        };
-        if let Some((rel, rest)) = candidate {
-            let abs =
-                std::path::absolute(script_dir.join(rel)).unwrap_or_else(|_| script_dir.join(rel));
-            if abs.is_file() && crate::calls::is_nusage_script(&abs) {
-                let mut rebuilt = nusage_nu::word(&abs.to_string_lossy());
-                for arg in rest {
-                    rebuilt.push(' ');
-                    rebuilt.push_str(arg);
-                }
-                c.run = Some(rebuilt);
-            }
-        }
-    };
-    for arg in &mut cmd.args {
-        rewrite(&mut arg.choices);
-    }
-    for flag in &mut cmd.flags {
-        if let Some(arg) = flag.arg.as_mut() {
-            rewrite(&mut arg.choices);
-        }
-    }
-    for sub in cmd.subcommands.values_mut() {
-        resolve_relative_choices(sub, script_dir);
-    }
-}
-
 fn route_with(
     script: &Path,
     args: &[String],
@@ -109,28 +73,15 @@ fn route_with(
     context: Option<&SpecContext>,
 ) -> Result<(Parsed, PathBuf, Option<Selected>), Diagnostic> {
     let (root, path) = crate::calls::place_in_tree(script)?;
-    let mut route = crate::route::select(&root, &path, args, &Texts::new(), context, run_choices)?;
+    let mut route = crate::route::select(&root, &path, args, &Texts::new(), context, run_choices)?
+        .for_binding();
     nusage_spec::command_at(&route.assembled.spec.cmd, &path).ok_or_else(|| {
         Diagnostic::new(
             script,
             format!("the tree at {} has no command `{path}`", root.display()),
         )
     })?;
-    if run_choices
-        && route.assembled.providers.is_empty()
-        && let Some(dir) = script.parent()
-    {
-        resolve_relative_choices(&mut route.assembled.spec.cmd, dir);
-    }
-    // `parse` inspects argv offline without running `choices run=` commands; `interpret` runs them
-    // unless the tree resolves `choices run=` to sibling `.nu` providers.
-    let parser = route.parser();
-    let parser = if run_choices && route.assembled.providers.is_empty() {
-        parser
-    } else {
-        parser.without_running_commands()
-    };
-    let parsed = match parser.parse(&route.argv) {
+    let parsed = match route.parser().parse(&route.argv) {
         Ok(parsed) => parsed,
         Err(err) => {
             if let Some(usage::error::UsageErr::MissingMountOutput(run)) = err.downcast_ref() {
@@ -164,6 +115,7 @@ fn route_with(
     let selected = Selected {
         command: command.clone(),
         input: route.assembled.input(&command.path),
+        argv_checks: (!run_choices).then(|| crate::route::pending_argv(&parsed)),
     };
     Ok((Parsed::Record(record), run, Some(selected)))
 }

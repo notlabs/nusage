@@ -53,10 +53,25 @@ impl fmt::Display for CommandPath {
 pub struct Provider {
     /// The command whose parameter is completed.
     pub consumer: CommandPath,
+    /// A flag and a positional may share the same Usage name.
+    pub kind: ProviderKind,
     /// The usage name of the arg or flag.
     pub param: String,
     /// The command that provides the values.
     pub provider: CommandPath,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ProviderKind {
+    Arg,
+    Flag,
+}
+
+impl Provider {
+    /// Identify a parameter at its declaration, before inheritance or routing.
+    pub fn key(&self) -> (&CommandPath, ProviderKind, &str) {
+        (&self.consumer, self.kind, &self.param)
+    }
 }
 
 /// What runs when a command is called.
@@ -1134,13 +1149,18 @@ fn resolve_providers(out: &mut Assembled) -> Result<(), Diagnostic> {
         let args = cmd
             .args
             .iter()
-            .map(|arg| (arg.name.clone(), arg.choices.as_ref()));
-        let flags = cmd.flags.iter().filter_map(|flag| {
-            flag.arg
-                .as_ref()
-                .map(|arg| (flag.name.clone(), arg.choices.as_ref()))
-        });
-        for (param, choices) in args.chain(flags) {
+            .chain(cmd.clause.iter().flat_map(|clause| &clause.args))
+            .map(|arg| (ProviderKind::Arg, &arg.name, arg.choices.as_ref()));
+        let flags = cmd
+            .flags
+            .iter()
+            .chain(cmd.clause.iter().flat_map(|clause| &clause.flags))
+            .filter_map(|flag| {
+                flag.arg
+                    .as_ref()
+                    .map(|arg| (ProviderKind::Flag, &flag.name, arg.choices.as_ref()))
+            });
+        for (kind, param, choices) in args.chain(flags) {
             let Some(run) = choices.and_then(|choices| choices.run.as_deref()) else {
                 continue;
             };
@@ -1157,7 +1177,8 @@ fn resolve_providers(out: &mut Assembled) -> Result<(), Diagnostic> {
             };
             providers.push(Provider {
                 consumer: path.clone(),
-                param,
+                kind,
+                param: param.clone(),
                 provider,
             });
         }

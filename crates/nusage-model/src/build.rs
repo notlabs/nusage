@@ -5,7 +5,7 @@ use nu_protocol::engine::{EngineState, StateWorkingSet};
 use nu_protocol::{CompareTypes, Span, Type};
 use nusage_spec::{
     Assembled, CommandPath, Diagnostic, ErrorChannel, ErrorMatcher, ErrorSpec, Header, HeaderNode,
-    InputSpec, Source, SpecContext,
+    InputSpec, ProviderKind, Source, SpecContext,
 };
 use usage::{SpecArg, SpecCommand, SpecComplete, SpecFlag, SpecOutput};
 
@@ -53,10 +53,10 @@ pub fn model_with_handlers(
 ) -> Result<CommandTree, Diagnostic> {
     let providers: BTreeSet<&CommandPath> =
         assembled.providers.iter().map(|p| &p.provider).collect();
-    let completers: BTreeMap<(&CommandPath, &str), &CommandPath> = assembled
+    let completers = assembled
         .providers
         .iter()
-        .map(|p| ((&p.consumer, p.param.as_str()), &p.provider))
+        .map(|p| (p.key(), &p.provider))
         .collect();
     let ctx = Context {
         assembled,
@@ -111,7 +111,7 @@ pub fn model_with_handlers(
 struct Context<'a> {
     assembled: &'a Assembled,
     providers: BTreeSet<&'a CommandPath>,
-    completers: BTreeMap<(&'a CommandPath, &'a str), &'a CommandPath>,
+    completers: BTreeMap<(&'a CommandPath, ProviderKind, &'a str), &'a CommandPath>,
     spec_context: Option<&'a SpecContext>,
 }
 
@@ -305,7 +305,7 @@ impl Context<'_> {
         } else {
             let mut available = usage::available_flags(&cmds);
             let mut flags = Vec::new();
-            let declares = |level: &Level<'_>, name: &str| {
+            let declares = |level: &Level<'_>, effective: &usage::SpecFlag| {
                 level
                     .cmd
                     .flags
@@ -317,7 +317,7 @@ impl Context<'_> {
                             .iter()
                             .flat_map(|clause| clause.flags.iter()),
                     )
-                    .any(|flag| flag.name == name)
+                    .any(|flag| flag.name == effective.name && flag.global == effective.global)
             };
             for level in &chain {
                 let declared = level.cmd.flags.iter().map(|flag| (flag, false)).chain(
@@ -336,13 +336,12 @@ impl Context<'_> {
                     if flag.builtin {
                         continue;
                     }
-                    // The flag usage accepts is the deepest declaration of the name, a
-                    // subcommand's over an inherited global's: its annotation and completer
-                    // are read there, in the position of the first declaration.
+                    // A local redeclaration can add aliases to a global while
+                    // Usage keeps the inherited argument and its provider.
                     let owner = chain
                         .iter()
                         .rev()
-                        .find(|level| declares(level, &declared.name))
+                        .find(|level| declares(level, &flag))
                         .unwrap_or(level);
                     if owner.path != &path && owner.cmd.subcommand_negates_reqs {
                         waive_requirements(Arc::make_mut(&mut flag));
@@ -582,7 +581,7 @@ impl Context<'_> {
         repeats: bool,
     ) -> Result<Param, Diagnostic> {
         let node = arg_node(level.header, arg);
-        let found = self.completer_for(arg, level, &arg.name)?;
+        let found = self.completer_for(arg, level, ProviderKind::Arg, &arg.name)?;
         let (ty, task_types) = resolve_param_type(
             self.declared_type(level, node),
             arg,
@@ -905,7 +904,7 @@ impl Context<'_> {
                 (ParamKind::Switch, ty, Vec::new(), default, None)
             }
             (Some(arg), _, repeated) => {
-                let found = self.completer_for(arg, level, &flag.name)?;
+                let found = self.completer_for(arg, level, ProviderKind::Flag, &flag.name)?;
                 let (ty, task_types) = resolve_param_type(
                     self.declared_type(level, node),
                     arg,
@@ -986,10 +985,11 @@ impl Context<'_> {
         &self,
         arg: &SpecArg,
         level: Level<'_>,
+        kind: ProviderKind,
         param: &str,
     ) -> Result<Found, Diagnostic> {
         let Level { path, cmd, header } = level;
-        if let Some(provider) = self.completers.get(&(path, param)) {
+        if let Some(provider) = self.completers.get(&(path, kind, param)) {
             return Ok(Some((Completer::Command((*provider).clone()), None)));
         }
         if let Some(choices) = &arg.choices {
