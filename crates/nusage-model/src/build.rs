@@ -2104,6 +2104,8 @@ mod tests {
     fn header() -> Header {
         Header {
             path: "spec.kdl".into(),
+            declaration_span: None,
+            alias_spans: Vec::new(),
             nodes: Vec::new(),
             extra_nodes: Vec::new(),
             about: None,

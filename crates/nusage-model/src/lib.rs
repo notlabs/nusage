@@ -7,7 +7,7 @@
 mod binding;
 mod build;
 mod dispatch;
-pub use dispatch::{HandlerView, usage_type};
+pub use dispatch::{Declaration, HandlerView, usage_type};
 
 pub use build::{
     Identifier, disambiguate_var, flag_variable, identifier, model, model_with_context,

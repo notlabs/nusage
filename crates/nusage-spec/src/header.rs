@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use usage::kdl::{KdlDocument, KdlNode};
@@ -12,6 +13,11 @@ use crate::mise::SpecContext;
 pub struct Header {
     /// The file the declaration came from: the script, or the spec file.
     pub path: PathBuf,
+    /// UTF-8 bytes of the `cmd` name in `path`, including KDL quotes.
+    /// Implicit commands have no name token.
+    pub declaration_span: Option<Range<usize>>,
+    /// UTF-8 bytes of each `alias` argument in `path`, including hidden aliases, in declaration order.
+    pub alias_spans: Vec<Range<usize>>,
     /// The command's own nodes, in order, with their verbatim text and annotations.
     /// For a script this is the whole header; for a `cmd` node of a spec file, its children other than nested `cmd`s.
     pub nodes: Vec<HeaderNode>,
@@ -199,7 +205,7 @@ fn reject_nusage_nodes_in_usage_header(
 
 /// The header lines of a script, each with its 1-based line number, as usage reads them: a shebang first, then `#USAGE` lines, blank comment lines allowed between them, stopping at the first other line.
 /// Another tool's directives belong before the first `#USAGE` line, where usage passes over them too.
-fn extract(path: &Path, source: &str) -> Result<Vec<(usize, String)>, Diagnostic> {
+fn extract<'a>(path: &Path, source: &'a str) -> Result<Vec<(usize, &'a str)>, Diagnostic> {
     if !source.starts_with("#!") {
         return Err(Diagnostic::new(
             path,
@@ -212,7 +218,7 @@ fn extract(path: &Path, source: &str) -> Result<Vec<(usize, String)>, Diagnostic
     for (index, line) in source.lines().enumerate() {
         if let Some(rest) = header_line(line) {
             started = true;
-            lines.push((index + 1, rest.trim().to_string()));
+            lines.push((index + 1, rest.trim()));
         } else if started {
             if blank_comment(line) {
                 continue;
@@ -354,7 +360,7 @@ pub fn own_output_type(path: &Path) -> Option<String> {
     let source = fs::read_to_string(path).ok()?;
     let lines = extract(path, &source).ok()?;
     let mut kdl = String::new();
-    for (_, text) in &lines {
+    for (_, text) in lines {
         kdl.push_str(text);
         kdl.push('\n');
     }
@@ -567,23 +573,23 @@ fn read_source(
     // header, else its header. Either is read with its own path, which a relative `include`
     // is relative to.
     let used_sidecar = sidecar(path, texts);
-    let (spec_path, lines, is_inline_script_header) = match used_sidecar {
+    let (spec_path_ref, spec_source, lines) = match &used_sidecar {
         Some((file, text)) => {
             let lines = text
                 .lines()
                 .enumerate()
-                .map(|(index, line)| (index + 1, line.to_string()))
+                .map(|(index, line)| (index + 1, line))
                 .collect();
-            (file, lines, false)
+            (file.as_path(), text.as_str(), lines)
         }
-        None => (path.to_path_buf(), header, true),
+        None => (path, source.as_str(), header),
     };
-    let spec_path_ref = spec_path.as_path();
-    // Byte offset of each joined line's start, to map node spans back to script lines.
+    // Keep both starts. Joining trimmed directives loses indentation, skipped comments and CRLFs.
     let mut offsets = Vec::with_capacity(lines.len());
     let mut own_kdl = String::new();
-    for (line, text) in &lines {
-        offsets.push((own_kdl.len(), *line));
+    for &(line, text) in &lines {
+        let start = text.as_ptr().addr() - spec_source.as_ptr().addr();
+        offsets.push((own_kdl.len(), line, start));
         own_kdl.push_str(text);
         own_kdl.push('\n');
     }
@@ -592,15 +598,15 @@ fn read_source(
         Diagnostic::new(spec_path_ref, format!("header is not valid KDL: {err}"))
             .at_line(first_line)
     })?;
-    let line_of = |offset: usize| {
-        offsets
-            .iter()
-            .take_while(|(start, _)| *start <= offset)
-            .last()
-            .map(|(_, line)| *line)
-            .unwrap_or(first_line)
+    let location = |offset: usize| {
+        let index = offsets.partition_point(|(start, _, _)| *start <= offset);
+        match offsets[..index].last() {
+            Some(&(start, line, byte)) => (line, byte + (offset - start)),
+            None => (first_line, offset),
+        }
     };
-    if is_inline_script_header {
+    let line_of = |offset: usize| location(offset).0;
+    if used_sidecar.is_none() {
         reject_nusage_nodes_in_usage_header(own_doc.nodes(), spec_path_ref, &line_of)?;
     }
     let nodes: Vec<HeaderNode> = own_doc
@@ -784,10 +790,19 @@ fn read_source(
         &line_of,
         &mut nested,
     )?;
+    let byte_of = |offset| location(offset).1;
+    crate::tree::set_command_spans(
+        own_doc.nodes(),
+        &crate::CommandPath::root(),
+        &byte_of,
+        &mut nested,
+    );
     Ok(ScriptHeader {
         missing_template,
         header: Header {
             path: spec_path_ref.to_path_buf(),
+            declaration_span: None,
+            alias_spans: crate::tree::alias_spans(own_doc.nodes(), &byte_of),
             nodes,
             extra_nodes,
             about,
@@ -854,6 +869,45 @@ mod tests {
         assert_eq!(read.header.path, script);
         assert!(read.cmd.flags.iter().any(|f| f.name == "loud"));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn command_spans_follow_the_open_header_or_sidecar() {
+        let script = PathBuf::from("spans.nu");
+        let inline = concat!(
+            "#!/usr/bin/env nus\r\n",
+            "# 🖋\r\n",
+            "#USAGE    cmd \"grüp\" {\r\n",
+            "#\r\n",
+            "#[USAGE]    cmd \"添\" { alias \"å\" \"x\" hide=#true }   \r\n",
+            "# [USAGE] }\r\n",
+        );
+        let mut texts = Texts::from([(script.clone(), inline.to_string())]);
+        let outer = crate::CommandPath::root().child("grüp");
+        let inner = outer.child("添");
+        let read = read_header_in(&script, &texts).unwrap();
+        assert!(read.header.declaration_span.is_none());
+        let group = &read.nested[&outer];
+        assert_eq!(&inline[group.declaration_span.clone().unwrap()], "\"grüp\"");
+        let cmd = &read.nested[&inner];
+        assert_eq!(cmd.path, script);
+        assert_eq!(&inline[cmd.declaration_span.clone().unwrap()], "\"添\"");
+        assert_eq!(
+            cmd.alias_spans
+                .iter()
+                .map(|s| &inline[s.clone()])
+                .collect::<Vec<_>>(),
+            ["\"å\"", "\"x\""]
+        );
+
+        let sidecar = script.with_file_name(".spans.nu.usage.kdl");
+        let spec = "// 🖋\r\ncmd \"grüp\" {\r\n  cmd 添 { alias s }\r\n}\r\n";
+        texts.insert(sidecar.clone(), spec.to_string());
+        let read = read_header_in(&script, &texts).unwrap();
+        let cmd = &read.nested[&inner];
+        assert_eq!(cmd.path, sidecar);
+        assert_eq!(&spec[cmd.declaration_span.clone().unwrap()], "添");
+        assert_eq!(&spec[cmd.alias_spans[0].clone()], "s");
     }
 
     fn header_of(source: &str) -> ScriptHeader {

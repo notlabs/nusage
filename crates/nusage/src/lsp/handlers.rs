@@ -65,9 +65,54 @@ impl State {
         }
     }
 
+    fn location(&self, path: &Path, span: &std::ops::Range<usize>) -> Option<Json> {
+        let uri = file_uri(path);
+        let saved;
+        let document = if let Some(open) = self.documents.get(&uri) {
+            open
+        } else {
+            saved = Document {
+                path: path.to_path_buf(),
+                text: std::fs::read_to_string(path).ok()?,
+                analysis: None,
+            };
+            &saved
+        };
+        document.text.get(span.clone())?;
+        Some(json!({"uri":uri,"range":document.range(span,self.encoding)}))
+    }
+
+    fn definition(&self, file: &Path, offset: usize) -> Option<Json> {
+        for view in self.views() {
+            let Some(declaration) = &view.declaration else {
+                continue;
+            };
+            let handler = &view.handler;
+            if file == declaration.file
+                && (declaration.name.contains(&offset)
+                    || declaration
+                        .aliases
+                        .iter()
+                        .any(|alias| alias.contains(&offset)))
+            {
+                return self.location(&handler.file, &handler.definition_span);
+            }
+            if file == handler.file && handler.definition_span.contains(&offset) {
+                return self.location(&declaration.file, &declaration.name);
+            }
+        }
+        None
+    }
+
     pub(super) fn handler_request(&self, method: &str, uri: &str, position: &Json) -> Option<Json> {
         let document = self.documents.get(uri)?;
         let offset = document.offset(position, self.encoding)?;
+        if matches!(
+            method,
+            "textDocument/definition" | "textDocument/declaration" | "textDocument/implementation"
+        ) {
+            return self.definition(&document.path, offset);
+        }
         if method != "textDocument/completion" {
             return None;
         }

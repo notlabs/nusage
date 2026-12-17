@@ -12,8 +12,17 @@ use crate::{Command, Execution, NuType, Param, nu_type};
 #[derive(Clone, Debug)]
 pub struct HandlerView {
     pub command: CommandPath,
+    pub declaration: Option<Declaration>,
     pub handler: Handler,
     pub ty: Type,
+}
+
+/// UTF-8 byte ranges of the original KDL tokens in the declaring source.
+#[derive(Clone, Debug)]
+pub struct Declaration {
+    pub file: std::path::PathBuf,
+    pub name: std::ops::Range<usize>,
+    pub aliases: Vec<std::ops::Range<usize>>,
 }
 
 impl HandlerView {
@@ -94,6 +103,13 @@ pub(super) fn resolve(
             let ty = nu_type(&NuType(usage_type(command)))
                 .map_err(|why| Diagnostic::new(&handler.file, why))?;
             let view = HandlerView {
+                declaration: assembled.headers.get(&owner).and_then(|header| {
+                    Some(Declaration {
+                        file: header.path.clone(),
+                        name: header.declaration_span.clone()?,
+                        aliases: header.alias_spans.clone(),
+                    })
+                }),
                 command: owner,
                 handler: handler.clone(),
                 ty,

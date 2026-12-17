@@ -18,6 +18,8 @@ use serde_json::{Value as Json, json};
 use crate::prelude::{self, Analysis};
 
 mod handlers;
+#[cfg(test)]
+mod navigation_tests;
 
 /// Serve on standard input and output, with `nu --lsp` and `args` behind; the exit code is Nushell's.
 pub fn serve(args: &[String]) -> io::Result<i32> {
