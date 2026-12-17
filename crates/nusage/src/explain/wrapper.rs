@@ -3,10 +3,9 @@
 
 use super::Trace;
 use crate::{Diagnostic, SpecContext};
-use nusage_model::{CommandTree, Execution};
+use nusage_model::CommandTree;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use usage::parse::{ParseOutput, TokenRole};
 
 fn declarations(
@@ -39,28 +38,10 @@ pub(crate) fn model(
 
 /// Use Usage's command descent, including aliases and globals before a subcommand.
 /// A pre-existing selector belongs to the caller, even through a short spelling.
-fn selector<'a>(tree: &'a CommandTree, out: &ParseOutput) -> Option<(usize, &'a [String])> {
+fn selector(tree: &CommandTree, out: &ParseOutput) -> Option<(usize, Vec<String>)> {
     let path = crate::route::command_path(out);
     let cmd = tree.commands.iter().find(|c| c.path == path)?;
-    let args = &cmd.structured.as_ref()?.args;
-    if !matches!(cmd.execution, Execution::External) || args.is_empty() {
-        return None;
-    }
-    let supplied = cmd
-        .usage
-        .select
-        .iter()
-        .chain(cmd.usage.outputs.iter().filter_map(|o| o.select.as_ref()))
-        .chain(args)
-        .filter_map(|word| out.available_flags.get(word.split('=').next()?))
-        .any(|selector| {
-            out.tokens.iter().flat_map(|t| &t.roles).any(
-                |role| matches!(role, TokenRole::Flag { flag, .. } if Arc::ptr_eq(selector, flag)),
-            )
-        });
-    if supplied {
-        return None;
-    }
+    let args = cmd.wrapper_selector(out)?;
     // As in the generated wrapper, insert immediately after the path and before
     // any positional arguments, forwarding boundary or literal `--`.
     let after_path = out
@@ -100,14 +81,23 @@ pub(crate) fn wrapper(
     }
     let tree = nusage_model::model_with_context(&assembled, Some(facts))?;
     let mut injected = 0..0;
-    if let Ok(out) = &trace.result
-        && trace.refused.is_none()
-        && trace.mount.is_none()
+    if let Some(out) = trace.complete()
         && let Some((at, words)) = selector(&tree, out)
     {
-        injected = at..at + words.len();
-        argv.splice(at..at, words.iter().cloned());
-        trace = read(&assembled.spec, &argv);
+        // Let Usage decide whether this proposal conflicts with or overrides
+        // caller inputs. A declined proposal leaves the original trace intact.
+        let mut proposed = argv.clone();
+        let range = at..at + words.len();
+        proposed.splice(at..at, words);
+        let candidate = read(&assembled.spec, &proposed);
+        if let Some(next) = candidate.complete()
+            && crate::route::command_path(next) == crate::route::command_path(out)
+            && out.flags.keys().all(|flag| next.flags.contains_key(flag))
+        {
+            injected = range;
+            argv = proposed;
+            trace = candidate;
+        }
     }
     let mut report = trace.document(&argv, 1, None, Vec::new(), Some(&tree));
     report["mode"] = json!("wrapper");

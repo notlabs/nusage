@@ -86,6 +86,64 @@ fn overlay_selector_is_injected_once_before_a_literal_tail() {
 }
 
 #[test]
+fn wrapper_selectors_respect_builtins_conflicts_and_environment_origins() {
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path();
+    std::fs::write(
+        dir.join("tool.usage.kdl"),
+        r#"
+name "tool"
+bin "tool"
+version "1.2.3"
+cmd "ls" {
+    flag "--raw" conflicts="--json"
+    flag "--json"
+    output "text" default=#true
+    output ("record<id: int>")"json" framing="json" select="--json"
+}
+cmd "view" {
+    flag "--format <format>" env="WRAP_FMT" default="text" require_equals=#true
+    output "text" default=#true
+    output ("record<id: int>")"json" framing="json"
+    select "--format"
+}
+"#,
+    )
+    .unwrap();
+    let call = |env: Value, words: &[&str]| {
+        preview(
+            dir,
+            "tool.usage.kdl",
+            &["--context-json", &json!({"usage_env":env}).to_string()],
+            words,
+        )
+    };
+    let available = call(json!({}), &["ls"]);
+    assert_eq!(
+        available["argv"],
+        json!(["tool", "ls", "--json"]),
+        "{available}"
+    );
+    for words in [&["ls", "--raw"][..], &["ls", "--help"], &["--version"]] {
+        let report = call(json!({}), words);
+        assert_eq!(report["valid"], true, "{report}");
+        assert_eq!(report["injected"], json!([]));
+        assert_eq!(report["argv"], report["original_argv"]);
+    }
+    let default = call(json!({}), &["view"]);
+    assert_eq!(
+        default["argv"],
+        json!(["tool", "view", "--format=json"]),
+        "{default}"
+    );
+    for chosen in ["text", "json"] {
+        let report = call(json!({"WRAP_FMT":chosen}), &["view"]);
+        assert_eq!(report["result"]["selected"], chosen, "{report}");
+        assert_eq!(report["injected"], json!([]));
+    }
+}
+
+#[test]
 fn overlay_words_follow_the_path_even_with_prefix_flags() {
     let report = preview(
         &fixture("binary-args"),
@@ -153,7 +211,7 @@ cmd "read" method="read" { param "id" arg="id" }
     .unwrap();
     let call = |id| {
         preview(
-            &dir,
+            dir,
             "service.usage.kdl",
             &["--protocol", "service.rpc.kdl"],
             &["read", id],
@@ -179,13 +237,13 @@ cmd "check" { arg "<item>" { choices run="touch looked-up" } }
     )
     .unwrap();
     for words in [["dynamic", "leaf"], ["check", "a"]] {
-        let report = preview(&dir, spec, &[], &words);
+        let report = preview(dir, spec, &[], &words);
         assert!(report["valid"].is_null(), "{report}");
         assert!(!report["pending"].as_array().unwrap().is_empty());
         assert!(report["errors"].as_array().unwrap().is_empty());
     }
     let supplied = preview(
-        &dir,
+        dir,
         spec,
         &[
             "--context-json",

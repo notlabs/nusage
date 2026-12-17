@@ -1573,6 +1573,24 @@ enum Selection<'a> {
     Unresolved,
 }
 
+/// Argument and environment values win even when they equal the default.
+fn selector_value<'a>(
+    parsed: &'a usage::parse::ParseOutput,
+    name: &str,
+    include_defaults: bool,
+) -> Option<&'a usage::parse::ParseValue> {
+    let flag = parsed.available_flags.get(name)?;
+    if !include_defaults
+        && parsed
+            .flag_origins
+            .get(flag)
+            .is_some_and(|origins| origins.as_slice() == [usage::parse::ValueOrigin::Default])
+    {
+        return None;
+    }
+    parsed.flags.get(flag)
+}
+
 /// Only an omitted selector allows automatic format negotiation.
 /// Explicitly requesting the default is still a selection.
 fn selection<'a>(
@@ -1581,18 +1599,8 @@ fn selection<'a>(
     parsed: &usage::parse::ParseOutput,
     include_defaults: bool,
 ) -> Selection<'a> {
-    use usage::parse::{ParseValue, ValueOrigin};
-
-    let supplied = |name: &str| {
-        let flag = parsed.available_flags.get(name)?;
-        let value = parsed.flags.get(flag)?;
-        match parsed.flag_origins.get(flag) {
-            Some(origins) if !include_defaults && origins.as_slice() == [ValueOrigin::Default] => {
-                None
-            }
-            _ => Some(value),
-        }
-    };
+    use usage::parse::ParseValue;
+    let supplied = |name: &str| selector_value(parsed, name, include_defaults);
     let mut selected = None;
     if let Some(value) = select.and_then(supplied) {
         let ParseValue::String(name) = value else {
@@ -1651,6 +1659,36 @@ fn selector_spelling(args: &mut Vec<String>, parsed: &usage::parse::ParseOutput)
 }
 
 impl Command {
+    /// Propose the wrapper's selector only when the caller left it open.
+    pub fn wrapper_selector(&self, parsed: &usage::parse::ParseOutput) -> Option<Vec<String>> {
+        let reader = self.structured.as_ref()?;
+        if reader.args.is_empty()
+            || !matches!(self.execution, Execution::External)
+            || !matches!(
+                selection(
+                    &self.usage.outputs,
+                    self.usage.select.as_deref(),
+                    parsed,
+                    false
+                ),
+                Selection::Omitted
+            )
+            || self
+                .usage
+                .output_hints
+                .values()
+                .filter_map(|h| h.args.as_ref())
+                .flatten()
+                .filter_map(|word| nusage_spec::flag_word(word))
+                .any(|flag| selector_value(parsed, flag, false).is_some())
+        {
+            return None;
+        }
+        let mut args = reader.args.clone();
+        selector_spelling(&mut args, parsed);
+        Some(args)
+    }
+
     /// What an invocation already selects, without adding any arguments.
     pub fn selected_output(&self, parsed: &usage::parse::ParseOutput) -> Option<&SpecOutput> {
         let usage = &self.usage;
