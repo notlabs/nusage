@@ -347,7 +347,7 @@ fn emit_input_boundary(
             "($__nusage_in_raw | str trim | is-empty)",
             "jsonl".to_string(),
             format!(
-                "$__nusage_in_raw | lines | where {{ ($in | str trim | is-not-empty) }} | each {{|__line| try {{ $__line | from json }} catch {{|__e| print --stderr (\"malformed jsonl on stdin for input \" + {name_lit} + \": \" + $__e.msg); exit 2 }} }}"
+                "$__nusage_in_raw | lines | where {{ ($in | str trim | is-not-empty) }} | each --keep-empty {{|__line| try {{ $__line | from json }} catch {{|__e| print --stderr (\"malformed jsonl on stdin for input \" + {name_lit} + \": \" + $__e.msg); exit 2 }} }}"
             ),
             true,
             false,
@@ -449,6 +449,37 @@ fn emit_input_boundary(
              }}\n",
             nus = nusage_nu::word(&nus_exe),
             schema = nusage_nu::word(&schema_file.to_string_lossy()),
+        ));
+    }
+
+    // Validate the wire document before applying the same conversions as a
+    // schema-backed output. JSONL has one document (and one shape) per row.
+    if let Some(shape) = input.shape.as_ref().filter(|s| !s.conversions.is_empty()) {
+        let value = if validate_lines {
+            "$__row"
+        } else {
+            "$__nusage_in"
+        };
+        let stages = crate::binary::decode_pipeline(
+            &nusage_model::Decoder::Pipeline(value.into()),
+            &shape.fills,
+            &shape.conversions,
+        )
+        .map_err(|why| Diagnostic::new(script, why.to_string()))?;
+        let pipeline = nusage_nu::print(&nusage_nu::Module {
+            preamble: vec![nusage_nu::Stmt::Pipeline(stages)],
+            items: vec![],
+        });
+        let decode = if validate_lines {
+            format!("$__nusage_in | each --keep-empty {{|__row| {pipeline} }}")
+        } else {
+            pipeline
+        };
+        code.push_str(&format!(
+            "let __nusage_in = if $__nusage_in_empty {{ null }} else {{ try {{ {decode} }} catch {{|__e|\n\
+               print --stderr (\"invalid input for \" + {name_lit} + \": \" + $__e.msg)\n\
+               exit 2\n\
+             }} }}\n"
         ));
     }
 

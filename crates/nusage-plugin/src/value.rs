@@ -86,6 +86,33 @@ pub fn decode(json: serde_json::Value, conversions: &[Conversion]) -> Result<Val
     Ok(value)
 }
 
+/// Apply the same optional-field defaults as the generated Nu decoder.
+pub fn decode_document(
+    mut json: serde_json::Value,
+    shape: &nusage_model::Shape,
+) -> Result<Value, String> {
+    use serde_json::Value as Json;
+    fn fill(doc: &mut Json, path: &[String]) {
+        match doc {
+            Json::Array(rows) => rows.iter_mut().for_each(|row| fill(row, path)),
+            Json::Object(fields) => {
+                if let Some((key, rest)) = path.split_first() {
+                    if rest.is_empty() {
+                        fields.entry(key).or_insert(Json::Null);
+                    } else if let Some(child) = fields.get_mut(key) {
+                        fill(child, rest);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for default in &shape.fills {
+        fill(&mut json, &default.path);
+    }
+    decode(json, &shape.conversions)
+}
+
 fn convert(value: &mut Value, c: &Conversion, depth: usize, rows: &[usize]) -> Result<(), String> {
     if value.is_nothing() {
         return Ok(());

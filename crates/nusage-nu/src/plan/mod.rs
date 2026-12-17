@@ -1216,6 +1216,11 @@ pub enum InputTypeCheck {
 
 /// Check a finite JSON value against a Nushell input type expression (e.g. `"oneof<record<x: int>, nothing>"`) using `nu_parser` and native `Value::is_assignable_to` — the same check Nushell's own engine executes at runtime.
 pub fn check_pipeline_input_type(value: &serde_json::Value, ty_str: &str) -> InputTypeCheck {
+    check_decoded_input_type(&jval_to_nu_value(value), ty_str)
+}
+
+/// Check the value that reaches the handler after declared JSON conversions.
+pub fn check_decoded_input_type(nu_val: &Value, ty_str: &str) -> InputTypeCheck {
     use nu_protocol::CompareTypes;
 
     let expected = match parse_nu_type(ty_str) {
@@ -1227,7 +1232,6 @@ pub fn check_pipeline_input_type(value: &serde_json::Value, ty_str: &str) -> Inp
             "cannot prove JSON pipeline input against opaque Nushell type `{opaque}` inside `{ty_str}`"
         ));
     }
-    let nu_val = jval_to_nu_value(value);
     if nu_val.is_assignable_to(&expected) {
         InputTypeCheck::Valid
     } else {

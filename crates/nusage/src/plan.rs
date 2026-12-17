@@ -12,7 +12,7 @@ use nu_protocol::Value;
 use nusage_model::Framing as ModelFraming;
 use nusage_nu::plan::{
     EffectCatalog, InputTypeCheck, MiseContext, MiseContextKind, MiseTaskContext, MiseTool,
-    PipelineInput, PlanInput, PlanReport, RequirementEntry, check_pipeline_input_type, plan_script,
+    PipelineInput, PlanInput, PlanReport, RequirementEntry, check_decoded_input_type, plan_script,
 };
 use nusage_spec::{Diagnostic, Texts};
 use serde_json::Value as JVal;
@@ -857,7 +857,7 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
     // 5. Validate any supplied `PipelineInput::Present` against the script's declared
     //    `nusage-input` contract using native JSON Schema + native Nushell type semantics
     //    (`Value::is_assignable_to`) BEFORE binding it as `Known` in partial evaluation.
-    let mut input_validated = false;
+    let mut pipeline = None;
     if let PipelineInput::Present { value } = &options.pipeline_input
         && let Some(ref script) = script_opt
         && let Some(crate::interpret::Selected { command: cmd, .. }) = &selected
@@ -872,10 +872,16 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
                     value,
                 )?;
             }
+            let decoded = decode_input(input, value).map_err(|e| {
+                Diagnostic::new(
+                    script,
+                    format!("invalid pipeline input `{}`: {e}", input.name),
+                )
+            })?;
             let expected_ty = cmd.input_type();
-            match check_pipeline_input_type(value, expected_ty.as_str()) {
+            match check_decoded_input_type(&decoded, expected_ty.as_str()) {
                 InputTypeCheck::Valid => {
-                    input_validated = true;
+                    pipeline = Some(decoded);
                 }
                 InputTypeCheck::Mismatch { expected, actual } => {
                     return Err(Diagnostic::new(
@@ -908,12 +914,13 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
         || context.workspace_root.is_some()
         || context.cwd.is_some();
 
+    let input_validated = pipeline.is_some();
     Ok(plan_script(&PlanInput {
         file: script_opt,
         source,
         invocation: selected.map(|s| nusage_nu::plan::Invocation {
             usage,
-            pipeline: None,
+            pipeline,
             handler: s.command.execution.handler().map(str::to_owned),
             input: s.input,
             requirements: s.command.requirements,
@@ -932,6 +939,28 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
         external_requirements,
         external_unsupported,
     }))
+}
+
+/// The report retains the original JSON. The handler sees the converted value.
+fn decode_input(input: &nusage_model::StructuredInput, value: &JVal) -> Result<Value, String> {
+    let span = nu_protocol::Span::unknown();
+    let Some(shape) = input.shape.as_ref().filter(|s| !s.conversions.is_empty()) else {
+        return Ok(nusage_plugin::value::from_json(value.clone(), span));
+    };
+    let decode = |doc: &JVal| nusage_plugin::value::decode_document(doc.clone(), shape);
+    if input.framing == ModelFraming::Jsonl {
+        let rows = value
+            .as_array()
+            .ok_or("expected an array of JSON documents")?;
+        let values = rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| decode(row).map_err(|e| format!("item {i}: {e}")))
+            .collect::<Result<_, _>>()?;
+        Ok(Value::list(values, span))
+    } else {
+        decode(value)
+    }
 }
 
 fn validate_pipeline_input_schema(

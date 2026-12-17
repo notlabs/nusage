@@ -330,6 +330,147 @@ $in * 2
 }
 
 #[test]
+fn schema_input_preserves_wire_json_and_replays_the_same_native_values_as_stdin() {
+    let dir = temp_dir("schema-types");
+    let script = dir.join("event.nu");
+    std::fs::write(
+        dir.join("schemas/event.json"),
+        r#"{
+  "type": "object",
+  "required": ["at", "epoch", "elapsed", "size", "data"],
+  "properties": {
+    "at": {"type": "string", "format": "date-time"},
+    "epoch": {"type": "integer", "x-nu": {"type": "datetime", "unit": "sec"}},
+    "elapsed": {"type": "number", "x-nu": {"type": "duration", "unit": "ms"}},
+    "extra": {"type": "integer", "x-nu": {"type": "duration", "unit": "sec"}},
+    "size": {"type": "integer", "minimum": 2, "x-nu": {"type": "filesize", "unit": "kB"}},
+    "data": {"type": "string", "contentEncoding": "base64"}
+  }
+}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env nus
+#NUSAGE nusage-input "event" framing="json" required=#true {
+#NUSAGE   schema file="schemas/event.json"
+#NUSAGE }
+$in | to nuon
+"#,
+    )
+    .unwrap();
+
+    let mut event = json!({
+        "at": "2026-03-22T01:02:03+01:00", "epoch": 5, "elapsed": 12, "size": 8, "data": "AP8="
+    });
+    let strict = |value: &serde_json::Value| {
+        Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args(["plan", "--strict", "--input-json", &value.to_string()])
+            .arg(&script)
+            .output()
+            .unwrap()
+    };
+    let out = strict(&event);
+    assert!(out.status.success(), "{out:?}");
+    let report: nusage_nu::plan::PlanReport = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report.call.pipeline_input,
+        PipelineInput::Present {
+            value: event.clone()
+        }
+    );
+
+    let live = |value: &serde_json::Value| {
+        run_nu(
+            &format!(
+                "'{value}' | ^nus {}",
+                nusage_nu::word(&script.to_string_lossy())
+            ),
+            &[],
+        )
+    };
+    let has_nu = find_nu().is_some();
+    if has_nu {
+        for result in [
+            live(&event),
+            run_nu(&report.partial_eval.residual_script, &[]),
+        ] {
+            assert!(result.status.success(), "{result:?}");
+            let value =
+                nuon::from_nuon(String::from_utf8_lossy(&result.stdout).trim(), None).unwrap();
+            let row = value.as_record().unwrap();
+            assert_eq!(row["at"].as_date().unwrap().to_rfc3339(), event["at"]);
+            assert_eq!(row["epoch"].as_date().unwrap().timestamp(), 5);
+            assert_eq!(row["elapsed"].as_duration().unwrap(), 12_000_000);
+            assert!(row["extra"].is_nothing());
+            assert_eq!(row["size"].as_filesize().unwrap().get(), 8000);
+            assert_eq!(row["data"].as_binary().unwrap(), &[0, 255]);
+        }
+    }
+
+    // The minimum applies to the count of kB before conversion to bytes.
+    event["size"] = json!(1);
+    let mut failures = vec![strict(&event)];
+    if has_nu {
+        failures.push(live(&event));
+    }
+    for bad in failures {
+        assert!(
+            !bad.status.success()
+                && String::from_utf8_lossy(&bad.stderr).contains("does not match declared schema"),
+            "{bad:?}"
+        );
+    }
+
+    // JSONL uses one schema per line. A second row exercises the optional field and a fraction.
+    let rows = dir.join("rows.nu");
+    std::fs::write(
+        &rows,
+        std::fs::read_to_string(&script)
+            .unwrap()
+            .replace("framing=\"json\"", "framing=\"jsonl\""),
+    )
+    .unwrap();
+    event["size"] = json!(8);
+    let mut second = event.clone();
+    second["elapsed"] = json!(1.5);
+    second["extra"] = json!(3);
+    let batch = json!([event, second]);
+    let out = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args(["plan", "--strict", "--input-json", &batch.to_string()])
+        .arg(&rows)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let report: nusage_nu::plan::PlanReport = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report.call.pipeline_input,
+        PipelineInput::Present { value: batch }
+    );
+    if has_nu {
+        let pipe = format!(
+            "'{event}\n{second}' | ^nus {}",
+            nusage_nu::word(&rows.to_string_lossy())
+        );
+        for result in [
+            run_nu(&pipe, &[]),
+            run_nu(&report.partial_eval.residual_script, &[]),
+        ] {
+            assert!(result.status.success(), "{result:?}");
+            let value =
+                nuon::from_nuon(String::from_utf8_lossy(&result.stdout).trim(), None).unwrap();
+            let rows = value.as_list().unwrap();
+            assert_eq!(rows.len(), 2);
+            assert!(rows[0].as_record().unwrap()["extra"].is_nothing());
+            let row = rows[1].as_record().unwrap();
+            assert_eq!(row["elapsed"].as_duration().unwrap(), 1_500_000);
+            assert_eq!(row["extra"].as_duration().unwrap(), 3_000_000_000);
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn planner_distinguishes_absent_input_from_explicit_null_and_flags_undeclared_stdin() {
     let dir = temp_dir("plan-input");
 

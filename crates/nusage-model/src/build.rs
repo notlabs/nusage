@@ -1627,14 +1627,18 @@ fn lower_input(
         Encoder::Raw
     };
 
-    let ty = if let Some(schema) = &spec.schema {
+    let shape = spec
+        .schema
+        .as_deref()
+        .map(nushell_schema::shape)
+        .transpose()
+        .map_err(|why| at(format!("the schema: {why}")))?;
+    let ty = if let Some(shape) = &shape {
         if framing == Framing::Text {
             return Err(at(
                 "has a JSON schema, so framing cannot be `text`".to_string()
             ));
         }
-        let shape =
-            nushell_schema::shape(schema).map_err(|why| at(format!("the schema: {why}")))?;
         let req_ty =
             required_columns(&shape.ty).map_err(|why| at(format!("the schema type: {why}")))?;
         match framing {
@@ -1694,6 +1698,7 @@ fn lower_input(
         name: spec.name.clone(),
         doc: spec.help.clone(),
         schema: spec.schema.clone(),
+        shape,
         framing,
         media_type: spec.media_type.clone(),
         encoder,

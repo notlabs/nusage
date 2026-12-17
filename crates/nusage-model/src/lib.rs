@@ -326,6 +326,9 @@ pub struct StructuredInput {
     /// Resolved JSON Schema text, when declared.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
+    /// Conversions for one validated JSON document, before JSONL framing.
+    #[serde(skip)]
+    pub shape: Option<Shape>,
     pub framing: Framing,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media_type: Option<String>,
