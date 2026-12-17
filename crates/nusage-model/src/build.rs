@@ -1486,6 +1486,58 @@ fn schema_structured(
     })
 }
 
+/// Select a reader for an already parsed invocation. Only an omitted selector
+/// allows us to ask for a different format. Explicit text stays text.
+pub fn invocation_output(
+    spec: &usage::Spec,
+    parsed: &usage::parse::ParseOutput,
+) -> Result<Option<Structured>, String> {
+    use usage::parse::{ParseValue, ValueOrigin};
+
+    let outputs = usage::effective_outputs(spec, &parsed.cmds);
+    let select = usage::effective_select(spec, &parsed.cmds);
+    let supplied = |name: &str| {
+        let flag = parsed.available_flags.get(name)?;
+        let value = parsed.flags.get(flag)?;
+        match parsed.flag_origins.get(flag) {
+            Some(origins) if origins.as_slice() == [ValueOrigin::Default] => None,
+            _ => Some(value),
+        }
+    };
+    let mut selected = None;
+    if let Some(value) = select.as_deref().and_then(supplied) {
+        let ParseValue::String(name) = value else {
+            return Ok(None);
+        };
+        selected = Some(name.as_str());
+    }
+    for output in &outputs {
+        if let Some(value) = output.select.as_deref().and_then(supplied) {
+            if selected.is_some() || !matches!(value, ParseValue::Bool(true)) {
+                return Ok(None);
+            }
+            selected = Some(&output.name);
+        }
+    }
+    if let Some(name) = selected {
+        let Some(output) = outputs.iter().find(|o| o.name == name) else {
+            return Ok(None);
+        };
+        return structured_output(std::slice::from_ref(output), None, &|_| Some(&[]), &[]);
+    }
+    let mut output = structured_output(&outputs, select.as_deref(), &|_| None, &[])?;
+    if let Some(reader) = &mut output
+        && let [flag, value] = reader.args.as_slice()
+        && parsed
+            .available_flags
+            .get(flag)
+            .is_some_and(|f| f.require_equals)
+    {
+        reader.args = vec![format!("{flag}={value}")];
+    }
+    Ok(output)
+}
+
 /// The structured output a wrapper asks for, among those that have a decoder: the default output, else the first `json` output that is selectable, else the first selectable one; `None` for a text command.
 /// An output is selectable when its `nusage-args` say how to ask for it, it is the default, has its own `select` switch, or the command has a `select` flag whose value names it.
 fn structured_output<'a>(

@@ -19,7 +19,7 @@ use serde_json::Value as JVal;
 use usage::parse::{ParseOutput, ParseValue};
 use usage::{
     Spec, SpecArg, SpecChoices, SpecClause, SpecCommand, SpecDefaultIf, SpecDoubleDashChoices,
-    SpecFlag, SpecGroup, SpecRequiredIfEq, SpecRequiresIf, UnknownFlags,
+    SpecFlag, SpecGroup, SpecOutput, SpecRequiredIfEq, SpecRequiresIf, UnknownFlags,
 };
 
 /// Options controlling [`plan`].
@@ -1265,6 +1265,13 @@ pub(crate) fn spec_from_usage_json(val: &JVal, fallback_name: &str) -> Result<Sp
     spec.name = str_field(obj, "name").unwrap_or_else(|| fallback_name.to_string());
     spec.bin = str_field(obj, "bin").unwrap_or_else(|| spec.name.clone());
     spec.about = str_field(obj, "about");
+    spec.select = str_field(obj, "select");
+    spec.outputs = usage_outputs(obj.get("outputs"))?;
+    spec.default_subcommand = str_field(obj, "default_subcommand");
+    spec.default_subcommand_flags = bool_field(obj, "default_subcommand_flags").unwrap_or(false);
+    spec.default_subcommand_on_empty =
+        bool_field(obj, "default_subcommand_on_empty").unwrap_or(false);
+    spec.default_subcommand_help = bool_field(obj, "default_subcommand_help").unwrap_or(false);
     spec.unknown_flags = parse_unknown_flags(obj.get("unknown_flags"))?;
     if let Some(cmd_val) = obj.get("cmd") {
         spec.cmd = command_from_usage_json(cmd_val, &spec.name)?;
@@ -1275,12 +1282,107 @@ pub(crate) fn spec_from_usage_json(val: &JVal, fallback_name: &str) -> Result<Sp
     Ok(spec)
 }
 
+// Usage serializes its declarations but does not implement Deserialize for SpecOutput.
+// Only usage_spec owns these outputs. The task's outer outputs belong to Mise freshness.
+fn usage_outputs(value: Option<&JVal>) -> Result<Vec<SpecOutput>, String> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(vec![]);
+    };
+    value
+        .as_array()
+        .ok_or("expected an array of Usage outputs")?
+        .iter()
+        .map(|value| {
+            let obj = value.as_object().ok_or("expected a Usage output object")?;
+            let mut output =
+                SpecOutput::new(str_field(obj, "name").ok_or("missing Usage output name")?);
+            output.media_type = str_field(obj, "media_type");
+            output.schema = str_field(obj, "schema");
+            output.help = str_field(obj, "help");
+            output.default = bool_field(obj, "default").unwrap_or(false);
+            output.hide = bool_field(obj, "hide").unwrap_or(false);
+            output.select = str_field(obj, "select");
+            if let Some(framing) = str_field(obj, "framing") {
+                output.framing = framing
+                    .parse()
+                    .map_err(|_| format!("unknown output framing {framing:?}"))?;
+            }
+            Ok(output)
+        })
+        .collect()
+}
+
+#[test]
+fn resolved_task_outputs_follow_the_selected_usage_command() {
+    let spec: Spec = r#"
+        name "report"
+        flag "-f --format <format>" global=#true default="text"
+        output "text" default=#true
+        output "yaml" media_type="application/yaml"
+        output "json" framing="json"
+        select "--format"
+        cmd "list" {
+            alias "ls"
+            output "json" hide=#true
+        }
+        cmd "stream" {
+            flag "--records"
+            output "rows" framing="jsonl" select="--records" {
+                schema "{}"
+            }
+        }
+    "#
+    .parse()
+    .unwrap();
+    let spec = spec_from_usage_json(&serde_json::to_value(spec).unwrap(), "report").unwrap();
+    let select = |words: &[&str]| {
+        let parsed = usage::parse::Parser::new(&spec)
+            .without_running_commands()
+            .parse(&words.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+            .unwrap();
+        nusage_model::invocation_output(&spec, &parsed).unwrap()
+    };
+    assert_eq!(select(&["report"]).unwrap().args, ["--format", "json"]);
+    assert_eq!(
+        select(&["report", "ls"]).unwrap().args,
+        ["--format", "yaml"]
+    );
+    assert!(select(&["report", "-f", "text"]).is_none());
+    let yaml = select(&["report", "--format=yaml"]).unwrap();
+    assert!(yaml.args.is_empty());
+    assert_eq!(yaml.name, "yaml");
+    let records = select(&["report", "stream", "--records"]).unwrap();
+    assert_eq!(records.schema.as_deref(), Some("{}"));
+    assert_eq!(records.framing, ModelFraming::Jsonl);
+    assert!(records.args.is_empty());
+
+    let mut spec = spec;
+    spec.cmd.flags[0].require_equals = true;
+    spec.cmd.flags[0].env = Some("REPORT_FORMAT".into());
+    let argv = ["report".to_owned()];
+    let parse = |env| {
+        let parsed = usage::parse::Parser::new(&spec)
+            .without_running_commands()
+            .with_env(env)
+            .parse(&argv)
+            .unwrap();
+        nusage_model::invocation_output(&spec, &parsed).unwrap()
+    };
+    assert_eq!(parse(Default::default()).unwrap().args, ["--format=json"]);
+    assert!(parse([("REPORT_FORMAT".into(), "text".into())].into()).is_none());
+    let yaml = parse([("REPORT_FORMAT".into(), "yaml".into())].into()).unwrap();
+    assert_eq!(yaml.name, "yaml");
+    assert!(yaml.args.is_empty());
+}
+
 fn command_from_usage_json(val: &JVal, fallback_name: &str) -> Result<SpecCommand, String> {
     let obj = val
         .as_object()
         .ok_or_else(|| "usage_spec `cmd` must be a JSON object".to_string())?;
     let mut cmd = SpecCommand::default();
     cmd.name = str_field(obj, "name").unwrap_or_else(|| fallback_name.to_string());
+    cmd.select = str_field(obj, "select");
+    cmd.outputs = usage_outputs(obj.get("outputs"))?;
     cmd.full_cmd = string_vec(obj.get("full_cmd"));
     cmd.usage = str_field(obj, "usage").unwrap_or_default();
     cmd.aliases = string_vec(obj.get("aliases"));

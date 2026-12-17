@@ -10,8 +10,8 @@ mod dispatch;
 pub use dispatch::{Declaration, HandlerView, usage_type};
 
 pub use build::{
-    Identifier, disambiguate_var, flag_variable, identifier, model, model_with_context,
-    model_with_handlers, nu_conversion, nu_shape, nu_type, value_from_text,
+    Identifier, disambiguate_var, flag_variable, identifier, invocation_output, model,
+    model_with_context, model_with_handlers, nu_conversion, nu_shape, nu_type, value_from_text,
 };
 pub use nu_protocol::Value;
 pub use nusage_spec::http::{Auth, Location};
