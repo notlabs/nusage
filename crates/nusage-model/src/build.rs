@@ -12,8 +12,9 @@ use usage::{SpecArg, SpecCommand, SpecComplete, SpecFlag, SpecOutput};
 use crate::{
     AncestorUsage, Body, Command, CommandTree, CommandUsage, Completer, Conversion, Decoder,
     Encoder, ErrorVariant, Execution, Framing, GraphqlCall, GrpcCall, InputReplacement, McpCall,
-    NuType, Param, ParamKind, ParamUsage, ProtocolService, Request, ResolvedBody, ResolvedParam,
-    RpcCall, Service, Structured, StructuredError, StructuredInput, TaskType, Value, Wire,
+    NuType, OutputHints, Param, ParamKind, ParamUsage, ProtocolService, Request, ResolvedBody,
+    ResolvedParam, RpcCall, Service, Structured, StructuredError, StructuredInput, TaskType, Value,
+    Wire,
 };
 
 /// Header nodes that have a native place in the module and so do not become attributes.
@@ -153,6 +154,7 @@ impl From<&SpecCommand> for CommandUsage {
     fn from(cmd: &SpecCommand) -> Self {
         Self {
             outputs: Vec::new(),
+            output_hints: BTreeMap::new(),
             select: None,
             hidden: cmd.hide,
             groups: cmd.groups.clone(),
@@ -392,6 +394,24 @@ impl Context<'_> {
         // of each is on its declaration: the deepest command declaring an output by that
         // name, else the spec's top level.
         let outputs = usage::effective_outputs_ref(&self.assembled.spec, cmds.iter().copied());
+        for out in &outputs {
+            let node = output_node(&chain, &out.name);
+            let hints = OutputHints {
+                ty: node
+                    .and_then(HeaderNode::value_type)
+                    .map(|name| NuType(name.to_owned())),
+                decoder: node
+                    .and_then(|node| node.decode.clone())
+                    .map(Decoder::Pipeline),
+                args: self
+                    .assembled
+                    .output_args(&path, &out.name)
+                    .map(<[_]>::to_vec),
+            };
+            if hints != OutputHints::default() {
+                usage.output_hints.insert(out.name.clone(), hints);
+            }
+        }
         let (output, structured, flags) = match &execution {
             Execution::Script(_) | Execution::Handler { .. } => {
                 check_usage_keys(
@@ -1542,50 +1562,155 @@ pub fn invocation_output(
     spec: &usage::Spec,
     parsed: &usage::parse::ParseOutput,
 ) -> Result<Option<Structured>, String> {
-    use usage::parse::{ParseValue, ValueOrigin};
-
     let outputs = usage::effective_outputs(spec, &parsed.cmds);
     let select = usage::effective_select(spec, &parsed.cmds);
+    automatic_output(&outputs, select.as_deref(), parsed)
+}
+
+enum Selection<'a> {
+    Omitted,
+    Chosen(&'a SpecOutput),
+    Unresolved,
+}
+
+/// Only an omitted selector allows automatic format negotiation.
+/// Explicitly requesting the default is still a selection.
+fn selection<'a>(
+    outputs: &'a [SpecOutput],
+    select: Option<&str>,
+    parsed: &usage::parse::ParseOutput,
+    include_defaults: bool,
+) -> Selection<'a> {
+    use usage::parse::{ParseValue, ValueOrigin};
+
     let supplied = |name: &str| {
         let flag = parsed.available_flags.get(name)?;
         let value = parsed.flags.get(flag)?;
         match parsed.flag_origins.get(flag) {
-            Some(origins) if origins.as_slice() == [ValueOrigin::Default] => None,
+            Some(origins) if !include_defaults && origins.as_slice() == [ValueOrigin::Default] => {
+                None
+            }
             _ => Some(value),
         }
     };
     let mut selected = None;
-    if let Some(value) = select.as_deref().and_then(supplied) {
+    if let Some(value) = select.and_then(supplied) {
         let ParseValue::String(name) = value else {
-            return Ok(None);
+            return Selection::Unresolved;
         };
         selected = Some(name.as_str());
     }
-    for output in &outputs {
+    for output in outputs {
         if let Some(value) = output.select.as_deref().and_then(supplied) {
+            if include_defaults && matches!(value, ParseValue::Bool(false)) {
+                continue;
+            }
             if selected.is_some() || !matches!(value, ParseValue::Bool(true)) {
-                return Ok(None);
+                return Selection::Unresolved;
             }
             selected = Some(&output.name);
         }
     }
-    if let Some(name) = selected {
-        let Some(output) = outputs.iter().find(|o| o.name == name) else {
-            return Ok(None);
-        };
-        return structured_output(std::slice::from_ref(output), None, &|_| Some(&[]), &[]);
+    let Some(name) = selected else {
+        return Selection::Omitted;
+    };
+    outputs
+        .iter()
+        .find(|o| o.name == name)
+        .map_or(Selection::Unresolved, Selection::Chosen)
+}
+
+fn automatic_output(
+    outputs: &[SpecOutput],
+    select: Option<&str>,
+    parsed: &usage::parse::ParseOutput,
+) -> Result<Option<Structured>, String> {
+    match selection(outputs, select, parsed, false) {
+        Selection::Chosen(output) => {
+            return structured_output(std::slice::from_ref(output), None, &|_| Some(&[]), &[]);
+        }
+        Selection::Unresolved => return Ok(None),
+        Selection::Omitted => {}
     }
-    let mut output = structured_output(&outputs, select.as_deref(), &|_| None, &[])?;
-    if let Some(reader) = &mut output
-        && let [flag, value] = reader.args.as_slice()
+    let mut output = structured_output(outputs, select, &|_| None, &[])?;
+    if let Some(reader) = &mut output {
+        selector_spelling(&mut reader.args, parsed);
+    }
+    Ok(output)
+}
+
+fn selector_spelling(args: &mut Vec<String>, parsed: &usage::parse::ParseOutput) {
+    if let [flag, value] = args.as_slice()
         && parsed
             .available_flags
             .get(flag)
             .is_some_and(|f| f.require_equals)
     {
-        reader.args = vec![format!("{flag}={value}")];
+        *args = vec![format!("{flag}={value}")];
     }
-    Ok(output)
+}
+
+impl Command {
+    /// What an invocation already selects, without adding any arguments.
+    pub fn selected_output(&self, parsed: &usage::parse::ParseOutput) -> Option<&SpecOutput> {
+        let usage = &self.usage;
+        // An explicit format switch can coexist with a fallback on the
+        // command-wide selector. Only consult fallbacks after explicit choices.
+        if let Selection::Chosen(output) =
+            selection(&usage.outputs, usage.select.as_deref(), parsed, false)
+        {
+            return Some(output);
+        }
+        match selection(&usage.outputs, usage.select.as_deref(), parsed, true) {
+            Selection::Chosen(output) => Some(output),
+            Selection::Unresolved => None,
+            Selection::Omitted => default_output(&usage.outputs),
+        }
+    }
+
+    /// The reader a consumer could negotiate, before checking a proposed argv.
+    pub fn automatic_output(
+        &self,
+        parsed: &usage::parse::ParseOutput,
+    ) -> Result<Option<Structured>, String> {
+        automatic_output(&self.usage.outputs, self.usage.select.as_deref(), parsed)
+    }
+
+    /// Recover an alternative's type and reader without evaluating a custom decoder.
+    pub fn output_details(
+        &self,
+        output: &SpecOutput,
+        parsed: &usage::parse::ParseOutput,
+    ) -> OutputHints {
+        let mut hints = self
+            .usage
+            .output_hints
+            .get(&output.name)
+            .cloned()
+            .unwrap_or_default();
+        if hints.args.is_none() {
+            let mut effective = SpecCommand::default();
+            effective.select.clone_from(&self.usage.select);
+            if let Some(selector) = output.select_argv(&effective) {
+                let mut args = selector.argv();
+                selector_spelling(&mut args, parsed);
+                hints.args = Some(args);
+            }
+        }
+        if let Some(chosen) = self.structured.as_ref().filter(|s| s.name == output.name) {
+            hints.ty = chosen.ty.clone();
+            hints.decoder = Some(chosen.decoder.clone());
+        } else if output.schema.is_some()
+            && let Ok(reader) = schema_structured(output, Vec::new(), &[])
+        {
+            hints.ty = reader.ty;
+            hints.decoder.get_or_insert(reader.decoder);
+        }
+        if hints.decoder.is_none() {
+            hints.decoder = decoder_of(output, &[]);
+        }
+        hints
+    }
 }
 
 /// The structured output a wrapper asks for, among those that have a decoder: the default output, else the first `json` output that is selectable, else the first selectable one; `None` for a text command.

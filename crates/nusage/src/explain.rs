@@ -12,6 +12,7 @@ use usage::parse::{ParseOutput, TokenBinding, TokenRole, ValueOrigin};
 
 mod diagnostics;
 mod occurrences;
+mod results;
 pub(crate) mod wrapper;
 
 pub(crate) fn script(
@@ -259,6 +260,7 @@ impl Trace {
         };
         json!({
             "argv": argv, "prefix_len": prefix_len, "command": command,
+            "result": selected.zip(parsed).map(|(cmd,out)|results::inspect(cmd,out)),
             "tokens": tokens.iter().map(token).collect::<Vec<_>>(),
             "origins": origins(tokens, parsed),
             "occurrences": fields, "diagnostics":diagnostics,
