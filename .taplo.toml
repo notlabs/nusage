@@ -14,7 +14,7 @@ schema.url = "https://mise.jdx.dev/schema/mise.json"
 
 [[rule]]
 include = ["**/.miserc*.toml"]
-schema.url = "https://raw.githubusercontent.com/jdx/mise/v2026.10.21/schema/miserc.json"
+schema.url = "https://raw.githubusercontent.com/jdx/mise/main/schema/miserc.json"
 
 [[rule]]
 include = [".rumdl.toml"]

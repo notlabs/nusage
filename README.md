@@ -272,6 +272,15 @@ A shell that starts with mise's environment already set has it taken out first; 
 
 ## Development
 
+Use the latest stable Mise locally, as CI and release jobs do. For self-managed installations, `mise self-update --no-plugins --minimum-release-age 0s` updates Mise immediately.
+Mise can also check before each eligible interactive command. These settings apply to your user account across projects.
+
+```sh
+mise settings set self_update.auto true
+mise settings set self_update.check_duration 0s
+mise settings set self_update.minimum_release_age 0s
+```
+
 The root includes `share/nusage.toml` for tool pins and the `nu` wrapper.
 To upgrade Usage, set `vars.nusage_usage_version` there and run `mise run usage:sync`.
 The root tests run `mise run usage:sync --check` to verify the CLI, source corpus and both Cargo lockfiles against that release.
