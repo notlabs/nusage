@@ -56,6 +56,8 @@ fn preview_argv(dir: &Path, script: &str, args: &[&str], pending: bool) -> Value
     let bound = Value::Object(plan.call.bound_arguments);
     if pending {
         assert_eq!(report["valid"], Value::Null, "{report}");
+        assert_eq!(report["diagnostics"][0]["code"], "dynamic_choices");
+        assert_eq!(report["diagnostics"][0]["path"], json!(["flags", "target"]));
         assert_eq!(report["usage"], Value::Null, "{report}");
         assert!(
             report["pending"][0]

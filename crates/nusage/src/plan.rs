@@ -508,7 +508,11 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
                 .parse(&invocation.argv)
                 .map_err(|why| Diagnostic::new(target, format!("invalid arguments: {why}")))?;
             // A script can contribute types, but cannot discharge task-only validation.
-            external_unsupported.extend(crate::route::pending_argv(&parsed));
+            external_unsupported.extend(
+                crate::route::pending_argv(&parsed)
+                    .iter()
+                    .map(crate::route::Pending::message),
+            );
             Some(invocation.bound(&parsed, &facts)?)
         } else if task.file.is_none() {
             if !options.cli_args.is_empty() {
@@ -702,7 +706,11 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
         let value = crate::binding::from_json(&command, explicit.clone())
             .map_err(|why| Diagnostic::new(target, format!("invalid arguments: {why}")))?;
         let fields = usage_json(target, &value)?;
-        external_unsupported.extend(crate::route::pending(&command, &fields, None));
+        external_unsupported.extend(
+            crate::route::pending(&command, &fields, None)
+                .iter()
+                .map(crate::route::Pending::message),
+        );
         fields
     } else if let Some(ref explicit) = options.args_json {
         explicit.clone()
@@ -796,11 +804,11 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
             args = usage_json(run, &record)?;
             usage = Some(record);
         }
-        external_unsupported.extend(crate::route::pending(
-            &selection.command,
-            &args,
-            selection.argv_checks.as_deref(),
-        ));
+        external_unsupported.extend(
+            crate::route::pending(&selection.command, &args, selection.argv_checks.as_deref())
+                .iter()
+                .map(crate::route::Pending::message),
+        );
         if script_opt.as_deref() != Some(run) {
             source = read_source(run)?;
             script_opt = Some(run.to_path_buf());

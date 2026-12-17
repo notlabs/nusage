@@ -4,6 +4,67 @@ use nusage_model::{Command, Param, ParamKind, identifier, value_from_text};
 use serde_json::{Value, json};
 use usage::error::UsageErr;
 
+pub(super) fn deferred(
+    check: &crate::route::Pending,
+    fields: &[Value],
+    command: Option<&Command>,
+) -> Value {
+    use crate::route::Pending;
+    let Pending::Field {
+        row,
+        section,
+        key,
+        lookup,
+    } = check
+    else {
+        return issue("mount", "pending", check.message());
+    };
+    let mut item = issue(
+        if *lookup { "lookup" } else { "dynamic_choices" },
+        "pending",
+        check.message(),
+    );
+    let path = match row {
+        Some((clause, i)) => json!(["clauses", clause, i, section, key]),
+        None => json!([section, key]),
+    };
+    let p = command.and_then(|cmd| param(cmd, path.as_array()?));
+    if *lookup && let Some(p) = p {
+        item["providers"] = json!(
+            p.task_types
+                .iter()
+                .map(|t| json!({
+                    "task":t.task,"lookup":t.lookup,"search":t.search.is_some()
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
+    let choices = p
+        .and_then(|p| p.argument())
+        .and_then(|a| a.choices.as_ref());
+    let affected = fields
+        .iter()
+        .filter(|f| {
+            f["path"] == path
+                && (*lookup
+                    || !choices.is_some_and(|c| f["value"].as_str().is_some_and(|v| c.matches(v))))
+        })
+        .collect::<Vec<_>>();
+    if let [field] = affected.as_slice() {
+        locate(&mut item, field);
+    } else {
+        item["tokens"] = json!(
+            affected
+                .iter()
+                .filter_map(|f| f["tokens"].as_array())
+                .flatten()
+                .collect::<Vec<_>>()
+        );
+    }
+    item["path"] = path;
+    item
+}
+
 pub(super) fn issue(code: &str, severity: &str, message: impl ToString) -> Value {
     json!({"code":code,"severity":severity,"message":message.to_string(),"tokens":[]})
 }

@@ -265,6 +265,22 @@ export def lookup [id: string]: nothing -> record<id: string> {
     assert_eq!(strict.status.code(), Some(1), "{strict:?}");
     for i in 0..3 {
         let path = format!("clauses.loras.{i}.args.lora");
+        let key = json!(["clauses", "loras", i, "args", "lora"]);
+        let diagnostic = explanation["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["path"] == key)
+            .unwrap();
+        assert_eq!(diagnostic["code"], "lookup");
+        assert_eq!(diagnostic["providers"][0]["task"], "//assets/models:item");
+        assert_eq!(diagnostic["tokens"], json!([1 + 3 * i]));
+        assert!(
+            explanation["dependencies"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({"kind":"task","path":key,"source":"//assets/models:item"}))
+        );
         assert!(
             explanation["pending"].to_string().contains(&path),
             "{explanation}"

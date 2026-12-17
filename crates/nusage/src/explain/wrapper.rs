@@ -100,7 +100,7 @@ pub(crate) fn wrapper(
                     result: parser().explain_refused(words),
                     refused: None,
                 },
-                vec![missing.message],
+                vec![crate::route::Pending::Mount(missing.message)],
             ),
         }
     };
@@ -119,9 +119,6 @@ pub(crate) fn wrapper(
         (trace, pending) = read(&assembled.spec, &argv);
     }
     let missing_mount = !pending.is_empty();
-    if let Ok(out) = &trace.result {
-        pending.extend(crate::route::pending_argv(out));
-    }
     let mut report = trace.document(&argv, 1, None, pending, Some(&tree));
     report["mode"] = json!("wrapper");
     report["original_argv"] = json!(original);

@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use usage::error::UsageErr;
 use usage::parse::{ParseOutput, TokenBinding, TokenRole, ValueOrigin};
 
+mod dependencies;
 mod diagnostics;
 mod draft;
 mod encode;
@@ -153,7 +154,7 @@ impl Trace {
         argv: &[String],
         prefix_len: usize,
         binding: Option<Result<Value, String>>,
-        pending: Vec<String>,
+        mut pending: Vec<crate::route::Pending>,
         tree: Option<&CommandTree>,
     ) -> Value {
         let Self { result, refused } = self;
@@ -248,11 +249,23 @@ impl Trace {
                 .iter()
                 .map(|w| diagnostics::issue("usage_warning", "warning", w)),
         );
+        if let Some(out) = parsed {
+            pending.extend(crate::route::pending_argv(out));
+        }
+        pending.sort();
+        pending.dedup();
         diagnostics.extend(
             pending
                 .iter()
-                .map(|p| diagnostics::issue("pending", "pending", p)),
+                .map(|check| diagnostics::deferred(check, &fields, selected)),
         );
+        let pending = pending
+            .iter()
+            .map(crate::route::Pending::message)
+            .collect::<Vec<_>>();
+        if !pending.is_empty() {
+            record = None;
+        }
         for item in &mut diagnostics {
             item["command"] = json!(command);
         }
@@ -266,6 +279,7 @@ impl Trace {
             "tokens": tokens.iter().map(token).collect::<Vec<_>>(),
             "origins": origins(tokens, parsed),
             "occurrences": fields, "diagnostics":diagnostics,
+            "dependencies": selected.zip(parsed).map(|(cmd,out)| dependencies::for_command(cmd,out)).unwrap_or_default(),
             "overridden": parsed.map(|p| &p.overridden_flags),
             "fallbacks_applied": refused.is_none(),
             "valid": valid,
@@ -280,7 +294,7 @@ fn binding(
     tree: &CommandTree,
     path: &[String],
     out: &ParseOutput,
-    pending: &mut Vec<String>,
+    pending: &mut Vec<crate::route::Pending>,
 ) -> Result<Value, String> {
     let command = tree
         .commands
