@@ -745,7 +745,7 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
         crate::calls::names_nusage(&source) || crate::calls::has_script_parent(script)
     });
     let mut selected = None;
-    let args = if let Some(ref explicit) = options.args_json {
+    let mut args = if let Some(ref explicit) = options.args_json {
         explicit.clone()
     } else if let Some(task_args) = task_bound_args
         && !(is_script
@@ -788,7 +788,6 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
     let bound_path = options
         .args_json
         .as_ref()
-        .filter(|record| record.contains_key("args") || record.contains_key("flags"))
         .and_then(|record| record.get("cmd"));
     if selected.is_none()
         && (options.args_json.is_some()
@@ -836,6 +835,14 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
                 "bound $usage.cmd must select an invocable command; a subcommand is required",
             )
         })?;
+        if options.args_json.is_some() {
+            let record = crate::binding::from_json(&selection.command, args)
+                .map_err(|why| Diagnostic::new(run, format!("invalid arguments: {why}")))?;
+            let JVal::Object(bound) = nu_value_to_jval(&record) else {
+                unreachable!("script bindings are records")
+            };
+            args = bound;
+        }
         if script_opt.as_deref() != Some(run) {
             source = read_source(run)?;
             script_opt = Some(run.to_path_buf());
@@ -1098,7 +1105,7 @@ fn parse_output_to_usage_map(
 
     let mut args_map = serde_json::Map::new();
     for spec_arg in &parsed.cmd.args {
-        let key = nusage_model::identifier(&spec_arg.name).var;
+        let key = nusage_model::identifier(&spec_arg.name).key;
         let found = parsed
             .args
             .iter()
@@ -1122,7 +1129,7 @@ fn parse_output_to_usage_map(
         args_map.insert(key, val);
     }
     for (arg, val) in &parsed.args {
-        let key = nusage_model::identifier(&arg.name).var;
+        let key = nusage_model::identifier(&arg.name).key;
         args_map
             .entry(key)
             .or_insert_with(|| parse_value_to_jval(val));
@@ -1137,7 +1144,7 @@ fn parse_output_to_usage_map(
         .filter(|f| f.global)
         .chain(&parsed.cmd.flags)
     {
-        let key = nusage_model::identifier(&spec_flag.name).var;
+        let key = nusage_model::identifier(&spec_flag.name).key;
         let found = parsed
             .flags
             .iter()
@@ -1178,7 +1185,7 @@ fn parse_output_to_usage_map(
         flags_map.insert(key, val);
     }
     for (flag, val) in &parsed.flags {
-        let key = nusage_model::identifier(&flag.name).var;
+        let key = nusage_model::identifier(&flag.name).key;
         flags_map
             .entry(key)
             .or_insert_with(|| parse_value_to_jval(val));

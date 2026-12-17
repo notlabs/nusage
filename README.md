@@ -10,13 +10,30 @@ The command is `nus`, and so is the shebang, `#!/usr/bin/env nus`. Early develop
 
 `nus script.nu` runs a script in the `nu` on PATH, with `$usage` bound from its arguments.
 A script that calls another, `./other.nu ...`, calls a typed Nushell command defined for it, so the other script runs in the same Nushell and returns its value.
-Such a call follows Nushell's rules rather than usage's:
+Direct execution, generated Nu commands and calls between scripts bind the same `{cmd, args, flags}` record.
+For example, `--env` on the CLI and `--env_` in Nu both bind `$usage.flags.env`.
+An argument and a flag named `id` bind `$usage.args.id` and `$usage.flags.id` independently.
+Calling an exported implementation directly in Nu leaves the caller responsible for the record.
 
-| Declaration | `nus script.nu ...` | Call from another script |
-| --- | --- | --- |
-| Required flag | Omission is rejected | Omission gives `null` unless a default applies |
-| Strict `choices` | Other values are rejected | The choices are completions only |
-| Flag `env` fallback | An omitted flag reads the variable | No fallback |
+Usage parses the original CLI arguments.
+Generated commands check required parameters, static choices, list bounds and groups in Nu before calling the implementation.
+Explicit values take precedence over environment values, then declared defaults.
+A default can satisfy a required group, while only supplied values (including environment values) count toward exclusivity.
+Nu represents a repeated flag as a list and a counted flag as an integer.
+For switches Nu treats `--flag=false` like omission.
+Use the declared negation to turn off a default.
+
+Use the CLI for rules that need the original invocation.
+Generation reports unsupported conditional relationships, per-occurrence bounds on nested lists, `validate` expressions and strict shell-backed `choices run=`.
+Sibling Nu completion providers remain completions.
+
+`nus plan --args-json` accepts a saved record and checks its command, fields, types, required values and static choices.
+Omitted fields use unconditional defaults without consulting the environment.
+Supply the effective value for a field with a conditional default.
+The record carries effective values only.
+It cannot establish which flags were supplied or how many times they occurred.
+Use `nus plan script.nu -- ...` to have Usage check the original arguments.
+Planning does not execute `choices run=`.
 
 `nus model script.nu | from nuon` shows each parameter's Usage declaration alongside its Nu type and completer.
 A flag's `usage.required` governs its presence and `usage.arg.required` governs its value.

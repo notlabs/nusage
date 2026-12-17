@@ -8,8 +8,9 @@ use nusage_nu::{CommandName, Def, Item, Module, Params, SyntaxError, Type};
 
 use nusage_spec::Texts;
 
+use crate::binding::script_params;
 use crate::calls::{self, Paths};
-use crate::common::{Target, attr_usage_alias, doc_of, nu_params, usage_attrs};
+use crate::common::{Target, attr_usage_alias, doc_of, usage_attrs};
 
 /// The module for a command tree, with `run` paths relative to `base`.
 pub fn module(tree: &CommandTree, base: &Path) -> Result<Module, SyntaxError> {
@@ -37,13 +38,7 @@ fn def(command: &Command, base: &Path) -> Result<Def, SyntaxError> {
     } else {
         command.path.to_string()
     };
-    let params = command
-        .positionals
-        .iter()
-        .chain(command.flags.iter())
-        .map(|param| nu_params(param, Target::Script))
-        .collect::<Result<Vec<_>, _>>()?
-        .concat();
+    let params = script_params(command, Target::Script)?;
     let io = match (command.input.as_ref(), command.result_type()) {
         (Some(_), Some(output)) => Some((
             Type::new(command.input_type().as_str())?,

@@ -21,7 +21,8 @@ use nusage_model::{Command, CommandPath};
 use nusage_nu::{CommandName, Def, Expr, Ident, Params, ScriptCall, Stmt, SyntaxError, Type, Word};
 use nusage_spec::{Diagnostic, Texts};
 
-use crate::common::{Target, nu_params, relative, usage_record};
+use crate::binding::{script_bindings, script_params};
+use crate::common::{Target, relative};
 use crate::modules;
 
 /// A command standing in for calls of one command of another script.
@@ -359,14 +360,7 @@ impl<'a> Writer<'a> {
     }
 
     fn def(&mut self, shadow: &Shadow) -> Result<Def, Unwritten> {
-        let params = shadow
-            .command
-            .positionals
-            .iter()
-            .chain(shadow.command.flags.iter())
-            .map(|param| nu_params(param, Target::Call))
-            .collect::<Result<Vec<_>, _>>()?
-            .concat();
+        let params = script_params(&shadow.command, Target::Call)?;
         Ok(Def {
             export: false,
             doc: Vec::new(),
@@ -416,10 +410,7 @@ impl<'a> Writer<'a> {
             self.chain.pop();
             body.extend(defs?.into_iter().map(|def| Stmt::Def(Box::new(def))));
         }
-        body.push(Stmt::Let {
-            name: Ident::new("usage")?,
-            value: usage_record(command)?,
-        });
+        body.extend(script_bindings(command)?);
         let bindings = nusage_nu::script_bindings_at(&script, &source)?;
         self.captures_mise |= bindings.captures_mise;
         // The interpreter supplies this binding before sourcing the definitions.

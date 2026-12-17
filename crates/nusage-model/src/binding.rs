@@ -1,0 +1,121 @@
+//! The public value of a parameter, independent of the spelling in a Nu signature.
+
+use crate::{Param, ParamKind, ParamUsage, Value, value_from_text};
+
+impl Param {
+    /// Usage accepts these exact spellings in boolean defaults and environment values.
+    pub const TRUE_FALLBACKS: [&'static str; 4] = ["1", "true", "True", "TRUE"];
+
+    /// A flag's value can be mandatory even when the flag itself is optional.
+    pub fn required(&self) -> bool {
+        match &self.usage {
+            Some(ParamUsage::Arg(arg)) => arg.required,
+            Some(ParamUsage::Flag(flag)) => flag.required,
+            None => false,
+        }
+    }
+
+    /// A declared fallback can satisfy a presence requirement.
+    /// Zero and empty lists also occur as the representation of an absent parameter.
+    pub fn has_declared_default(&self) -> bool {
+        match &self.usage {
+            Some(ParamUsage::Flag(flag)) => {
+                !flag.default.is_empty() || flag.arg.iter().any(|arg| !arg.default.is_empty())
+            }
+            _ => self.default.is_some(),
+        }
+    }
+
+    /// A variadic parameter always contributes a list, even when empty.
+    pub fn is_list(&self) -> bool {
+        matches!(self.kind, ParamKind::Rest | ParamKind::Repeated)
+    }
+
+    /// Type of the field the handler receives after applying defaults.
+    pub fn bound_type(&self) -> String {
+        let ty = self.ty.as_str();
+        if self.is_list() {
+            format!("list<{ty}>")
+        } else if matches!(self.kind, ParamKind::Optional | ParamKind::Valued)
+            && !self.required()
+            && self.default.is_none()
+        {
+            format!("oneof<{ty}, nothing>")
+        } else {
+            ty.to_string()
+        }
+    }
+
+    /// The value declaration, including that of a valued flag.
+    pub fn argument(&self) -> Option<&usage::SpecArg> {
+        match self.usage.as_ref()? {
+            ParamUsage::Arg(arg) => Some(arg),
+            ParamUsage::Flag(flag) => flag.arg.as_ref(),
+        }
+    }
+
+    /// A finite constraint. Suggestions and dynamic providers are open sets.
+    pub fn static_choices(&self) -> Option<&usage::SpecChoices> {
+        self.argument()?
+            .choices
+            .as_ref()
+            .filter(|c| c.strict && c.run.is_none())
+    }
+
+    /// All accepted spellings, including hidden aliases.
+    /// A saved integer cannot distinguish `01` from `1`, so compare it in the declared type.
+    pub fn choice_values(&self, choices: &usage::SpecChoices, raw: bool) -> Vec<Value> {
+        let aliases = choices
+            .details
+            .iter()
+            .flat_map(|d| d.aliases.iter().map(|a| &a.value));
+        choices
+            .choices
+            .iter()
+            .chain(aliases)
+            .filter_map(|s| {
+                if !raw && self.task_types.is_empty() {
+                    value_from_text(s, &self.ty).ok()
+                } else {
+                    Some(Value::string(s, nu_protocol::Span::unknown()))
+                }
+            })
+            .collect()
+    }
+
+    /// An optional list may also be empty.
+    pub fn minimum_items(&self) -> usize {
+        self.list_bounds()
+            .0
+            .unwrap_or_default()
+            .max(usize::from(self.required()))
+    }
+
+    /// Usage can bind a supplied false environment value as a count of zero.
+    /// Only a required flag with no fallback proves at least one occurrence.
+    pub fn minimum_count(&self) -> i64 {
+        i64::from(self.required() && !self.has_declared_default() && self.env_names().is_empty())
+    }
+
+    /// Usage's lookup order, including fallback and deprecated names.
+    pub fn env_names(&self) -> Vec<&str> {
+        match &self.usage {
+            Some(ParamUsage::Arg(arg)) if !self.clause => arg.env_names().collect(),
+            Some(ParamUsage::Flag(flag)) if !self.clause => flag.env_names().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Bounds that survive flattening to a single list.
+    pub fn list_bounds(&self) -> (Option<usize>, Option<usize>) {
+        if let Some(ParamUsage::Flag(flag)) = &self.usage
+            && flag.var
+        {
+            return (flag.var_min, flag.var_max);
+        }
+        self.argument()
+            .filter(|arg| arg.var)
+            .map(|arg| (arg.var_min, arg.var_max))
+            .unwrap_or_default()
+    }
+}

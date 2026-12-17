@@ -174,39 +174,9 @@ pub fn nu_params(param: &Param, target: Target) -> Result<Vec<NuParam>, SyntaxEr
     Ok(params)
 }
 
-/// The `$usage` record a script's definition builds from its parameters, as usage would bind them: `{cmd, args, flags}`, every declared name present, keyed as the script reads it.
-pub fn usage_record(command: &Command) -> Result<Expr, SyntaxError> {
-    let cmd = Expr::Literal(Value::test_list(
-        command
-            .path
-            .words()
-            .iter()
-            .map(Value::test_string)
-            .collect(),
-    ));
-    let field = |param: &Param| -> Result<(String, Expr), SyntaxError> {
-        Ok((param.key.clone(), param_value(param)?))
-    };
-    let args = command
-        .positionals
-        .iter()
-        .map(field)
-        .collect::<Result<Vec<_>, _>>()?;
-    let flags = command
-        .flags
-        .iter()
-        .map(field)
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Expr::Record(vec![
-        ("cmd".into(), cmd),
-        ("args".into(), Expr::Record(args)),
-        ("flags".into(), Expr::Record(flags)),
-    ]))
-}
-
 /// What a parameter contributes to `$usage`: its variable, except for a switch usage declares on by default, which stays on unless its `negate` flag is given, as usage's own parsers read it.
 /// A switch with a `negate` flag and no default is on when given and not negated.
-fn param_value(param: &Param) -> Result<Expr, SyntaxError> {
+pub fn param_value(param: &Param) -> Result<Expr, SyntaxError> {
     let var = Expr::Var(Ident::new(&param.var)?);
     if param.kind != ParamKind::Switch {
         return Ok(var);

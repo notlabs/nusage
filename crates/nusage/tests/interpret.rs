@@ -474,6 +474,8 @@ $usage.args.item
 
     let bad = nus(&dir, "choices.nu", &["novel", "--target", "nope"], None).unwrap();
     assert_eq!(bad.status.code(), Some(2), "{bad:?}");
+    let err = nusage::generate_with(&dir.join("choices.nu"), None, &[], None).unwrap_err();
+    assert!(err.to_string().contains("dynamic choices"), "{err}");
 
     // `nus parse` stays offline and parses the argv without executing `choices run=`.
     let parsed = Command::new(env!("CARGO_BIN_EXE_nus"))
@@ -923,6 +925,405 @@ export def list [usage] { $usage.cmd.0 }
     std::fs::write(&child, "export def main [u] { $u.args.missing }\n").unwrap();
     let err = nusage::check_script(&child, &[]).unwrap_err();
     assert!(err.to_string().contains("$usage.args.missing"), "{err}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+const BINDING: &str = r#"#!/usr/bin/env nus
+#USAGE subcommand_required #true
+#USAGE cmd "show" {
+#USAGE     arg (int)"<id>"
+#USAGE     flag "--id <alternate>"
+#USAGE     flag "--env <env>" required=#true { choices "dev" "prod" }
+#USAGE     flag "--Foo-Bar <value>" { choices "known" strict=#false }
+#USAGE     flag "--format <fmt>" default="plain" env="NUSAGE_TEST_SHOW_FORMAT"
+#USAGE }
+"#;
+
+fn strict_plan(dir: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nus"));
+    command.current_dir(dir).args(["plan", "--strict"]);
+    command
+}
+
+#[test]
+fn usage_keys_and_values_agree_across_public_calls_and_strict_plans() {
+    let items = format!("{BINDING}export def show [usage] {{ $usage | to nuon }}\n");
+    let call = "show 41 --id other --env_ dev --Foo-Bar custom";
+    let caller = format!("#!/usr/bin/env nus\n./items.nu {call}\n");
+    let dir = scripts(&[("items.nu", &items), ("caller.nu", &caller)]);
+    let argv = [
+        "show",
+        "41",
+        "--id",
+        "other",
+        "--env",
+        "dev",
+        "--Foo-Bar",
+        "custom",
+    ];
+    let Some(live) = nus(&dir, "items.nu", &argv, None) else {
+        return;
+    };
+    let mut expected = serde_json::json!({
+        "cmd": ["show"], "args": {"id": 41},
+        "flags": {"id": "other", "env": "dev", "foo_bar": "custom"}
+    });
+    let sparse = expected.to_string();
+    expected["flags"]["format"] = "plain".into();
+    let parse = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(&dir)
+        .args(["parse", "items.nu", "--"])
+        .args(argv)
+        .output()
+        .unwrap();
+    generate_example(&dir, "items.nu");
+    let generated = format!("use example.nu; example {call}");
+    for (entry, output) in [
+        ("parse", parse),
+        ("live", live),
+        ("nested", nus(&dir, "caller.nu", &[], None).unwrap()),
+        ("generated", generated_module(&dir, &[], &generated)),
+    ] {
+        assert!(output.status.success(), "{entry}: {output:?}");
+        let value = nuon::from_nuon(&stdout(&output), None).unwrap();
+        assert_eq!(
+            nusage_plugin::value::to_json(&value).unwrap(),
+            expected,
+            "{entry}"
+        );
+    }
+
+    for output in [
+        strict_plan(&dir)
+            .args(["items.nu", "--"])
+            .args(argv)
+            .output()
+            .unwrap(),
+        strict_plan(&dir)
+            .args(["--args-json", &sparse, "items.nu"])
+            .env("NUSAGE_TEST_SHOW_FORMAT", "ambient")
+            .output()
+            .unwrap(),
+    ] {
+        assert!(output.status.success(), "{output:?}");
+        let report: nusage_nu::plan::PlanReport = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(&report.call.bound_arguments, expected.as_object().unwrap());
+    }
+    let from_env = generated_module(
+        &dir,
+        &[("NUSAGE_TEST_SHOW_FORMAT", "ambient".into())],
+        &format!("{generated} | from nuon | get flags.format"),
+    );
+    assert_eq!(stdout(&from_env), "ambient", "{from_env:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn invalid_usage_is_rejected_before_handlers_run() {
+    let items = format!("{BINDING}export def show [usage] {{ 'ran' | save mark.txt }}\n");
+    let dir = scripts(&[("items.nu", &items), ("caller.nu", "")]);
+    let mark = dir.join("mark.txt");
+    let Some(valid) = nus(&dir, "items.nu", &["show", "41", "--env", "dev"], None) else {
+        return;
+    };
+    assert!(valid.status.success(), "{valid:?}");
+    std::fs::remove_file(&mark).unwrap();
+    generate_example(&dir, "items.nu");
+    for (argv, call) in [
+        (&["show", "41"][..], "show 41"),
+        (&["show", "true", "--env", "dev"], "show true --env_ dev"),
+        (
+            &["show", "41", "--env", "invalid"],
+            "show 41 --env_ invalid",
+        ),
+    ] {
+        std::fs::write(
+            dir.join("caller.nu"),
+            format!("#!/usr/bin/env nus\n./items.nu {call}\n"),
+        )
+        .unwrap();
+        for output in [
+            nus(&dir, "items.nu", argv, None).unwrap(),
+            generated_module(&dir, &[], &format!("use example.nu; example {call}")),
+            nus(&dir, "caller.nu", &[], None).unwrap(),
+            strict_plan(&dir)
+                .args(["items.nu", "--"])
+                .args(argv)
+                .output()
+                .unwrap(),
+        ] {
+            assert!(!output.status.success(), "{call}: {output:?}");
+            assert!(!mark.exists(), "{call}: {output:?}");
+        }
+    }
+    for bound in [
+        r#"{"cmd":["show"],"args":{"id":41},"flags":{}}"#,
+        r#"{"cmd":["show"],"args":{"id":41},"flags":{"env":"invalid"}}"#,
+        r#"{"cmd":["show"],"args":{"id":"41"},"flags":{"env":"dev"}}"#,
+        r#"{"cmd":["show"],"args":{"id":41},"flags":{"env":"dev","id":42}}"#,
+        r#"{"cmd":["show"],"args":{"id":41},"flags":{"env":"dev","env_":"prod"}}"#,
+        r#"{"cmd":["show"],"args":[41],"flags":{"env":"dev"}}"#,
+        r#"{"cmd":["show"],"args":{"id":41},"flags":{"env":null}}"#,
+    ] {
+        let output = strict_plan(&dir)
+            .args(["--args-json", bound, "items.nu"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{bound}: {output:?}");
+    }
+    // Calling the exported Nu definition directly supplies its record as-is.
+    let native = generated_module(&dir, &[], "use items.nu; items show {}");
+    assert!(native.status.success(), "{native:?}");
+    assert!(mark.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Run the same simple words through Usage itself and each public entry point.
+/// The test script records entry and returns the entire binding as NUON.
+fn check_pack_call(
+    dir: &Path,
+    argv: &[&str],
+    vars: &[(&str, String)],
+    expected: Option<&serde_json::Value>,
+) {
+    let spec = nusage_spec::assemble(&dir.join("pack.nu")).unwrap().spec;
+    let mut input = vec![spec.bin.clone()];
+    input.extend(argv.iter().map(|word| word.to_string()));
+    let parsed = usage::parse::Parser::new(&spec)
+        .with_env(
+            vars.iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+        )
+        .parse(&input);
+    assert_eq!(
+        parsed.is_ok(),
+        expected.is_some(),
+        "Usage: {input:?} {vars:?}"
+    );
+    let Some(live) = nus_with(dir, "pack.nu", argv, None, vars) else {
+        return;
+    };
+    let words = argv.join(" ");
+    std::fs::write(
+        dir.join("caller.nu"),
+        format!("#!/usr/bin/env nus\n./pack.nu {words}\n"),
+    )
+    .unwrap();
+    let parse = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .args(["parse", "pack.nu", "--"])
+        .args(argv)
+        .envs(vars.iter().cloned())
+        .output()
+        .unwrap();
+    let generated = generated_module(dir, vars, &format!("use example.nu; example {words}"));
+    let nested = nus_with(dir, "caller.nu", &[], None, vars).unwrap();
+    for (entry, output) in [
+        ("parse", parse),
+        ("live", live),
+        ("generated", generated),
+        ("nested", nested),
+    ] {
+        assert_eq!(
+            output.status.success(),
+            parsed.is_ok(),
+            "{entry}: {input:?} {vars:?} {output:?}"
+        );
+        if let Some(record) = expected {
+            let value = nuon::from_nuon(&stdout(&output), None).unwrap();
+            assert_eq!(
+                &nusage_plugin::value::to_json(&value).unwrap(),
+                record,
+                "{entry}: {input:?}"
+            );
+        }
+    }
+    let plan = strict_plan(dir)
+        .args(["pack.nu", "--"])
+        .args(argv)
+        .envs(vars.iter().cloned())
+        .output()
+        .unwrap();
+    assert_eq!(
+        plan.status.success(),
+        parsed.is_ok(),
+        "plan: {input:?} {vars:?} {plan:?}"
+    );
+    if let Some(record) = expected {
+        let report: nusage_nu::plan::PlanReport = serde_json::from_slice(&plan.stdout).unwrap();
+        assert_eq!(&report.call.bound_arguments, record.as_object().unwrap());
+        std::fs::remove_file(dir.join("mark.txt")).unwrap();
+    } else {
+        assert!(!dir.join("mark.txt").exists(), "{input:?} {vars:?}");
+    }
+}
+
+fn replay_pack(dir: &Path, record: &serde_json::Value) -> Output {
+    strict_plan(dir)
+        .args(["--args-json", &record.to_string(), "pack.nu"])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn groups_distinguish_supplied_values_from_defaults_before_binding() {
+    let dir = scripts(&[
+        (
+            "pack.nu",
+            r#"#!/usr/bin/env nus
+#USAGE flag "--format <format>" default="tar" env="NUSAGE_GROUP_FORMAT"
+#USAGE flag "--zip"
+#USAGE group "source" "--format" "--zip" required=#true
+'ran' | save --force mark.txt
+$usage | to nuon
+"#,
+        ),
+        ("caller.nu", ""),
+    ]);
+    generate_example(&dir, "pack.nu");
+    let mut record =
+        serde_json::json!({"cmd": [], "args": {}, "flags": {"format": "tar", "zip": false}});
+    check_pack_call(&dir, &[], &[], Some(&record));
+    record["flags"]["zip"] = true.into();
+    check_pack_call(&dir, &["--zip"], &[], Some(&record));
+    check_pack_call(&dir, &["--format", "tar", "--zip"], &[], None);
+    check_pack_call(
+        &dir,
+        &["--zip"],
+        &[("NUSAGE_GROUP_FORMAT", "tar".into())],
+        None,
+    );
+    // The effective record for --zip cannot say who supplied "tar".
+    let replay = replay_pack(&dir, &record);
+    assert!(replay.status.success(), "{replay:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn variadic_choices_match_usage_for_argv_and_bound_records() {
+    let fixture = include_str!("../fixtures/variadic-choices/script.nu");
+    let script = format!(
+        "{}'ran' | save --force mark.txt\n$usage | to nuon\n",
+        fixture.trim_end().strip_suffix("$usage").unwrap()
+    );
+    let dir = scripts(&[("pack.nu", &script), ("caller.nu", "")]);
+    generate_example(&dir, "pack.nu");
+    for format in ["zip", "bad"] {
+        let record = serde_json::json!({
+            "cmd": [], "args": {"file": ["a"]},
+            "flags": {"tag": [], "verbose": 0, "format": format}
+        });
+        let valid = format == "zip";
+        check_pack_call(
+            &dir,
+            &["a", "--format", format],
+            &[],
+            valid.then_some(&record),
+        );
+        let replay = replay_pack(&dir, &record);
+        assert_eq!(replay.status.success(), valid, "{replay:?}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn choices_preserve_aliases_and_check_raw_and_typed_values_at_their_boundaries() {
+    let dir = scripts(&[(
+        "pack.nu",
+        r#"#!/usr/bin/env nus
+#USAGE flag "--id" env="NUSAGE_PACK_ID" { arg (int)"<id>"; choices "01" "02" }
+#USAGE flag "--tag <tag>" var=#true required=#true var_max=2 {
+#USAGE     choices ignore_case=#true { choice "always" { alias "yes" hide=#true } }
+#USAGE }
+$usage | to nuon
+"#,
+    )]);
+    generate_example(&dir, "pack.nu");
+    let vars = [("NUSAGE_PACK_ID", "01".to_string())];
+    let Some(live) = nus_with(&dir, "pack.nu", &["--tag", "YES"], None, &vars) else {
+        return;
+    };
+    assert!(live.status.success(), "{live:?}");
+    let expected =
+        nusage_plugin::value::to_json(&nuon::from_nuon(&stdout(&live), None).unwrap()).unwrap();
+    assert_eq!(
+        expected["flags"],
+        serde_json::json!({"id": 1, "tag": ["YES"]})
+    );
+    let replay = replay_pack(&dir, &expected);
+    assert!(replay.status.success(), "{replay:?}");
+    let run = |args: &str, vars: &[(&str, String)]| {
+        generated_module(&dir, vars, &format!("use example.nu; example {args}"))
+    };
+    for output in [run("--tag [YES]", &vars), run("--tag [YES] --id 1", &[])] {
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(stdout(&output), stdout(&live));
+    }
+    let invalid = [("NUSAGE_PACK_ID", "1".into())];
+    assert!(!run("--tag [YES]", &invalid).status.success());
+    assert!(run("--tag [YES] --id 1", &invalid).status.success());
+    for args in ["", "--tag []", "--tag [YES no]", "--tag [YES YES YES]"] {
+        assert!(!run(args, &[]).status.success(), "{args}");
+    }
+    for tag in [
+        serde_json::json!([]),
+        serde_json::json!(["YES", "no"]),
+        serde_json::json!(["YES", "YES", "YES"]),
+    ] {
+        let mut bad = expected.clone();
+        bad["flags"]["tag"] = tag;
+        assert!(!replay_pack(&dir, &bad).status.success(), "{bad}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn generated_commands_report_rules_that_need_the_original_invocation() {
+    let dir = scripts(&[(
+        "pack.nu",
+        r#"#!/usr/bin/env nus
+#USAGE flag "--json"
+#USAGE flag "--style <style>" { default_if "--json" "pretty" }
+$usage
+"#,
+    )]);
+    let err = nusage::generate_with(&dir.join("pack.nu"), None, &[], None).unwrap_err();
+    assert!(err.to_string().contains("Usage CLI"), "{err}");
+    let mut record = serde_json::json!({"flags": {"json": true}});
+    let missing = replay_pack(&dir, &record);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("conditional default"));
+    record["flags"]["style"] = "pretty".into();
+    let complete = replay_pack(&dir, &record);
+    assert!(complete.status.success(), "{complete:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn supplied_false_satisfies_a_required_count() {
+    let dir = scripts(&[
+        (
+            "pack.nu",
+            r#"#!/usr/bin/env nus
+#USAGE flag "--verbose" count=#true required=#true env="NUSAGE_PACK_VERBOSE"
+'ran' | save --force mark.txt
+$usage | to nuon
+"#,
+        ),
+        ("caller.nu", ""),
+    ]);
+    generate_example(&dir, "pack.nu");
+    let record = serde_json::json!({"cmd": [], "args": {}, "flags": {"verbose": 0}});
+    check_pack_call(&dir, &[], &[], None);
+    check_pack_call(
+        &dir,
+        &[],
+        &[("NUSAGE_PACK_VERBOSE", "false".into())],
+        Some(&record),
+    );
+    let replay = replay_pack(&dir, &record);
+    assert!(replay.status.success(), "{replay:?}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

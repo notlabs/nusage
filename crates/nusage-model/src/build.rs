@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock};
 
 use nu_protocol::engine::{EngineState, StateWorkingSet};
-use nu_protocol::{Span, Type};
+use nu_protocol::{CompareTypes, Span, Type};
 use nusage_spec::{
     Assembled, CommandPath, Diagnostic, ErrorChannel, ErrorMatcher, ErrorSpec, Header, HeaderNode,
     InputSpec, Source, SpecContext,
@@ -360,6 +360,26 @@ impl Context<'_> {
         let outputs = usage::effective_outputs_ref(&self.assembled.spec, cmds.iter().copied());
         let (output, structured, flags) = match &execution {
             Execution::Script(_) | Execution::Handler { .. } => {
+                check_usage_keys(
+                    here,
+                    "args",
+                    &positionals,
+                    usage
+                        .ancestors
+                        .iter()
+                        .flat_map(|a| &a.args)
+                        .map(|arg| &arg.name),
+                )?;
+                check_usage_keys(
+                    here,
+                    "flags",
+                    &flags,
+                    usage
+                        .hidden_flags
+                        .iter()
+                        .chain(usage.ancestors.iter().flat_map(|a| &a.flags))
+                        .map(|flag| &flag.name),
+                )?;
                 let select = usage::effective_select_ref(&self.assembled.spec, &cmds);
                 let (output, structured) = script_output(&outputs, select.as_deref(), &chain)
                     .map_err(|message| Diagnostic::new(&header.path, message))?;
@@ -548,7 +568,18 @@ impl Context<'_> {
         } else {
             ParamKind::Optional
         };
+        let script = matches!(self.assembled.source, Source::Scripts { .. });
         let default = match kind {
+            // Usage only fills positional defaults outside clause instances.
+            _ if script && clause => None,
+            ParamKind::Rest if script && !arg.default.is_empty() => Some(list_default(
+                &arg.default,
+                arg.delimiter,
+                &ty,
+                !task_types.is_empty(),
+                level.header,
+                node,
+            )?),
             ParamKind::Rest => None,
             _ => arg
                 .default
@@ -808,21 +839,39 @@ impl Context<'_> {
         let node = flag_node(level.header, flag);
         let long = flag.long.first().cloned();
         let short = flag.short.first().copied();
+        let script = matches!(self.assembled.source, Source::Scripts { .. });
+        // Usage parses a valueless flag's fallback as a boolean, including for counts.
+        let switch = flag
+            .default
+            .first()
+            .map(|s| Param::TRUE_FALLBACKS.contains(&s.as_str()));
         let (kind, ty, task_types, default, completer) = match (&flag.arg, flag.count, flag.var) {
-            (None, true, _) => (
-                ParamKind::Count,
-                NuType("int".into()),
-                Vec::new(),
-                Some(Value::int(0, Span::unknown())),
-                None,
-            ),
+            (None, true, _) => {
+                let count = if !script {
+                    0
+                } else if flag.var {
+                    flag.default.len() as i64
+                } else {
+                    i64::from(switch.unwrap_or_default())
+                };
+                (
+                    ParamKind::Count,
+                    NuType("int".into()),
+                    Vec::new(),
+                    Some(Value::int(count, Span::unknown())),
+                    None,
+                )
+            }
             (None, false, _) => {
                 let ty = NuType("bool".into());
-                let default = flag
-                    .default
-                    .first()
-                    .map(|text| typed_default(text, &ty, level.header, node))
-                    .transpose()?;
+                let default = if script {
+                    switch.map(|on| Value::bool(on, Span::unknown()))
+                } else {
+                    flag.default
+                        .first()
+                        .map(|text| typed_default(text, &ty, level.header, node))
+                        .transpose()?
+                };
                 (ParamKind::Switch, ty, Vec::new(), default, None)
             }
             (Some(arg), _, repeated) => {
@@ -836,6 +885,11 @@ impl Context<'_> {
                     self.spec_context,
                 )?;
                 let completer = found.map(|(completer, _)| completer);
+                let defaults = if script && flag.default.is_empty() {
+                    &arg.default
+                } else {
+                    &flag.default
+                };
                 // A flag given several times, or one taking several values, is a list.
                 if repeated || arg.var {
                     // Nu applies an inline choice to the whole list. The binary
@@ -844,23 +898,23 @@ impl Context<'_> {
                         (Source::Binary, Some(Completer::Inline(_))) => Some(Completer::Spec),
                         (_, other) => other,
                     };
-                    let defaults = flag
-                        .default
-                        .iter()
-                        .map(|text| {
-                            param_default(text, &ty, !task_types.is_empty(), level.header, node)
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
+                    let default = list_default(
+                        defaults,
+                        if script { arg.delimiter } else { None },
+                        &ty,
+                        !task_types.is_empty(),
+                        level.header,
+                        node,
+                    )?;
                     (
                         ParamKind::Repeated,
                         ty,
                         task_types,
-                        Some(Value::list(defaults, Span::unknown())),
+                        Some(default),
                         completer,
                     )
                 } else {
-                    let default = flag
-                        .default
+                    let default = defaults
                         .first()
                         .map(|text| {
                             param_default(text, &ty, !task_types.is_empty(), level.header, node)
@@ -959,6 +1013,34 @@ fn snake(name: &str) -> String {
         out.insert(0, '_');
     }
     out
+}
+
+/// The script record also contains hidden and parent values supplied on the way to a command.
+/// Distinct Usage names must stay distinct within each record, even when Nu variables differ.
+fn check_usage_keys<'a>(
+    level: Level<'_>,
+    field: &str,
+    params: &'a [Param],
+    extras: impl Iterator<Item = &'a String>,
+) -> Result<(), Diagnostic> {
+    let mut keys = BTreeMap::new();
+    // Usage resolves a shadowed ancestor by name. Two parameters in the selected
+    // command, however, would each attempt to create the very same record field.
+    let declared = params.iter().map(|p| (&p.usage_name, p.key.clone(), true));
+    for (name, key, declared) in declared.chain(extras.map(|name| (name, snake(name), false))) {
+        if let Some(other) = keys.insert(key.clone(), name)
+            && (declared || other != name)
+        {
+            return Err(Diagnostic::new(
+                &level.header.path,
+                format!(
+                    "`{}` binds both `{other}` and `{name}` to `$usage.{field}.{key}`",
+                    level.cmd.name
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The Nushell variable for a key: the key, unless Nushell reserves it, then with `_`.
@@ -1166,6 +1248,23 @@ fn param_default(
         return Ok(Value::string(text, Span::unknown()));
     }
     typed_default(text, ty, header, node)
+}
+
+/// Usage splits each fallback before converting or validating the individual values.
+fn list_default(
+    defaults: &[String],
+    delimiter: Option<char>,
+    ty: &NuType,
+    is_task_type: bool,
+    header: &Header,
+    node: Option<&HeaderNode>,
+) -> Result<Value, Diagnostic> {
+    let items = defaults
+        .iter()
+        .flat_map(|text| text.split(|c| Some(c) == delimiter))
+        .map(|text| param_default(text, ty, is_task_type, header, node))
+        .collect::<Result<_, _>>()?;
+    Ok(Value::list(items, Span::unknown()))
 }
 
 fn arg_node<'a>(header: &'a Header, arg: &SpecArg) -> Option<&'a HeaderNode> {
@@ -1880,20 +1979,39 @@ fn typed_default(
             None => diagnostic,
         }
     };
-    let value = value_from_text(text, ty).map_err(|err| at(format!("default {err}")))?;
+    let value = read_value(text, ty).map_err(|err| at(format!("default {err}")))?;
     let nu_type = nusage_nu::Type::new(ty.as_str()).map_err(|err| at(err.to_string()))?;
     nusage_nu::check_default(&nu_type, &value).map_err(|err| at(err.to_string()))?;
     Ok(value)
 }
 
-/// A value of the parameter's type from the text usage holds for it, a default or a word of argv: the text itself for a string type, else the text read as NUON.
-pub fn value_from_text(text: &str, ty: &NuType) -> Result<Value, String> {
+/// Read a word as a Nu literal, including the numeric widening of a float parameter.
+fn read_value(text: &str, ty: &NuType) -> Result<Value, String> {
     let span = Span::unknown();
     if matches!(ty.as_str(), "string" | "path" | "glob" | "directory") {
         return Ok(Value::string(text, span));
     }
-    nuon::from_nuon(text, Some(span))
-        .map_err(|err| format!("{text:?} does not read as a `{}`: {err}", ty.as_str()))
+    let value = nuon::from_nuon(text, Some(span))
+        .map_err(|err| format!("{text:?} does not read as a `{}`: {err}", ty.as_str()))?;
+    if ty.as_str() == "float"
+        && let Ok(number) = value.coerce_float()
+    {
+        return Ok(Value::float(number, span));
+    }
+    Ok(value)
+}
+
+/// Check the type of the parsed word as well as its NUON syntax.
+pub fn value_from_text(text: &str, ty: &NuType) -> Result<Value, String> {
+    let value = read_value(text, ty)?;
+    if matches!(ty.as_str(), "string" | "path" | "glob" | "directory") {
+        return Ok(value);
+    }
+    let expected = nu_type(ty)?;
+    if !value.is_assignable_to(&expected) {
+        return Err(format!("expected {expected}, got {}", value.get_type()));
+    }
+    Ok(value)
 }
 
 /// The type a signature reads from the annotation: nu-parser keeps its type parser private, so the annotation is parsed as the type of a parameter.
@@ -2003,6 +2121,71 @@ mod tests {
         assert_eq!(snake("a.b/c"), "a_b_c");
         assert_eq!(snake("1st"), "_1st");
         assert_eq!(snake("--x"), "x");
+    }
+
+    fn script_model(spec: &str) -> Result<CommandTree, Diagnostic> {
+        let mut assembled = nusage_spec::assemble_text("tool", spec)?;
+        assembled.source = Source::Scripts {
+            bodies: BTreeMap::from([(CommandPath::root(), "tool.nu".into())]),
+            modules: BTreeMap::new(),
+        };
+        model(&assembled)
+    }
+
+    #[test]
+    fn script_defaults_follow_usage_precedence_and_split_before_typing() {
+        let tree = script_model(
+            r#"
+bin "tool"
+arg (int)"[ids]..." default="1,2" delimiter=","
+flag "--size" { arg (int)"<n>" default="3" }
+flag "--limit" default="4" { arg (int)"<n>" default="5" }
+flag "--tags" var=#true delimiter="," { arg "<tag>" default="a,,b" }
+flag "--enabled" default="TRUE"
+flag "--verbose" count=#true default=#true
+"#,
+        )
+        .unwrap();
+        let cmd = &tree.commands[0];
+        assert_eq!(
+            cmd.positionals[0].default,
+            Some(Value::test_list(vec![
+                Value::test_int(1),
+                Value::test_int(2)
+            ]))
+        );
+        assert_eq!(cmd.flags[0].default, Some(Value::test_int(3)));
+        assert_eq!(cmd.flags[1].default, Some(Value::test_int(4)));
+        assert_eq!(
+            cmd.flags[2].default,
+            Some(Value::test_list(vec![
+                Value::test_string("a"),
+                Value::test_string(""),
+                Value::test_string("b"),
+            ]))
+        );
+        assert_eq!(cmd.flags[3].default, Some(Value::test_bool(true)));
+        assert_eq!(cmd.flags[4].default, Some(Value::test_int(1)));
+    }
+
+    #[test]
+    fn script_keys_must_be_unique_within_each_record() {
+        for (spec, field) in [
+            (r#"arg "<user-id>"; arg "<user_id>""#, "args"),
+            (r#"arg "<user-id>"; arg "<user-id>""#, "args"),
+            (r#"flag "--user-id"; flag "--user_id""#, "flags"),
+            (r#"flag "--user-id"; flag "--user_id" hide=#true"#, "flags"),
+        ] {
+            let err = script_model(spec).unwrap_err();
+            assert!(
+                err.message.contains(&format!("$usage.{field}.user_id")),
+                "{err:?}"
+            );
+        }
+        let tree = script_model(r#"arg "<user-id>"; flag "--user_id""#).unwrap();
+        let cmd = &tree.commands[0];
+        assert_eq!(cmd.positionals[0].key, cmd.flags[0].key);
+        assert_ne!(cmd.positionals[0].var, cmd.flags[0].var);
     }
 
     #[test]

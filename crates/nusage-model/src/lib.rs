@@ -4,6 +4,7 @@
 //! The result is plain data a target turns into a module; it names no Nushell syntax and performs no I/O.
 //! It serializes, so a tool can show what a target is handed: `nus model` prints it.
 
+mod binding;
 mod build;
 mod dispatch;
 pub use dispatch::usage_type;

@@ -410,7 +410,8 @@ pub struct Plan {
     /// Host-provided capability name (discharges matching `nusage-require` without erasing `nusage-effect`)
     #[usage(long)]
     capability: Vec<String>,
-    /// Explicit JSON object of argument bindings (overrides CLI arg parsing)
+    /// Validate saved script bindings (`cmd`, `args`, `flags`) or bind ordinary Nu parameters.
+    /// Omitted script fields use declared defaults without consulting the environment.
     #[usage(long)]
     args_json: Option<String>,
     /// Explicit JSON value supplied on pipeline input (`$in`); omitted means absent input, whereas `null` is a present finite `null` value

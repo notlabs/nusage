@@ -9,7 +9,7 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
 
-use nu_protocol::{Record, Span, Value};
+use nu_protocol::{Span, Value};
 use nusage_model::{
     Command, Encoder, Framing, Param, ParamKind, Structured, StructuredInput, TaskType,
     value_from_text,
@@ -263,9 +263,8 @@ fn emit_task_resolution(code: &mut String, section: &str, param: &Param) {
     if param.task_types.is_empty() {
         return;
     }
-    let field = &param.var;
-    let is_list = matches!(param.kind, ParamKind::Rest | ParamKind::Repeated);
-    if is_list {
+    let field = &param.key;
+    if param.is_list() {
         let parsed = resolve_task_value_block(&param.task_types, "$__item");
         code.push_str(&format!(
             "let usage = ($usage | upsert {section}.{field} ($usage.{section}.{field} | each {{|__item| {parsed} }}))\n"
@@ -591,14 +590,12 @@ fn stdin_is_stream() -> bool {
 
 /// The `$usage` record: `{cmd, args, flags}`, as the shim builds it.
 fn usage_record(command: &nusage_model::Command, parsed: &ParseOutput) -> Result<Value, String> {
-    let span = Span::unknown();
     // A clause's instances are flattened: a repeated positional collects every instance's
     // values, any other parameter takes the first instance's.
     let clause = command.clause.as_deref().unwrap_or_default();
     let instances = parsed.clauses.get(clause).into_iter().flatten();
     let instance_flags = parsed.clause_flags.get(clause).into_iter().flatten();
-    let mut args = Record::new();
-    for param in &command.positionals {
+    let arg = |param: &Param| {
         let found = if param.clause {
             let mut found: Vec<&ParseValue> = instances
                 .clone()
@@ -618,11 +615,7 @@ fn usage_record(command: &nusage_model::Command, parsed: &ParseOutput) -> Result
                         _ => Vec::new(),
                     })
                     .collect();
-                args.push(
-                    param.var.clone(),
-                    positional_value(param, Some(&ParseValue::MultiString(items)))?,
-                );
-                continue;
+                return positional_value(param, Some(&ParseValue::MultiString(items)));
             }
             found.drain(..).next()
         } else {
@@ -632,10 +625,9 @@ fn usage_record(command: &nusage_model::Command, parsed: &ParseOutput) -> Result
                 .find(|(arg, _)| arg.name == param.usage_name)
                 .map(|(_, value)| value)
         };
-        args.push(param.var.clone(), positional_value(param, found)?);
-    }
-    let mut flags = Record::new();
-    for param in &command.flags {
+        positional_value(param, found)
+    };
+    let flag = |param: &Param| {
         let found = if param.clause {
             instance_flags.clone().find_map(|instance| {
                 instance
@@ -650,53 +642,26 @@ fn usage_record(command: &nusage_model::Command, parsed: &ParseOutput) -> Result
                 .find(|(flag, _)| flag.name == param.usage_name)
                 .map(|(_, value)| value)
         };
-        flags.push(param.var.clone(), flag_value(param, found)?);
-    }
+        flag_value(param, found)
+    };
+    let mut record = crate::binding::Usage::bind(command, arg, flag)?;
     // Whatever else the call bound on the way to the command, as usage reports it: an
     // ancestor's own flag before a default subcommand's word, a sigil argument. A declared
     // parameter is typed and defaulted above; these are as bound.
     for (arg, value) in &parsed.args {
-        let name = nusage_model::identifier(&arg.name).var;
-        if !args.contains(&name) {
-            args.push(name, as_bound(value));
+        let name = nusage_model::identifier(&arg.name).key;
+        if !record.args.iter().any(|(key, _)| *key == name) {
+            record.args.push((name, as_bound(value)));
         }
     }
     for (flag, value) in &parsed.flags {
-        let name = nusage_model::identifier(&flag.name).var;
-        if !flags.contains(&name) {
-            flags.push(name, as_bound(value));
+        let name = nusage_model::identifier(&flag.name).key;
+        if !record.flags.iter().any(|(key, _)| *key == name) {
+            record.flags.push((name, as_bound(value)));
         }
     }
-    let mut record = Record::new();
-    record.push(
-        "cmd",
-        Value::list(
-            command
-                .path
-                .words()
-                .iter()
-                .map(|word| Value::string(word, span))
-                .collect(),
-            span,
-        ),
-    );
-    record.push("args", Value::record(args, span));
-    record.push("flags", Value::record(flags, span));
-    // The words after an `external_subcommand`, when the command declares one and the call
-    // reached it.
-    if let Some(external) = &parsed.external {
-        record.push(
-            "external",
-            Value::list(
-                external
-                    .iter()
-                    .map(|word| Value::string(word, span))
-                    .collect(),
-                span,
-            ),
-        );
-    }
-    Ok(Value::record(record, span))
+    record.external.clone_from(&parsed.external);
+    Ok(record.value())
 }
 
 fn positional_value(param: &Param, found: Option<&ParseValue>) -> Result<Value, String> {

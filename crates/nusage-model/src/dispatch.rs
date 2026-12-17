@@ -6,7 +6,7 @@ use nu_protocol::{CompareTypes, Type};
 use nusage_nu::Handler;
 use nusage_spec::{Assembled, Diagnostic, Source, command_at};
 
-use crate::{Command, Execution, NuType, Param, ParamKind, nu_type};
+use crate::{Command, Execution, NuType, Param, nu_type};
 
 pub(super) fn resolve(assembled: &Assembled, commands: &mut [Command]) -> Result<(), Diagnostic> {
     let Source::Scripts { bodies, modules } = &assembled.source else {
@@ -137,7 +137,7 @@ pub fn usage_type(command: &Command) -> String {
     let fields = |params: &[Param]| {
         params
             .iter()
-            .map(|param| format!("{}: {}", param.key, param_type(param)))
+            .map(|param| format!("{}: {}", param.key, param.bound_type()))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -146,22 +146,4 @@ pub fn usage_type(command: &Command) -> String {
         fields(&command.positionals),
         fields(&command.flags)
     )
-}
-
-fn param_type(param: &Param) -> String {
-    let ty = param.ty.as_str();
-    let or_null = || {
-        if param.default.is_some() {
-            ty.to_string()
-        } else {
-            format!("oneof<{ty}, nothing>")
-        }
-    };
-    match param.kind {
-        ParamKind::Required => ty.to_string(),
-        ParamKind::Optional | ParamKind::Valued => or_null(),
-        ParamKind::Rest | ParamKind::Repeated => format!("list<{ty}>"),
-        ParamKind::Switch => "bool".to_string(),
-        ParamKind::Count => "int".to_string(),
-    }
 }
