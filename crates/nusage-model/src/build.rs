@@ -1930,6 +1930,17 @@ fn conversions_for(ty: &NuType) -> Result<Vec<Conversion>, String> {
     Ok(out)
 }
 
+/// The conversion shared by annotated command outputs and saved Nu bindings.
+pub fn nu_conversion(ty: &Type) -> Option<&'static str> {
+    match ty {
+        Type::Date => Some("datetime"),
+        Type::Duration => Some("duration"),
+        Type::Filesize => Some("filesize"),
+        Type::Binary => Some("binary"),
+        _ => None,
+    }
+}
+
 /// `tables` is where the path so far crosses a table below the top, by prefix length.
 fn collect_conversions(
     ty: &Type,
@@ -1938,14 +1949,7 @@ fn collect_conversions(
     out: &mut Vec<Conversion>,
     declared: &NuType,
 ) -> Result<(), String> {
-    let converted = match ty {
-        Type::Date => Some("datetime"),
-        Type::Duration => Some("duration"),
-        Type::Filesize => Some("filesize"),
-        Type::Binary => Some("binary"),
-        _ => None,
-    };
-    if let Some(into) = converted {
+    if let Some(into) = nu_conversion(ty) {
         out.push(Conversion {
             path,
             ty: into.to_string(),
@@ -1981,7 +1985,7 @@ fn collect_conversions(
 
 fn needs_conversion(ty: &Type) -> bool {
     match ty {
-        Type::Date | Type::Duration | Type::Filesize | Type::Binary => true,
+        _ if nu_conversion(ty).is_some() => true,
         Type::Record(columns) | Type::Table(columns) => {
             columns.iter().any(|(_, ty)| needs_conversion(ty))
         }

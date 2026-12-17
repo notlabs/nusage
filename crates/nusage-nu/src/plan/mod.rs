@@ -1270,34 +1270,12 @@ fn find_unprovable_nu_type(ty: &nu_protocol::Type) -> Option<String> {
     }
 }
 
-fn jval_to_nu_value(val: &serde_json::Value) -> nu_protocol::Value {
-    let span = nu_protocol::Span::unknown();
-    match val {
-        serde_json::Value::Null => nu_protocol::Value::nothing(span),
-        serde_json::Value::Bool(b) => nu_protocol::Value::bool(*b, span),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                nu_protocol::Value::int(i, span)
-            } else if let Some(u) = n.as_u64() {
-                i64::try_from(u)
-                    .map(|i| nu_protocol::Value::int(i, span))
-                    .unwrap_or_else(|_| nu_protocol::Value::float(u as f64, span))
-            } else {
-                nu_protocol::Value::float(n.as_f64().unwrap_or(0.0), span)
-            }
-        }
-        serde_json::Value::String(s) => nu_protocol::Value::string(s.clone(), span),
-        serde_json::Value::Array(arr) => {
-            nu_protocol::Value::list(arr.iter().map(jval_to_nu_value).collect(), span)
-        }
-        serde_json::Value::Object(obj) => {
-            let mut rec = nu_protocol::Record::new();
-            for (k, v) in obj {
-                rec.push(k.clone(), jval_to_nu_value(v));
-            }
-            nu_protocol::Value::record(rec, span)
-        }
-    }
+fn jval_to_nu_value(val: &serde_json::Value) -> Value {
+    use nu_protocol::IntoValue;
+    use serde::Deserialize;
+    nu_json::Value::deserialize(val)
+        .expect("every JSON value has a Nu JSON representation")
+        .into_value(Span::unknown())
 }
 
 fn declared_input_type_str(inp: &nusage_spec::InputSpec) -> Option<String> {

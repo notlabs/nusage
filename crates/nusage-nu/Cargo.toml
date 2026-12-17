@@ -9,6 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+nu-json.workspace = true
 nuon.workspace = true
 nu-protocol.workspace = true
 genco.workspace = true

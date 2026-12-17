@@ -14,6 +14,8 @@ default = []
 test = ["dep:nu-plugin-test-support"]
 
 [dependencies]
+nu-json.workspace = true
+data-encoding = "2"
 nu-plugin.workspace = true
 nu-protocol.workspace = true
 nusage-spec.workspace = true

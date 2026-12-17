@@ -4038,6 +4038,7 @@ dependencies = [
  "genco",
  "nu-cmd-lang",
  "nu-command",
+ "nu-json",
  "nu-parser",
  "nu-protocol",
  "nu-utils",
@@ -4052,6 +4053,8 @@ dependencies = [
 name = "nusage-plugin"
 version = "0.1.1"
 dependencies = [
+ "data-encoding",
+ "nu-json",
  "nu-plugin",
  "nu-plugin-test-support",
  "nu-protocol",

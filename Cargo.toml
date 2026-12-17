@@ -34,6 +34,7 @@ indexmap = "2"
 # and `nu-engine` only compiles when `nu-protocol` agrees, so the direct dependencies leave
 # `os` off too; `nu-command` turns it on everywhere for the tests that need it.
 nuon = "0.117.0"
+nu-json = "0.117.0"
 nu-protocol = { version = "0.117.0", default-features = false }
 nu-parser = "0.117.0"
 nu-cmd-lang = "0.117.0"
