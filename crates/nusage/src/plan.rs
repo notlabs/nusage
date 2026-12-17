@@ -661,20 +661,8 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
 
     let explicit_spec_ctx = if has_explicit_context {
         let mut spec_ctx = context.spec_context();
-        if let Some(ref script) = script_opt
-            && let Some((tpl_name, _)) = nusage_spec::script_mise_extends(&source)
-            && !spec_ctx.templates.contains_key(&tpl_name)
-            && let Some(ref task) = context.task
-            && let Some(ref usage_spec_json) = task.usage_spec
-            && let Ok(tpl) = crate::mise_host::template_from_usage_spec_json(
-                script,
-                &source,
-                usage_spec_json,
-                &task.name,
-                None,
-            )
-        {
-            spec_ctx.templates.insert(tpl_name, tpl);
+        if let (Some(script), Some(task)) = (&script_opt, &context.task) {
+            crate::task::supply_template(&mut spec_ctx, task, script, &source);
         }
         Some(spec_ctx)
     } else {

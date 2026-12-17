@@ -157,6 +157,40 @@ impl Dependency {
 }
 
 impl Assembled {
+    /// Host metadata has already been parsed by Usage. Supply declaration sites for
+    /// the model without serializing to KDL or reading includes a second time.
+    pub fn from_resolved_spec(path: &Path, spec: usage::Spec) -> Self {
+        let root = CommandPath::root();
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            root.clone(),
+            Header {
+                path: path.to_owned(),
+                declaration_span: None,
+                alias_spans: Vec::new(),
+                nodes: Vec::new(),
+                extra_nodes: Vec::new(),
+                about: spec.about.clone(),
+                about_long: spec.about_long.clone(),
+            },
+        );
+        fill_headers(&spec.cmd, &root, path, &mut headers);
+        Self {
+            spec,
+            source: Source::Binary,
+            headers,
+            unresolved: Vec::new(),
+            providers: Vec::new(),
+            output_args: OutputArgs::new(),
+            effects: CommandEffects::new(),
+            requirements: CommandRequirements::new(),
+            inputs: CommandInputs::new(),
+            errors: CommandErrors::new(),
+            http: None,
+            protocol: None,
+        }
+    }
+
     /// Usage can still select the parent with `--` when a default is set.
     /// An external subcommand also executes in the parent.
     pub fn is_group(&self, path: &CommandPath) -> bool {

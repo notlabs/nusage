@@ -51,6 +51,28 @@ pub fn model_with_handlers(
     texts: &nusage_spec::Texts,
     handlers: &mut Vec<crate::HandlerView>,
 ) -> Result<CommandTree, Diagnostic> {
+    build(assembled, spec_context, texts, handlers, false)
+}
+
+/// A task exposes the public Usage signature. The caller can still select an
+/// output explicitly even when a typed reader can choose one automatically.
+pub fn task_model(assembled: &Assembled, context: &SpecContext) -> Result<CommandTree, Diagnostic> {
+    build(
+        assembled,
+        Some(context),
+        &nusage_spec::Texts::new(),
+        &mut Vec::new(),
+        true,
+    )
+}
+
+fn build(
+    assembled: &Assembled,
+    spec_context: Option<&SpecContext>,
+    texts: &nusage_spec::Texts,
+    handlers: &mut Vec<crate::HandlerView>,
+    public_task: bool,
+) -> Result<CommandTree, Diagnostic> {
     let providers: BTreeSet<&CommandPath> =
         assembled.providers.iter().map(|p| &p.provider).collect();
     let completers = assembled
@@ -59,6 +81,7 @@ pub fn model_with_handlers(
         .map(|p| (p.key(), &p.provider))
         .collect();
     let ctx = Context {
+        public_task,
         assembled,
         providers,
         completers,
@@ -109,6 +132,7 @@ pub fn model_with_handlers(
 }
 
 struct Context<'a> {
+    public_task: bool,
     assembled: &'a Assembled,
     providers: BTreeSet<&'a CommandPath>,
     completers: BTreeMap<(&'a CommandPath, ProviderKind, &'a str), &'a CommandPath>,
@@ -129,6 +153,8 @@ type Found = Option<(Completer, Option<String>)>;
 impl From<&SpecCommand> for CommandUsage {
     fn from(cmd: &SpecCommand) -> Self {
         Self {
+            outputs: Vec::new(),
+            select: None,
             hidden: cmd.hide,
             groups: cmd.groups.clone(),
             hidden_flags: Vec::new(),
@@ -423,7 +449,10 @@ impl Context<'_> {
                     .collect();
                 let flags = flags
                     .into_iter()
-                    .filter(|flag| !selectors.iter().any(|selector| flag_named(flag, selector)))
+                    .filter(|flag| {
+                        self.public_task
+                            || !selectors.iter().any(|selector| flag_named(flag, selector))
+                    })
                     .collect();
                 let output = match &structured {
                     Some(structured) => structured.ty.clone(),
@@ -512,6 +541,8 @@ impl Context<'_> {
         out.push(Command {
             path: path.clone(),
             usage: CommandUsage {
+                outputs,
+                select: usage::effective_select_ref(&self.assembled.spec, &cmds),
                 unknown_flags: cmds
                     .iter()
                     .rev()

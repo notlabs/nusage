@@ -1,0 +1,104 @@
+//! Combine the public task contract with annotations on its backing nusage script.
+//! Describing a task and binding its arguments do not require a statically analyzable body.
+use std::path::{Path, PathBuf};
+
+use crate::{
+    Diagnostic, MiseContext, MiseTaskContext, SpecContext,
+    task::{self, TaskUsage},
+};
+use serde_json::{Value, json};
+
+pub(crate) struct Surface {
+    task: MiseTaskContext,
+    script: Option<PathBuf>,
+    facts: SpecContext,
+    identity: Value,
+}
+
+impl Surface {
+    pub fn resolve(
+        target: &Path,
+        supplied: Option<&MiseContext>,
+    ) -> Result<Option<Self>, Diagnostic> {
+        // Keep file and directory lookup local, including typos in script and spec paths.
+        let name = target.to_string_lossy();
+        if target.exists()
+            || (!name.starts_with("//")
+                && (target.components().count() > 1
+                    || name.ends_with(".nu")
+                    || name.ends_with(".kdl")))
+        {
+            return Ok(None);
+        }
+        let cwd =
+            std::env::current_dir().map_err(|why| Diagnostic::new(target, why.to_string()))?;
+        let root = supplied
+            .and_then(|ctx| ctx.workspace_root.as_deref())
+            .unwrap_or(&cwd);
+        let task = task::resolve(target, supplied, root)?;
+        let file = task::backing(&task, root);
+        let identity =
+            json!({"requested":name, "name":task.name, "aliases":task.aliases, "file":file});
+        let mut facts = supplied.map(MiseContext::spec_context).unwrap_or_default();
+        let script = if let Some(path) = file {
+            let source = std::fs::read_to_string(&path)
+                .map_err(|err| Diagnostic::new(&path, format!("cannot read task file: {err}")))?;
+            if crate::calls::names_nusage(&source) || crate::calls::has_script_parent(&path) {
+                task::supply_template(&mut facts, &task, &path, &source);
+                Some(path)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Ok(Some(Self {
+            task,
+            script,
+            facts,
+            identity,
+        }))
+    }
+
+    pub fn model(self) -> Result<String, Diagnostic> {
+        let target = Path::new(&self.task.name);
+        let script = self
+            .script
+            .as_deref()
+            .map(|path| nusage_spec::declare_in(path, &nusage_spec::Texts::new(), &self.facts))
+            .transpose()?;
+        let tree = if self.task.usage_spec.is_none()
+            && let Some(script) = &script
+        {
+            nusage_model::model_with_context(script, Some(&self.facts))?
+        } else {
+            let usage = TaskUsage::new(&self.task, &[])?;
+            let mut assembled = nusage_spec::Assembled::from_resolved_spec(target, usage.spec);
+            // The public parameter list belongs to Mise. Look up types at their declaration,
+            // without replacing the task's effective defaults, choices or output selectors.
+            if let Some(script) = script {
+                assembled.headers.extend(script.headers);
+                assembled.unresolved = script.unresolved;
+            }
+            nusage_model::task_model(&assembled, &self.facts)?
+        };
+        let mut document = serde_json::to_value(tree).map_err(|err| {
+            Diagnostic::new(target, format!("the model does not serialize: {err}"))
+        })?;
+        document["task"] = self.identity;
+        Ok(nusage_nu::nuon(&crate::nu_value(document)))
+    }
+
+    pub fn explain(self, args: &[String]) -> Result<Value, Diagnostic> {
+        let mut report = if self.task.usage_spec.is_none()
+            && let Some(script) = &self.script
+        {
+            crate::explain::script(script, args, &self.facts)?
+        } else {
+            let usage = TaskUsage::new(&self.task, args)?;
+            crate::explain::task(&usage, &self.facts, self.script.as_deref())?
+        };
+        report["task"] = self.identity;
+        Ok(report)
+    }
+}

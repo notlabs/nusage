@@ -116,6 +116,24 @@ pub(crate) fn backing(task: &MiseTaskContext, base: &Path) -> Option<PathBuf> {
     Some(std::path::absolute(&joined).unwrap_or(joined))
 }
 
+/// A task snapshot can supply an inherited template without asking Mise again.
+/// Explicit KDL preserves annotations that are absent from task metadata.
+pub(crate) fn supply_template(
+    facts: &mut nusage_spec::SpecContext,
+    task: &MiseTaskContext,
+    script: &Path,
+    source: &str,
+) {
+    if let Some((name, _)) = nusage_spec::script_mise_extends(source)
+        && !facts.templates.contains_key(&name)
+        && let Some(spec) = &task.usage_spec
+        && let Ok(template) =
+            crate::mise_host::template_from_usage_spec_json(script, source, spec, &task.name, None)
+    {
+        facts.templates.insert(name, template);
+    }
+}
+
 use serde_json::Value as JVal;
 pub(crate) struct TaskUsage {
     pub spec: Spec,

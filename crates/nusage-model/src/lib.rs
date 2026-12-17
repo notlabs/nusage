@@ -11,7 +11,8 @@ pub use dispatch::{Declaration, HandlerView, usage_type};
 
 pub use build::{
     Identifier, disambiguate_var, flag_variable, identifier, invocation_output, model,
-    model_with_context, model_with_handlers, nu_conversion, nu_shape, nu_type, value_from_text,
+    model_with_context, model_with_handlers, nu_conversion, nu_shape, nu_type, task_model,
+    value_from_text,
 };
 pub use nu_protocol::Value;
 pub use nusage_spec::http::{Auth, Location};
@@ -575,6 +576,11 @@ pub struct AncestorUsage {
 /// Rules that apply to the whole command, including groups from its ancestors.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct CommandUsage {
+    /// Effective output choices, including the selector used for a public call.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<usage::SpecOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub select: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
     pub groups: Vec<usage::SpecGroup>,
