@@ -2,6 +2,11 @@
 resolver = "3"
 members = ["crates/*"]
 
+# Keep file and line numbers in backtraces without linking full debug information
+# into each integration test. The test profile inherits this setting.
+[profile.dev]
+debug = "line-tables-only"
+
 [workspace.package]
 version = "0.1.1"
 edition = "2024"
