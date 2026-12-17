@@ -340,7 +340,7 @@ impl Context<'_> {
                     if owner.path != &path && owner.cmd.subcommand_negates_reqs {
                         waive_requirements(Arc::make_mut(&mut flag));
                     }
-                    if flag.hide {
+                    if flag.hide && !clause {
                         usage.hidden_flags.push(Arc::unwrap_or_clone(flag));
                         continue;
                     }

@@ -114,7 +114,15 @@ fn pose(dir: &Path, vector: &Json) -> Option<String> {
     }
     let bound = nuon::from_nuon(&stdout, None)
         .unwrap_or_else(|err| panic!("{} did not print NUON: {err}\n{stdout}", vector["id"]));
-    let expected = flattened(&expect["ok"], &bound);
+    let mut expected = expect["ok"].clone();
+    // Usage's corpus stores row positionals directly. Preserve every occurrence.
+    if let Some(groups) = expected.get_mut("clauses").and_then(Json::as_object_mut) {
+        for rows in groups.values_mut() {
+            for row in rows.as_array_mut().unwrap() {
+                *row = serde_json::json!({"args": row.take()});
+            }
+        }
+    }
     holds(&expected, &bound, "")
 }
 
@@ -171,47 +179,6 @@ fn write_command(dir: &Path, nodes: &[KdlNode], root: bool) -> PathBuf {
         write_command(&dir.join(name), &nodes, false);
     }
     script
-}
-
-/// `expect.ok` as the record flattens it.
-/// `cmd` is omitted for the root, where the record has `[]`.
-/// A clause's instances are flattened: a positional the record holds as a list collects every instance's values, any other takes the first instance's.
-fn flattened(expected: &Json, bound: &Value) -> Json {
-    let mut expected = expected.clone();
-    let Some(object) = expected.as_object_mut() else {
-        return expected;
-    };
-    if let Some(clauses) = object.remove("clauses") {
-        let mut args = object
-            .remove("args")
-            .unwrap_or_else(|| Json::Object(Default::default()));
-        let bound_args = bound
-            .get_data_by_key("args")
-            .unwrap_or_else(|| Value::nothing(nu_protocol::Span::unknown()));
-        for (_, instances) in clauses.as_object().unwrap() {
-            for instance in instances.as_array().unwrap() {
-                for (key, value) in instance.as_object().unwrap() {
-                    let collects = bound_args
-                        .get_data_by_key(&nusage_model::identifier(key).var)
-                        .is_some_and(|found| matches!(found, Value::List { .. }));
-                    let args = args.as_object_mut().unwrap();
-                    if collects {
-                        let items = args
-                            .entry(key.clone())
-                            .or_insert_with(|| Json::Array(vec![]));
-                        match value {
-                            Json::Array(more) => items.as_array_mut().unwrap().extend(more.clone()),
-                            other => items.as_array_mut().unwrap().push(other.clone()),
-                        }
-                    } else {
-                        args.entry(key.clone()).or_insert_with(|| value.clone());
-                    }
-                }
-            }
-        }
-        object.insert("args".into(), args);
-    }
-    expected
 }
 
 /// Whether `bound` holds everything `expected` has: every key, under the name the record gives it, with the same value, where a count's list of booleans is the record's count and the record may hold more.

@@ -1,7 +1,9 @@
 //! Bind canonical Usage paths to Nu exports once, before any consumer runs.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+use nu_protocol::ast::PathMember;
 use nu_protocol::{CompareTypes, Type};
 use nusage_nu::Handler;
 use nusage_spec::{Assembled, CommandPath, Diagnostic, Source, Texts, command_at};
@@ -27,13 +29,8 @@ pub struct Declaration {
 
 impl HandlerView {
     /// Resolve a literal path through the columns of Nu's parameter type.
-    pub fn field_type(&self, path: &[String]) -> Option<&Type> {
-        path.iter().try_fold(&self.ty, |ty, key| {
-            let Type::Record(columns) = ty else {
-                return None;
-            };
-            columns.get(key)
-        })
+    pub fn field_type<'a>(&'a self, path: &'a [PathMember]) -> Option<Cow<'a, Type>> {
+        self.ty.follow_cell_path(path)
     }
 }
 
@@ -165,15 +162,16 @@ fn check_fields(command: &Command, view: &HandlerView) -> Result<(), Diagnostic>
         return Err(error);
     }
     for (field, span) in handler.fields.iter().zip(&handler.field_spans) {
-        let valid = view.field_type(field).is_some()
-            || (command.usage.external_subcommand && field == &["external"]);
+        let valid = view.field_type(&field.members).is_some()
+            || (command.usage.external_subcommand
+                && matches!(field.members.as_slice(), [PathMember::String { val, .. }] if val == "external"));
         if !valid {
             let mut error = Diagnostic::new(
                 &handler.file,
                 format!(
                     "handler `{}` reads undeclared field `$usage.{}`",
                     handler.definition,
-                    field.join(".")
+                    field.to_column_name()
                 ),
             );
             error.span = Some(span.clone());
@@ -183,18 +181,42 @@ fn check_fields(command: &Command, view: &HandlerView) -> Result<(), Diagnostic>
     Ok(())
 }
 
+fn fields(params: &[Param], clause: bool) -> String {
+    params
+        .iter()
+        .filter(|param| param.clause == clause)
+        .map(|param| format!("{}: {}", param.key, param.bound_type()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+impl Command {
+    /// The bound arguments and flags of one occurrence of this command's clause.
+    pub fn clause_row_type(&self) -> String {
+        format!(
+            "record<args: record<{}>, flags: record<{}>>",
+            fields(&self.positionals, true),
+            fields(&self.flags, true)
+        )
+    }
+}
+
 /// The type of the `$usage` record the command's script sees: every declared name is there, an absent value `null` unless a default applies.
 pub fn usage_type(command: &Command) -> String {
-    let fields = |params: &[Param]| {
-        params
-            .iter()
-            .map(|param| format!("{}: {}", param.key, param.bound_type()))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
+    let clauses = command
+        .clause
+        .as_deref()
+        .map(|name| {
+            format!(
+                ", clauses: record<{}: list<{}>>",
+                crate::identifier(name).key,
+                command.clause_row_type()
+            )
+        })
+        .unwrap_or_default();
     format!(
-        "record<cmd: list<string>, args: record<{}>, flags: record<{}>>",
-        fields(&command.positionals),
-        fields(&command.flags)
+        "record<cmd: list<string>, args: record<{}>, flags: record<{}>{clauses}>",
+        fields(&command.positionals, false),
+        fields(&command.flags, false)
     )
 }

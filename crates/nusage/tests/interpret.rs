@@ -1334,6 +1334,62 @@ $usage | to nuon
 }
 
 #[test]
+fn dispatch_checks_clause_rows_through_indices_projections_and_aliases() {
+    let dir = scripts(&[]);
+    let script = dir.join("items.nu");
+    let declarations = r#"#!/usr/bin/env nus
+#USAGE subcommand_required #true
+#USAGE cmd "tag" {
+#USAGE     flag "--dry-run"
+#USAGE     clause "lo-ras" {
+#USAGE         arg "<lora>"
+#USAGE         flag (float)"--strength <strength>" default="1.0"
+#USAGE     }
+#USAGE }
+"#;
+    let good = r#"export def tag [u] {
+    let rows = $u.clauses.lo_ras
+    let item = $rows.1
+    let flags = $item.flags
+    [$u.flags.dry_run $u.clauses.lo_ras.0.args.lora $rows.flags.strength $flags.strength]
+}"#;
+    std::fs::write(&script, format!("{declarations}{good}\n")).unwrap();
+    nusage::check_script(&script, &[]).unwrap();
+    for (body, path) in [
+        ("$u.args.lora", "args.lora"),
+        ("$u.flags.strength", "flags.strength"),
+        (
+            "$u.clauses.lo_ras.2.args.typo",
+            "clauses.lo_ras.2.args.typo",
+        ),
+        (
+            "let item = $u.clauses.lo_ras.0; $item.flags.bad",
+            "clauses.lo_ras.0.flags.bad",
+        ),
+        (
+            "$u.clauses.lo_ras.flags.other",
+            "clauses.lo_ras.flags.other",
+        ),
+    ] {
+        let source = format!("{declarations}export def tag [u] {{ {body} }}\n");
+        std::fs::write(&script, &source).unwrap();
+        let err = nusage::check_script(&script, &[]).unwrap_err();
+        assert!(
+            err.message
+                .contains(&format!("undeclared field `$usage.{path}`")),
+            "{err}"
+        );
+        // The CLI aggregates findings. The editor prelude retains the individual span.
+        let diagnostic = nusage::prelude(&script).unwrap_err();
+        assert_eq!(
+            &source[diagnostic.span.unwrap()],
+            path.rsplit('.').next().unwrap()
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn dispatch_checks_every_handler_before_execution() {
     let dir = scripts(&[("show.nu", "export def main [usage] { $usage.args.id }\n")]);
     let good = "export def show [usage] { 'ran' | save mark.txt }\n";

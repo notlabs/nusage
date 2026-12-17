@@ -289,25 +289,50 @@ fn pending_choice(section: &str, key: &str) -> String {
     format!("dynamic choices for $usage.{section}.{key} require a live provider")
 }
 
+pub(crate) fn scoped(out: &ParseOutput, section: &str, name: &str) -> bool {
+    out.cmd.clause.as_ref().is_some_and(|c| match section {
+        "args" => c.args.iter().any(|a| a.name == name),
+        _ => c.flags.iter().any(|f| f.name == name),
+    })
+}
+
 /// Usage checks each occurrence, even a value replaced by a later word.
 /// Its bindings retain both the exact declaration and the values after delimiter splitting.
 pub(crate) fn pending_argv(out: &ParseOutput) -> Vec<String> {
     let mut pending = BTreeSet::new();
-    let mut check = |section: &str, name: &str, arg: Option<&usage::SpecArg>, values: &[String]| {
-        if let Some(choices) = arg.and_then(validator)
-            && values.iter().any(|value| !choices.matches(value))
-        {
-            pending.insert(pending_choice(section, &nusage_model::identifier(name).key));
-        }
-    };
+    let clause = out
+        .cmd
+        .clause
+        .as_ref()
+        .map(|c| nusage_model::identifier(&c.name).key);
+    let mut row = 0;
+    let mut check =
+        |row: usize, section: &str, name: &str, arg: Option<&usage::SpecArg>, values: &[String]| {
+            if let Some(choices) = arg.and_then(validator)
+                && values.iter().any(|value| !choices.matches(value))
+            {
+                let key = nusage_model::identifier(name).key;
+                if let Some(clause) = &clause
+                    && scoped(out, section, name)
+                {
+                    pending.insert(pending_choice(
+                        &format!("clauses.{clause}.{row}.{section}"),
+                        &key,
+                    ));
+                } else {
+                    pending.insert(pending_choice(section, &key));
+                }
+            }
+        };
     for role in out.tokens.iter().flat_map(|t| &t.roles) {
         match role {
             TokenRole::Value { flag, values, .. } => {
-                check("flags", &flag.name, flag.arg.as_ref(), values)
+                check(row, "flags", &flag.name, flag.arg.as_ref(), values)
             }
             TokenRole::Arg { arg, values } | TokenRole::Sigil { arg, values, .. } => {
-                check("args", &arg.name, Some(arg), values);
+                check(row, "args", &arg.name, Some(arg), values);
             }
+            TokenRole::ClauseSeparator { .. } => row += 1,
             _ => {}
         }
     }
@@ -320,10 +345,17 @@ pub(crate) fn pending_argv(out: &ParseOutput) -> Vec<String> {
         }
     }
     for (arg, value) in &out.args {
-        check("args", &arg.name, Some(arg), strings(value));
+        check(0, "args", &arg.name, Some(arg), strings(value));
     }
     for (flag, value) in &out.flags {
-        check("flags", &flag.name, flag.arg.as_ref(), strings(value));
+        check(0, "flags", &flag.name, flag.arg.as_ref(), strings(value));
+    }
+    for flags in out.clause_flags.values() {
+        for (i, instance) in flags.iter().enumerate() {
+            for (flag, v) in instance {
+                check(i, "flags", &flag.name, flag.arg.as_ref(), strings(v));
+            }
+        }
     }
     pending.into_iter().collect()
 }
@@ -336,8 +368,12 @@ pub(crate) fn pending(
 ) -> Vec<String> {
     use nusage_model::identifier;
     let mut pending = argv_checks.unwrap_or_default().to_vec();
-    let mut check = |section: &str, key: &str, arg: Option<&usage::SpecArg>, task: bool| {
-        let Some(value) = record.get(section).and_then(|v| v.get(key)) else {
+    let mut check = |section: &str,
+                     key: &str,
+                     arg: Option<&usage::SpecArg>,
+                     task: bool,
+                     value: Option<&serde_json::Value>| {
+        let Some(value) = value else {
             return;
         };
         if value.is_null() || value.as_array().is_some_and(Vec::is_empty) {
@@ -363,12 +399,35 @@ pub(crate) fn pending(
     };
     for (section, params) in [("args", &command.positionals), ("flags", &command.flags)] {
         for param in params {
-            check(
-                section,
-                &param.key,
-                param.argument(),
-                !param.task_types.is_empty(),
-            );
+            if param.clause {
+                let Some(name) = command.clause.as_deref() else {
+                    continue;
+                };
+                let key = identifier(name).key;
+                if let Some(rows) = record
+                    .get("clauses")
+                    .and_then(|v| v.get(&key))
+                    .and_then(|v| v.as_array())
+                {
+                    for (i, row) in rows.iter().enumerate() {
+                        check(
+                            &format!("clauses.{key}.{i}.{section}"),
+                            &param.key,
+                            param.argument(),
+                            !param.task_types.is_empty(),
+                            row[section].get(&param.key),
+                        );
+                    }
+                }
+            } else {
+                check(
+                    section,
+                    &param.key,
+                    param.argument(),
+                    !param.task_types.is_empty(),
+                    record.get(section).and_then(|v| v.get(&param.key)),
+                );
+            }
         }
     }
     if argv_checks.is_some() {
@@ -377,7 +436,14 @@ pub(crate) fn pending(
     // These are bound by Usage even though they have no Nu signature parameter.
     let parents = &command.usage.ancestors;
     for arg in parents.iter().flat_map(|parent| &parent.args) {
-        check("args", &identifier(&arg.name).key, Some(arg), false);
+        let key = identifier(&arg.name).key;
+        check(
+            "args",
+            &key,
+            Some(arg),
+            false,
+            record.get("args").and_then(|v| v.get(&key)),
+        );
     }
     for flag in parents
         .iter()
@@ -389,6 +455,9 @@ pub(crate) fn pending(
             &identifier(&flag.name).key,
             flag.arg.as_ref(),
             false,
+            record
+                .get("flags")
+                .and_then(|v| v.get(identifier(&flag.name).key)),
         );
     }
     pending

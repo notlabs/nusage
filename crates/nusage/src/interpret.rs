@@ -567,61 +567,37 @@ pub(crate) fn usage_record(
     command: &nusage_model::Command,
     parsed: &ParseOutput,
 ) -> Result<Value, String> {
-    // A clause's instances are flattened: a repeated positional collects every instance's
-    // values, any other parameter takes the first instance's.
-    let clause = command.clause.as_deref().unwrap_or_default();
-    let instances = parsed.clauses.get(clause).into_iter().flatten();
-    let instance_flags = parsed.clause_flags.get(clause).into_iter().flatten();
-    let arg = |param: &Param| {
-        let found = if param.clause {
-            let mut found: Vec<&ParseValue> = instances
-                .clone()
-                .filter_map(|instance| {
-                    instance
-                        .iter()
-                        .find(|(arg, _)| arg.name == param.usage_name)
-                        .map(|(_, value)| value)
-                })
-                .collect();
-            if param.kind == ParamKind::Rest {
-                let items: Vec<String> = found
-                    .iter()
-                    .flat_map(|value| match value {
-                        ParseValue::MultiString(items) => items.clone(),
-                        ParseValue::String(item) => vec![item.clone()],
-                        _ => Vec::new(),
-                    })
-                    .collect();
-                return positional_value(param, Some(&ParseValue::MultiString(items)));
-            }
-            found.drain(..).next()
-        } else {
-            parsed
-                .args
-                .iter()
-                .find(|(arg, _)| arg.name == param.usage_name)
-                .map(|(_, value)| value)
-        };
-        positional_value(param, found)
-    };
-    let flag = |param: &Param| {
-        let found = if param.clause {
-            instance_flags.clone().find_map(|instance| {
-                instance
-                    .iter()
-                    .find(|(flag, _)| flag.name == param.usage_name)
-                    .map(|(_, value)| value)
-            })
-        } else {
-            parsed
-                .flags
-                .iter()
-                .find(|(flag, _)| flag.name == param.usage_name)
-                .map(|(_, value)| value)
-        };
-        flag_value(param, found)
-    };
-    let mut record = crate::binding::Usage::bind(command, arg, flag)?;
+    use crate::binding::Usage;
+    let mut record = Usage::bind(
+        command,
+        |p| {
+            let v = parsed.args.iter().find(|(a, _)| a.name == p.usage_name);
+            positional_value(p, v.map(|(_, v)| v))
+        },
+        |p| {
+            let v = parsed.flags.iter().find(|(f, _)| f.name == p.usage_name);
+            flag_value(p, v.map(|(_, v)| v))
+        },
+    )?;
+    if let Some(name) = &command.clause {
+        let key = nusage_model::identifier(name).key;
+        let mut rows = Vec::new();
+        for (i, args) in parsed.clauses.get(name).into_iter().flatten().enumerate() {
+            let flags = parsed.clause_flags.get(name).and_then(|v| v.get(i));
+            let row = Usage::row(command, |section, p| {
+                let found = if section == "args" {
+                    let v = args.iter().find(|(a, _)| a.name == p.usage_name);
+                    positional_value(p, v.map(|(_, v)| v))
+                } else {
+                    let v = flags.and_then(|m| m.iter().find(|(f, _)| f.name == p.usage_name));
+                    flag_value(p, v.map(|(_, v)| v))
+                };
+                found.map_err(|why| format!("$usage.clauses.{key}.{i}.{section}.{}: {why}", p.key))
+            })?;
+            rows.push(row);
+        }
+        record.clause = Some((key, Value::list(rows, Span::unknown())));
+    }
     // Whatever else the call bound on the way to the command, as usage reports it: an
     // ancestor's own flag before a default subcommand's word, a sigil argument. A declared
     // parameter is typed and defaulted above; these are as bound.
