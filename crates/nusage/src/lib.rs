@@ -13,6 +13,7 @@ pub mod cli_clients;
 pub mod commands;
 mod common;
 mod conform;
+mod explain;
 mod http;
 mod inspect;
 mod interpret;

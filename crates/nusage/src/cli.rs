@@ -35,6 +35,7 @@ pub enum Commands {
     Modules(Modules),
     MiseContext(MiseContext),
     Parse(Parse),
+    Explain(Explain),
     Prelude(Prelude),
     Inspect(Inspect),
     Plan(Plan),
@@ -382,6 +383,49 @@ impl Run for Parse {
                 std::process::exit(2)
             }
         }
+    }
+}
+
+/// Explain argument tokens, origins and validation as JSON without running the script
+///
+/// Put the draft arguments after `--`.
+/// A report can describe invalid input, so check `valid` before using `usage`.
+/// A null `valid` means live checks remain in `pending`.
+/// Arguments and effective environment values can be sensitive.
+#[derive(Args)]
+pub struct Explain {
+    /// Supply template, task type and mount facts as JSON
+    #[usage(long)]
+    context_json: Option<String>,
+    /// The script
+    #[usage(value_hint = usage_rs::ValueHint::FilePath)]
+    script: PathBuf,
+    /// The script's arguments
+    args: Vec<String>,
+}
+
+impl Run for Explain {
+    type Output = Result<(), String>;
+
+    fn run(self) -> Self::Output {
+        let context = facts(self.context_json.as_deref())?;
+        let (root, path) = crate::calls::place_in_tree(&self.script).map_err(|e| e.to_string())?;
+        let route = crate::route::select(
+            &root,
+            &path,
+            &self.args,
+            &nusage_spec::Texts::new(),
+            Some(&context),
+            false,
+        )
+        .map_err(|e| e.to_string())?;
+        let report =
+            crate::explain::report(route, path.words().len() + 1).map_err(|e| e.to_string())?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+        Ok(())
     }
 }
 

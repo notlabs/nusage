@@ -1,0 +1,198 @@
+//! A read-only view of Usage's parse trace alongside the public script binding.
+//! The report can contain sensitive arguments and values read from declared environment variables.
+
+use std::collections::BTreeMap;
+
+use nusage_model::{CommandTree, identifier};
+use serde_json::{Value, json};
+use usage::error::UsageErr;
+use usage::parse::{ParseOutput, TokenBinding, TokenRole, ValueOrigin};
+
+/// Usage's indices address the full argv, with the caller's words starting at `prefix_len`.
+pub(crate) fn report(
+    mut route: crate::route::Route,
+    prefix_len: usize,
+) -> Result<Value, crate::Diagnostic> {
+    // A hard refusal may leave just the tokens, or a partial parse before fallbacks.
+    // A completed parse can still carry diagnostics, e.g. a group conflict.
+    let (result, refused) = match route.parser().explain(&route.argv) {
+        Ok(out) => (Ok(out), None),
+        Err(err) => {
+            if let Some(UsageErr::MissingMountOutput(run)) = err.downcast_ref() {
+                return Err(route.missing_mount(run));
+            }
+            (
+                route.parser().explain_refused(&route.argv),
+                Some(err.to_string()),
+            )
+        }
+    };
+    let tokens = match &result {
+        Ok(out) => &out.tokens,
+        Err(tokens) => tokens,
+    };
+    let parsed = result.as_ref().ok();
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    let mut pending = Vec::new();
+    let mut command = None;
+    let mut record = None;
+    let mut builtin = None;
+    if let Some(out) = parsed {
+        let path = crate::route::command_path(out);
+        for error in &out.errors {
+            match error {
+                UsageErr::Help(_) => builtin = Some("help"),
+                UsageErr::Version(_) => builtin = Some("version"),
+                _ => errors.push(error.to_string()),
+            }
+        }
+        warnings.extend(out.warnings.iter().map(|w| w.render()));
+        if refused.is_none() && out.errors.is_empty() {
+            match binding(&route.model(out)?, path.words(), out, &mut pending) {
+                Ok(value) if pending.is_empty() => record = Some(value),
+                Ok(_) => {}
+                Err(why) => errors.push(why),
+            }
+        }
+        command = Some(path);
+    }
+    Ok(json!({
+        "argv": route.argv, "prefix_len": prefix_len, "command": command,
+        "tokens": tokens.iter().map(token).collect::<Vec<_>>(),
+        "origins": origins(tokens, parsed),
+        "overridden": parsed.map(|p| &p.overridden_flags),
+        "fallbacks_applied": refused.is_none(),
+        "valid": pending.is_empty().then_some(refused.is_none() && errors.is_empty()),
+        "pending": pending,
+        "errors": errors, "warnings": warnings, "refused": refused,
+        "builtin": builtin, "usage": record,
+    }))
+}
+
+fn binding(
+    tree: &CommandTree,
+    path: &[String],
+    out: &ParseOutput,
+    pending: &mut Vec<String>,
+) -> Result<Value, String> {
+    let command = tree
+        .commands
+        .iter()
+        .find(|c| c.path.words() == path)
+        .ok_or_else(|| format!("no command for `{}`", path.join(" ")))?;
+    if command.execution.script().is_none() {
+        return Err(format!("`{}` needs a subcommand", command.path));
+    }
+    let record = crate::interpret::usage_record(command, out)?;
+    let value = nusage_plugin::value::to_json(&record).map_err(|e| e.to_string())?;
+    if let Some(fields) = value.as_object() {
+        *pending = crate::route::pending(command, fields);
+    }
+    Ok(value)
+}
+
+fn token(t: &TokenBinding) -> Value {
+    let roles: Vec<_> = t
+        .roles
+        .iter()
+        .map(|role| match role {
+            TokenRole::Program => json!({"kind": "program"}),
+            TokenRole::Command { name } => json!({"kind": "subcommand", "name": name}),
+            TokenRole::Flag {
+                flag,
+                spelling,
+                negated,
+            } => json!({
+                "kind": "flag", "name": flag.name, "spelling": spelling, "negated": negated
+            }),
+            TokenRole::Value {
+                flag,
+                values,
+                attached,
+            } => json!({
+                "kind": "value", "name": flag.name, "values": values, "attached": attached
+            }),
+            TokenRole::Arg { arg, values } => {
+                json!({"kind": "arg", "name": arg.name, "values": values})
+            }
+            TokenRole::Sigil { arg, sigil, values } => json!({
+                "kind": "sigil", "name": arg.name, "sigil": sigil, "values": values
+            }),
+            TokenRole::Separator => json!({"kind": "separator"}),
+            TokenRole::Builtin { spelling } => json!({"kind": "builtin", "spelling": spelling}),
+            TokenRole::ValueTerminator { ends } => {
+                json!({"kind": "value_terminator", "ends": ends})
+            }
+            TokenRole::ClauseSeparator { name } => {
+                json!({"kind": "clause_separator", "name": name})
+            }
+            TokenRole::Restart => json!({"kind": "restart"}),
+            TokenRole::UnknownFlag { bound_as } => json!({
+                "kind": "unknown_flag", "bound_as": bound_as.as_ref().map(|arg| &arg.name)
+            }),
+            TokenRole::Refused { reason } => json!({"kind": "refused", "reason": reason}),
+            TokenRole::External => json!({"kind": "external"}),
+            TokenRole::Unread => json!({"kind": "unread"}),
+            _ => json!({"kind": "unknown"}),
+        })
+        .collect();
+    json!({"index": t.index, "text": t.word, "synthesized": t.synthesized, "roles": roles})
+}
+
+/// A bare optional flag has a token but may take its value from `default_missing`.
+/// Only count words supplying a value.
+fn origins(tokens: &[TokenBinding], parsed: Option<&ParseOutput>) -> Value {
+    let mut by_field = BTreeMap::new();
+    for token in tokens {
+        for role in &token.roles {
+            let (section, name) = match role {
+                TokenRole::Value { flag, .. } => ("flags", &flag.name),
+                TokenRole::Flag { flag, .. } if flag.arg.is_none() => ("flags", &flag.name),
+                TokenRole::Arg { arg, .. }
+                | TokenRole::Sigil { arg, .. }
+                | TokenRole::UnknownFlag {
+                    bound_as: Some(arg),
+                } => ("args", &arg.name),
+                _ => continue,
+            };
+            by_field
+                .entry((section, name))
+                .or_insert_with(Vec::new)
+                .push(token.index);
+        }
+    }
+    let mut fields = json!({"args": {}, "flags": {}});
+    for ((section, name), mut indices) in by_field {
+        indices.dedup();
+        fields[section][identifier(name).key] = json!([{"kind": "argv", "tokens": indices}]);
+    }
+    if let Some(out) = parsed {
+        let args = out
+            .arg_origins
+            .iter()
+            .map(|(arg, v)| ("args", &arg.name, v));
+        let flags = out
+            .flag_origins
+            .iter()
+            .map(|(flag, v)| ("flags", &flag.name, v));
+        for (section, name, sources) in args.chain(flags) {
+            let field = &mut fields[section][identifier(name).key];
+            let mut rows = match field.take() {
+                Value::Array(rows) => rows,
+                _ => Vec::new(),
+            };
+            rows.extend(sources.iter().map(|origin| match origin {
+                ValueOrigin::Default => json!({"kind": "default"}),
+                ValueOrigin::DefaultMissing => json!({"kind": "default_missing"}),
+                ValueOrigin::Env(name) => json!({"kind": "env", "name": name}),
+                ValueOrigin::DefaultIf { selector, when } => json!({
+                    "kind": "default_if", "selector": selector, "when": when
+                }),
+                _ => json!({"kind": "unknown"}),
+            }));
+            *field = Value::Array(rows);
+        }
+    }
+    fields
+}

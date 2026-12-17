@@ -1,0 +1,196 @@
+//! A successful explanation can describe a rejected invocation.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::{Value, json};
+
+fn fixture(path: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures")
+        .join(path)
+}
+
+fn explain(script: &Path, args: &[&str], format: Option<&str>) -> Value {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nus"));
+    command
+        .current_dir(script.parent().unwrap())
+        .arg("explain")
+        .arg(script)
+        .arg("--")
+        .args(args)
+        .env_remove("NUSAGE_EXPLAIN_TEST");
+    if let Some(format) = format {
+        command.env("NUSAGE_EXPLAIN_TEST", format);
+    }
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn supplied_default_and_omission_bind_identically_but_have_different_origins() {
+    let script = fixture("variadic-choices/script.nu");
+    let omitted = explain(&script, &["a"], None);
+    let explicit = explain(&script, &["a", "--format", "tar"], None);
+    assert_eq!(omitted["valid"], true);
+    assert_eq!(explicit["usage"], omitted["usage"]);
+    assert_eq!(explicit["usage"]["flags"]["format"], "tar");
+    assert_eq!(
+        omitted["origins"]["flags"]["format"],
+        json!([{"kind": "default"}])
+    );
+    assert_eq!(
+        explicit["origins"]["flags"]["format"],
+        json!([{"kind":"argv","tokens":[3]}])
+    );
+}
+
+#[test]
+fn repeated_values_bundled_flags_and_separators_retain_the_original_words() {
+    let script = fixture("variadic-choices/script.nu");
+    let args = [
+        "a",
+        "--tag",
+        "one",
+        "--tag",
+        "two three",
+        "-vv",
+        "--",
+        "--format",
+    ];
+    let report = explain(&script, &args, None);
+    assert_eq!(report["prefix_len"], 1);
+    assert_eq!(report["argv"].as_array().unwrap()[1..], args);
+    assert_eq!(report["usage"]["args"]["file"], json!(["a", "--format"]));
+    assert_eq!(report["usage"]["flags"]["tag"], json!(["one", "two three"]));
+    assert_eq!(report["usage"]["flags"]["verbose"], 2);
+    assert_eq!(
+        report["origins"]["flags"]["tag"][0]["tokens"],
+        json!([3, 5])
+    );
+    assert_eq!(report["tokens"][6]["roles"].as_array().unwrap().len(), 2);
+    assert_eq!(report["tokens"][7]["roles"][0]["kind"], "separator");
+}
+
+#[test]
+fn direct_file_reports_what_part_of_argv_was_injected() {
+    let path = "subcommands/mycli";
+    let root = explain(&fixture(path).join("mod.nu"), &["db", "seed", ""], None);
+    let direct = explain(&fixture(path).join("db/seed.nu"), &[""], None);
+    assert_eq!(direct["command"], json!(["db", "seed"]));
+    assert_eq!(direct["prefix_len"], 3);
+    assert_eq!(root["prefix_len"], 1);
+    assert_eq!(root["argv"], direct["argv"]);
+    assert_eq!(root["usage"], direct["usage"]);
+    assert_eq!(direct["usage"]["args"]["fixture"], "");
+}
+
+#[test]
+fn refused_partial_and_ill_typed_calls_do_not_publish_a_binding() {
+    let script = fixture("variadic-choices/script.nu");
+    for args in [&["a", "--format", "bad"][..], &["a", "--format"]] {
+        let report = explain(&script, args, None);
+        assert_eq!(report["valid"], false);
+        assert!(report["refused"].is_string());
+        assert_eq!(report["fallbacks_applied"], false);
+        assert!(report["usage"].is_null());
+        assert_eq!(report["origins"]["args"]["file"][0]["tokens"], json!([1]));
+    }
+    let typed = explain(
+        &fixture("minimal/script.nu"),
+        &["a", "--times", "true"],
+        None,
+    );
+    assert_eq!(typed["valid"], false);
+    assert!(typed["errors"][0].as_str().unwrap().contains("int"));
+    assert!(typed["usage"].is_null());
+}
+
+#[test]
+fn groups_count_environment_and_explicit_values_but_not_defaults() {
+    let dir = std::env::temp_dir().join(format!("nusage-explain-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("pack.nu");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env nus
+#USAGE flag "--format <format>" default="tar" env="NUSAGE_EXPLAIN_TEST"
+#USAGE flag "--zip"
+#USAGE group "source" "--format" "--zip" required=#true
+#USAGE flag "--nice <when>" default_missing="always"
+'ran' | save mark.txt
+"#,
+    )
+    .unwrap();
+    let default = explain(&script, &["--zip", "--nice"], None);
+    assert_eq!(default["valid"], true);
+    assert_eq!(
+        default["origins"]["flags"]["nice"],
+        json!([{"kind":"default_missing"}])
+    );
+    let env = explain(&script, &[], Some("tar"));
+    assert_eq!(
+        env["origins"]["flags"]["format"],
+        json!([{"kind":"env","name":"NUSAGE_EXPLAIN_TEST"}])
+    );
+    for report in [
+        explain(&script, &["--zip", "--format", "tar"], None),
+        explain(&script, &["--zip"], Some("tar")),
+    ] {
+        assert_eq!(report["valid"], false);
+        assert!(report["refused"].is_null());
+        assert!(report["errors"][0].as_str().unwrap().contains("source"));
+        assert!(report["usage"].is_null());
+    }
+    assert!(!dir.join("mark.txt").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn live_choices_stay_pending_and_mounts_need_facts() {
+    let dir = std::env::temp_dir().join(format!("nusage-explain-live-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("tool.nu");
+    std::fs::write(
+        &script,
+        "#!/usr/bin/env nus\n#USAGE arg \"<name>\" { choices run=\"touch called\" }\n$usage\n",
+    )
+    .unwrap();
+    let report = explain(&script, &["draft"], None);
+    assert!(report["valid"].is_null() && report["usage"].is_null());
+    assert!(
+        report["pending"][0]
+            .as_str()
+            .unwrap()
+            .contains("dynamic choices")
+    );
+    std::fs::write(
+        &script,
+        "#!/usr/bin/env nus\n#USAGE mount run=\"touch called\"\n$usage\n",
+    )
+    .unwrap();
+    let run = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_nus"))
+            .current_dir(&dir)
+            .arg("explain")
+            .args(extra)
+            .args(["tool.nu", "--", "list"])
+            .output()
+            .unwrap()
+    };
+    let missing = run(&[]);
+    assert!(
+        !missing.status.success()
+            && String::from_utf8_lossy(&missing.stderr).contains("unresolved mount")
+    );
+    let supplied = run(&[
+        "--context-json",
+        r#"{"mount_outputs":{"touch called":"cmd list"}}"#,
+    ]);
+    assert!(supplied.status.success(), "{supplied:?}");
+    let report: Value = serde_json::from_slice(&supplied.stdout).unwrap();
+    assert_eq!(report["usage"]["cmd"], json!(["list"]));
+    assert!(!dir.join("called").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}

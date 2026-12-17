@@ -580,7 +580,10 @@ fn stdin_is_stream() -> bool {
 }
 
 /// The `$usage` record: `{cmd, args, flags}`, as the shim builds it.
-fn usage_record(command: &nusage_model::Command, parsed: &ParseOutput) -> Result<Value, String> {
+pub(crate) fn usage_record(
+    command: &nusage_model::Command,
+    parsed: &ParseOutput,
+) -> Result<Value, String> {
     // A clause's instances are flattened: a repeated positional collects every instance's
     // values, any other parameter takes the first instance's.
     let clause = command.clause.as_deref().unwrap_or_default();
