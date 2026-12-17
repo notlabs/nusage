@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/notlabs/nusage/compare/v0.1.1...v0.2.0) - 2026-12-17
+
+### Migration from 0.1.1
+
+- For each invocable static Usage command, export a Nu handler that accepts the bound record. For example, move the `show` branch to `export def show [usage] { $usage.args.id }`. Use `nus check` to find missing handlers and undeclared fields. Single-command scripts can still read `$usage` at the top level.
+- Repeated clauses now bind to `$usage.clauses.<name>`. Each row has its own `args` and `flags`. Regenerate wrappers and pass one ordered list of rows. The old flat fields lost the association between each item and its flags.
+- For presence-only switches, Usage treats `--force=false` as present. Omit the switch or use a declared negation to turn it off.
+
+### Added
+
+- In a nusage-enabled shell or script, pipe structured Mise task results directly into Nu. For example, `mise run catalog | where kind == setting` uses a declared output format. Explicit format choices are respected. Use `^mise run` for raw output.
+- Inspect scripts and public Mise tasks with `nus model` and `nus explain`. See token origins, diagnostics and pending checks, or supply saved task metadata for offline use.
+- Use `nus plan` to inspect effects, requirements and residual Nu code. Replay bound records with `--args-json` and surface unresolved checks with `--strict`.
+- Resolve typed references through trusted Nu `lookup` and `parse` exports. Query optional suggestions separately with `nus search`.
+- Navigate between Usage declarations and Nu handlers in the editor, with completion and diagnostics for typed record fields.
+- Generate protocol clients and declare typed pipeline inputs, outputs and errors.
+
+### Fixed
+
+- Preserve Nu types on JSON replay and validated pipeline input using the existing `x-nu` schema extensions.
+- Keep task-level validation through script dispatch and isolate dynamic choices from unrelated completion providers.
+- Preserve duplicate clause items and their per-row defaults across the CLI, nested scripts, generated modules and planning.
+
 ## [0.1.1](https://github.com/notlabs/nusage/compare/v0.1.0...v0.1.1) - 2026-10-28
 
 ### Other

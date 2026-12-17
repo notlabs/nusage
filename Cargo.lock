@@ -1879,7 +1879,7 @@ dependencies = [
 
 [[package]]
 name = "graphql-usage"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "graphql-parser",
  "nushell-schema",
@@ -3016,7 +3016,7 @@ dependencies = [
 
 [[package]]
 name = "mcp-usage"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "nusage-client",
  "rmcp",
@@ -3872,7 +3872,7 @@ dependencies = [
 
 [[package]]
 name = "nu_plugin_nus"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "nusage",
  "nusage-client",
@@ -3970,7 +3970,7 @@ dependencies = [
 
 [[package]]
 name = "nusage"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "mcp-usage",
  "nu-cmd-lang",
@@ -3991,7 +3991,7 @@ dependencies = [
 
 [[package]]
 name = "nusage-client"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -4017,7 +4017,7 @@ dependencies = [
 
 [[package]]
 name = "nusage-model"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "nu-cmd-lang",
  "nu-parser",
@@ -4033,7 +4033,7 @@ dependencies = [
 
 [[package]]
 name = "nusage-nu"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "genco",
  "nu-cmd-lang",
@@ -4051,7 +4051,7 @@ dependencies = [
 
 [[package]]
 name = "nusage-plugin"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "data-encoding",
  "nu-json",
@@ -4065,7 +4065,7 @@ dependencies = [
 
 [[package]]
 name = "nusage-spec"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "indexmap",
  "serde",
@@ -4076,7 +4076,7 @@ dependencies = [
 
 [[package]]
 name = "nushell-schema"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "jsonschema",
  "nu-utils",
@@ -4228,7 +4228,7 @@ dependencies = [
 
 [[package]]
 name = "openapi-usage"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "insta",
  "nushell-schema",
@@ -4242,7 +4242,7 @@ dependencies = [
 
 [[package]]
 name = "openrpc-usage"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "nushell-schema",
  "serde",
@@ -4783,7 +4783,7 @@ dependencies = [
 
 [[package]]
 name = "proto-usage"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "nusage-client",
  "prost",
