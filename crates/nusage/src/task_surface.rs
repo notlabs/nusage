@@ -72,15 +72,7 @@ impl Surface {
         {
             nusage_model::model_with_context(script, Some(&self.facts))?
         } else {
-            let usage = TaskUsage::new(&self.task, &[])?;
-            let mut assembled = nusage_spec::Assembled::from_resolved_spec(target, usage.spec);
-            // The public parameter list belongs to Mise. Look up types at their declaration,
-            // without replacing the task's effective defaults, choices or output selectors.
-            if let Some(script) = script {
-                assembled.headers.extend(script.headers);
-                assembled.unresolved = script.unresolved;
-            }
-            nusage_model::task_model(&assembled, &self.facts)?
+            TaskUsage::new(&self.task, &[])?.model(&self.facts, script)?
         };
         let mut document = serde_json::to_value(tree).map_err(|err| {
             Diagnostic::new(target, format!("the model does not serialize: {err}"))
@@ -100,5 +92,30 @@ impl Surface {
         };
         report["task"] = self.identity;
         Ok(report)
+    }
+}
+
+impl TaskUsage {
+    pub(crate) fn model(
+        &self,
+        facts: &SpecContext,
+        script: Option<nusage_spec::Assembled>,
+    ) -> Result<nusage_model::CommandTree, Diagnostic> {
+        let target = Path::new(&self.spec.name);
+        let mut assembled = nusage_spec::Assembled::from_resolved_spec(target, self.spec.clone());
+        // The public parameter list belongs to Mise. Look up types at their declaration,
+        // without replacing the task's effective defaults, choices or output selectors.
+        let mut deferred = Vec::new();
+        if let Some(script) = script {
+            assembled.headers.extend(script.headers);
+            deferred = script.unresolved;
+        }
+        assembled.apply_supplied(facts, None)?;
+        for need in deferred {
+            if !assembled.unresolved.contains(&need) {
+                assembled.unresolved.push(need);
+            }
+        }
+        nusage_model::task_model(&assembled, facts)
     }
 }

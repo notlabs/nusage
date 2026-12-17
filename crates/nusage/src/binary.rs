@@ -6,7 +6,8 @@
 use nu_protocol::{Span, Value};
 use nusage_model::{
     Command, CommandTree, Completer, Conversion, Decoder, Encoder, ErrorChannel, ErrorMatcher,
-    ErrorVariant, Execution, Fill, Framing, Param, ParamKind, Structured, StructuredInput,
+    ErrorVariant, Execution, Fill, Framing, Param, ParamKind, ParamUsage, Structured,
+    StructuredInput,
 };
 use nusage_nu::{
     CommandName, Def, Expr, Ident, Infix, Item, Module, Param as NuParam, Params, Stmt,
@@ -190,7 +191,8 @@ fn wrapper(tree: &CommandTree, command: &Command) -> Result<Def, SyntaxError> {
     // When `nusage-error` variants are declared, capture process exit status and streams so
     // exit 0 becomes `Ok`, declared exit codes become `Err`, and any undeclared code or schema
     // mismatch raises a `Defect` (`error make`).
-    let mut body = prelude_stmts;
+    let mut body = crate::binding::clause_checks(command)?;
+    body.extend(prelude_stmts);
     if command.has_errors() {
         let ran = Ident::new("ran")?;
         let stdout_cell = Expr::Cell {
@@ -489,13 +491,17 @@ pub(crate) fn params_and_argv(
             !std::mem::replace(&mut rest_seen, true)
         })
         .collect();
-    let params = positionals
+    let mut params = positionals
         .iter()
         .copied()
         .chain(command.flags.iter())
+        .filter(|param| !param.clause)
         .map(|param| nu_params(param, target))
         .collect::<Result<Vec<_>, _>>()?
         .concat();
+    if let Some(rows) = crate::binding::clause_param(command)? {
+        params.insert(0, rows);
+    }
     // The binary stops parsing its own flags at a forwarding boundary. Keep
     // the suffix intact, including words that look like flags of the parent.
     use usage::SpecDoubleDashChoices as Dash;
@@ -510,32 +516,62 @@ pub(crate) fn params_and_argv(
     let mut positionals = positionals
         .iter()
         .map(|param| {
-            let var = Expr::Var(Ident::new(&param.var)?);
+            let var = if param.clause {
+                row_field("args", param)
+            } else {
+                Expr::Var(Ident::new(&param.var)?)
+            };
             Ok(match param.kind {
+                ParamKind::Rest if param.clause => Expr::Spread(Box::new(Expr::Pipeline(vec![
+                    var,
+                    call("default", vec![Expr::List(Vec::new())])?,
+                ]))),
                 ParamKind::Rest => Expr::Spread(Box::new(var)),
                 _ => var,
             })
         })
         .collect::<Result<Vec<_>, SyntaxError>>()?;
-    // A clause's flags go before every instance of its positionals, the rest after them.
+    // Keep scoped values in the row closure. A missing flag belongs to the
+    // binary's own parser, even when it would bind the same value as a default.
     let mut flags = Vec::new();
     let mut scoped = Vec::new();
     for param in &command.flags {
-        let into = if param.clause {
-            &mut scoped
-        } else {
-            &mut flags
-        };
-        into.push((flag_word(param), flag_value(param)?));
+        if param.clause {
+            let field = row_field("flags", param);
+            if matches!(&param.usage, Some(ParamUsage::Flag(f)) if f.bool_value) {
+                let name = format!("{}=", flag_word(param).trim_end_matches('='));
+                scoped.push((name, single_value(field)?));
+                continue;
+            }
+            scoped.push((flag_word(param), flag_value(param, field.clone())?));
+            if let Some(negate) = &param.negate {
+                scoped.push((
+                    format!("--{negate}"),
+                    Expr::Group(Box::new(Expr::Infix {
+                        lhs: Box::new(field),
+                        op: Infix::Eq,
+                        rhs: Box::new(Expr::Raw("false".into())),
+                    })),
+                ));
+            }
+            continue;
+        }
+        let value = Expr::Var(Ident::new(&param.var)?);
+        flags.push((flag_word(param), flag_value(param, value)?));
         if let Some(negate) = &param.negate {
-            into.push((
+            flags.push((
                 format!("--{negate}"),
                 Expr::Var(Ident::new(negate.replace('-', "_"))?),
             ));
         }
     }
     let forwarded = boundary.map(|(i, separate)| (positionals.split_off(i), separate));
-    let mut argv_args = vec![Expr::List(positionals), Expr::Record(flags)];
+    let (inner_flags, outer_flags) = if command.usage.clause.is_some() {
+        (Vec::new(), flags)
+    } else {
+        (flags, Vec::new())
+    };
+    let mut argv_args = vec![Expr::List(positionals), Expr::Record(inner_flags)];
     if !scoped.is_empty() {
         argv_args.push(Expr::Record(scoped));
     }
@@ -546,16 +582,45 @@ pub(crate) fn params_and_argv(
             argv_args.push(Expr::Str("--separate".into()));
         }
     }
-    Ok((params, call("nus argv", argv_args)?))
+    let mut argv = call("nus argv", argv_args)?;
+    if let Some(clause) = &command.usage.clause {
+        let rows = Expr::Var(Ident::new(nusage_model::identifier(&clause.name).var)?);
+        let render = Expr::ClosureWith {
+            param: Ident::new("row")?,
+            body: Box::new(argv),
+        };
+        let instances = Expr::Pipeline(vec![rows, call("each", vec![render])?]);
+        let mut outer = vec![
+            Expr::List(Vec::new()),
+            Expr::Record(outer_flags),
+            Expr::Str("--rows".into()),
+            Expr::Group(Box::new(instances)),
+        ];
+        if let Some(separator) = &clause.separator {
+            outer.extend([
+                Expr::Str("--separator".into()),
+                Expr::Str(separator.clone()),
+            ]);
+        }
+        argv = call("nus argv", outer)?;
+    }
+    Ok((params, argv))
+}
+
+fn row_field(section: &str, param: &Param) -> Expr {
+    Expr::Raw(format!("$row.{section}?.{}?", word(&param.key)))
 }
 
 /// A flag's value as `nus argv` takes it.
 /// The helper spells a flag by its value's type, an `int` as a count and a `bool` as a switch, so a valued flag of a type other than text goes as the list of its value, empty when absent, which it spells `--flag value`.
-fn flag_value(param: &Param) -> Result<Expr, SyntaxError> {
-    let var = Expr::Var(Ident::new(&param.var)?);
+fn flag_value(param: &Param, var: Expr) -> Result<Expr, SyntaxError> {
     if param.kind != ParamKind::Valued || matches!(param.ty.as_str(), "string" | "path") {
         return Ok(var);
     }
+    single_value(var)
+}
+
+fn single_value(var: Expr) -> Result<Expr, SyntaxError> {
     Ok(Expr::Group(Box::new(Expr::Pipeline(vec![
         Expr::List(vec![var]),
         call("compact", vec![])?,

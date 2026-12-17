@@ -1,7 +1,7 @@
 //! One projection of a command to `$usage`, for concrete values and generated Nu expressions.
 
 mod generated;
-pub(crate) use generated::{script_bindings, script_params};
+pub(crate) use generated::{clause_checks, clause_param, script_bindings, script_params};
 
 use nu_protocol::{CompareTypes, Record, Span, Value};
 use nusage_model::{Command, NuType, Param, ParamKind, ParamUsage, identifier, nu_type};
@@ -10,10 +10,23 @@ use serde_json::{Map, Value as Json};
 
 type Fields<T> = Vec<(String, T)>;
 
+pub(crate) fn usage_json(
+    script: &std::path::Path,
+    record: &Value,
+) -> Result<Map<String, Json>, nusage_spec::Diagnostic> {
+    let json = nusage_plugin::value::to_json(record)
+        .map_err(|err| nusage_spec::Diagnostic::new(script, err.to_string()))?;
+    let Json::Object(fields) = json else {
+        unreachable!("script bindings are records")
+    };
+    Ok(fields)
+}
+
 pub(crate) struct Usage<T> {
     cmd: Vec<String>,
     pub args: Fields<T>,
     pub flags: Fields<T>,
+    pub clause: Option<(String, T)>,
     pub external: Option<Vec<String>>,
 }
 
@@ -29,6 +42,7 @@ impl<T> Usage<T> {
         ) -> Result<Fields<T>, E> {
             params
                 .iter()
+                .filter(|p| !p.clause)
                 .map(|p| Ok((p.key.clone(), bind(p)?)))
                 .collect()
         }
@@ -36,6 +50,7 @@ impl<T> Usage<T> {
             cmd: command.path.words().to_vec(),
             args: fields(&command.positionals, arg)?,
             flags: fields(&command.flags, flag)?,
+            clause: None,
             external: None,
         })
     }
@@ -53,6 +68,9 @@ impl<T> Usage<T> {
             ("args".into(), record(self.args)),
             ("flags".into(), record(self.flags)),
         ];
+        if let Some(clause) = self.clause {
+            fields.push(("clauses".into(), record(vec![clause])));
+        }
         if let Some(external) = self.external {
             fields.push(("external".into(), words(external)));
         }
@@ -67,6 +85,24 @@ impl Usage<Expr> {
 }
 
 impl Usage<Value> {
+    /// Only the outer list repeats. The two sections have the same declaration
+    /// and conversion rules as ordinary arguments and flags.
+    pub fn row(
+        command: &Command,
+        mut bind: impl FnMut(&str, &Param) -> Result<Value, String>,
+    ) -> Result<Value, String> {
+        let span = Span::unknown();
+        let mut row = Record::new();
+        for (section, params) in [("args", &command.positionals), ("flags", &command.flags)] {
+            let mut fields = Record::new();
+            for param in params.iter().filter(|p| p.clause) {
+                fields.push(param.key.clone(), bind(section, param)?);
+            }
+            row.push(section, Value::record(fields, span));
+        }
+        Ok(Value::record(row, span))
+    }
+
     pub fn value(self) -> Value {
         self.finish(std::convert::identity, |fields| {
             Value::record(Record::from_iter(fields), Span::unknown())
@@ -79,16 +115,20 @@ pub(crate) fn from_json(command: &Command, input: Map<String, Json>) -> Result<V
     let span = Span::unknown();
     let mut args = Map::new();
     let mut flags = Map::new();
+    let mut clauses = Map::new();
     let mut external = None;
-    if input
-        .keys()
-        .any(|key| matches!(key.as_str(), "args" | "flags" | "cmd" | "external"))
-    {
+    if input.keys().any(|key| {
+        matches!(
+            key.as_str(),
+            "args" | "flags" | "cmd" | "external" | "clauses"
+        )
+    }) {
         for (key, value) in input {
             match (key.as_str(), value) {
                 ("cmd", _) => {} // Already resolved to this exact command by the planner.
                 ("args", Json::Object(map)) => args = map,
                 ("flags", Json::Object(map)) => flags = map,
+                ("clauses", Json::Object(map)) => clauses = map,
                 ("args" | "flags", _) => return Err(format!("expected a record in $usage.{key}")),
                 ("external", words) if command.usage.external_subcommand => {
                     external = Some(
@@ -146,6 +186,53 @@ pub(crate) fn from_json(command: &Command, input: Map<String, Json>) -> Result<V
         record
             .flags
             .push((name, nusage_plugin::value::from_json(value, span)));
+    }
+    if let Some(name) = &command.clause {
+        let key = identifier(name).key;
+        let rows = match clauses.remove(&key) {
+            None => Vec::new(),
+            Some(Json::Array(items)) => items,
+            _ => return Err(format!("expected a list in $usage.clauses.{key}")),
+        };
+        if rows.is_empty()
+            && command
+                .usage
+                .clause
+                .as_ref()
+                .is_some_and(|c| c.separator.is_some())
+        {
+            return Err(format!("expected at least one row in $usage.clauses.{key}"));
+        }
+        let mut restored = Vec::with_capacity(rows.len());
+        for (i, row) in rows.into_iter().enumerate() {
+            let path = format!("clauses.{key}.{i}");
+            let Json::Object(mut row) = row else {
+                return Err(format!("expected a record in $usage.{path}"));
+            };
+            let value = Usage::row(command, |section, p| {
+                let supplied = row
+                    .get_mut(section)
+                    .and_then(|v| v.as_object_mut())
+                    .and_then(|m| m.remove(&p.key));
+                bind_field(&format!("{path}.{section}"), p, supplied)
+            })?;
+            for (section, value) in row {
+                if !matches!(section.as_str(), "args" | "flags") {
+                    return Err(format!("unknown field $usage.{path}.{section}"));
+                }
+                let Json::Object(fields) = value else {
+                    return Err(format!("expected a record in $usage.{path}.{section}"));
+                };
+                if let Some(field) = fields.keys().next() {
+                    return Err(format!("unknown field $usage.{path}.{section}.{field}"));
+                }
+            }
+            restored.push(value);
+        }
+        record.clause = Some((key, Value::list(restored, span)));
+    }
+    if let Some(key) = clauses.keys().next() {
+        return Err(format!("unknown clause $usage.clauses.{key}"));
     }
     record.external = external;
     Ok(record.value())

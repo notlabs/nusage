@@ -38,6 +38,7 @@ pub enum Commands {
     Explain(Explain),
     Prelude(Prelude),
     Inspect(Inspect),
+    Search(Search),
     Plan(Plan),
     Validate(Validate),
     Bridge(crate::cli_clients::Bridge),
@@ -649,6 +650,37 @@ fn facts(json: Option<&str>) -> Result<crate::SpecContext, String> {
     json.map(crate::parse_context_json)
         .transpose()
         .map(|ctx| ctx.unwrap_or_default().spec_context())
+}
+
+/// Search a trusted task type's suggestions as NUON. This explicitly runs its Nu search export.
+#[derive(Args)]
+pub struct Search {
+    /// An authoritative set of task_types, as for check. Omit to use active, trusted Mise tasks.
+    #[usage(long)]
+    context_json: Option<String>,
+    /// The colon-scoped task type
+    task: String,
+    /// Search prefix
+    prefix: Option<String>,
+}
+
+impl Run for Search {
+    type Output = Result<(), String>;
+    fn run(self) -> Self::Output {
+        if !nusage_spec::is_task_type_name(&self.task) {
+            return Err("expected a colon-scoped task type".into());
+        }
+        let mut providers = if let Some(raw) = &self.context_json {
+            facts(Some(raw))?.task_types
+        } else {
+            crate::mise_host::search_provider(&self.task)?
+        };
+        let supplied = providers
+            .remove(&self.task)
+            .ok_or_else(|| format!("task type {} missing from supplied context", self.task))?;
+        let tt = nusage_model::TaskType::from_module(&self.task, &supplied)?;
+        crate::interpret::search(&tt, self.prefix.as_deref().unwrap_or_default())
+    }
 }
 
 /// Serve Nushell's language server for the scripts nusage runs

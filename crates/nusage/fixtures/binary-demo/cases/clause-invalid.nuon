@@ -1,0 +1,5 @@
+{
+    cmd: [tag],
+    invoke: "demo tag [{args: {item: a}}, {args: {item: b}, flags: {label: 1}}]",
+    error: "Type mismatch",
+}

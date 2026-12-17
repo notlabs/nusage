@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::binding::usage_json;
 use nu_protocol::Value;
 use nusage_model::Framing as ModelFraming;
 use nusage_nu::plan::{
@@ -15,6 +16,7 @@ use nusage_nu::plan::{
 };
 use nusage_spec::{Diagnostic, Texts};
 use serde_json::Value as JVal;
+
 /// Options controlling [`plan`].
 #[derive(Debug, Clone, Default)]
 pub struct PlanOptions {
@@ -500,7 +502,7 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
                 .map_err(|why| Diagnostic::new(target, format!("invalid arguments: {why}")))?;
             // A script can contribute types, but cannot discharge task-only validation.
             external_unsupported.extend(crate::route::pending_argv(&parsed));
-            Some(invocation.bound(&parsed))
+            Some(invocation.bound(&parsed, &context.spec_context())?)
         } else if task.file.is_none() {
             if !options.cli_args.is_empty() {
                 return Err(Diagnostic::new(
@@ -677,7 +679,25 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
     });
     let mut selected = None;
     let mut usage = None;
-    let mut args = if let Some(ref explicit) = options.args_json {
+    let mut args = if let Some(ref explicit) = options.args_json
+        && script_opt.is_none()
+        && let Some(task) = &context.task
+        && task.usage_spec.is_some()
+    {
+        let path = explicit
+            .get("cmd")
+            .map(|cmd| serde_json::from_value(cmd.clone()))
+            .transpose()
+            .map_err(|_| Diagnostic::new(target, "expected a list of command names in $usage.cmd"))?
+            .unwrap_or_default();
+        let command = crate::task::TaskUsage::new(task, &[])?
+            .command(&context.spec_context(), &nusage_model::CommandPath(path))?;
+        let value = crate::binding::from_json(&command, explicit.clone())
+            .map_err(|why| Diagnostic::new(target, format!("invalid arguments: {why}")))?;
+        let fields = usage_json(target, &value)?;
+        external_unsupported.extend(crate::route::pending(&command, &fields, None));
+        fields
+    } else if let Some(ref explicit) = options.args_json {
         explicit.clone()
     } else if let Some(task_args) = task_bound_args
         && !(is_script
@@ -989,13 +1009,4 @@ pub fn parse_kv(raw: &str) -> Result<(String, JVal), String> {
     };
     let val = serde_json::from_str::<JVal>(v).unwrap_or_else(|_| JVal::String(v.to_string()));
     Ok((k.to_string(), val))
-}
-
-fn usage_json(script: &Path, record: &Value) -> Result<serde_json::Map<String, JVal>, Diagnostic> {
-    let json = nusage_plugin::value::to_json(record)
-        .map_err(|err| Diagnostic::new(script, err.to_string()))?;
-    let JVal::Object(fields) = json else {
-        unreachable!("script bindings are records")
-    };
-    Ok(fields)
 }

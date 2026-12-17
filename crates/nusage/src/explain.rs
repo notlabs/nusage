@@ -63,7 +63,10 @@ pub(crate) fn task(
     let record = trace.complete().map(|out| {
         pending.extend(crate::route::pending_argv(out));
         let Some(script) = script else {
-            return Ok(Value::Object(usage.bound(out)));
+            return usage
+                .bound(out, facts)
+                .map(Value::Object)
+                .map_err(|e| e.to_string());
         };
         // Keep task-level validation evidence when a backing script adds a typed binding.
         let (parsed, selected) =
@@ -252,9 +255,14 @@ fn token(t: &TokenBinding) -> Value {
 /// Only count words supplying a value.
 fn origins(tokens: &[TokenBinding], parsed: Option<&ParseOutput>) -> Value {
     let mut by_field = BTreeMap::new();
+    let mut row = 0;
     for token in tokens {
         for role in &token.roles {
             let (section, name) = match role {
+                TokenRole::ClauseSeparator { .. } => {
+                    row += 1;
+                    continue;
+                }
                 TokenRole::Value { flag, .. } => ("flags", &flag.name),
                 TokenRole::Flag { flag, .. } if flag.arg.is_none() => ("flags", &flag.name),
                 TokenRole::Arg { arg, .. }
@@ -264,16 +272,48 @@ fn origins(tokens: &[TokenBinding], parsed: Option<&ParseOutput>) -> Value {
                 } => ("args", &arg.name),
                 _ => continue,
             };
+            let index = parsed
+                .is_some_and(|p| crate::route::scoped(p, section, name))
+                .then_some(row);
             by_field
-                .entry((section, name))
+                .entry((index, section, name))
                 .or_insert_with(Vec::new)
                 .push(token.index);
         }
     }
     let mut fields = json!({"args": {}, "flags": {}});
-    for ((section, name), mut indices) in by_field {
+    let clause = parsed.and_then(|out| out.cmd.clause.as_ref());
+    if let (Some(out), Some(c)) = (parsed, clause) {
+        let rows = out
+            .clauses
+            .get(&c.name)
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(i, _)| {
+                let mut origins = json!({"args":{}, "flags":{}});
+                // Usage reports resolved scoped fallbacks but exposes no per-instance
+                // origin map. Only a token can establish a concrete source here.
+                if let Some(flags) = out.clause_flags.get(&c.name).and_then(|v| v.get(i)) {
+                    for flag in flags.keys() {
+                        origins["flags"][identifier(&flag.name).key] = json!([{"kind":"unknown"}]);
+                    }
+                }
+                origins
+            })
+            .collect();
+        fields["clauses"][identifier(&c.name).key] = Value::Array(rows);
+    }
+    for ((index, section, name), mut indices) in by_field {
         indices.dedup();
-        fields[section][identifier(name).key] = json!([{"kind": "argv", "tokens": indices}]);
+        let source = json!([{"kind": "argv", "tokens": indices}]);
+        if let (Some(c), Some(i)) = (clause, index) {
+            if let Some(row) = fields["clauses"][identifier(&c.name).key].get_mut(i) {
+                row[section][identifier(name).key] = source;
+            }
+        } else {
+            fields[section][identifier(name).key] = source;
+        }
     }
     if let Some(out) = parsed {
         let args = out
@@ -285,6 +325,9 @@ fn origins(tokens: &[TokenBinding], parsed: Option<&ParseOutput>) -> Value {
             .iter()
             .map(|(flag, v)| ("flags", &flag.name, v));
         for (section, name, sources) in args.chain(flags) {
+            if crate::route::scoped(out, section, name) {
+                continue;
+            }
             let field = &mut fields[section][identifier(name).key];
             let mut rows = match field.take() {
                 Value::Array(rows) => rows,

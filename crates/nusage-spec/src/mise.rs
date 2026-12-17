@@ -21,12 +21,12 @@ pub struct SuppliedTemplate {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SuppliedTaskType {
-    /// Backing Nushell module file exporting `parse`, `render`, and optional `choices`.
+    /// Trusted module with an exact `lookup` (or legacy `parse`) and optional `search` export.
     pub module: PathBuf,
-    /// Optional declared Nushell return type; when omitted, derived from `module`'s `#USAGE output` annotation or `export def parse` return signature.
+    /// Optional result assertion, checked against the exact export's declared return type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_type: Option<String>,
-    /// Optional task kind argument passed first to `parse`/`render`/`choices` for shared template modules (`export def parse [kind, raw]`); when omitted, inferred from `module`'s `parse` arity.
+    /// First argument to a shared resolver and its search export. Defaults to the annotated task name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind_arg: Option<String>,
 }

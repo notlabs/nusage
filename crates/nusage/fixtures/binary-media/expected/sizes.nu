@@ -9,23 +9,27 @@ def "nus word" []: any -> string {
     }
 }
 
-# The argv for a wrapper's parameters: positionals in order, absent ones dropped, each
-# preceded by the clause-scoped flags, then the other flags. A flag goes by its value: a
-# switch once when on, a count that many times, a list once per item with its value, any
-# other value once with its value; null and false add nothing.
+# The argv for one invocation or clause occurrence. Scoped flags precede its
+# positionals. Ordinary flags come before all rows, never inside a row.
 def "nus argv" [
     positionals: list<any>, flags: record, scoped: record = {}
     --forward: list<any>  # The remaining words belong to the invoked command.
     --separate            # Its first argument requires a literal --.
+    --rows: list<list<string>>
+    --separator: string
 ]: nothing -> list<string> {
-    let scoped = $scoped | nus flag-words
     let words = $positionals | compact | each { nus word }
-    let instances = if ($words | is-empty) {
-        $scoped
-    } else {
-        $words | each {|word| $scoped ++ [$word] } | flatten
+    let argv = ($scoped | nus flag-words) ++ $words ++ ($flags | nus flag-words)
+    if $rows != null {
+        let instances = $rows | enumerate | each {|row|
+            if $row.index == 0 or $separator == null {
+                $row.item
+            } else {
+                [$separator ...$row.item]
+            }
+        } | flatten
+        return ($argv ++ $instances)
     }
-    let argv = $instances ++ ($flags | nus flag-words)
     if $forward == null { return $argv }
     let tail = $forward | compact | each { nus word }
     if $separate and ($tail | is-not-empty) { $argv ++ [--] ++ $tail } else { $argv ++ $tail }

@@ -75,6 +75,50 @@ fn task_signature_and_binding_do_not_require_a_body() {
 }
 
 #[test]
+fn task_mounts_use_supplied_outputs_without_discovery() {
+    let marker = std::env::temp_dir().join(format!("nusage-task-discovery-{}", std::process::id()));
+    let run = format!("echo called > '{}'", marker.display());
+    let spec: usage::Spec = format!(
+        r#"name "inspector"
+bin "inspector"
+default_subcommand "fallback"
+cmd "fallback" {{ arg "<words>..." }}
+mount run={} synopsis="[NAME]" overrides_default=#true
+"#,
+        json!(run)
+    )
+    .parse()
+    .unwrap();
+    let mut snapshot = json!({"task":{"name":"tool:inspect", "usage_spec":spec}});
+    let name = "tool:inspect";
+    let args = ["leaf", "abc"];
+    let model = document(invoke(&snapshot, "model", name, &[]), true);
+    assert_eq!(model["unresolved"][0]["kind"], "mount");
+    assert_eq!(model["unresolved"][0]["name"], run);
+    let missing = invoke(&snapshot, "explain", name, &args);
+    assert!(!missing.status.success(), "{missing:?}");
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("unresolved mount"));
+
+    snapshot["mount_outputs"] = json!({(run): r#"cmd "leaf" { arg "<id>" }"#});
+    let model = document(invoke(&snapshot, "model", name, &[]), true);
+    assert!(model["unresolved"].is_null());
+    assert!(
+        model["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|cmd| cmd["path"] == json!(["leaf"]))
+    );
+    let explain = document(invoke(&snapshot, "explain", name, &args), false);
+    assert_eq!(explain["valid"], true, "{explain}");
+    assert_eq!(explain["usage"]["cmd"], json!(["leaf"]));
+    assert_eq!(explain["usage"]["args"]["id"], "abc");
+    let plan = document(invoke(&snapshot, "plan", name, &args), false);
+    assert_eq!(plan["call"]["bound_arguments"], explain["usage"]);
+    assert!(!marker.exists());
+}
+
+#[test]
 fn script_types_and_task_constraints_survive_the_handoff() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/minimal");
     let snapshot = json!({"task":{

@@ -133,7 +133,14 @@ impl Checker<'_> {
             usage::available_flags(chain)
         };
         for flag in available {
-            if flag.hide || flag.builtin || (self.binary && selects(&flag)) {
+            if flag.hide
+                || flag.builtin
+                || (self.binary && selects(&flag))
+                || cmd
+                    .clause
+                    .as_ref()
+                    .is_some_and(|c| c.flags.iter().any(|f| f.name == flag.name))
+            {
                 continue;
             }
             taken_vars.insert(nusage_model::flag_variable(
@@ -161,25 +168,22 @@ impl Checker<'_> {
             }
         }
 
-        // Positionals: the command's or its clause's, a clause's one positional repeating.
-        let repeats = cmd
-            .clause
-            .as_ref()
-            .is_some_and(|clause| clause.args.len() == 1);
+        // A clause contributes one ordered list of rows, including its scoped flags.
         let mut required = Vec::new();
         let mut optional = Vec::new();
         let mut rest: Option<Expected> = None;
-        for (arg, in_clause) in cmd.args.iter().map(|arg| (arg, false)).chain(
-            cmd.clause
-                .iter()
-                .flat_map(|clause| clause.args.iter())
-                .map(|arg| (arg, true)),
-        ) {
+        if let Some(clause) = &cmd.clause {
+            optional.push(Expected {
+                name: identifier(&clause.name).var,
+                completer: false,
+            });
+        }
+        for arg in &cmd.args {
             let expected = Expected {
                 name: nusage_model::disambiguate_var(&identifier(&arg.name).var, &mut taken_vars),
                 completer: self.completes(cmd, arg),
             };
-            if arg.var || (in_clause && repeats) {
+            if arg.var {
                 // A definition has one rest parameter; a later variadic rides on it.
                 if rest.is_none() {
                     rest = Some(expected);

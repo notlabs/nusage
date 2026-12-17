@@ -1034,7 +1034,9 @@ impl Assembled {
         resolve_providers(self)
     }
 
-    fn apply_supplied(
+    /// Resolve declared mounts from supplied output alone and report missing facts.
+    /// A selected command limits discovery to the scopes on its route.
+    pub fn apply_supplied(
         &mut self,
         context: &SpecContext,
         selected: Option<&CommandPath>,
@@ -1228,16 +1230,23 @@ pub fn command_at<'a>(root: &'a SpecCommand, path: &CommandPath) -> Option<&'a S
         .try_fold(root, |cmd, word| cmd.subcommands.get(word))
 }
 
-/// True when a KDL type annotation token names a colon-scoped Mise task type (such as `env:bin`, `fs:file`, or `demo:item`).
+/// Colon-scoped task names, including quoted Mise monorepo IDs such as
+/// `("//assets/models:item")`. Paths and ordinary Nu type expressions are distinct.
 pub fn is_task_type_name(token: &str) -> bool {
-    let trimmed = token.trim();
-    !trimmed.is_empty()
-        && trimmed.contains(':')
-        && !trimmed.contains('<')
-        && !trimmed.contains('>')
-        && trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_'))
+    let part = |word: &str| {
+        !word.is_empty()
+            && word
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    };
+    let Some((scope, name)) = token.trim().split_once(':') else {
+        return false;
+    };
+    let scope_ok = match scope.strip_prefix("//") {
+        Some(path) => path.is_empty() || path.split('/').all(part),
+        None => part(scope),
+    };
+    scope_ok && name.split(':').all(part)
 }
 
 fn split_type_args(inner: &str) -> Vec<&str> {

@@ -1,0 +1,6 @@
+# Explicit separators occur between groups. Ordinary flags apply once.
+{
+    cmd: [label],
+    invoke: "demo label [{args: {item: a, note: 'one two'}, flags: {label: x, allow: false, color: false}}, {args: {item: b}, flags: {}}] --verbose 1",
+    argv: [label, --verbose, "--label=x", "--allow=false", --no-color, a, "one two", ":::", b],
+}

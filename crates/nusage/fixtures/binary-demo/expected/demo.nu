@@ -9,23 +9,27 @@ def "nus word" []: any -> string {
     }
 }
 
-# The argv for a wrapper's parameters: positionals in order, absent ones dropped, each
-# preceded by the clause-scoped flags, then the other flags. A flag goes by its value: a
-# switch once when on, a count that many times, a list once per item with its value, any
-# other value once with its value; null and false add nothing.
+# The argv for one invocation or clause occurrence. Scoped flags precede its
+# positionals. Ordinary flags come before all rows, never inside a row.
 def "nus argv" [
     positionals: list<any>, flags: record, scoped: record = {}
     --forward: list<any>  # The remaining words belong to the invoked command.
     --separate            # Its first argument requires a literal --.
+    --rows: list<list<string>>
+    --separator: string
 ]: nothing -> list<string> {
-    let scoped = $scoped | nus flag-words
     let words = $positionals | compact | each { nus word }
-    let instances = if ($words | is-empty) {
-        $scoped
-    } else {
-        $words | each {|word| $scoped ++ [$word] } | flatten
+    let argv = ($scoped | nus flag-words) ++ $words ++ ($flags | nus flag-words)
+    if $rows != null {
+        let instances = $rows | enumerate | each {|row|
+            if $row.index == 0 or $separator == null {
+                $row.item
+            } else {
+                [$separator ...$row.item]
+            }
+        } | flatten
+        return ($argv ++ $instances)
     }
-    let argv = $instances ++ ($flags | nus flag-words)
     if $forward == null { return $argv }
     let tail = $forward | compact | each { nus word }
     if $separate and ($tail | is-not-empty) { $argv ++ [--] ++ $tail } else { $argv ++ $tail }
@@ -174,6 +178,17 @@ cmd tag help=\"Tag items\" {
         arg <item> help=\"Item to tag\"
     }
 }
+cmd label help=\"Label groups\" {
+    clause groups separator=::: {
+        flag --label {
+            arg <label>
+        }
+        flag --allow bool_value=#true
+        flag --color negate=--no-color
+        arg <item>
+        arg \"[note]\" required=#false
+    }
+}
 "
     nus candidates $place $buffer demo "-" $spec
 }
@@ -270,9 +285,61 @@ export def "demo events" [
         arg "<item>" help="Item to tag"
     }'
 export def "demo tag" [
-    ...item: string,       # Item to tag
-    --verbose (-v): int,   # Say more
-    --label (-l): string,  # Label for the item that follows
+    items: list<record> = [],  # Ordered items rows: record<args: record<item: string>, flags: record<label: oneof<string, nothing>>>
+    --verbose (-v): int,       # Say more
 ]: nothing -> string {
-    ^demo tag ...(nus argv [...$item] {--verbose: $verbose} {--label: $label})
+    let __nus_input: list<record> = $items
+    let __nus_rows = $__nus_input | each {
+        let row: record = $in
+        if ($row | columns | any {|key| $key not-in [args, flags]}) { error make {msg: "unknown clause field in row, expected [args, flags]"} }
+        let args: record = (if "args" in $row { $row.args } else { {} })
+        if ($args | columns | any {|key| $key not-in [item]}) { error make {msg: "unknown clause field in args, expected [item]"} }
+        if not ("item" in $args) { error make {msg: "missing clause args.item"} }
+        let flags: record = (if "flags" in $row { $row.flags } else { {} })
+        if ($flags | columns | any {|key| $key not-in [label]}) { error make {msg: "unknown clause field in flags, expected [label]"} }
+        let usage = {
+            args: {item: (if "item" in $args { $args."item" } else { null })}
+            flags: {label: (if "label" in $flags { $flags."label" } else { null })}
+        }
+        let checked: record<args: record<item: string>, flags: record<label: oneof<string, nothing>>> = $usage
+        $checked
+    }
+    ^demo tag ...(nus argv [] {--verbose: $verbose} --rows ($items | each {|row| nus argv [$row.args?.item?] {} {--label: $row.flags?.label?} }))
+}
+
+# Label groups
+@usage 'clause "groups" separator=":::" {
+        flag "--label <label>" require_equals=#true
+        flag "--allow" bool_value=#true
+        flag "--color" negate="--no-color"
+        arg "<item>"
+        arg "[note]"
+    }'
+export def "demo label" [
+    groups: list<record> = [],  # Ordered groups rows: record<args: record<item: string, note: oneof<string, nothing>>, flags: record<label: oneof<string, nothing>, allow: bool, color: bool>>
+    --verbose (-v): int,        # Say more
+]: nothing -> string {
+    let __nus_input: list<record> = $groups
+    if ($groups | is-empty) { error make {msg: "expected at least one row in groups"} }
+    let __nus_rows = $__nus_input | each {
+        let row: record = $in
+        if ($row | columns | any {|key| $key not-in [args, flags]}) { error make {msg: "unknown clause field in row, expected [args, flags]"} }
+        let args: record = (if "args" in $row { $row.args } else { {} })
+        if ($args | columns | any {|key| $key not-in [item, note]}) { error make {msg: "unknown clause field in args, expected [item, note]"} }
+        if not ("item" in $args) { error make {msg: "missing clause args.item"} }
+        let flags: record = (if "flags" in $row { $row.flags } else { {} })
+        if ($flags | columns | any {|key| $key not-in [label, allow, color]}) { error make {msg: "unknown clause field in flags, expected [label, allow, color]"} }
+        let usage = {
+            args: {item: (if "item" in $args { $args."item" } else { null }), note: (if "note" in $args { $args."note" } else { null })}
+            flags: {label: (if "label" in $flags { $flags."label" } else { null }), allow: (if "allow" in $flags { $flags."allow" } else { false }), color: (if "color" in $flags { $flags."color" } else { false })}
+        }
+        let checked: record<args: record<item: string, note: oneof<string, nothing>>, flags: record<label: oneof<string, nothing>, allow: bool, color: bool>> = $usage
+        $checked
+    }
+    ^demo label ...(nus argv [] {--verbose: $verbose} --rows ($groups | each {|row| nus argv [$row.args?.item? $row.args?.note?] {} {
+        "--label=": $row.flags?.label?
+        "--allow=": ([$row.flags?.allow?] | compact)
+        --color: $row.flags?.color?
+        --no-color: ($row.flags?.color? == false)
+    } }) --separator ":::")
 }

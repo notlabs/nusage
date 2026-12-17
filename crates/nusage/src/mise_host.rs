@@ -162,6 +162,12 @@ enum MiseTasksQuery {
 }
 
 fn query_mise_tasks(dir: &Path) -> MiseTasksQuery {
+    // A filename such as `select.nu` has the empty path as its parent.
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
     let output = match Process::new("mise")
         .args(["tasks", "ls", "--all", "--hidden", "--json"])
         .current_dir(dir)
@@ -371,6 +377,12 @@ fn resolve_live_templates(
         );
     }
     Ok(templates)
+}
+
+pub(crate) fn search_provider(name: &str) -> Result<BTreeMap<String, SuppliedTaskType>, String> {
+    let dir = std::env::current_dir().map_err(|e| e.to_string())?;
+    resolve_live_task_types(&dir, vec![(name.to_owned(), dir.clone(), 1)], &mut None)
+        .map_err(|why| why.to_string())
 }
 
 fn resolve_live_task_types(

@@ -154,9 +154,18 @@ fn complete<'a>(
             if !(span.start..=span.end).contains(&offset) {
                 continue;
             }
-            let (_, parent) = field.split_last()?;
-            let Type::Record(columns) = view.field_type(parent)? else {
-                return None;
+            let (_, parent) = field.members.split_last()?;
+            let ty = view.field_type(parent)?;
+            let (columns, projected) = match ty.as_ref() {
+                Type::Record(columns) => (columns, false),
+                Type::Table(columns) => (columns, true),
+                Type::List(row) => {
+                    let Type::Record(columns) = row.as_ref() else {
+                        return None;
+                    };
+                    (columns, true)
+                }
+                _ => return None,
             };
             let prefix = document.text.get(span.start..offset)?;
             let range = document.range(
@@ -168,8 +177,13 @@ fn complete<'a>(
                     .iter()
                     .filter(|(name, _)| name.starts_with(prefix))
                     .map(|(name, ty)| {
+                        let detail = if projected {
+                            Type::list(ty.clone()).to_string()
+                        } else {
+                            ty.to_string()
+                        };
                         json!({
-                            "label": name, "kind": 5, "detail": ty.to_string(),
+                            "label": name, "kind": 5, "detail": detail,
                             "textEdit": {"range": range, "newText": name}
                         })
                     })
@@ -248,6 +262,36 @@ export def list [request] { $request.flags.all }
             fields[0]["textEdit"]["range"]["start"],
             fields[0]["textEdit"]["range"]["end"]
         );
+    }
+
+    #[test]
+    fn clause_completion_follows_rows_and_projected_columns() {
+        let path = std::env::temp_dir().join("nusage-clause-completion.nu");
+        let source = r#"#!/usr/bin/env nus
+#USAGE subcommand_required #true
+#USAGE cmd "tag" {
+#USAGE     clause "loras" {
+#USAGE         arg "<lora>"
+#USAGE         flag (float)"--strength <strength>" default="1.0"
+#USAGE     }
+#USAGE }
+export def tag [request] {
+    let rows = $request.clauses.loras
+    let first = $rows.0
+    $first.flags.st
+    $rows.flags.st
+}
+"#;
+        let mut state = State::default();
+        let uri = open(&mut state, &path, source);
+        for (through, expected) in [
+            ("$first.flags.st", "float"),
+            ("$rows.flags.st", "list<float>"),
+        ] {
+            let fields = items(&mut state, &uri, through);
+            assert_eq!(fields[0]["label"], "strength");
+            assert_eq!(fields[0]["detail"], expected);
+        }
     }
 
     #[test]
