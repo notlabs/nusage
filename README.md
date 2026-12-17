@@ -312,5 +312,7 @@ Infrastructure tests are co-located `*_test.nu` suites run by Nutest; each confi
 mise run //:test
 ```
 
+`mise run //:check:affected <base>` runs the root check and each affected project's check for committed changes through HEAD, as on pull requests.
+Mise also reports tasks whose dependencies read changed files in other projects. Using project membership for entry points keeps fixture edits scoped to the nusage test and fixture verification alongside the root check.
 `//graph:test`, included in the root check, tests the affected-selection matrix in isolated JJ workspaces with independent Git baselines.
 It inspects `--affected-json` and forgets each workspace and removes its temporary directory after success or failure.
