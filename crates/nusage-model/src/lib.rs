@@ -557,9 +557,16 @@ pub fn reader_for(media_type: &str) -> Option<&'static str> {
 pub struct TaskType {
     /// The mise task name, e.g. `env:bin`, `fs:file`, `forge:issue`.
     pub task: String,
-    /// Absolute path to the `.nu` module exporting `parse`, `render`, and `choices`.
+    /// Provider selected by the host. A lookup is distinct from optional search.
     pub module: PathBuf,
-    /// For declarative template-backed tasks (e.g. `extends = "change"`), the task kind name passed as the first argument to the template module's `parse`/`render`/`choices`.
+    /// Exact resolver, either the trusted lookup export or a legacy parse converter.
+    pub lookup: &'static str,
+    pub output: String,
+    /// Optional result type of the provider's search export.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search: Option<String>,
+
+    /// First argument to a shared provider's exact resolver and search exports.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind_arg: Option<String>,
 }

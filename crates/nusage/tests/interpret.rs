@@ -1917,6 +1917,182 @@ fn mise_binding_follows_the_dispatched_project_and_native_cache() {
 
 #[cfg(unix)]
 #[test]
+fn task_lookup_and_search_are_separate_and_offline_checks_do_not_execute_either() {
+    if ["nu", "mise"]
+        .iter()
+        .any(|tool| Command::new(tool).arg("--version").output().is_err())
+    {
+        assert!(std::env::var("CI").as_deref() != Ok("true"));
+        return;
+    }
+    let dir = scripts(&[
+        ("mise.toml", "[tasks.\"demo:item\"]\nfile=\"items.nu\"\n"),
+        (
+            "items.nu",
+            r#"#!/usr/bin/env nus
+export def lookup [id: string]: nothing -> record<id: string, title: string, attrs: record<rank: int>> {
+  $id | save --raw --append lookup-marker
+  if $id == 'bad' { error make {msg: 'unknown item'} }
+  if $id == 'wrong' { return {id: 'changed', title: 'stale', attrs: {rank: 1}} }
+  if $id == 'malformed' { return ({id: $id, title: 'valid', attrs: {rank:'old'}} | to nuon | from nuon) }
+  {id: $id, title: 'valid', attrs: {rank: 1}}
+}
+export def search [prefix: string]: nothing -> list<record<id: string, title: string>> {
+  $prefix | save --raw --append search-marker
+  if $prefix == 'invalid' { return ([{id: 'one', title: 'ok'} {id: 'two', title: 2}] | to nuon | from nuon) }
+  [{id: 'page', title: $prefix}]
+}
+"#,
+        ),
+        (
+            "select.nu",
+            r#"#!/usr/bin/env nus
+#USAGE arg (demo:item)"[item]..."
+#USAGE flag (demo:item)"--also <item>"
+def main [usage] {
+  "ran" | save --raw --append handler-marker
+  $usage | to json -r
+}
+"#,
+        ),
+    ]);
+    let env = mise_isolated_env(&dir);
+    let ctx =
+        serde_json::json!({"task_types":{"demo:item":{"module":dir.join("items.nu")}}}).to_string();
+    let invoke = |cmd: &str, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_nus"))
+            .current_dir(&dir)
+            .envs(env.iter().map(|(k, v)| (*k, v)))
+            .args([cmd, "--context-json", &ctx])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let report = |args: &[&str]| {
+        let out = invoke("explain", args);
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let valid = report(&["select.nu"]);
+    assert_eq!(valid["valid"], true, "{valid}");
+    let pending = report(&["select.nu", "--", "a", "a", "b"]);
+    assert!(
+        pending["valid"].is_null() && pending["usage"].is_null(),
+        "{pending}"
+    );
+    assert!(
+        pending["pending"].to_string().contains("$usage.args.item"),
+        "{pending}"
+    );
+    for cmd in ["check", "model", "prelude"] {
+        let out = invoke(cmd, &["select.nu"]);
+        assert!(out.status.success(), "{cmd}: {out:?}");
+    }
+    let plan = invoke("plan", &["--strict", "select.nu", "--", "a"]);
+    assert_eq!(plan.status.code(), Some(1), "{plan:?}");
+    assert!(
+        stdout(&plan).contains("requires a live provider"),
+        "{plan:?}"
+    );
+    let replay = invoke(
+        "plan",
+        &[
+            "--strict",
+            "--args-json",
+            r#"{"args":{"item":[{"id":"a","title":"saved","attrs":{"rank":1}}]}}"#,
+            "select.nu",
+        ],
+    );
+    assert_eq!(replay.status.code(), Some(1), "{replay:?}");
+    assert!(
+        stdout(&replay).contains("requires a live provider"),
+        "{replay:?}"
+    );
+    for file in ["lookup-marker", "search-marker", "handler-marker"] {
+        assert!(!dir.join(file).exists(), "{file}");
+    }
+
+    let suggestions = invoke("search", &["demo:item", "two words"]);
+    assert!(suggestions.status.success(), "{suggestions:?}");
+    assert!(stdout(&suggestions).contains("page"), "{suggestions:?}");
+    assert!(!dir.join("lookup-marker").exists());
+    let selected = nus_with(
+        &dir,
+        "select.nu",
+        &["a", "a", "b", "--also", "b"],
+        None,
+        &env,
+    )
+    .unwrap();
+    assert!(selected.status.success(), "{selected:?}");
+    let values: serde_json::Value = serde_json::from_slice(&selected.stdout).unwrap();
+    let ids = values["args"]["item"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["a", "a", "b"]);
+    assert_eq!(values["flags"]["also"]["id"], "b");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("lookup-marker")).unwrap(),
+        "ab"
+    );
+    for id in ["bad", "wrong", "malformed"] {
+        let refused = nus_with(&dir, "select.nu", &[id], None, &env).unwrap();
+        assert!(!refused.status.success(), "{refused:?}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.join("handler-marker")).unwrap(),
+        "ran"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("search-marker")).unwrap(),
+        "two words"
+    );
+    let invalid = invoke("search", &["demo:item", "invalid"]);
+    assert!(!invalid.status.success(), "{invalid:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn provider_metadata_cannot_substitute_for_a_callable_export() {
+    let dir = scripts(&[(
+        "typed.nu",
+        "#!/usr/bin/env nus\n#USAGE arg (demo:item)\"<item>\"\n$usage\n",
+    )]);
+    let module = dir.join("items.nu");
+    let test = |src: &str, output: &str| {
+        std::fs::write(&module, src).unwrap();
+        let ctx =
+            serde_json::json!({"task_types":{"demo:item":{"module":module,"return_type":output}}})
+                .to_string();
+        let check = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .current_dir(&dir)
+            .args(["check", "--context-json", &ctx, "typed.nu"])
+            .output()
+            .unwrap();
+        assert!(!check.status.success(), "{src}: {check:?}");
+        assert!(
+            String::from_utf8_lossy(&check.stderr).contains("demo:item"),
+            "{check:?}"
+        );
+    };
+    for bad in [
+        "def parse [id: string]: nothing -> string { $id }",
+        "export def parse [id: int]: nothing -> string { 'a' }",
+        "export def parse [id: string] { $id }",
+        "export def parse [id: string]: nothing -> int { 1 }",
+        "export def lookup [id: string]: nothing -> string { $id }",
+        "export def parse [id: string]: nothing -> string { $id }\nexport def search [q: string]: nothing -> list<string> { [$q] }",
+    ] {
+        test(bad, "string");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn module_scripts_mise_extends_and_task_type_annotations_work_end_to_end() {
     if Command::new("mise").arg("--version").output().is_err() {
         assert!(

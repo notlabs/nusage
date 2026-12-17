@@ -1234,36 +1234,63 @@ fn resolve_task_type(
             "task type `{task_name}` was not found in the supplied Mise task context"
         ))
     })?;
-    let source = std::fs::read_to_string(&supplied.module).map_err(|err| {
-        at(format!(
-            "task type `{task_name}` module `{}` cannot be read: {err}",
-            supplied.module.display()
-        ))
-    })?;
-    let kind_arg = supplied.kind_arg.clone().or_else(|| {
-        (nusage_nu::exported_positional_arity(&source, "parse") == Some(2))
-            .then(|| task_name.to_string())
-    });
-    let nu_ty = supplied
-        .return_type
-        .clone()
-        .or_else(|| nusage_spec::own_output_type(&supplied.module))
-        .or_else(|| nusage_nu::exported_return_type(&source, "parse"))
-        .unwrap_or_else(|| {
-            if kind_arg.is_some() {
-                "record".to_string()
-            } else {
-                "string".to_string()
-            }
+    let provider = TaskType::from_module(task_name, supplied).map_err(at)?;
+    let ty = provider.output.clone();
+    Ok((provider, ty))
+}
+
+impl TaskType {
+    /// Check the provider's interface without running it. The selected export owns
+    /// the exact result; the module's CLI output can describe an entire catalog.
+    pub fn from_module(
+        task: &str,
+        supplied: &nusage_spec::SuppliedTaskType,
+    ) -> Result<Self, String> {
+        let module = std::path::absolute(&supplied.module).map_err(|why| why.to_string())?;
+        let source = std::fs::read_to_string(&module).map_err(|why| {
+            format!(
+                "task type {task} module {} cannot be read: {why}",
+                module.display()
+            )
+        })?;
+        let exports = nusage_nu::task_exports(&module, &source)
+            .map_err(|why| format!("task type {task} module {}: {why}", module.display()))?;
+        if supplied.kind_arg.is_some() && !exports.shared {
+            return Err(format!(
+                "task type {task}: kind_arg requires a two-argument export"
+            ));
+        }
+        let kind_arg = exports
+            .shared
+            .then(|| supplied.kind_arg.clone().unwrap_or_else(|| task.to_owned()));
+        let mut output = exports.result.to_string();
+        // Preserve the more specific syntax shape (e.g. path over string) for
+        // legacy parse converters, but never override a contradictory signature.
+        let declared = supplied.return_type.clone().or_else(|| {
+            (exports.lookup == "parse")
+                .then(|| nusage_spec::own_output_type(&module))
+                .flatten()
         });
-    Ok((
-        TaskType {
-            task: task_name.to_string(),
-            module: supplied.module.clone(),
+        if let Some(ty) = declared {
+            if nu_type(&NuType(ty.clone()))? != exports.result {
+                return Err(format!(
+                    "task type {task}: declared {ty} does not match {} result {output}",
+                    exports.lookup
+                ));
+            }
+            if matches!(ty.as_str(), "path" | "directory" | "glob") {
+                output = ty;
+            }
+        }
+        Ok(Self {
+            task: task.to_string(),
+            module,
             kind_arg,
-        },
-        nu_ty,
-    ))
+            lookup: exports.lookup,
+            output,
+            search: exports.search.map(|ty| ty.to_string()),
+        })
+    }
 }
 
 fn param_default(
@@ -2717,7 +2744,7 @@ cmd "get" {
         std::fs::write(dir.join("mise.toml"), "").unwrap();
         std::fs::write(
             dir.join(".config/mise/tasks/env/bin.nu"),
-            "#!/usr/bin/env nus\n#USAGE output (path)\"nuon\" default=#true\nexport def parse [raw: string]: nothing -> path { $raw | into path }\n",
+            "#!/usr/bin/env nus\n#USAGE output (path)\"nuon\" default=#true\nexport def parse [raw: string]: nothing -> path { $raw | path expand }\n",
         )
         .unwrap();
         let script = dir.join(".config/mise/tasks/app/open.nu");

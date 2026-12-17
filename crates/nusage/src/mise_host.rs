@@ -373,6 +373,12 @@ fn resolve_live_templates(
     Ok(templates)
 }
 
+pub(crate) fn search_provider(name: &str) -> Result<BTreeMap<String, SuppliedTaskType>, String> {
+    let dir = std::env::current_dir().map_err(|e| e.to_string())?;
+    resolve_live_task_types(&dir, vec![(name.to_owned(), dir.clone(), 1)], &mut None)
+        .map_err(|why| why.to_string())
+}
+
 fn resolve_live_task_types(
     root: &Path,
     refs: Vec<(String, PathBuf, usize)>,

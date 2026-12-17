@@ -172,51 +172,116 @@ pub fn interpret(script: &Path, args: &[String]) -> Result<i32, Diagnostic> {
     })
 }
 
-fn task_parse_call(tt: &TaskType, raw_var: &str) -> String {
+fn task_call(tt: &TaskType, export: &str, value: &str) -> String {
     let module = nusage_nu::word(&tt.module.to_string_lossy());
-    match &tt.kind_arg {
-        Some(kind) => {
-            let kind_word = nusage_nu::word(kind);
-            format!("(do {{ use {module} parse; parse {kind_word} {raw_var} }})")
-        }
-        None => format!("(do {{ use {module} parse; parse {raw_var} }})"),
-    }
+    let kind = tt
+        .kind_arg
+        .as_deref()
+        .map(nusage_nu::word)
+        .unwrap_or_default();
+    format!("(do {{ use {module} {export}; {export} {kind} {value} }})")
 }
 
-fn resolve_task_value_block(task_types: &[TaskType], raw_var: &str) -> String {
-    if task_types.len() == 1 {
-        return task_parse_call(&task_types[0], raw_var);
-    }
-    let branches: Vec<String> = task_types
-        .iter()
-        .map(|tt| {
-            let call = task_parse_call(tt, raw_var);
-            format!(
-                "(try {{ {{ok: true, val: {call}}} }} catch {{|__e| {{ok: false, err: $__e.msg}} }})"
-            )
-        })
-        .collect();
-    format!(
-        "(do {{ let __res = [{}]; let __hits = ($__res | where ok); if ($__hits | length) == 1 {{ $__hits.0.val }} else if ($__hits | length) > 1 {{ error make --unspanned {{msg: $\"ambiguous value ({raw_var}) matched multiple task types\"}} }} else {{ error make --unspanned {{msg: ($__res | get err | str join '; ')}} }} }})",
-        branches.join(" ")
-    )
-}
-
-fn emit_task_resolution(code: &mut String, section: &str, param: &Param) {
-    if param.task_types.is_empty() {
-        return;
-    }
-    let field = &param.key;
-    if param.is_list() {
-        let parsed = resolve_task_value_block(&param.task_types, "$__item");
-        code.push_str(&format!(
-            "let usage = ($usage | upsert {section}.{field} ($usage.{section}.{field} | each {{|__item| {parsed} }}))\n"
-        ));
+/// Explicit, live search. Suggestions may be a partial page. Only the exact
+/// resolver determines membership, including for IDs absent from that page.
+pub(crate) fn search(tt: &TaskType, prefix: &str) -> Result<(), String> {
+    let output = tt
+        .search
+        .as_ref()
+        .ok_or_else(|| format!("task type {} has no search export", tt.task))?;
+    let call = task_call(tt, "search", "$env.NUS_SEARCH_PREFIX");
+    let code = format!(
+        r#"
+let rows: {output} = {call}
+if ($rows | each {{|row| $row.id }} | uniq | length) != ($rows | length) {{
+    error make --unspanned {{msg: "search returned duplicate IDs"}}
+}}
+$rows | to nuon"#
+    );
+    let status = Process::new(crate::nu::real_nu())
+        .args(["-n", "-c", &code])
+        .env("NUS_SEARCH_PREFIX", prefix)
+        .status()
+        .map_err(|why| why.to_string())?;
+    if status.success() {
+        Ok(())
     } else {
-        let parsed = resolve_task_value_block(&param.task_types, "$__v");
+        Err(format!("search failed for {} ({status})", tt.task))
+    }
+}
+
+/// Collect each distinct ID once per provider in this invocation. The original
+/// argument lists are mapped through these immutable results, including duplicates.
+fn emit_task_resolution(code: &mut String, command: &Command) {
+    let fields = command
+        .positionals
+        .iter()
+        .map(|p| ("args", p))
+        .chain(command.flags.iter().map(|p| ("flags", p)))
+        .filter(|(_, p)| !p.task_types.is_empty())
+        .collect::<Vec<_>>();
+    let mut providers = std::collections::BTreeMap::new();
+    for (section, param) in &fields {
+        for tt in &param.task_types {
+            let (_, inputs) = providers
+                .entry(&tt.task)
+                .or_insert_with(|| (tt, Vec::new()));
+            inputs.push(format!("$usage.{section}.{}", param.key));
+        }
+    }
+    let mut refs = std::collections::BTreeMap::new();
+    for (index, (task, (tt, inputs))) in providers.into_iter().enumerate() {
+        let call = task_call(tt, tt.lookup, "$__id");
+        // A provider can return early. Check the collected result at the caller,
+        // where Nu enforces nested record fields as well.
+        let output = &tt.output;
+        let require_id = if tt.lookup == "lookup" {
+            r#"if $__val.id != $__id { error make --unspanned {msg: "lookup returned a different ID"} }"#
+        } else {
+            ""
+        };
+        let values = inputs.join(" ");
+        let name = format!("__nus_refs_{index}");
+        refs.insert(task, name.clone());
         code.push_str(&format!(
-            "let usage = ($usage | upsert {section}.{field} (let __v = $usage.{section}.{field}; if $__v != null {{ {parsed} }} else {{ null }}))\n"
+            r#"
+let {name} = ([{values}] | flatten | compact | uniq | reduce -f {{}} {{|__id, __cache|
+    let __entry = (try {{
+        let __val: {output} = {call}
+        {require_id}
+        {{ok: true, val: $__val}}
+    }} catch {{|__e| {{ok: false, err: $__e.msg}} }})
+    $__cache | insert $__id $__entry
+}})
+"#
         ));
+    }
+    for (section, param) in fields {
+        let branches = param
+            .task_types
+            .iter()
+            .map(|tt| format!("(${} | get $__id)", refs[&tt.task]))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let resolve = format!(
+            r#"
+let __results = [{branches}]
+let __hits = ($__results | where ok)
+if ($__hits | length) == 1 {{
+    $__hits.0.val
+}} else if ($__hits | length) > 1 {{
+    error make --unspanned {{msg: $"ambiguous value ($__id) matched multiple task types"}}
+}} else {{
+    error make --unspanned {{msg: ($__results | get err | str join '; ')}}
+}}"#
+        );
+        let path = format!("{section}.{}", param.key);
+        let expr = if param.is_list() {
+            format!("$usage.{path} | each {{|__id| {resolve} }}")
+        } else {
+            format!("let __id = $usage.{path}; if $__id != null {{ {resolve} }}")
+        };
+        code.push_str(&format!("let usage = ($usage | upsert {path} ({expr}))\n"));
     }
 }
 
@@ -240,12 +305,7 @@ fn program(
     }
     code.push_str(&format!("let usage = {}\n", nusage_nu::nuon(record)));
     if let Some(cmd) = command {
-        for param in &cmd.positionals {
-            emit_task_resolution(&mut code, "args", param);
-        }
-        for param in &cmd.flags {
-            emit_task_resolution(&mut code, "flags", param);
-        }
+        emit_task_resolution(&mut code, cmd);
     }
     let mut stdin_var = "in";
     if has_stdin
