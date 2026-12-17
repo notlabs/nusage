@@ -258,13 +258,7 @@ impl Context<'_> {
         let cmds: Vec<&SpecCommand> = chain.iter().map(|level| level.cmd).collect();
         let mut usage = CommandUsage::for_path(cmd, ancestors);
 
-        // A command declares its positionals at the top level or in its clause, not both. A
-        // clause repeats, so its one positional is the def's rest parameter, each instance an
-        // item; a clause of several positionals is declared once, as a `def` is flat.
-        let repeats = cmd
-            .clause
-            .as_ref()
-            .is_some_and(|clause| clause.args.len() == 1);
+        // The clause repeats. Each member keeps its declared cardinality within the row.
         let mut positionals = cmd
             .args
             .iter()
@@ -275,7 +269,7 @@ impl Context<'_> {
                     .flat_map(|clause| clause.args.iter())
                     .map(|arg| (arg, true)),
             )
-            .map(|(arg, clause)| self.positional(arg, here, clause, clause && repeats))
+            .map(|(arg, clause)| self.positional(arg, here, clause))
             .collect::<Result<Vec<_>, _>>()?;
 
         // A binary mount supplies its subcommands in the caller's directory. Keep
@@ -290,7 +284,7 @@ impl Context<'_> {
                 .var(true)
                 .double_dash(usage::SpecDoubleDashChoices::Automatic)
                 .build();
-            let mut tail = self.positional(&args, here, false, false)?;
+            let mut tail = self.positional(&args, here, false)?;
             tail.usage = None;
             tail.completer = Some(Completer::Spec);
             positionals.push(tail);
@@ -572,13 +566,12 @@ impl Context<'_> {
         node.value_type()
     }
 
-    /// A positional as declared at `level`; `repeats` makes it the rest parameter whatever usage says, for a clause's.
+    /// A positional as declared at `level`.
     fn positional(
         &self,
         arg: &SpecArg,
         level: Level<'_>,
         clause: bool,
-        repeats: bool,
     ) -> Result<Param, Diagnostic> {
         let node = arg_node(level.header, arg);
         let found = self.completer_for(arg, level, ProviderKind::Arg, &arg.name)?;
@@ -590,7 +583,7 @@ impl Context<'_> {
             node,
             self.spec_context,
         )?;
-        let kind = if arg.var || repeats {
+        let kind = if arg.var {
             ParamKind::Rest
         } else if arg.required {
             ParamKind::Required
@@ -2500,8 +2493,8 @@ cmd "run" {
     flag "--pair" { arg "<value>..." var_min=2 var_max=3 }
     flag "--hidden" hide=#true
     clause "source" separator=":::" {
-        arg "<name>"
-        flag "--follow"
+        arg (path)"<name>"
+        flag "--strength" { arg (float)"<strength>" }
     }
 }
 "#;
@@ -2528,7 +2521,9 @@ cmd "run" {
             Some(":::")
         );
         assert!(run.flags[2].clause);
-        assert_eq!(run.positionals[0].kind, ParamKind::Rest);
+        assert_eq!(run.flags[2].ty.as_str(), "float");
+        assert_eq!(run.positionals[0].ty.as_str(), "path");
+        assert_eq!(run.positionals[0].kind, ParamKind::Required);
         assert!(
             matches!(&run.positionals[0].usage, Some(ParamUsage::Arg(a)) if a.required && !a.var)
         );

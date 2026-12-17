@@ -686,7 +686,7 @@ pub struct Param {
     /// Whether the flag is inherited from an ancestor's `global=#true`.
     pub inherited: bool,
     /// Whether it belongs to the command's `clause`, usage's repeatable group of flags and positionals (`mise use --postinstall X node@24 --postinstall Y python@3`).
-    /// A `def` is flat: a clause's positionals are the command's, its flags go before every instance on the argv, and the `$usage` of a script collects a repeated positional across the instances and takes a flag from the first.
+    /// The parameter's type and cardinality describe its value within one row.
     pub clause: bool,
 }
 
