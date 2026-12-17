@@ -350,6 +350,9 @@ impl Run for Validate {
 /// Put the script's arguments after `--`.
 #[derive(Args)]
 pub struct Parse {
+    /// Supply template, task type and mount facts as JSON
+    #[usage(long)]
+    context_json: Option<String>,
     /// The script
     #[usage(value_hint = usage_rs::ValueHint::FilePath)]
     script: PathBuf,
@@ -361,7 +364,10 @@ impl Run for Parse {
     type Output = Result<(), String>;
 
     fn run(self) -> Self::Output {
-        match crate::parse(&self.script, &self.args).map_err(|e| e.to_string())? {
+        let context = facts(self.context_json.as_deref())?;
+        match crate::parse_with_context(&self.script, &self.args, Some(&context))
+            .map_err(|e| e.to_string())?
+        {
             crate::Parsed::Record(record) => {
                 println!("{}", nusage_nu::nuon(&record));
                 Ok(())

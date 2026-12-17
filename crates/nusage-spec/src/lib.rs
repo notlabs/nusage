@@ -38,6 +38,6 @@ pub use require::{CommandRequirements, NODE as REQUIRE_NODE, RequirementSpec};
 pub use tree::{
     Assembled, CommandPath, Dependency, DependencyKind, Provider, Source, assemble,
     assemble_directory, assemble_http, assemble_in, assemble_in_with_context, assemble_protocol,
-    assemble_text, assemble_with, assemble_with_context, command_at, declare_in, is_task_type_name,
-    run_mount, task_type_refs,
+    assemble_text, assemble_with, assemble_with_context, command_at, declare_for_record,
+    declare_in, is_task_type_name, task_type_refs,
 };

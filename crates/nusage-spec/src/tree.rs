@@ -244,7 +244,7 @@ pub fn assemble_http(
     overlays: &[PathBuf],
     http: &Path,
 ) -> Result<Assembled, Diagnostic> {
-    let mut assembled = assemble_from(source, overlays, &Texts::new(), None)?;
+    let mut assembled = read_tree(source, overlays, &Texts::new(), None)?;
     if !matches!(assembled.source, Source::Binary) {
         return Err(Diagnostic::new(
             http,
@@ -261,7 +261,7 @@ pub fn assemble_protocol(
     overlays: &[PathBuf],
     protocol_file: &Path,
 ) -> Result<Assembled, Diagnostic> {
-    let mut assembled = assemble_from(source, overlays, &Texts::new(), None)?;
+    let mut assembled = read_tree(source, overlays, &Texts::new(), None)?;
     if !matches!(assembled.source, Source::Binary) {
         return Err(Diagnostic::new(
             protocol_file,
@@ -304,9 +304,28 @@ pub fn declare_in(
     texts: &Texts,
     context: &SpecContext,
 ) -> Result<Assembled, Diagnostic> {
+    declarations(source, texts, context, None)
+}
+
+/// Read the declarations for a record whose canonical command is already known.
+pub fn declare_for_record(
+    source: &Path,
+    texts: &Texts,
+    context: &SpecContext,
+    command: &CommandPath,
+) -> Result<Assembled, Diagnostic> {
+    declarations(source, texts, context, Some(command))
+}
+
+fn declarations(
+    source: &Path,
+    texts: &Texts,
+    context: &SpecContext,
+    selected: Option<&CommandPath>,
+) -> Result<Assembled, Diagnostic> {
     let mut out = read_tree(source, &[], texts, Some(context))?;
     if matches!(out.source, Source::Scripts { .. }) {
-        out.apply_supplied(context)?;
+        out.apply_supplied(context, selected)?;
     }
     Ok(out)
 }
@@ -885,6 +904,30 @@ impl Assembled {
         Ok(self)
     }
 
+    /// Adopt the exact commands Usage expanded along one invocation.
+    /// A mount may depend on prefix flags and can itself contain deferred providers.
+    pub fn apply_route(&mut self, commands: &[SpecCommand]) -> Result<(), Diagnostic> {
+        if !commands.iter().any(|c| !c.mounts.is_empty()) {
+            return Ok(());
+        }
+        let mut current = &mut self.spec.cmd;
+        for (index, cmd) in commands.iter().enumerate() {
+            if index != 0 {
+                current = current.subcommands.get_mut(&cmd.name).ok_or_else(|| {
+                    Diagnostic::new(
+                        &self.headers[&CommandPath::root()].path,
+                        format!("missing routed command `{}`", cmd.name),
+                    )
+                })?;
+            }
+            if !cmd.mounts.is_empty() {
+                current.clone_from(cmd);
+            }
+        }
+        self.spec.restamp();
+        self.finish_scripts()
+    }
+
     fn finish_scripts(&mut self) -> Result<(), Diagnostic> {
         let root = CommandPath::root();
         let file = self.headers[&root].path.clone();
@@ -895,10 +938,17 @@ impl Assembled {
         resolve_providers(self)
     }
 
-    fn apply_supplied(&mut self, context: &SpecContext) -> Result<(), Diagnostic> {
+    fn apply_supplied(
+        &mut self,
+        context: &SpecContext,
+        selected: Option<&CommandPath>,
+    ) -> Result<(), Diagnostic> {
         // Usage joins complete sets of mounts. Keep incomplete sites intact
         // so its argv parser can report exactly which provider a route needs.
         let mut deferred = BTreeMap::new();
+        let declared_child = selected
+            .and_then(|path| path.words().first())
+            .is_some_and(|first| self.spec.cmd.subcommands.contains_key(first));
         for (path, header) in &self.headers {
             let Some(cmd) = path
                 .words()
@@ -909,6 +959,13 @@ impl Assembled {
             else {
                 continue;
             };
+            // A declared first word bypasses root discovery. Descending into a
+            // child, on the other hand, always applies that child's mounts.
+            if selected.is_some_and(|target| !target.words().starts_with(path.words()))
+                || (declared_child && path.is_root())
+            {
+                cmd.mounts.clear();
+            }
             for mount in &cmd.mounts {
                 if !context.mount_outputs.contains_key(&mount.run) {
                     self.unresolved.push(Dependency {
@@ -999,7 +1056,7 @@ fn mounts_in(cmd: &SpecCommand) -> Vec<String> {
 }
 
 /// A mount's command, by the shell; its standard output is the spec.
-pub fn run_mount(run: &str) -> Result<String, String> {
+fn run_mount(run: &str) -> Result<String, String> {
     let output = if cfg!(windows) {
         std::process::Command::new("cmd").args(["/C", run]).output()
     } else {

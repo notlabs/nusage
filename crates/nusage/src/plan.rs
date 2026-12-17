@@ -112,6 +112,7 @@ const EXPLICIT_ONLY_KEYS: &[&str] = &[
     "usage_specs",
     "templates",
     "task_types",
+    "mount_outputs",
 ];
 
 fn validate_task_info_object(obj: &serde_json::Map<String, JVal>) -> Result<(), String> {
@@ -556,7 +557,11 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
         let bound_from_usage = if options.args_json.is_some() {
             None
         } else if task.usage_spec.is_some() {
-            Some(bind_mise_task_args(task, &options.cli_args)?)
+            Some(bind_mise_task_args(
+                task,
+                &options.cli_args,
+                &context.mount_outputs,
+            )?)
         } else if task.file.is_none() {
             if !options.cli_args.is_empty() {
                 return Err(Diagnostic::new(
@@ -810,12 +815,8 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
         } else {
             path
         };
-        let (assembled, tree) = crate::mise_host::assemble_for_command(
-            &root,
-            &target,
-            &Texts::new(),
-            explicit_spec_ctx.as_ref(),
-        )?;
+        let (assembled, tree) =
+            crate::route::bound(&root, &target, &Texts::new(), explicit_spec_ctx.as_ref())?;
         let command = tree
             .commands
             .into_iter()
@@ -843,6 +844,7 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
             };
             args = bound;
         }
+        external_unsupported.extend(crate::route::pending(&selection.command, &args));
         if script_opt.as_deref() != Some(run) {
             source = read_source(run)?;
             script_opt = Some(run.to_path_buf());
@@ -1065,6 +1067,7 @@ fn query_mise_task_info(task_name: &str, dir: &Path) -> MiseQuery {
 fn bind_mise_task_args(
     task: &MiseTaskContext,
     cli_args: &[String],
+    mounts: &std::collections::BTreeMap<String, String>,
 ) -> Result<serde_json::Map<String, JVal>, Diagnostic> {
     let Some(spec_json) = task.usage_spec.as_ref() else {
         return Err(Diagnostic::new(
@@ -1085,6 +1088,7 @@ fn bind_mise_task_args(
 
     let parsed = usage::parse::Parser::new(&spec)
         .without_running_commands()
+        .with_mount_outputs(mounts.clone().into_iter().collect())
         .parse(&argv)
         .map_err(|err| {
             Diagnostic::new(Path::new(&task.name), format!("invalid arguments: {err}"))

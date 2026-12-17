@@ -23,6 +23,7 @@ mod nu;
 mod plan;
 mod prelude;
 mod protocol;
+mod route;
 mod shim;
 mod switch_overlay;
 mod validate;
