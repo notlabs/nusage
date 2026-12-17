@@ -1,10 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use nu_protocol::ast::{Expr, PathMember, Traverse};
-use nu_protocol::engine::{EngineState, StateWorkingSet};
-use nu_protocol::{Span, Type, Value, VarId};
+use nu_protocol::ast::{Block, Expr, Expression, PathMember, Traverse};
+use nu_protocol::engine::{EngineState, StateWorkingSet, VirtualPath};
+use nu_protocol::{BlockId, Span, Type, Value, VarId};
+use nusage_spec::Texts;
 
 use crate::SyntaxError;
 
@@ -16,7 +18,7 @@ pub(crate) static ENGINE: LazyLock<EngineState> =
 /// `dir` is where the module file will live, for what the parser resolves at parse time: `run`'s path, and `path self`, which is the file's own.
 /// The error names the line of generated Nushell at fault.
 pub fn check_module(name: &str, source: &str, dir: Option<&Path>) -> Result<(), SyntaxError> {
-    with_module(name, source, dir, false, |_, _| ())
+    with_module(name, source, dir, None, |_, _, _| ())
 }
 
 /// A definition of a parsed module, as Nushell sees it: what `scope commands` reports.
@@ -50,7 +52,7 @@ pub struct DeclFlag {
 /// The definitions the module declares, as Nushell parses them, after [`check_module`]'s check.
 /// Nushell's own `--help` flag is left out.
 pub fn signatures(name: &str, source: &str, dir: Option<&Path>) -> Result<Vec<Decl>, SyntaxError> {
-    with_module(name, source, dir, false, |working_set, module| {
+    with_module(name, source, dir, None, |working_set, module, _| {
         // Imports, private helpers and scripts parsed by `run` can all declare
         // names such as `main`. Only the module's own exports form its API.
         module
@@ -89,101 +91,235 @@ pub fn signatures(name: &str, source: &str, dir: Option<&Path>) -> Result<Vec<De
 }
 
 /// A public command and the definition it resolves to, including `export use`.
+#[derive(Debug, Clone)]
 pub struct Handler {
     pub file: PathBuf,
     pub definition: String,
+    /// Byte ranges in `file`, including when a different module re-exports this definition.
+    pub definition_span: Range<usize>,
+    pub parameter_span: Range<usize>,
     pub parameter: Type,
     /// Literal paths rooted in the handler's argument, tracked by Nu variable identity.
     pub fields: Vec<Vec<String>>,
+    /// The final checked member of each path in `fields`, in the same order.
+    pub field_spans: Vec<Range<usize>>,
+    // Keep the parsed bytes for diagnostics, including an unsaved imported module.
+    source: std::sync::Arc<[u8]>,
+    prefix_len: usize,
+}
+
+impl Handler {
+    pub fn line_at(&self, byte: usize) -> usize {
+        self.source
+            .iter()
+            .skip(self.prefix_len)
+            .take(byte)
+            .filter(|b| **b == b'\n')
+            .count()
+            + 1
+    }
 }
 
 /// Read a handler module without evaluating it.
 /// Public names belong to Usage and private definitions remain ordinary Nu helpers.
 pub fn handlers(file: &Path, source: &str) -> Result<BTreeMap<String, Handler>, SyntaxError> {
+    handlers_with_texts(file, source, &Texts::new())
+}
+
+/// Read an exported handler and its imports from the editor's current buffers.
+pub fn handlers_with_texts(
+    file: &Path,
+    source: &str,
+    texts: &Texts,
+) -> Result<BTreeMap<String, Handler>, SyntaxError> {
     let stem = file
         .file_stem()
         .and_then(|s| s.to_str())
         .ok_or_else(|| SyntaxError("expected a UTF-8 module name".into()))?;
-    with_module(stem, source, file.parent(), true, |ws, module| {
-        check_unique_exports(ws, module)?;
-        let mut handlers = BTreeMap::new();
-        for (export, id) in module
-            .decls
-            .iter()
-            .map(|(key, id)| (key.as_slice(), *id))
-            .chain(module.main.map(|id| (b"main".as_slice(), id)))
-        {
-            let name = String::from_utf8_lossy(export).into_owned();
-            let decl = ws.get_decl(id);
-            // A call prints the declaration's name as bare words. Let Nu
-            // distinguish words like `v2` from pipes, redirects or separators.
-            let (tokens, error) = nu_parser::lex(decl.name().as_bytes(), 0, &[], &[], false);
-            if error.is_some()
-                || tokens
-                    .iter()
-                    .any(|token| token.contents != nu_parser::TokenContents::Item)
+    with_module(
+        stem,
+        source,
+        file.parent(),
+        Some(texts),
+        |ws, module, start| {
+            check_unique_exports(ws, module)?;
+            let definitions = definition_spans(ws);
+            let mut handlers = BTreeMap::new();
+            for (export, id) in module
+                .decls
+                .iter()
+                .map(|(key, id)| (key.as_slice(), *id))
+                .chain(module.main.map(|id| (b"main".as_slice(), id)))
             {
-                return Err(SyntaxError(format!(
-                    "handler `{name}` needs a callable Nu command name"
-                )));
+                let name = String::from_utf8_lossy(export).into_owned();
+                let decl = ws.get_decl(id);
+                // A call prints the declaration's name as bare words. Let Nu
+                // distinguish words like `v2` from pipes, redirects or separators.
+                let (tokens, error) = nu_parser::lex(decl.name().as_bytes(), 0, &[], &[], false);
+                if error.is_some()
+                    || tokens
+                        .iter()
+                        .any(|token| token.contents != nu_parser::TokenContents::Item)
+                {
+                    return Err(SyntaxError(format!(
+                        "handler `{name}` needs a callable Nu command name"
+                    )));
+                }
+                let sig = decl.signature();
+                let wrong = || {
+                    SyntaxError(format!(
+                        "handler `{name}` must be a Nu definition taking one required usage record, e.g. `export def {} [usage] {{ ... }}`",
+                        crate::word(&name)
+                    ))
+                };
+                let [param] = sig.required_positional.as_slice() else {
+                    return Err(wrong());
+                };
+                if !matches!(param.shape.to_type(), Type::Any | Type::Record(_))
+                    || !sig.optional_positional.is_empty()
+                    || sig.rest_positional.is_some()
+                    || sig.named.iter().any(|flag| flag.long != "help")
+                {
+                    return Err(wrong());
+                }
+                let usage = param.var_id.ok_or_else(wrong)?;
+                let block_id = decl.block_id().ok_or_else(wrong)?;
+                let body = ws.get_block(block_id);
+                let origin = body
+                    .span
+                    .and_then(|span| ws.find_file_by_span(span))
+                    .ok_or_else(wrong)?;
+                // Only the entry file has a synthetic `module` prefix.
+                let offset = if origin.covered_span.contains(start) {
+                    start
+                } else {
+                    origin.covered_span.start
+                };
+                let local = |span: Span| span.start - offset..span.end - offset;
+                let definition_span = local(*definitions.get(&block_id).ok_or_else(wrong)?);
+                let (fields, field_spans) = handler_reads(ws, body, usage)
+                    .into_iter()
+                    .map(|(path, span)| (path, local(span)))
+                    .unzip();
+                handlers.insert(
+                    name,
+                    Handler {
+                        file: PathBuf::from(origin.name.as_ref()),
+                        source: origin.content.clone(),
+                        prefix_len: offset - origin.covered_span.start,
+                        definition: decl.name().into(),
+                        definition_span,
+                        parameter_span: local(ws.get_variable(usage).declaration_span),
+                        parameter: param.shape.to_type(),
+                        fields,
+                        field_spans,
+                    },
+                );
             }
-            let sig = decl.signature();
-            let wrong = || {
-                SyntaxError(format!(
-                    "handler `{name}` must be a Nu definition taking one required usage record, e.g. `export def {} [usage] {{ ... }}`",
-                    crate::word(&name)
-                ))
+            Ok(handlers)
+        },
+    )?
+}
+
+/// Match by the definition's block ID so several imported `main` definitions stay distinct.
+fn definition_spans(ws: &StateWorkingSet<'_>) -> BTreeMap<BlockId, Span> {
+    ws.delta
+        .blocks
+        .iter()
+        .flat_map(|block| &block.pipelines)
+        .flat_map(|pipe| &pipe.elements)
+        .filter_map(|element| {
+            let expr = match &element.expr.expr {
+                Expr::AttributeBlock(attr) => &attr.item.expr,
+                expr => expr,
             };
-            let [param] = sig.required_positional.as_slice() else {
-                return Err(wrong());
-            };
-            if !matches!(param.shape.to_type(), Type::Any | Type::Record(_))
-                || !sig.optional_positional.is_empty()
-                || sig.rest_positional.is_some()
-                || sig.named.iter().any(|flag| flag.long != "help")
-            {
-                return Err(wrong());
+            let Expr::Call(call) = expr else { return None };
+            if !matches!(ws.get_decl(call.decl_id).name(), "export def" | "def") {
+                return None;
             }
-            let usage = param.var_id.ok_or_else(wrong)?;
-            let body = ws.get_block(decl.block_id().ok_or_else(wrong)?);
-            let origin = body
-                .span
-                .and_then(|span| ws.find_file_by_span(span))
-                .ok_or_else(wrong)?;
-            let mut fields = Vec::new();
-            body.flat_map(
-                ws,
-                &|expr| {
-                    if let Expr::FullCellPath(path) = &expr.expr
-                        && matches!(path.head.expr, Expr::Var(id) if id == usage)
-                    {
-                        let parts = path
-                            .tail
-                            .iter()
-                            .take(2)
-                            .map_while(|part| match part {
-                                PathMember::String { val, .. } => Some(val.clone()),
-                                _ => None,
-                            })
-                            .collect();
-                        return vec![parts];
-                    }
-                    Vec::new()
-                },
-                &mut fields,
-            );
-            handlers.insert(
-                name,
-                Handler {
-                    file: PathBuf::from(origin.name.as_ref()),
-                    definition: decl.name().into(),
-                    parameter: param.shape.to_type(),
-                    fields,
-                },
-            );
+            let mut args = call.positional_iter();
+            let name = args.next()?.span;
+            Some((args.nth(1)?.as_block()?, name))
+        })
+        .collect()
+}
+
+/// A plain immutable alias can forward the record or one of its two parameter sections.
+/// A pipeline or computed expression can change its shape, so stop there.
+fn alias_path(
+    ws: &StateWorkingSet<'_>,
+    expr: &Expression,
+    aliases: &BTreeMap<VarId, Vec<String>>,
+) -> Option<Vec<String>> {
+    match &expr.expr {
+        Expr::Block(id) | Expr::Subexpression(id) => {
+            let [pipe] = ws.get_block(*id).pipelines.as_slice() else {
+                return None;
+            };
+            let [element] = pipe.elements.as_slice() else {
+                return None;
+            };
+            alias_path(ws, &element.expr, aliases)
         }
-        Ok(handlers)
-    })?
+        Expr::Collect(_, expr) => alias_path(ws, expr, aliases),
+        Expr::Var(id) => aliases.get(id).cloned(),
+        Expr::FullCellPath(path) => {
+            let base = alias_path(ws, &path.head, aliases)?;
+            match path.tail.as_slice() {
+                [] => Some(base),
+                [PathMember::String { val, .. }]
+                    if base.is_empty() && matches!(val.as_str(), "args" | "flags") =>
+                {
+                    Some(vec![val.clone()])
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn handler_reads(ws: &StateWorkingSet<'_>, body: &Block, usage: VarId) -> Vec<(Vec<String>, Span)> {
+    let mut aliases = BTreeMap::from([(usage, Vec::new())]);
+    let mut nodes = Vec::new();
+    body.flat_map(
+        ws,
+        &|expr| match &expr.expr {
+            Expr::Call(call) if ws.get_decl(call.decl_id).name() == "let" => vec![&expr.expr],
+            Expr::FullCellPath(_) => vec![&expr.expr],
+            _ => Vec::new(),
+        },
+        &mut nodes,
+    );
+    let mut reads = Vec::new();
+    for expr in nodes {
+        if let Expr::Call(call) = expr {
+            let mut args = call.positional_iter();
+            if let Some(id) = args.next().and_then(Expression::as_var)
+                && let Some(path) = args.next().and_then(|expr| alias_path(ws, expr, &aliases))
+            {
+                aliases.insert(id, path);
+            }
+        } else if let Expr::FullCellPath(path) = expr
+            && let Some(mut parts) = alias_path(ws, &path.head, &aliases)
+        {
+            let mut member = None;
+            for part in &path.tail {
+                let PathMember::String { val, span, .. } = part else {
+                    break;
+                };
+                parts.push(val.clone());
+                member = Some(*span);
+                if parts.len() == 2 || !matches!(val.as_str(), "args" | "flags") {
+                    break;
+                }
+            }
+            if let Some(span) = member {
+                reads.push((parts, span));
+            }
+        }
+    }
+    reads
 }
 
 /// Nu allows a re-export to replace an earlier export.
@@ -252,8 +388,8 @@ fn with_module<T>(
     name: &str,
     source: &str,
     dir: Option<&Path>,
-    handlers: bool,
-    read: impl FnOnce(&StateWorkingSet<'_>, &nu_protocol::Module) -> T,
+    texts: Option<&Texts>,
+    read: impl FnOnce(&StateWorkingSet<'_>, &nu_protocol::Module, usize) -> T,
 ) -> Result<T, SyntaxError> {
     let mut engine_state = ENGINE.clone();
     // The parser resolves against `PWD` as an absolute path.
@@ -266,10 +402,17 @@ fn with_module<T>(
         Value::string(dir.to_string_lossy(), Span::unknown()),
     );
     let mut working_set = StateWorkingSet::new(&engine_state);
-    if handlers {
+    if let Some(texts) = texts {
         host_record(&mut working_set, "mise");
+        for (path, contents) in texts {
+            let path = std::path::absolute(path).map_err(|err| SyntaxError(err.to_string()))?;
+            let name = path.to_string_lossy();
+            let id = working_set.add_file(&name, contents.as_bytes());
+            let _ = working_set.add_virtual_path(name.into_owned(), VirtualPath::File(id));
+        }
     }
-    let wrapped = format!("module {} {{\n{source}\n}}\n", crate::word(name));
+    let prefix = format!("module {} {{\n", crate::word(name));
+    let wrapped = format!("{prefix}{source}\n}}\n");
     // `use` pushes the module's file for `path self` to find; a bare parse must too.
     let file = dir.join(format!("{name}.nu"));
     let offset = working_set.next_span_start();
@@ -287,13 +430,17 @@ fn with_module<T>(
         let id = working_set
             .find_module(name.as_bytes())
             .ok_or_else(|| SyntaxError(format!("Nushell did not find module `{name}`")))?;
-        return Ok(read(&working_set, working_set.get_module(id)));
+        return Ok(read(
+            &working_set,
+            working_set.get_module(id),
+            offset + prefix.len(),
+        ));
     };
     // The wrapper adds one line above the module's own.
     let line = wrapped[..err.span().start.saturating_sub(offset).min(wrapped.len())]
         .matches('\n')
         .count();
-    if handlers {
+    if texts.is_some() {
         return Err(SyntaxError(format!(
             "invalid handler module at line {line}: {err} Static subcommands need `export def <name> [usage] {{ ... }}` or `export use`."
         )));
@@ -401,6 +548,52 @@ pub fn reserved_variable(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handler_paths_follow_immutable_bindings_and_keep_member_locations() {
+        let source = r#"# Unicode before the definition — λ
+export def "repo list" [request] {
+    let copy = $request
+    let args = ($copy.args)
+    let flags = $request.flags
+    let unrelated = $args | merge {other: 1}
+    do {|args| $args.shadowed } {shadowed: 2}
+    [$args.typo $flags.mode $unrelated.other]
+}"#;
+        let defs = handlers(Path::new("tools.nu"), source).unwrap();
+        let def = &defs["repo list"];
+        assert_eq!(&source[def.definition_span.clone()], r#""repo list""#);
+        assert_eq!(&source[def.parameter_span.clone()], "request");
+        let reads: Vec<_> = def
+            .fields
+            .iter()
+            .zip(&def.field_spans)
+            .map(|(field, span)| (field.join("."), &source[span.clone()]))
+            .filter(|(field, _)| field.contains('.'))
+            .collect();
+        assert_eq!(
+            reads,
+            [
+                ("args.typo".to_owned(), "typo"),
+                ("flags.mode".to_owned(), "mode")
+            ]
+        );
+    }
+
+    #[test]
+    fn reexported_handlers_have_locations_in_the_unsaved_module() {
+        let root = std::env::current_dir().unwrap();
+        let path = root.join("show.nu");
+        let source = "# λ\nexport def main [u] { $u.args.id }";
+        let texts = Texts::from([(path.clone(), source.to_owned())]);
+        let defs =
+            handlers_with_texts(&root.join("tools.nu"), "export use show.nu", &texts).unwrap();
+        let def = &defs["show"];
+        assert_eq!(def.file, path);
+        assert_eq!(&source[def.definition_span.clone()], "main");
+        assert_eq!(&source[def.parameter_span.clone()], "u");
+        assert_eq!(&source[def.field_spans[0].clone()], "id");
+    }
 
     #[test]
     fn only_a_capture_of_the_host_record_needs_mise() {

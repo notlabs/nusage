@@ -46,6 +46,38 @@ impl Route {
         self.assembled.apply_route(&parsed.cmds)?;
         model_with_context(&self.assembled, Some(&self.facts))
     }
+
+    /// Resolve only the providers reached by a nested command's literal prefix.
+    /// The remaining arguments belong to Nu, so they may be absent from this partial parse.
+    pub fn shadows(&mut self, texts: &Texts) -> Result<CommandTree, Diagnostic> {
+        if self
+            .assembled
+            .unresolved
+            .iter()
+            .any(|d| d.kind == DependencyKind::Mount)
+        {
+            match self.parser().without_running_commands().explain(&self.argv) {
+                Ok(parsed) => self.assembled.apply_route(&parsed.cmds)?,
+                Err(err) => {
+                    if let Some(usage::error::UsageErr::MissingMountOutput(run)) =
+                        err.downcast_ref()
+                    {
+                        return Err(self.missing_mount(run));
+                    }
+                    return Err(Diagnostic::new(
+                        &self.assembled.headers[&CommandPath::root()].path,
+                        err.to_string(),
+                    ));
+                }
+            }
+        }
+        nusage_model::model_with_handlers(
+            &self.assembled,
+            Some(&self.facts),
+            texts,
+            &mut Vec::new(),
+        )
+    }
 }
 
 pub(crate) fn command_path(parsed: &ParseOutput) -> CommandPath {
@@ -127,8 +159,8 @@ fn supply(
     Ok(true)
 }
 
-/// Only probe authored host declarations. The final parse owns mount timing,
-/// prefix flags, validation and the resulting command chain.
+/// Only probe authored host declarations.
+/// The final parse owns mount timing, prefix flags, validation and the resulting command chain.
 fn probe(spec: &usage::Spec, argv: &[String]) -> CommandPath {
     fn defer(cmd: &mut usage::SpecCommand) {
         cmd.mounts.clear();

@@ -36,6 +36,21 @@ pub fn model_with_context(
     assembled: &Assembled,
     spec_context: Option<&SpecContext>,
 ) -> Result<CommandTree, Diagnostic> {
+    model_with_handlers(
+        assembled,
+        spec_context,
+        &nusage_spec::Texts::new(),
+        &mut Vec::new(),
+    )
+}
+
+/// Keep resolved signatures available to the editor even while a member is misspelled.
+pub fn model_with_handlers(
+    assembled: &Assembled,
+    spec_context: Option<&SpecContext>,
+    texts: &nusage_spec::Texts,
+    handlers: &mut Vec<crate::HandlerView>,
+) -> Result<CommandTree, Diagnostic> {
     let providers: BTreeSet<&CommandPath> =
         assembled.providers.iter().map(|p| &p.provider).collect();
     let completers: BTreeMap<(&CommandPath, &str), &CommandPath> = assembled
@@ -51,7 +66,7 @@ pub fn model_with_context(
     };
     let mut commands = Vec::new();
     ctx.visit(&assembled.spec.cmd, CommandPath::root(), &[], &mut commands)?;
-    crate::dispatch::resolve(assembled, &mut commands)?;
+    crate::dispatch::resolve(assembled, &mut commands, texts, handlers)?;
     let protocol = assembled.protocol.as_ref().map(|p| match p {
         nusage_spec::protocol::Protocol::Http(_) => unreachable!("HTTP stored in assembled.http"),
         nusage_spec::protocol::Protocol::Graphql(g) => ProtocolService::Graphql {
@@ -2089,6 +2104,8 @@ mod tests {
     fn header() -> Header {
         Header {
             path: "spec.kdl".into(),
+            declaration_span: None,
+            alias_spans: Vec::new(),
             nodes: Vec::new(),
             extra_nodes: Vec::new(),
             about: None,

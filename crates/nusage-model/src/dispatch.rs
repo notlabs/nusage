@@ -4,11 +4,45 @@ use std::collections::BTreeMap;
 
 use nu_protocol::{CompareTypes, Type};
 use nusage_nu::Handler;
-use nusage_spec::{Assembled, Diagnostic, Source, command_at};
+use nusage_spec::{Assembled, CommandPath, Diagnostic, Source, Texts, command_at};
 
 use crate::{Command, Execution, NuType, Param, nu_type};
 
-pub(super) fn resolve(assembled: &Assembled, commands: &mut [Command]) -> Result<(), Diagnostic> {
+/// A resolved Nu export and the argument type derived for its Usage path.
+#[derive(Clone, Debug)]
+pub struct HandlerView {
+    pub command: CommandPath,
+    pub declaration: Option<Declaration>,
+    pub handler: Handler,
+    pub ty: Type,
+}
+
+/// UTF-8 byte ranges of the original KDL tokens in the declaring source.
+#[derive(Clone, Debug)]
+pub struct Declaration {
+    pub file: std::path::PathBuf,
+    pub name: std::ops::Range<usize>,
+    pub aliases: Vec<std::ops::Range<usize>>,
+}
+
+impl HandlerView {
+    /// Resolve a literal path through the columns of Nu's parameter type.
+    pub fn field_type(&self, path: &[String]) -> Option<&Type> {
+        path.iter().try_fold(&self.ty, |ty, key| {
+            let Type::Record(columns) = ty else {
+                return None;
+            };
+            columns.get(key)
+        })
+    }
+}
+
+pub(super) fn resolve(
+    assembled: &Assembled,
+    commands: &mut [Command],
+    texts: &Texts,
+    views: &mut Vec<HandlerView>,
+) -> Result<(), Diagnostic> {
     let Source::Scripts { bodies, modules } = &assembled.source else {
         return Ok(());
     };
@@ -17,9 +51,10 @@ pub(super) fn resolve(assembled: &Assembled, commands: &mut [Command]) -> Result
             command.execution = Execution::Group;
         }
     }
+    let mut invalid = None;
     for (base, source) in modules {
         let file = &bodies[base];
-        let exports = nusage_nu::handlers(file, source)
+        let exports = nusage_nu::handlers_with_texts(file, source, texts)
             .map_err(|why| Diagnostic::new(file, why.to_string()))?;
         let mut used = BTreeMap::new();
         for command in commands
@@ -65,7 +100,36 @@ pub(super) fn resolve(assembled: &Assembled, commands: &mut [Command]) -> Result
                     format!("ambiguous Usage paths for handler `{name}`"),
                 ));
             }
-            check_fields(command, handler)?;
+            let ty = nu_type(&NuType(usage_type(command)))
+                .map_err(|why| Diagnostic::new(&handler.file, why))?;
+            let view = HandlerView {
+                declaration: assembled.headers.get(&owner).and_then(|header| {
+                    Some(Declaration {
+                        file: header.path.clone(),
+                        name: header.declaration_span.clone()?,
+                        aliases: header.alias_spans.clone(),
+                    })
+                }),
+                command: owner,
+                handler: handler.clone(),
+                ty,
+            };
+            let incomplete = assembled.unresolved.iter().any(|need| {
+                command.path.words().starts_with(need.command.words())
+                    && need.kind == nusage_spec::DependencyKind::Template
+            });
+            if invalid.is_none()
+                && !incomplete
+                && let Err(mut diagnostic) = check_fields(command, &view)
+            {
+                if let Some(span) = &diagnostic.span {
+                    diagnostic.line = Some(handler.line_at(span.start));
+                }
+                invalid = Some(diagnostic);
+            }
+            if view.command == command.path {
+                views.push(view);
+            }
             command.execution = Execution::Handler {
                 script: handler.file.clone(),
                 name: handler.definition.clone(),
@@ -80,53 +144,40 @@ pub(super) fn resolve(assembled: &Assembled, commands: &mut [Command]) -> Result
             ));
         }
     }
-    Ok(())
+    invalid.map_or(Ok(()), Err)
 }
 
-fn check_fields(command: &Command, handler: &Handler) -> Result<(), Diagnostic> {
+fn check_fields(command: &Command, view: &HandlerView) -> Result<(), Diagnostic> {
+    let handler = &view.handler;
+    let actual = &view.ty;
     if let Type::Record(columns) = &handler.parameter
         && !columns.is_empty()
+        && !actual.is_assignable_to(&handler.parameter)
     {
-        let actual = nu_type(&NuType(usage_type(command)))
-            .map_err(|why| Diagnostic::new(&handler.file, why))?;
-        if !actual.is_assignable_to(&handler.parameter) {
-            return Err(Diagnostic::new(
-                &handler.file,
-                format!(
-                    "handler `{}` expects `{}` but Usage supplies `{actual}`",
-                    handler.definition, handler.parameter
-                ),
-            ));
-        }
+        let mut error = Diagnostic::new(
+            &handler.file,
+            format!(
+                "handler `{}` expects `{}` but Usage supplies `{actual}`",
+                handler.definition, handler.parameter
+            ),
+        );
+        error.span = Some(handler.parameter_span.clone());
+        return Err(error);
     }
-    for field in &handler.fields {
-        let Some(section) = field.first() else {
-            continue;
-        };
-        let valid = match section.as_str() {
-            "cmd" => true,
-            "external" => command.usage.external_subcommand,
-            "args" | "flags" => {
-                let params = if section == "args" {
-                    &command.positionals
-                } else {
-                    &command.flags
-                };
-                field
-                    .get(1)
-                    .is_none_or(|key| params.iter().any(|param| &param.key == key))
-            }
-            _ => false,
-        };
+    for (field, span) in handler.fields.iter().zip(&handler.field_spans) {
+        let valid = view.field_type(field).is_some()
+            || (command.usage.external_subcommand && field == &["external"]);
         if !valid {
-            return Err(Diagnostic::new(
+            let mut error = Diagnostic::new(
                 &handler.file,
                 format!(
                     "handler `{}` reads undeclared field `$usage.{}`",
                     handler.definition,
                     field.join(".")
                 ),
-            ));
+            );
+            error.span = Some(span.clone());
+            return Err(error);
         }
     }
     Ok(())

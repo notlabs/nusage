@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use usage::SpecCommand;
-use usage::kdl::{KdlDocument, KdlNode};
+use usage::kdl::{KdlDocument, KdlEntry, KdlNode};
 
 use crate::args::OutputArgs;
 use crate::effect::{CommandEffects, EffectSpec};
@@ -336,9 +337,9 @@ fn read_tree(
     texts: &Texts,
     context: Option<&SpecContext>,
 ) -> Result<Assembled, Diagnostic> {
-    if source.is_file() {
+    if source.is_file() || texts.contains_key(source) {
         return if source.extension().and_then(|ext| ext.to_str()) == Some("kdl") {
-            assemble_spec_file(source, overlays)
+            assemble_spec_text(source, script_text(source, texts)?, overlays)
         } else if let Some(overlay) = overlays.first() {
             Err(Diagnostic::new(
                 overlay,
@@ -481,12 +482,6 @@ pub fn assemble_text(name: &str, kdl: &str) -> Result<Assembled, Diagnostic> {
 }
 
 /// A spec file: the root's declaration is its top-level nodes, each `cmd` node is a command whose declaration is its children.
-fn assemble_spec_file(path: &Path, overlays: &[PathBuf]) -> Result<Assembled, Diagnostic> {
-    let text = fs::read_to_string(path)
-        .map_err(|err| Diagnostic::new(path, format!("cannot read: {err}")))?;
-    assemble_spec_text(path, text, overlays)
-}
-
 fn assemble_spec_text(
     path: &Path,
     text: String,
@@ -495,6 +490,8 @@ fn assemble_spec_text(
     let mut doc: KdlDocument = text
         .parse()
         .map_err(|err| Diagnostic::new(path, format!("not valid KDL: {err}")))?;
+    // Overlay entries have spans in a different file. Only index declarations in this file.
+    let base = (!overlays.is_empty()).then(|| doc.clone());
     for overlay in overlays {
         let overlay_text = fs::read_to_string(overlay)
             .map_err(|err| Diagnostic::new(overlay, format!("cannot read: {err}")))?;
@@ -515,6 +512,8 @@ fn assemble_spec_text(
     // With overlays, or lifted nusage-* nodes taken out, the text usage reads is the document as
     // it now is, re-parsed so that node spans are its; a diagnostic's line then counts in that
     // document rather than the file.
+    let original = base.as_ref().unwrap_or(&doc);
+    let rendered_doc;
     let (text, doc) = if overlays.is_empty()
         && output_args.is_empty()
         && effects.is_empty()
@@ -522,13 +521,13 @@ fn assemble_spec_text(
         && inputs.is_empty()
         && errors.is_empty()
     {
-        (text, doc)
+        (text, &doc)
     } else {
         let merged = doc.to_string();
-        let doc: KdlDocument = merged.parse().map_err(|err| {
+        rendered_doc = merged.parse::<KdlDocument>().map_err(|err| {
             Diagnostic::new(path, format!("the overlays merged into invalid KDL: {err}"))
         })?;
-        (merged, doc)
+        (merged, &rendered_doc)
     };
     // An output's `nusage-decode` node is nusage's: usage reads the document without it, and the
     // declarations keep it. Only a document that had one is re-rendered, so a diagnostic's
@@ -562,7 +561,7 @@ fn assemble_spec_text(
         visited.insert(abs);
     }
     crate::header::expand_included_nodes(
-        &doc,
+        doc,
         path.parent().unwrap_or(Path::new(".")),
         &Texts::new(),
         &mut visited,
@@ -572,6 +571,8 @@ fn assemble_spec_text(
         CommandPath::root(),
         Header {
             path: path.to_path_buf(),
+            declaration_span: None,
+            alias_spans: Vec::new(),
             nodes: root_nodes,
             extra_nodes: root_extra,
             about: spec.about.clone(),
@@ -587,6 +588,7 @@ fn assemble_spec_text(
         &line_of,
         &mut headers,
     )?;
+    set_command_spans(original.nodes(), &CommandPath::root(), &|i| i, &mut headers);
     // A spec's `mount` runs the binary for the mounted commands; here they are unknown, and
     // the node rides along as an attribute like any other.
     fill_headers(&spec.cmd, &CommandPath::root(), path, &mut headers);
@@ -617,6 +619,8 @@ fn fill_headers(
         let child = path.child(name);
         headers.entry(child.clone()).or_insert_with(|| Header {
             path: file.to_path_buf(),
+            declaration_span: None,
+            alias_spans: Vec::new(),
             nodes: Vec::new(),
             extra_nodes: Vec::new(),
             about: sub.help.clone(),
@@ -637,10 +641,8 @@ pub(crate) fn collect_cmd_headers(
 ) -> Result<(), Diagnostic> {
     for node in nodes.iter().filter(|node| node.name().value() == "cmd") {
         let name = node
-            .entries()
-            .iter()
-            .find(|entry| entry.name().is_none())
-            .and_then(|entry| entry.value().as_string())
+            .get(0)
+            .and_then(|value| value.as_string())
             .ok_or_else(|| {
                 Diagnostic::new(path, "a `cmd` node needs a name")
                     .at_line(line_of(node.span().offset()))
@@ -668,6 +670,8 @@ pub(crate) fn collect_cmd_headers(
             cmd_path.clone(),
             Header {
                 path: path.to_path_buf(),
+                declaration_span: None,
+                alias_spans: Vec::new(),
                 nodes: own_nodes,
                 extra_nodes: Vec::new(),
                 about: cmd.help.clone(),
@@ -677,6 +681,49 @@ pub(crate) fn collect_cmd_headers(
         collect_cmd_headers(children, &cmd_path, cmd, path, text, line_of, headers)?;
     }
     Ok(())
+}
+
+fn entry_span(entry: &KdlEntry, byte_of: &impl Fn(usize) -> usize) -> Range<usize> {
+    let span = entry.span();
+    byte_of(span.offset())..byte_of(span.offset() + span.len())
+}
+
+pub(crate) fn alias_spans(
+    nodes: &[KdlNode],
+    byte_of: &impl Fn(usize) -> usize,
+) -> Vec<Range<usize>> {
+    nodes
+        .iter()
+        .filter(|node| node.name().value() == "alias")
+        .flat_map(|node| node.entries())
+        .filter(|entry| entry.name().is_none())
+        .map(|entry| entry_span(entry, byte_of))
+        .collect()
+}
+
+/// Read spans from the original KDL tree.
+/// Re-rendering lifted nodes or applying overlays can move commands in the document that Usage reads.
+pub(crate) fn set_command_spans(
+    nodes: &[KdlNode],
+    parent: &CommandPath,
+    byte_of: &impl Fn(usize) -> usize,
+    headers: &mut BTreeMap<CommandPath, Header>,
+) {
+    for node in nodes.iter().filter(|node| node.name().value() == "cmd") {
+        let Some(entry) = node.entry(0) else {
+            continue;
+        };
+        let Some(name) = entry.value().as_string() else {
+            continue;
+        };
+        let path = parent.child(name);
+        let children = node.children().map(|doc| doc.nodes()).unwrap_or_default();
+        if let Some(header) = headers.get_mut(&path) {
+            header.declaration_span = Some(entry_span(entry, byte_of));
+            header.alias_spans = alias_spans(children, byte_of);
+        }
+        set_command_spans(children, &path, byte_of, headers);
+    }
 }
 
 fn group_header(
@@ -1228,6 +1275,23 @@ fn dir_name(path: &Path) -> Result<String, Diagnostic> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_spans_refer_to_the_open_spec_before_lifting() {
+        let file = PathBuf::from("unsaved.usage.kdl");
+        let spec = concat!(
+            "nusage-effect \"read\" authority=\"workspace\"\n",
+            "cmd \"grüp\" {\n",
+            "  cmd \"添\" { alias \"a\" }\n",
+            "}\n",
+        );
+        let texts = Texts::from([(file.clone(), spec.to_string())]);
+        let tree = declare_in(&file, &texts, &SpecContext::default()).unwrap();
+        let cmd = &tree.headers[&CommandPath::root().child("grüp").child("添")];
+        assert_eq!(cmd.path, file);
+        assert_eq!(&spec[cmd.declaration_span.clone().unwrap()], "\"添\"");
+        assert_eq!(&spec[cmd.alias_spans[0].clone()], "\"a\"");
+    }
 
     #[cfg(unix)]
     #[test]

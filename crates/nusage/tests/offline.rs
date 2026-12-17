@@ -94,7 +94,11 @@ fn inspection_is_offline_including_transitive_calls() {
     let provider = format!("touch '{}'", marker.display());
     let header = format!("#!/usr/bin/env nus\n#USAGE cmd tasks {{ mount run={provider:?} }}\n");
     fs::write(dir.join("tool.nu"), format!("{header}$usage\n")).unwrap();
-    fs::write(dir.join("middle.nu"), "#!/usr/bin/env nus\n./tool.nu\n").unwrap();
+    fs::write(
+        dir.join("middle.nu"),
+        "#!/usr/bin/env nus\n./tool.nu tasks list\n",
+    )
+    .unwrap();
     fs::write(dir.join("outer.nu"), "#!/usr/bin/env nus\n./middle.nu\n").unwrap();
     let run = |args: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_nus"))

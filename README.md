@@ -35,6 +35,29 @@ It cannot establish which flags were supplied or how many times they occurred.
 Use `nus plan script.nu -- ...` to have Usage check the original arguments.
 Planning does not execute `choices run=`.
 
+### Inspect an invocation
+
+Use `nus model` to discover declarations and `nus explain` to preview an ordered list of arguments.
+For example, run these from the repository root in Nu.
+
+```nu
+let script = "crates/nusage/fixtures/variadic-choices/script.nu"
+nus explain $script -- a | from json | select valid origins.flags.format usage.flags.format
+nus explain $script -- a --format tar | from json | select valid origins.flags.format usage.flags.format
+```
+
+Both bind `tar`.
+The first origin is `default` and the second is `argv` with the value's token index.
+The report keeps the full `argv` and Usage's ordered `tokens`, including repeated flags and the `--` separator.
+Skip `prefix_len` words to recover the caller's arguments after the program name and any command path implied by the file.
+Keep this evidence separate from the record passed to a handler.
+The report can contain sensitive arguments and environment values.
+
+A successful `explain` process can describe invalid input.
+Check `valid`, `errors` and `refused` before using `usage`.
+When a live check remains in `pending`, both `valid` and `usage` are null.
+Help and version requests set `builtin` and have no handler record.
+
 `nus model script.nu | from nuon` shows each parameter's Usage declaration alongside its Nu type and completer.
 A flag's `usage.required` governs its presence and `usage.arg.required` governs its value.
 Read `usage.arg.choices.strict` to distinguish a closed set from suggestions.
@@ -57,6 +80,20 @@ A script's spec is its `#USAGE` header, or the hidden `.<filename>.usage.kdl` be
 Type annotations such as `arg (int)"<n>"` are kept from the header and the sidecar, not from included or mounted specs, where the value stays a string.
 
 `nus inspect script.nu | from json` gives the calls the analyzer resolves and its findings without running the script, as `crates/nusage/schemas/inspection.schema.json` describes.
+
+### Provider resolution
+
+For scripts, `check`, `inspect`, `model`, `prelude`, `parse`, `explain`, `plan` and editor requests use local declarations and explicitly supplied facts.
+`model` lists missing facts in `unresolved` with the owning command and source.
+A check of the whole tree reports incomplete branches.
+Parsing or planning a local command works even when a sibling needs a Mise template.
+`plan --strict` reports unsupported work when a supplied value needs live task conversion or dynamic choice validation.
+
+Pass `--context-json` with `templates`, `task_types` or `mount_outputs` to supply those facts.
+For example, `nus parse --context-json '{"mount_outputs":{"list-tasks":"cmd build"}}' tool.nu -- build` supplies the output of `mount run="list-tasks"`.
+Usage keys each output by the exact `run` string and requires all nested outputs inside a supplied spec.
+Live execution lets Usage resolve mounts along the selected path with its prefix flags.
+Whole-tree generation and `nus spec` can run providers, and planning a Mise task by name can query Mise.
 
 ### Subcommands
 
@@ -83,7 +120,9 @@ A group with `subcommand_required #true` needs no handler of its own.
 Share logic through private `def` helpers.
 Commands supplied by a mount can share the mounting command's handler.
 
-`nus check items.nu` or `nus check items` checks coverage, signatures and direct reads such as `$usage.args.id` before execution.
+`nus check items.nu` or `nus check items` checks coverage, signatures and fields such as `$usage.args.id` before execution.
+It follows immutable aliases such as `let args = $usage.args` and points to `typo` in `$args.typo`.
+`nus lsp` completes the selected export's fields and navigates between a `cmd` name or alias and its Nu definition, including a re-exported `main`.
 When migrating a top-level `if` or `match $usage.cmd` over static commands, move each branch into its corresponding export.
 Single-command scripts can still use `$usage` at the top level.
 

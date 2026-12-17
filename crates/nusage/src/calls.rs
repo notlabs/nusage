@@ -63,9 +63,9 @@ pub fn scan(path: &Path, source: &str, texts: &Texts, facts: Option<&SpecContext
     let dir = path.parent().unwrap_or(Path::new(""));
     let mut shadows = BTreeMap::new();
     for call in nusage_nu::script_calls(source, path) {
-        let (name, named) = match &call {
+        let (name, named, words) = match &call {
             ScriptCall::External { head, args } => match named_script(head, args) {
-                Some(found) => found,
+                Some((name, named)) => (name, named, args),
                 None => continue,
             },
             ScriptCall::Run { path: named } => {
@@ -95,7 +95,15 @@ pub fn scan(path: &Path, source: &str, texts: &Texts, facts: Option<&SpecContext
         if !runs_with_nusage(&target, texts) {
             continue;
         }
-        match commands_of(&target, texts, facts) {
+        // Nu resolves multi-word command names from the bare prefix.
+        // Values, expressions and flags still bind in the native Nu signature.
+        let prefix: Vec<_> = words
+            .iter()
+            .filter(|word| word.span.start >= named.span.end)
+            .take_while(|word| !word.text.starts_with('-'))
+            .map(|word| word.text.clone())
+            .collect();
+        match commands_of(&target, &prefix, texts, facts) {
             Ok(commands) => {
                 for (words, command) in commands {
                     let name = std::iter::once(name.as_str())
@@ -206,19 +214,24 @@ fn runs_with_nusage(path: &Path, texts: &Texts) -> bool {
 /// The command the script is in its tree, and the commands below it, each with the words that select it after the script.
 fn commands_of(
     script: &Path,
+    prefix: &[String],
     texts: &Texts,
     facts: Option<&SpecContext>,
 ) -> Result<Vec<(Vec<String>, Command)>, Diagnostic> {
     let (root, path) = place_in_tree(script)?;
-    let tree = match facts {
-        Some(context) => crate::declared(&root, &path, texts, context)?,
-        None => crate::mise_host::assemble_for_command(&root, &path, texts, None)?.1,
-    };
+    let mut route = crate::route::select(&root, &path, prefix, texts, facts, facts.is_none())?;
+    let tree = route.shadows(texts)?;
     let depth = path.words().len();
     Ok(tree
         .commands
         .into_iter()
         .filter(|command| command.path.words().starts_with(path.words()))
+        .filter(|command| {
+            !tree.unresolved.iter().any(|need| {
+                need.kind != nusage_spec::DependencyKind::Mount
+                    && command.path.words().starts_with(need.command.words())
+            })
+        })
         .filter(|command| command.exported())
         .map(|command| (command.path.words()[depth..].to_vec(), command))
         .collect())

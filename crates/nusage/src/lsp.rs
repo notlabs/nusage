@@ -17,6 +17,10 @@ use serde_json::{Value as Json, json};
 
 use crate::prelude::{self, Analysis};
 
+mod handlers;
+#[cfg(test)]
+mod navigation_tests;
+
 /// Serve on standard input and output, with `nu --lsp` and `args` behind; the exit code is Nushell's.
 pub fn serve(args: &[String]) -> io::Result<i32> {
     let mut nu = Command::new(crate::nu::real_nu())
@@ -132,6 +136,15 @@ impl State {
             };
         };
         if let Some(id) = message.get("id").cloned() {
+            if let Some(uri) = uri.as_deref()
+                && let Some(position) = message.pointer("/params/position")
+                && let Some(result) = self.handler_request(&method, uri, position)
+            {
+                return Routed {
+                    to_nu: None,
+                    to_editor: vec![json!({"jsonrpc": "2.0", "id": id, "result": result})],
+                };
+            }
             let on_line_0 = message
                 .pointer("/params/position/line")
                 .and_then(Json::as_u64)
@@ -174,9 +187,7 @@ impl State {
                         message["params"]["textDocument"]["text"] = Json::String(document.seen());
                     }
                     self.documents.insert(uri.to_string(), document);
-                    if analysed {
-                        to_editor.push(self.publish(uri));
-                    }
+                    self.refresh_handlers(uri, &mut to_editor);
                 }
             }
             "textDocument/didChange" => {
@@ -204,22 +215,20 @@ impl State {
                             if document.analysis.is_none() {
                                 self.diagnostics.remove(uri);
                             }
-                            to_editor.push(self.publish(uri));
                         }
+                        self.refresh_handlers(uri, &mut to_editor);
                     }
                 }
             }
             "textDocument/didClose" => {
                 if let Some(uri) = &uri
                     && let Some(document) = self.documents.remove(uri)
-                    && document.analysis.is_some()
                 {
                     self.diagnostics.remove(uri);
-                    to_editor.push(json!({
-                        "jsonrpc": "2.0",
-                        "method": "textDocument/publishDiagnostics",
-                        "params": {"uri": uri, "diagnostics": []},
-                    }));
+                    if document.analysis.is_some() {
+                        to_editor.push(self.publish(uri));
+                    }
+                    self.refresh_handlers(uri, &mut to_editor);
                 }
             }
             _ => {}
@@ -237,7 +246,8 @@ impl State {
                 .and_then(Json::as_str)
                 .map(str::to_string);
             if let Some(uri) = uri
-                && let Some((document, _)) = self.analysed(&uri)
+                && let Some(document) = self.documents.get(&uri)
+                && (document.analysis.is_some() || self.has_handler(&document.path))
             {
                 let first = document.line_0_range(self.encoding);
                 let said = message
@@ -247,7 +257,7 @@ impl State {
                     .unwrap_or_default()
                     .into_iter()
                     .map(|mut diagnostic| {
-                        if line_of(&diagnostic["range"]) == Some(0) {
+                        if document.analysis.is_some() && line_of(&diagnostic["range"]) == Some(0) {
                             // About the prelude: a mistake of nusage's, shown where it stands.
                             let text = diagnostic["message"].as_str().unwrap_or("").to_string();
                             diagnostic["message"] = Json::String(format!(
@@ -436,6 +446,9 @@ impl State {
         if let Some((document, analysis)) = self.analysed(uri) {
             diagnostics.extend(document.findings(analysis, self.encoding));
         }
+        if let Some(document) = self.documents.get(uri) {
+            self.handler_diagnostics(document, &mut diagnostics);
+        }
         json!({
             "jsonrpc": "2.0",
             "method": "textDocument/publishDiagnostics",
@@ -477,7 +490,9 @@ impl Document {
 
     fn findings(&self, analysis: &Analysis, encoding: Encoding) -> Vec<Json> {
         let mut found = Vec::new();
-        if let Some(header) = &analysis.header {
+        if let Some(header) = &analysis.header
+            && header.span.is_none()
+        {
             let line = header.line.map_or(0, |line| line.saturating_sub(1));
             let width = units(self.line(line), encoding);
             found.push(json!({
@@ -530,6 +545,22 @@ impl Document {
         json!({"line": line, "character": units(&before[start..], encoding)})
     }
 
+    fn offset(&self, position: &Json, encoding: Encoding) -> Option<usize> {
+        let line = position.get("line")?.as_u64()? as usize;
+        let character = position.get("character")?.as_u64()? as usize;
+        let start = self
+            .text
+            .split_inclusive('\n')
+            .take(line)
+            .map(str::len)
+            .sum::<usize>();
+        Some(start + byte_at(self.line(line), character, encoding))
+    }
+
+    fn range(&self, span: &std::ops::Range<usize>, encoding: Encoding) -> Json {
+        json!({"start": self.position(span.start, encoding), "end": self.position(span.end, encoding)})
+    }
+
     /// Apply one of the editor's changes: a range and its new text, or the whole text.
     fn apply(&mut self, change: &Json, encoding: Encoding) {
         let Some(text) = change.get("text").and_then(Json::as_str) else {
@@ -539,21 +570,10 @@ impl Document {
             self.text = text.to_string();
             return;
         };
-        let offset = |key: &str| -> Option<usize> {
-            let line = range.pointer(&format!("/{key}/line"))?.as_u64()? as usize;
-            let character = range.pointer(&format!("/{key}/character"))?.as_u64()? as usize;
-            let start = self
-                .text
-                .split_inclusive('\n')
-                .take(line)
-                .map(str::len)
-                .sum::<usize>();
-            let rest = &self.text[start.min(self.text.len())..];
-            let rest = rest.split('\n').next().unwrap_or("");
-            Some(start + byte_at(rest, character, encoding))
-        };
-        if let (Some(start), Some(end)) = (offset("start"), offset("end"))
-            && start <= end
+        if let (Some(start), Some(end)) = (
+            self.offset(&range["start"], encoding),
+            self.offset(&range["end"], encoding),
+        ) && start <= end
             && end <= self.text.len()
         {
             self.text.replace_range(start..end, text);
