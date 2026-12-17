@@ -35,6 +35,9 @@ pub struct SuppliedTaskType {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpecContext {
+    /// Usage specs keyed by the exact `mount run=` declaration.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mount_outputs: BTreeMap<String, String>,
     /// Resolved `#MISE extends` template KDL by template name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub templates: BTreeMap<String, SuppliedTemplate>,
@@ -46,7 +49,7 @@ pub struct SpecContext {
 impl SpecContext {
     /// Whether no templates or task-backed types were supplied.
     pub fn is_empty(&self) -> bool {
-        self.templates.is_empty() && self.task_types.is_empty()
+        self.templates.is_empty() && self.task_types.is_empty() && self.mount_outputs.is_empty()
     }
 }
 

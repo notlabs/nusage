@@ -10,7 +10,7 @@ use crate::args::OutputArgs;
 use crate::effect::{CommandEffects, EffectSpec};
 use crate::errors::{CommandErrors, ErrorSpec};
 use crate::header::{
-    header_node, read_header_with_context, read_subcommand_header_in, script_text, strip_decodes,
+    declaration_header, header_node, read_subcommand_header_in, script_text, strip_decodes,
 };
 use crate::input::{CommandInputs, InputSpec};
 use crate::mise::SpecContext;
@@ -74,6 +74,8 @@ pub enum Source {
 /// A script, a tree of scripts, or a spec file, as one usage spec plus what the spec cannot hold.
 #[derive(Debug, Clone)]
 pub struct Assembled {
+    /// Requirements not available when reading local declarations.
+    pub unresolved: Vec<Dependency>,
     /// The whole command tree. A valid usage spec, so every usage tool can read it.
     pub spec: usage::Spec,
     pub source: Source,
@@ -95,6 +97,47 @@ pub struct Assembled {
     pub http: Option<crate::http::Http>,
     /// A non-HTTP protocol mapping (GraphQL, OpenRPC/JSON-RPC/ACP, MCP, gRPC/Protobuf).
     pub protocol: Option<crate::protocol::Protocol>,
+}
+
+/// A fact needed at a particular command, before any provider is invoked.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Dependency {
+    pub command: CommandPath,
+    pub file: PathBuf,
+    pub line: Option<usize>,
+    pub kind: DependencyKind,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DependencyKind {
+    Mount,
+    Template,
+    TaskType,
+}
+
+impl Dependency {
+    pub fn diagnostic(&self) -> Diagnostic {
+        let kind = match self.kind {
+            DependencyKind::Template => "#MISE extends template",
+            DependencyKind::Mount => "mount",
+            DependencyKind::TaskType => "task type",
+        };
+        let owner = if self.command.is_root() {
+            "<root>".to_owned()
+        } else {
+            self.command.to_string()
+        };
+        let mut diagnostic = Diagnostic::new(
+            &self.file,
+            format!("unresolved {kind} `{}` for `{owner}`", self.name),
+        );
+        if let Some(line) = self.line {
+            diagnostic = diagnostic.at_line(line);
+        }
+        diagnostic
+    }
 }
 
 impl Assembled {
@@ -252,6 +295,28 @@ fn assemble_from(
     texts: &Texts,
     context: Option<&SpecContext>,
 ) -> Result<Assembled, Diagnostic> {
+    read_tree(source, overlays, texts, context)?.resolve_live()
+}
+
+/// Read declarations and apply supplied facts without running any command.
+pub fn declare_in(
+    source: &Path,
+    texts: &Texts,
+    context: &SpecContext,
+) -> Result<Assembled, Diagnostic> {
+    let mut out = read_tree(source, &[], texts, Some(context))?;
+    if matches!(out.source, Source::Scripts { .. }) {
+        out.apply_supplied(context)?;
+    }
+    Ok(out)
+}
+
+fn read_tree(
+    source: &Path,
+    overlays: &[PathBuf],
+    texts: &Texts,
+    context: Option<&SpecContext>,
+) -> Result<Assembled, Diagnostic> {
     if source.is_file() {
         return if source.extension().and_then(|ext| ext.to_str()) == Some("kdl") {
             assemble_spec_file(source, overlays)
@@ -273,13 +338,22 @@ fn assemble_from(
     if !source.is_dir() {
         return Err(Diagnostic::new(source, "not a file or a directory"));
     }
-    assemble_directory(source, texts, context, &BTreeSet::new())
+    read_directory(source, texts, context, &BTreeSet::new())
 }
 
 /// Assemble a directory with a host-selected set of deferred script files.
 /// Deferring a group's `mod.nu` defers the entire group.
 /// The root and its declarations are always checked together.
 pub fn assemble_directory(
+    source: &Path,
+    texts: &Texts,
+    context: Option<&SpecContext>,
+    deferred: &BTreeSet<PathBuf>,
+) -> Result<Assembled, Diagnostic> {
+    read_directory(source, texts, context, deferred)?.resolve_live()
+}
+
+fn read_directory(
     source: &Path,
     texts: &Texts,
     context: Option<&SpecContext>,
@@ -293,6 +367,8 @@ pub fn assemble_directory(
     let mut errors = CommandErrors::new();
     let root = CommandPath::root();
     let root_header = group_header(source, texts, context)?;
+    let mut unresolved = Vec::new();
+    note_template(&mut unresolved, &root, &source.join("mod.nu"), &root_header);
     let mut spec = root_header.spec.clone();
     if spec.name.is_empty() {
         let name = dir_name(source)?;
@@ -301,6 +377,7 @@ pub fn assemble_directory(
     }
     spec.cmd.name = spec.bin.clone();
     let mut lifted = LiftedScriptMeta {
+        unresolved: &mut unresolved,
         deferred,
         bodies: &mut bodies,
         headers: &mut headers,
@@ -318,9 +395,10 @@ pub fn assemble_directory(
     insert_nested_errors(&root, &root_header.errors, &mut errors);
     let file = root_header.header.path.clone();
     headers.insert(root.clone(), root_header.header);
-    let source = script_source(&mut spec, &file, bodies, texts)?;
+    let source = script_source(&mut spec, bodies, texts)?;
     fill_headers(&spec.cmd, &root, &file, &mut headers);
-    let mut out = Assembled {
+    Ok(Assembled {
+        unresolved,
         spec,
         source,
         headers,
@@ -332,9 +410,7 @@ pub fn assemble_directory(
         errors,
         http: None,
         protocol: None,
-    };
-    resolve_providers(&mut out)?;
-    Ok(out)
+    })
 }
 
 fn assemble_single(
@@ -342,7 +418,7 @@ fn assemble_single(
     texts: &Texts,
     context: Option<&SpecContext>,
 ) -> Result<Assembled, Diagnostic> {
-    let script = read_header_with_context(path, texts, context)?;
+    let script = declaration_header(path, texts, context)?;
     let mut spec = script.spec.clone();
     if spec.name.is_empty() {
         let stem = file_stem(path)?;
@@ -352,12 +428,15 @@ fn assemble_single(
     spec.cmd.name = spec.bin.clone();
     let file = script.header.path.clone();
     let root = CommandPath::root();
+    let mut unresolved = Vec::new();
+    note_template(&mut unresolved, &root, path, &script);
     let mut headers = BTreeMap::from([(root.clone(), script.header)]);
     insert_nested(&root, &script.nested, &mut headers);
     let bodies = BTreeMap::from([(root.clone(), path.to_path_buf())]);
-    let source = script_source(&mut spec, &file, bodies, texts)?;
+    let source = script_source(&mut spec, bodies, texts)?;
     fill_headers(&spec.cmd, &root, &file, &mut headers);
-    let mut out = Assembled {
+    Ok(Assembled {
+        unresolved,
         spec,
         source,
         headers,
@@ -369,9 +448,7 @@ fn assemble_single(
         errors: script.errors,
         http: None,
         protocol: None,
-    };
-    resolve_providers(&mut out)?;
-    Ok(out)
+    })
 }
 
 /// [`assemble`] for a spec given as KDL text rather than a file: `name` stands for the file, `<name>.usage.kdl`, in diagnostics and as the spec's name when the text declares none.
@@ -495,6 +572,7 @@ fn assemble_spec_text(
     // the node rides along as an attribute like any other.
     fill_headers(&spec.cmd, &CommandPath::root(), path, &mut headers);
     Ok(Assembled {
+        unresolved: Vec::new(),
         spec,
         source: Source::Binary,
         headers,
@@ -594,10 +672,28 @@ fn group_header(
             "a command directory needs a `mod.nu` with the group's header",
         ));
     }
-    read_header_with_context(&mod_nu, texts, context)
+    declaration_header(&mod_nu, texts, context)
+}
+
+fn note_template(
+    out: &mut Vec<Dependency>,
+    path: &CommandPath,
+    file: &Path,
+    script: &crate::ScriptHeader,
+) {
+    if let Some((name, line)) = &script.missing_template {
+        out.push(Dependency {
+            command: path.clone(),
+            file: file.into(),
+            line: Some(*line),
+            kind: DependencyKind::Template,
+            name: name.clone(),
+        });
+    }
 }
 
 struct LiftedScriptMeta<'a> {
+    unresolved: &'a mut Vec<Dependency>,
     deferred: &'a BTreeSet<PathBuf>,
     bodies: &'a mut BTreeMap<CommandPath, PathBuf>,
     headers: &'a mut BTreeMap<CommandPath, Header>,
@@ -641,6 +737,7 @@ fn children(
         let Some(script) = read_subcommand_header_in(&body, &name, texts, context)? else {
             continue;
         };
+        note_template(lifted.unresolved, &path, &body, &script);
         if group.subcommands.contains_key(&name) {
             // A plain Nu module re-exported by the parent implements its
             // declaration. It must not replace the parent's Usage interface.
@@ -740,7 +837,6 @@ fn insert_nested(
 /// Mounted commands delegate to the script that mounted them.
 fn script_source(
     spec: &mut usage::Spec,
-    header: &Path,
     mut bodies: BTreeMap<CommandPath, PathBuf>,
     texts: &Texts,
 ) -> Result<Source, Diagnostic> {
@@ -756,9 +852,6 @@ fn script_source(
             modules.insert(path.clone(), script_text(file, texts)?);
         }
     }
-    // Resolution consumes the mount declarations. Only authored paths above
-    // determine whether the file supplies handlers.
-    resolve_mounts(spec, header)?;
     spec.restamp();
     inherit_bodies(&spec.cmd, &CommandPath::root(), None, &mut bodies);
     Ok(Source::Scripts { bodies, modules })
@@ -779,7 +872,98 @@ fn inherit_bodies(
     }
 }
 
-/// usage's `mount`: each one's `run`, run as usage runs it, by the shell in the current directory, prints a spec whose commands join the command the mount is on, by usage's own resolution; the mounted specs' own mounts run in turn, each command once.
+impl Assembled {
+    fn resolve_live(mut self) -> Result<Self, Diagnostic> {
+        if let Some(missing) = self.unresolved.first() {
+            return Err(missing.diagnostic());
+        }
+        if matches!(self.source, Source::Scripts { .. }) {
+            let file = &self.headers[&CommandPath::root()].path;
+            resolve_mounts(&mut self.spec, file)?;
+            self.finish_scripts()?;
+        }
+        Ok(self)
+    }
+
+    fn finish_scripts(&mut self) -> Result<(), Diagnostic> {
+        let root = CommandPath::root();
+        let file = self.headers[&root].path.clone();
+        if let Source::Scripts { bodies, .. } = &mut self.source {
+            inherit_bodies(&self.spec.cmd, &root, None, bodies);
+        }
+        fill_headers(&self.spec.cmd, &root, &file, &mut self.headers);
+        resolve_providers(self)
+    }
+
+    fn apply_supplied(&mut self, context: &SpecContext) -> Result<(), Diagnostic> {
+        // Usage joins complete sets of mounts. Keep incomplete sites intact
+        // so its argv parser can report exactly which provider a route needs.
+        let mut deferred = BTreeMap::new();
+        for (path, header) in &self.headers {
+            let Some(cmd) = path
+                .words()
+                .iter()
+                .try_fold(&mut self.spec.cmd, |cmd, name| {
+                    cmd.subcommands.get_mut(name)
+                })
+            else {
+                continue;
+            };
+            for mount in &cmd.mounts {
+                if !context.mount_outputs.contains_key(&mount.run) {
+                    self.unresolved.push(Dependency {
+                        command: path.clone(),
+                        file: header.path.clone(),
+                        line: header
+                            .all_nodes()
+                            .find(|n| n.name == "mount")
+                            .map(|n| n.line),
+                        kind: DependencyKind::Mount,
+                        name: mount.run.clone(),
+                    });
+                    deferred.insert(path.clone(), cmd.mounts.clone());
+                }
+            }
+            if deferred.contains_key(path) {
+                cmd.mounts.clear();
+            }
+            for (name, line) in header_task_types(header) {
+                if !context.task_types.contains_key(&name) {
+                    self.unresolved.push(Dependency {
+                        command: path.clone(),
+                        file: header.path.clone(),
+                        line: Some(line),
+                        kind: DependencyKind::TaskType,
+                        name,
+                    });
+                }
+            }
+        }
+        if !context.mount_outputs.is_empty() {
+            let outputs = context.mount_outputs.clone().into_iter().collect();
+            self.spec.resolve_mount_outputs(&outputs).map_err(|why| {
+                Diagnostic::new(
+                    &self.headers[&CommandPath::root()].path,
+                    format!("cannot resolve supplied mounts: {why}"),
+                )
+            })?;
+        }
+        for (path, mounts) in deferred {
+            if let Some(cmd) = path
+                .words()
+                .iter()
+                .try_fold(&mut self.spec.cmd, |cmd, name| {
+                    cmd.subcommands.get_mut(name)
+                })
+            {
+                cmd.mounts = mounts;
+            }
+        }
+        self.finish_scripts()
+    }
+}
+
+/// Run each provider once and let Usage join its results.
 fn resolve_mounts(spec: &mut usage::Spec, file: &Path) -> Result<(), Diagnostic> {
     let mut outputs = HashMap::new();
     let mut pending = mounts_in(&spec.cmd);
@@ -815,7 +999,7 @@ fn mounts_in(cmd: &SpecCommand) -> Vec<String> {
 }
 
 /// A mount's command, by the shell; its standard output is the spec.
-fn run_mount(run: &str) -> Result<String, String> {
+pub fn run_mount(run: &str) -> Result<String, String> {
     let output = if cfg!(windows) {
         std::process::Command::new("cmd").args(["/C", run]).output()
     } else {
@@ -924,23 +1108,30 @@ pub fn task_type_refs(assembled: &Assembled) -> Vec<(String, PathBuf, usize)> {
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::new();
     for header in assembled.headers.values() {
-        for node in header.all_nodes() {
-            if !matches!(node.name.as_str(), "arg" | "flag") {
-                continue;
+        for (name, line) in header_task_types(header) {
+            if seen.insert(name.clone()) {
+                out.push((name, header.path.clone(), line));
             }
-            let Some(raw) = node.value_type().map(str::trim) else {
-                continue;
-            };
-            if is_task_type_name(raw) {
-                if seen.insert(raw.to_string()) {
-                    out.push((raw.to_string(), header.path.clone(), node.line));
-                }
-            } else if let Some(inner) = raw.strip_prefix("oneof<").and_then(|s| s.strip_suffix('>'))
-            {
-                for member in split_type_args(inner) {
-                    if is_task_type_name(member) && seen.insert(member.to_string()) {
-                        out.push((member.to_string(), header.path.clone(), node.line));
-                    }
+        }
+    }
+    out
+}
+
+fn header_task_types(header: &Header) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    for node in header.all_nodes() {
+        if !matches!(node.name.as_str(), "arg" | "flag") {
+            continue;
+        }
+        let Some(raw) = node.value_type().map(str::trim) else {
+            continue;
+        };
+        if is_task_type_name(raw) {
+            out.push((raw.to_string(), node.line));
+        } else if let Some(inner) = raw.strip_prefix("oneof<").and_then(|s| s.strip_suffix('>')) {
+            for member in split_type_args(inner) {
+                if is_task_type_name(member) {
+                    out.push((member.to_string(), node.line));
                 }
             }
         }
@@ -980,6 +1171,56 @@ fn dir_name(path: &Path) -> Result<String, Diagnostic> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn declarations_are_inert_and_supplied_mounts_keep_their_owner() {
+        let dir = std::env::temp_dir().join(format!("nusage-declare-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("mod.nu");
+        let marker = dir.join("ran");
+        let file = dir.join("tools.kdl");
+        let run = format!("touch '{}'; cat '{}'", marker.display(), file.display());
+        let inner = "printf 'cmd build'";
+        let output = format!("cmd tasks {{ mount run={inner:?} }}");
+        fs::write(&file, &output).unwrap();
+        fs::write(
+            &root,
+            format!("#!/usr/bin/env nus\n#USAGE mount run={run:?}\n$usage\n"),
+        )
+        .unwrap();
+        let mut ctx = SpecContext::default();
+        let texts = Texts::new();
+        let local = declare_in(&dir, &texts, &ctx).unwrap();
+        assert_eq!(local.unresolved[0].name, run);
+        assert_eq!(local.unresolved[0].file, root);
+        assert_eq!(local.unresolved[0].line, Some(2));
+        ctx.mount_outputs.insert(run, output);
+        ctx.mount_outputs.insert(inner.into(), "cmd build".into());
+        let supplied = declare_in(&dir, &texts, &ctx).unwrap();
+        assert!(supplied.unresolved.is_empty());
+        assert!(!marker.exists());
+        let live = assemble(&dir).unwrap();
+        let path = CommandPath(vec!["tasks".into(), "build".into()]);
+        assert!(marker.exists());
+        assert_eq!(supplied.body(&path), Some(root.as_path()));
+        assert_eq!(supplied.source, live.source);
+        assert_eq!(supplied.spec.to_string(), live.spec.to_string());
+        fs::write(
+            dir.join("host.nu"),
+            "#!/usr/bin/env nus\n#MISE extends=\"project\"\n#USAGE arg (demo:item)\"<item>\"\n",
+        )
+        .unwrap();
+        let partial = declare_in(&dir, &texts, &ctx).unwrap();
+        assert_eq!(partial.unresolved.len(), 2);
+        assert!(
+            partial
+                .unresolved
+                .iter()
+                .all(|d| d.command.words() == ["host"])
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn an_outputs_decode_node_stays_on_the_declaration_and_usage_never_sees_it() {

@@ -214,12 +214,16 @@ pub struct MiseContext {
     pub templates: BTreeMap<String, nusage_spec::SuppliedTemplate>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub task_types: BTreeMap<String, nusage_spec::SuppliedTaskType>,
+    /// Pre-resolved Usage mounts, keyed by their `run` strings.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mount_outputs: BTreeMap<String, String>,
 }
 
 impl MiseContext {
     /// Extract the [`nusage_spec::SpecContext`] facts carried by this context (`templates` and `task_types`).
     pub fn spec_context(&self) -> nusage_spec::SpecContext {
         nusage_spec::SpecContext {
+            mount_outputs: self.mount_outputs.clone(),
             templates: self.templates.clone(),
             task_types: self.task_types.clone(),
         }

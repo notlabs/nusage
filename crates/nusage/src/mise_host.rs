@@ -494,7 +494,7 @@ pub fn assemble_script(
     let templates = resolve_live_templates(root, collect_extends_refs(root, texts), &mut cached)?;
     let ctx = SpecContext {
         templates,
-        task_types: BTreeMap::new(),
+        ..Default::default()
     };
     assemble_in_with_context(root, texts, (!ctx.is_empty()).then_some(&ctx))
 }
@@ -546,7 +546,7 @@ pub(crate) fn assemble_for_command(
     let templates = resolve_live_templates(root, refs, &mut cached)?;
     let mut ctx = SpecContext {
         templates,
-        task_types: BTreeMap::new(),
+        ..Default::default()
     };
     let assembled = assemble((!ctx.is_empty()).then_some(&ctx))?;
     let task_types = resolve_live_task_types(root, &assembled, &mut cached)?;

@@ -82,6 +82,7 @@ pub fn model_with_context(
         },
     });
     Ok(CommandTree {
+        unresolved: assembled.unresolved.clone(),
         bin: assembled.spec.bin.clone(),
         commands,
         service: assembled.http.as_ref().map(|http| Service {
@@ -543,6 +544,20 @@ impl Context<'_> {
             .unwrap_or_default()
     }
 
+    /// Keep a deferred task argument in its wire representation until its module is available.
+    /// The dependency remains visible on the tree.
+    fn declared_type<'n>(&self, level: Level<'_>, node: Option<&'n HeaderNode>) -> Option<&'n str> {
+        let node = node?;
+        if self.assembled.unresolved.iter().any(|d| {
+            d.kind == nusage_spec::DependencyKind::TaskType
+                && &d.command == level.path
+                && d.line == Some(node.line)
+        }) {
+            return Some("string");
+        }
+        node.value_type()
+    }
+
     /// A positional as declared at `level`; `repeats` makes it the rest parameter whatever usage says, for a clause's.
     fn positional(
         &self,
@@ -554,7 +569,7 @@ impl Context<'_> {
         let node = arg_node(level.header, arg);
         let found = self.completer_for(arg, level, &arg.name)?;
         let (ty, task_types) = resolve_param_type(
-            node.and_then(|n| n.value_type()),
+            self.declared_type(level, node),
             arg,
             &found,
             level.header,
@@ -877,7 +892,7 @@ impl Context<'_> {
             (Some(arg), _, repeated) => {
                 let found = self.completer_for(arg, level, &flag.name)?;
                 let (ty, task_types) = resolve_param_type(
-                    node.and_then(|n| n.value_type()),
+                    self.declared_type(level, node),
                     arg,
                     &found,
                     level.header,

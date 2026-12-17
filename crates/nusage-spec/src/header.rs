@@ -59,6 +59,8 @@ impl HeaderNode {
 /// A script's header: the declaration plus usage's reading of the same text.
 #[derive(Debug, Clone)]
 pub struct ScriptHeader {
+    /// Missing template and directive line when reading only local declarations.
+    pub(crate) missing_template: Option<(String, usize)>,
     pub header: Header,
     /// The header's KDL, the `#USAGE` lines joined.
     pub kdl: String,
@@ -344,7 +346,7 @@ pub(crate) fn read_subcommand_header_in(
     {
         return Ok(None);
     }
-    read_source(path, Some(name), texts, context, source).map(Some)
+    read_source(path, Some(name), texts, context, source, true).map(Some)
 }
 
 /// Read the script's own declared `#USAGE output (<type>)` annotation directly without resolving `#MISE extends`.
@@ -533,7 +535,22 @@ fn read(
     texts: &Texts,
     context: Option<&SpecContext>,
 ) -> Result<ScriptHeader, Diagnostic> {
-    read_source(path, subcommand, texts, context, script_text(path, texts)?)
+    read_source(
+        path,
+        subcommand,
+        texts,
+        context,
+        script_text(path, texts)?,
+        false,
+    )
+}
+
+pub(crate) fn declaration_header(
+    path: &Path,
+    texts: &Texts,
+    context: Option<&SpecContext>,
+) -> Result<ScriptHeader, Diagnostic> {
+    read_source(path, None, texts, context, script_text(path, texts)?, true)
 }
 
 fn read_source(
@@ -542,6 +559,7 @@ fn read_source(
     texts: &Texts,
     context: Option<&SpecContext>,
     source: String,
+    allow_missing: bool,
 ) -> Result<ScriptHeader, Diagnostic> {
     let header = extract(path, &source)?;
     let nusage_lines = extract_nusage_lines(path, &source)?;
@@ -603,7 +621,15 @@ fn read_source(
     // If the script has `#MISE extends="<template>"`, require explicitly supplied template facts
     // instead of privately discovering Mise workspaces or silently dropping the inherited contract.
     let mut kdl = String::new();
-    if let Some((template_name, extends_line)) = script_mise_extends(&source) {
+    let mut missing_template = None;
+    let extends = script_mise_extends(&source);
+    if allow_missing
+        && extends
+            .as_ref()
+            .is_some_and(|(name, _)| !context.is_some_and(|ctx| ctx.templates.contains_key(name)))
+    {
+        missing_template = extends;
+    } else if let Some((template_name, extends_line)) = extends {
         let Some(ctx) = context else {
             return Err(Diagnostic::new(
                 path,
@@ -759,6 +785,7 @@ fn read_source(
         &mut nested,
     )?;
     Ok(ScriptHeader {
+        missing_template,
         header: Header {
             path: spec_path_ref.to_path_buf(),
             nodes,

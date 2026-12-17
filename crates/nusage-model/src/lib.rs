@@ -29,6 +29,9 @@ use std::path::PathBuf;
 /// Every command of a script, tree or spec, in the order a module should define them: each command before its subcommands, and among siblings the completion providers first, so a parameter's completer is defined before the parameter that names it.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct CommandTree {
+    /// Facts still needed to complete this view of the declarations.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unresolved: Vec<nusage_spec::Dependency>,
     pub bin: String,
     pub commands: Vec<Command>,
     /// The service the commands call, when the spec has an HTTP mapping: then every command's execution is a [`Execution::Request`], or [`Execution::Service`] for the root.
