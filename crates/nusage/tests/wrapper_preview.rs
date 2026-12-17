@@ -132,8 +132,8 @@ fn omitted_optional_clause_tail_preserves_the_next_row() {
 
 #[test]
 fn protocol_sidecar_is_resolved_without_launching_its_command() {
-    let dir = std::env::temp_dir().join(format!("nus-wrapper-rpc-{}", std::process::id()));
-    std::fs::create_dir(&dir).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path();
     std::fs::write(
         dir.join("service.usage.kdl"),
         r#"name "service"
@@ -162,13 +162,12 @@ cmd "read" method="read" { param "id" arg="id" }
     assert_eq!(call("42")["valid"], true);
     assert_eq!(call("oops")["valid"], false);
     assert!(!dir.join("invoked").exists());
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn offline_previews_keep_unresolved_mounts_and_choices_pending() {
-    let dir = std::env::temp_dir().join(format!("nus-wrapper-offline-{}", std::process::id()));
-    std::fs::create_dir(&dir).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path();
     let spec = "tool.usage.kdl";
     std::fs::write(
         dir.join(spec),
@@ -197,7 +196,7 @@ cmd "check" { arg "<item>" { choices run="touch looked-up" } }
     assert_eq!(supplied["valid"], true, "{supplied}");
     assert_eq!(supplied["command"], json!(["dynamic", "leaf"]));
     let model = Command::new(env!("CARGO_BIN_EXE_nus"))
-        .current_dir(&dir)
+        .current_dir(dir)
         .args([
             "model",
             "--context-json",
@@ -218,5 +217,4 @@ cmd "check" { arg "<item>" { choices run="touch looked-up" } }
     );
     assert!(!dir.join("mounted").exists());
     assert!(!dir.join("looked-up").exists());
-    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -3989,6 +3989,7 @@ dependencies = [
  "process-wrap",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "usage-lib",
  "usage-rs",

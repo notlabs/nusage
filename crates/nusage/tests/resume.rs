@@ -18,8 +18,8 @@ fn read(words: &[&str]) -> Value {
 
 #[test]
 fn branch_resume_plan_and_submit_only_after_rechecking() {
-    let dir = std::env::temp_dir().join(format!("nus-resume-{}", std::process::id()));
-    std::fs::create_dir(&dir).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path();
     let script = dir.join("report.nu");
     let source = script.to_str().unwrap();
     let saved = dir.join("draft.json");
@@ -77,7 +77,6 @@ $usage.args.name | save --raw --append "{}"
     let stale = read(&["explain", "--draft", file, source]);
     assert_eq!(stale["diagnostics"][0]["code"], "stale_contract");
     assert!(!run(&["observe", "--draft", file, source]).status.success());
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -231,8 +230,8 @@ fn single_task_previews_plans_and_observation_reject_mise_task_lists() {
 
 #[test]
 fn offline_subcommands_cannot_be_shadowed_by_local_scripts() {
-    let dir = std::env::temp_dir().join(format!("nus-shadow-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path();
     std::fs::write(dir.join("test.nu"), "#!/usr/bin/env nus\n$usage\n").unwrap();
     for name in ["model", "explain", "plan"] {
         std::fs::write(
@@ -241,7 +240,7 @@ fn offline_subcommands_cannot_be_shadowed_by_local_scripts() {
         )
         .unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_nus"))
-            .current_dir(&dir)
+            .current_dir(dir)
             .args([name, "test.nu"])
             .output()
             .unwrap();
@@ -249,5 +248,4 @@ fn offline_subcommands_cannot_be_shadowed_by_local_scripts() {
         assert!(!output.stdout.is_empty());
         assert!(!dir.join("mark").exists());
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -32,6 +32,7 @@ nusage-plugin.workspace = true
 nuon.workspace = true
 
 [dev-dependencies]
+tempfile = "3"
 nu-parser.workspace = true
 nu-protocol.workspace = true
 nu-cmd-lang.workspace = true

@@ -22,8 +22,8 @@ fn inspect(op: &str, target: &str, context: &Value, words: &[&str]) -> Value {
 
 #[test]
 fn omitted_empty_and_supplied_usage_environments_stay_distinct() {
-    let dir = std::env::temp_dir().join(format!("nus-usage-env-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path();
     let script = dir.join("weight.nu");
     std::fs::write(
         &script,
@@ -84,7 +84,6 @@ $usage
     assert_eq!(bad["draft"]["fields"], json!([]));
     let explicit = inspect("explain", source, &ctx, &["--weight=7"]);
     assert_eq!(explicit["usage"]["flags"]["weight"], 7);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

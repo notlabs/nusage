@@ -112,8 +112,8 @@ fn schema_stream_and_multiflag_output_preserve_their_own_contracts() {
 
 #[test]
 fn alternatives_retain_annotations_and_never_execute_a_decoder() {
-    let dir = std::env::temp_dir().join(format!("nus-results-{}", std::process::id()));
-    std::fs::create_dir(&dir).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path();
     let file = dir.join("report.usage.kdl");
     let marker = dir.join("ran");
     let pipeline = format!("save '{}'", marker.display());
@@ -146,5 +146,4 @@ fn alternatives_retain_annotations_and_never_execute_a_decoder() {
     assert!(alternative(&result, "opaque")["decoder"].is_null());
     assert_eq!(alternative(&result, "json")["ty"], "record<ok: bool>");
     assert!(!marker.exists());
-    std::fs::remove_dir_all(dir).unwrap();
 }
