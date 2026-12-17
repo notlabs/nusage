@@ -84,7 +84,9 @@ jobs:
       - name: Check repository
         run: |
           if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ -n "$AFFECTED_BASE" ]; then
-            mise run //:check:affected "$AFFECTED_BASE"
+            # The root's checks hold the whole repository, whatever the change.
+            mise run --timings //:check
+            mise run --timings --affected --affected-base "$AFFECTED_BASE" --affected-head HEAD --affected-committed "$NUS_CHECK_TASK"
           else
             # Main is the full validation boundary used by release assembly.
             mise run --timings "$NUS_CHECK_TASK"

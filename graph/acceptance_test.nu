@@ -1,6 +1,6 @@
 use std/assert
 use std/testing *
-use common.nu [checked project-checks]
+use common.nu checked
 use discovery.nu discover
 
 const repository = path self | path dirname | path dirname
@@ -54,7 +54,7 @@ def isolated [label: string, change: closure, verify: closure, --refuses] {
             }
             let affected = checked mise run --affected --affected-json --affected-uncommitted '//...:check' | from json
             let details = do $verify $affected $graph | default {}
-            let row = {row: $label, passed: true, selected: ($affected.projects | get id | sort), tasks: ($affected | project-checks | get name | sort)}
+            let row = {row: $label, passed: true, selected: ($affected.projects | get id | sort), tasks: ($affected.tasks | get name | sort)}
             $row | merge $details
         }
         {row: $row, error: null}
@@ -112,19 +112,26 @@ def "openapi edits select only its crate among cargo projects" [] {
     isolated openapi {|_| append-file crates/openapi-usage/src/main.rs "\n// acceptance\n" } {|result, graph|
         contains $result ['cargo:openapi-usage']
         excludes $result ($graph | where {|p| ($p.id | str starts-with 'cargo:') and $p.id != 'cargo:openapi-usage' } | get id)
-        assert equal ($result | project-checks | get name | where $it =~ '^//crates/') ['//crates/openapi-usage:check']
     }
 }
 
 @test
-def "fixture edits schedule only the nusage test and verification" [] {
+def "fixture edits affect only the fixture project and checks that depend on its files" [] {
     isolated fixtures {|_| append-file crates/nusage/fixtures/README.md "\nAcceptance fixture.\n" } {|result, _|
         assert equal (selected $result) ['nu:fixtures']
-        let scheduled = $result | project-checks
-        assert equal ($scheduled | get name) ['//crates/nusage/fixtures:check']
-        let fixture = $scheduled.0.dependencies | get name | sort
-        assert equal $fixture ['//crates/nusage:test' '//crates/nusage:verify-fixtures']
-        {scheduled: $fixture}
+        let check = '//crates/nusage/fixtures:check'
+        assert equal ($result.tasks | where name == $check | get projects) [['nu:fixtures']]
+
+        # Mise also selects checks whose dependencies read the fixture tree.
+        for task in ($result.tasks | where name != $check) {
+            assert equal $task.projects []
+            assert equal ($task.reasons | get type | uniq) ['affected-dependency']
+        }
+
+        let tasks = checked mise tasks ls --all --json | from json
+        let deps = $tasks | where name == $check | get depends | flatten | sort
+        assert equal $deps ['//crates/nusage:test' '//crates/nusage:verify-fixtures']
+        {fixture_dependencies: $deps}
     }
 }
 
@@ -143,6 +150,5 @@ def "marker dependency changes refuse once then use the new graph" [] {
 def "root mise changes select every project" [] {
     isolated root {|_| append-file mise.toml "\n# acceptance\n" } {|result, graph|
         assert equal (selected $result) ($graph | get id | sort)
-        assert equal ($result | project-checks | get name) ($result.tasks | get name)
     }
 }

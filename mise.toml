@@ -1,10 +1,11 @@
-min_version = "2026.12.11"
+min_version = "2026.11.4"
 monorepo_root = true
 include = ["share/nusage.toml"]
 
-# The autoload uses Nushell's config path. The PR check uses mise's affected task list.
+# The repository root is the project `nu:root`. Its shell autoload loads a file the user's
+# Nushell resolves; it names no file here.
 [_.nusage.project]
-dynamic = ["share/nushell/autoload/nus.nu", ".mise/tasks/check/affected.nu"]
+dynamic = ["share/nushell/autoload/nus.nu"]
 
 [settings]
 experimental = true

@@ -4,11 +4,6 @@ export def --wrapped checked [...argv: string] {
     if $result.exit_code != 0 { error make --unspanned {msg: $result.stderr} }
     $result.stdout
 }
-# A task can match a dependency's sources outside its own project. Use the
-# affected projects as entry points and let mise run their full dependencies.
-export def project-checks []: record -> list {
-    get tasks | where {|task| $task.projects | is-not-empty }
-}
 export def relative [root: string, path: string] {
     let value = $path | path expand --no-symlink | path relative-to $root
     if $value == "" { "." } else { $value }

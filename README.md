@@ -272,15 +272,6 @@ A shell that starts with mise's environment already set has it taken out first; 
 
 ## Development
 
-Use the latest stable Mise locally, as CI and release jobs do. For self-managed installations, `mise self-update --no-plugins --minimum-release-age 0s` updates Mise immediately.
-Mise can also check before each eligible interactive command. These settings apply to your user account across projects.
-
-```sh
-mise settings set self_update.auto true
-mise settings set self_update.check_duration 0s
-mise settings set self_update.minimum_release_age 0s
-```
-
 The root includes `share/nusage.toml` for tool pins and the `nu` wrapper.
 To upgrade Usage, set `vars.nusage_usage_version` there and run `mise run usage:sync`.
 The root tests run `mise run usage:sync --check` to verify the CLI, source corpus and both Cargo lockfiles against that release.
@@ -321,7 +312,5 @@ Infrastructure tests are co-located `*_test.nu` suites run by Nutest; each confi
 mise run //:test
 ```
 
-`mise run //:check:affected <base>` runs the root check and each affected project's check for committed changes through HEAD, as on pull requests.
-Mise also reports tasks whose dependencies read changed files in other projects. Using project membership for entry points keeps fixture edits scoped to the nusage test and fixture verification alongside the root check.
 `//graph:test`, included in the root check, tests the affected-selection matrix in isolated JJ workspaces with independent Git baselines.
 It inspects `--affected-json` and forgets each workspace and removes its temporary directory after success or failure.
