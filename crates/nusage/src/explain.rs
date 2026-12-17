@@ -51,7 +51,7 @@ pub(crate) fn task(
 ) -> Result<Value, Diagnostic> {
     let trace = Trace::read(
         &usage.argv,
-        || usage.parser(&facts.mount_outputs),
+        || usage.parser(facts),
         |run| {
             Diagnostic::new(
                 Path::new(&usage.argv[0]),

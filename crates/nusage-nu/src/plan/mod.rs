@@ -238,15 +238,19 @@ pub struct MiseContext {
     pub templates: BTreeMap<String, nusage_spec::SuppliedTemplate>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub task_types: BTreeMap<String, nusage_spec::SuppliedTaskType>,
+    /// Environment for Usage argument binding only. Supply an empty map to ignore host values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_env: Option<BTreeMap<String, String>>,
     /// Pre-resolved Usage mounts, keyed by their `run` strings.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mount_outputs: BTreeMap<String, String>,
 }
 
 impl MiseContext {
-    /// Extract the [`nusage_spec::SpecContext`] facts carried by this context (`templates` and `task_types`).
+    /// Extract declaration and binding facts from this context.
     pub fn spec_context(&self) -> nusage_spec::SpecContext {
         nusage_spec::SpecContext {
+            usage_env: self.usage_env.clone(),
             mount_outputs: self.mount_outputs.clone(),
             templates: self.templates.clone(),
             task_types: self.task_types.clone(),

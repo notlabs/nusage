@@ -65,6 +65,7 @@ const TASK_INFO_KEYS: &[&str] = &[
     "shell",
     "skip_if",
     "lock",
+    "retry",
     "quiet",
     "silent",
     "tools",
@@ -107,6 +108,7 @@ const EXPLICIT_ONLY_KEYS: &[&str] = &[
     "usage_specs",
     "templates",
     "task_types",
+    "usage_env",
     "mount_outputs",
 ];
 
@@ -372,6 +374,10 @@ pub fn parse_context_json(raw: &str) -> Result<MiseContext, String> {
         validate_task_info_object(task_obj)?;
     }
 
+    // An explicit null must never silently resume reading the host environment.
+    if obj.get("usage_env").is_some_and(JVal::is_null) {
+        return Err("usage_env must be an object mapping environment names to strings".into());
+    }
     let mut ctx: MiseContext = serde_json::from_value(val)
         .map_err(|err| format!("invalid explicit MiseContext JSON: {err}"))?;
     if let Some(kind) = ctx.kind
@@ -496,13 +502,14 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
             None
         } else if task.usage_spec.is_some() {
             let invocation = crate::task::TaskUsage::new(task, &options.cli_args)?;
+            let facts = context.spec_context();
             let parsed = invocation
-                .parser(&context.mount_outputs)
+                .parser(&facts)
                 .parse(&invocation.argv)
                 .map_err(|why| Diagnostic::new(target, format!("invalid arguments: {why}")))?;
             // A script can contribute types, but cannot discharge task-only validation.
             external_unsupported.extend(crate::route::pending_argv(&parsed));
-            Some(invocation.bound(&parsed, &context.spec_context())?)
+            Some(invocation.bound(&parsed, &facts)?)
         } else if task.file.is_none() {
             if !options.cli_args.is_empty() {
                 return Err(Diagnostic::new(
