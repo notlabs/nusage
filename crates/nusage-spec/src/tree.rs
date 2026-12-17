@@ -157,8 +157,7 @@ impl Dependency {
 }
 
 impl Assembled {
-    /// Host metadata has already been parsed by Usage. Supply declaration sites for
-    /// the model without serializing to KDL or reading includes a second time.
+    /// Attach declaration sites to host metadata already parsed by Usage without serializing to KDL or reading includes again.
     pub fn from_resolved_spec(path: &Path, spec: usage::Spec) -> Self {
         let root = CommandPath::root();
         let mut headers = BTreeMap::new();
@@ -1230,8 +1229,7 @@ pub fn command_at<'a>(root: &'a SpecCommand, path: &CommandPath) -> Option<&'a S
         .try_fold(root, |cmd, word| cmd.subcommands.get(word))
 }
 
-/// Colon-scoped task names, including quoted Mise monorepo IDs such as
-/// `("//assets/models:item")`. Paths and ordinary Nu type expressions are distinct.
+/// Recognize colon-scoped task names, including quoted Mise monorepo IDs such as `("//assets/models:item")`.
 pub fn is_task_type_name(token: &str) -> bool {
     let part = |word: &str| {
         !word.is_empty()

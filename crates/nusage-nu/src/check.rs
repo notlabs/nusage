@@ -272,8 +272,8 @@ fn alias_path(
     }
 }
 
-/// Stop at the parameter. Its value may itself be an opaque record. Indexing the
-/// rows and projecting a column both reach the same declared names.
+/// Stop at the parameter because its value may be an opaque record.
+/// Row indexing and column projection reach the same declared names.
 fn declaration_path(path: &mut CellPath) {
     let names = match path.members.first() {
         Some(PathMember::String { val, .. }) if val == "clauses" => 4, // clauses.name.args.param
@@ -526,8 +526,8 @@ pub struct TaskExports {
     pub search: Option<Type>,
 }
 
-/// Resolve actual module exports, including re-exports. A private definition or a
-/// builtin found in the parsing engine is never a provider.
+/// Resolve module exports and re-exports.
+/// Private definitions and builtins in the parsing engine cannot serve as providers.
 pub fn task_exports(path: &Path, source: &str) -> Result<TaskExports, SyntaxError> {
     let stem = path
         .file_stem()

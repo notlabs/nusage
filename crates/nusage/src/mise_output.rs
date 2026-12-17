@@ -1,5 +1,5 @@
-//! Select a reader from the active task's Usage declaration. Mise still owns
-//! the original invocation, including freshness, dependency expansion and stderr.
+//! Select a reader from the active task's Usage declaration.
+//! Mise handles freshness, dependency expansion and stderr.
 use crate::task::{self, TaskUsage};
 use nusage_model::Decoder;
 use serde_json::{Value, json};
@@ -13,8 +13,8 @@ pub(crate) fn module(nus: &Path) -> String {
     )
 }
 
-/// Only negotiate a single task. Pass through runner modes with different
-/// stdout or discovery semantics, and leave all syntax diagnostics to Mise.
+/// Negotiate output for a single task.
+/// Pass through runner modes with different output or discovery rules and leave syntax diagnostics to Mise.
 fn select(words: Vec<String>) -> Result<Option<Value>, String> {
     if words.iter().any(|w| w == ":::") {
         return Ok(None);

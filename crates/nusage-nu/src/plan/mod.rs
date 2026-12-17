@@ -30,8 +30,7 @@ pub enum PipelineInput {
     },
 }
 
-/// One unexpanded entry in Mise's `run` list. Keep task arguments as words,
-/// including any template expressions that only Mise can resolve.
+/// An unexpanded entry in Mise's `run` list preserves individual arguments, including template expressions that only Mise can resolve.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum MiseRunEntry {

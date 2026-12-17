@@ -1,5 +1,5 @@
-//! A public task is identified by Mise or a supplied snapshot. Project-relative files
-//! belong to the declaring config, even when the task runs in a different directory.
+//! Resolve public tasks through Mise or a supplied snapshot.
+//! Project-relative files belong to the declaring config even when the task runs elsewhere.
 use nusage_nu::plan::{MiseContext, MiseContextKind, MiseTaskContext, MiseTool};
 use nusage_spec::Diagnostic;
 use std::path::{Path, PathBuf};
@@ -178,8 +178,8 @@ impl TaskUsage {
             .without_running_commands()
             .with_mount_outputs(mounts.clone().into_iter().collect())
     }
-    /// Fileless tasks share the script binding projection. The selected path is
-    /// canonical even when Mise supplied an alias or Usage applied a default.
+    /// Bind fileless tasks like scripts.
+    /// Use the canonical command path after resolving aliases and defaults.
     pub fn command(
         &self,
         facts: &nusage_spec::SpecContext,

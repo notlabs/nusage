@@ -54,8 +54,7 @@ pub fn model_with_handlers(
     build(assembled, spec_context, texts, handlers, false)
 }
 
-/// A task exposes the public Usage signature. The caller can still select an
-/// output explicitly even when a typed reader can choose one automatically.
+/// Keep the public Usage signature so callers can select an output even when a typed reader can choose one automatically.
 pub fn task_model(assembled: &Assembled, context: &SpecContext) -> Result<CommandTree, Diagnostic> {
     build(
         assembled,
@@ -1264,8 +1263,8 @@ fn resolve_task_type(
 }
 
 impl TaskType {
-    /// Check the provider's interface without running it. The selected export owns
-    /// the exact result; the module's CLI output can describe an entire catalog.
+    /// Check the provider's interface without running it.
+    /// The selected export determines the result type even when the CLI returns an entire catalog.
     pub fn from_module(
         task: &str,
         supplied: &nusage_spec::SuppliedTaskType,
@@ -1537,8 +1536,8 @@ fn schema_structured(
     })
 }
 
-/// Select a reader for an already parsed invocation. Only an omitted selector
-/// allows us to ask for a different format. Explicit text stays text.
+/// Select a reader for a parsed invocation.
+/// Request a different format only when the caller omitted the selector.
 pub fn invocation_output(
     spec: &usage::Spec,
     parsed: &usage::parse::ParseOutput,

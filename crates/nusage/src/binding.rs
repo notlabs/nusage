@@ -85,8 +85,8 @@ impl Usage<Expr> {
 }
 
 impl Usage<Value> {
-    /// Only the outer list repeats. The two sections have the same declaration
-    /// and conversion rules as ordinary arguments and flags.
+    /// Only the outer list repeats.
+    /// Both sections follow the same declaration and conversion rules as ordinary arguments and flags.
     pub fn row(
         command: &Command,
         mut bind: impl FnMut(&str, &Param) -> Result<Value, String>,

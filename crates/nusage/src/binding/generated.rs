@@ -370,9 +370,9 @@ fn check_fields(record: &str, fields: Vec<Value>) -> Stmt {
     )
 }
 
-/// Nu 0.117's parameter check with a default does not reliably inspect every
-/// list element. Materialize and type-check each completed row before effects.
-/// Binary wrappers still forward the original rows to preserve omission.
+/// Nu 0.117 can skip list elements when checking a parameter with a default.
+/// Check each completed row before effects.
+/// Binary wrappers forward the original rows to preserve omission.
 pub(crate) fn clause_checks(command: &Command) -> Result<Vec<Stmt>, SyntaxError> {
     let Some(clause) = &command.usage.clause else {
         return Ok(vec![]);

@@ -182,8 +182,8 @@ fn task_call(tt: &TaskType, export: &str, value: &str) -> String {
     format!("(do {{ use {module} {export}; {export} {kind} {value} }})")
 }
 
-/// Explicit, live search. Suggestions may be a partial page. Only the exact
-/// resolver determines membership, including for IDs absent from that page.
+/// Search may return a partial page of suggestions.
+/// The exact resolver determines membership for every ID.
 pub(crate) fn search(tt: &TaskType, prefix: &str) -> Result<(), String> {
     let output = tt
         .search
@@ -210,9 +210,8 @@ $rows | to nuon"#
     }
 }
 
-/// Collect each distinct ID once per provider in this invocation. All ordinary
-/// and clause fields share these results. Keep each statement on one line so
-/// the editor prelude retains the script's original source locations.
+/// Resolve each ID once per provider across ordinary fields and clause rows.
+/// Emit one line per statement to preserve source locations in the editor prelude.
 pub(crate) fn task_resolutions(command: &Command) -> Vec<String> {
     let mut statements = Vec::new();
     let clause = command
