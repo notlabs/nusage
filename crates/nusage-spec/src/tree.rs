@@ -244,7 +244,7 @@ pub fn assemble_http(
     overlays: &[PathBuf],
     http: &Path,
 ) -> Result<Assembled, Diagnostic> {
-    let mut assembled = assemble_from(source, overlays, &Texts::new(), None)?;
+    let mut assembled = read_tree(source, overlays, &Texts::new(), None)?;
     if !matches!(assembled.source, Source::Binary) {
         return Err(Diagnostic::new(
             http,
@@ -261,7 +261,7 @@ pub fn assemble_protocol(
     overlays: &[PathBuf],
     protocol_file: &Path,
 ) -> Result<Assembled, Diagnostic> {
-    let mut assembled = assemble_from(source, overlays, &Texts::new(), None)?;
+    let mut assembled = read_tree(source, overlays, &Texts::new(), None)?;
     if !matches!(assembled.source, Source::Binary) {
         return Err(Diagnostic::new(
             protocol_file,
@@ -883,6 +883,30 @@ impl Assembled {
             self.finish_scripts()?;
         }
         Ok(self)
+    }
+
+    /// Adopt the exact commands Usage expanded along one invocation.
+    /// A mount may depend on prefix flags and can itself contain deferred providers.
+    pub fn apply_route(&mut self, commands: &[SpecCommand]) -> Result<(), Diagnostic> {
+        if !commands.iter().any(|c| !c.mounts.is_empty()) {
+            return Ok(());
+        }
+        let mut current = &mut self.spec.cmd;
+        for (index, cmd) in commands.iter().enumerate() {
+            if index != 0 {
+                current = current.subcommands.get_mut(&cmd.name).ok_or_else(|| {
+                    Diagnostic::new(
+                        &self.headers[&CommandPath::root()].path,
+                        format!("missing routed command `{}`", cmd.name),
+                    )
+                })?;
+            }
+            if !cmd.mounts.is_empty() {
+                current.clone_from(cmd);
+            }
+        }
+        self.spec.restamp();
+        self.finish_scripts()
     }
 
     fn finish_scripts(&mut self) -> Result<(), Diagnostic> {

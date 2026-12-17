@@ -375,10 +375,9 @@ fn resolve_live_templates(
 
 fn resolve_live_task_types(
     root: &Path,
-    assembled: &Assembled,
+    refs: Vec<(String, PathBuf, usize)>,
     cached: &mut Option<Vec<MiseListedTask>>,
 ) -> Result<BTreeMap<String, SuppliedTaskType>, Diagnostic> {
-    let refs = task_type_refs(assembled);
     if refs.is_empty() {
         return Ok(BTreeMap::new());
     }
@@ -481,6 +480,43 @@ fn resolve_live_task_types(
     Ok(task_types)
 }
 
+/// One native task listing per invocation, even when a template introduces a task type.
+#[derive(Default)]
+pub(crate) struct Resolver {
+    cached: Option<Vec<MiseListedTask>>,
+}
+
+impl Resolver {
+    pub(crate) fn supply(
+        &mut self,
+        root: &Path,
+        facts: &mut SpecContext,
+        needs: &[&nusage_spec::Dependency],
+    ) -> Result<(), Diagnostic> {
+        let mut templates = Vec::new();
+        let mut types = Vec::new();
+        for need in needs {
+            let line = need.line.unwrap_or(1);
+            match need.kind {
+                nusage_spec::DependencyKind::Template => {
+                    templates.push((need.file.clone(), need.name.clone(), line))
+                }
+                nusage_spec::DependencyKind::TaskType => {
+                    types.push((need.name.clone(), need.file.clone(), line))
+                }
+                nusage_spec::DependencyKind::Mount => continue,
+            }
+        }
+        facts
+            .templates
+            .extend(resolve_live_templates(root, templates, &mut self.cached)?);
+        facts
+            .task_types
+            .extend(resolve_live_task_types(root, types, &mut self.cached)?);
+        Ok(())
+    }
+}
+
 /// Assemble a script or script tree, delegating `#MISE extends` to native `mise` only when no explicit [`SpecContext`] was supplied and a script declares `#MISE extends`.
 pub fn assemble_script(
     root: &Path,
@@ -549,7 +585,7 @@ pub(crate) fn assemble_for_command(
         ..Default::default()
     };
     let assembled = assemble((!ctx.is_empty()).then_some(&ctx))?;
-    let task_types = resolve_live_task_types(root, &assembled, &mut cached)?;
+    let task_types = resolve_live_task_types(root, task_type_refs(&assembled), &mut cached)?;
     ctx.task_types = task_types;
     let tree = nusage_model::model_with_context(&assembled, (!ctx.is_empty()).then_some(&ctx))?;
     Ok((assembled, tree))

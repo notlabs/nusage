@@ -109,41 +109,36 @@ fn route_with(
     context: Option<&SpecContext>,
 ) -> Result<(Parsed, PathBuf, Option<Selected>), Diagnostic> {
     let (root, path) = crate::calls::place_in_tree(script)?;
-    let (mut assembled, tree) =
-        crate::mise_host::assemble_for_command(&root, &path, &Texts::new(), context)?;
-    tree.commands
-        .iter()
-        .find(|command| command.path == path)
-        .ok_or_else(|| {
-            Diagnostic::new(
-                script,
-                format!("the tree at {} has no command `{path}`", root.display()),
-            )
-        })?;
+    let mut route = crate::route::select(&root, &path, args, &Texts::new(), context, run_choices)?;
+    nusage_spec::command_at(&route.assembled.spec.cmd, &path).ok_or_else(|| {
+        Diagnostic::new(
+            script,
+            format!("the tree at {} has no command `{path}`", root.display()),
+        )
+    })?;
     if run_choices
-        && assembled.providers.is_empty()
+        && route.assembled.providers.is_empty()
         && let Some(dir) = script.parent()
     {
-        resolve_relative_choices(&mut assembled.spec.cmd, dir);
+        resolve_relative_choices(&mut route.assembled.spec.cmd, dir);
     }
-    let mut argv = vec![assembled.spec.bin.clone()];
-    argv.extend(path.words().iter().cloned());
-    argv.extend(args.iter().cloned());
     // `parse` inspects argv offline without running `choices run=` commands; `interpret` runs them
     // unless the tree resolves `choices run=` to sibling `.nu` providers.
-    let parser = usage::parse::Parser::new(&assembled.spec);
-    let parser = if run_choices && assembled.providers.is_empty() {
+    let parser = route.parser();
+    let parser = if run_choices && route.assembled.providers.is_empty() {
         parser
     } else {
         parser.without_running_commands()
     };
-    let parsed = match parser.parse(&argv) {
+    let parsed = match parser.parse(&route.argv) {
         Ok(parsed) => parsed,
-        // usage renders help as the error for `--help`; anything else is a usage error.
-        Err(err) if args.iter().any(|arg| arg == "--help" || arg == "-h") => {
-            return Ok((Parsed::Help(err.to_string()), script.to_path_buf(), None));
-        }
         Err(err) => {
+            if let Some(usage::error::UsageErr::MissingMountOutput(run)) = err.downcast_ref() {
+                return Err(route.missing_mount(run));
+            }
+            if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+                return Ok((Parsed::Help(err.to_string()), script.to_path_buf(), None));
+            }
             return Ok((
                 Parsed::Rejected(err.to_string()),
                 script.to_path_buf(),
@@ -152,17 +147,13 @@ fn route_with(
         }
     };
     // The command usage selected, which the script's own when nothing routed deeper.
-    let mut selected: &[String] = &parsed.cmd.full_cmd;
-    if selected.first() == Some(&assembled.spec.bin) {
-        selected = &selected[1..];
-    }
+    let tree = route.model(&parsed)?;
+    let selected = crate::route::command_path(&parsed);
     let command = tree
         .commands
         .iter()
-        .find(|candidate| candidate.path.words() == selected)
-        .ok_or_else(|| {
-            Diagnostic::new(script, format!("no command for `{}`", selected.join(" ")))
-        })?;
+        .find(|candidate| candidate.path == selected)
+        .ok_or_else(|| Diagnostic::new(script, format!("no command for `{selected}`")))?;
     let record =
         usage_record(command, &parsed).map_err(|message| Diagnostic::new(script, message))?;
     let run = command
@@ -172,7 +163,7 @@ fn route_with(
         .to_path_buf();
     let selected = Selected {
         command: command.clone(),
-        input: assembled.input(&command.path),
+        input: route.assembled.input(&command.path),
     };
     Ok((Parsed::Record(record), run, Some(selected)))
 }
