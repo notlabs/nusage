@@ -22,6 +22,7 @@ mod mise_host;
 mod modules;
 mod nu;
 mod plan;
+mod task;
 mod prelude;
 mod protocol;
 mod route;

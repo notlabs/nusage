@@ -2505,9 +2505,8 @@ def main [usage] { $usage.flags.item | to nuon }
         _ => panic!("expected Parsed::Record"),
     }
 
-    // 3. Relative `task.file` on a TOML task with `dir = "sub"` != `config_root`: must NOT silently
-    //    pick up the decoy file in `sub/`; fails closed with diagnostic requiring explicit `task_types` context.
-    let sub_item_fail = nus_with(
+    // The source config identifies the project. The execution dir contains a decoy.
+    let item = nus_with(
         &dir,
         ".config/mise/tasks/app/use_sub_item.nu",
         &[],
@@ -2515,15 +2514,8 @@ def main [usage] { $usage.flags.item | to nuon }
         &mise_env,
     )
     .unwrap();
-    assert!(
-        !sub_item_fail.status.success(),
-        "relative task.file with dir != config_root must not load decoy from working dir: {sub_item_fail:?}"
-    );
-    let sub_err = String::from_utf8_lossy(&sub_item_fail.stderr);
-    assert!(
-        sub_err.contains("demo:sub_item") && sub_err.contains("config_root"),
-        "expected diagnostic distinguishing task dir from config_root, got: {sub_err}"
-    );
+    assert!(item.status.success(), "{item:?}");
+    assert_eq!(stdout(&item), r#"{kind: "demo:sub_item", id: "S-1"}"#);
 
     // Valid control: explicit `task_types` resolves `use_sub_item.nu` cleanly against the real module.
     explicit_ctx.task_types.insert(

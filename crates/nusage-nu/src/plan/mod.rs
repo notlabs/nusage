@@ -30,6 +30,32 @@ pub enum PipelineInput {
     },
 }
 
+/// One unexpanded entry in Mise's `run` list. Keep task arguments as words,
+/// including any template expressions that only Mise can resolve.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum MiseRunEntry {
+    Script(String),
+    Task {
+        task: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
+    },
+    Group {
+        tasks: Vec<String>,
+    },
+}
+
+/// Mise freshness metadata. The task's output formats live in `usage_spec`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum MiseTaskOutputs {
+    Files(Vec<String>),
+    Auto { auto: bool },
+}
+
 /// Public Mise task metadata projected from the host (`mise tasks info --json` compatible).
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MiseTaskContext {
@@ -56,13 +82,12 @@ pub struct MiseTaskContext {
     /// Backing script file when the task is file-backed (`file`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<PathBuf>,
-    /// Task `run` command lines when the task is run/template-backed (`run`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub run: Vec<String>,
+    pub run: Vec<MiseRunEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub outputs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outputs: Option<MiseTaskOutputs>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tools: BTreeMap<String, String>,
     /// Resolved Usage spec JSON emitted by Mise (`usage_spec`), when present.
@@ -309,7 +334,7 @@ pub struct CallRepresentation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub helper_script: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub task_run: Vec<String>,
+    pub task_run: Vec<MiseRunEntry>,
     pub bound_arguments: serde_json::Map<String, serde_json::Value>,
     pub pipeline_input: PipelineInput,
 }
