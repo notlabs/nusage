@@ -433,35 +433,15 @@ fn resolve_live_task_types(
         };
         let module = if task_file.is_absolute() {
             task_file.clone()
-        } else if let Some(dir) = task.dir.as_deref() {
-            let dir_contains_source = task.source.as_deref().is_none_or(|src| {
-                let src_abs = std::path::absolute(src).unwrap_or_else(|_| src.to_path_buf());
-                let dir_abs = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
-                src_abs.starts_with(&dir_abs)
-            });
-            let candidate = resolve_against(task_file, dir);
-            if dir_contains_source && candidate.is_file() {
-                candidate
-            } else {
-                return Err(Diagnostic::new(
-                    &file,
-                    format!(
-                        "task type `{task_name}` returned relative `file` `{}` with working directory `{}` (not guaranteed to be `config_root`); native `mise tasks ls --json` exposes working `dir` rather than `config_root` — use an absolute `file` path or supply explicit `task_types` context",
-                        task_file.display(),
-                        dir.display()
-                    ),
-                )
-                .at_line(line));
-            }
+        } else if let Some(base) = task
+            .source
+            .as_deref()
+            .and_then(crate::task::config_root)
+            .or(task.dir.as_deref())
+        {
+            resolve_against(task_file, base)
         } else {
-            return Err(Diagnostic::new(
-                &file,
-                format!(
-                    "task type `{task_name}` returned relative `file` `{}` without a base directory; supply explicit `task_types` context",
-                    task_file.display()
-                ),
-            )
-            .at_line(line));
+            return Err(Diagnostic::new(&file,format!("task type `{task_name}` returned relative file without config_root; supply explicit task_types context")).at_line(line));
         };
         let return_type = task
             .usage

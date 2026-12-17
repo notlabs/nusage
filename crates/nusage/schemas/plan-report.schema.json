@@ -29,7 +29,33 @@
         "template": { "type": "string", "minLength": 1 },
         "tags": { "type": "array", "items": { "type": "string" } },
         "helper_script": { "type": "string", "minLength": 1 },
-        "task_run": { "type": "array", "items": { "type": "string" } },
+        "task_run": {
+          "description": "Original run entries from Mise, before template expansion and task dispatch.",
+          "type": "array",
+          "items": {
+            "oneOf": [
+              { "type": "string" },
+              {
+                "type": "object",
+                "required": ["task"],
+                "additionalProperties": false,
+                "properties": {
+                  "task": { "type": "string" },
+                  "args": { "type": "array", "items": { "type": "string" } },
+                  "env": { "type": "object", "additionalProperties": { "type": "string" } }
+                }
+              },
+              {
+                "type": "object",
+                "required": ["tasks"],
+                "additionalProperties": false,
+                "properties": {
+                  "tasks": { "type": "array", "items": { "type": "string" } }
+                }
+              }
+            ]
+          }
+        },
         "bound_arguments": { "type": "object" },
         "pipeline_input": {
           "oneOf": [

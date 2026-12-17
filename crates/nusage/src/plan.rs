@@ -6,7 +6,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command as Process;
 
 use nu_protocol::Value;
 use nusage_model::Framing as ModelFraming;
@@ -430,12 +429,7 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
         let target_abs =
             std::path::absolute(target).map_err(|err| Diagnostic::new(target, err.to_string()))?;
         if let Some(ref task) = context.task {
-            let task_base = task
-                .dir
-                .as_deref()
-                .or(initial_ws_root.as_deref())
-                .unwrap_or(&cwd);
-            let Some(ref task_file) = task.file else {
+            let Some(task_abs) = crate::task::backing(task, &cwd) else {
                 return Err(Diagnostic::new(
                     target,
                     format!(
@@ -445,7 +439,7 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
                     ),
                 ));
             };
-            let task_abs = resolve_against(task_file, task_base);
+
             if !same_path(&target_abs, &task_abs) {
                 return Err(Diagnostic::new(
                     target,
@@ -459,60 +453,13 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
             }
         }
     } else {
-        let task_name = target
-            .to_str()
-            .ok_or_else(|| Diagnostic::new(target, "target name is not valid UTF-8"))?;
-        if let Some(ref task) = context.task {
-            let matches_name =
-                task.name == task_name || task.aliases.iter().any(|alias| alias == task_name);
-            if !matches_name {
-                return Err(Diagnostic::new(
-                    target,
-                    format!(
-                        "context task mismatch: requested task `{task_name}`, but supplied Mise context describes `{}`",
-                        task.name
-                    ),
-                ));
-            }
-        } else if has_explicit_context {
-            let kind_label = context
-                .kind
-                .map(MiseContextKind::as_str)
-                .unwrap_or("explicit");
-            return Err(Diagnostic::new(
-                target,
-                format!(
-                    "context task missing: requested task `{task_name}`, but supplied `{kind_label}` context contains no task definition (supply a native `mise tasks info --json` object or an explicit context with `task`)"
-                ),
-            ));
-        } else {
-            let probe_dir = initial_ws_root.as_deref().unwrap_or(&cwd);
-            match query_mise_task_info(task_name, probe_dir) {
-                MiseQuery::Found(task) => {
-                    context.kind = Some(MiseContextKind::TaskInfo);
-                    for (k, v) in &task.tools {
-                        context
-                            .selected_tools
-                            .entry(k.clone())
-                            .or_insert_with(|| MiseTool::version(v.clone()));
-                    }
-                    context.task = Some(*task);
-                }
-                MiseQuery::NotFound(detail) => {
-                    return Err(Diagnostic::new(
-                        target,
-                        format!("not an existing script file or active mise task ({detail})"),
-                    ));
-                }
-                MiseQuery::Unavailable => {
-                    return Err(Diagnostic::new(
-                        target,
-                        format!(
-                            "cannot resolve Mise task `{task_name}`: `mise` is not available on PATH and no `--context`/`--context-json` was supplied"
-                        ),
-                    ));
-                }
-            }
+        let task = crate::task::resolve(
+            target,
+            has_explicit_context.then_some(&context),
+            initial_ws_root.as_deref().unwrap_or(&cwd),
+        )?;
+        if !has_explicit_context {
+            crate::task::activate(&mut context, task);
         }
     }
 
@@ -549,11 +496,6 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
     // 2. Resolve backing script (only when target is a file or Mise explicitly gave `task.file`)
     //    and bind public CLI arguments through authoritative Usage before analyzing.
     let (mut script_opt, task_bound_args) = if let Some(ref task) = context.task {
-        let task_base = task
-            .dir
-            .as_deref()
-            .or(workspace_root.as_deref())
-            .unwrap_or(&cwd);
         let bound_from_usage = if options.args_json.is_some() {
             None
         } else if task.usage_spec.is_some() {
@@ -577,8 +519,7 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
             None
         };
 
-        if let Some(ref f) = task.file {
-            let abs = resolve_against(f, task_base);
+        if let Some(abs) = crate::task::backing(task, workspace_root.as_deref().unwrap_or(&cwd)) {
             if !abs.is_file() {
                 return Err(Diagnostic::new(
                     &abs,
@@ -1046,15 +987,6 @@ fn empty_usage_bindings() -> serde_json::Map<String, JVal> {
     m
 }
 
-fn resolve_against(path: &Path, base: &Path) -> PathBuf {
-    let joined = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base.join(path)
-    };
-    std::path::absolute(&joined).unwrap_or(joined)
-}
-
 fn same_path(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
@@ -1062,37 +994,6 @@ fn same_path(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(ca), Ok(cb)) => ca == cb,
         _ => false,
-    }
-}
-
-enum MiseQuery {
-    Found(Box<MiseTaskContext>),
-    NotFound(String),
-    Unavailable,
-}
-
-/// Ask Mise directly for an active task's resolved definition (`mise tasks info --json <name>`), preserving active `MISE_ENV` profiles without guessing from files on disk.
-fn query_mise_task_info(task_name: &str, dir: &Path) -> MiseQuery {
-    let output = match Process::new("mise")
-        .args(["tasks", "info", "--json", task_name])
-        .current_dir(dir)
-        .output()
-    {
-        Ok(out) => out,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return MiseQuery::Unavailable,
-        Err(err) => return MiseQuery::NotFound(err.to_string()),
-    };
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return MiseQuery::NotFound(if stderr.is_empty() {
-            format!("mise exited with {}", output.status)
-        } else {
-            stderr
-        });
-    }
-    match serde_json::from_slice::<MiseTaskContext>(&output.stdout) {
-        Ok(task) => MiseQuery::Found(Box::new(task)),
-        Err(err) => MiseQuery::NotFound(format!("invalid `mise tasks info --json` output: {err}")),
     }
 }
 
