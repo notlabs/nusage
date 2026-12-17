@@ -139,7 +139,20 @@ pub fn check(
     http: Option<&Path>,
     module: &Path,
 ) -> Result<(), Diagnostic> {
-    let assembled = assemble(source, overlays, http)?;
+    check_with_context(source, overlays, http, module, &SpecContext::default())
+}
+
+fn check_with_context(
+    source: &Path,
+    overlays: &[PathBuf],
+    http: Option<&Path>,
+    module: &Path,
+    context: &SpecContext,
+) -> Result<(), Diagnostic> {
+    let assembled = declarations(source, overlays, http, context)?;
+    if let Some(need) = assembled.unresolved.first() {
+        return Err(need.diagnostic());
+    }
     let text = std::fs::read_to_string(module)
         .map_err(|err| Diagnostic::new(module, format!("cannot read: {err}")))?;
     let name = module
@@ -229,7 +242,12 @@ pub fn check_script_with_context(
         };
     } else if calls::has_script_parent(&abs) {
         let (root, path) = calls::place_in_tree(&abs)?;
-        mise_host::assemble_for_command(&root, &path, &nusage_spec::Texts::new(), spec_context)?;
+        declared(
+            &root,
+            &path,
+            &nusage_spec::Texts::new(),
+            spec_context.unwrap_or(&SpecContext::default()),
+        )?;
     }
 
     let mut catalog = nusage_nu::plan::EffectCatalog::with_defaults();
@@ -280,6 +298,50 @@ fn assemble(
     }
 }
 
+fn declarations(
+    source: &Path,
+    overlays: &[PathBuf],
+    protocol: Option<&Path>,
+    context: &SpecContext,
+) -> Result<nusage_spec::Assembled, Diagnostic> {
+    if protocol.is_none()
+        && overlays.is_empty()
+        && source.extension().and_then(|e| e.to_str()) != Some("kdl")
+    {
+        return nusage_spec::declare_in(source, &nusage_spec::Texts::new(), context);
+    }
+    assemble(source, overlays, protocol)
+}
+
+/// Check local declarations even when provider facts are missing.
+/// A file inside a tree needs its own subtree and inherited declarations.
+fn declared(
+    root: &Path,
+    requested: &nusage_model::CommandPath,
+    texts: &nusage_spec::Texts,
+    facts: &SpecContext,
+) -> Result<nusage_model::CommandTree, Diagnostic> {
+    let assembled = nusage_spec::declare_in(root, texts, facts)?;
+    let model = nusage_model::model_with_context(&assembled, Some(facts));
+    let mut errors = model.as_ref().err().cloned().into_iter().chain(
+        assembled
+            .unresolved
+            .iter()
+            .filter(|need| {
+                requested.words().starts_with(need.command.words())
+                    || need.command.words().starts_with(requested.words())
+            })
+            .map(nusage_spec::Dependency::diagnostic),
+    );
+    if let Some(mut error) = errors.next() {
+        for other in errors {
+            error.message.push_str(&format!("\n{other}"));
+        }
+        return Err(error);
+    }
+    model
+}
+
 fn assemble_and_model(
     source: &Path,
     overlays: &[PathBuf],
@@ -298,7 +360,14 @@ fn assemble_and_model(
 
 /// The line that stands in for a script's first where Nushell checks it, binding `$usage` with its type and defining the shadows of the scripts it calls, and what those calls get wrong, each as `<script>:<line>:<column>: <what>`.
 pub fn prelude(script: &Path) -> Result<(String, Vec<String>), Diagnostic> {
-    let (line, calls) = prelude::line(script)?;
+    prelude_with_context(script, &SpecContext::default())
+}
+
+fn prelude_with_context(
+    script: &Path,
+    context: &SpecContext,
+) -> Result<(String, Vec<String>), Diagnostic> {
+    let (line, calls) = prelude::line(script, context)?;
     let source = std::fs::read_to_string(script)
         .map_err(|err| Diagnostic::new(script, format!("cannot read: {err}")))?;
     let findings = calls
@@ -328,7 +397,7 @@ pub fn nu(args: &[String]) -> std::io::Result<i32> {
 
 /// The definitions the interpreter `source`s before the script: the shadows of the scripts it calls, each running its script by its absolute path.
 pub fn prelude_run(script: &Path) -> Result<String, Diagnostic> {
-    prelude::runtime(script)
+    prelude::definitions(script, Some(&SpecContext::default()))
 }
 
 /// The command model derived from the source, as NUON: what a target is handed, after every decision between usage's vocabulary and a Nushell signature is made and before any Nushell is written.
@@ -338,7 +407,17 @@ pub fn model(
     overlays: &[PathBuf],
     http: Option<&Path>,
 ) -> Result<String, Diagnostic> {
-    let (_, tree) = assemble_and_model(source, overlays, http)?;
+    model_with_context(source, overlays, http, &SpecContext::default())
+}
+
+fn model_with_context(
+    source: &Path,
+    overlays: &[PathBuf],
+    http: Option<&Path>,
+    context: &SpecContext,
+) -> Result<String, Diagnostic> {
+    let assembled = declarations(source, overlays, http, context)?;
+    let tree = nusage_model::model_with_context(&assembled, Some(context))?;
     let json = serde_json::to_value(&tree)
         .map_err(|err| Diagnostic::new(source, format!("the model does not serialize: {err}")))?;
     Ok(nusage_nu::nuon(&nu_value(json)))

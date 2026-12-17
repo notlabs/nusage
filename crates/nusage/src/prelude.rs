@@ -12,7 +12,7 @@ use nusage_nu::{Def, Item, Module};
 use nusage_spec::{Diagnostic, SpecContext, Texts};
 
 use crate::calls::{self, Calls, Paths};
-use crate::{mise_host, modules};
+use crate::modules;
 
 /// The same dependencies for execution and checking, including each called script's imports inside its definition.
 /// A package failure anywhere stops preparation.
@@ -22,13 +22,19 @@ struct Prepared {
     definitions: Vec<Def>,
 }
 
-fn prepare(script: &Path, source: &str, texts: &Texts) -> Result<Prepared, Diagnostic> {
+fn prepare(
+    script: &Path,
+    source: &str,
+    texts: &Texts,
+    facts: Option<&SpecContext>,
+) -> Result<Prepared, Diagnostic> {
     let context = modules::Context::from_env().map_err(|why| Diagnostic::new(script, why))?;
     let modules = context
         .implicit(script, source)
         .map_err(|why| Diagnostic::new(script, why))?;
-    let mut calls = calls::scan(script, source, texts);
-    let definitions = calls::definitions(script, &mut calls, Paths::Absolute, texts, &context)?;
+    let mut calls = calls::scan(script, source, texts, facts);
+    let definitions =
+        calls::definitions(script, &mut calls, Paths::Absolute, texts, &context, facts)?;
     Ok(Prepared {
         modules,
         calls,
@@ -83,7 +89,9 @@ pub fn analyze_with_context(
     // holds as NUON, so a harness can hold a record to the type, as the fixtures' does.
     let value = "($env.NUS_USAGE? | default \"{}\" | from nuon)";
     // The modules the script's calls get come first, as the interpreter gives them.
-    let (mut line, calls, defs, modules) = match prepare(script, source, &texts) {
+    let empty = SpecContext::default();
+    let facts = spec_context.unwrap_or(&empty);
+    let (mut line, calls, defs, modules) = match prepare(script, source, &texts, Some(facts)) {
         Ok(prepared) => (
             modules::uses(&prepared.modules)
                 .into_iter()
@@ -101,7 +109,7 @@ pub fn analyze_with_context(
         ),
     };
     let usage_start = line.len();
-    let header = match command_of(script, &texts, spec_context) {
+    let header = match command_of(script, &texts, facts) {
         Ok((command, alone)) => {
             // A script that runs commands its spec declares below its own reads a different
             // `$usage` for each, which `cmd` says: no one command's arguments are its type.
@@ -169,9 +177,9 @@ pub fn analyze_with_context(
 }
 
 /// The line that stands in for the script's first as it is on disk, and what its calls of scripts get wrong; a header that cannot be read is the error.
-pub fn line(script: &Path) -> Result<(String, Calls), Diagnostic> {
+pub fn line(script: &Path, facts: &SpecContext) -> Result<(String, Calls), Diagnostic> {
     let source = read(script)?;
-    let analysis = analyze(script, &source, &Texts::new())?;
+    let analysis = analyze_with_context(script, &source, &Texts::new(), &[], None, Some(facts))?;
     match analysis.header {
         Some(err) => Err(err),
         None => Ok((analysis.line, analysis.calls)),
@@ -181,8 +189,17 @@ pub fn line(script: &Path) -> Result<(String, Calls), Diagnostic> {
 /// The imports and definitions the interpreter places before the script, with each called script's dependencies in its own definition.
 /// Paths are absolute.
 pub fn runtime(script: &Path) -> Result<String, Diagnostic> {
+    definitions(script, None)
+}
+
+pub fn definitions(script: &Path, facts: Option<&SpecContext>) -> Result<String, Diagnostic> {
     let source = read(script)?;
-    let prepared = prepare(script, &source, &Texts::new())?;
+    let prepared = prepare(script, &source, &Texts::new(), facts)?;
+    if facts.is_some()
+        && let Some(finding) = prepared.calls.findings.first()
+    {
+        return Err(Diagnostic::new(script, &finding.message));
+    }
     if prepared.modules.is_empty() && prepared.definitions.is_empty() {
         return Ok(String::new());
     }
@@ -201,10 +218,10 @@ fn read(script: &Path) -> Result<String, Diagnostic> {
 fn command_of(
     script: &Path,
     texts: &Texts,
-    spec_context: Option<&SpecContext>,
+    spec_context: &SpecContext,
 ) -> Result<(Command, bool), Diagnostic> {
     let (root, path) = calls::place_in_tree(script)?;
-    let (_, tree) = mise_host::assemble_for_command(&root, &path, texts, spec_context)?;
+    let tree = crate::declared(&root, &path, texts, spec_context)?;
     let commands = tree.commands;
     let command = commands
         .iter()

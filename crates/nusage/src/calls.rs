@@ -19,7 +19,7 @@ use std::path::{Component, Path, PathBuf};
 
 use nusage_model::{Command, CommandPath};
 use nusage_nu::{CommandName, Def, Expr, Ident, Params, ScriptCall, Stmt, SyntaxError, Type, Word};
-use nusage_spec::{Diagnostic, Texts};
+use nusage_spec::{Diagnostic, SpecContext, Texts};
 
 use crate::binding::{script_bindings, script_params};
 use crate::common::{Target, relative};
@@ -54,7 +54,7 @@ pub struct Calls {
 
 /// The calls of scripts in `source`, the text of the script at `path`, with each script it calls read from `texts` when that holds it.
 /// A call whose script cannot be read as a nusage script is left the external it is: running it says why, and so does a finding here.
-pub fn scan(path: &Path, source: &str, texts: &Texts) -> Calls {
+pub fn scan(path: &Path, source: &str, texts: &Texts, facts: Option<&SpecContext>) -> Calls {
     let mut calls = Calls::default();
     // Every call of a script names a `.nu` file; most scripts have none to parse for.
     if !source.contains(".nu") {
@@ -95,7 +95,7 @@ pub fn scan(path: &Path, source: &str, texts: &Texts) -> Calls {
         if !runs_with_nusage(&target, texts) {
             continue;
         }
-        match commands_of(&target, texts) {
+        match commands_of(&target, texts, facts) {
             Ok(commands) => {
                 for (words, command) in commands {
                     let name = std::iter::once(name.as_str())
@@ -204,9 +204,16 @@ fn runs_with_nusage(path: &Path, texts: &Texts) -> bool {
 }
 
 /// The command the script is in its tree, and the commands below it, each with the words that select it after the script.
-fn commands_of(script: &Path, texts: &Texts) -> Result<Vec<(Vec<String>, Command)>, Diagnostic> {
+fn commands_of(
+    script: &Path,
+    texts: &Texts,
+    facts: Option<&SpecContext>,
+) -> Result<Vec<(Vec<String>, Command)>, Diagnostic> {
     let (root, path) = place_in_tree(script)?;
-    let (_, tree) = crate::mise_host::assemble_for_command(&root, &path, texts, None)?;
+    let tree = match facts {
+        Some(context) => crate::declared(&root, &path, texts, context)?,
+        None => crate::mise_host::assemble_for_command(&root, &path, texts, None)?.1,
+    };
     let depth = path.words().len();
     Ok(tree
         .commands
@@ -308,8 +315,9 @@ pub fn definitions(
     paths: Paths,
     texts: &Texts,
     modules: &modules::Context,
+    facts: Option<&SpecContext>,
 ) -> Result<Vec<Def>, Diagnostic> {
-    let mut writer = Writer::new(paths, texts, Some(modules));
+    let mut writer = Writer::new(paths, texts, Some(modules), facts);
     writer.chain.push(script.to_path_buf());
     writer.scope.push(names(&calls.shadows));
     let mut defs = Vec::new();
@@ -334,7 +342,7 @@ pub fn definitions(
 /// The body of a definition that runs `command`'s script: the definitions of the scripts it calls, `$usage` from the definition's parameters, and the script `run` with the definition's input.
 pub fn script_body(command: &Command, paths: Paths, texts: &Texts) -> Result<Vec<Stmt>, Unwritten> {
     // Exported modules are independent of the generating project's installed packages.
-    Writer::new(paths, texts, None).body(command)
+    Writer::new(paths, texts, None, None).body(command)
 }
 
 /// What the definitions are written with: the scripts the definition being written sits inside, outermost first, and the names each of them defines around it.
@@ -342,17 +350,24 @@ struct Writer<'a> {
     paths: Paths<'a>,
     texts: &'a Texts,
     modules: Option<&'a modules::Context>,
+    facts: Option<&'a SpecContext>,
     chain: Vec<PathBuf>,
     scope: Vec<Vec<(String, PathBuf)>>,
     captures_mise: bool,
 }
 
 impl<'a> Writer<'a> {
-    fn new(paths: Paths<'a>, texts: &'a Texts, modules: Option<&'a modules::Context>) -> Self {
+    fn new(
+        paths: Paths<'a>,
+        texts: &'a Texts,
+        modules: Option<&'a modules::Context>,
+        facts: Option<&'a SpecContext>,
+    ) -> Self {
         Writer {
             paths,
             texts,
             modules,
+            facts,
             chain: Vec::new(),
             scope: Vec::new(),
             captures_mise: false,
@@ -382,7 +397,17 @@ impl<'a> Writer<'a> {
                 .map_err(|why| Unwritten::Modules(Diagnostic::new(&script, why)))?;
             body.extend(modules::statements(&imports));
         }
-        let shadows = scan(&script, &source, self.texts).shadows;
+        let nested = scan(&script, &source, self.texts, self.facts);
+        if self.facts.is_some()
+            && let Some(finding) = nested.findings.first()
+        {
+            return Err(Unwritten::Syntax(SyntaxError(format!(
+                "{}: {}",
+                script.display(),
+                finding.message
+            ))));
+        }
+        let shadows = nested.shadows;
         if self.chain.contains(&script) {
             // Met again: Nushell finds its calls among the definitions around it.
             for shadow in &shadows {
@@ -595,13 +620,14 @@ mod tests {
 
     fn written(script: &Path) -> (Vec<String>, Vec<Finding>) {
         let source = std::fs::read_to_string(script).unwrap();
-        let mut calls = scan(script, &source, &Texts::new());
+        let mut calls = scan(script, &source, &Texts::new(), None);
         let defs = definitions(
             script,
             &mut calls,
             Paths::Absolute,
             &Texts::new(),
             &modules::Context::default(),
+            None,
         )
         .unwrap();
         (

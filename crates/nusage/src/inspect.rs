@@ -11,11 +11,25 @@ use serde_json::{Value, json};
 /// Header, package and call findings are data, even when incomplete; failure to read the script or a missing nusage shebang is an error.
 /// The wire shape is documented by `crates/nusage/schemas/inspection.schema.json`.
 pub fn inspect(script: &Path) -> Result<Value, Diagnostic> {
+    with_context(script, &crate::SpecContext::default())
+}
+
+pub(crate) fn with_context(
+    script: &Path,
+    context: &crate::SpecContext,
+) -> Result<Value, Diagnostic> {
     let script =
         std::path::absolute(script).map_err(|err| Diagnostic::new(script, err.to_string()))?;
     let source = std::fs::read_to_string(&script)
         .map_err(|err| Diagnostic::new(&script, format!("cannot read: {err}")))?;
-    let analysis = crate::prelude::analyze(&script, &source, &Texts::new())?;
+    let analysis = crate::prelude::analyze_with_context(
+        &script,
+        &source,
+        &Texts::new(),
+        &[],
+        None,
+        Some(context),
+    )?;
     let calls: Vec<_> = analysis
         .calls
         .shadows

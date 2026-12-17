@@ -2081,6 +2081,12 @@ def main [usage] {
     prelude_cmd
         .args([
             "prelude",
+            "--context-json",
+            &serde_json::json!({"task_types":{
+                "env:bin":{"module":dir.join(".config/mise/tasks/env/bin.nu")},
+                "demo:item":{"module":dir.join(".config/mise/lib/change.nu")}
+            }})
+            .to_string(),
             &dir.join(".config/mise/tasks/app/open.nu").to_string_lossy(),
         ])
         .envs(mise_env.iter().map(|(k, v)| (*k, v)));
@@ -2426,6 +2432,12 @@ def main [usage] { $usage.flags.item | to nuon }
     let rel_prelude = Command::new(env!("CARGO_BIN_EXE_nus"))
         .args([
             "prelude",
+            "--context-json",
+            &serde_json::json!({"templates":{"tpl_inc":{
+                "usage":"include file=\"../../conf.d/inc.kdl\"",
+                "source_dir":dir.join(".config/mise/tasks/env")
+            }}})
+            .to_string(),
             &dir.join(".config/mise/tasks/env/rel_inc.nu")
                 .to_string_lossy(),
         ])

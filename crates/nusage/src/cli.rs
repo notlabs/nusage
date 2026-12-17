@@ -151,6 +151,9 @@ impl Run for Spec {
 /// Use `spec` to see the assembled input and `generate` to produce the module.
 #[derive(Args)]
 pub struct Model {
+    /// Supply template, task type and mount facts as JSON
+    #[usage(long)]
+    context_json: Option<String>,
     /// The script, the directory of scripts, or the `.kdl` spec file
     #[usage(value_hint = usage_rs::ValueHint::AnyPath)]
     source: PathBuf,
@@ -170,8 +173,13 @@ impl Run for Model {
 
     fn run(self) -> Self::Output {
         let mapping = self.protocol.as_deref().or(self.http.as_deref());
-        let model =
-            crate::model(&self.source, &self.overlay, mapping).map_err(|e| e.to_string())?;
+        let model = crate::model_with_context(
+            &self.source,
+            &self.overlay,
+            mapping,
+            &facts(self.context_json.as_deref())?,
+        )
+        .map_err(|e| e.to_string())?;
         println!("{model}");
         Ok(())
     }
@@ -183,6 +191,9 @@ impl Run for Model {
 /// With one script or directory, check the header, handler coverage and signatures, calls, and typed-error (`nusage-error`) match exhaustiveness and propagation rules.
 #[derive(Args)]
 pub struct Check {
+    /// Supply template, task type and mount facts as JSON
+    #[usage(long)]
+    context_json: Option<String>,
     /// The script, the directory of scripts, or the `.kdl` spec file to check
     #[usage(value_hint = usage_rs::ValueHint::AnyPath)]
     source: PathBuf,
@@ -207,13 +218,17 @@ impl Run for Check {
     type Output = Result<(), String>;
 
     fn run(self) -> Self::Output {
+        let context = facts(self.context_json.as_deref())?;
         match self.module {
             Some(module) => {
                 let mapping = self.protocol.as_deref().or(self.http.as_deref());
-                crate::check(&self.source, &self.overlay, mapping, &module)
+                crate::check_with_context(&self.source, &self.overlay, mapping, &module, &context)
                     .map_err(|e| e.to_string())
             }
-            None => crate::check_script(&self.source, &self.spec).map_err(|e| e.to_string()),
+            None => {
+                crate::check_script_with_context(&self.source, &self.spec, None, Some(&context))
+                    .map_err(|e| e.to_string())
+            }
         }
     }
 }
@@ -371,6 +386,9 @@ impl Run for Parse {
 /// Header and call findings remain structured data in the result.
 #[derive(Args)]
 pub struct Inspect {
+    /// Supply template, task type and mount facts as JSON
+    #[usage(long)]
+    context_json: Option<String>,
     /// The script whose shebang names nusage
     #[usage(value_hint = usage_rs::ValueHint::FilePath)]
     script: PathBuf,
@@ -380,7 +398,9 @@ impl Run for Inspect {
     type Output = Result<(), String>;
 
     fn run(self) -> Self::Output {
-        let inspection = crate::inspect(&self.script).map_err(|e| e.to_string())?;
+        let inspection =
+            crate::inspect::with_context(&self.script, &facts(self.context_json.as_deref())?)
+                .map_err(|e| e.to_string())?;
         println!(
             "{}",
             serde_json::to_string_pretty(&inspection).map_err(|e| e.to_string())?
@@ -519,6 +539,9 @@ impl Run for Plan {
 /// What the calls get wrong goes to standard error, a line each, `<script>:<line>:<column>: <what>`.
 #[derive(Args)]
 pub struct Prelude {
+    /// Supply template, task type and mount facts as JSON
+    #[usage(long)]
+    context_json: Option<String>,
     /// The script, whose shebang names nusage
     #[usage(value_hint = usage_rs::ValueHint::FilePath)]
     script: PathBuf,
@@ -531,20 +554,29 @@ impl Run for Prelude {
     type Output = Result<(), String>;
 
     fn run(self) -> Self::Output {
+        let context = facts(self.context_json.as_deref())?;
         if self.run {
             print!(
                 "{}",
-                crate::prelude_run(&self.script).map_err(|e| e.to_string())?
+                crate::prelude::definitions(&self.script, Some(&context))
+                    .map_err(|e| e.to_string())?
             );
             return Ok(());
         }
-        let (line, findings) = crate::prelude(&self.script).map_err(|e| e.to_string())?;
+        let (line, findings) =
+            crate::prelude_with_context(&self.script, &context).map_err(|e| e.to_string())?;
         println!("{line}");
         for finding in findings {
             eprintln!("{finding}");
         }
         Ok(())
     }
+}
+
+fn facts(json: Option<&str>) -> Result<crate::SpecContext, String> {
+    json.map(crate::parse_context_json)
+        .transpose()
+        .map(|ctx| ctx.unwrap_or_default().spec_context())
 }
 
 /// Serve Nushell's language server for the scripts nusage runs
