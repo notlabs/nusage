@@ -750,6 +750,7 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
         crate::calls::names_nusage(&source) || crate::calls::has_script_parent(script)
     });
     let mut selected = None;
+    let mut usage = None;
     let mut args = if let Some(ref explicit) = options.args_json {
         explicit.clone()
     } else if let Some(task_args) = task_bound_args
@@ -768,10 +769,9 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
         match parsed {
             crate::Parsed::Record(val) => {
                 selected = command;
-                match nu_value_to_jval(&val) {
-                    JVal::Object(map) => map,
-                    _ => empty_usage_bindings(),
-                }
+                let fields = usage_json(script, &val)?;
+                usage = Some(val);
+                fields
             }
             crate::Parsed::Rejected(why) => {
                 return Err(Diagnostic::new(script, format!("invalid arguments: {why}")));
@@ -840,10 +840,8 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
         if options.args_json.is_some() {
             let record = crate::binding::from_json(&selection.command, args)
                 .map_err(|why| Diagnostic::new(run, format!("invalid arguments: {why}")))?;
-            let JVal::Object(bound) = nu_value_to_jval(&record) else {
-                unreachable!("script bindings are records")
-            };
-            args = bound;
+            args = usage_json(run, &record)?;
+            usage = Some(record);
         }
         external_unsupported.extend(crate::route::pending(
             &selection.command,
@@ -914,6 +912,8 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
         file: script_opt,
         source,
         invocation: selected.map(|s| nusage_nu::plan::Invocation {
+            usage,
+            pipeline: None,
             handler: s.command.execution.handler().map(str::to_owned),
             input: s.input,
             requirements: s.command.requirements,
@@ -1525,23 +1525,11 @@ pub fn parse_kv(raw: &str) -> Result<(String, JVal), String> {
     Ok((k.to_string(), val))
 }
 
-fn nu_value_to_jval(val: &Value) -> JVal {
-    match val {
-        Value::Nothing { .. } => JVal::Null,
-        Value::Bool { val, .. } => JVal::Bool(*val),
-        Value::Int { val, .. } => JVal::from(*val),
-        Value::Float { val, .. } => serde_json::Number::from_f64(*val)
-            .map(JVal::Number)
-            .unwrap_or(JVal::Null),
-        Value::String { val, .. } => JVal::String(val.clone()),
-        Value::List { vals, .. } => JVal::Array(vals.iter().map(nu_value_to_jval).collect()),
-        Value::Record { val, .. } => {
-            let mut m = serde_json::Map::new();
-            for (k, v) in val.iter() {
-                m.insert(k.clone(), nu_value_to_jval(v));
-            }
-            JVal::Object(m)
-        }
-        other => JVal::String(other.to_expanded_string(", ", &nu_protocol::Config::default())),
-    }
+fn usage_json(script: &Path, record: &Value) -> Result<serde_json::Map<String, JVal>, Diagnostic> {
+    let json = nusage_plugin::value::to_json(record)
+        .map_err(|err| Diagnostic::new(script, err.to_string()))?;
+    let JVal::Object(fields) = json else {
+        unreachable!("script bindings are records")
+    };
+    Ok(fields)
 }

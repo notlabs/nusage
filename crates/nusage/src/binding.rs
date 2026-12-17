@@ -154,8 +154,10 @@ pub(crate) fn from_json(command: &Command, input: Map<String, Json>) -> Result<V
 fn bind_field(section: &str, param: &Param, supplied: Option<Json>) -> Result<Value, String> {
     let field = format!("$usage.{section}.{}", param.key);
     let span = Span::unknown();
+    let ty = nu_type(&NuType(param.bound_type()))?;
     let value = match supplied {
-        Some(value) => nusage_plugin::value::from_json(value, span),
+        Some(value) => nusage_plugin::value::decode_binding(value, &ty)
+            .map_err(|why| format!("invalid {field}: {why}"))?,
         None if matches!(&param.usage, Some(ParamUsage::Flag(f)) if !f.default_if.is_empty()) => {
             return Err(format!(
                 "supply the bound value of {field}, its conditional default needs the original arguments"
@@ -170,7 +172,6 @@ fn bind_field(section: &str, param: &Param, supplied: Option<Json>) -> Result<Va
             _ => Value::nothing(span),
         }),
     };
-    let ty = nu_type(&NuType(param.bound_type()))?;
     if !value.is_assignable_to(&ty) {
         return Err(format!(
             "invalid {field}: expected {ty}, got {}",

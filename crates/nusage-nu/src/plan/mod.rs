@@ -234,6 +234,9 @@ impl MiseContext {
 /// A re-exported definition may live in a file without any of its command's Usage declarations.
 #[derive(Debug, Clone)]
 pub struct Invocation {
+    /// Native values retained before projecting the call into its JSON report.
+    pub usage: Option<Value>,
+    pub pipeline: Option<Value>,
     pub handler: Option<String>,
     pub input: Option<nusage_spec::InputSpec>,
     pub requirements: Vec<nusage_spec::RequirementSpec>,

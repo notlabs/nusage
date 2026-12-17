@@ -3,12 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use super::jval_to_nu_value;
 use nu_protocol::ast::{
     Argument, Block, Boolean, Call, Expr, Expression, ExternalArgument, ListItem, MatchPattern,
     Operator, PathMember, Pattern, Pipeline, RecordItem,
 };
 use nu_protocol::engine::StateWorkingSet;
-use nu_protocol::{BlockId, DeclId, Value, VarId};
+use nu_protocol::{BlockId, DeclId, Record, Span, Value, VarId};
 use nusage_spec::{EffectKind, InputSpec};
 use serde_json::Value as JVal;
 
@@ -21,13 +22,13 @@ use super::{
 
 #[derive(Debug, Clone)]
 enum AbsVal {
-    Known(JVal),
+    Known(Value),
     Unknown(Option<String>),
     Closure { bid: BlockId, source: String },
 }
 
 impl AbsVal {
-    fn as_known(&self) -> Option<&JVal> {
+    fn as_known(&self) -> Option<&Value> {
         match self {
             Self::Known(v) => Some(v),
             Self::Unknown(_) | Self::Closure { .. } => None,
@@ -35,22 +36,44 @@ impl AbsVal {
     }
 
     fn as_string_val(&self) -> Option<String> {
-        match self {
-            Self::Known(v) => Some(jval_to_plain_string(v)),
-            Self::Unknown(_) | Self::Closure { .. } => None,
+        self.as_known()?.coerce_string().ok()
+    }
+
+    fn interpolation_text(&self) -> Option<String> {
+        match self.as_known()? {
+            Value::Nothing { .. } => Some(String::new()),
+            Value::String { .. } | Value::Int { .. } | Value::Bool { .. } | Value::Float { .. } => {
+                self.as_string_val()
+            }
+            // Nu formats dates relative to the runtime clock and sizes using the user's config.
+            _ => None,
+        }
+    }
+
+    fn push_external_arg(&self, concrete: &mut Vec<String>, residual: &mut Vec<String>) {
+        if let Some(text) = self.as_string_val() {
+            residual.push(format_ext_arg(&text));
+            concrete.push(text);
+        } else {
+            concrete.push("<unknown>".into());
+            // A bare NUON unit literal would become text in an external call.
+            residual.push(match self {
+                Self::Known(_) => format!("({})", self.to_nu_expr()),
+                _ => self.to_nu_expr(),
+            });
         }
     }
 
     fn as_bool(&self) -> Option<bool> {
         match self {
-            Self::Known(JVal::Bool(b)) => Some(*b),
+            Self::Known(v) => v.as_bool().ok(),
             _ => None,
         }
     }
 
     fn to_nu_expr(&self) -> String {
         match self {
-            Self::Known(v) => jval_to_nu_literal(v),
+            Self::Known(v) => crate::default_text(v),
             Self::Unknown(Some(s)) if !s.is_empty() => s.clone(),
             Self::Unknown(_) => "null".to_string(),
             Self::Closure { source, .. } => source.clone(),
@@ -100,8 +123,8 @@ impl PevalState {
 
 struct PevalCtx<'a> {
     prog: &'a ParsedProgram<'a>,
-    usage: &'a JVal,
-    mise: Option<&'a JVal>,
+    usage: &'a Value,
+    mise: Option<&'a Value>,
     pure_decls: &'a HashSet<DeclId>,
     catalog: &'a EffectCatalog,
     env_vars: &'a BTreeMap<String, JVal>,
@@ -147,7 +170,13 @@ pub(crate) fn partial_eval(
     // Bind explicit pipeline input association (`Absent` vs `Present { value }`, where `value` may be `null`).
     let initial_pipe_in = match pipeline_input {
         PipelineInput::Present { value } => {
-            let v = AbsVal::Known(value.clone());
+            let v = AbsVal::Known(
+                input
+                    .invocation
+                    .as_ref()
+                    .and_then(|i| i.pipeline.clone())
+                    .unwrap_or_else(|| jval_to_nu_value(value)),
+            );
             scope.set(Some(nu_protocol::IN_VARIABLE_ID), v.clone());
             Some(v)
         }
@@ -155,7 +184,7 @@ pub(crate) fn partial_eval(
             if let Some(inp) = declared_input
                 && !inp.required
             {
-                let v = AbsVal::Known(JVal::Null);
+                let v = AbsVal::Known(Value::nothing(Span::unknown()));
                 scope.set(Some(nu_protocol::IN_VARIABLE_ID), v.clone());
                 Some(v)
             } else {
@@ -165,19 +194,27 @@ pub(crate) fn partial_eval(
     };
 
     // Bind `$usage` record cleanly for scripts using `#!/usr/bin/env nus`.
-    let usage_record = if args.contains_key("args") || args.contains_key("flags") {
-        JVal::Object(args.clone())
-    } else {
-        let mut obj = serde_json::Map::new();
-        obj.insert("args".into(), JVal::Object(args.clone()));
-        obj.insert("flags".into(), JVal::Object(args.clone()));
-        JVal::Object(obj)
-    };
+    let usage_record = input
+        .invocation
+        .as_ref()
+        .and_then(|i| i.usage.clone())
+        .unwrap_or_else(|| {
+            jval_to_nu_value(
+                &if args.contains_key("args") || args.contains_key("flags") {
+                    JVal::Object(args.clone())
+                } else {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("args".into(), JVal::Object(args.clone()));
+                    obj.insert("flags".into(), JVal::Object(args.clone()));
+                    JVal::Object(obj)
+                },
+            )
+        });
     let mise_record = input
         .context
         .as_ref()
         .and_then(|ctx| ctx.binding.clone())
-        .map(JVal::Object);
+        .map(|v| jval_to_nu_value(&JVal::Object(v)));
 
     // The host passes a single record to a Usage handler. Plain Nu entry
     // points still receive individual parameters and signature defaults.
@@ -224,7 +261,7 @@ pub(crate) fn partial_eval(
                 true,
             )
         } else {
-            (AbsVal::Known(JVal::Null), false)
+            (AbsVal::Known(Value::nothing(Span::unknown())), false)
         }
     } else {
         let root_block = prog.root_block.clone();
@@ -252,9 +289,9 @@ pub(crate) fn partial_eval(
                         .into(),
                 );
             }
-            AbsVal::Known(v) if !v.is_null() => {
+            AbsVal::Known(v) if !v.is_nothing() => {
                 // A preceding effect does not consume the return value.
-                state.statements.push(jval_to_nu_literal(v));
+                state.statements.push(crate::default_text(v));
             }
             AbsVal::Known(_) => {}
         }
@@ -348,9 +385,9 @@ fn bind_signature_params(
         let val = args
             .get(key)
             .or_else(|| args.get(&alt))
-            .cloned()
-            .or_else(|| p.default_value.as_ref().map(nu_value_to_jval))
-            .unwrap_or(JVal::Null);
+            .map(jval_to_nu_value)
+            .or_else(|| p.default_value.clone())
+            .unwrap_or_else(|| Value::nothing(Span::unknown()));
         scope.set(p.var_id, AbsVal::Known(val));
     }
     for f in &sig.named {
@@ -362,13 +399,13 @@ fn bind_signature_params(
         let val = args
             .get(key)
             .or_else(|| args.get(&alt))
-            .cloned()
-            .or_else(|| f.default_value.as_ref().map(nu_value_to_jval))
+            .map(jval_to_nu_value)
+            .or_else(|| f.default_value.clone())
             .unwrap_or_else(|| {
                 if f.arg.is_none() {
-                    JVal::Bool(false)
+                    Value::bool(false, Span::unknown())
                 } else {
-                    JVal::Null
+                    Value::nothing(Span::unknown())
                 }
             });
         scope.set(f.var_id, AbsVal::Known(val));
@@ -433,7 +470,7 @@ fn eval_block_ref(
     emit_stmt: bool,
 ) -> (AbsVal, bool) {
     let preamble_end = ctx.prog.base_offset + ctx.prog.preamble_len;
-    let mut last = AbsVal::Known(JVal::Null);
+    let mut last = AbsVal::Known(Value::nothing(Span::unknown()));
     let mut last_emitted = false;
     let mut first_real = true;
     // Inside an expression, the preceding pipelines belong to the value's own
@@ -523,7 +560,7 @@ fn eval_pipeline(
     emit_stmt: bool,
 ) -> AbsVal {
     if pipeline.elements.is_empty() {
-        return AbsVal::Known(JVal::Null);
+        return AbsVal::Known(Value::nothing(Span::unknown()));
     }
 
     // Handle statement-level control flow & variable bindings cleanly.
@@ -544,7 +581,7 @@ fn eval_pipeline(
                     | "module"
                     | "export module"
             ) {
-                return AbsVal::Known(JVal::Null);
+                return AbsVal::Known(Value::nothing(Span::unknown()));
             }
             if matches!(name, "let" | "mut" | "const") {
                 if let (Some(lhs), Some(rhs)) =
@@ -588,7 +625,7 @@ fn eval_pipeline(
                         scope.set(vid, val);
                     }
                 }
-                return AbsVal::Known(JVal::Null);
+                return AbsVal::Known(Value::nothing(Span::unknown()));
             }
         }
     }
@@ -638,7 +675,7 @@ fn eval_pipeline(
         cur_val = Some(next);
     }
 
-    let final_val = cur_val.unwrap_or(AbsVal::Known(JVal::Null));
+    let final_val = cur_val.unwrap_or(AbsVal::Known(Value::nothing(Span::unknown())));
     let produced_calls = state.calls.len() > calls_before;
     let already_emitted_stmts = state.statements.len() > stmts_before;
 
@@ -704,19 +741,22 @@ fn eval_expr(
         Expr::AttributeBlock(ab) => {
             eval_expr(ctx, &ab.item, pipe_in, scope, guard, state, emit_stmt)
         }
-        Expr::Nothing => AbsVal::Known(JVal::Null),
-        Expr::Bool(b) => AbsVal::Known(JVal::Bool(*b)),
-        Expr::Int(i) => AbsVal::Known(JVal::from(*i)),
-        Expr::Float(f) => AbsVal::Known(
-            serde_json::Number::from_f64(*f)
-                .map(JVal::Number)
-                .unwrap_or(JVal::Null),
-        ),
+        Expr::Nothing => AbsVal::Known(Value::nothing(Span::unknown())),
+        Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::DateTime(_)
+        | Expr::Binary(_)
+        | Expr::ValueWithUnit(_) => {
+            nu_protocol::eval_const::eval_constant(&ctx.prog.working_set, expr)
+                .map(AbsVal::Known)
+                .unwrap_or_else(|_| AbsVal::Unknown(Some(ctx.prog.span_text(expr.span))))
+        }
         Expr::String(s)
         | Expr::RawString(s)
         | Expr::Filepath(s, _)
         | Expr::Directory(s, _)
-        | Expr::GlobPattern(s, _) => AbsVal::Known(JVal::String(s.clone())),
+        | Expr::GlobPattern(s, _) => AbsVal::Known(Value::string(s, expr.span)),
         Expr::Keyword(kw) => eval_expr(ctx, &kw.expr, pipe_in, scope, guard, state, emit_stmt),
         Expr::Collect(vid, inner) => {
             if let Some(pin) = pipe_in {
@@ -749,7 +789,7 @@ fn eval_expr(
             let mut evaluated = Vec::new();
             for p in parts {
                 let v = eval_expr(ctx, p, None, scope, guard, state, false);
-                if let Some(s) = v.as_string_val() {
+                if let Some(s) = v.interpolation_text() {
                     out.push_str(&s);
                 } else {
                     all_known = false;
@@ -757,7 +797,7 @@ fn eval_expr(
                 evaluated.push((p, v));
             }
             if all_known {
-                AbsVal::Known(JVal::String(out))
+                AbsVal::Known(Value::string(out, expr.span))
             } else {
                 residual_composite(ctx.prog, expr, evaluated)
             }
@@ -779,7 +819,7 @@ fn eval_expr(
                     }
                     ListItem::Spread(_, e) => {
                         let v = eval_expr(ctx, e, None, scope, guard, state, false);
-                        if let Some(JVal::Array(arr)) = v.as_known() {
+                        if let Some(arr) = v.as_known().and_then(|v| v.as_list().ok()) {
                             out.extend(arr.iter().cloned());
                         } else {
                             all_known = false;
@@ -789,13 +829,13 @@ fn eval_expr(
                 }
             }
             if all_known {
-                AbsVal::Known(JVal::Array(out))
+                AbsVal::Known(Value::list(out, expr.span))
             } else {
                 residual_composite(ctx.prog, expr, evaluated)
             }
         }
         Expr::Record(items) => {
-            let mut map = serde_json::Map::new();
+            let mut map = Record::new();
             let mut all_known = true;
             let mut evaluated = Vec::new();
             for item in items {
@@ -813,8 +853,10 @@ fn eval_expr(
                     }
                     RecordItem::Spread(_, e) => {
                         let v = eval_expr(ctx, e, None, scope, guard, state, false);
-                        if let Some(JVal::Object(obj)) = v.as_known() {
-                            map.extend(obj.clone());
+                        if let Some(Value::Record { val, .. }) = v.as_known() {
+                            for (key, item) in val.iter() {
+                                map.insert(key, item.clone());
+                            }
                         } else {
                             all_known = false;
                         }
@@ -823,7 +865,7 @@ fn eval_expr(
                 }
             }
             if all_known {
-                AbsVal::Known(JVal::Object(map))
+                AbsVal::Known(Value::record(map, expr.span))
             } else {
                 residual_composite(ctx.prog, expr, evaluated)
             }
@@ -831,7 +873,7 @@ fn eval_expr(
         Expr::UnaryNot(inner) => {
             let v = eval_expr(ctx, inner, None, scope, guard, state, false);
             if let Some(b) = v.as_bool() {
-                AbsVal::Known(JVal::Bool(!b))
+                AbsVal::Known(Value::bool(!b, Span::unknown()))
             } else {
                 AbsVal::Unknown(Some(format!("not ({})", v.to_nu_expr())))
             }
@@ -895,7 +937,7 @@ fn eval_full_cell_path(
         };
         if let Some(val) = ctx.env_vars.get(key) {
             state.env_reads.insert(key.to_string(), val.clone());
-            return match apply_cell_path(val, &fcp.tail[1..]) {
+            return match apply_cell_path(&jval_to_nu_value(val), &fcp.tail[1..]) {
                 Some(res) => AbsVal::Known(res),
                 None => {
                     state.push_unsupported(format!(
@@ -940,54 +982,24 @@ fn eval_full_cell_path(
     residual_composite(ctx.prog, expr, vec![(&fcp.head, head_val)])
 }
 
-fn apply_cell_path(base: &JVal, tail: &[PathMember]) -> Option<JVal> {
-    let mut cur = base;
-    for seg in tail {
-        match seg {
-            PathMember::String { val, optional, .. } => match cur {
-                JVal::Object(map) => {
-                    if let Some(next) = map.get(val) {
-                        cur = next;
-                    } else if *optional {
-                        return Some(JVal::Null);
-                    } else {
-                        return None;
-                    }
-                }
-                JVal::Null if *optional => return Some(JVal::Null),
-                _ => return None,
-            },
-            PathMember::Int { val, optional, .. } => match cur {
-                JVal::Array(arr) => {
-                    if let Some(next) = arr.get(*val) {
-                        cur = next;
-                    } else if *optional {
-                        return Some(JVal::Null);
-                    } else {
-                        return None;
-                    }
-                }
-                JVal::Null if *optional => return Some(JVal::Null),
-                _ => return None,
-            },
-        }
-    }
-    Some(cur.clone())
+fn apply_cell_path(base: &Value, tail: &[PathMember]) -> Option<Value> {
+    base.follow_cell_path(tail).ok().map(|v| v.into_owned())
 }
 
-/// Give Nu only the two resolved values so folding an operator cannot run its operands again.
-fn eval_known_binop(op: Operator, l: &JVal, r: &JVal) -> Option<JVal> {
-    use nu_protocol::{Span, Type, eval_const::eval_constant};
+/// Use already evaluated values as constants, without evaluating their source expressions again.
+fn constant(constants: &mut StateWorkingSet<'_>, value: &Value) -> Expression {
+    let span = Span::unknown();
+    let ty = value.get_type();
+    let id = constants.add_variable_without_scope(span, ty.clone(), false);
+    constants.set_variable_const_val(id, value.clone());
+    Expression::new_unknown(Expr::Var(id), span, ty)
+}
 
+fn eval_known_binop(op: Operator, l: &Value, r: &Value) -> Option<Value> {
+    use nu_protocol::{Type, eval_const::eval_constant};
     let mut constants = StateWorkingSet::new(&crate::check::ENGINE);
     let span = Span::unknown();
-    let mut operand = |v: &JVal| {
-        let value = super::jval_to_nu_value(v);
-        let ty = value.get_type();
-        let id = constants.add_variable_without_scope(span, ty.clone(), false);
-        constants.set_variable_const_val(id, value);
-        Box::new(Expression::new_unknown(Expr::Var(id), span, ty))
-    };
+    let mut operand = |v: &Value| Box::new(constant(&mut constants, v));
     let operator = Expression::new_unknown(Expr::Operator(op), span, Type::Any);
     let expr = Expr::BinaryOp(operand(l), Box::new(operator), operand(r));
     let value = eval_constant(&constants, &Expression::new_unknown(expr, span, Type::Any)).ok()?;
@@ -995,7 +1007,7 @@ fn eval_known_binop(op: Operator, l: &JVal, r: &JVal) -> Option<JVal> {
     if matches!(value, Value::Float { val, .. } if !val.is_finite()) {
         return None;
     }
-    Some(nu_value_to_jval(&value))
+    Some(value)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1019,22 +1031,14 @@ fn eval_external_call(
         match arg {
             ExternalArgument::Regular(e) => {
                 let v = eval_expr(ctx, e, None, scope, guard, state, false);
-                if let Some(s) = v.as_string_val() {
-                    residual_args.push(format_ext_arg(&s));
-                    concrete_args.push(s);
-                } else {
-                    let src = v.to_nu_expr();
-                    residual_args.push(src);
-                    concrete_args.push("<unknown>".into());
-                }
+                v.push_external_arg(&mut concrete_args, &mut residual_args);
             }
             ExternalArgument::Spread(e) => {
                 let v = eval_expr(ctx, e, None, scope, guard, state, false);
-                if let Some(JVal::Array(arr)) = v.as_known() {
+                if let Some(arr) = v.as_known().and_then(|v| v.as_list().ok()) {
                     for item in arr {
-                        let s = jval_to_plain_string(item);
-                        residual_args.push(format_ext_arg(&s));
-                        concrete_args.push(s);
+                        AbsVal::Known(item.clone())
+                            .push_external_arg(&mut concrete_args, &mut residual_args);
                     }
                 } else {
                     residual_args.push(format!("...{}", v.to_nu_expr()));
@@ -1196,7 +1200,7 @@ fn eval_call(
             }
             Argument::Spread(e) => {
                 let v = eval_expr(ctx, e, None, scope, guard, state, false);
-                if let Some(JVal::Array(arr)) = v.as_known() {
+                if let Some(arr) = v.as_known().and_then(|v| v.as_list().ok()) {
                     for item in arr {
                         pos_vals.push(AbsVal::Known(item.clone()));
                     }
@@ -1240,13 +1244,7 @@ fn eval_call(
             let mut residual_args: Vec<String> =
                 subwords.iter().map(|s| (*s).to_string()).collect();
             for v in &pos_vals {
-                if let Some(s) = v.as_string_val() {
-                    residual_args.push(format_ext_arg(&s));
-                    concrete_args.push(s);
-                } else {
-                    residual_args.push(v.to_nu_expr());
-                    concrete_args.push("<unknown>".into());
-                }
+                v.push_external_arg(&mut concrete_args, &mut residual_args);
             }
             for (k, v_opt) in &named_vals {
                 let flag = if k.len() == 1 {
@@ -1260,33 +1258,29 @@ fn eval_call(
                         residual_args.push(flag);
                     }
                     Some(v) => {
-                        if matches!(v.as_known(), Some(JVal::Null) | Some(JVal::Bool(false))) {
+                        if matches!(
+                            v.as_known(),
+                            Some(Value::Nothing { .. } | Value::Bool { val: false, .. })
+                        ) {
                             continue;
                         }
-                        if matches!(v.as_known(), Some(JVal::Bool(true))) {
+                        if matches!(v.as_known(), Some(Value::Bool { val: true, .. })) {
                             concrete_args.push(flag.clone());
                             residual_args.push(flag);
                             continue;
                         }
-                        if let Some(JVal::Array(arr)) = v.as_known() {
+                        if let Some(arr) = v.as_known().and_then(|v| v.as_list().ok()) {
                             for item in arr {
-                                let s = jval_to_plain_string(item);
                                 concrete_args.push(flag.clone());
-                                concrete_args.push(s.clone());
                                 residual_args.push(flag.clone());
-                                residual_args.push(format_ext_arg(&s));
+                                AbsVal::Known(item.clone())
+                                    .push_external_arg(&mut concrete_args, &mut residual_args);
                             }
                             continue;
                         }
                         concrete_args.push(flag.clone());
                         residual_args.push(flag);
-                        if let Some(s) = v.as_string_val() {
-                            concrete_args.push(s.clone());
-                            residual_args.push(format_ext_arg(&s));
-                        } else {
-                            concrete_args.push("<unknown>".into());
-                            residual_args.push(v.to_nu_expr());
-                        }
+                        v.push_external_arg(&mut concrete_args, &mut residual_args);
                     }
                 }
             }
@@ -1319,12 +1313,8 @@ fn eval_call(
             let val = pos_vals
                 .get(p_idx)
                 .cloned()
-                .or_else(|| {
-                    p.default_value
-                        .as_ref()
-                        .map(|v| AbsVal::Known(nu_value_to_jval(v)))
-                })
-                .unwrap_or(AbsVal::Known(JVal::Null));
+                .or_else(|| p.default_value.clone().map(AbsVal::Known))
+                .unwrap_or(AbsVal::Known(Value::nothing(Span::unknown())));
             fn_scope.set(p.var_id, val);
         }
         for f in &sig.named {
@@ -1336,16 +1326,16 @@ fn eval_call(
                 .or_else(|| f.short.and_then(|c| named_vals.get(&c.to_string())))
             {
                 Some(Some(v)) => v.clone(),
-                Some(None) => AbsVal::Known(JVal::Bool(true)),
+                Some(None) => AbsVal::Known(Value::bool(true, Span::unknown())),
                 None => f
                     .default_value
-                    .as_ref()
-                    .map(|v| AbsVal::Known(nu_value_to_jval(v)))
+                    .clone()
+                    .map(AbsVal::Known)
                     .unwrap_or_else(|| {
                         if f.arg.is_none() {
-                            AbsVal::Known(JVal::Bool(false))
+                            AbsVal::Known(Value::bool(false, Span::unknown()))
                         } else {
-                            AbsVal::Known(JVal::Null)
+                            AbsVal::Known(Value::nothing(Span::unknown()))
                         }
                     }),
             };
@@ -1512,7 +1502,7 @@ fn eval_if(
 ) -> AbsVal {
     let mut args = call.positional_iter();
     let Some(cond_e) = args.next() else {
-        return AbsVal::Known(JVal::Null);
+        return AbsVal::Known(Value::nothing(Span::unknown()));
     };
     let then = args.next();
     let otherwise = args.next();
@@ -1521,7 +1511,7 @@ fn eval_if(
         state.pruned_branches += 1;
         return (if b { then } else { otherwise })
             .map(|branch| eval_expr(ctx, branch, None, scope, guard, state, false))
-            .unwrap_or(AbsVal::Known(JVal::Null));
+            .unwrap_or(AbsVal::Known(Value::nothing(Span::unknown())));
     }
 
     // Each arm is an expression. Its block keeps any preceding statements
@@ -1560,10 +1550,10 @@ fn eval_match(
     emit_stmt: bool,
 ) -> AbsVal {
     let Some(scrut_e) = call.positional_iter().next() else {
-        return AbsVal::Known(JVal::Null);
+        return AbsVal::Known(Value::nothing(Span::unknown()));
     };
     let Some(arms_e) = call.positional_iter().nth(1) else {
-        return AbsVal::Known(JVal::Null);
+        return AbsVal::Known(Value::nothing(Span::unknown()));
     };
     let Expr::MatchBlock(arms) = &arms_e.expr else {
         return AbsVal::Unknown(None);
@@ -1579,7 +1569,7 @@ fn eval_match(
             }
         }
         state.pruned_branches += arms.len();
-        return AbsVal::Known(JVal::Null);
+        return AbsVal::Known(Value::nothing(Span::unknown()));
     }
 
     // Sound widening: scrutinee unknown -> visit every arm under `may` guard.
@@ -1600,7 +1590,7 @@ fn eval_match(
     AbsVal::Unknown(None)
 }
 
-fn pattern_matches(pat: &MatchPattern, val: &JVal, scope: &mut EnvScope) -> bool {
+fn pattern_matches(pat: &MatchPattern, val: &Value, scope: &mut EnvScope) -> bool {
     if pat.guard.is_some() {
         return false;
     }
@@ -1610,9 +1600,9 @@ fn pattern_matches(pat: &MatchPattern, val: &JVal, scope: &mut EnvScope) -> bool
             scope.set(Some(*vid), AbsVal::Known(val.clone()));
             true
         }
-        Pattern::Value(v) => nu_value_to_jval(v) == *val,
+        Pattern::Value(v) => v == val,
         Pattern::Expression(e) => {
-            static_literal_string(e).is_some_and(|s| jval_to_plain_string(val) == s)
+            static_literal_string(e).is_some_and(|s| val.coerce_string().is_ok_and(|v| v == s))
         }
         Pattern::Or(alts) => alts.iter().any(|p| pattern_matches(p, val, scope)),
         _ => false,
@@ -1628,17 +1618,17 @@ fn eval_for(
     emit_stmt: bool,
 ) -> AbsVal {
     let Some(var_e) = call.positional_iter().next() else {
-        return AbsVal::Known(JVal::Null);
+        return AbsVal::Known(Value::nothing(Span::unknown()));
     };
     let Some(iter_e) = call.positional_iter().nth(1) else {
-        return AbsVal::Known(JVal::Null);
+        return AbsVal::Known(Value::nothing(Span::unknown()));
     };
     let Some(body_e) = call.positional_iter().nth(2) else {
-        return AbsVal::Known(JVal::Null);
+        return AbsVal::Known(Value::nothing(Span::unknown()));
     };
     let (vid, vname) = var_decl_info(ctx, var_e);
     let iter_val = eval_expr(ctx, iter_e, None, scope, guard, state, false);
-    if let Some(JVal::Array(items)) = iter_val.as_known()
+    if let Some(items) = iter_val.as_known().and_then(|v| v.as_list().ok())
         && items.len() <= 16
     {
         for item in items {
@@ -1646,7 +1636,7 @@ fn eval_for(
             iter_scope.set(vid, AbsVal::Known(item.clone()));
             eval_expr(ctx, body_e, None, &mut iter_scope, guard, state, emit_stmt);
         }
-        return AbsVal::Known(JVal::Null);
+        return AbsVal::Known(Value::nothing(Span::unknown()));
     }
 
     let loop_guard = join_guard(guard, &format!("for {}", iter_val.to_nu_expr()));
@@ -1680,7 +1670,7 @@ fn eval_try(
         .positional_iter()
         .next()
         .map(|b| eval_expr(ctx, b, None, scope, Some(&try_guard), state, emit_stmt))
-        .unwrap_or(AbsVal::Known(JVal::Null));
+        .unwrap_or(AbsVal::Known(Value::nothing(Span::unknown())));
     if let Some(catch_e) = call.positional_iter().nth(1) {
         let catch_guard = join_guard(guard, "catch");
         let mut catch_scope = scope.clone();
@@ -1702,141 +1692,112 @@ fn try_fold_builtin(
     pipe_in: Option<&AbsVal>,
     pos_vals: &[AbsVal],
     named_vals: &BTreeMap<String, Option<AbsVal>>,
-) -> Option<JVal> {
-    // Short-circuit `default`: if pipeline input is already known non-null, keep it!
-    if name == "default"
-        && let Some(AbsVal::Known(v)) = pipe_in
-        && !v.is_null()
-    {
-        return Some(v.clone());
-    }
-
-    let args: Option<Vec<&JVal>> = pos_vals.iter().map(|v| v.as_known()).collect();
-    let args = args?;
-
-    if name == "echo" {
-        return match args.len() {
-            1 => Some(args[0].clone()),
-            n if n > 1 => Some(JVal::Array(args.into_iter().cloned().collect())),
-            _ => None,
+) -> Option<Value> {
+    use nu_protocol::{PipelineData, Spanned, Type, eval_const::eval_constant_with_input};
+    let span = Span::unknown();
+    let input = match pipe_in {
+        Some(val) => Some(val.as_known()?),
+        None => None,
+    };
+    if name == "default" && named_vals.is_empty() {
+        let v = input?;
+        return if v.is_nothing() {
+            pos_vals.first()?.as_known().cloned()
+        } else {
+            Some(v.clone())
         };
     }
-
-    let inp = pipe_in?.as_known()?;
-    match name {
-        "default" => Some(if inp.is_null() {
-            (*args.first()?).clone()
-        } else {
-            inp.clone()
-        }),
-        "path join" => {
-            let mut p = std::path::PathBuf::from(jval_to_plain_string(inp));
-            for a in args {
-                p.push(jval_to_plain_string(a));
+    // Preserve native values through the few scalar folds without a const command.
+    if named_vals.is_empty()
+        && pos_vals.is_empty()
+        && let Some(v) = input
+    {
+        match name {
+            "length" => return Some(Value::int(v.as_list().ok()?.len() as i64, span)),
+            "is-empty" => return Some(Value::bool(v.is_empty(), span)),
+            "is-not-empty" => return Some(Value::bool(!v.is_empty(), span)),
+            "into int" => {
+                return match v {
+                    Value::Int { .. } => Some(v.clone()),
+                    Value::String { val, .. } => Some(Value::int(val.trim().parse().ok()?, span)),
+                    Value::Bool { val, .. } => Some(Value::int(i64::from(*val), span)),
+                    _ => None,
+                };
             }
-            Some(JVal::String(p.to_string_lossy().into_owned()))
+            "into bool" => {
+                return match v {
+                    Value::Bool { .. } => Some(v.clone()),
+                    Value::String { val, .. } => Some(Value::bool(val.parse().ok()?, span)),
+                    _ => None,
+                };
+            }
+            "into string"
+                if matches!(
+                    v,
+                    Value::String { .. }
+                        | Value::Int { .. }
+                        | Value::Bool { .. }
+                        | Value::Float { .. }
+                ) =>
+            {
+                return Some(Value::string(v.coerce_string().ok()?, span));
+            }
+            _ => {}
         }
-        "path dirname" => Some(JVal::String(
-            std::path::Path::new(&jval_to_plain_string(inp))
-                .parent()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-        )),
-        "path basename" => Some(JVal::String(
-            std::path::Path::new(&jval_to_plain_string(inp))
-                .file_name()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-        )),
-        "str trim" => Some(JVal::String(jval_to_plain_string(inp).trim().to_string())),
-        "str lowercase" | "str downcase" => {
-            Some(JVal::String(jval_to_plain_string(inp).to_lowercase()))
-        }
-        "str uppercase" | "str upcase" => {
-            Some(JVal::String(jval_to_plain_string(inp).to_uppercase()))
-        }
-        "str length" => Some(JVal::from(jval_to_plain_string(inp).len() as i64)),
-        "str starts-with" => Some(JVal::Bool(
-            jval_to_plain_string(inp).starts_with(&jval_to_plain_string(args.first()?)),
-        )),
-        "str ends-with" => Some(JVal::Bool(
-            jval_to_plain_string(inp).ends_with(&jval_to_plain_string(args.first()?)),
-        )),
-        "str contains" => Some(JVal::Bool(
-            jval_to_plain_string(inp).contains(&jval_to_plain_string(args.first()?)),
-        )),
-        "str join" => {
-            let arr = inp.as_array()?;
-            let sep = args
-                .first()
-                .map(|a| jval_to_plain_string(a))
-                .unwrap_or_default();
-            let joined = arr
-                .iter()
-                .map(jval_to_plain_string)
-                .collect::<Vec<_>>()
-                .join(&sep);
-            Some(JVal::String(joined))
-        }
-        "str replace" => {
-            let from = jval_to_plain_string(args.first()?);
-            let to = jval_to_plain_string(args.get(1)?);
-            let s = jval_to_plain_string(inp);
-            let replaced = if named_vals.contains_key("all") || named_vals.contains_key("a") {
-                s.replace(&from, &to)
-            } else {
-                s.replacen(&from, &to, 1)
-            };
-            Some(JVal::String(replaced))
-        }
-        "split row" => {
-            let sep = jval_to_plain_string(args.first()?);
-            let parts = jval_to_plain_string(inp)
-                .split(&sep)
-                .map(|s| JVal::String(s.to_string()))
-                .collect();
-            Some(JVal::Array(parts))
-        }
-        "length" => match inp {
-            JVal::Array(a) => Some(JVal::from(a.len() as i64)),
-            JVal::Object(m) => Some(JVal::from(m.len() as i64)),
-            JVal::String(s) => Some(JVal::from(s.len() as i64)),
-            _ => None,
-        },
-        "is-empty" => match inp {
-            JVal::Array(a) => Some(JVal::Bool(a.is_empty())),
-            JVal::Object(m) => Some(JVal::Bool(m.is_empty())),
-            JVal::String(s) => Some(JVal::Bool(s.is_empty())),
-            JVal::Null => Some(JVal::Bool(true)),
-            _ => None,
-        },
-        "is-not-empty" => match inp {
-            JVal::Array(a) => Some(JVal::Bool(!a.is_empty())),
-            JVal::Object(m) => Some(JVal::Bool(!m.is_empty())),
-            JVal::String(s) => Some(JVal::Bool(!s.is_empty())),
-            JVal::Null => Some(JVal::Bool(false)),
-            _ => None,
-        },
-        "first" => inp.as_array()?.first().cloned(),
-        "last" => inp.as_array()?.last().cloned(),
-        "into string" => Some(JVal::String(jval_to_plain_string(inp))),
-        "into int" => match inp {
-            JVal::Number(n) => n.as_i64().map(JVal::from),
-            JVal::String(s) => s.trim().parse::<i64>().ok().map(JVal::from),
-            JVal::Bool(b) => Some(JVal::from(if *b { 1i64 } else { 0i64 })),
-            _ => None,
-        },
-        "into bool" => match inp {
-            JVal::Bool(b) => Some(JVal::Bool(*b)),
-            JVal::String(s) => match s.as_str() {
-                "true" => Some(JVal::Bool(true)),
-                "false" => Some(JVal::Bool(false)),
-                _ => None,
-            },
-            _ => None,
-        },
-        _ => None,
     }
+
+    // Only fold the planner's pure builtins, using Nu's own const implementation.
+    if !matches!(
+        name,
+        "echo"
+            | "path join"
+            | "path dirname"
+            | "path basename"
+            | "str trim"
+            | "str downcase"
+            | "str upcase"
+            | "str length"
+            | "str starts-with"
+            | "str ends-with"
+            | "str contains"
+            | "str join"
+            | "str replace"
+            | "split row"
+            | "first"
+            | "last"
+    ) {
+        return None;
+    }
+    let mut constants = StateWorkingSet::new(&crate::check::ENGINE);
+    let mut call = Call::new(span);
+    call.decl_id = constants.find_decl(name.as_bytes())?;
+    for v in pos_vals {
+        call.add_positional(constant(&mut constants, v.as_known()?));
+    }
+    for (flag, val) in named_vals {
+        let expr = match val {
+            Some(val) => Some(constant(&mut constants, val.as_known()?)),
+            None => None,
+        };
+        call.add_named((
+            Spanned {
+                item: flag.clone(),
+                span,
+            },
+            None,
+            expr,
+        ));
+    }
+    let expr = Expression::new_unknown(Expr::Call(Box::new(call)), span, Type::Any);
+    let data = input.map_or_else(PipelineData::empty, |v| {
+        PipelineData::value(v.clone(), None)
+    });
+    eval_constant_with_input(&constants, &expr, data)
+        .ok()?
+        .into_value(span)
+        .ok()?
+        .unwrap_error()
+        .ok()
 }
 
 fn format_builtin_call(
@@ -1885,27 +1846,6 @@ fn join_guard(outer: Option<&str>, inner: &str) -> String {
     }
 }
 
-fn nu_value_to_jval(val: &Value) -> JVal {
-    match val {
-        Value::Nothing { .. } => JVal::Null,
-        Value::Bool { val, .. } => JVal::Bool(*val),
-        Value::Int { val, .. } => JVal::from(*val),
-        Value::Float { val, .. } => serde_json::Number::from_f64(*val)
-            .map(JVal::Number)
-            .unwrap_or(JVal::Null),
-        Value::String { val, .. } => JVal::String(val.clone()),
-        Value::List { vals, .. } => JVal::Array(vals.iter().map(nu_value_to_jval).collect()),
-        Value::Record { val, .. } => {
-            let mut m = serde_json::Map::new();
-            for (k, v) in val.iter() {
-                m.insert(k.clone(), nu_value_to_jval(v));
-            }
-            JVal::Object(m)
-        }
-        other => JVal::String(other.to_expanded_string(", ", &nu_protocol::Config::default())),
-    }
-}
-
 fn jval_to_plain_string(v: &JVal) -> String {
     match v {
         JVal::Null => String::new(),
@@ -1914,11 +1854,6 @@ fn jval_to_plain_string(v: &JVal) -> String {
         JVal::String(s) => s.clone(),
         other => other.to_string(),
     }
-}
-
-pub(crate) fn jval_to_nu_literal(v: &JVal) -> String {
-    // Let Nushell quote record keys such as a Mise backend-qualified tool name.
-    crate::nuon(&super::jval_to_nu_value(v))
 }
 
 fn format_ext_arg(arg: &str) -> String {
@@ -2109,6 +2044,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn typed_bindings_survive_cell_paths_arithmetic_and_reassembly() {
+        let usage = nuon::from_nuon(
+            "{flags: {at: 2026-03-22T01:02:03.123456789-03:30, delay: 1ms, data: 0x[00 FF]}}",
+            None,
+        )
+        .unwrap();
+        let plan = plan_script(&PlanInput {
+            source: "let f = $usage.flags\n{next: ($f.at + $f.delay), data: $f.data}".into(),
+            invocation: Some(super::super::Invocation {
+                usage: Some(usage),
+                handler: None,
+                input: None,
+                requirements: vec![],
+                pipeline: None,
+            }),
+            ..Default::default()
+        });
+        let script = &plan.partial_eval.residual_script;
+        assert_eq!(plan.analysis.kind, AnalysisKind::Closed, "{script}");
+        let value = nuon::from_nuon(script.trim(), None).unwrap();
+        let r = value.as_record().unwrap();
+        assert_eq!(
+            r["next"].as_date().unwrap().to_rfc3339(),
+            "2026-03-22T01:02:03.124456789-03:30"
+        );
+        assert_eq!(r["data"].as_binary().unwrap(), &[0, 255]);
+    }
+
+    #[test]
+    fn external_arguments_preserve_values_nu_cannot_coerce() {
+        let plan = plan_script(&PlanInput {
+            source: "let delay = 12ms\n^echo $delay ...[$delay]".into(),
+            ..Default::default()
+        });
+        let script = &plan.partial_eval.residual_script;
+        assert!(
+            script.contains("^echo (12000000ns) (12000000ns)"),
+            "{script}"
+        );
+    }
+
+    #[test]
     fn lexical_bindings_respect_nu_scope_and_pipeline_input() {
         let subject = "$usage.args.subject";
         for (src, expected) in [
@@ -2166,8 +2143,8 @@ mod tests {
         );
         let value = nuon::from_nuon(report.partial_eval.residual_script.trim(), None).unwrap();
         assert_eq!(
-            nu_value_to_jval(&value),
-            serde_json::json!({"subject": "sample", "x": 42})
+            value,
+            super::jval_to_nu_value(&serde_json::json!({"subject": "sample", "x": 42}))
         );
     }
 

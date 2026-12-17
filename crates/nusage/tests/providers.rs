@@ -173,16 +173,9 @@ fn the_migration_target_completer_accepts_unlisted_values() {
             "targets".into()
         ])))
     );
-    let bound = preview_argv(&dir, "mod.nu", &args, false);
+    let bound = preview(&dir, "mod.nu", &args, false);
     assert_eq!(bound["cmd"], json!(["db", "migrate"]));
     assert_eq!(bound["args"]["target"], "outside");
-    // Let the fixture's typed defaults come from its declaration.
-    replay(
-        &dir,
-        "mod.nu",
-        &json!({"cmd":bound["cmd"], "args":bound["args"]}),
-        false,
-    );
     if has_nu() {
         success(nus(&dir, &[&["mod.nu"][..], &args].concat()));
     }
