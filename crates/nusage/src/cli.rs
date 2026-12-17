@@ -34,6 +34,7 @@ pub enum Commands {
     Activate(Activate),
     Modules(Modules),
     MiseContext(MiseContext),
+    MiseOutput(MiseOutput),
     Parse(Parse),
     Explain(Explain),
     Prelude(Prelude),
@@ -691,6 +692,33 @@ impl Run for Activate {
     fn run(self) -> Self::Output {
         print!("{}", self.shell.script());
         Ok(())
+    }
+}
+
+/// Select a task's structured reader for the Nu activation
+#[derive(Args)]
+pub struct MiseOutput {
+    /// Emit the Nu command for the interactive prompt overlay
+    #[usage(long)]
+    module: bool,
+    /// Validate and restore a schema-backed response from the Nu wrapper
+    #[usage(long)]
+    decode: bool,
+    /// Original arguments to mise run, after the delimiter
+    words: Vec<String>,
+}
+
+impl Run for MiseOutput {
+    type Output = Result<(), String>;
+    fn run(self) -> Self::Output {
+        if self.module {
+            print!(
+                "{}",
+                crate::mise_output::module(std::path::Path::new("nus"))
+            );
+            return Ok(());
+        }
+        crate::mise_output::run(self.decode, self.words)
     }
 }
 

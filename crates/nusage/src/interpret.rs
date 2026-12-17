@@ -228,6 +228,8 @@ fn program(
     has_stdin: bool,
 ) -> Result<String, Diagnostic> {
     let mut code = String::new();
+    let exe = std::env::current_exe().map_err(|why| Diagnostic::new(script, why.to_string()))?;
+    code.push_str(&crate::mise_output::module(&exe));
     let definitions = crate::prelude::runtime(script)?;
     if !definitions.is_empty() {
         let file = written(&definitions).map_err(|err| {

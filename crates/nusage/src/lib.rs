@@ -19,6 +19,7 @@ mod inspect;
 mod interpret;
 mod lsp;
 mod mise_host;
+mod mise_output;
 mod modules;
 mod nu;
 mod plan;

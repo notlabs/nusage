@@ -285,6 +285,10 @@ esac
             ["zero", "mise", "nus", "prompt"]
         ])
     );
+    assert_eq!(
+        nu.eval(r#"(which "mise run" | get type.0)"#),
+        json!("custom")
+    );
     // `mise shell` sets a tool's version in the shell, as mise's own activation has it, and
     // takes it away again; `mise` is otherwise mise's own. Last, as this session merges no
     // environment between steps as a prompt does, so that a command that changes it, as

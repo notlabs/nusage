@@ -33,8 +33,19 @@ pub(crate) fn resolve(
         }
         return Ok(task.clone());
     }
+    query(target, dir, &[])
+}
+
+pub(crate) fn query(
+    target: &Path,
+    dir: &Path,
+    context: &[&str],
+) -> Result<MiseTaskContext, Diagnostic> {
+    let name = target
+        .to_str()
+        .ok_or_else(|| Diagnostic::new(target, "invalid task name"))?;
     let output = std::process::Command::new("mise")
-        .args(["tasks","info","--json","--",name]).current_dir(dir).output()
+        .args(context).args(["tasks","info","--json","--",name]).current_dir(dir).output()
         .map_err(|e| Diagnostic::new(target,format!("cannot resolve Mise task `{name}`: `mise` is not available on PATH or could not start ({e})")))?;
     if !output.status.success() {
         return Err(Diagnostic::new(

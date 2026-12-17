@@ -20,7 +20,7 @@ fn main() -> ExitCode {
     // Commands invoked by a merge driver or generated module must never
     // interpret a same-named file in the caller's working directory.
     if let Some(first) = argv.get(1)
-        && !matches!(first.as_str(), "merge-kdl" | "mise-context")
+        && !matches!(first.as_str(), "merge-kdl" | "mise-context" | "mise-output")
         && std::path::Path::new(first).is_file()
     {
         return match nusage::interpret(std::path::Path::new(first), &argv[2..]) {

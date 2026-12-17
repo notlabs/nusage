@@ -157,7 +157,8 @@ def nus-overlays [dir: path]: nothing -> bool {
     }
     let prompt = $dir | path join prompt.nu
     if not ($prompt | path exists) {
-        $PROMPT | save $prompt
+        let wrapper = try { ^nus mise-output --module } catch { "" }
+        [$PROMPT $wrapper] | str join (char nl) | save $prompt
     }
     let used = overlay list
     | where active and (($it.name starts-with "mise-") or ($it.name starts-with "nus-"))
