@@ -7,6 +7,8 @@ pub struct Diagnostic {
     pub path: PathBuf,
     /// 1-based line in the script, when the problem points at one.
     pub line: Option<usize>,
+    /// End-exclusive UTF-8 bytes in the original file, when known.
+    pub span: Option<std::ops::Range<usize>>,
     pub message: String,
 }
 
@@ -15,6 +17,7 @@ impl Diagnostic {
         Self {
             path: path.as_ref().to_path_buf(),
             line: None,
+            span: None,
             message: message.into(),
         }
     }

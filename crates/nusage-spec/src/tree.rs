@@ -317,9 +317,9 @@ fn read_tree(
     texts: &Texts,
     context: Option<&SpecContext>,
 ) -> Result<Assembled, Diagnostic> {
-    if source.is_file() {
+    if source.is_file() || texts.contains_key(source) {
         return if source.extension().and_then(|ext| ext.to_str()) == Some("kdl") {
-            assemble_spec_file(source, overlays)
+            assemble_spec_text(source, script_text(source, texts)?, overlays)
         } else if let Some(overlay) = overlays.first() {
             Err(Diagnostic::new(
                 overlay,
@@ -462,12 +462,6 @@ pub fn assemble_text(name: &str, kdl: &str) -> Result<Assembled, Diagnostic> {
 }
 
 /// A spec file: the root's declaration is its top-level nodes, each `cmd` node is a command whose declaration is its children.
-fn assemble_spec_file(path: &Path, overlays: &[PathBuf]) -> Result<Assembled, Diagnostic> {
-    let text = fs::read_to_string(path)
-        .map_err(|err| Diagnostic::new(path, format!("cannot read: {err}")))?;
-    assemble_spec_text(path, text, overlays)
-}
-
 fn assemble_spec_text(
     path: &Path,
     text: String,

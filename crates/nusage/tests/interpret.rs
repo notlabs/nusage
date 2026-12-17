@@ -925,6 +925,12 @@ export def list [usage] { $usage.cmd.0 }
     std::fs::write(&child, "export def main [u] { $u.args.missing }\n").unwrap();
     let err = nusage::check_script(&child, &[]).unwrap_err();
     assert!(err.to_string().contains("$usage.args.missing"), "{err}");
+    let edited = "export def main [u] {\n  let args = $u.args\n  $args.typo\n}\n";
+    std::fs::write(&child, edited).unwrap();
+    let err = nusage::check_script(&child, &[]).unwrap_err();
+    assert_eq!(err.path, child);
+    assert_eq!(err.line, Some(3));
+    assert_eq!(&edited[err.span.unwrap()], "typo");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

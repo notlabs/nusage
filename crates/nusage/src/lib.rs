@@ -247,6 +247,7 @@ pub fn check_script_with_context(
             &path,
             &nusage_spec::Texts::new(),
             spec_context.unwrap_or(&SpecContext::default()),
+            &mut Vec::new(),
         )?;
     }
 
@@ -320,9 +321,10 @@ fn declared(
     requested: &nusage_model::CommandPath,
     texts: &nusage_spec::Texts,
     facts: &SpecContext,
+    views: &mut Vec<nusage_model::HandlerView>,
 ) -> Result<nusage_model::CommandTree, Diagnostic> {
     let assembled = nusage_spec::declare_in(root, texts, facts)?;
-    let model = nusage_model::model_with_context(&assembled, Some(facts));
+    let model = nusage_model::model_with_handlers(&assembled, Some(facts), texts, views);
     let mut errors = model.as_ref().err().cloned().into_iter().chain(
         assembled
             .unresolved

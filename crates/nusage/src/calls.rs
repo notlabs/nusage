@@ -211,7 +211,7 @@ fn commands_of(
 ) -> Result<Vec<(Vec<String>, Command)>, Diagnostic> {
     let (root, path) = place_in_tree(script)?;
     let tree = match facts {
-        Some(context) => crate::declared(&root, &path, texts, context)?,
+        Some(context) => crate::declared(&root, &path, texts, context, &mut Vec::new())?,
         None => crate::mise_host::assemble_for_command(&root, &path, texts, None)?.1,
     };
     let depth = path.words().len();

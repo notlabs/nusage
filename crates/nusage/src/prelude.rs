@@ -45,6 +45,8 @@ fn prepare(
 /// The line that stands in for a script's first, and what a checker reports with it.
 #[derive(Debug, Clone)]
 pub struct Analysis {
+    /// Signature and source mappings for each resolved public export.
+    pub handlers: Vec<nusage_model::HandlerView>,
     pub line: String,
     /// Only this declaration on the generated line originates in the script's Usage header.
     pub usage_span: Range<usize>,
@@ -109,7 +111,8 @@ pub fn analyze_with_context(
         ),
     };
     let usage_start = line.len();
-    let header = match command_of(script, &texts, facts) {
+    let mut handlers = Vec::new();
+    let header = match command_of(script, &texts, facts, &mut handlers) {
         Ok((command, alone)) => {
             // A script that runs commands its spec declares below its own reads a different
             // `$usage` for each, which `cmd` says: no one command's arguments are its type.
@@ -166,6 +169,7 @@ pub fn analyze_with_context(
         &error_catalog,
     );
     Ok(Analysis {
+        handlers,
         line,
         usage_span,
         shadows,
@@ -219,9 +223,10 @@ fn command_of(
     script: &Path,
     texts: &Texts,
     spec_context: &SpecContext,
+    views: &mut Vec<nusage_model::HandlerView>,
 ) -> Result<(Command, bool), Diagnostic> {
     let (root, path) = calls::place_in_tree(script)?;
-    let tree = crate::declared(&root, &path, texts, spec_context)?;
+    let tree = crate::declared(&root, &path, texts, spec_context, views)?;
     let commands = tree.commands;
     let command = commands
         .iter()
