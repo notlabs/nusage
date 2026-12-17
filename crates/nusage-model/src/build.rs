@@ -51,6 +51,28 @@ pub fn model_with_handlers(
     texts: &nusage_spec::Texts,
     handlers: &mut Vec<crate::HandlerView>,
 ) -> Result<CommandTree, Diagnostic> {
+    build(assembled, spec_context, texts, handlers, false)
+}
+
+/// A task exposes the public Usage signature. The caller can still select an
+/// output explicitly even when a typed reader can choose one automatically.
+pub fn task_model(assembled: &Assembled, context: &SpecContext) -> Result<CommandTree, Diagnostic> {
+    build(
+        assembled,
+        Some(context),
+        &nusage_spec::Texts::new(),
+        &mut Vec::new(),
+        true,
+    )
+}
+
+fn build(
+    assembled: &Assembled,
+    spec_context: Option<&SpecContext>,
+    texts: &nusage_spec::Texts,
+    handlers: &mut Vec<crate::HandlerView>,
+    public_task: bool,
+) -> Result<CommandTree, Diagnostic> {
     let providers: BTreeSet<&CommandPath> =
         assembled.providers.iter().map(|p| &p.provider).collect();
     let completers = assembled
@@ -59,6 +81,7 @@ pub fn model_with_handlers(
         .map(|p| (p.key(), &p.provider))
         .collect();
     let ctx = Context {
+        public_task,
         assembled,
         providers,
         completers,
@@ -109,6 +132,7 @@ pub fn model_with_handlers(
 }
 
 struct Context<'a> {
+    public_task: bool,
     assembled: &'a Assembled,
     providers: BTreeSet<&'a CommandPath>,
     completers: BTreeMap<(&'a CommandPath, ProviderKind, &'a str), &'a CommandPath>,
@@ -129,6 +153,8 @@ type Found = Option<(Completer, Option<String>)>;
 impl From<&SpecCommand> for CommandUsage {
     fn from(cmd: &SpecCommand) -> Self {
         Self {
+            outputs: Vec::new(),
+            select: None,
             hidden: cmd.hide,
             groups: cmd.groups.clone(),
             hidden_flags: Vec::new(),
@@ -258,13 +284,7 @@ impl Context<'_> {
         let cmds: Vec<&SpecCommand> = chain.iter().map(|level| level.cmd).collect();
         let mut usage = CommandUsage::for_path(cmd, ancestors);
 
-        // A command declares its positionals at the top level or in its clause, not both. A
-        // clause repeats, so its one positional is the def's rest parameter, each instance an
-        // item; a clause of several positionals is declared once, as a `def` is flat.
-        let repeats = cmd
-            .clause
-            .as_ref()
-            .is_some_and(|clause| clause.args.len() == 1);
+        // The clause repeats. Each member keeps its declared cardinality within the row.
         let mut positionals = cmd
             .args
             .iter()
@@ -275,7 +295,7 @@ impl Context<'_> {
                     .flat_map(|clause| clause.args.iter())
                     .map(|arg| (arg, true)),
             )
-            .map(|(arg, clause)| self.positional(arg, here, clause, clause && repeats))
+            .map(|(arg, clause)| self.positional(arg, here, clause))
             .collect::<Result<Vec<_>, _>>()?;
 
         // A binary mount supplies its subcommands in the caller's directory. Keep
@@ -290,7 +310,7 @@ impl Context<'_> {
                 .var(true)
                 .double_dash(usage::SpecDoubleDashChoices::Automatic)
                 .build();
-            let mut tail = self.positional(&args, here, false, false)?;
+            let mut tail = self.positional(&args, here, false)?;
             tail.usage = None;
             tail.completer = Some(Completer::Spec);
             positionals.push(tail);
@@ -346,7 +366,7 @@ impl Context<'_> {
                     if owner.path != &path && owner.cmd.subcommand_negates_reqs {
                         waive_requirements(Arc::make_mut(&mut flag));
                     }
-                    if flag.hide {
+                    if flag.hide && !clause {
                         usage.hidden_flags.push(Arc::unwrap_or_clone(flag));
                         continue;
                     }
@@ -423,7 +443,10 @@ impl Context<'_> {
                     .collect();
                 let flags = flags
                     .into_iter()
-                    .filter(|flag| !selectors.iter().any(|selector| flag_named(flag, selector)))
+                    .filter(|flag| {
+                        self.public_task
+                            || !selectors.iter().any(|selector| flag_named(flag, selector))
+                    })
                     .collect();
                 let output = match &structured {
                     Some(structured) => structured.ty.clone(),
@@ -512,6 +535,8 @@ impl Context<'_> {
         out.push(Command {
             path: path.clone(),
             usage: CommandUsage {
+                outputs,
+                select: usage::effective_select_ref(&self.assembled.spec, &cmds),
                 unknown_flags: cmds
                     .iter()
                     .rev()
@@ -572,13 +597,12 @@ impl Context<'_> {
         node.value_type()
     }
 
-    /// A positional as declared at `level`; `repeats` makes it the rest parameter whatever usage says, for a clause's.
+    /// A positional as declared at `level`.
     fn positional(
         &self,
         arg: &SpecArg,
         level: Level<'_>,
         clause: bool,
-        repeats: bool,
     ) -> Result<Param, Diagnostic> {
         let node = arg_node(level.header, arg);
         let found = self.completer_for(arg, level, ProviderKind::Arg, &arg.name)?;
@@ -590,7 +614,7 @@ impl Context<'_> {
             node,
             self.spec_context,
         )?;
-        let kind = if arg.var || repeats {
+        let kind = if arg.var {
             ParamKind::Rest
         } else if arg.required {
             ParamKind::Required
@@ -1234,36 +1258,63 @@ fn resolve_task_type(
             "task type `{task_name}` was not found in the supplied Mise task context"
         ))
     })?;
-    let source = std::fs::read_to_string(&supplied.module).map_err(|err| {
-        at(format!(
-            "task type `{task_name}` module `{}` cannot be read: {err}",
-            supplied.module.display()
-        ))
-    })?;
-    let kind_arg = supplied.kind_arg.clone().or_else(|| {
-        (nusage_nu::exported_positional_arity(&source, "parse") == Some(2))
-            .then(|| task_name.to_string())
-    });
-    let nu_ty = supplied
-        .return_type
-        .clone()
-        .or_else(|| nusage_spec::own_output_type(&supplied.module))
-        .or_else(|| nusage_nu::exported_return_type(&source, "parse"))
-        .unwrap_or_else(|| {
-            if kind_arg.is_some() {
-                "record".to_string()
-            } else {
-                "string".to_string()
-            }
+    let provider = TaskType::from_module(task_name, supplied).map_err(at)?;
+    let ty = provider.output.clone();
+    Ok((provider, ty))
+}
+
+impl TaskType {
+    /// Check the provider's interface without running it. The selected export owns
+    /// the exact result; the module's CLI output can describe an entire catalog.
+    pub fn from_module(
+        task: &str,
+        supplied: &nusage_spec::SuppliedTaskType,
+    ) -> Result<Self, String> {
+        let module = std::path::absolute(&supplied.module).map_err(|why| why.to_string())?;
+        let source = std::fs::read_to_string(&module).map_err(|why| {
+            format!(
+                "task type {task} module {} cannot be read: {why}",
+                module.display()
+            )
+        })?;
+        let exports = nusage_nu::task_exports(&module, &source)
+            .map_err(|why| format!("task type {task} module {}: {why}", module.display()))?;
+        if supplied.kind_arg.is_some() && !exports.shared {
+            return Err(format!(
+                "task type {task}: kind_arg requires a two-argument export"
+            ));
+        }
+        let kind_arg = exports
+            .shared
+            .then(|| supplied.kind_arg.clone().unwrap_or_else(|| task.to_owned()));
+        let mut output = exports.result.to_string();
+        // Preserve the more specific syntax shape (e.g. path over string) for
+        // legacy parse converters, but never override a contradictory signature.
+        let declared = supplied.return_type.clone().or_else(|| {
+            (exports.lookup == "parse")
+                .then(|| nusage_spec::own_output_type(&module))
+                .flatten()
         });
-    Ok((
-        TaskType {
-            task: task_name.to_string(),
-            module: supplied.module.clone(),
+        if let Some(ty) = declared {
+            if nu_type(&NuType(ty.clone()))? != exports.result {
+                return Err(format!(
+                    "task type {task}: declared {ty} does not match {} result {output}",
+                    exports.lookup
+                ));
+            }
+            if matches!(ty.as_str(), "path" | "directory" | "glob") {
+                output = ty;
+            }
+        }
+        Ok(Self {
+            task: task.to_string(),
+            module,
             kind_arg,
-        },
-        nu_ty,
-    ))
+            lookup: exports.lookup,
+            output,
+            search: exports.search.map(|ty| ty.to_string()),
+        })
+    }
 }
 
 fn param_default(
@@ -2552,8 +2603,8 @@ cmd "run" {
     flag "--pair" { arg "<value>..." var_min=2 var_max=3 }
     flag "--hidden" hide=#true
     clause "source" separator=":::" {
-        arg "<name>"
-        flag "--follow"
+        arg (path)"<name>"
+        flag "--strength" { arg (float)"<strength>" }
     }
 }
 "#;
@@ -2580,7 +2631,9 @@ cmd "run" {
             Some(":::")
         );
         assert!(run.flags[2].clause);
-        assert_eq!(run.positionals[0].kind, ParamKind::Rest);
+        assert_eq!(run.flags[2].ty.as_str(), "float");
+        assert_eq!(run.positionals[0].ty.as_str(), "path");
+        assert_eq!(run.positionals[0].kind, ParamKind::Required);
         assert!(
             matches!(&run.positionals[0].usage, Some(ParamUsage::Arg(a)) if a.required && !a.var)
         );
@@ -2769,7 +2822,7 @@ cmd "get" {
         std::fs::write(dir.join("mise.toml"), "").unwrap();
         std::fs::write(
             dir.join(".config/mise/tasks/env/bin.nu"),
-            "#!/usr/bin/env nus\n#USAGE output (path)\"nuon\" default=#true\nexport def parse [raw: string]: nothing -> path { $raw | into path }\n",
+            "#!/usr/bin/env nus\n#USAGE output (path)\"nuon\" default=#true\nexport def parse [raw: string]: nothing -> path { $raw | path expand }\n",
         )
         .unwrap();
         let script = dir.join(".config/mise/tasks/app/open.nu");

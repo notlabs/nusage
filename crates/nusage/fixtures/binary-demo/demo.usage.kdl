@@ -47,3 +47,13 @@ cmd "tag" help="Tag items" {
         arg "<item>" help="Item to tag"
     }
 }
+
+cmd "label" help="Label groups" {
+    clause "groups" separator=":::" {
+        flag "--label <label>" require_equals=#true
+        flag "--allow" bool_value=#true
+        flag "--color" negate="--no-color"
+        arg "<item>"
+        arg "[note]"
+    }
+}

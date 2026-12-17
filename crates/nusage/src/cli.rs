@@ -39,6 +39,7 @@ pub enum Commands {
     Explain(Explain),
     Prelude(Prelude),
     Inspect(Inspect),
+    Search(Search),
     Plan(Plan),
     Validate(Validate),
     Bridge(crate::cli_clients::Bridge),
@@ -144,7 +145,7 @@ impl Run for Spec {
     }
 }
 
-/// Print the command model of a script, a tree or a spec, as NUON
+/// Print the command model of a script, tree, spec or public Mise task as NUON
 ///
 /// Each parameter carries its effective Usage declaration in `usage`.
 /// A flag's `usage.required` governs presence and `usage.arg.required` governs its value.
@@ -153,10 +154,13 @@ impl Run for Spec {
 /// Use `spec` to see the assembled input and `generate` to produce the module.
 #[derive(Args)]
 pub struct Model {
-    /// Supply template, task type and mount facts as JSON
+    /// JSON file with authoritative task info or host facts, as for plan
+    #[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("json"))]
+    context: Option<PathBuf>,
+    /// Inline equivalent of --context
     #[usage(long)]
     context_json: Option<String>,
-    /// The script, the directory of scripts, or the `.kdl` spec file
+    /// A script, directory of scripts, `.kdl` spec file or active Mise task name
     #[usage(value_hint = usage_rs::ValueHint::AnyPath)]
     source: PathBuf,
     /// A usage KDL document merged onto the spec file first, as for `generate`
@@ -175,12 +179,23 @@ impl Run for Model {
 
     fn run(self) -> Self::Output {
         let mapping = self.protocol.as_deref().or(self.http.as_deref());
-        let model = crate::model_with_context(
-            &self.source,
-            &self.overlay,
-            mapping,
-            &facts(self.context_json.as_deref())?,
-        )
+        let context = read_context(self.context.as_deref(), self.context_json.as_deref())?;
+        let model = if let Some(task) =
+            crate::task_surface::Surface::resolve(&self.source, context.as_ref())
+                .map_err(|e| e.to_string())?
+        {
+            if !self.overlay.is_empty() || mapping.is_some() {
+                return Err("overlays and protocol mappings require a spec file".into());
+            }
+            task.model()
+        } else {
+            crate::model_with_context(
+                &self.source,
+                &self.overlay,
+                mapping,
+                &context.unwrap_or_default().spec_context(),
+            )
+        }
         .map_err(|e| e.to_string())?;
         println!("{model}");
         Ok(())
@@ -387,7 +402,7 @@ impl Run for Parse {
     }
 }
 
-/// Explain argument tokens, origins and validation as JSON without running the script
+/// Explain argument tokens, origins and validation as JSON without running the script or task
 ///
 /// Put the draft arguments after `--`.
 /// A report can describe invalid input, so check `valid` before using `usage`.
@@ -395,10 +410,13 @@ impl Run for Parse {
 /// Arguments and effective environment values can be sensitive.
 #[derive(Args)]
 pub struct Explain {
-    /// Supply template, task type and mount facts as JSON
+    /// JSON file with authoritative task info or host facts, as for plan
+    #[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("json"))]
+    context: Option<PathBuf>,
+    /// Inline equivalent of --context
     #[usage(long)]
     context_json: Option<String>,
-    /// The script
+    /// The script or public Mise task name
     #[usage(value_hint = usage_rs::ValueHint::FilePath)]
     script: PathBuf,
     /// The script's arguments
@@ -409,19 +427,20 @@ impl Run for Explain {
     type Output = Result<(), String>;
 
     fn run(self) -> Self::Output {
-        let context = facts(self.context_json.as_deref())?;
-        let (root, path) = crate::calls::place_in_tree(&self.script).map_err(|e| e.to_string())?;
-        let route = crate::route::select(
-            &root,
-            &path,
-            &self.args,
-            &nusage_spec::Texts::new(),
-            Some(&context),
-            false,
-        )
+        let context = read_context(self.context.as_deref(), self.context_json.as_deref())?;
+        let report = if let Some(task) =
+            crate::task_surface::Surface::resolve(&self.script, context.as_ref())
+                .map_err(|e| e.to_string())?
+        {
+            task.explain(&self.args)
+        } else {
+            crate::explain::script(
+                &self.script,
+                &self.args,
+                &context.unwrap_or_default().spec_context(),
+            )
+        }
         .map_err(|e| e.to_string())?;
-        let report =
-            crate::explain::report(route, path.words().len() + 1).map_err(|e| e.to_string())?;
         println!(
             "{}",
             serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
@@ -533,18 +552,7 @@ impl Run for Plan {
             }
             None => crate::PipelineInput::Absent,
         };
-        let context = match (&self.context, &self.context_json) {
-            (Some(_), Some(_)) => {
-                return Err("pass either --context or --context-json, not both".into());
-            }
-            (Some(path), None) => {
-                let raw = std::fs::read_to_string(path)
-                    .map_err(|err| format!("{}: cannot read context: {err}", path.display()))?;
-                Some(crate::parse_context_json(&raw)?)
-            }
-            (None, Some(raw)) => Some(crate::parse_context_json(raw)?),
-            (None, None) => None,
-        };
+        let context = read_context(self.context.as_deref(), self.context_json.as_deref())?;
         let options = crate::PlanOptions {
             specs: self.spec,
             tools: self.tool,
@@ -624,10 +632,56 @@ impl Run for Prelude {
     }
 }
 
+fn read_context(
+    path: Option<&std::path::Path>,
+    json: Option<&str>,
+) -> Result<Option<crate::MiseContext>, String> {
+    match (path, json) {
+        (Some(_), Some(_)) => Err("pass either --context or --context-json, not both".into()),
+        (Some(path), None) => {
+            let raw = std::fs::read_to_string(path)
+                .map_err(|err| format!("{}: cannot read context: {err}", path.display()))?;
+            crate::parse_context_json(&raw).map(Some)
+        }
+        (None, raw) => raw.map(crate::parse_context_json).transpose(),
+    }
+}
+
 fn facts(json: Option<&str>) -> Result<crate::SpecContext, String> {
     json.map(crate::parse_context_json)
         .transpose()
         .map(|ctx| ctx.unwrap_or_default().spec_context())
+}
+
+/// Search a trusted task type's suggestions as NUON. This explicitly runs its Nu search export.
+#[derive(Args)]
+pub struct Search {
+    /// An authoritative set of task_types, as for check. Omit to use active, trusted Mise tasks.
+    #[usage(long)]
+    context_json: Option<String>,
+    /// The colon-scoped task type
+    task: String,
+    /// Search prefix
+    prefix: Option<String>,
+}
+
+impl Run for Search {
+    type Output = Result<(), String>;
+    fn run(self) -> Self::Output {
+        if !nusage_spec::is_task_type_name(&self.task) {
+            return Err("expected a colon-scoped task type".into());
+        }
+        let mut providers = if let Some(raw) = &self.context_json {
+            facts(Some(raw))?.task_types
+        } else {
+            crate::mise_host::search_provider(&self.task)?
+        };
+        let supplied = providers
+            .remove(&self.task)
+            .ok_or_else(|| format!("task type {} missing from supplied context", self.task))?;
+        let tt = nusage_model::TaskType::from_module(&self.task, &supplied)?;
+        crate::interpret::search(&tt, self.prefix.as_deref().unwrap_or_default())
+    }
 }
 
 /// Serve Nushell's language server for the scripts nusage runs

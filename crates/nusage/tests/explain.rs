@@ -194,3 +194,62 @@ fn live_choices_stay_pending_and_mounts_need_facts() {
     assert!(!dir.join("called").exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+// Attached text on an ordinary switch is ignored by Usage. Only bool_value
+// gives the text a meaning, independently of the flag's negative spelling.
+#[test]
+fn switch_presence_and_counts_follow_usage_and_are_visible_to_clients() {
+    let source = r#"flag "--force"
+flag "--color" default=#true negate="--no-color"
+flag "--cache" bool_value=#true negate="--no-cache"
+flag "-v --verbose" count=#true
+"#;
+    let dir = std::env::temp_dir().join(format!("nus-switches-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let script = dir.join("switches.nu");
+    let header = source
+        .lines()
+        .map(|line| format!("#USAGE {line}\n"))
+        .collect::<String>();
+    std::fs::write(&script, format!("#!/usr/bin/env nus\n{header}$usage\n")).unwrap();
+    let spec: usage::Spec = source.parse().unwrap();
+    for (word, key, expected) in [
+        ("--force=false", "force", json!(true)),
+        ("--color=false", "color", json!(true)),
+        ("--no-color", "color", json!(false)),
+        ("--cache=false", "cache", json!(false)),
+        ("--no-cache=false", "cache", json!(true)),
+        ("--verbose=3", "verbose", json!(1)),
+        ("-vvv", "verbose", json!(3)),
+    ] {
+        let parsed = usage::parse::Parser::new(&spec)
+            .parse(&["switches".into(), word.into()])
+            .unwrap();
+        let value = parsed.flags.iter().find(|(f, _)| f.name == key).unwrap().1;
+        use usage::parse::ParseValue;
+        let native = match value {
+            ParseValue::Bool(on) => json!(on),
+            ParseValue::MultiBool(bits) => json!(bits.len()),
+            _ => panic!("unexpected switch value {value:?}"),
+        };
+        let report = explain(&script, &[word], None);
+        assert_eq!(native, expected, "{word}");
+        assert_eq!(report["usage"]["flags"][key], native, "{word}");
+    }
+    assert_eq!(
+        explain(&script, &[], None)["usage"]["flags"]["force"],
+        false
+    );
+    assert_eq!(explain(&script, &["--cache=no"], None)["valid"], false);
+    let model = nusage::model(&script, &[], None).unwrap();
+    let data = nuon::from_nuon(&model, None).unwrap();
+    let model = nusage_plugin::value::to_json(&data).unwrap();
+    let flags = model["commands"][0]["flags"].as_array().unwrap();
+    let flag = |name: &str| flags.iter().find(|f| f["key"] == name).unwrap();
+    assert_eq!(flag("force")["kind"], "switch");
+    assert_ne!(flag("force")["usage"]["bool_value"], true);
+    assert_eq!(flag("color")["usage"]["negate"], "--no-color");
+    assert_eq!(flag("cache")["usage"]["bool_value"], true);
+    assert_eq!(flag("verbose")["kind"], "count");
+    std::fs::remove_dir_all(dir).unwrap();
+}

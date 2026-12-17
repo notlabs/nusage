@@ -78,16 +78,22 @@ fn select(words: Vec<String>) -> Result<Option<Value>, String> {
         };
         let key = nusage_model::identifier(&selector.name).key;
         let comparable = |out| {
-            let mut fields = call.bound(out);
+            let mut fields = call.bound(out, &Default::default()).ok()?;
             if let Some(Value::Object(flags)) = fields.get_mut("flags") {
                 flags.remove(&key);
             }
-            fields
+            Some(fields)
+        };
+        let Some(original) = comparable(&parsed) else {
+            return Ok(None);
         };
         // Usage lists even absent flags as overridden. Losing an actual
         // occurrence matters, including a supplied false equal to omission.
-        if parsed.flags.keys().any(|flag| !next.flags.contains_key(flag))
-            || comparable(&parsed) != comparable(&next)
+        if parsed
+            .flags
+            .keys()
+            .any(|flag| !next.flags.contains_key(flag))
+            || comparable(&next) != Some(original)
             || !nusage_model::invocation_output(&call.spec, &next)?
                 .is_some_and(|resolved| resolved.name == output.name && resolved.args.is_empty())
         {

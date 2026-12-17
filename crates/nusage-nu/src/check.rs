@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use nu_protocol::ast::{Block, Expr, Expression, PathMember, Traverse};
+use nu_protocol::ast::{Block, CellPath, Expr, Expression, PathMember, Traverse};
 use nu_protocol::engine::{EngineState, StateWorkingSet, VirtualPath};
 use nu_protocol::{BlockId, Span, Type, Value, VarId};
 use nusage_spec::Texts;
@@ -100,7 +100,7 @@ pub struct Handler {
     pub parameter_span: Range<usize>,
     pub parameter: Type,
     /// Literal paths rooted in the handler's argument, tracked by Nu variable identity.
-    pub fields: Vec<Vec<String>>,
+    pub fields: Vec<CellPath>,
     /// The final checked member of each path in `fields`, in the same order.
     pub field_spans: Vec<Range<usize>>,
     // Keep the parsed bytes for diagnostics, including an unsaved imported module.
@@ -244,13 +244,13 @@ fn definition_spans(ws: &StateWorkingSet<'_>) -> BTreeMap<BlockId, Span> {
         .collect()
 }
 
-/// A plain immutable alias can forward the record or one of its two parameter sections.
+/// A plain immutable alias can forward the record, a parameter section or a clause row.
 /// A pipeline or computed expression can change its shape, so stop there.
 fn alias_path(
     ws: &StateWorkingSet<'_>,
     expr: &Expression,
-    aliases: &BTreeMap<VarId, Vec<String>>,
-) -> Option<Vec<String>> {
+    aliases: &BTreeMap<VarId, CellPath>,
+) -> Option<CellPath> {
     match &expr.expr {
         Expr::Block(id) | Expr::Subexpression(id) => {
             let [pipe] = ws.get_block(*id).pipelines.as_slice() else {
@@ -264,23 +264,35 @@ fn alias_path(
         Expr::Collect(_, expr) => alias_path(ws, expr, aliases),
         Expr::Var(id) => aliases.get(id).cloned(),
         Expr::FullCellPath(path) => {
-            let base = alias_path(ws, &path.head, aliases)?;
-            match path.tail.as_slice() {
-                [] => Some(base),
-                [PathMember::String { val, .. }]
-                    if base.is_empty() && matches!(val.as_str(), "args" | "flags") =>
-                {
-                    Some(vec![val.clone()])
-                }
-                _ => None,
-            }
+            let mut base = alias_path(ws, &path.head, aliases)?;
+            base.members.extend_from_slice(&path.tail);
+            Some(base)
         }
         _ => None,
     }
 }
 
-fn handler_reads(ws: &StateWorkingSet<'_>, body: &Block, usage: VarId) -> Vec<(Vec<String>, Span)> {
-    let mut aliases = BTreeMap::from([(usage, Vec::new())]);
+/// Stop at the parameter. Its value may itself be an opaque record. Indexing the
+/// rows and projecting a column both reach the same declared names.
+fn declaration_path(path: &mut CellPath) {
+    let names = match path.members.first() {
+        Some(PathMember::String { val, .. }) if val == "clauses" => 4, // clauses.name.args.param
+        Some(PathMember::String { val, .. }) if matches!(val.as_str(), "args" | "flags") => 2,
+        _ => 1,
+    };
+    if let Some((index, _)) = path
+        .members
+        .iter()
+        .enumerate()
+        .filter(|(_, part)| matches!(part, PathMember::String { .. }))
+        .nth(names - 1)
+    {
+        path.members.truncate(index + 1);
+    }
+}
+
+fn handler_reads(ws: &StateWorkingSet<'_>, body: &Block, usage: VarId) -> Vec<(CellPath, Span)> {
+    let mut aliases = BTreeMap::from([(usage, CellPath::empty())]);
     let mut nodes = Vec::new();
     body.flat_map(
         ws,
@@ -303,18 +315,11 @@ fn handler_reads(ws: &StateWorkingSet<'_>, body: &Block, usage: VarId) -> Vec<(V
         } else if let Expr::FullCellPath(path) = expr
             && let Some(mut parts) = alias_path(ws, &path.head, &aliases)
         {
-            let mut member = None;
-            for part in &path.tail {
-                let PathMember::String { val, span, .. } = part else {
-                    break;
-                };
-                parts.push(val.clone());
-                member = Some(*span);
-                if parts.len() == 2 || !matches!(val.as_str(), "args" | "flags") {
-                    break;
-                }
-            }
-            if let Some(span) = member {
+            let base_len = parts.members.len();
+            parts.members.extend_from_slice(&path.tail);
+            declaration_path(&mut parts);
+            if parts.members.len() > base_len {
+                let span = parts.members.last().unwrap().span();
                 reads.push((parts, span));
             }
         }
@@ -513,25 +518,92 @@ pub fn main_takes_arg(source: &str) -> bool {
     script_bindings(source).main_takes_arg
 }
 
-/// Read the declared output type of an exported command (such as `export def parse [...]: nothing -> path`) from a Nushell module's source text, returning `None` if absent or `any`.
-pub fn exported_return_type(source: &str, name: &str) -> Option<String> {
-    let mut working_set = StateWorkingSet::new(&ENGINE);
-    nu_parser::parse(&mut working_set, None, source.as_bytes(), false);
-    let id = working_set.find_decl(name.as_bytes())?;
-    let sig = working_set.get_decl(id).signature();
-    sig.input_output_types.iter().find_map(|(_, out)| {
-        let s = out.to_string();
-        (!matches!(s.as_str(), "any" | "nothing")).then_some(s)
-    })
+/// The commands available from a task-backed type's Nu module.
+pub struct TaskExports {
+    pub lookup: &'static str,
+    pub shared: bool,
+    pub result: Type,
+    pub search: Option<Type>,
 }
 
-/// Read the required positional parameter count of an exported command (for example, `1` for `export def parse [raw: string]` and `2` for `export def parse [kind: string, raw: string]`).
-pub fn exported_positional_arity(source: &str, name: &str) -> Option<usize> {
-    let mut working_set = StateWorkingSet::new(&ENGINE);
-    nu_parser::parse(&mut working_set, None, source.as_bytes(), false);
-    let id = working_set.find_decl(name.as_bytes())?;
-    let sig = working_set.get_decl(id).signature();
-    Some(sig.required_positional.len())
+/// Resolve actual module exports, including re-exports. A private definition or a
+/// builtin found in the parsing engine is never a provider.
+pub fn task_exports(path: &Path, source: &str) -> Result<TaskExports, SyntaxError> {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| SyntaxError("expected a UTF-8 module name".into()))?;
+    with_module(stem, source, path.parent(), None, |ws, module, _| {
+        check_unique_exports(ws, module)?;
+        let signature = |name: &str| -> Result<(bool, Type), SyntaxError> {
+            let id = module.decls.get(name.as_bytes()).ok_or_else(|| {
+                SyntaxError("expected an exported Nu definition named 'lookup' or 'parse'".into())
+            })?;
+            let decl = ws.get_decl(*id);
+            let sig = decl.signature();
+            let arity = sig.required_positional.len() + sig.optional_positional.len();
+            let mut args = sig
+                .required_positional
+                .iter()
+                .chain(&sig.optional_positional);
+            let wrong = || {
+                SyntaxError(format!(
+                    "exported '{name}' must take one string (optionally preceded by a kind string) and declare nothing -> <type>"
+                ))
+            };
+            if decl.block_id().is_none()
+                || !(1..=2).contains(&arity)
+                || sig.optional_positional.len() > usize::from(name == "search")
+                || args.any(|a| a.shape.to_type() != Type::String)
+                || sig.rest_positional.is_some()
+                || sig.named.iter().any(|flag| flag.long != "help")
+            {
+                return Err(wrong());
+            }
+            let [(Type::Nothing, output)] = sig.input_output_types.as_slice() else {
+                return Err(wrong());
+            };
+            if matches!(output, Type::Any | Type::Nothing) {
+                return Err(wrong());
+            }
+            Ok((arity == 2, output.clone()))
+        };
+        let lookup = if module.decls.contains_key(b"lookup".as_slice()) {
+            "lookup"
+        } else {
+            "parse"
+        };
+        let (shared, result) = signature(lookup)?;
+        let vertex = |ty: &Type| {
+            matches!(ty,Type::Record(fields)
+            if fields.get("id") == Some(&Type::String))
+        };
+        if lookup == "lookup" && !vertex(&result) {
+            return Err(SyntaxError(
+                "lookup must return one record with id: string".into(),
+            ));
+        }
+        let search = if module.decls.contains_key(b"search".as_slice()) {
+            let (search_shared, rows) = signature("search")?;
+            let valid = match &rows {
+                Type::List(item) => vertex(item),
+                Type::Table(fields) => vertex(&Type::Record(fields.clone())),
+                _ => false,
+            };
+            if !valid || search_shared != shared {
+                return Err(SyntaxError("search must take the same arguments as lookup and return a list of records with id: string".into()));
+            }
+            Some(rows)
+        } else {
+            None
+        };
+        Ok(TaskExports {
+            lookup,
+            shared,
+            result,
+            search,
+        })
+    })?
 }
 
 /// Whether Nushell reserves the name for one of its own variables, such as `env`, `in` and `nu`, so that no parameter can be called that. nu-parser keeps the list private; it is asked through `let`.
@@ -568,7 +640,7 @@ export def "repo list" [request] {
             .fields
             .iter()
             .zip(&def.field_spans)
-            .map(|(field, span)| (field.join("."), &source[span.clone()]))
+            .map(|(field, span)| (field.to_column_name(), &source[span.clone()]))
             .filter(|(field, _)| field.contains('.'))
             .collect();
         assert_eq!(

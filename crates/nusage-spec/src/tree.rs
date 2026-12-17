@@ -157,6 +157,40 @@ impl Dependency {
 }
 
 impl Assembled {
+    /// Host metadata has already been parsed by Usage. Supply declaration sites for
+    /// the model without serializing to KDL or reading includes a second time.
+    pub fn from_resolved_spec(path: &Path, spec: usage::Spec) -> Self {
+        let root = CommandPath::root();
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            root.clone(),
+            Header {
+                path: path.to_owned(),
+                declaration_span: None,
+                alias_spans: Vec::new(),
+                nodes: Vec::new(),
+                extra_nodes: Vec::new(),
+                about: spec.about.clone(),
+                about_long: spec.about_long.clone(),
+            },
+        );
+        fill_headers(&spec.cmd, &root, path, &mut headers);
+        Self {
+            spec,
+            source: Source::Binary,
+            headers,
+            unresolved: Vec::new(),
+            providers: Vec::new(),
+            output_args: OutputArgs::new(),
+            effects: CommandEffects::new(),
+            requirements: CommandRequirements::new(),
+            inputs: CommandInputs::new(),
+            errors: CommandErrors::new(),
+            http: None,
+            protocol: None,
+        }
+    }
+
     /// Usage can still select the parent with `--` when a default is set.
     /// An external subcommand also executes in the parent.
     pub fn is_group(&self, path: &CommandPath) -> bool {
@@ -1000,7 +1034,9 @@ impl Assembled {
         resolve_providers(self)
     }
 
-    fn apply_supplied(
+    /// Resolve declared mounts from supplied output alone and report missing facts.
+    /// A selected command limits discovery to the scopes on its route.
+    pub fn apply_supplied(
         &mut self,
         context: &SpecContext,
         selected: Option<&CommandPath>,
@@ -1194,16 +1230,23 @@ pub fn command_at<'a>(root: &'a SpecCommand, path: &CommandPath) -> Option<&'a S
         .try_fold(root, |cmd, word| cmd.subcommands.get(word))
 }
 
-/// True when a KDL type annotation token names a colon-scoped Mise task type (such as `env:bin`, `fs:file`, or `demo:item`).
+/// Colon-scoped task names, including quoted Mise monorepo IDs such as
+/// `("//assets/models:item")`. Paths and ordinary Nu type expressions are distinct.
 pub fn is_task_type_name(token: &str) -> bool {
-    let trimmed = token.trim();
-    !trimmed.is_empty()
-        && trimmed.contains(':')
-        && !trimmed.contains('<')
-        && !trimmed.contains('>')
-        && trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_'))
+    let part = |word: &str| {
+        !word.is_empty()
+            && word
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    };
+    let Some((scope, name)) = token.trim().split_once(':') else {
+        return false;
+    };
+    let scope_ok = match scope.strip_prefix("//") {
+        Some(path) => path.is_empty() || path.split('/').all(part),
+        None => part(scope),
+    };
+    scope_ok && name.split(':').all(part)
 }
 
 fn split_type_args(inner: &str) -> Vec<&str> {

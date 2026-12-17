@@ -172,52 +172,135 @@ pub fn interpret(script: &Path, args: &[String]) -> Result<i32, Diagnostic> {
     })
 }
 
-fn task_parse_call(tt: &TaskType, raw_var: &str) -> String {
+fn task_call(tt: &TaskType, export: &str, value: &str) -> String {
     let module = nusage_nu::word(&tt.module.to_string_lossy());
-    match &tt.kind_arg {
-        Some(kind) => {
-            let kind_word = nusage_nu::word(kind);
-            format!("(do {{ use {module} parse; parse {kind_word} {raw_var} }})")
-        }
-        None => format!("(do {{ use {module} parse; parse {raw_var} }})"),
+    let kind = tt
+        .kind_arg
+        .as_deref()
+        .map(nusage_nu::word)
+        .unwrap_or_default();
+    format!("(do {{ use {module} {export}; {export} {kind} {value} }})")
+}
+
+/// Explicit, live search. Suggestions may be a partial page. Only the exact
+/// resolver determines membership, including for IDs absent from that page.
+pub(crate) fn search(tt: &TaskType, prefix: &str) -> Result<(), String> {
+    let output = tt
+        .search
+        .as_ref()
+        .ok_or_else(|| format!("task type {} has no search export", tt.task))?;
+    let call = task_call(tt, "search", "$env.NUS_SEARCH_PREFIX");
+    let code = format!(
+        r#"
+let rows: {output} = {call}
+if ($rows | each {{|row| $row.id }} | uniq | length) != ($rows | length) {{
+    error make --unspanned {{msg: "search returned duplicate IDs"}}
+}}
+$rows | to nuon"#
+    );
+    let status = Process::new(crate::nu::real_nu())
+        .args(["-n", "-c", &code])
+        .env("NUS_SEARCH_PREFIX", prefix)
+        .status()
+        .map_err(|why| why.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("search failed for {} ({status})", tt.task))
     }
 }
 
-fn resolve_task_value_block(task_types: &[TaskType], raw_var: &str) -> String {
-    if task_types.len() == 1 {
-        return task_parse_call(&task_types[0], raw_var);
-    }
-    let branches: Vec<String> = task_types
+/// Collect each distinct ID once per provider in this invocation. All ordinary
+/// and clause fields share these results. Keep each statement on one line so
+/// the editor prelude retains the script's original source locations.
+pub(crate) fn task_resolutions(command: &Command) -> Vec<String> {
+    let mut statements = Vec::new();
+    let clause = command
+        .clause
+        .as_deref()
+        .map(|name| format!("clauses.{}", nusage_model::identifier(name).key));
+    let fields = command
+        .positionals
         .iter()
-        .map(|tt| {
-            let call = task_parse_call(tt, raw_var);
-            format!(
-                "(try {{ {{ok: true, val: {call}}} }} catch {{|__e| {{ok: false, err: $__e.msg}} }})"
+        .map(|p| ("args", p))
+        .chain(command.flags.iter().map(|p| ("flags", p)))
+        .filter(|(_, p)| !p.task_types.is_empty())
+        .map(|(section, p)| {
+            (
+                p,
+                format!("{section}.{}", p.key),
+                clause.as_deref().filter(|_| p.clause),
             )
         })
-        .collect();
-    format!(
-        "(do {{ let __res = [{}]; let __hits = ($__res | where ok); if ($__hits | length) == 1 {{ $__hits.0.val }} else if ($__hits | length) > 1 {{ error make --unspanned {{msg: $\"ambiguous value ({raw_var}) matched multiple task types\"}} }} else {{ error make --unspanned {{msg: ($__res | get err | str join '; ')}} }} }})",
-        branches.join(" ")
-    )
-}
-
-fn emit_task_resolution(code: &mut String, section: &str, param: &Param) {
-    if param.task_types.is_empty() {
-        return;
+        .collect::<Vec<_>>();
+    let mut providers = std::collections::BTreeMap::new();
+    for (param, path, rows) in &fields {
+        for tt in &param.task_types {
+            let (_, inputs) = providers
+                .entry(&tt.task)
+                .or_insert_with(|| (tt, Vec::new()));
+            inputs.push(match rows {
+                Some(rows) => {
+                    format!("($usage.{rows} | each {{|__row| $__row.{path} }} | flatten)")
+                }
+                None => format!("$usage.{path}"),
+            });
+        }
     }
-    let field = &param.key;
-    if param.is_list() {
-        let parsed = resolve_task_value_block(&param.task_types, "$__item");
-        code.push_str(&format!(
-            "let usage = ($usage | upsert {section}.{field} ($usage.{section}.{field} | each {{|__item| {parsed} }}))\n"
-        ));
-    } else {
-        let parsed = resolve_task_value_block(&param.task_types, "$__v");
-        code.push_str(&format!(
-            "let usage = ($usage | upsert {section}.{field} (let __v = $usage.{section}.{field}; if $__v != null {{ {parsed} }} else {{ null }}))\n"
+    let mut refs = std::collections::BTreeMap::new();
+    for (index, (task, (tt, inputs))) in providers.into_iter().enumerate() {
+        let call = task_call(tt, tt.lookup, "$__id");
+        // A provider can return early. Check the collected result at the caller,
+        // where Nu enforces nested record fields as well.
+        let output = &tt.output;
+        let require_id = if tt.lookup == "lookup" {
+            r#"if $__val.id != $__id { error make --unspanned {msg: "lookup returned a different ID"} }; "#
+        } else {
+            ""
+        };
+        let values = inputs.join(" ");
+        let name = format!("__nus_refs_{index}");
+        refs.insert(task, name.clone());
+        statements.push(format!(
+            "let {name} = ([{values}] | flatten | compact | uniq | reduce -f {{}} {{|__id, __cache| \
+                let __entry = (try {{ \
+                    let __val: {output} = {call}; {require_id}{{ok: true, val: $__val}} \
+                }} catch {{|__e| {{ok: false, err: $__e.msg}} }}); \
+                $__cache | insert $__id $__entry \
+            }})"
         ));
     }
+    for (param, path, rows) in fields {
+        let branches = param
+            .task_types
+            .iter()
+            .map(|tt| format!("(${} | get $__id)", refs[&tt.task]))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let resolve = format!(
+            "let __results = [{branches}]; \
+            let __hits = ($__results | where ok); \
+            if ($__hits | length) == 1 {{ $__hits.0.val }} \
+            else if ($__hits | length) > 1 {{ \
+                error make --unspanned {{msg: $\"ambiguous value ($__id) matched multiple task types\"}} \
+            }} else {{ error make --unspanned {{msg: ($__results | get err | str join '; ')}} }}"
+        );
+        let root = if rows.is_some() { "$__row" } else { "$usage" };
+        let expr = if param.is_list() {
+            format!("{root}.{path} | each {{|__id| {resolve} }}")
+        } else {
+            format!("let __id = {root}.{path}; if $__id != null {{ {resolve} }}")
+        };
+        let update = format!("{root} | upsert {path} ({expr})");
+        let value = match rows {
+            Some(rows) => {
+                format!("$usage | upsert {rows} ($usage.{rows} | each {{|__row| {update} }})")
+            }
+            None => update,
+        };
+        statements.push(format!("let usage = ({value})"));
+    }
+    statements
 }
 
 /// What the interpreter hands `nu` for the script at `script` with `record` as its `$usage`: the modules its calls get ([`crate::modules`]), the definitions of the scripts it calls, `source`d from a file named by its contents, then the record (with task-backed KDL types resolved in-process) and the script `run` with the input.
@@ -242,11 +325,9 @@ fn program(
     }
     code.push_str(&format!("let usage = {}\n", nusage_nu::nuon(record)));
     if let Some(cmd) = command {
-        for param in &cmd.positionals {
-            emit_task_resolution(&mut code, "args", param);
-        }
-        for param in &cmd.flags {
-            emit_task_resolution(&mut code, "flags", param);
+        for statement in task_resolutions(cmd) {
+            code.push_str(&statement);
+            code.push('\n');
         }
     }
     let mut stdin_var = "in";
@@ -569,61 +650,37 @@ pub(crate) fn usage_record(
     command: &nusage_model::Command,
     parsed: &ParseOutput,
 ) -> Result<Value, String> {
-    // A clause's instances are flattened: a repeated positional collects every instance's
-    // values, any other parameter takes the first instance's.
-    let clause = command.clause.as_deref().unwrap_or_default();
-    let instances = parsed.clauses.get(clause).into_iter().flatten();
-    let instance_flags = parsed.clause_flags.get(clause).into_iter().flatten();
-    let arg = |param: &Param| {
-        let found = if param.clause {
-            let mut found: Vec<&ParseValue> = instances
-                .clone()
-                .filter_map(|instance| {
-                    instance
-                        .iter()
-                        .find(|(arg, _)| arg.name == param.usage_name)
-                        .map(|(_, value)| value)
-                })
-                .collect();
-            if param.kind == ParamKind::Rest {
-                let items: Vec<String> = found
-                    .iter()
-                    .flat_map(|value| match value {
-                        ParseValue::MultiString(items) => items.clone(),
-                        ParseValue::String(item) => vec![item.clone()],
-                        _ => Vec::new(),
-                    })
-                    .collect();
-                return positional_value(param, Some(&ParseValue::MultiString(items)));
-            }
-            found.drain(..).next()
-        } else {
-            parsed
-                .args
-                .iter()
-                .find(|(arg, _)| arg.name == param.usage_name)
-                .map(|(_, value)| value)
-        };
-        positional_value(param, found)
-    };
-    let flag = |param: &Param| {
-        let found = if param.clause {
-            instance_flags.clone().find_map(|instance| {
-                instance
-                    .iter()
-                    .find(|(flag, _)| flag.name == param.usage_name)
-                    .map(|(_, value)| value)
-            })
-        } else {
-            parsed
-                .flags
-                .iter()
-                .find(|(flag, _)| flag.name == param.usage_name)
-                .map(|(_, value)| value)
-        };
-        flag_value(param, found)
-    };
-    let mut record = crate::binding::Usage::bind(command, arg, flag)?;
+    use crate::binding::Usage;
+    let mut record = Usage::bind(
+        command,
+        |p| {
+            let v = parsed.args.iter().find(|(a, _)| a.name == p.usage_name);
+            positional_value(p, v.map(|(_, v)| v))
+        },
+        |p| {
+            let v = parsed.flags.iter().find(|(f, _)| f.name == p.usage_name);
+            flag_value(p, v.map(|(_, v)| v))
+        },
+    )?;
+    if let Some(name) = &command.clause {
+        let key = nusage_model::identifier(name).key;
+        let mut rows = Vec::new();
+        for (i, args) in parsed.clauses.get(name).into_iter().flatten().enumerate() {
+            let flags = parsed.clause_flags.get(name).and_then(|v| v.get(i));
+            let row = Usage::row(command, |section, p| {
+                let found = if section == "args" {
+                    let v = args.iter().find(|(a, _)| a.name == p.usage_name);
+                    positional_value(p, v.map(|(_, v)| v))
+                } else {
+                    let v = flags.and_then(|m| m.iter().find(|(f, _)| f.name == p.usage_name));
+                    flag_value(p, v.map(|(_, v)| v))
+                };
+                found.map_err(|why| format!("$usage.clauses.{key}.{i}.{section}.{}: {why}", p.key))
+            })?;
+            rows.push(row);
+        }
+        record.clause = Some((key, Value::list(rows, Span::unknown())));
+    }
     // Whatever else the call bound on the way to the command, as usage reports it: an
     // ancestor's own flag before a default subcommand's word, a sigil argument. A declared
     // parameter is typed and defaulted above; these are as bound.

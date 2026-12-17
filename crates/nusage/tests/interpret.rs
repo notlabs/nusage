@@ -1334,6 +1334,62 @@ $usage | to nuon
 }
 
 #[test]
+fn dispatch_checks_clause_rows_through_indices_projections_and_aliases() {
+    let dir = scripts(&[]);
+    let script = dir.join("items.nu");
+    let declarations = r#"#!/usr/bin/env nus
+#USAGE subcommand_required #true
+#USAGE cmd "tag" {
+#USAGE     flag "--dry-run"
+#USAGE     clause "lo-ras" {
+#USAGE         arg "<lora>"
+#USAGE         flag (float)"--strength <strength>" default="1.0"
+#USAGE     }
+#USAGE }
+"#;
+    let good = r#"export def tag [u] {
+    let rows = $u.clauses.lo_ras
+    let item = $rows.1
+    let flags = $item.flags
+    [$u.flags.dry_run $u.clauses.lo_ras.0.args.lora $rows.flags.strength $flags.strength]
+}"#;
+    std::fs::write(&script, format!("{declarations}{good}\n")).unwrap();
+    nusage::check_script(&script, &[]).unwrap();
+    for (body, path) in [
+        ("$u.args.lora", "args.lora"),
+        ("$u.flags.strength", "flags.strength"),
+        (
+            "$u.clauses.lo_ras.2.args.typo",
+            "clauses.lo_ras.2.args.typo",
+        ),
+        (
+            "let item = $u.clauses.lo_ras.0; $item.flags.bad",
+            "clauses.lo_ras.0.flags.bad",
+        ),
+        (
+            "$u.clauses.lo_ras.flags.other",
+            "clauses.lo_ras.flags.other",
+        ),
+    ] {
+        let source = format!("{declarations}export def tag [u] {{ {body} }}\n");
+        std::fs::write(&script, &source).unwrap();
+        let err = nusage::check_script(&script, &[]).unwrap_err();
+        assert!(
+            err.message
+                .contains(&format!("undeclared field `$usage.{path}`")),
+            "{err}"
+        );
+        // The CLI aggregates findings. The editor prelude retains the individual span.
+        let diagnostic = nusage::prelude(&script).unwrap_err();
+        assert_eq!(
+            &source[diagnostic.span.unwrap()],
+            path.rsplit('.').next().unwrap()
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn dispatch_checks_every_handler_before_execution() {
     let dir = scripts(&[("show.nu", "export def main [usage] { $usage.args.id }\n")]);
     let good = "export def show [usage] { 'ran' | save mark.txt }\n";
@@ -1595,13 +1651,23 @@ fn capture_analysis_resolves_files_relative_to_the_caller() {
 }
 
 fn generated_module(dir: &Path, vars: &[(&str, String)], code: &str) -> Output {
+    // Resolve the project's pinned Nu before entering fixtures that deliberately
+    // hide the user's Mise config. A shim there has no selected Nu version.
+    static NU: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let out = Command::new("nu")
+            .args(["-n", "-c", "$nu.current-exe"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        stdout(&out)
+    });
     let exe = Path::new(env!("CARGO_BIN_EXE_nus")).parent().unwrap();
     let path = std::env::join_paths(
         std::iter::once(exe.to_owned())
             .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
     )
     .unwrap();
-    Command::new("nu")
+    Command::new(NU.as_str())
         .current_dir(dir)
         .env_remove("NUS_MISE")
         .env_remove("NUS_MISE_VARS")
@@ -1912,6 +1978,308 @@ fn mise_binding_follows_the_dispatched_project_and_native_cache() {
         run(&child, "//agent/agy:status", "work", "007", "passed")["channel"],
         "revised"
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn task_lookup_and_search_are_separate_and_offline_checks_do_not_execute_either() {
+    if ["nu", "mise"]
+        .iter()
+        .any(|tool| Command::new(tool).arg("--version").output().is_err())
+    {
+        assert!(std::env::var("CI").as_deref() != Ok("true"));
+        return;
+    }
+    let dir = scripts(&[
+        ("mise.toml", "[tasks.\"demo:item\"]\nfile=\"items.nu\"\n"),
+        (
+            "items.nu",
+            r#"#!/usr/bin/env nus
+export def lookup [id: string]: nothing -> record<id: string, title: string, attrs: record<rank: int>> {
+  $id | save --raw --append lookup-marker
+  if $id == 'bad' { error make {msg: 'unknown item'} }
+  if $id == 'wrong' { return {id: 'changed', title: 'stale', attrs: {rank: 1}} }
+  if $id == 'malformed' { return ({id: $id, title: 'valid', attrs: {rank:'old'}} | to nuon | from nuon) }
+  {id: $id, title: 'valid', attrs: {rank: 1}}
+}
+export def search [prefix: string]: nothing -> list<record<id: string, title: string>> {
+  $prefix | save --raw --append search-marker
+  if $prefix == 'invalid' { return ([{id: 'one', title: 'ok'} {id: 'two', title: 2}] | to nuon | from nuon) }
+  [{id: 'page', title: $prefix}]
+}
+"#,
+        ),
+        (
+            "select.nu",
+            r#"#!/usr/bin/env nus
+#USAGE arg (demo:item)"[item]..."
+#USAGE flag (demo:item)"--also <item>"
+def main [usage] {
+  "ran" | save --raw --append handler-marker
+  $usage | to json -r
+}
+"#,
+        ),
+    ]);
+    let env = mise_isolated_env(&dir);
+    let ctx =
+        serde_json::json!({"task_types":{"demo:item":{"module":dir.join("items.nu")}}}).to_string();
+    let invoke = |cmd: &str, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_nus"))
+            .current_dir(&dir)
+            .envs(env.iter().map(|(k, v)| (*k, v)))
+            .args([cmd, "--context-json", &ctx])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let report = |args: &[&str]| {
+        let out = invoke("explain", args);
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let valid = report(&["select.nu"]);
+    assert_eq!(valid["valid"], true, "{valid}");
+    let pending = report(&["select.nu", "--", "a", "a", "b"]);
+    assert!(
+        pending["valid"].is_null() && pending["usage"].is_null(),
+        "{pending}"
+    );
+    assert!(
+        pending["pending"].to_string().contains("$usage.args.item"),
+        "{pending}"
+    );
+    for cmd in ["check", "model", "prelude"] {
+        let out = invoke(cmd, &["select.nu"]);
+        assert!(out.status.success(), "{cmd}: {out:?}");
+    }
+    let plan = invoke("plan", &["--strict", "select.nu", "--", "a"]);
+    assert_eq!(plan.status.code(), Some(1), "{plan:?}");
+    assert!(
+        stdout(&plan).contains("requires a live provider"),
+        "{plan:?}"
+    );
+    let replay = invoke(
+        "plan",
+        &[
+            "--strict",
+            "--args-json",
+            r#"{"args":{"item":[{"id":"a","title":"saved","attrs":{"rank":1}}]}}"#,
+            "select.nu",
+        ],
+    );
+    assert_eq!(replay.status.code(), Some(1), "{replay:?}");
+    assert!(
+        stdout(&replay).contains("requires a live provider"),
+        "{replay:?}"
+    );
+    for file in ["lookup-marker", "search-marker", "handler-marker"] {
+        assert!(!dir.join(file).exists(), "{file}");
+    }
+
+    let suggestions = invoke("search", &["demo:item", "two words"]);
+    assert!(suggestions.status.success(), "{suggestions:?}");
+    assert!(stdout(&suggestions).contains("page"), "{suggestions:?}");
+    assert!(!dir.join("lookup-marker").exists());
+    let selected = nus_with(
+        &dir,
+        "select.nu",
+        &["a", "a", "b", "--also", "b"],
+        None,
+        &env,
+    )
+    .unwrap();
+    assert!(selected.status.success(), "{selected:?}");
+    let values: serde_json::Value = serde_json::from_slice(&selected.stdout).unwrap();
+    let ids = values["args"]["item"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["a", "a", "b"]);
+    assert_eq!(values["flags"]["also"]["id"], "b");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("lookup-marker")).unwrap(),
+        "ab"
+    );
+    for id in ["bad", "wrong", "malformed"] {
+        let refused = nus_with(&dir, "select.nu", &[id], None, &env).unwrap();
+        assert!(!refused.status.success(), "{refused:?}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.join("handler-marker")).unwrap(),
+        "ran"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("search-marker")).unwrap(),
+        "two words"
+    );
+    let invalid = invoke("search", &["demo:item", "invalid"]);
+    assert!(!invalid.status.success(), "{invalid:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn provider_metadata_cannot_substitute_for_a_callable_export() {
+    let dir = scripts(&[(
+        "typed.nu",
+        "#!/usr/bin/env nus\n#USAGE arg (demo:item)\"<item>\"\n$usage\n",
+    )]);
+    let module = dir.join("items.nu");
+    let test = |src: &str, output: &str| {
+        std::fs::write(&module, src).unwrap();
+        let ctx =
+            serde_json::json!({"task_types":{"demo:item":{"module":module,"return_type":output}}})
+                .to_string();
+        let check = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .current_dir(&dir)
+            .args(["check", "--context-json", &ctx, "typed.nu"])
+            .output()
+            .unwrap();
+        assert!(!check.status.success(), "{src}: {check:?}");
+        assert!(
+            String::from_utf8_lossy(&check.stderr).contains("demo:item"),
+            "{check:?}"
+        );
+    };
+    for bad in [
+        "def parse [id: string]: nothing -> string { $id }",
+        "export def parse [id: int]: nothing -> string { 'a' }",
+        "export def parse [id: string] { $id }",
+        "export def parse [id: string]: nothing -> int { 1 }",
+        "export def lookup [id: string]: nothing -> string { $id }",
+        "export def parse [id: string]: nothing -> string { $id }\nexport def search [q: string]: nothing -> list<string> { [$q] }",
+    ] {
+        test(bad, "string");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn task_lookup_shares_results_across_clause_rows_flags_and_generated_calls() {
+    if ["nu", "mise"]
+        .iter()
+        .any(|tool| Command::new(tool).arg("--version").output().is_err())
+    {
+        assert!(std::env::var("CI").as_deref() != Ok("true"));
+        return;
+    }
+    let dir = scripts(&[
+        ("mise.toml", "[tasks.\"demo:item\"]\nfile=\"items.nu\"\n"),
+        (
+            "items.nu",
+            r#"#!/usr/bin/env nus
+export def lookup [id: string]: nothing -> record<id: string, title: string> {
+  $id | save --raw --append lookup-marker
+  if $id == 'bad' { error make {msg: 'unknown item'} }
+  {id: $id, title: $"item ($id)"}
+}
+"#,
+        ),
+        (
+            "select.nu",
+            r#"#!/usr/bin/env nus
+#USAGE flag (demo:item)"--also <item>"
+#USAGE clause "lo-ras" {
+#USAGE     arg (demo:item)"<lora>"
+#USAGE     flag (float)"--strength <strength>" default="1.0"
+#USAGE }
+"ran" | save --raw --append handler-marker
+$usage | to json -r
+"#,
+        ),
+        (
+            "caller.nu",
+            r#"#!/usr/bin/env nus
+./select.nu [{args: {lora: a}} {args: {lora: a}, flags: {strength: 0.6}} {args: {lora: b}, flags: {strength: 0.8}}] --also a
+"#,
+        ),
+    ]);
+    let vars = mise_isolated_env(&dir);
+    let ctx =
+        serde_json::json!({"task_types":{"demo:item":{"module":dir.join("items.nu")}}}).to_string();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_nus"))
+            .current_dir(&dir)
+            .envs(vars.iter().map(|(k, v)| (*k, v)))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let report = run(&[
+        "explain",
+        "--context-json",
+        &ctx,
+        "select.nu",
+        "--",
+        "a",
+        "a",
+        "b",
+    ]);
+    assert!(report.status.success(), "{report:?}");
+    let pending: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+    assert!(
+        pending["valid"].is_null() && pending["usage"].is_null(),
+        "{pending}"
+    );
+    assert!(
+        pending["pending"]
+            .to_string()
+            .contains("clauses.lo_ras.2.args.lora"),
+        "{pending}"
+    );
+    let prelude = run(&["prelude", "--context-json", &ctx, "caller.nu"]);
+    assert!(prelude.status.success(), "{prelude:?}");
+    assert_eq!(stdout(&prelude).lines().count(), 1, "{prelude:?}");
+    let generation = run(&["generate", "select.nu", "--out", "example.nu"]);
+    assert!(generation.status.success(), "{generation:?}");
+    let lookups = dir.join("lookup-marker");
+    let effects = dir.join("handler-marker");
+    assert!(!lookups.exists() && !effects.exists());
+    let live = run(&[
+        "select.nu",
+        "--also",
+        "a",
+        "a",
+        "--strength",
+        "0.6",
+        "a",
+        "--strength",
+        "0.8",
+        "b",
+    ]);
+    assert!(live.status.success(), "{live:?}");
+    let record: serde_json::Value = serde_json::from_slice(&live.stdout).unwrap();
+    assert_eq!(record["flags"]["also"]["id"], "a", "{record}");
+    let rows = record["clauses"]["lo_ras"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for (row, (id, weight)) in rows.iter().zip([("a", 1.0), ("a", 0.6), ("b", 0.8)]) {
+        assert_eq!(row["args"]["lora"]["id"], id);
+        assert_eq!(row["args"]["lora"]["title"], format!("item {id}"));
+        assert_eq!(row["flags"]["strength"], weight);
+    }
+    let generated =
+        |input: &str| generated_module(&dir, &vars, &format!("use example.nu; example {input}"));
+    let shim = generated(
+        "[{args: {lora: a}} {args: {lora: a}, flags: {strength: 0.6}} {args: {lora: b}, flags: {strength: 0.8}}] --also a",
+    );
+    for output in [shim, run(&["caller.nu"])] {
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+            record
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&lookups).unwrap(), "ababab");
+    let malformed = generated("[{args: {lora: a}} {args: {lora: {id: b, title: forged}}}]");
+    assert!(!malformed.status.success(), "{malformed:?}");
+    assert_eq!(std::fs::read_to_string(&lookups).unwrap(), "ababab");
+    let missing = generated("[{args: {lora: a}} {args: {lora: bad}}]");
+    assert!(!missing.status.success(), "{missing:?}");
+    assert_eq!(std::fs::read_to_string(&effects).unwrap(), "ranranran");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

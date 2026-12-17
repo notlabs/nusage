@@ -10,7 +10,7 @@ The command is `nus`, and so is the shebang, `#!/usr/bin/env nus`. Early develop
 
 `nus script.nu` runs a script in the `nu` on PATH, with `$usage` bound from its arguments.
 A script that calls another, `./other.nu ...`, calls a typed Nushell command defined for it, so the other script runs in the same Nushell and returns its value.
-Direct execution, generated Nu commands and calls between scripts bind the same `{cmd, args, flags}` record.
+Direct execution, generated Nu commands and calls between scripts bind the same record with `cmd`, `args`, `flags` and, when declared, `clauses`.
 For example, `--env` on the CLI and `--env_` in Nu both bind `$usage.flags.env`.
 An argument and a flag named `id` bind `$usage.args.id` and `$usage.flags.id` independently.
 Calling an exported implementation directly in Nu leaves the caller responsible for the record.
@@ -20,8 +20,26 @@ Generated commands check required parameters, static choices, list bounds and gr
 Explicit values take precedence over environment values, then declared defaults.
 A default can satisfy a required group, while only supplied values (including environment values) count toward exclusivity.
 Nu represents a repeated flag as a list and a counted flag as an integer.
-For switches Nu treats `--flag=false` like omission.
-Use the declared negation to turn off a default.
+For a presence-only switch, Usage 7.6 treats `--flag=false` as present. Native Nu treats it like omission.
+Omit a switch to leave it unset. Use its declared negation to turn off a default, or pass an explicit boolean when the declaration has `bool_value=#true`.
+
+### Repeated clauses
+
+```nu
+#USAGE clause "loras" {
+#USAGE     arg "<lora>"
+#USAGE     flag (float)"--strength <strength>" default="1.0"
+#USAGE }
+$usage.clauses.loras | each {|row| [$row.args.lora $row.flags.strength] }
+```
+
+In this implicit clause, scoped flags precede the item they modify.
+The words `a --strength 0.6 a --strength 0.8 b` produce `[[a 1.0] [a 0.6] [b 0.8]]`.
+Generated Nu commands take one list of rows, for example `[{args: {lora: a}} {args: {lora: a}, flags: {strength: 0.6}}]`.
+Move callers of the old flat clause fields to these rows. A flat record cannot recover the pairings.
+An `unknown` row origin in `nus explain` means Usage supplied no evidence for that value's source.
+
+### Validation and replay
 
 Use the CLI for rules that need the original invocation.
 Generation reports unsupported conditional relationships, per-occurrence bounds on nested lists, `validate` expressions and strict shell-backed `choices run=`.
@@ -93,7 +111,26 @@ Pass `--context-json` with `templates`, `task_types` or `mount_outputs` to suppl
 For example, `nus parse --context-json '{"mount_outputs":{"list-tasks":"cmd build"}}' tool.nu -- build` supplies the output of `mount run="list-tasks"`.
 Usage keys each output by the exact `run` string and requires all nested outputs inside a supplied spec.
 Live execution lets Usage resolve mounts along the selected path with its prefix flags.
-Whole-tree generation and `nus spec` can run providers, and planning a Mise task by name can query Mise.
+Whole-tree generation and `nus spec` can run providers.
+
+A typed reference such as `#USAGE arg (assets:item)"<item>"` uses a trusted Nu module supplied by the task or context.
+Export `lookup [id: string]: nothing -> record<id: string, title: string>` to resolve an ID or raise an error.
+Live calls share the result for each distinct ID within a provider while retaining duplicate occurrences.
+Existing `parse` converters still work.
+An optional `search [prefix: string]: nothing -> list<record<id: string, title: string>>` supplies suggestions via `nus search assets:item prefix | from nuon`.
+Searching can return a partial page. Only lookup establishes membership.
+
+### Mise tasks
+
+`nus model`, `nus explain` and `nus plan` accept public task names and aliases.
+They query Mise for live task metadata. Pass `--context task.json` with saved `mise tasks info -J` output for offline inspection.
+Supply `task_types` and `mount_outputs` in an explicit context alongside `task` when needed.
+A dependencies-only task can bind successfully while its execution graph remains outside static analysis.
+
+In a `nus` script or a shell with `nus activate nu`, a single `mise run` can return structured data directly.
+For a catalog declaring a selectable YAML output, use `mise run catalog | where kind == setting`.
+The wrapper respects explicit formats, asks Usage to check any added selector and lets Mise run the graph once.
+Untyped tasks and multi-task invocations pass through. Use `^mise run` for raw output.
 
 ### Subcommands
 

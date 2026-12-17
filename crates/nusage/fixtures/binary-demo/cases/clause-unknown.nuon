@@ -1,0 +1,5 @@
+{
+    cmd: [tag],
+    invoke: "demo tag [{args: {item: a}}, {args: {item: b}, flags: {labal: x}}]",
+    error: "unknown clause field in flags",
+}

@@ -32,13 +32,19 @@ pub struct Header {
 impl Header {
     /// Iterate the command's own nodes followed by nodes expanded from `include` and `#MISE extends`.
     pub fn all_nodes(&self) -> impl Iterator<Item = &HeaderNode> {
-        self.nodes.iter().chain(self.extra_nodes.iter())
+        self.nodes
+            .iter()
+            .chain(&self.extra_nodes)
+            .flat_map(|node| std::iter::once(node).chain(&node.members))
     }
 }
 
 /// One node of a declaration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeaderNode {
+    /// Members of a clause retain their own source locations and annotations.
+    /// Keeping them here leaves the original clause intact for KDL emission.
+    pub members: Vec<HeaderNode>,
     /// The node's name: `arg`, `flag`, `output`, `about`, ...
     pub name: String,
     /// The node as written, surrounding whitespace trimmed.
@@ -298,6 +304,17 @@ pub(crate) fn header_node(
     let start = span.offset();
     let end = start + span.len();
     HeaderNode {
+        members: if node.name().value() == "clause" {
+            let locate: &dyn Fn(usize) -> usize = &line_of;
+            node.children()
+                .into_iter()
+                .flat_map(|d| d.nodes())
+                .filter(|child| matches!(child.name().value(), "arg" | "flag"))
+                .map(|child| header_node(child, source, locate))
+                .collect()
+        } else {
+            Vec::new()
+        },
         name: node.name().value().to_string(),
         text: source[start..end].trim().to_string(),
         first: string_arg(node, 0),

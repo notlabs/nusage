@@ -9,6 +9,7 @@ const PROJECT: &str = r##"
 alias = "items"
 usage = '''
 flag "--format <format>" default="text"
+flag "--force"
 output "text" default=#true
 output "yaml" media_type="application/yaml"
 select "--format"
@@ -88,7 +89,6 @@ fn caller(dir: &Path) -> Command {
     .unwrap();
     let mut command = Command::new(exe);
     command
-        .arg("caller.nu")
         .current_dir(dir)
         .env("PATH", path)
         .env("XDG_CACHE_HOME", dir.join("cache"))
@@ -126,7 +126,25 @@ fn mise_owns_execution_and_only_declared_results_are_decoded() {
     }
     let dir = std::env::temp_dir().join(format!("nusage-mise-results-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
+    // The active alias has the same output declaration in inspection and execution.
+    // Usage treats a presence-only switch as present even when spelled =false.
+    let model = caller(&dir).args(["model", "items"]).output().unwrap();
+    assert!(model.status.success(), "{model:?}");
+    let model = nuon::from_nuon(&String::from_utf8_lossy(&model.stdout), None).unwrap();
+    let model = nusage_plugin::value::to_json(&model).unwrap();
+    assert_eq!(model["commands"][0]["usage"]["select"], "--format");
+    assert_eq!(model["commands"][0]["structured"]["name"], "yaml");
+    let explained = caller(&dir)
+        .args(["explain", "items", "--", "--force=false"])
+        .output()
+        .unwrap();
+    assert!(explained.status.success(), "{explained:?}");
+    let explained: serde_json::Value = serde_json::from_slice(&explained.stdout).unwrap();
+    assert_eq!(explained["usage"]["flags"]["force"], true, "{explained}");
+    assert_eq!(explained["usage"]["flags"]["format"], "text");
+    assert!(!dir.join("executions").exists());
     let mut command = caller(&dir);
+    command.arg("caller.nu");
     let mut run = |body: &str| {
         fs::write(
             dir.join("caller.nu"),
@@ -149,6 +167,10 @@ fn mise_owns_execution_and_only_declared_results_are_decoded() {
             "[7,7]",
         ),
         ("mise run items | get id | to json -r", "[7,8,7]"),
+        (
+            "mise run items --force=false | get id | to json -r",
+            "[7,8,7]",
+        ),
         (
             r#"mise run catalog --format="yaml" | get id | to json -r"#,
             "[7,8,7]",

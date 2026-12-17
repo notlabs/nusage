@@ -23,12 +23,13 @@ mod mise_output;
 mod modules;
 mod nu;
 mod plan;
-mod task;
 mod prelude;
 mod protocol;
 mod route;
 mod shim;
 mod switch_overlay;
+mod task;
+mod task_surface;
 mod validate;
 
 use std::path::{Path, PathBuf};

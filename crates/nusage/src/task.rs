@@ -3,7 +3,7 @@
 use nusage_nu::plan::{MiseContext, MiseContextKind, MiseTaskContext, MiseTool};
 use nusage_spec::Diagnostic;
 use std::path::{Path, PathBuf};
-use usage::parse::{ParseOutput, ParseValue};
+use usage::parse::ParseOutput;
 use usage::{
     Spec, SpecArg, SpecChoices, SpecClause, SpecCommand, SpecDefaultIf, SpecDoubleDashChoices,
     SpecFlag, SpecGroup, SpecOutput, SpecRequiredIfEq, SpecRequiresIf, UnknownFlags,
@@ -127,6 +127,24 @@ pub(crate) fn backing(task: &MiseTaskContext, base: &Path) -> Option<PathBuf> {
     Some(std::path::absolute(&joined).unwrap_or(joined))
 }
 
+/// A task snapshot can supply an inherited template without asking Mise again.
+/// Explicit KDL preserves annotations that are absent from task metadata.
+pub(crate) fn supply_template(
+    facts: &mut nusage_spec::SpecContext,
+    task: &MiseTaskContext,
+    script: &Path,
+    source: &str,
+) {
+    if let Some((name, _)) = nusage_spec::script_mise_extends(source)
+        && !facts.templates.contains_key(&name)
+        && let Some(spec) = &task.usage_spec
+        && let Ok(template) =
+            crate::mise_host::template_from_usage_spec_json(script, source, spec, &task.name, None)
+    {
+        facts.templates.insert(name, template);
+    }
+}
+
 use serde_json::Value as JVal;
 pub(crate) struct TaskUsage {
     pub spec: Spec,
@@ -160,132 +178,37 @@ impl TaskUsage {
             .without_running_commands()
             .with_mount_outputs(mounts.clone().into_iter().collect())
     }
-    pub fn bound(&self, parsed: &ParseOutput) -> serde_json::Map<String, JVal> {
-        parse_output_to_usage_map(&self.spec, parsed, &self.argv[0])
-    }
-}
-fn parse_output_to_usage_map(
-    spec: &Spec,
-    parsed: &ParseOutput,
-    bin: &str,
-) -> serde_json::Map<String, JVal> {
-    let mut cmd_words: &[String] = &parsed.cmd.full_cmd;
-    if cmd_words.first().is_some_and(|w| w == bin) {
-        cmd_words = &cmd_words[1..];
-    }
-
-    let mut args_map = serde_json::Map::new();
-    for spec_arg in &parsed.cmd.args {
-        let key = nusage_model::identifier(&spec_arg.name).key;
-        let found = parsed
-            .args
-            .iter()
-            .find(|(a, _)| a.name == spec_arg.name)
-            .map(|(_, v)| v);
-        let val = match (spec_arg.var, found) {
-            (true, None) => JVal::Array(Vec::new()),
-            (true, Some(ParseValue::MultiString(items))) => {
-                JVal::Array(items.iter().cloned().map(JVal::String).collect())
-            }
-            (true, Some(ParseValue::String(s))) => JVal::Array(vec![JVal::String(s.clone())]),
-            (false, None) => JVal::Null,
-            (false, Some(ParseValue::String(s))) => JVal::String(s.clone()),
-            (false, Some(ParseValue::MultiString(items))) => items
-                .first()
-                .cloned()
-                .map(JVal::String)
-                .unwrap_or(JVal::Null),
-            (_, Some(other)) => parse_value_to_jval(other),
-        };
-        args_map.insert(key, val);
-    }
-    for (arg, val) in &parsed.args {
-        let key = nusage_model::identifier(&arg.name).key;
-        args_map
-            .entry(key)
-            .or_insert_with(|| parse_value_to_jval(val));
+    /// Fileless tasks share the script binding projection. The selected path is
+    /// canonical even when Mise supplied an alias or Usage applied a default.
+    pub fn command(
+        &self,
+        facts: &nusage_spec::SpecContext,
+        path: &nusage_model::CommandPath,
+    ) -> Result<nusage_model::Command, Diagnostic> {
+        self.model(facts, None)?
+            .commands
+            .into_iter()
+            .find(|cmd| {
+                &cmd.path == path && !matches!(cmd.execution, nusage_model::Execution::Group)
+            })
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    Path::new(&self.argv[0]),
+                    format!("expected an invocable task command at `{path}`"),
+                )
+            })
     }
 
-    let mut flags_map = serde_json::Map::new();
-    // Collect flags visible on the selected command (plus root globals if subcommand was selected).
-    for spec_flag in spec
-        .cmd
-        .flags
-        .iter()
-        .filter(|f| f.global)
-        .chain(&parsed.cmd.flags)
-    {
-        let key = nusage_model::identifier(&spec_flag.name).key;
-        let found = parsed
-            .flags
-            .iter()
-            .find(|(f, _)| f.name == spec_flag.name)
-            .map(|(_, v)| v);
-        let val = if spec_flag.count {
-            match found {
-                Some(ParseValue::MultiBool(each)) => JVal::from(each.len() as i64),
-                Some(ParseValue::Bool(on)) => JVal::from(i64::from(*on)),
-                _ => JVal::from(0),
-            }
-        } else if spec_flag.arg.is_none() {
-            match found {
-                Some(ParseValue::Bool(on)) => JVal::Bool(*on),
-                Some(ParseValue::MultiBool(each)) => JVal::Bool(each.iter().any(|b| *b)),
-                _ => JVal::Bool(false),
-            }
-        } else if spec_flag.var {
-            match found {
-                Some(ParseValue::MultiString(items)) => {
-                    JVal::Array(items.iter().cloned().map(JVal::String).collect())
-                }
-                Some(ParseValue::String(s)) => JVal::Array(vec![JVal::String(s.clone())]),
-                _ => JVal::Array(Vec::new()),
-            }
-        } else {
-            match found {
-                Some(ParseValue::String(s)) => JVal::String(s.clone()),
-                Some(ParseValue::MultiString(items)) => items
-                    .first()
-                    .cloned()
-                    .map(JVal::String)
-                    .unwrap_or(JVal::Null),
-                Some(other) => parse_value_to_jval(other),
-                None => JVal::Null,
-            }
-        };
-        flags_map.insert(key, val);
-    }
-    for (flag, val) in &parsed.flags {
-        let key = nusage_model::identifier(&flag.name).key;
-        flags_map
-            .entry(key)
-            .or_insert_with(|| parse_value_to_jval(val));
-    }
-
-    let mut bound = serde_json::Map::new();
-    bound.insert(
-        "cmd".into(),
-        JVal::Array(cmd_words.iter().cloned().map(JVal::String).collect()),
-    );
-    bound.insert("args".into(), JVal::Object(args_map));
-    bound.insert("flags".into(), JVal::Object(flags_map));
-    if let Some(ext) = &parsed.external {
-        bound.insert(
-            "external".into(),
-            JVal::Array(ext.iter().cloned().map(JVal::String).collect()),
-        );
-    }
-    bound
-}
-
-fn parse_value_to_jval(v: &ParseValue) -> JVal {
-    match v {
-        ParseValue::String(s) => JVal::String(s.clone()),
-        ParseValue::MultiString(items) => {
-            JVal::Array(items.iter().cloned().map(JVal::String).collect())
-        }
-        ParseValue::Bool(b) => JVal::Bool(*b),
-        ParseValue::MultiBool(bs) => JVal::from(bs.iter().filter(|b| **b).count() as i64),
+    pub fn bound(
+        &self,
+        parsed: &ParseOutput,
+        facts: &nusage_spec::SpecContext,
+    ) -> Result<serde_json::Map<String, JVal>, Diagnostic> {
+        let target = Path::new(&self.argv[0]);
+        let command = self.command(facts, &crate::route::command_path(parsed))?;
+        let record = crate::interpret::usage_record(&command, parsed)
+            .map_err(|why| Diagnostic::new(target, why))?;
+        crate::binding::usage_json(target, &record)
     }
 }
 
@@ -439,6 +362,21 @@ fn command_from_usage_json(val: &JVal, fallback_name: &str) -> Result<SpecComman
         bool_field(obj, "subcommand_precedence_over_arg").unwrap_or(false);
     cmd.allow_missing_positional = bool_field(obj, "allow_missing_positional").unwrap_or(false);
     cmd.restart_token = str_field(obj, "restart_token");
+    if let Some(mounts) = obj.get("mounts").filter(|v| !v.is_null()) {
+        for value in mounts
+            .as_array()
+            .ok_or("expected an array of Usage mounts")?
+        {
+            let fields = value.as_object().ok_or("expected a Usage mount object")?;
+            let run = str_field(fields, "run")
+                .filter(|s| !s.is_empty())
+                .ok_or("missing Usage mount run")?;
+            let mut mount = usage::SpecMount::new(run);
+            mount.synopsis = str_field(fields, "synopsis");
+            mount.overrides_default = bool_field(fields, "overrides_default").unwrap_or(false);
+            cmd.mounts.push(mount);
+        }
+    }
     if let Some(arr) = obj.get("args").and_then(|v| v.as_array()) {
         for a in arr {
             cmd.args.push(arg_from_usage_json(a)?);
