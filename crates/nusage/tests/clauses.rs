@@ -118,6 +118,66 @@ fn duplicates_and_scoped_defaults_have_one_binding() {
 }
 
 #[test]
+fn generated_and_nested_calls_validate_the_whole_list_before_effects() {
+    if Command::new("nu").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = project("native", SPEC);
+    let generated = nus(&dir, &["generate", "pack.nu", "--out", "example.nu"]);
+    assert!(generated.status.success(), "{generated:?}");
+    let path = std::env::join_paths(
+        std::iter::once(
+            Path::new(env!("CARGO_BIN_EXE_nus"))
+                .parent()
+                .unwrap()
+                .to_owned(),
+        )
+        .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let calls = |input: &str| {
+        fs::write(
+            dir.join("caller.nu"),
+            format!("#!/usr/bin/env nus\n./pack.nu {input}\n"),
+        )
+        .unwrap();
+        [
+            nus(&dir, &["caller.nu"]),
+            Command::new("nu")
+                .current_dir(&dir)
+                .env("PATH", &path)
+                .args(["-n", "-c", &format!("use example.nu; example {input}")])
+                .output()
+                .unwrap(),
+        ]
+    };
+    for output in calls(
+        "[{args: {lora: a}} {args: {lora: a}, flags: {strength: 0.6}} {args: {lora: b}, flags: {strength: 0.8}}]",
+    ) {
+        assert_eq!(json(output), rows());
+    }
+    let effects = dir.join("effects");
+    assert_eq!(fs::read_to_string(&effects).unwrap(), "xx");
+    fs::remove_file(&effects).unwrap();
+    for bad in [
+        "null",
+        "{args: {lora: c}}",
+        "{args: {lora: b}, flags: {strength: bad}}",
+        "{args: {lora: b}, flags: {strength: null}}",
+        "{args: {lora: b}, flags: {typo: 0.2}}",
+        "{args: {lora: b}, extra: true}",
+        "{args: {}}",
+        "{args: {lora: 1}}",
+    ] {
+        for output in calls(&format!("[{{args: {{lora: a}}}} {bad}]")) {
+            assert!(!output.status.success(), "{bad}: {output:?}");
+            assert!(!effects.exists(), "{bad}: {output:?}");
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn scoped_dynamic_defaults_remain_pending() {
     let dir = project(
         "pending",

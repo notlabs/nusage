@@ -1,7 +1,7 @@
 //! One projection of a command to `$usage`, for concrete values and generated Nu expressions.
 
 mod generated;
-pub(crate) use generated::{script_bindings, script_params};
+pub(crate) use generated::{clause_checks, clause_param, script_bindings, script_params};
 
 use nu_protocol::{CompareTypes, Record, Span, Value};
 use nusage_model::{Command, NuType, Param, ParamKind, ParamUsage, identifier, nu_type};

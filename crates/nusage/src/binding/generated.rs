@@ -1,7 +1,7 @@
 //! Lower script bindings to native Nu. Check presence before applying defaults.
 
-use nusage_model::{Command, Completer, Param, ParamKind, ParamUsage};
-use nusage_nu::{Expr, Ident, Param as NuParam, Stmt, SyntaxError, Value, nuon};
+use nusage_model::{Command, Completer, Param, ParamKind, ParamUsage, identifier};
+use nusage_nu::{CommandName, Expr, Ident, Param as NuParam, Stmt, SyntaxError, Type, Value, nuon};
 
 use super::Usage;
 use crate::common::{Target, nu_params, param_value};
@@ -14,8 +14,13 @@ pub(crate) fn script_params(
     command: &Command,
     target: Target,
 ) -> Result<Vec<NuParam>, SyntaxError> {
-    let mut params = Vec::new();
-    for param in command.positionals.iter().chain(&command.flags) {
+    let mut params = Vec::from_iter(clause_param(command)?);
+    for param in command
+        .positionals
+        .iter()
+        .chain(&command.flags)
+        .filter(|p| !p.clause)
+    {
         let mut signature = nu_params(param, target)?;
         if late_default(command, param) {
             match &mut signature[0] {
@@ -181,7 +186,7 @@ fn group_checks(command: &Command, body: &mut Vec<Stmt>) -> Result<(), SyntaxErr
         let mut members = Vec::new();
         for selector in &group.members {
             let param = command.positionals.iter().chain(&command.flags)
-                .find(|p| matches_selector(p, selector))
+                .find(|p| !p.clause && matches_selector(p, selector))
                 .ok_or_else(|| SyntaxError(format!(
                     "group `{name}` refers to `{selector}` outside the Nu signature, use the Usage CLI"
                 )))?;
@@ -329,8 +334,134 @@ fn needs_argv(param: &Param) -> Option<&'static str> {
     conditional.then_some("conditional parameter rules")
 }
 
+/// Only the outer list repeats. Rows may omit members that have a fallback.
+pub(crate) fn clause_param(command: &Command) -> Result<Option<NuParam>, SyntaxError> {
+    let Some(name) = &command.clause else {
+        return Ok(None);
+    };
+    let var = identifier(name).var;
+    if command.flags.iter().any(|p| !p.clause && p.var == var) {
+        return Err(SyntaxError(format!(
+            "clause `{name}` and flag both bind `${var}`"
+        )));
+    }
+    Ok(Some(NuParam::Positional {
+        name: Ident::new(var)?,
+        ty: Type::new("list<record>")?,
+        optional: true,
+        default: Some(Value::test_list(Vec::new())),
+        completer: None,
+        doc: Some(format!(
+            "Ordered {name} rows: {}",
+            command.clause_row_type()
+        )),
+    }))
+}
+
+fn statement(source: String) -> Stmt {
+    Stmt::Pipeline(vec![Expr::Raw(source)])
+}
+
+fn check_fields(record: &str, fields: Vec<Value>) -> Stmt {
+    let allowed = nuon(&Value::test_list(fields));
+    reject(
+        format!("(${record} | columns | any {{|key| $key not-in {allowed}}})"),
+        format!("unknown clause field in {record}, expected {allowed}"),
+    )
+}
+
+/// Nu 0.117's parameter check with a default does not reliably inspect every
+/// list element. Materialize and type-check each completed row before effects.
+/// Binary wrappers still forward the original rows to preserve omission.
+pub(crate) fn clause_checks(command: &Command) -> Result<Vec<Stmt>, SyntaxError> {
+    let Some(clause) = &command.usage.clause else {
+        return Ok(vec![]);
+    };
+    let var = identifier(&clause.name).var;
+    let mut body = vec![statement(format!("let __nus_input: list<record> = ${var}"))];
+    if clause.separator.is_some() {
+        body.push(reject(
+            format!("(${var} | is-empty)"),
+            format!("expected at least one row in {var}"),
+        ));
+    }
+    let mut row = vec![
+        statement("let row: record = $in".into()),
+        check_fields("row", ["args", "flags"].map(Value::test_string).to_vec()),
+    ];
+    let mut sections = Vec::new();
+    let mut checks = Vec::new();
+    for (section, params) in [("args", &command.positionals), ("flags", &command.flags)] {
+        row.push(statement(format!(
+            "let {section}: record = (if \"{section}\" in $row {{ $row.{section} }} else {{ {{}} }})"
+        )));
+        let members = params.iter().filter(|p| p.clause);
+        let keys = members
+            .clone()
+            .map(|p| Value::test_string(&p.key))
+            .collect();
+        row.push(check_fields(section, keys));
+        let mut fields = Vec::new();
+        for param in members {
+            let key = string(&param.key);
+            let present = format!("{key} in ${section}");
+            let env = (section == "flags").then(|| environment(param)).flatten();
+            if param.required() && !param.has_declared_default() {
+                let absent = env
+                    .as_ref()
+                    .map(|name| format!(" and {name} == null"))
+                    .unwrap_or_default();
+                row.push(reject(
+                    format!("not ({present}){absent}"),
+                    format!("missing clause {section}.{}", param.key),
+                ));
+            }
+            let mut fallback =
+                param
+                    .default
+                    .as_ref()
+                    .map(nuon)
+                    .unwrap_or_else(|| match param.kind {
+                        ParamKind::Switch => "false".into(),
+                        ParamKind::Count => "0".into(),
+                        ParamKind::Rest | ParamKind::Repeated => "[]".into(),
+                        _ => "null".into(),
+                    });
+            if let Some(env) = env {
+                let value = env_value(param, &env);
+                fallback = format!("(if {env} != null {{ {value} }} else {{ {fallback} }})");
+            }
+            let bound = format!("(if {present} {{ ${section}.{key} }} else {{ {fallback} }})");
+            fields.push((param.key.clone(), Expr::Raw(bound)));
+            value_checks(&mut checks, param, section);
+        }
+        sections.push((section.into(), Expr::Record(fields)));
+    }
+    row.push(Stmt::Let {
+        name: Ident::new("usage")?,
+        value: Expr::Record(sections),
+    });
+    row.push(statement(format!(
+        "let checked: {} = $usage",
+        command.clause_row_type()
+    )));
+    row.extend(checks);
+    row.push(statement("$checked".into()));
+    body.push(Stmt::Let {
+        name: Ident::new("__nus_rows")?,
+        value: Expr::Pipeline(vec![
+            Expr::Var(Ident::new("__nus_input")?),
+            Expr::Call {
+                name: CommandName::new("each")?,
+                args: vec![Expr::Block(row)],
+            },
+        ]),
+    });
+    Ok(body)
+}
+
 pub(crate) fn script_bindings(command: &Command) -> Result<Vec<Stmt>, SyntaxError> {
-    let mut body = Vec::new();
+    let mut body = clause_checks(command)?;
     group_checks(command, &mut body)?;
     for param in command.positionals.iter().chain(&command.flags) {
         if let Some(reason) = needs_argv(param) {
@@ -339,7 +470,8 @@ pub(crate) fn script_bindings(command: &Command) -> Result<Vec<Stmt>, SyntaxErro
                 param.usage_name
             )));
         }
-        if param.required()
+        if !param.clause
+            && param.required()
             && !param.has_declared_default()
             && !param.is_list()
             && (param.kind != ParamKind::Required || !param.env_names().is_empty())
@@ -351,12 +483,16 @@ pub(crate) fn script_bindings(command: &Command) -> Result<Vec<Stmt>, SyntaxErro
         }
     }
     let bind = |p: &Param| field(command, p);
+    let mut usage = Usage::bind(command, bind, bind)?;
+    if let Some(name) = &command.clause {
+        usage.clause = Some((identifier(name).key, Expr::Var(Ident::new("__nus_rows")?)));
+    }
     body.push(Stmt::Let {
         name: Ident::new("usage")?,
-        value: Usage::bind(command, bind, bind)?.expression(),
+        value: usage.expression(),
     });
     for (section, params) in [("args", &command.positionals), ("flags", &command.flags)] {
-        for param in params {
+        for param in params.iter().filter(|p| !p.clause) {
             value_checks(&mut body, param, section);
         }
     }

@@ -1,5 +1,5 @@
 [
-  [name,            signatures,                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         attributes];
+  [name,            signatures,                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 attributes];
   [demo,            {
       nothing: [
         [parameter_name, parameter_type, syntax_shape, is_optional, short_flag, description, completion, parameter_default];
@@ -7,7 +7,7 @@
         [verbose,        named,          int,          true,        v,          "Say more",  null,       null],
         [null,           output,         string,       false,       null,       null,        null,       null]
       ]
-    },                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       [
+    },                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               [
       [name,  value];
       [usage, "flag \"-v --verbose\" help=\"Say more\" global=#true count=#true"],
       [usage, "complete \"plugin\" run=\"echo \\\"plugin-1\\nplugin-2\\nplugin-3\\\"\""]
@@ -20,7 +20,7 @@
         [verbose,        named,          int,          true,        v,          "Say more",  null,           null],
         [null,           output,         string,       false,       null,       null,        null,           null]
       ]
-    },                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   [
+    },                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           [
       [name,  value];
       [usage, "mount run=\"echo 'cmd build { arg <target> { choices dev prod } }'\""]
     ]],
@@ -31,7 +31,7 @@
         [verbose,        named,          int,                                 true,        v,          "Say more",  null,       null],
         [null,           output,         "table<at: datetime, kind: string>", false,       null,       null,        null,       null]
       ]
-    },                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           [
+    },                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   [
       [name,  value];
       [usage, "flag \"--json\" help=\"One JSON object per line\""],
       [usage, "output \"text\" default=#true"],
@@ -49,13 +49,33 @@
         [env_,           named,          string,       true,        null,       "Environment to install into", null,           null],
         [null,           output,         string,       false,       null,       null,                          null,           null]
       ]
-    }, [
+    },                                                                                                         [
       [name,  value];
       [usage, "arg \"<plugin>\" help=\"Plugin to install\""],
       [usage, "arg \"[version]\" help=\"Version to install\" default=\"latest\""],
       [usage, "flag \"-g --global\" help=\"Install for every project\""],
       [usage, "flag \"-d --dir <dir>\" require_equals=#true help=\"Install into this directory\""],
       [usage, "flag \"--env <env>\" help=\"Environment to install into\""]
+    ]],
+  ["demo label",    {
+      nothing: [
+        [parameter_name, parameter_type, syntax_shape, is_optional, short_flag, description,                                                                                                                                                     completion, parameter_default];
+        [null,           input,          nothing,      false,       null,       null,                                                                                                                                                            null,       null],
+        [groups,         positional,     list<record>, true,        null,       "Ordered groups rows: record<args: record<item: string, note: oneof<string, nothing>>, flags: record<label: oneof<string, nothing>, allow: bool, color: bool>>", null,       [
+
+          ]],
+        [verbose,        named,          int,          true,        v,          "Say more",                                                                                                                                                      null,       null],
+        [null,           output,         string,       false,       null,       null,                                                                                                                                                            null,       null]
+      ]
+    }, [
+      [name,  value];
+      [usage, "clause \"groups\" separator=\":::\" {
+        flag \"--label <label>\" require_equals=#true
+        flag \"--allow\" bool_value=#true
+        flag \"--color\" negate=\"--no-color\"
+        arg \"<item>\"
+        arg \"[note]\"
+    }"]
     ]],
   ["demo reload",   {
       nothing: [
@@ -66,7 +86,7 @@
         [verbose,        named,          int,          true,        v,          "Say more",  null,       null],
         [null,           output,         string,       false,       null,       null,        null,       null]
       ]
-    },                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       [
+    },                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               [
       [name,  value];
       [usage, "arg \"[session]\""],
       [usage, "arg \"[command]...\" double_dash=required"]
@@ -81,7 +101,7 @@
         [set,            named,          list<string>, true,        e,          "Variable to set, repeatable", null,           null],
         [null,           output,         string,       false,       null,       null,                          null,           null]
       ]
-    },                                                                                                                                                                                                                                                                             [
+    },                                                                                                                                                                                                                                                                                                                                                                                     [
       [name,  value];
       [usage, "arg \"<task>\" double_dash=automatic help=\"Task to run\""],
       [usage, "arg \"[args]...\" help=\"Arguments for the task\""],
@@ -95,7 +115,7 @@
         [verbose,        named,          int,                                     true,        v,          "Say more",  null,       null],
         [null,           output,         "record<ok: bool, tasks: list<string>>", false,       null,       null,        null,       null]
       ]
-    },                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           [
+    },                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   [
       [name,  value];
       [usage, "flag \"--format <format>\" help=\"Output format\""],
       [usage, "output \"human\" default=#true help=\"A readable report\""],
@@ -104,14 +124,15 @@
     ]],
   ["demo tag",      {
       nothing: [
-        [parameter_name, parameter_type, syntax_shape, is_optional, short_flag, description,                       completion, parameter_default];
-        [null,           input,          nothing,      false,       null,       null,                              null,       null],
-        [item,           rest,           string,       true,        null,       "Item to tag",                     null,       null],
-        [verbose,        named,          int,          true,        v,          "Say more",                        null,       null],
-        [label,          named,          string,       true,        l,          "Label for the item that follows", null,       null],
-        [null,           output,         string,       false,       null,       null,                              null,       null]
+        [parameter_name, parameter_type, syntax_shape, is_optional, short_flag, description,                                                                                            completion, parameter_default];
+        [null,           input,          nothing,      false,       null,       null,                                                                                                   null,       null],
+        [items,          positional,     list<record>, true,        null,       "Ordered items rows: record<args: record<item: string>, flags: record<label: oneof<string, nothing>>>", null,       [
+
+          ]],
+        [verbose,        named,          int,          true,        v,          "Say more",                                                                                             null,       null],
+        [null,           output,         string,       false,       null,       null,                                                                                                   null,       null]
       ]
-    },                                                                                                                                                                                                                                                                                                                                                                                                                   [
+    },                                                                                                                                                                                                                                                                                              [
       [name,  value];
       [usage, "clause \"items\" {
         flag \"-l --label <label>\" help=\"Label for the item that follows\"
