@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 use usage::error::UsageErr;
 use usage::parse::{ParseOutput, TokenBinding, TokenRole, ValueOrigin};
 
+mod occurrences;
+
 pub(crate) fn script(
     script: &Path,
     args: &[String],
@@ -171,6 +173,7 @@ impl Trace {
             "argv": argv, "prefix_len": prefix_len, "command": command,
             "tokens": tokens.iter().map(token).collect::<Vec<_>>(),
             "origins": origins(tokens, parsed),
+            "occurrences": occurrences::collect(tokens, parsed),
             "overridden": parsed.map(|p| &p.overridden_flags),
             "fallbacks_applied": refused.is_none(),
             "valid": valid,

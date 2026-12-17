@@ -35,6 +35,13 @@ fn supplied_default_and_omission_bind_identically_but_have_different_origins() {
     let explicit = explain(&script, &["a", "--format", "tar"], None);
     assert_eq!(omitted["valid"], true);
     assert_eq!(explicit["usage"], omitted["usage"]);
+    assert_eq!(omitted["occurrences"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        explicit["occurrences"][1],
+        json!({
+            "path":["flags","format"],"value":"tar","occurrence":0,"tokens":[3]
+        })
+    );
     assert_eq!(explicit["usage"]["flags"]["format"], "tar");
     assert_eq!(
         omitted["origins"]["flags"]["format"],
@@ -70,6 +77,12 @@ fn repeated_values_bundled_flags_and_separators_retain_the_original_words() {
         json!([3, 5])
     );
     assert_eq!(report["tokens"][6]["roles"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        report["occurrences"][4],
+        json!({
+            "path":["flags","verbose"],"value":"1","occurrence":1,"tokens":[6]
+        })
+    );
     assert_eq!(report["tokens"][7]["roles"][0]["kind"], "separator");
 }
 

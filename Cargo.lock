@@ -3984,6 +3984,7 @@ dependencies = [
  "nusage-plugin",
  "nusage-spec",
  "nushell-schema",
+ "serde",
  "serde_json",
  "usage-lib",
  "usage-rs",

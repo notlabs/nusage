@@ -1,0 +1,103 @@
+//! An occurrence is supplied text, never an effective value or a default.
+use nusage_model::identifier;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use usage::parse::{ParseOutput, TokenBinding, TokenRole};
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct Occurrence {
+    pub path: Vec<Value>,
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<Vec<String>>,
+}
+
+pub(super) fn path(section: &str, name: &str, clause: Option<(&str, usize)>) -> Vec<Value> {
+    let mut path = vec![];
+    if let Some((name, index)) = clause {
+        path.extend([json!("clauses"), json!(identifier(name).key), json!(index)]);
+    }
+    path.extend([json!(section), json!(identifier(name).key)]);
+    path
+}
+
+/// Clause separators are parser events, including implicit boundaries.
+/// A bundled count has one role per occurrence, even on a single token.
+pub(super) fn collect(tokens: &[TokenBinding], parsed: Option<&ParseOutput>) -> Vec<Value> {
+    let mut fields = Vec::new();
+    let mut counts = std::collections::HashMap::new();
+    let mut row = 0;
+    for token in tokens {
+        for role in &token.roles {
+            let (section, name, values) = match role {
+                TokenRole::ClauseSeparator { .. } => {
+                    row += 1;
+                    continue;
+                }
+                TokenRole::Arg { arg, values } | TokenRole::Sigil { arg, values, .. } => {
+                    ("args", &arg.name, values.clone())
+                }
+                TokenRole::UnknownFlag {
+                    bound_as: Some(arg),
+                } => ("args", &arg.name, vec![token.word.clone()]),
+                TokenRole::Value { flag, values, .. } => ("flags", &flag.name, values.clone()),
+                TokenRole::Flag { flag, negated, .. } if flag.arg.is_none() => {
+                    let value = if flag.count {
+                        "1".into()
+                    } else if flag.bool_value
+                        && let Some((_, raw)) = token.word.split_once('=')
+                    {
+                        match raw {
+                            "true" => (!negated).to_string(),
+                            "false" => negated.to_string(),
+                            _ => raw.to_owned(),
+                        }
+                    } else {
+                        (!negated).to_string()
+                    };
+                    ("flags", &flag.name, vec![value])
+                }
+                _ => continue,
+            };
+            let clause = parsed.and_then(|out| {
+                out.cmd
+                    .clause
+                    .as_ref()
+                    .filter(|_| crate::route::scoped(out, section, name))
+            });
+            let path = path(section, name, clause.map(|c| (c.name.as_str(), row)));
+            let owner = parsed.and_then(|out| {
+                let idx = out.cmds.iter().rposition(|cmd| {
+                    if section == "flags" {
+                        cmd.flags.iter().any(|f| f.name == *name && !f.global)
+                    } else {
+                        cmd.args.iter().any(|a| a.name == *name)
+                    }
+                })?;
+                (clause.is_none() && idx + 1 < out.cmds.len()).then(|| {
+                    out.cmds
+                        .iter()
+                        .skip(1)
+                        .take(idx)
+                        .map(|cmd| cmd.name.clone())
+                        .collect::<Vec<_>>()
+                })
+            });
+            let occurrence = counts
+                .entry((owner.clone(), path.clone()))
+                .or_insert(0usize);
+            for value in values {
+                let mut field = json!(Occurrence {
+                    path: path.clone(),
+                    value,
+                    owner: owner.clone()
+                });
+                field["occurrence"] = json!(*occurrence);
+                field["tokens"] = json!([token.index]);
+                fields.push(field);
+                *occurrence += 1;
+            }
+        }
+    }
+    fields
+}

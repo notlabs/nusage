@@ -22,6 +22,7 @@ nusage-model.workspace = true
 nusage-nu.workspace = true
 usage-rs.workspace = true
 nushell-schema = { workspace = true, features = ["validate"] }
+serde.workspace = true
 serde_json.workspace = true
 nusage-plugin.workspace = true
 nuon.workspace = true
