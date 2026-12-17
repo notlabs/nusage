@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use usage::error::UsageErr;
 use usage::parse::{ParseOutput, TokenBinding, TokenRole, ValueOrigin};
 
+mod diagnostics;
 mod occurrences;
 
 pub(crate) fn script(
@@ -33,9 +34,14 @@ pub(crate) fn script(
         |run| route.missing_mount(run),
     )?;
     let mut pending = Vec::new();
-    let record = if let Some(out) = trace.complete() {
+    let tree = if let Some(out) = trace.complete() {
+        Some(route.model(out)?)
+    } else {
+        nusage_model::model_with_context(&route.assembled, Some(facts)).ok()
+    };
+    let record = if let (Some(out), Some(tree)) = (trace.complete(), tree.as_ref()) {
         Some(binding(
-            &route.model(out)?,
+            tree,
             crate::route::command_path(out).words(),
             out,
             &mut pending,
@@ -43,7 +49,13 @@ pub(crate) fn script(
     } else {
         None
     };
-    Ok(trace.document(&route.argv, path.words().len() + 1, record, pending))
+    Ok(trace.document(
+        &route.argv,
+        path.words().len() + 1,
+        record,
+        pending,
+        tree.as_ref(),
+    ))
 }
 
 pub(crate) fn task(
@@ -91,7 +103,11 @@ pub(crate) fn task(
         pending.dedup();
         Ok(value)
     });
-    Ok(trace.document(&usage.argv, 1, record, pending))
+    let headers = script
+        .map(|path| nusage_spec::declare_in(path, &nusage_spec::Texts::new(), facts))
+        .transpose()?;
+    let tree = usage.model(facts, headers)?;
+    Ok(trace.document(&usage.argv, 1, record, pending, Some(&tree)))
 }
 
 struct Trace {
@@ -133,6 +149,7 @@ impl Trace {
         prefix_len: usize,
         binding: Option<Result<Value, String>>,
         pending: Vec<String>,
+        tree: Option<&CommandTree>,
     ) -> Value {
         let Self { result, refused } = self;
         let tokens = match &result {
@@ -140,6 +157,8 @@ impl Trace {
             Err(tokens) => tokens,
         };
         let parsed = result.as_ref().ok();
+        let fields = occurrences::collect(tokens, parsed);
+        let mut diagnostics = vec![];
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
         let mut command = None;
@@ -151,7 +170,10 @@ impl Trace {
                 match error {
                     UsageErr::Help(_) => builtin = Some("help"),
                     UsageErr::Version(_) => builtin = Some("version"),
-                    _ => errors.push(error.to_string()),
+                    _ => {
+                        diagnostics.push(diagnostics::native(error, &fields));
+                        errors.push(error.to_string());
+                    }
                 }
             }
             warnings.extend(out.warnings.iter().map(|w| w.render()));
@@ -164,6 +186,71 @@ impl Trace {
             }
             command = Some(path);
         }
+        if let Some(why) = &refused {
+            let mut issue = diagnostics::issue("refused", "error", why);
+            if let Some(t) = tokens.iter().find(|t| {
+                t.roles
+                    .iter()
+                    .any(|r| matches!(r, TokenRole::Refused { .. }))
+            }) {
+                issue["tokens"] = json!([t.index]);
+            }
+            diagnostics.push(issue);
+        }
+        let selected = tree.and_then(|t| {
+            t.commands
+                .iter()
+                .find(|c| Some(&c.path) == command.as_ref())
+        });
+        if let Some(cmd) = selected
+            && builtin.is_none()
+        {
+            let typed = diagnostics::types(cmd, &fields);
+            // The first conversion error also comes from the live binder. Keep
+            // its legacy message and attach the complete set of field errors.
+            if !typed.is_empty() {
+                if record.is_none() && errors.len() > diagnostics.len() {
+                    errors.pop();
+                }
+                for d in &typed {
+                    let path = d["path"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|p| {
+                            p.as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| p.to_string())
+                        })
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    errors.push(format!("$usage.{path}: {}", d["message"].as_str().unwrap()));
+                }
+                record = None;
+                diagnostics.extend(typed);
+            }
+        }
+        if errors.len() > diagnostics.len() {
+            diagnostics.extend(
+                errors
+                    .iter()
+                    .skip(diagnostics.len())
+                    .map(|e| diagnostics::issue("binding", "error", e)),
+            );
+        }
+        diagnostics.extend(
+            warnings
+                .iter()
+                .map(|w| diagnostics::issue("usage_warning", "warning", w)),
+        );
+        diagnostics.extend(
+            pending
+                .iter()
+                .map(|p| diagnostics::issue("pending", "pending", p)),
+        );
+        for item in &mut diagnostics {
+            item["command"] = json!(command);
+        }
         let valid = if refused.is_some() || !errors.is_empty() {
             Some(false)
         } else {
@@ -173,7 +260,7 @@ impl Trace {
             "argv": argv, "prefix_len": prefix_len, "command": command,
             "tokens": tokens.iter().map(token).collect::<Vec<_>>(),
             "origins": origins(tokens, parsed),
-            "occurrences": occurrences::collect(tokens, parsed),
+            "occurrences": fields, "diagnostics":diagnostics,
             "overridden": parsed.map(|p| &p.overridden_flags),
             "fallbacks_applied": refused.is_none(),
             "valid": valid,

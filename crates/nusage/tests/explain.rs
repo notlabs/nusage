@@ -121,6 +121,47 @@ fn refused_partial_and_ill_typed_calls_do_not_publish_a_binding() {
 }
 
 #[test]
+fn diagnose_missing_and_invalid_fields_without_losing_duplicate_rows() {
+    let dir = std::env::temp_dir().join(format!("nus-diagnostics-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("mix.nu");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env nus
+#USAGE flag "--pet-id <id>" required=#true
+#USAGE clause "loras" {
+#USAGE   arg "<lora>"
+#USAGE   flag (float)"--strength <strength>"
+#USAGE }
+'ran' | save mark.txt
+"#,
+    )
+    .unwrap();
+    let report = explain(
+        &script,
+        &["--strength", "0.6", "a", "--strength", "oops", "a"],
+        None,
+    );
+    assert_eq!(report["valid"], false);
+    assert!(report["usage"].is_null());
+    let issues = report["diagnostics"].as_array().unwrap();
+    let missing = issues.iter().find(|i| i["code"] == "missing_flag").unwrap();
+    assert_eq!(missing["path"], json!(["flags", "pet_id"]));
+    assert_eq!(missing["tokens"], json!([]));
+    let bad = issues.iter().find(|i| i["code"] == "invalid_type").unwrap();
+    assert_eq!(
+        bad["path"],
+        json!(["clauses", "loras", 1, "flags", "strength"])
+    );
+    assert_eq!(bad["value"], "oops");
+    assert_eq!(bad["expected"], "float");
+    assert_eq!(bad["tokens"], json!([5]));
+    assert_eq!(report["occurrences"][3]["value"], "a");
+    assert!(!dir.join("mark.txt").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn groups_count_environment_and_explicit_values_but_not_defaults() {
     let dir = std::env::temp_dir().join(format!("nusage-explain-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
