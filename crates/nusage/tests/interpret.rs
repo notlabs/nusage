@@ -2375,11 +2375,12 @@ def main [usage] {
     let mise_env = mise_isolated_env(&dir);
 
     // 0. Untrusted Mise config must NOT be bypassed by private TOML discovery.
-    let untrusted_env: Vec<(&str, String)> = mise_env
-        .iter()
-        .filter(|(k, _)| *k != "MISE_TRUSTED_CONFIG_PATHS")
-        .cloned()
-        .collect();
+    // Require explicit trust even when Mise detects CI or inherits MISE_YES.
+    let mut untrusted_env = mise_env.clone();
+    untrusted_env.extend([
+        ("MISE_PARANOID", "true".into()),
+        ("MISE_TRUSTED_CONFIG_PATHS", String::new()),
+    ]);
     let Some(untrusted) = nus_with(
         &dir,
         ".config/mise/tasks/env/bin.nu",
