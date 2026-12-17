@@ -16,6 +16,7 @@ mod http;
 mod inspect;
 mod interpret;
 mod lsp;
+mod mise_host;
 mod modules;
 mod nu;
 mod plan;
@@ -28,10 +29,12 @@ mod validate;
 use std::path::{Path, PathBuf};
 
 pub use inspect::inspect;
-pub use interpret::{Parsed, interpret, parse, route};
+pub use interpret::{Parsed, interpret, parse, parse_with_context, route};
 pub use nusage_nu::plan::{
-    AnalysisKind, EffectStatus, MiseContext, MiseTaskContext, PipelineInput,
+    AnalysisKind, EffectStatus, MiseContext, MiseContextKind, MiseTaskContext, MiseTool,
+    PLAN_REPORT_SCHEMA_VERSION, PipelineInput,
 };
+pub use nusage_spec::{SpecContext, SuppliedTaskType, SuppliedTemplate};
 pub use plan::{PlanOptions, parse_context_json, plan};
 pub use validate::validate;
 
@@ -72,8 +75,7 @@ fn render(
     http: Option<&Path>,
     sidecar: Option<PathBuf>,
 ) -> Result<Generated, Diagnostic> {
-    let assembled = assemble(source, overlays, http)?;
-    let tree = nusage_model::model(&assembled)?;
+    let (assembled, tree) = assemble_and_model(source, overlays, http)?;
     let mut completions = None;
     let base = match out {
         Some(out) => out.parent().map(Path::to_path_buf).unwrap_or_default(),
@@ -159,16 +161,49 @@ pub fn check(
 }
 
 /// Statically check a Nushell script for typed-error (`nusage-error`) match exhaustiveness, unhandled `Result` values, and undeclared escaping errors (plus header/call diagnostics for `#!/usr/bin/env nus` scripts).
+///
+/// Only uses explicitly supplied `--spec` files and active process `NU_LIB_DIRS`; never privately discovers unactivated `.config/mise/conf.d` files.
 pub fn check_script(script: &Path, specs: &[PathBuf]) -> Result<(), Diagnostic> {
+    check_script_with_context(script, specs, None, None)
+}
+
+/// [`check_script`], with explicit `NU_LIB_DIRS` and/or [`SpecContext`] facts (suppressing ambient env/Mise resolution when provided).
+pub fn check_script_with_context(
+    script: &Path,
+    specs: &[PathBuf],
+    explicit_nu_lib_dirs: Option<&[PathBuf]>,
+    spec_context: Option<&nusage_spec::SpecContext>,
+) -> Result<(), Diagnostic> {
     let abs = std::path::absolute(script)
         .map_err(|err| Diagnostic::new(script, format!("cannot resolve path: {err}")))?;
     let source = std::fs::read_to_string(&abs)
         .map_err(|err| Diagnostic::new(&abs, format!("cannot read: {err}")))?;
 
+    let mut nu_lib_dirs: Vec<PathBuf> = Vec::new();
+    match explicit_nu_lib_dirs {
+        Some(dirs) => nu_lib_dirs.extend(dirs.iter().cloned()),
+        None => {
+            if let Some(raw_dirs) = std::env::var_os("NU_LIB_DIRS") {
+                for dir in std::env::split_paths(&raw_dirs) {
+                    if !dir.as_os_str().is_empty() && !nu_lib_dirs.contains(&dir) {
+                        nu_lib_dirs.push(dir);
+                    }
+                }
+            }
+        }
+    }
+
     let mut findings: Vec<String> = Vec::new();
     let mut check_src = source.clone();
     if calls::names_nusage(&source) {
-        let analysis = prelude::analyze(&abs, &source, &nusage_spec::Texts::new())?;
+        let analysis = prelude::analyze_with_context(
+            &abs,
+            &source,
+            &nusage_spec::Texts::new(),
+            specs,
+            Some(&nu_lib_dirs),
+            spec_context,
+        )?;
         if let Some(header) = analysis.header {
             findings.push(format!("header: {header}"));
         }
@@ -189,13 +224,6 @@ pub fn check_script(script: &Path, specs: &[PathBuf]) -> Result<(), Diagnostic> 
     }
 
     let mut catalog = nusage_nu::plan::EffectCatalog::with_defaults();
-    let mut nu_lib_dirs = Vec::new();
-    if let Some(ws) = nusage_spec::mise::MiseWorkspace::discover(&abs) {
-        for spec_path in &ws.usage_specs {
-            catalog.load_spec_file(spec_path);
-        }
-        nu_lib_dirs.extend(ws.nu_lib_dirs);
-    }
     for spec_path in specs {
         catalog.load_spec_file(spec_path);
     }
@@ -234,8 +262,29 @@ fn assemble(
 ) -> Result<nusage_spec::Assembled, Diagnostic> {
     match protocol {
         Some(path) => nusage_spec::assemble_protocol(source, overlays, path),
+        None if overlays.is_empty()
+            && source.extension().and_then(|e| e.to_str()) != Some("kdl") =>
+        {
+            mise_host::assemble_script(source, &nusage_spec::Texts::new(), None)
+        }
         None => nusage_spec::assemble_with(source, overlays),
     }
+}
+
+fn assemble_and_model(
+    source: &Path,
+    overlays: &[PathBuf],
+    protocol: Option<&Path>,
+) -> Result<(nusage_spec::Assembled, nusage_model::CommandTree), Diagnostic> {
+    if protocol.is_none()
+        && overlays.is_empty()
+        && source.extension().and_then(|e| e.to_str()) != Some("kdl")
+    {
+        return mise_host::assemble_and_model(source, &nusage_spec::Texts::new(), None);
+    }
+    let assembled = assemble(source, overlays, protocol)?;
+    let tree = nusage_model::model(&assembled)?;
+    Ok((assembled, tree))
 }
 
 /// The line that stands in for a script's first where Nushell checks it, binding `$usage` with its type and defining the shadows of the scripts it calls, and what those calls get wrong, each as `<script>:<line>:<column>: <what>`.
@@ -280,8 +329,7 @@ pub fn model(
     overlays: &[PathBuf],
     http: Option<&Path>,
 ) -> Result<String, Diagnostic> {
-    let assembled = assemble(source, overlays, http)?;
-    let tree = nusage_model::model(&assembled)?;
+    let (_, tree) = assemble_and_model(source, overlays, http)?;
     let json = serde_json::to_value(&tree)
         .map_err(|err| Diagnostic::new(source, format!("the model does not serialize: {err}")))?;
     Ok(nusage_nu::nuon(&nu_value(json)))
@@ -314,7 +362,7 @@ fn nu_value(json: serde_json::Value) -> nu_protocol::Value {
 
 /// The assembled spec as usage KDL, overlays merged, for every tool that reads usage specs.
 pub fn spec(source: &Path, overlays: &[PathBuf]) -> Result<String, Diagnostic> {
-    let assembled = nusage_spec::assemble_with(source, overlays)?;
+    let assembled = assemble(source, overlays, None)?;
     Ok(assembled.spec.to_string())
 }
 

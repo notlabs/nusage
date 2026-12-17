@@ -199,8 +199,7 @@ fn runs_with_nusage(path: &Path, texts: &Texts) -> bool {
 /// The command the script is in its tree, and the commands below it, each with the words that select it after the script.
 fn commands_of(script: &Path, texts: &Texts) -> Result<Vec<(Vec<String>, Command)>, Diagnostic> {
     let (root, path) = place_in_tree(script)?;
-    let assembled = nusage_spec::assemble_in(&root, texts)?;
-    let tree = nusage_model::model(&assembled)?;
+    let (_, tree) = crate::mise_host::assemble_and_model(&root, texts, None)?;
     let depth = path.words().len();
     Ok(tree
         .commands
@@ -337,6 +336,7 @@ struct Writer<'a> {
     modules: Option<&'a modules::Context>,
     chain: Vec<PathBuf>,
     scope: Vec<Vec<(String, PathBuf)>>,
+    captures_mise: bool,
 }
 
 impl<'a> Writer<'a> {
@@ -347,6 +347,7 @@ impl<'a> Writer<'a> {
             modules,
             chain: Vec::new(),
             scope: Vec::new(),
+            captures_mise: false,
         }
     }
 
@@ -412,8 +413,37 @@ impl<'a> Writer<'a> {
             name: Ident::new("usage")?,
             value: usage_record(command)?,
         });
+        let bindings = nusage_nu::script_bindings_at(&script, &source)?;
+        self.captures_mise |= bindings.captures_mise;
+        // The interpreter supplies this binding before sourcing the definitions.
+        // An export supplies it once, before any nested definition captures it.
+        if self.modules.is_none() && self.chain.is_empty() && self.captures_mise {
+            body.insert(
+                0,
+                Stmt::Let {
+                    name: Ident::new("__nus_mise")?,
+                    value: Expr::Group(Box::new(Expr::Pipeline(vec![
+                        Expr::External {
+                            name: "nus".into(),
+                            args: vec![Expr::Str("mise-context".into())],
+                        },
+                        Expr::Call {
+                            name: CommandName::new("from json")?,
+                            args: vec![Expr::Raw("--strict".into())],
+                        },
+                    ]))),
+                },
+            );
+        }
+        // A parameter named mise must reach $usage before the host name is bound.
+        if bindings.captures_mise {
+            body.push(Stmt::Let {
+                name: Ident::new("mise")?,
+                value: Expr::Var(Ident::new("__nus_mise")?),
+            });
+        }
         let mut run_args = vec![Expr::Str(self.path(&script))];
-        if nusage_nu::main_takes_arg(&source) {
+        if bindings.main_takes_arg {
             run_args.push(Expr::Var(Ident::new("usage")?));
         }
         body.push(Stmt::Pipeline(vec![

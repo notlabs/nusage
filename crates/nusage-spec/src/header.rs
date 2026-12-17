@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use usage::kdl::{KdlDocument, KdlNode};
 
 use crate::Diagnostic;
-use crate::mise::MiseWorkspace;
+use crate::mise::SpecContext;
 
 /// What one command declares, beyond what usage's parse of it keeps: its nodes as written, their type annotations, and its description.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -305,25 +305,59 @@ pub type Texts = BTreeMap<PathBuf, String>;
 
 /// Read a root script's header: a usage spec, as its `#USAGE` lines spell it.
 pub fn read_header(path: &Path) -> Result<ScriptHeader, Diagnostic> {
-    read(path, None, &Texts::new())
+    read(path, None, &Texts::new(), None)
 }
 
 /// [`read_header`], from the text `texts` holds for the path when it holds one.
 pub fn read_header_in(path: &Path, texts: &Texts) -> Result<ScriptHeader, Diagnostic> {
-    read(path, None, texts)
+    read(path, None, texts, None)
+}
+
+/// [`read_header_in`], with explicitly supplied host facts for `#MISE extends` template inheritance.
+pub fn read_header_with_context(
+    path: &Path,
+    texts: &Texts,
+    context: Option<&SpecContext>,
+) -> Result<ScriptHeader, Diagnostic> {
+    read(path, None, texts, context)
 }
 
 /// Read a subcommand script's header: what a `cmd "<name>" { }` holds, as its `#USAGE` lines spell it, `about` and `long_about` standing for the command's `help` and `long_help`, so a subcommand declares what usage lets a command declare, an `alias` or `hide` included.
 pub fn read_subcommand_header(path: &Path, name: &str) -> Result<ScriptHeader, Diagnostic> {
-    read(path, Some(name), &Texts::new())
+    read(path, Some(name), &Texts::new(), None)
 }
 
 pub(crate) fn read_subcommand_header_in(
     path: &Path,
     name: &str,
     texts: &Texts,
+    context: Option<&SpecContext>,
 ) -> Result<ScriptHeader, Diagnostic> {
-    read(path, Some(name), texts)
+    read(path, Some(name), texts, context)
+}
+
+/// Read the script's own declared `#USAGE output (<type>)` annotation directly without resolving `#MISE extends`.
+pub fn own_output_type(path: &Path) -> Option<String> {
+    let source = fs::read_to_string(path).ok()?;
+    let lines = extract(path, &source).ok()?;
+    let mut kdl = String::new();
+    for (_, text) in &lines {
+        kdl.push_str(text);
+        kdl.push('\n');
+    }
+    let doc: KdlDocument = kdl.parse().ok()?;
+    for node in doc.nodes() {
+        if node.name().value() == "output"
+            && let Some(ty) = node
+                .entries()
+                .iter()
+                .find(|e| e.name().is_none())
+                .and_then(|e| e.ty())
+        {
+            return Some(ty.value().to_string());
+        }
+    }
+    None
 }
 
 /// usage's spec beside a script, `.<file name>.usage.kdl`, which usage reads in place of the script's header; with its text, as `texts` holds it or as it is on disk.
@@ -337,17 +371,22 @@ pub fn sidecar(script: &Path, texts: &Texts) -> Option<(PathBuf, String)> {
     Some((file, text))
 }
 
-/// Extract `#MISE extends="<template>"` from leading comment directives in a script.
-fn mise_extends(source: &str) -> Option<String> {
+/// Extract `#MISE extends="<template>"` and its 1-based line number from leading comment directives in a script.
+pub fn script_mise_extends(source: &str) -> Option<(String, usize)> {
     let mut mise_toml = String::new();
-    for line in source.lines().skip(1) {
+    let mut extends_line = None;
+    for (idx, line) in source.lines().enumerate().skip(1) {
         let trimmed = line.trim();
         if let Some(rest) = trimmed
             .strip_prefix("#MISE")
             .or_else(|| trimmed.strip_prefix("#[MISE]"))
             .or_else(|| trimmed.strip_prefix("# [MISE]"))
         {
-            mise_toml.push_str(rest.trim());
+            let body = rest.trim();
+            if extends_line.is_none() && body.contains("extends") {
+                extends_line = Some(idx + 1);
+            }
+            mise_toml.push_str(body);
             mise_toml.push('\n');
         } else if trimmed.starts_with('#') || trimmed.is_empty() {
             continue;
@@ -363,7 +402,7 @@ fn mise_extends(source: &str) -> Option<String> {
         .and_then(|v| {
             v.get("extends")
                 .and_then(|e| e.as_str())
-                .map(str::to_string)
+                .map(|name| (name.to_string(), extends_line.unwrap_or(2)))
         })
 }
 
@@ -469,7 +508,12 @@ fn inline_template_includes(
     out
 }
 
-fn read(path: &Path, subcommand: Option<&str>, texts: &Texts) -> Result<ScriptHeader, Diagnostic> {
+fn read(
+    path: &Path,
+    subcommand: Option<&str>,
+    texts: &Texts,
+    context: Option<&SpecContext>,
+) -> Result<ScriptHeader, Diagnostic> {
     let source = match texts.get(path) {
         Some(text) => text.clone(),
         None => fs::read_to_string(path)
@@ -532,17 +576,31 @@ fn read(path: &Path, subcommand: Option<&str>, texts: &Texts) -> Result<ScriptHe
     let spec_dir = spec_path_ref.parent().unwrap_or(Path::new("."));
     expand_included_nodes(&own_doc, spec_dir, texts, &mut visited, &mut extra_nodes);
 
-    // If the script has `#MISE extends="<template>"`, prepend the template's `usage` KDL
-    // (matching mise's template-before-task merge order) and collect its typed HeaderNodes.
+    // If the script has `#MISE extends="<template>"`, require explicitly supplied template facts
+    // instead of privately discovering Mise workspaces or silently dropping the inherited contract.
     let mut kdl = String::new();
-    if let Some(template_name) = mise_extends(&source)
-        && let Some(workspace) = MiseWorkspace::discover(path)
-        && let Some(template) = workspace.template(&template_name)
-        && let Some(tpl_usage) = &template.usage
-    {
+    if let Some((template_name, extends_line)) = script_mise_extends(&source) {
+        let Some(ctx) = context else {
+            return Err(Diagnostic::new(
+                path,
+                format!(
+                    "`#MISE extends=\"{template_name}\"` requires Mise template inheritance context; standalone nusage does not privately discover Mise config files — supply resolved template facts or invoke through native Mise"
+                ),
+            )
+            .at_line(extends_line));
+        };
+        let Some(template) = ctx.templates.get(&template_name) else {
+            return Err(Diagnostic::new(
+                path,
+                format!(
+                    "`#MISE extends=\"{template_name}\"` was not found in the supplied Mise template context"
+                ),
+            )
+            .at_line(extends_line));
+        };
         let mut tpl_visited = BTreeSet::new();
-        let inlined =
-            inline_template_includes(tpl_usage, &template.source_dir, texts, &mut tpl_visited);
+        let tpl_dir = template.source_dir.as_deref().unwrap_or(spec_dir);
+        let inlined = inline_template_includes(&template.usage, tpl_dir, texts, &mut tpl_visited);
         if let Ok(tpl_doc) = inlined.parse::<KdlDocument>() {
             let tpl_line_of =
                 |offset: usize| inlined[..offset.min(inlined.len())].matches('\n').count() + 1;
@@ -796,24 +854,12 @@ mod tests {
     }
 
     #[test]
-    fn preserves_type_annotations_across_include_and_mise_extends() {
+    fn preserves_type_annotations_across_include_and_supplied_mise_extends() {
         let dir = dir_of("mise-extends");
         let conf = dir.join(".config").join("mise").join("conf.d");
         let tasks = dir.join(".config").join("mise").join("tasks").join("fs");
         fs::create_dir_all(&conf).unwrap();
         fs::create_dir_all(&tasks).unwrap();
-        fs::write(
-            conf.join("file.toml"),
-            r#"
-[task_templates.file]
-tags = ["node"]
-usage = """
-arg (path)"<path>"
-flag "--assert"
-"""
-"#,
-        )
-        .unwrap();
         fs::write(conf.join("shared.usage.kdl"), "flag (int)\"--limit <n>\"\n").unwrap();
         let script = tasks.join("file.nu");
         fs::write(
@@ -822,7 +868,15 @@ flag "--assert"
         )
         .unwrap();
 
-        let read = read_header(&script).unwrap();
+        let mut ctx = SpecContext::default();
+        ctx.templates.insert(
+            "file".into(),
+            crate::mise::SuppliedTemplate {
+                usage: "arg (path)\"<path>\"\nflag \"--assert\"\n".into(),
+                source_dir: Some(conf.clone()),
+            },
+        );
+        let read = read_header_with_context(&script, &Texts::new(), Some(&ctx)).unwrap();
         assert_eq!(
             read.cmd
                 .args
@@ -848,6 +902,13 @@ flag "--assert"
             .find(|n| n.name == "flag" && n.first.as_deref() == Some("--limit <n>"))
             .unwrap();
         assert_eq!(limit_node.value_type(), Some("int"));
+
+        // Explicit context that omits the requested template fails with a clear diagnostic.
+        let empty_ctx = SpecContext::default();
+        let missing = read_header_with_context(&script, &Texts::new(), Some(&empty_ctx))
+            .expect_err("explicit context missing template must fail instead of silently dropping");
+        assert!(missing.message.contains("not found"), "{missing}");
+        assert_eq!(missing.line, Some(2));
 
         fs::remove_dir_all(dir).unwrap();
     }
@@ -909,6 +970,44 @@ flag "--assert"
         .unwrap();
         let err = read_header(&bad_interleaved).unwrap_err();
         assert!(err.message.contains("interleave"), "{err}");
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mise_extends_does_not_privately_discover_mise_workspace() {
+        let dir = dir_of("mise-extends-no-private-discovery");
+        let conf = dir.join(".config").join("mise").join("conf.d");
+        let tasks = dir.join(".config").join("mise").join("tasks").join("fs");
+        fs::create_dir_all(&conf).unwrap();
+        fs::create_dir_all(&tasks).unwrap();
+        fs::write(
+            conf.join("file.toml"),
+            "[task_templates.file]\nusage = \"\"\"\nflag \"--assert\"\n\"\"\"\n",
+        )
+        .unwrap();
+        let script = tasks.join("file.nu");
+        fs::write(
+            &script,
+            "#!/usr/bin/env nus\n#MISE extends=\"file\"\n#USAGE flag \"--content <text>\"\n",
+        )
+        .unwrap();
+
+        // Standalone `read_header` must NOT privately discover Mise configs or silently drop `#MISE extends`.
+        let err = read_header(&script).expect_err(
+            "standalone read_header must diagnose unresolved #MISE extends instead of privately scanning mise configs",
+        );
+        assert!(err.message.contains("extends"), "{err}");
+
+        // Valid control: standalone script without `#MISE extends` still works independently of Mise.
+        let standalone = tasks.join("standalone.nu");
+        fs::write(
+            &standalone,
+            "#!/usr/bin/env nus\n#USAGE flag \"--content <text>\"\n",
+        )
+        .unwrap();
+        let ok = read_header(&standalone).unwrap();
+        assert_eq!(ok.cmd.flags.len(), 1);
 
         fs::remove_dir_all(dir).unwrap();
     }

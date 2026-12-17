@@ -59,6 +59,8 @@ fn nus_with(
         .env("LOCALAPPDATA", &cache)
         .env_remove("NUS_MODULES")
         .env_remove("NUS_TOOLS")
+        .env_remove("NUS_MISE")
+        .env_remove("NUS_MISE_VARS")
         .envs(vars.iter().map(|(name, value)| (*name, value)))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -431,10 +433,724 @@ $usage.args.item
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+fn mise_isolated_env(dir: &Path) -> Vec<(&'static str, String)> {
+    let parent = dir.parent().unwrap_or(dir);
+    let mise_cfg = dir.join(".mise-cfg");
+    let xdg_cfg = dir.join(".xdg-cfg");
+    vec![
+        (
+            "MISE_TRUSTED_CONFIG_PATHS",
+            dir.to_string_lossy().into_owned(),
+        ),
+        ("MISE_CEILING_PATHS", parent.to_string_lossy().into_owned()),
+        ("MISE_CONFIG_DIR", mise_cfg.to_string_lossy().into_owned()),
+        (
+            "MISE_GLOBAL_CONFIG_FILE",
+            mise_cfg.join("config.toml").to_string_lossy().into_owned(),
+        ),
+        ("XDG_CONFIG_HOME", xdg_cfg.to_string_lossy().into_owned()),
+    ]
+}
+
+#[test]
+fn mise_transport_rejects_bad_inputs_without_echoing_them() {
+    let dir = scripts(&[("host.nu", "#!/usr/bin/env nus\n$mise | to json --raw\n")]);
+    let vars = [
+        (
+            "NUS_MISE",
+            r#"{"env":{},"usage":{"ignored":"sensitive"},"config_source":"early","mise_env":null}"#
+                .into(),
+        ),
+        (
+            "NUS_MISE_VARS",
+            r#"[["literal","$env.HOME"],["enabled",true]]"#.into(),
+        ),
+        ("MISE_GITHUB_TOKEN", "sensitive".into()),
+        ("MISE_TASK_NAME", "status".into()),
+    ];
+    let Some(live) = nus_with(&dir, "host.nu", &[], None, &vars) else {
+        return;
+    };
+    assert!(live.status.success(), "{live:?}");
+    let value: serde_json::Value = serde_json::from_slice(&live.stdout).unwrap();
+    assert_eq!(value["task"]["name"], "status");
+    assert_eq!(
+        value["vars"],
+        serde_json::json!({"literal":"$env.HOME","enabled":true})
+    );
+    assert!(!stdout(&live).contains("sensitive"));
+    assert!(value.get("config_source").is_none());
+    for (field, invalid) in [
+        ("NUS_MISE", r#"{"env":{"PATH":"sensitive"}}"#),
+        ("NUS_MISE", "malformed-sensitive"),
+        (
+            "NUS_MISE_VARS",
+            r#"[["duplicate",1],["duplicate","sensitive"]]"#,
+        ),
+        ("NUS_MISE_VARS", r#"{"secret":"sensitive"}"#),
+    ] {
+        let mut bad = vars.clone();
+        bad.iter_mut().find(|(k, _)| *k == field).unwrap().1 = invalid.into();
+        let output = nus_with(&dir, "host.nu", &[], None, &bad).unwrap();
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && diagnostic.contains(field),
+            "{output:?}"
+        );
+        assert!(!diagnostic.contains("sensitive"));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn task_context(name: &str) -> [(&'static str, String); 3] {
+    [
+        ("NUS_MISE", r#"{"env":{}}"#.into()),
+        ("NUS_MISE_VARS", "[]".into()),
+        ("MISE_TASK_NAME", name.into()),
+    ]
+}
+
+/// Run the same script live and from its strict plan. Planning itself must never run the script.
+fn assert_replay(source: &str, diagnostic: Option<&str>, writes: bool) {
+    let dir = scripts(&[(
+        "main.nu",
+        &format!("#!/usr/bin/env nus\n#USAGE arg \"<subject>\"\n{source}\n"),
+    )]);
+    let vars = task_context("sample");
+    let Some(live) = nus_with(&dir, "main.nu", &["abc"], None, &vars) else {
+        return;
+    };
+    assert_eq!(
+        live.status.success(),
+        diagnostic.is_none(),
+        "{source}: {live:?}"
+    );
+    if let Some(message) = diagnostic {
+        assert!(
+            String::from_utf8_lossy(&live.stderr).contains(message),
+            "{live:?}"
+        );
+    }
+    let mark = dir.join("mark.txt");
+    let expected = writes.then(|| std::fs::read(&mark).unwrap());
+    if writes {
+        std::fs::remove_file(&mark).unwrap();
+    }
+    for closed in [false, true] {
+        let mut plan = Command::new(env!("CARGO_BIN_EXE_nus"));
+        plan.current_dir(&dir)
+            .env_remove("NUS_MISE")
+            .env_remove("NUS_MISE_VARS")
+            .args(["plan", "--strict"]);
+        if closed {
+            plan.args([
+                "--context-json",
+                r#"{"env":{"MISE_TASK_NAME":"sample"},"vars":{}}"#,
+            ]);
+        }
+        let output = plan.args(["main.nu", "--", "abc"]).output().unwrap();
+        assert!(output.status.success(), "{source}: {output:?}");
+        assert!(!mark.exists());
+        let report: nusage_nu::plan::PlanReport = serde_json::from_slice(&output.stdout).unwrap();
+        let script = report.partial_eval.residual_script;
+        let program = if closed {
+            script
+        } else {
+            format!("let mise = {{task: {{name: sample}}}}\n{script}")
+        };
+        let replay = Command::new("nu")
+            .current_dir(&dir)
+            .args(["-n", "-c", &program])
+            .output()
+            .unwrap();
+        assert_eq!(live.status, replay.status, "{program}: {replay:?}");
+        assert_eq!(stdout(&live), stdout(&replay), "{program}");
+        if let Some(message) = diagnostic {
+            assert!(
+                String::from_utf8_lossy(&replay.stderr).contains(message),
+                "{replay:?}"
+            );
+        }
+        assert_eq!(std::fs::read(&mark).ok(), expected, "{program}");
+        if writes {
+            std::fs::remove_file(&mark).unwrap();
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn replay_keeps_writes_in_their_expression() {
+    assert_replay(
+        r#"{subject: ("ok" | save mark.txt; $usage.args.subject), task: $mise.task.name} | to json --raw"#,
+        None,
+        true,
+    );
+    assert_replay(
+        r#"["before" ($usage.args.subject | save mark.txt; "after") $mise.task.name] | to json --raw"#,
+        None,
+        true,
+    );
+}
+
+#[test]
+fn replay_preserves_errors_before_a_known_value() {
+    assert_replay(
+        r#"{subject: (error make {msg: "deliberate failure"}; $usage.args.subject), task: $mise.task.name}"#,
+        Some("deliberate failure"),
+        false,
+    );
+    assert_replay(
+        r#"$"($mise.task.name) (error make {msg: 'deliberate failure'}; $usage.args.subject)""#,
+        Some("deliberate failure"),
+        false,
+    );
+}
+
+#[test]
+fn replay_keeps_fallible_pipelines_even_without_a_write() {
+    assert_replay(
+        r#"{subject: ("oops" | into int; $usage.args.subject), task: $mise.task.name}"#,
+        Some("oops"),
+        false,
+    );
+}
+
+#[test]
+fn branch_results_survive_preceding_statements() {
+    assert_replay(
+        r#"if $mise.task.name == "sample" { let x = $mise.task.name; $x } else { "other" }"#,
+        None,
+        false,
+    );
+    assert_replay(
+        r#"if $mise.task.name == "other" { "other" } else { "ok" | save mark.txt; $usage.args.subject }"#,
+        None,
+        true,
+    );
+}
+
+#[test]
+fn native_equality_controls_which_effects_survive() {
+    assert_replay(
+        r#"if 1 == 1.0 { "ok" | save mark.txt }
+$mise.task.name"#,
+        None,
+        true,
+    );
+}
+
+#[test]
+fn replay_uses_nushell_arithmetic() {
+    assert_replay(
+        r#"{ratio: (3 / 2), fraction: (1.5 / 2), equal: (1 == 1.0), task: $mise.task.name} | to json --raw"#,
+        None,
+        false,
+    );
+}
+
+#[test]
+fn open_arithmetic_keeps_the_operand_boundaries() {
+    assert_replay(
+        r#"{n: ((1 + ($mise.task.name | str length)) * 2), task: $mise.task.name} | to json --raw"#,
+        None,
+        false,
+    );
+}
+
+#[test]
+fn planning_follows_the_command_selected_by_usage() {
+    let dir = scripts(&[
+        (
+            "suite/mod.nu",
+            "#!/usr/bin/env nus\n#USAGE subcommand_required #true\n",
+        ),
+        (
+            "suite/write.nu",
+            r#"#!/usr/bin/env nus
+#USAGE arg "<subject>"
+#NUSAGE nusage-input ("record<x: int>")"event" framing="json" required=#true
+{subject: $usage.args.subject, x: $in.x} | to json --raw | save mark.txt
+"#,
+        ),
+    ]);
+    let input = r#"{"x":42}"#;
+    let Some(live) = nus(&dir, "suite/mod.nu", &["write", "abc"], Some(input)) else {
+        return;
+    };
+    assert!(live.status.success(), "{live:?}");
+    let path = dir.join("mark.txt");
+    let expected = std::fs::read(&path).unwrap();
+    let bound = r#"{"cmd":["write"],"args":{"subject":"abc"},"flags":{}}"#;
+    for target in [
+        &["suite/write.nu", "--", "abc"][..],
+        &["suite/mod.nu", "--", "write", "abc"],
+        &["--args-json", bound, "suite/mod.nu"],
+        &["--args-json", bound, "suite/write.nu"],
+    ] {
+        std::fs::remove_file(&path).unwrap();
+        let plan = |payload: &str| {
+            Command::new(env!("CARGO_BIN_EXE_nus"))
+                .current_dir(&dir)
+                .args(["plan", "--strict", "--input-json", payload])
+                .args(target)
+                .output()
+                .unwrap()
+        };
+        let output = plan(input);
+        assert!(output.status.success(), "{target:?}: {output:?}");
+        let report: nusage_nu::plan::PlanReport = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(Path::new(&report.script).ends_with("suite/write.nu"));
+        assert_eq!(report.partial_eval.concrete_writes, ["mark.txt"]);
+        let bad = plan(r#"{"x":"42"}"#);
+        assert!(!bad.status.success());
+        assert!(String::from_utf8_lossy(&bad.stderr).contains("invalid pipeline input"));
+        assert!(!path.exists());
+        let replay = Command::new("nu")
+            .current_dir(&dir)
+            .args(["-n", "-c", &report.partial_eval.residual_script])
+            .output()
+            .unwrap();
+        assert!(replay.status.success(), "{replay:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+    }
+    for (script, message) in [
+        ("suite/mod.nu", "unknown bound command"),
+        ("suite/write.nu", "outside the requested command"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .current_dir(&dir)
+            .args([
+                "plan",
+                "--strict",
+                "--args-json",
+                r#"{"cmd":["other"],"args":{},"flags":{}}"#,
+                script,
+            ])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "{output:?}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn generate_example(dir: &Path, script: &str) {
+    let output = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .args(["generate", script, "--out", "example.nu"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{script}: {output:?}");
+}
+
+#[test]
+fn generated_scripts_share_one_task_context_per_exported_call() {
+    let dir = scripts(&[
+        (
+            "parent.nu",
+            "#!/usr/bin/env nus\nwith-env {MISE_TASK_NAME: inner} { ./child.nu }\n",
+        ),
+        ("child.nu", "#!/usr/bin/env nus\n$mise.task.name\n"),
+    ]);
+    let vars = task_context("outer");
+    let Some(live) = nus_with(&dir, "parent.nu", &[], None, &vars) else {
+        return;
+    };
+    assert_eq!(stdout(&live), "outer", "{live:?}");
+    generate_example(&dir, "parent.nu");
+    let output = generated_module(
+        &dir,
+        &vars,
+        "use example.nu; print (example); $env.MISE_TASK_NAME = 'another'; example",
+    );
+    assert_eq!(
+        stdout(&output).lines().collect::<Vec<_>>(),
+        ["outer", "another"]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn nested_mise_parameter_and_task_context_are_independent() {
+    let dir = scripts(&[
+        (
+            "parent.nu",
+            "#!/usr/bin/env nus\nwith-env {MISE_TASK_NAME: inner} { ./child.nu payload }\n",
+        ),
+        (
+            "child.nu",
+            "#!/usr/bin/env nus\n#USAGE arg \"<mise>\"\n[$usage.args.mise $mise.task.name] | to json --raw\n",
+        ),
+    ]);
+    let vars = task_context("outer");
+    let Some(live) = nus_with(&dir, "parent.nu", &[], None, &vars) else {
+        return;
+    };
+    assert_eq!(stdout(&live), r#"["payload","outer"]"#, "{live:?}");
+    generate_example(&dir, "parent.nu");
+    let output = generated_module(&dir, &vars, "use example.nu; example");
+    assert_eq!(stdout(&output), stdout(&live), "{output:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn capture_analysis_resolves_files_relative_to_the_caller() {
+    for caller in ["run child.nu", "source child.nu"] {
+        let dir = scripts(&[
+            ("nested/main.nu", &format!("#!/usr/bin/env nus\n{caller}\n")),
+            ("nested/child.nu", "#!/usr/bin/env nus\n$mise.task.name\n"),
+            ("child.nu", "'wrong file'\n"),
+        ]);
+        let vars = task_context("sample");
+        let Some(live) = nus_with(&dir, "nested/main.nu", &[], None, &vars) else {
+            return;
+        };
+        assert_eq!(stdout(&live), "sample", "{live:?}");
+        generate_example(&dir, "nested/main.nu");
+        let output = generated_module(&dir, &vars, "use example.nu; example");
+        assert_eq!(stdout(&output), stdout(&live), "{caller}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+fn generated_module(dir: &Path, vars: &[(&str, String)], code: &str) -> Output {
+    let exe = Path::new(env!("CARGO_BIN_EXE_nus")).parent().unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(exe.to_owned())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    Command::new("nu")
+        .current_dir(dir)
+        .env_remove("NUS_MISE")
+        .env_remove("NUS_MISE_VARS")
+        .envs(vars.iter().map(|(k, v)| (*k, v)))
+        .env("PATH", path)
+        .args(["-n", "-c", code])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn mise_binding_runtime_and_isolated_plan_agree() {
+    let dir = scripts(&[
+        ("mise-context", "error make {msg: 'unexpected script'}"),
+        (
+            "report.nu",
+            r#"#!/usr/bin/env nus
+#USAGE arg "<subject>"
+#NUSAGE nusage-input ("record<x: int>")"event" framing="json" required=#true
+def channel [] { $mise.vars.channel }
+$"($mise.task.name) ($mise.project.root) (channel) ($usage.args.subject) ($in.x)"
+"#,
+        ),
+        ("caller.nu", "#!/usr/bin/env nus\n./child.nu child\n"),
+        (
+            "child.nu",
+            "#!/usr/bin/env nus\n#USAGE arg \"<who>\"\n$\"($mise.task.name) ($usage.args.who)\"\n",
+        ),
+        (
+            "local.nu",
+            "#!/usr/bin/env nus\nlet mise = 'local'\n$mise\n",
+        ),
+    ]);
+    let vars = [
+        (
+            "NUS_MISE",
+            r#"{"env":{},"vars":{},"mise_env":["work"]}"#.into(),
+        ),
+        (
+            "NUS_MISE_VARS",
+            r#"[["channel","preview"],["private","do-not-embed"]]"#.into(),
+        ),
+        ("MISE_TASK_NAME", "status".into()),
+        ("MISE_PROJECT_ROOT", "/project".into()),
+        ("MISE_GITHUB_TOKEN", "do-not-embed".into()),
+    ];
+    let input = r#"{"x":42}"#;
+    let Some(live) = nus_with(&dir, "report.nu", &["007"], Some(input), &vars) else {
+        return;
+    };
+    assert!(live.status.success(), "{live:?}");
+    assert_eq!(stdout(&live), "status /project preview 007 42");
+    let nested = nus_with(&dir, "caller.nu", &[], None, &vars).unwrap();
+    assert_eq!(stdout(&nested), "status child", "{nested:?}");
+    assert_eq!(stdout(&nus(&dir, "local.nu", &[], None).unwrap()), "local");
+    // Generate under one task, then invoke the same module under another.
+    for (script, module) in [
+        ("report.nu", "reporter.nu"),
+        ("caller.nu", "nested.nu"),
+        ("local.nu", "standalone.nu"),
+    ] {
+        let generated = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .current_dir(&dir)
+            .args(["generate", script, "--out", module])
+            .envs(vars.iter().map(|(k, v)| (*k, v)))
+            .output()
+            .unwrap();
+        assert!(generated.status.success(), "{generated:?}");
+        let code = std::fs::read_to_string(dir.join(module)).unwrap();
+        assert!(!code.contains("do-not-embed"), "{code}");
+        if script == "local.nu" {
+            assert!(!code.contains("mise-context"), "{code}");
+        }
+    }
+    let generated = generated_module(
+        &dir,
+        &vars,
+        r#"use reporter.nu; use nested.nu
+{x: 42} | reporter '007' | print
+$env.MISE_TASK_NAME = 'changed'
+nested"#,
+    );
+    assert!(generated.status.success(), "{generated:?}");
+    assert_eq!(
+        stdout(&generated).lines().collect::<Vec<_>>(),
+        [stdout(&live), "changed child".to_owned()]
+    );
+    let without_context = generated_module(&dir, &[], "use reporter.nu; {x: 42} | reporter '007'");
+    assert!(!without_context.status.success(), "{without_context:?}");
+    assert!(String::from_utf8_lossy(&without_context.stderr).contains("$mise"));
+    let missing = nus(&dir, "report.nu", &["007"], Some(input)).unwrap();
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("$mise"),
+        "{missing:?}"
+    );
+
+    let script = dir.join("report.nu");
+    nusage::check_script(&script, &[]).unwrap();
+    let (line, _) = nusage::prelude(&script).unwrap();
+    assert!(line.contains("let mise: record"));
+    let context = serde_json::json!({
+        "mise_env": ["work"], "vars": {"channel": "preview", "private": "do-not-embed"},
+        "env": {"MISE_TASK_NAME": "status", "MISE_PROJECT_ROOT": "/project"}
+    });
+    let planned = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(&dir)
+        .args([
+            "plan",
+            "--strict",
+            "--input-json",
+            input,
+            "--context-json",
+            &context.to_string(),
+            "report.nu",
+            "--",
+            "007",
+        ])
+        .env("NUS_MISE", "must not be read")
+        .env("NUS_MISE_VARS", "must not be read")
+        .env("MISE_TASK_NAME", "unrelated")
+        .env("PATH", &dir)
+        .output()
+        .unwrap();
+    assert!(planned.status.success(), "{planned:?}");
+    assert!(!stdout(&planned).contains("do-not-embed"));
+    let report: nusage_nu::plan::PlanReport = serde_json::from_slice(&planned.stdout).unwrap();
+    assert_eq!(report.analysis.kind, nusage::AnalysisKind::Closed);
+    assert!(
+        report
+            .static_audit
+            .requirements
+            .iter()
+            .any(|r| r.capability == "task-context")
+    );
+    assert!(report.analysis.still_requires.is_empty());
+    let replay = Command::new("nu")
+        .args(["-n", "-c", &report.partial_eval.residual_script])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&replay), stdout(&live), "{replay:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn mise_binding_follows_the_dispatched_project_and_native_cache() {
+    if Command::new("mise").arg("--version").output().is_err() {
+        assert_ne!(
+            std::env::var("CI").as_deref(),
+            Ok("true"),
+            "CI requires mise"
+        );
+        eprintln!("skipped: mise is not on PATH");
+        return;
+    }
+    let dir = scripts(&[
+        ("mise.toml", include_str!("mise/mise.toml")),
+        ("shared.toml", include_str!("mise/shared.toml")),
+        ("status.nu", include_str!("mise/status.nu")),
+        (
+            "agent/agy/mise.toml",
+            include_str!("mise/agent/agy/mise.toml"),
+        ),
+        (
+            "agent/agy/mise.preview.toml",
+            include_str!("mise/agent/agy/mise.preview.toml"),
+        ),
+    ]);
+    let child = dir.join("agent/agy");
+    let path = std::env::join_paths(
+        std::iter::once(
+            Path::new(env!("CARGO_BIN_EXE_nus"))
+                .parent()
+                .unwrap()
+                .to_owned(),
+        )
+        .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let run = |project: &Path, task: &str, profile: &str, subject: &str, expected: &str| {
+        let out = Command::new("mise")
+            .current_dir(&dir)
+            .env_clear()
+            .envs(mise_isolated_env(&dir))
+            .env("HOME", dir.join(".home"))
+            .env("PATH", &path)
+            .env("MISE_EXPERIMENTAL", "1")
+            .env("MISE_OFFLINE", "1")
+            .args([
+                "-E",
+                profile,
+                "run",
+                "-q",
+                "--report-file",
+                "run.json",
+                task,
+                subject,
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{task}: {out:?}");
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("run.json")).unwrap()).unwrap();
+        assert_eq!(report["tasks"][0]["status"], expected, "{report}");
+        let bytes = std::fs::read(project.join("status.json")).unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(result["task"], task);
+        assert_eq!(result["project"], project.to_str().unwrap());
+        assert_eq!(result["config"], project.to_str().unwrap());
+        assert_eq!(result["workspace"], dir.to_str().unwrap());
+        assert_eq!(result["profiles"], serde_json::json!([profile]));
+        assert_eq!(result["runtime"], "system");
+        assert_eq!(result["subject"], subject);
+        result
+    };
+    assert_eq!(
+        run(&dir, "//:status", "work", "007", "passed")["channel"],
+        "stable"
+    );
+    let first = run(&child, "//agent/agy:status", "work", "007", "passed");
+    assert_eq!(first["channel"], "experimental");
+    assert!(first["usage_cli"].is_null());
+    let preview = run(&child, "//agent/agy:status", "preview", "007", "passed");
+    assert_eq!(preview["channel"], "preview");
+    assert_eq!(preview["usage_cli"], "system");
+    run(&child, "//agent/agy:status", "review", "007", "passed");
+    run(&child, "//agent/agy:status", "review", "008", "passed");
+    std::fs::remove_file(child.join("status.json")).unwrap();
+    assert_eq!(
+        run(&child, "//agent/agy:status", "work", "007", "cached"),
+        first
+    );
+
+    // Replay the same file task with the known child inputs and no running Mise host.
+    let script = dir.join("status.nu");
+    nusage::check_script(&script, &[]).unwrap();
+    let open = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(&child)
+        .env_clear()
+        .env("PATH", &dir)
+        .args(["plan", "--strict"])
+        .arg(&script)
+        .args(["--", "007"])
+        .output()
+        .unwrap();
+    assert!(open.status.success(), "{open:?}");
+    let open: nusage_nu::plan::PlanReport = serde_json::from_slice(&open.stdout).unwrap();
+    assert_eq!(open.analysis.kind, nusage::AnalysisKind::Open);
+    assert!(
+        open.analysis
+            .still_requires
+            .iter()
+            .any(|r| r.capability == "task-context")
+    );
+    let residual = &open.partial_eval.residual_script;
+    assert!(residual.contains("$mise.task.name"), "{residual}");
+    assert!(residual.contains("\"007\""), "{residual}");
+    assert!(!residual.contains("$usage"), "{residual}");
+    let context = serde_json::json!({
+        "mise_env": ["work"],
+        "tools": {"nu": {"version": "system"}},
+        "vars": {"channel": "experimental"},
+        "env": {
+            "MISE_TASK_NAME": "//agent/agy:status",
+            "MISE_CONFIG_ROOT": child,
+            "MISE_PROJECT_ROOT": child,
+            "MISE_MONOREPO_ROOT": dir
+        }
+    });
+    let planned = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(&child)
+        .env_clear()
+        .env("PATH", &dir)
+        .args(["plan", "--strict", "--context-json", &context.to_string()])
+        .arg(&script)
+        .args(["--", "007"])
+        .output()
+        .unwrap();
+    assert!(planned.status.success(), "{planned:?}");
+    let report: nusage_nu::plan::PlanReport = serde_json::from_slice(&planned.stdout).unwrap();
+    assert_eq!(report.analysis.kind, nusage::AnalysisKind::Closed);
+    let output = child.join("status.json");
+    std::fs::remove_file(&output).unwrap();
+    // Resolve Nu before entering the project so a PATH shim cannot reactivate Mise.
+    let exe = Command::new("nu")
+        .args(["-n", "-c", "$nu.current-exe"])
+        .output()
+        .unwrap();
+    assert!(exe.status.success(), "{exe:?}");
+    let replay = Command::new(stdout(&exe))
+        .current_dir(&child)
+        .env_clear()
+        .env("PATH", &dir)
+        .args(["-n", "-c", &report.partial_eval.residual_script])
+        .output()
+        .unwrap();
+    assert!(replay.status.success(), "{replay:?}");
+    let replayed: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+    assert_eq!(replayed, first);
+
+    // The shared file is also an input when the child runs it.
+    let revised = include_str!("mise/status.nu").replace("$mise.vars.channel", "'revised'");
+    std::fs::write(script, revised).unwrap();
+    assert_eq!(
+        run(&child, "//agent/agy:status", "work", "007", "passed")["channel"],
+        "revised"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn module_scripts_mise_extends_and_task_type_annotations_work_end_to_end() {
+    if Command::new("mise").arg("--version").output().is_err() {
+        assert!(
+            std::env::var("CI").as_deref() != Ok("true"),
+            "CI runs Mise integration tests, and mise is not on PATH"
+        );
+        eprintln!("skipped: mise is not on PATH");
+        return;
+    }
     let dir = scripts(&[
+        ("mise.toml", ""),
         (
             ".config/mise/conf.d/core.toml",
             r#"
@@ -511,30 +1227,63 @@ def main [usage] {
 "#,
         ),
     ]);
+    let mise_env = mise_isolated_env(&dir);
 
-    // 1. `#MISE extends="resource"` + `def main [usage]`: bare call resolves `nu`, `--assert` succeeds silently.
-    let Some(bin_ok) = nus(&dir, ".config/mise/tasks/env/bin.nu", &["nu"], None) else {
+    // 0. Untrusted Mise config must NOT be bypassed by private TOML discovery.
+    let untrusted_env: Vec<(&str, String)> = mise_env
+        .iter()
+        .filter(|(k, _)| *k != "MISE_TRUSTED_CONFIG_PATHS")
+        .cloned()
+        .collect();
+    let Some(untrusted) = nus_with(
+        &dir,
+        ".config/mise/tasks/env/bin.nu",
+        &["nu"],
+        None,
+        &untrusted_env,
+    ) else {
         return;
     };
+    assert!(
+        !untrusted.status.success(),
+        "untrusted Mise workspace must fail through native Mise, got: {untrusted:?}"
+    );
+    let untrusted_err = String::from_utf8_lossy(&untrusted.stderr);
+    assert!(
+        untrusted_err.contains("not trusted"),
+        "expected native Mise trust diagnostic, got: {untrusted_err}"
+    );
+
+    // 1. `#MISE extends="resource"` + `def main [usage]`: bare call resolves `nu`, `--assert` succeeds silently.
+    let bin_ok = nus_with(
+        &dir,
+        ".config/mise/tasks/env/bin.nu",
+        &["nu"],
+        None,
+        &mise_env,
+    )
+    .unwrap();
     assert!(bin_ok.status.success(), "{bin_ok:?}");
     assert!(stdout(&bin_ok).contains("nu"), "{bin_ok:?}");
 
-    let bin_assert = nus(
+    let bin_assert = nus_with(
         &dir,
         ".config/mise/tasks/env/bin.nu",
         &["nu", "--assert"],
         None,
+        &mise_env,
     )
     .unwrap();
     assert!(bin_assert.status.success(), "{bin_assert:?}");
     assert_eq!(stdout(&bin_assert), "");
 
-    // 2. Task-backed KDL type `(env:bin)` and union `oneof<demo:item, env:bin>` resolve in-process.
-    let open_ok = nus(
+    // 2. Task-backed KDL type `(env:bin)` and union `oneof<demo:item, env:bin>` resolve in-process via native Mise.
+    let open_ok = nus_with(
         &dir,
         ".config/mise/tasks/app/open.nu",
         &["--target", "ITEM-1"],
         None,
+        &mise_env,
     )
     .unwrap();
     assert!(open_ok.status.success(), "{open_ok:?}");
@@ -544,11 +1293,12 @@ def main [usage] {
     );
 
     // 3. Invalid `(env:bin)` fails before `open.nu` runs.
-    let open_bad = nus(
+    let open_bad = nus_with(
         &dir,
         ".config/mise/tasks/app/open.nu",
         &["--bin", "definitely-not-a-real-binary-xyz"],
         None,
+        &mise_env,
     )
     .unwrap();
     assert!(!open_bad.status.success(), "{open_bad:?}");
@@ -556,13 +1306,14 @@ def main [usage] {
     assert!(stderr.contains("executable not found"), "{stderr}");
 
     // 4. `nus prelude` types `$usage.flags.bin` as `path` and `$usage.flags.target` as `oneof<...>`.
-    let prelude = Command::new(env!("CARGO_BIN_EXE_nus"))
+    let mut prelude_cmd = Command::new(env!("CARGO_BIN_EXE_nus"));
+    prelude_cmd
         .args([
             "prelude",
             &dir.join(".config/mise/tasks/app/open.nu").to_string_lossy(),
         ])
-        .output()
-        .unwrap();
+        .envs(mise_env.iter().map(|(k, v)| (*k, v)));
+    let prelude = prelude_cmd.output().unwrap();
     assert!(prelude.status.success(), "{prelude:?}");
     let prelude_line = stdout(&prelude);
     assert!(prelude_line.contains("bin: path"), "{prelude_line}");
@@ -570,6 +1321,437 @@ def main [usage] {
         prelude_line.contains("record<kind: string, id: string>"),
         "{prelude_line}"
     );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn mise_active_vs_inactive_fragments_unavailable_mise_and_explicit_context() {
+    if Command::new("mise").arg("--version").output().is_err()
+        || Command::new("nu").arg("--version").output().is_err()
+    {
+        assert!(
+            std::env::var("CI").as_deref() != Ok("true"),
+            "CI requires both mise and nu on PATH"
+        );
+        return;
+    }
+    let dir = scripts(&[
+        (
+            "mise.toml",
+            r#"
+[task_templates.change]
+file = ".config/mise/lib/change.nu"
+"#,
+        ),
+        (
+            "mise.demo.toml",
+            r#"
+[task_templates.demo_tpl]
+usage = """
+flag (int)"--count <n>" default="3"
+"""
+
+[tasks."demo:only"]
+extends = "change"
+"#,
+        ),
+        (
+            ".config/mise/lib/change.nu",
+            r#"#!/usr/bin/env nus
+export def parse [kind: string, raw: string]: nothing -> record<kind: string, id: string> {
+  {kind: $kind, id: $raw}
+}
+def main [usage] { $usage }
+"#,
+        ),
+        (
+            ".config/mise/tasks/env/demo.nu",
+            r#"#!/usr/bin/env nus
+#MISE extends="demo_tpl"
+#USAGE arg "<name>"
+def main [usage] { {name: $usage.args.name, count: $usage.flags.count} | to nuon }
+"#,
+        ),
+        (
+            ".config/mise/tasks/app/use_demo.nu",
+            r#"#!/usr/bin/env nus
+#USAGE flag (demo:only)"--item <id>" default="X-1"
+def main [usage] { $usage.flags.item | to nuon }
+"#,
+        ),
+        (
+            "standalone.nu",
+            r#"#!/usr/bin/env nus
+#USAGE arg (int)"<n>"
+def main [usage] { $usage.args.n + 1 }
+"#,
+        ),
+    ]);
+
+    let base_env = mise_isolated_env(&dir);
+    let mut demo_env = base_env.clone();
+    demo_env.push(("MISE_ENV", "demo".into()));
+
+    // 1. Inactive `mise.demo.toml` (MISE_ENV unset): both `#MISE extends="demo_tpl"` and `(demo:only)` fail closed.
+    let mut inactive_extends = Command::new(env!("CARGO_BIN_EXE_nus"));
+    inactive_extends
+        .arg(dir.join(".config/mise/tasks/env/demo.nu"))
+        .arg("alpha")
+        .env_remove("MISE_ENV")
+        .envs(base_env.iter().map(|(k, v)| (*k, v)));
+    let out = inactive_extends.output().unwrap();
+    assert!(
+        !out.status.success(),
+        "inactive template must fail: {out:?}"
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("demo_tpl") && err.contains("not found"),
+        "expected native Mise inactive-template diagnostic, got: {err}"
+    );
+
+    let mut inactive_task_type = Command::new(env!("CARGO_BIN_EXE_nus"));
+    inactive_task_type
+        .arg(dir.join(".config/mise/tasks/app/use_demo.nu"))
+        .env_remove("MISE_ENV")
+        .envs(base_env.iter().map(|(k, v)| (*k, v)));
+    let out = inactive_task_type.output().unwrap();
+    assert!(
+        !out.status.success(),
+        "inactive task type must fail: {out:?}"
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("demo:only"),
+        "expected diagnostic naming `demo:only`, got: {err}"
+    );
+
+    // 2. Active `MISE_ENV=demo`: both `#MISE extends="demo_tpl"` (preserving KDL `(int)` type!) and `(demo:only)` succeed.
+    let active_extends = nus_with(
+        &dir,
+        ".config/mise/tasks/env/demo.nu",
+        &["alpha"],
+        None,
+        &demo_env,
+    )
+    .unwrap();
+    assert!(active_extends.status.success(), "{active_extends:?}");
+    assert_eq!(stdout(&active_extends), "{name: alpha, count: 3}");
+
+    let active_task_type = nus_with(
+        &dir,
+        ".config/mise/tasks/app/use_demo.nu",
+        &["--item", "D-7"],
+        None,
+        &demo_env,
+    )
+    .unwrap();
+    assert!(active_task_type.status.success(), "{active_task_type:?}");
+    assert_eq!(
+        stdout(&active_task_type),
+        "{kind: \"demo:only\", id: \"D-7\"}"
+    );
+
+    // 3. Unavailable `mise` on PATH: standalone script succeeds; Mise-dependent scripts fail with explicit diagnostics.
+    let nu_bin = Command::new("nu")
+        .args(["-n", "-c", "$nu.current-exe"])
+        .output()
+        .unwrap();
+    let nu_path = PathBuf::from(String::from_utf8_lossy(&nu_bin.stdout).trim());
+    let no_mise_bin = dir.join(".no-mise-bin");
+    std::fs::create_dir_all(&no_mise_bin).unwrap();
+    std::os::unix::fs::symlink(&nu_path, no_mise_bin.join("nu")).unwrap();
+    let no_mise_path = no_mise_bin.to_string_lossy().into_owned();
+
+    let standalone_ok = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .arg(dir.join("standalone.nu"))
+        .arg("41")
+        .env("PATH", &no_mise_path)
+        .output()
+        .unwrap();
+    assert!(
+        standalone_ok.status.success(),
+        "standalone script must not need mise on PATH: {standalone_ok:?}"
+    );
+    assert_eq!(stdout(&standalone_ok), "42");
+
+    let no_mise_extends = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "prelude",
+            &dir.join(".config/mise/tasks/env/demo.nu").to_string_lossy(),
+        ])
+        .env("PATH", &no_mise_path)
+        .output()
+        .unwrap();
+    assert!(!no_mise_extends.status.success(), "{no_mise_extends:?}");
+    let err = String::from_utf8_lossy(&no_mise_extends.stderr);
+    assert!(
+        err.contains("demo_tpl") && err.contains("mise"),
+        "expected unavailable-mise diagnostic for #MISE extends, got: {err}"
+    );
+
+    let no_mise_task_type = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "prelude",
+            &dir.join(".config/mise/tasks/app/use_demo.nu")
+                .to_string_lossy(),
+        ])
+        .env("PATH", &no_mise_path)
+        .output()
+        .unwrap();
+    assert!(!no_mise_task_type.status.success(), "{no_mise_task_type:?}");
+    let err = String::from_utf8_lossy(&no_mise_task_type.stderr);
+    assert!(
+        err.contains("demo:only") && err.contains("mise"),
+        "expected unavailable-mise diagnostic for task type, got: {err}"
+    );
+
+    // 4. Explicit supplied facts (`SpecContext`) resolve both `#MISE extends` and `(demo:only)` without invoking Mise.
+    let mut spec_ctx = nusage::SpecContext::default();
+    spec_ctx.templates.insert(
+        "demo_tpl".into(),
+        nusage::SuppliedTemplate {
+            usage: "flag (int)\"--count <n>\" default=\"9\"\n".into(),
+            source_dir: Some(dir.clone()),
+        },
+    );
+    spec_ctx.task_types.insert(
+        "demo:only".into(),
+        nusage::SuppliedTaskType {
+            module: dir.join(".config/mise/lib/change.nu"),
+            return_type: None,
+            kind_arg: None,
+        },
+    );
+    let parsed = nusage::parse_with_context(
+        &dir.join(".config/mise/tasks/env/demo.nu"),
+        &["beta".into()],
+        Some(&spec_ctx),
+    )
+    .unwrap();
+    match parsed {
+        nusage::Parsed::Record(val) => {
+            assert_eq!(
+                nusage_nu::nuon(&val),
+                "{cmd: [], args: {name: beta}, flags: {count: 9}}"
+            );
+        }
+        _ => panic!("expected Parsed::Record"),
+    }
+    nusage::check_script_with_context(
+        &dir.join(".config/mise/tasks/app/use_demo.nu"),
+        &[],
+        Some(&[]),
+        Some(&spec_ctx),
+    )
+    .unwrap();
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn mise_task_dir_different_from_config_root_and_inherited_includes() {
+    if Command::new("mise").arg("--version").output().is_err()
+        || Command::new("nu").arg("--version").output().is_err()
+    {
+        assert!(
+            std::env::var("CI").as_deref() != Ok("true"),
+            "CI requires both mise and nu on PATH"
+        );
+        return;
+    }
+    let dir = scripts(&[
+        (
+            "mise.toml",
+            r#"
+[task_templates.tpl_inc]
+usage = """
+include file="../../conf.d/inc.kdl"
+"""
+
+[task_templates.tpl_tera]
+usage = """
+include file="{{config_root}}/.config/mise/conf.d/inc.kdl"
+"""
+
+[task_templates.change_in_sub]
+file = ".config/mise/lib/change.nu"
+dir = "sub"
+
+[tasks."demo:sub_item"]
+extends = "change_in_sub"
+"#,
+        ),
+        (
+            ".config/mise/conf.d/inc.kdl",
+            "flag (int)\"--inc-n <n>\" default=\"7\"\n",
+        ),
+        (
+            ".config/mise/lib/change.nu",
+            r#"#!/usr/bin/env nus
+export def parse [kind: string, raw: string]: nothing -> record<kind: string, id: string> {
+  {kind: $kind, id: $raw}
+}
+def main [usage] { $usage }
+"#,
+        ),
+        // Decoy files inside working directory `sub/` to prove `task.dir` is never confused with `config_root` or `spec_dir`.
+        (
+            "sub/.config/mise/conf.d/inc.kdl",
+            "flag (int)\"--inc-n <n>\" default=\"999\"\n",
+        ),
+        (
+            "sub/.config/mise/lib/change.nu",
+            r#"#!/usr/bin/env nus
+export def parse [kind: string, raw: string]: nothing -> record<kind: string, id: string> {
+  {kind: "DECOY", id: $raw}
+}
+def main [usage] { $usage }
+"#,
+        ),
+        (
+            ".config/mise/tasks/env/rel_inc.nu",
+            r#"#!/usr/bin/env nus
+#MISE extends="tpl_inc"
+#MISE dir="sub"
+#USAGE arg "<name>"
+def main [usage] { {name: $usage.args.name, inc_n: $usage.flags.inc_n, ty: ($usage.flags.inc_n | describe)} | to nuon }
+"#,
+        ),
+        (
+            ".config/mise/tasks/env/tera_inc.nu",
+            r#"#!/usr/bin/env nus
+#MISE extends="tpl_tera"
+#MISE dir="sub"
+#USAGE arg "<name>"
+def main [usage] { {name: $usage.args.name, inc_n: $usage.flags.inc_n} | to nuon }
+"#,
+        ),
+        (
+            ".config/mise/tasks/app/use_sub_item.nu",
+            r#"#!/usr/bin/env nus
+#USAGE flag (demo:sub_item)"--item <id>" default="S-1"
+def main [usage] { $usage.flags.item | to nuon }
+"#,
+        ),
+    ]);
+    let mise_env = mise_isolated_env(&dir);
+
+    // 1. Inherited relative `include` with `#MISE dir="sub"` resolves relative to the script's directory
+    //    (matching native Mise, never `task.dir`), preserving KDL `(int)` type annotation.
+    let rel_ok = nus_with(
+        &dir,
+        ".config/mise/tasks/env/rel_inc.nu",
+        &["alpha"],
+        None,
+        &mise_env,
+    )
+    .unwrap();
+    assert!(rel_ok.status.success(), "{rel_ok:?}");
+    assert_eq!(stdout(&rel_ok), "{name: alpha, inc_n: 7, ty: int}");
+    let rel_prelude = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "prelude",
+            &dir.join(".config/mise/tasks/env/rel_inc.nu")
+                .to_string_lossy(),
+        ])
+        .envs(mise_env.iter().map(|(k, v)| (*k, v)))
+        .output()
+        .unwrap();
+    assert!(rel_prelude.status.success(), "{rel_prelude:?}");
+    assert!(
+        stdout(&rel_prelude).contains("inc_n: int"),
+        "{}",
+        stdout(&rel_prelude)
+    );
+
+    // 2. Unexpanded `{{config_root}}` in `[task_templates.tpl_tera].usage` is NOT locally expanded
+    //    (especially never substituted with `task.dir` = `sub/`!): fails closed with a diagnostic.
+    let tera_fail = nus_with(
+        &dir,
+        ".config/mise/tasks/env/tera_inc.nu",
+        &["alpha"],
+        None,
+        &mise_env,
+    )
+    .unwrap();
+    assert!(
+        !tera_fail.status.success(),
+        "unexpanded Tera in template usage must fail closed instead of locally expanding config_root: {tera_fail:?}"
+    );
+    let tera_err = String::from_utf8_lossy(&tera_fail.stderr);
+    assert!(
+        tera_err.contains("unexpanded Tera") && tera_err.contains("templates"),
+        "expected explicit unexpanded-Tera diagnostic, got: {tera_err}"
+    );
+
+    // Valid control: explicit resolved `templates` facts resolve `tera_inc.nu` cleanly with KDL `(int)` preserved.
+    let mut explicit_ctx = nusage::SpecContext::default();
+    explicit_ctx.templates.insert(
+        "tpl_tera".into(),
+        nusage::SuppliedTemplate {
+            usage: format!(
+                "include file={:?}\n",
+                dir.join(".config/mise/conf.d/inc.kdl").to_string_lossy()
+            ),
+            source_dir: Some(dir.clone()),
+        },
+    );
+    match nusage::parse_with_context(
+        &dir.join(".config/mise/tasks/env/tera_inc.nu"),
+        &["alpha".into()],
+        Some(&explicit_ctx),
+    )
+    .unwrap()
+    {
+        nusage::Parsed::Record(val) => {
+            assert_eq!(
+                nusage_nu::nuon(&val),
+                "{cmd: [], args: {name: alpha}, flags: {inc_n: 7}}"
+            );
+        }
+        _ => panic!("expected Parsed::Record"),
+    }
+
+    // 3. Relative `task.file` on a TOML task with `dir = "sub"` != `config_root`: must NOT silently
+    //    pick up the decoy file in `sub/`; fails closed with diagnostic requiring explicit `task_types` context.
+    let sub_item_fail = nus_with(
+        &dir,
+        ".config/mise/tasks/app/use_sub_item.nu",
+        &[],
+        None,
+        &mise_env,
+    )
+    .unwrap();
+    assert!(
+        !sub_item_fail.status.success(),
+        "relative task.file with dir != config_root must not load decoy from working dir: {sub_item_fail:?}"
+    );
+    let sub_err = String::from_utf8_lossy(&sub_item_fail.stderr);
+    assert!(
+        sub_err.contains("demo:sub_item") && sub_err.contains("config_root"),
+        "expected diagnostic distinguishing task dir from config_root, got: {sub_err}"
+    );
+
+    // Valid control: explicit `task_types` resolves `use_sub_item.nu` cleanly against the real module.
+    explicit_ctx.task_types.insert(
+        "demo:sub_item".into(),
+        nusage::SuppliedTaskType {
+            module: dir.join(".config/mise/lib/change.nu"),
+            return_type: None,
+            kind_arg: None,
+        },
+    );
+    nusage::check_script_with_context(
+        &dir.join(".config/mise/tasks/app/use_sub_item.nu"),
+        &[],
+        Some(&[]),
+        Some(&explicit_ctx),
+    )
+    .unwrap();
 
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -830,4 +2012,62 @@ cmd show {
         serde_json::json!(["one", "First item", "one", "origin", {"start":line.len()-2, "end":line.len()}, "academy", "running"])
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn check_script_and_prelude_do_not_privately_discover_unactivated_mise_conf_d() {
+    let dir = std::env::temp_dir().join(format!(
+        "nusage-check-no-private-mise-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".config/mise/conf.d/ghost")).unwrap();
+    std::fs::create_dir_all(dir.join("scripts")).unwrap();
+    std::fs::write(dir.join("mise.toml"), "").unwrap();
+    let ghost_spec = dir.join(".config/mise/conf.d/ghost/ghost.usage.kdl");
+    std::fs::write(
+        &ghost_spec,
+        "name \"ghost\"\nbin \"ghost\"\ncmd \"run\" {\n    nusage-error \"GhostFail\" code=2 channel=\"none\"\n}\n",
+    )
+    .unwrap();
+    let script = dir.join("scripts/caller.nu");
+    std::fs::write(&script, "#!/usr/bin/env nus\nghost run\n").unwrap();
+
+    // Without supplying `--spec` (or active module import), `check_script` and `nus check` CLI
+    // must NOT privately scan `.config/mise/conf.d/`.
+    nusage::check_script(&script, &[]).expect(
+        "check_script must not privately discover unactivated .config/mise/conf.d/*.usage.kdl",
+    );
+    let cli_ok = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args(["check", script.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        cli_ok.status.success(),
+        "nus check must not privately discover unactivated .config/mise/conf.d/*.usage.kdl: {}",
+        String::from_utf8_lossy(&cli_ok.stderr)
+    );
+
+    // Valid control: when `ghost.usage.kdl` IS explicitly supplied, `check_script` and `nus check --spec` catch the unhandled error!
+    let err = nusage::check_script(&script, std::slice::from_ref(&ghost_spec))
+        .expect_err("explicitly supplied spec must still be enforced");
+    assert!(err.message.contains("GhostFail"), "{err}");
+
+    let cli_err = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "check",
+            "--spec",
+            ghost_spec.to_str().unwrap(),
+            script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!cli_err.status.success());
+    assert!(
+        String::from_utf8_lossy(&cli_err.stderr).contains("GhostFail"),
+        "{}",
+        String::from_utf8_lossy(&cli_err.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

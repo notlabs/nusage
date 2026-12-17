@@ -25,15 +25,18 @@ pub use effect::{CommandEffects, EffectKind, EffectSpec, NODE as EFFECT_NODE};
 pub use error::Diagnostic;
 pub use errors::{CommandErrors, ErrorChannel, ErrorMatcher, ErrorSpec, NODE as ERROR_NODE};
 pub use header::{
-    Header, HeaderNode, ScriptHeader, Texts, read_header, read_header_in, read_subcommand_header,
+    Header, HeaderNode, ScriptHeader, Texts, own_output_type, read_header, read_header_in,
+    read_header_with_context, read_subcommand_header, script_mise_extends,
 };
 pub use input::{
     CommandInputs, ENCODE as INPUT_ENCODE_NODE, InputSpec, NODE as INPUT_NODE,
     VIA as INPUT_VIA_NODE,
 };
 pub use merge::merge_kdl;
+pub use mise::{SpecContext, SuppliedTaskType, SuppliedTemplate};
 pub use require::{CommandRequirements, NODE as REQUIRE_NODE, RequirementSpec};
 pub use tree::{
     Assembled, CommandPath, Provider, Source, assemble, assemble_http, assemble_in,
-    assemble_protocol, assemble_text, assemble_with, command_at,
+    assemble_in_with_context, assemble_protocol, assemble_text, assemble_with,
+    assemble_with_context, command_at, is_task_type_name, task_type_refs,
 };

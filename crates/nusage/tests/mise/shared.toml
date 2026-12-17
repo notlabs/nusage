@@ -1,0 +1,7 @@
+[status]
+extends = "nus"
+description = "Show project status"
+file = "{{vars.status_script}}"
+cache = { enabled = true, env = ["MISE_ENV"] }
+sources = ["mise.toml"]
+outputs = ["status.json"]

@@ -11,10 +11,10 @@ use std::sync::Arc;
 
 use nu_protocol::ast::Block;
 use nu_protocol::engine::{EngineState, StateWorkingSet};
-use nu_protocol::{DeclId, Span, Value};
+use nu_protocol::{DeclId, Span, Value, VarId};
 use nusage_spec::EffectKind;
 
-use crate::check::ENGINE;
+use crate::check::{ENGINE, host_record};
 pub use catalog::{Classification, EffectCatalog, classify_effects};
 pub use errors::{check_script_errors, check_script_errors_with_header};
 
@@ -70,22 +70,132 @@ pub struct MiseTaskContext {
     pub usage_spec: Option<serde_json::Value>,
 }
 
+/// Which host context representation supplied [`MiseContext`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MiseContextKind {
+    /// Native `mise tasks info --json <task>` task definition.
+    TaskInfo,
+    /// Native Mise run Tera template context (`mise_env`, `tools`, `config_root`, `cwd`, `vars`).
+    TemplateContext,
+    /// Explicit nusage `MiseContext` object (`active_profiles`, `selected_tools`, `task`, `templates`, `task_types`, ...).
+    Explicit,
+}
+
+impl MiseContextKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TaskInfo => "task_info",
+            Self::TemplateContext => "template_context",
+            Self::Explicit => "explicit",
+        }
+    }
+}
+
+/// Selected Mise tool entry preserving both `version` and optional installed `path` (matching Mise run Tera `tools.<name>`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MiseTool {
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+}
+
+impl MiseTool {
+    pub fn version(version: impl Into<String>) -> Self {
+        Self {
+            version: version.into(),
+            path: None,
+        }
+    }
+
+    pub fn with_path(version: impl Into<String>, path: impl Into<PathBuf>) -> Self {
+        Self {
+            version: version.into(),
+            path: Some(path.into()),
+        }
+    }
+}
+
+impl From<String> for MiseTool {
+    fn from(version: String) -> Self {
+        Self::version(version)
+    }
+}
+
+impl From<&str> for MiseTool {
+    fn from(version: &str) -> Self {
+        Self::version(version)
+    }
+}
+
+fn deserialize_selected_tools<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, MiseTool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum RawTool {
+        Version(String),
+        Full(MiseTool),
+    }
+
+    let raw: BTreeMap<String, RawTool> = serde::Deserialize::deserialize(deserializer)?;
+    let mut out = BTreeMap::new();
+    for (name, val) in raw {
+        if name.trim().is_empty() {
+            return Err(serde::de::Error::custom(
+                "`selected_tools` keys must be non-empty tool names",
+            ));
+        }
+        let tool = match val {
+            RawTool::Version(version) => MiseTool::version(version),
+            RawTool::Full(tool) => tool,
+        };
+        if tool.version.trim().is_empty() {
+            return Err(serde::de::Error::custom(format!(
+                "`selected_tools.{name}.version` must be a non-empty string"
+            )));
+        }
+        if let Some(ref p) = tool.path
+            && p.as_os_str().is_empty()
+        {
+            return Err(serde::de::Error::custom(format!(
+                "`selected_tools.{name}.path` must be a non-empty path"
+            )));
+        }
+        out.insert(name, tool);
+    }
+    Ok(out)
+}
+
 /// Host-supplied activation context (`SuppliedContext` / `MiseContext`).
 ///
 /// Activation, config discovery, caching, gates, and routing belong to the host (Mise).
 /// When supplied, `nusage` treats this context as authoritative instead of rediscovering config files or inferring active profiles from file presence.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MiseContext {
+    /// Lexical value supplied by the host. A task description or a capability alone cannot supply it.
+    /// Kept separate from the normalized, serializable context summary.
+    #[serde(skip)]
+    pub binding: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<MiseContextKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<MiseTaskContext>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_profiles: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_fragments: Vec<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub selected_tools: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env: BTreeMap<String, serde_json::Value>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_selected_tools"
+    )]
+    pub selected_tools: BTreeMap<String, MiseTool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vars: BTreeMap<String, serde_json::Value>,
     /// Capabilities provided by the host (e.g. `"credential:github"`, `"network"`, `"task-context"`).
@@ -94,10 +204,26 @@ pub struct MiseContext {
     pub capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_root: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nu_lib_dirs: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub usage_specs: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub templates: BTreeMap<String, nusage_spec::SuppliedTemplate>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub task_types: BTreeMap<String, nusage_spec::SuppliedTaskType>,
+}
+
+impl MiseContext {
+    /// Extract the [`nusage_spec::SpecContext`] facts carried by this context (`templates` and `task_types`).
+    pub fn spec_context(&self) -> nusage_spec::SpecContext {
+        nusage_spec::SpecContext {
+            templates: self.templates.clone(),
+            task_types: self.task_types.clone(),
+        }
+    }
 }
 
 /// Structured inputs to [`plan_script`].
@@ -113,7 +239,7 @@ pub struct PlanInput {
     pub pipeline_input: PipelineInput,
     /// Whether the caller already validated `pipeline_input` against the command's full declared `nusage-input` contract (including any external JSON Schema file and native Nu input type).
     pub input_validated: bool,
-    /// Concrete `$env` / template var overrides for partial evaluation.
+    /// Concrete `$env` overrides for partial evaluation, independent of `$mise.vars`.
     pub vars: BTreeMap<String, serde_json::Value>,
     /// Capabilities provided by the host context (discharges `nusage-require`, never erases `nusage-effect`).
     pub capabilities: Vec<String>,
@@ -135,7 +261,12 @@ pub struct PlanInput {
     pub external_unsupported: Vec<String>,
 }
 
-/// Complete Phase A + Phase B report matching `plan-report.schema.json` (`schema_version = 2`).
+/// Current wire schema version emitted by [`PlanReport`] (`plan-report.schema.json`).
+///
+/// Version 3 introduces structured `context.selected_tools` (`{ version, path? }`) and explicit `context.kind`, `context.config_root`, and `context.cwd` projection fields.
+pub const PLAN_REPORT_SCHEMA_VERSION: u32 = 3;
+
+/// Complete Phase A + Phase B report matching `plan-report.schema.json` (`schema_version = 3`).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PlanReport {
     pub schema_version: u32,
@@ -169,6 +300,8 @@ pub struct CallRepresentation {
 /// Summary of the host-supplied context (`SuppliedContext` / `MiseContext`) used for analysis.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct SuppliedContextSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<MiseContextKind>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_profiles: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -176,7 +309,11 @@ pub struct SuppliedContextSummary {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provided_capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub selected_tools: BTreeMap<String, String>,
+    pub selected_tools: BTreeMap<String, MiseTool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 /// Disjoint complete partition of [`Analysis`] (`nusage.tonto`: `analysisKinds`).
@@ -360,6 +497,8 @@ pub(crate) struct MiseHeader {
 /// Parsed program state held over a single `EngineState` / `StateWorkingSet`.
 pub(crate) struct ParsedProgram<'a> {
     pub working_set: StateWorkingSet<'a>,
+    pub usage_id: VarId,
+    pub mise_id: VarId,
     pub root_block: Arc<Block>,
     pub base_offset: usize,
     pub preamble_len: usize,
@@ -410,25 +549,18 @@ pub(crate) fn build_engine(file: Option<&Path>, nu_lib_dirs: &[PathBuf]) -> Engi
         "PWD".into(),
         Value::string(dir.to_string_lossy(), Span::unknown()),
     );
-    let mut dirs: Vec<Value> = nu_lib_dirs
+    let dirs: Vec<Value> = nu_lib_dirs
         .iter()
         .filter(|d| d.is_dir())
         .map(|d| Value::string(d.to_string_lossy(), Span::unknown()))
         .collect();
-    if let Ok(env_dirs) = std::env::var("NU_LIB_DIRS") {
-        for part in env_dirs.split([':', ';']) {
-            if !part.is_empty() {
-                dirs.push(Value::string(part, Span::unknown()));
-            }
-        }
-    }
     if !dirs.is_empty() {
         engine_state.add_env_var("NU_LIB_DIRS".into(), Value::list(dirs, Span::unknown()));
     }
     engine_state
 }
 
-/// Resolve a `run <target>` relative path against the calling script's directory, `workspace_root`, `nu_lib_dirs`, and `NU_LIB_DIRS` (matching Nushell's `run` lookup).
+/// Resolve a `run <target>` relative path against the calling script's directory, `workspace_root`, and supplied `nu_lib_dirs` (matching Nushell's `run` lookup without reading ambient environment variables).
 pub(crate) fn resolve_run_script(
     raw: &str,
     caller_file: Option<&Path>,
@@ -448,13 +580,6 @@ pub(crate) fn resolve_run_script(
     }
     for dir in nu_lib_dirs {
         candidates.push(dir.join(p));
-    }
-    if let Ok(env_dirs) = std::env::var("NU_LIB_DIRS") {
-        for part in env_dirs.split([':', ';']) {
-            if !part.is_empty() {
-                candidates.push(Path::new(part).join(p));
-            }
-        }
     }
     for cand in candidates {
         if cand.is_file() {
@@ -521,22 +646,20 @@ pub(crate) fn parse_mise_header(source: &str) -> MiseHeader {
     header
 }
 
-/// Parse a script with an attribute preamble (`attr const`, `attr usage`, `attr mise`, and a placeholder `let usage = {}` when the script references `$usage` directly).
+/// Parse a script in the same lexical scope as the interpreter.
 pub(crate) fn parse_program<'a>(
     engine_state: &'a EngineState,
     source: &str,
     file: Option<&Path>,
 ) -> ParsedProgram<'a> {
-    let mut preamble = String::from(
-        "alias \"attr const\" = echo\nalias \"attr usage\" = echo\nalias \"attr mise\" = echo\n",
-    );
-    if source.contains("$usage") && !source.contains("let usage") {
-        preamble.push_str("let usage = {args: {}, flags: {}}\n");
-    }
+    let preamble =
+        "alias \"attr const\" = echo\nalias \"attr usage\" = echo\nalias \"attr mise\" = echo\n";
     let preamble_len = preamble.len();
     let full_source = format!("{preamble}{source}");
 
     let mut working_set = StateWorkingSet::new(engine_state);
+    let usage_id = host_record(&mut working_set, "usage");
+    let mise_id = host_record(&mut working_set, "mise");
     let base_offset = working_set.next_span_start();
     let fname = file.map(|f| f.to_string_lossy().into_owned());
     let root_block = nu_parser::parse(
@@ -575,6 +698,8 @@ pub(crate) fn parse_program<'a>(
 
     ParsedProgram {
         working_set,
+        usage_id,
+        mise_id,
         root_block,
         base_offset,
         preamble_len,
@@ -695,16 +820,18 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
         },
     };
 
+    let mise = input.context.as_ref().and_then(|ctx| ctx.binding.as_ref());
+    let missing_mise = static_audit
+        .requirements
+        .iter()
+        .find(|r| mise.is_none() && r.source.as_deref() == Some("mise_binding"));
     let peval_out = residualize::partial_eval(
         &program,
         &pure_decls,
-        &input.catalog,
-        &input.args,
+        input,
+        missing_mise.is_some(),
         &effective_pipeline_input,
-        &input.vars,
-        &input.tool_specs,
         &workspace_root,
-        &input.nu_lib_dirs,
         declared_input.as_ref(),
     );
     let partial_eval = peval_out.partial_eval;
@@ -749,7 +876,7 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
     let mut provided_caps: BTreeSet<String> = input.capabilities.iter().cloned().collect();
     if let Some(ctx) = &input.context {
         provided_caps.extend(ctx.capabilities.iter().cloned());
-        if ctx.task.is_some() {
+        if ctx.task.is_some() || mise.is_some() {
             provided_caps.insert("task-context".into());
         }
     }
@@ -772,6 +899,9 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
 
     // Collect unsatisfied requirements (stillRequires).
     let mut still_requires: Vec<RequirementEntry> = Vec::new();
+    if let Some(req) = missing_mise {
+        push_requirement(&mut still_requires, req.clone());
+    }
     for req in &input.external_requirements {
         if !is_satisfied(req) {
             push_requirement(&mut still_requires, req.clone());
@@ -959,11 +1089,11 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
         pipeline_input: input.pipeline_input.clone(),
     };
 
-    let mut selected_tools = BTreeMap::new();
+    let mut selected_tools: BTreeMap<String, MiseTool> = BTreeMap::new();
     for (spec_key, ver) in input.tool_specs.values() {
-        selected_tools.insert(spec_key.clone(), ver.clone());
+        selected_tools.insert(spec_key.clone(), MiseTool::version(ver.clone()));
     }
-    let (active_profiles, active_fragments) = match &input.context {
+    let (context_kind, active_profiles, active_fragments, config_root, cwd) = match &input.context {
         Some(ctx) => {
             let mut frags = ctx.active_fragments.clone();
             if let Some(t) = &ctx.task {
@@ -978,23 +1108,41 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
                     frags.push(src.clone());
                 }
             }
-            for (k, v) in &ctx.selected_tools {
-                selected_tools.insert(k.clone(), v.clone());
+            for (k, tool) in &ctx.selected_tools {
+                selected_tools.insert(k.clone(), tool.clone());
             }
-            (ctx.active_profiles.clone(), frags)
+            let config_root = ctx
+                .workspace_root
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned());
+            let cwd = ctx
+                .cwd
+                .as_ref()
+                .or_else(|| ctx.task.as_ref().and_then(|t| t.dir.as_ref()))
+                .map(|p| p.to_string_lossy().into_owned());
+            (
+                ctx.kind,
+                ctx.active_profiles.clone(),
+                frags,
+                config_root,
+                cwd,
+            )
         }
-        None => (Vec::new(), Vec::new()),
+        None => (None, Vec::new(), Vec::new(), None, None),
     };
 
     let context_summary = SuppliedContextSummary {
+        kind: context_kind,
         active_profiles,
         active_fragments,
         provided_capabilities: provided_caps.into_iter().collect(),
         selected_tools,
+        config_root,
+        cwd,
     };
 
     PlanReport {
-        schema_version: 2,
+        schema_version: PLAN_REPORT_SCHEMA_VERSION,
         script: script_label,
         entrypoint: program.entrypoint_name.clone(),
         call,

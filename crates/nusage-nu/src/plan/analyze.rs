@@ -313,6 +313,18 @@ fn walk_expr(
             walk_expr(ctx, &ab.item, guard, state);
         }
         Expr::Var(vid) => {
+            if *vid == ctx.prog.mise_id {
+                push_requirement(
+                    &mut state.requirements,
+                    RequirementEntry {
+                        capability: "task-context".into(),
+                        env: None,
+                        source: Some("mise_binding".into()),
+                        detail: Some("the script reads the host's $mise binding".into()),
+                        line: ctx.prog.line_of(expr.span),
+                    },
+                );
+            }
             if ctx.at_entrypoint_pipeline_head
                 && (*vid == nu_protocol::IN_VARIABLE_ID || ctx.prog.span_text(expr.span) == "$in")
             {

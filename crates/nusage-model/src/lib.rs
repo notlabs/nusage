@@ -7,8 +7,8 @@
 mod build;
 
 pub use build::{
-    Identifier, disambiguate_var, flag_variable, identifier, model, nu_shape, nu_type,
-    value_from_text,
+    Identifier, disambiguate_var, flag_variable, identifier, model, model_with_context, nu_shape,
+    nu_type, value_from_text,
 };
 pub use nu_protocol::Value;
 pub use nusage_spec::http::{Auth, Location};
@@ -176,6 +176,8 @@ pub struct Body {
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct Command {
     pub path: CommandPath,
+    /// Usage's command-wide rules, including relationships across parameters.
+    pub usage: CommandUsage,
     /// usage `about`: the description.
     pub about: Option<String>,
     /// usage `long_about`: the extra description.
@@ -528,8 +530,92 @@ pub struct TaskType {
     pub kind_arg: Option<String>,
 }
 
+/// Parameters accepted before a subcommand can still satisfy its constraints.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AncestorUsage {
+    pub path: CommandPath,
+    pub flags: Vec<usage::SpecFlag>,
+    pub args: Vec<usage::SpecArg>,
+}
+
+/// Rules that apply to the whole command, including groups from its ancestors.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CommandUsage {
+    pub groups: Vec<usage::SpecGroup>,
+    /// Hidden declarations remain valid relationship targets outside the Nu signature.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden_flags: Vec<usage::SpecFlag>,
+    /// Parent-only flags and positionals in command order, with their original scope.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ancestors: Vec<AncestorUsage>,
+    pub clause: Option<usage::SpecClause>,
+    pub available_if: Vec<String>,
+    pub unknown_flags: Option<usage::UnknownFlags>,
+    pub subcommand_required: bool,
+    pub arg_required_else_help: bool,
+    pub args_override_self: bool,
+    pub subcommand_negates_reqs: bool,
+    pub args_conflicts_with_subcommands: bool,
+    pub subcommand_precedence_over_arg: bool,
+    pub allow_missing_positional: bool,
+    pub dont_delimit_trailing_values: bool,
+    pub external_subcommand: bool,
+    pub restart_token: Option<String>,
+}
+
+/// The effective Usage declaration, before lowering to a Nu signature.
+/// A flag's own cardinality and its value's cardinality are independent.
+#[derive(Debug, Clone)]
+pub enum ParamUsage {
+    Arg(Box<usage::SpecArg>),
+    Flag(std::sync::Arc<usage::SpecFlag>),
+}
+
+impl serde::Serialize for ParamUsage {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error;
+        // Usage omits false flag requiredness and true choice strictness.
+        // Make both explicit so consumers need no knowledge of those defaults.
+        let (mut value, arg) = match self {
+            Self::Arg(arg) => (
+                serde_json::to_value(arg).map_err(S::Error::custom)?,
+                Some(&**arg),
+            ),
+            Self::Flag(flag) => {
+                let mut value = serde_json::to_value(&**flag).map_err(S::Error::custom)?;
+                value["required"] = flag.required.into();
+                (value, flag.arg.as_ref())
+            }
+        };
+        if let Some(choices) = arg.and_then(|arg| arg.choices.as_ref()) {
+            let arg = match self {
+                Self::Arg(_) => &mut value,
+                Self::Flag(_) => &mut value["arg"],
+            };
+            arg["choices"]["strict"] = choices.strict.into();
+        }
+        value.serialize(serializer)
+    }
+}
+
+// Usage compares arguments and flags by name and does not implement equality
+// for groups. Model equality includes all the rules a consumer sees.
+impl PartialEq for ParamUsage {
+    fn eq(&self, other: &Self) -> bool {
+        serde_json::to_value(self).ok() == serde_json::to_value(other).ok()
+    }
+}
+
+impl PartialEq for CommandUsage {
+    fn eq(&self, other: &Self) -> bool {
+        serde_json::to_value(self).ok() == serde_json::to_value(other).ok()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct Param {
+    /// Absent for the synthetic forwarding tail of a dynamic mount.
+    pub usage: Option<ParamUsage>,
     /// The name usage gave it: `target`, `dry-run`.
     pub usage_name: String,
     /// The key in `$usage`: the usage name in `snake_case`, `dry_run`.

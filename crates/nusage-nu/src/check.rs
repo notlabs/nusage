@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use nu_protocol::engine::{EngineState, StateWorkingSet};
-use nu_protocol::{DeclId, Span, Value};
+use nu_protocol::{DeclId, Span, Type, Value, VarId};
 
 use crate::SyntaxError;
 
@@ -124,15 +124,66 @@ fn with_module<T>(
     )))
 }
 
-/// Whether a script defines `def main` taking at least one positional argument (e.g. `def main [usage]`), so the script can be both imported as a Nushell module (`use`) and run via `run <script> $usage`.
-pub fn main_takes_arg(source: &str) -> bool {
+/// The interpreter binds these records outside the script. Nu resolves shadowing and captures.
+pub(crate) fn host_record(working_set: &mut StateWorkingSet<'_>, name: &str) -> VarId {
+    working_set.add_variable(
+        name.as_bytes().to_vec(),
+        Span::unknown(),
+        Type::record(),
+        false,
+    )
+}
+
+/// What a wrapper needs to supply when it runs a script.
+pub struct ScriptBindings {
+    pub main_takes_arg: bool,
+    pub captures_mise: bool,
+}
+
+pub fn script_bindings(source: &str) -> ScriptBindings {
     let mut working_set = StateWorkingSet::new(&ENGINE);
-    nu_parser::parse(&mut working_set, None, source.as_bytes(), false);
-    let Some(id) = working_set.find_decl(b"main") else {
-        return false;
-    };
-    let sig = working_set.get_decl(id).signature();
-    !sig.required_positional.is_empty() || !sig.optional_positional.is_empty()
+    parse_bindings(&mut working_set, None, source)
+}
+
+/// Stage the actual file so Nu resolves nested `source` and `run` paths relative to it.
+pub fn script_bindings_at(path: &Path, source: &str) -> Result<ScriptBindings, SyntaxError> {
+    let path = std::path::absolute(path).map_err(|err| SyntaxError(err.to_string()))?;
+    let mut working_set = StateWorkingSet::new(&ENGINE);
+    working_set
+        .files
+        .push(path.clone(), Span::unknown())
+        .map_err(|err| SyntaxError(format!("cannot stage {}: {err}", path.display())))?;
+    Ok(parse_bindings(
+        &mut working_set,
+        Some(&path.to_string_lossy()),
+        source,
+    ))
+}
+
+fn parse_bindings(
+    working_set: &mut StateWorkingSet<'_>,
+    file: Option<&str>,
+    source: &str,
+) -> ScriptBindings {
+    host_record(working_set, "usage");
+    let mise = host_record(working_set, "mise");
+    let block = nu_parser::parse(working_set, file, source.as_bytes(), false);
+    let main_takes_arg = working_set.find_decl(b"main").is_some_and(|id| {
+        let sig = working_set.get_decl(id).signature();
+        !sig.required_positional.is_empty() || !sig.optional_positional.is_empty()
+    });
+    let captures_mise =
+        |block: &nu_protocol::ast::Block| block.captures.iter().any(|(id, _)| *id == mise);
+    ScriptBindings {
+        main_takes_arg,
+        captures_mise: captures_mise(&block)
+            || working_set.delta.blocks.iter().any(|b| captures_mise(b)),
+    }
+}
+
+/// Whether `run <script>` should pass the usage record to `def main [usage]`.
+pub fn main_takes_arg(source: &str) -> bool {
+    script_bindings(source).main_takes_arg
 }
 
 /// Read the declared output type of an exported command (such as `export def parse [...]: nothing -> path`) from a Nushell module's source text, returning `None` if absent or `any`.
@@ -145,6 +196,15 @@ pub fn exported_return_type(source: &str, name: &str) -> Option<String> {
         let s = out.to_string();
         (!matches!(s.as_str(), "any" | "nothing")).then_some(s)
     })
+}
+
+/// Read the required positional parameter count of an exported command (for example, `1` for `export def parse [raw: string]` and `2` for `export def parse [kind: string, raw: string]`).
+pub fn exported_positional_arity(source: &str, name: &str) -> Option<usize> {
+    let mut working_set = StateWorkingSet::new(&ENGINE);
+    nu_parser::parse(&mut working_set, None, source.as_bytes(), false);
+    let id = working_set.find_decl(name.as_bytes())?;
+    let sig = working_set.get_decl(id).signature();
+    Some(sig.required_positional.len())
 }
 
 /// Whether Nushell reserves the name for one of its own variables, such as `env`, `in` and `nu`, so that no parameter can be called that. nu-parser keeps the list private; it is asked through `let`.
@@ -161,6 +221,26 @@ pub fn reserved_variable(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_capture_of_the_host_record_needs_mise() {
+        for source in [
+            "# $mise.task.name\n'local'",
+            "'$mise.task.name'",
+            "let mise = 'local'\n$mise",
+            "def main [mise] { $mise }",
+        ] {
+            assert!(!script_bindings(source).captures_mise, "{source}");
+        }
+        for source in [
+            "$mise.task.name",
+            "def read [] { $mise.vars.channel }\nread",
+            "def main [usage] { [$usage $mise.task.name] }",
+            "do { $mise.task.name }",
+        ] {
+            assert!(script_bindings(source).captures_mise, "{source}");
+        }
+    }
 
     #[test]
     fn nushell_reserves_its_own_variables() {

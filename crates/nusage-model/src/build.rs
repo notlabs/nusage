@@ -1,20 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use nu_protocol::engine::{EngineState, StateWorkingSet};
 use nu_protocol::{Span, Type};
-use nusage_spec::mise::{MiseWorkspace, ResolvedTask};
 use nusage_spec::{
     Assembled, CommandPath, Diagnostic, ErrorChannel, ErrorMatcher, ErrorSpec, Header, HeaderNode,
-    InputSpec, Source,
+    InputSpec, Source, SpecContext,
 };
 use usage::{SpecArg, SpecCommand, SpecComplete, SpecFlag, SpecOutput};
 
 use crate::{
-    Body, Command, CommandTree, Completer, Conversion, Decoder, Encoder, ErrorVariant, Execution,
-    Framing, GraphqlCall, GrpcCall, InputReplacement, McpCall, NuType, Param, ParamKind,
-    ProtocolService, Request, ResolvedBody, ResolvedParam, RpcCall, Service, Structured,
-    StructuredError, StructuredInput, TaskType, Value, Wire,
+    AncestorUsage, Body, Command, CommandTree, CommandUsage, Completer, Conversion, Decoder,
+    Encoder, ErrorVariant, Execution, Framing, GraphqlCall, GrpcCall, InputReplacement, McpCall,
+    NuType, Param, ParamKind, ParamUsage, ProtocolService, Request, ResolvedBody, ResolvedParam,
+    RpcCall, Service, Structured, StructuredError, StructuredInput, TaskType, Value, Wire,
 };
 
 /// Header nodes that have a native place in the module and so do not become attributes.
@@ -29,6 +28,14 @@ const NATIVE_NODES: &[&str] = &[
 
 /// Build the command model from an assembled spec.
 pub fn model(assembled: &Assembled) -> Result<CommandTree, Diagnostic> {
+    model_with_context(assembled, None)
+}
+
+/// Build the command model from an assembled spec with explicitly supplied host facts (`SpecContext`).
+pub fn model_with_context(
+    assembled: &Assembled,
+    spec_context: Option<&SpecContext>,
+) -> Result<CommandTree, Diagnostic> {
     let providers: BTreeSet<&CommandPath> =
         assembled.providers.iter().map(|p| &p.provider).collect();
     let completers: BTreeMap<(&CommandPath, &str), &CommandPath> = assembled
@@ -40,6 +47,7 @@ pub fn model(assembled: &Assembled) -> Result<CommandTree, Diagnostic> {
         assembled,
         providers,
         completers,
+        spec_context,
     };
     let mut commands = Vec::new();
     ctx.visit(&assembled.spec.cmd, CommandPath::root(), &[], &mut commands)?;
@@ -87,6 +95,7 @@ struct Context<'a> {
     assembled: &'a Assembled,
     providers: BTreeSet<&'a CommandPath>,
     completers: BTreeMap<(&'a CommandPath, &'a str), &'a CommandPath>,
+    spec_context: Option<&'a SpecContext>,
 }
 
 /// A command with its path and declaration; a chain of them runs from the root down.
@@ -99,6 +108,97 @@ struct Level<'a> {
 
 /// A completer and, when usage declared one, the `complete type=` it carries.
 type Found = Option<(Completer, Option<String>)>;
+
+impl From<&SpecCommand> for CommandUsage {
+    fn from(cmd: &SpecCommand) -> Self {
+        Self {
+            groups: cmd.groups.clone(),
+            hidden_flags: Vec::new(),
+            ancestors: Vec::new(),
+            clause: cmd.clause.clone(),
+            available_if: cmd.available_if.clone(),
+            unknown_flags: cmd.unknown_flags,
+            subcommand_required: cmd.subcommand_required,
+            arg_required_else_help: cmd.arg_required_else_help,
+            args_override_self: cmd.args_override_self,
+            subcommand_negates_reqs: cmd.subcommand_negates_reqs,
+            args_conflicts_with_subcommands: cmd.args_conflicts_with_subcommands,
+            subcommand_precedence_over_arg: cmd.subcommand_precedence_over_arg,
+            allow_missing_positional: cmd.allow_missing_positional,
+            dont_delimit_trailing_values: cmd.dont_delimit_trailing_values,
+            external_subcommand: cmd.external_subcommand,
+            restart_token: cmd.restart_token.clone(),
+        }
+    }
+}
+
+// Usage waives positive requirements on descent only for the declaring command
+// that opted into subcommand_negates_reqs. Conflicts and exclusivity still apply.
+fn waive_requirements(flag: &mut SpecFlag) {
+    flag.required = false;
+    flag.required_if.clear();
+    flag.required_if_eq.clear();
+    flag.required_if_eq_all.clear();
+    flag.required_unless.clear();
+    flag.required_unless_all.clear();
+    flag.requires.clear();
+    flag.requires_if.clear();
+}
+
+impl CommandUsage {
+    fn for_path(cmd: &SpecCommand, ancestors: &[Level<'_>]) -> Self {
+        let mut usage = Self::from(cmd);
+        let mut groups = Vec::new();
+        for parent in ancestors {
+            groups.extend(parent.cmd.groups.iter().cloned().map(|mut group| {
+                group.required &= !parent.cmd.subcommand_negates_reqs;
+                group
+            }));
+        }
+        groups.append(&mut usage.groups);
+        usage.groups = groups;
+
+        // Usage's available_flags covers the selected command. For parent-only
+        // relationship targets, parse::ancestor_flags stops at the mount and
+        // keeps the innermost declaration of each name.
+        let mut names: BTreeSet<_> = cmd.flags.iter().map(|f| &f.name).collect();
+        let mut in_scope = true;
+        for parent in ancestors.iter().rev() {
+            in_scope &= !cmd.mounted || parent.cmd.mounted;
+            let mut flags: Vec<_> = parent
+                .cmd
+                .flags
+                .iter()
+                .filter(|flag| {
+                    in_scope && names.insert(&flag.name) && !flag.global && !flag.builtin
+                })
+                .cloned()
+                .collect();
+            let mut args = parent.cmd.args.clone();
+            if parent.cmd.subcommand_negates_reqs {
+                flags.iter_mut().for_each(waive_requirements);
+                for arg in &mut args {
+                    arg.required = false;
+                    arg.required_if.clear();
+                    arg.required_if_eq.clear();
+                    arg.required_if_eq_all.clear();
+                    arg.required_unless.clear();
+                    arg.required_unless_all.clear();
+                    arg.requires.clear();
+                }
+            }
+            if !flags.is_empty() || !args.is_empty() {
+                usage.ancestors.push(AncestorUsage {
+                    path: parent.path.clone(),
+                    flags,
+                    args,
+                });
+            }
+        }
+        usage.ancestors.reverse();
+        usage
+    }
+}
 
 impl Context<'_> {
     fn visit(
@@ -137,6 +237,7 @@ impl Context<'_> {
         };
         let chain: Vec<Level<'_>> = ancestors.iter().copied().chain([here]).collect();
         let cmds: Vec<&SpecCommand> = chain.iter().map(|level| level.cmd).collect();
+        let mut usage = CommandUsage::for_path(cmd, ancestors);
 
         // A command declares its positionals at the top level or in its clause, not both. A
         // clause repeats, so its one positional is the def's rest parameter, each instance an
@@ -171,6 +272,7 @@ impl Context<'_> {
                 .double_dash(usage::SpecDoubleDashChoices::Automatic)
                 .build();
             let mut tail = self.positional(&args, here, false, false)?;
+            tail.usage = None;
             tail.completer = Some(Completer::Spec);
             positionals.push(tail);
         }
@@ -211,9 +313,8 @@ impl Context<'_> {
                     let Some(index) = available.iter().position(|f| f.name == declared.name) else {
                         continue;
                     };
-                    let flag = available.remove(index);
-                    // A hidden flag is not the module's; a builtin one, `--help`, is Nushell's.
-                    if flag.hide || flag.builtin {
+                    let mut flag = available.remove(index);
+                    if flag.builtin {
                         continue;
                     }
                     // The flag usage accepts is the deepest declaration of the name, a
@@ -224,6 +325,13 @@ impl Context<'_> {
                         .rev()
                         .find(|level| declares(level, &declared.name))
                         .unwrap_or(level);
+                    if owner.path != &path && owner.cmd.subcommand_negates_reqs {
+                        waive_requirements(Arc::make_mut(&mut flag));
+                    }
+                    if flag.hide {
+                        usage.hidden_flags.push(Arc::unwrap_or_clone(flag));
+                        continue;
+                    }
                     let mut param = self.flag_param(&flag, *owner)?;
                     param.inherited = owner.path != &path;
                     param.clause = clause;
@@ -231,11 +339,12 @@ impl Context<'_> {
                 }
             }
             // Anything usage adds beyond the declarations, such as a flagset's.
-            for flag in &available {
-                if flag.hide || flag.builtin {
-                    continue;
+            for flag in available {
+                if flag.hide && !flag.builtin {
+                    usage.hidden_flags.push(Arc::unwrap_or_clone(flag));
+                } else if !flag.builtin {
+                    flags.push(self.flag_param(&flag, here)?);
                 }
-                flags.push(self.flag_param(flag, here)?);
             }
             flags
         };
@@ -364,6 +473,14 @@ impl Context<'_> {
 
         out.push(Command {
             path: path.clone(),
+            usage: CommandUsage {
+                unknown_flags: cmds
+                    .iter()
+                    .rev()
+                    .find_map(|cmd| cmd.unknown_flags)
+                    .or(self.assembled.spec.unknown_flags),
+                ..usage
+            },
             about: header.about.clone(),
             about_long: header.about_long.clone(),
             clause: cmd.clause.as_ref().map(|clause| clause.name.clone()),
@@ -418,6 +535,7 @@ impl Context<'_> {
             &found,
             level.header,
             node,
+            self.spec_context,
         )?;
         let kind = if arg.var || repeats {
             ParamKind::Rest
@@ -436,6 +554,7 @@ impl Context<'_> {
         };
         let key = snake(&arg.name);
         Ok(Param {
+            usage: Some(ParamUsage::Arg(Box::new(arg.clone()))),
             usage_name: arg.name.clone(),
             double_dash: arg.double_dash.clone(),
             require_equals: false,
@@ -681,7 +800,7 @@ impl Context<'_> {
         }
     }
 
-    fn flag_param(&self, flag: &SpecFlag, level: Level<'_>) -> Result<Param, Diagnostic> {
+    fn flag_param(&self, flag: &Arc<SpecFlag>, level: Level<'_>) -> Result<Param, Diagnostic> {
         let node = flag_node(level.header, flag);
         let long = flag.long.first().cloned();
         let short = flag.short.first().copied();
@@ -710,6 +829,7 @@ impl Context<'_> {
                     &found,
                     level.header,
                     node,
+                    self.spec_context,
                 )?;
                 let completer = found.map(|(completer, _)| completer);
                 // A flag given several times, or one taking several values, is a list.
@@ -749,6 +869,7 @@ impl Context<'_> {
         let key = snake(&flag.name);
         let var = flag_variable(long.as_deref(), &flag.name);
         Ok(Param {
+            usage: Some(ParamUsage::Flag(Arc::clone(flag))),
             usage_name: flag.name.clone(),
             double_dash: usage::SpecDoubleDashChoices::Optional,
             require_equals: flag.require_equals,
@@ -905,18 +1026,6 @@ fn conventional_type(arg: &SpecArg, found: &Found) -> String {
     .to_string()
 }
 
-/// True when a type token is a colon-scoped mise task name (e.g. `env:bin`, `fs:file`, `forge:issue`).
-fn is_task_type_name(token: &str) -> bool {
-    let trimmed = token.trim();
-    !trimmed.is_empty()
-        && trimmed.contains(':')
-        && !trimmed.contains('<')
-        && !trimmed.contains('>')
-        && trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_'))
-}
-
 /// Split top-level comma-separated members inside `oneof<...>`, respecting nested `<...>`.
 fn split_type_args(inner: &str) -> Vec<&str> {
     let mut parts = Vec::new();
@@ -947,22 +1056,23 @@ fn resolve_param_type(
     found: &Found,
     header: &Header,
     node: Option<&HeaderNode>,
+    spec_context: Option<&SpecContext>,
 ) -> Result<(NuType, Vec<TaskType>), Diagnostic> {
     let Some(raw) = raw_ty.map(str::trim) else {
         return Ok((NuType(conventional_type(arg, found)), Vec::new()));
     };
-    if is_task_type_name(raw) {
-        let (tt, nu_ty) = resolve_task_type(raw, header, node)?;
+    if nusage_spec::is_task_type_name(raw) {
+        let (tt, nu_ty) = resolve_task_type(raw, header, node, spec_context)?;
         return Ok((NuType(nu_ty), vec![tt]));
     }
     if let Some(inner) = raw.strip_prefix("oneof<").and_then(|s| s.strip_suffix('>')) {
         let members = split_type_args(inner);
-        if members.iter().any(|m| is_task_type_name(m)) {
+        if members.iter().any(|m| nusage_spec::is_task_type_name(m)) {
             let mut task_types = Vec::new();
             let mut nu_members = Vec::new();
             for m in members {
-                if is_task_type_name(m) {
-                    let (tt, nu_ty) = resolve_task_type(m, header, node)?;
+                if nusage_spec::is_task_type_name(m) {
+                    let (tt, nu_ty) = resolve_task_type(m, header, node, spec_context)?;
                     task_types.push(tt);
                     if !nu_members.contains(&nu_ty) {
                         nu_members.push(nu_ty);
@@ -989,6 +1099,7 @@ fn resolve_task_type(
     task_name: &str,
     header: &Header,
     node: Option<&HeaderNode>,
+    spec_context: Option<&SpecContext>,
 ) -> Result<(TaskType, String), Diagnostic> {
     let at = |msg: String| {
         let d = Diagnostic::new(&header.path, msg);
@@ -997,80 +1108,46 @@ fn resolve_task_type(
             None => d,
         }
     };
-    let workspace = MiseWorkspace::discover(&header.path).ok_or_else(|| {
+    let context = spec_context.ok_or_else(|| {
         at(format!(
-            "task type `{task_name}` requires an enclosing mise workspace"
+            "task type `{task_name}` requires Mise task resolution or explicit `task_types` context"
         ))
     })?;
-    let resolved = workspace.resolve_task(task_name).ok_or_else(|| {
+    let supplied = context.task_types.get(task_name).ok_or_else(|| {
         at(format!(
-            "task type `{task_name}` does not resolve to a mise task in {}",
-            workspace.root.display()
+            "task type `{task_name}` was not found in the supplied Mise task context"
         ))
     })?;
-    match resolved {
-        ResolvedTask::File { path } => {
-            let nu_ty = file_task_return_type(&path).unwrap_or_else(|| "string".to_string());
-            Ok((
-                TaskType {
-                    task: task_name.to_string(),
-                    module: path,
-                    kind_arg: None,
-                },
-                nu_ty,
-            ))
-        }
-        ResolvedTask::Template {
-            task,
-            module,
-            usage,
-            ..
-        } => {
-            let nu_ty = usage
-                .as_deref()
-                .and_then(kdl_output_type)
-                .or_else(|| file_task_return_type(&module))
-                .unwrap_or_else(|| "record".to_string());
-            Ok((
-                TaskType {
-                    task,
-                    module,
-                    kind_arg: Some(task_name.to_string()),
-                },
-                nu_ty,
-            ))
-        }
-    }
-}
-
-fn file_task_return_type(path: &std::path::Path) -> Option<String> {
-    if let Ok(sh) = nusage_spec::read_header(path)
-        && let Some(ty) = sh
-            .header
-            .all_nodes()
-            .find(|n| n.name == "output")
-            .and_then(|n| n.value_type())
-    {
-        return Some(ty.to_string());
-    }
-    let source = std::fs::read_to_string(path).ok()?;
-    nusage_nu::exported_return_type(&source, "parse")
-}
-
-fn kdl_output_type(kdl: &str) -> Option<String> {
-    let doc: usage::kdl::KdlDocument = kdl.parse().ok()?;
-    for node in doc.nodes() {
-        if node.name().value() == "output"
-            && let Some(ty) = node
-                .entries()
-                .iter()
-                .find(|e| e.name().is_none())
-                .and_then(|e| e.ty())
-        {
-            return Some(ty.value().to_string());
-        }
-    }
-    None
+    let source = std::fs::read_to_string(&supplied.module).map_err(|err| {
+        at(format!(
+            "task type `{task_name}` module `{}` cannot be read: {err}",
+            supplied.module.display()
+        ))
+    })?;
+    let kind_arg = supplied.kind_arg.clone().or_else(|| {
+        (nusage_nu::exported_positional_arity(&source, "parse") == Some(2))
+            .then(|| task_name.to_string())
+    });
+    let nu_ty = supplied
+        .return_type
+        .clone()
+        .or_else(|| nusage_spec::own_output_type(&supplied.module))
+        .or_else(|| nusage_nu::exported_return_type(&source, "parse"))
+        .unwrap_or_else(|| {
+            if kind_arg.is_some() {
+                "record".to_string()
+            } else {
+                "string".to_string()
+            }
+        });
+    Ok((
+        TaskType {
+            task: task_name.to_string(),
+            module: supplied.module.clone(),
+            kind_arg,
+        },
+        nu_ty,
+    ))
 }
 
 fn param_default(
@@ -1925,6 +2002,311 @@ mod tests {
     }
 
     #[test]
+    fn native_constraints_survive_signature_and_completion_lowering() {
+        let spec = r#"
+bin "tool"
+flag "--format <fmt>" var=#true var_min=1 var_max=3 { choices "zip" "tar" strict=#false }
+flag "--one" requires="--format"
+flag "--two" conflicts="--one" required_if="--format"
+group "source" "--one" "--two" required=#true
+arg "<item>..." var_min=2 var_max=4 validate="abc" validate_error="oops"
+"#;
+        let assembled = nusage_spec::assemble_text("tool", spec).unwrap();
+        let tree = model(&assembled).unwrap();
+        let cmd = &tree.commands[0];
+        let group = &cmd.usage.groups[0];
+        assert!(group.required && !group.multiple);
+        assert_eq!(group.members, ["--one", "--two"]);
+        let Some(ParamUsage::Arg(item)) = &cmd.positionals[0].usage else {
+            panic!("missing positional declaration");
+        };
+        assert_eq!((item.var_min, item.var_max), (Some(2), Some(4)));
+        assert_eq!(item.validate.as_deref(), Some("abc"));
+        assert_eq!(item.validate_error.as_deref(), Some("oops"));
+        let format = &cmd.flags[0];
+        assert_eq!(format.kind, ParamKind::Repeated);
+        assert_eq!(format.completer, Some(Completer::Spec));
+        let flags = serde_json::to_value(&cmd.flags).unwrap();
+        assert_eq!(flags[0]["usage"]["var_min"], 1);
+        assert_eq!(flags[0]["usage"]["var_max"], 3);
+        assert_eq!(flags[0]["usage"]["arg"]["choices"]["strict"], false);
+        assert_eq!(flags[1]["usage"]["requires"][0], "--format");
+        assert_eq!(flags[2]["usage"]["conflicts"][0], "--one");
+        assert_eq!(flags[2]["usage"]["required_if"][0], "--format");
+    }
+
+    #[test]
+    fn groups_follow_the_command_chain_including_negated_requirements() {
+        for negates in [false, true] {
+            let spec = format!(
+                r#"
+bin "tool"
+subcommand_negates_reqs #{negates}
+flag "--online" global=#true
+flag "--local" global=#true
+flag "--login" global=#true required=#true
+group "source" "--online" "--local" required=#true
+cmd "run" {{
+    flag "--fast"
+    flag "--slow"
+    group "speed" "--fast" "--slow" required=#true
+}}
+"#
+            );
+            let assembled = nusage_spec::assemble_text("tool", &spec).unwrap();
+            let accepts = |args: &[&str]| {
+                let argv = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+                usage::parse::Parser::new(&assembled.spec)
+                    .without_running_commands()
+                    .parse(&argv)
+                    .is_ok()
+            };
+            let tree = model(&assembled).unwrap();
+            let root = &tree.commands[0];
+            let run = &tree.commands[1];
+            assert!(root.usage.groups[0].required);
+            assert_eq!(run.usage.groups.len(), 2);
+            let source = &run.usage.groups[0];
+            assert_eq!(source.members, ["--online", "--local"]);
+            assert_eq!(
+                source.required,
+                !accepts(&["tool", "run", "--login", "--fast"])
+            );
+            assert_eq!(
+                source.multiple,
+                accepts(&["tool", "run", "--login", "--fast", "--local", "--online"])
+            );
+            assert!(run.usage.groups[1].required);
+            let Some(ParamUsage::Flag(login)) = &run.flags[2].usage else {
+                panic!()
+            };
+            assert_eq!(
+                login.required,
+                !accepts(&["tool", "run", "--local", "--fast"])
+            );
+            assert!(accepts(&["tool", "run", "--login", "--local", "--fast"]));
+            assert_eq!(accepts(&["tool", "run", "--fast"]), negates);
+        }
+    }
+
+    #[test]
+    fn ancestor_positional_conditions_follow_usage_on_descent() {
+        for condition in [
+            r#"required_if "--publish""#,
+            r#"required_if_eq "--mode" "remote""#,
+            r#"required_if_eq_all "--mode" "remote" "--scope" "global""#,
+            r#"required_unless "--skip""#,
+            r#"required_unless_all "--skip" "--publish""#,
+        ] {
+            for negates in [false, true] {
+                let spec = format!(
+                    r#"
+bin "tool"
+subcommand_negates_reqs #{negates}
+flag "--publish" global=#true
+flag "--skip" global=#true
+flag "--mode <mode>" global=#true
+flag "--scope <scope>" global=#true
+arg "[target]" {{
+    {condition}
+}}
+cmd "run"
+"#
+                );
+                let assembled = nusage_spec::assemble_text("tool", &spec).unwrap();
+                let argv = [
+                    "tool",
+                    "run",
+                    "--publish",
+                    "--mode",
+                    "remote",
+                    "--scope",
+                    "global",
+                ]
+                .map(String::from);
+                let accepted = usage::parse::Parser::new(&assembled.spec)
+                    .without_running_commands()
+                    .parse(&argv)
+                    .is_ok();
+                assert_eq!(accepted, negates, "{condition}");
+                let tree = model(&assembled).unwrap();
+                let target = &tree.commands[1].usage.ancestors[0].args[0];
+                assert_eq!(
+                    target.required_if.is_empty()
+                        && target.required_if_eq.is_empty()
+                        && target.required_if_eq_all.is_empty()
+                        && target.required_unless.is_empty()
+                        && target.required_unless_all.is_empty(),
+                    accepted,
+                    "{condition}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_relationship_targets_survive_without_becoming_nu_parameters() {
+        let assembled = nusage_spec::assemble_text(
+            "tool",
+            r#"
+bin "tool"
+flag "--include" requires="--internal"
+flag "--internal <token>" env="SERVICE_TOKEN" hide=#true required=#true
+"#,
+        )
+        .unwrap();
+        let argv = ["tool".to_owned(), "--include".to_owned()];
+        let parse = |env| {
+            usage::parse::Parser::new(&assembled.spec)
+                .with_env(env)
+                .parse(&argv)
+        };
+        assert!(parse(Default::default()).is_err());
+        assert!(parse([("SERVICE_TOKEN".to_owned(), "value".to_owned())].into()).is_ok());
+        let tree = model(&assembled).unwrap();
+        let root = &tree.commands[0];
+        assert_eq!(root.flags.len(), 1);
+        let structured = serde_json::to_value(root).unwrap();
+        assert_eq!(structured["flags"][0]["usage"]["requires"][0], "--internal");
+        let hidden = &structured["usage"]["hidden_flags"][0];
+        assert_eq!(hidden["name"], "internal");
+        assert_eq!(hidden["env"], "SERVICE_TOKEN");
+        assert_eq!(hidden["required"], true);
+    }
+
+    #[test]
+    fn a_redeclared_flag_leaves_its_ancestor_requirement_at_the_parent() {
+        let assembled = nusage_spec::assemble_text(
+            "tool",
+            r#"
+bin "tool"
+flag "--tag" required=#true hide=#true
+cmd "run" {
+    flag "--tag"
+}
+"#,
+        )
+        .unwrap();
+        let parser = || usage::parse::Parser::new(&assembled.spec).without_running_commands();
+        assert!(parser().parse(&["tool".to_string()]).is_err());
+        assert!(
+            parser()
+                .parse(&["tool".to_string(), "run".to_string()])
+                .is_ok()
+        );
+        let tree = model(&assembled).unwrap();
+        assert!(tree.commands[0].usage.hidden_flags[0].required);
+        let run = &tree.commands[1];
+        assert_eq!(run.flags[0].usage_name, "tag");
+        assert!(run.usage.ancestors.is_empty());
+    }
+
+    #[test]
+    fn a_mounted_command_has_its_own_relationship_scope() {
+        let mut assembled = nusage_spec::assemble_text(
+            "tool",
+            "bin \"tool\"\nflag \"--host\" required=#true hide=#true\ncmd \"run\"\n",
+        )
+        .unwrap();
+        let argv = ["tool", "run"].map(String::from);
+        for mounted in [false, true] {
+            assembled.spec.cmd.subcommands["run"].mounted = mounted;
+            let accepted = usage::parse::Parser::new(&assembled.spec)
+                .without_running_commands()
+                .parse(&argv)
+                .is_ok();
+            assert_eq!(accepted, mounted);
+            let tree = model(&assembled).unwrap();
+            assert_eq!(tree.commands[1].usage.ancestors.is_empty(), accepted);
+        }
+    }
+
+    #[test]
+    fn a_group_can_reference_flags_accepted_only_before_the_subcommand() {
+        let assembled = nusage_spec::assemble_text(
+            "tool",
+            r#"
+bin "tool"
+flag "--internal <token>" env="SERVICE_TOKEN" hide=#true
+flag "--public"
+group "source" "--internal" "--public" required=#true
+cmd "run" {
+    flag "--include" requires="--internal"
+}
+"#,
+        )
+        .unwrap();
+        let accepts = |args: &[&str], env| {
+            let argv = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+            usage::parse::Parser::new(&assembled.spec)
+                .with_env(env)
+                .parse(&argv)
+                .is_ok()
+        };
+        assert!(accepts(&["tool", "--public", "run"], Default::default()));
+        assert!(!accepts(&["tool", "run", "--public"], Default::default()));
+        assert!(!accepts(&["tool", "run", "--include"], Default::default()));
+        assert!(accepts(
+            &["tool", "run", "--include"],
+            [("SERVICE_TOKEN".to_owned(), "value".to_owned())].into()
+        ));
+        let tree = model(&assembled).unwrap();
+        let run = &tree.commands[1];
+        assert_eq!(run.flags.len(), 1);
+        assert_eq!(run.flags[0].usage_name, "include");
+        let structured = serde_json::to_value(&run.usage).unwrap();
+        let owner = &structured["ancestors"][0];
+        assert_eq!(owner["path"], serde_json::json!([]));
+        assert_eq!(owner["flags"][0]["env"], "SERVICE_TOKEN");
+        assert_eq!(owner["flags"][0]["hide"], true);
+        assert_eq!(owner["flags"][1]["name"], "public");
+        assert!(run.usage.groups[0].required);
+    }
+
+    #[test]
+    fn inherited_and_clause_parameters_keep_their_own_cardinality() {
+        let spec = r#"
+bin "tool"
+flag "-c --config <cfg>" global=#true required=#true env="MY_CFG" { env_fallback "ALT_CFG" }
+cmd "run" {
+    flag "--pair" { arg "<value>..." var_min=2 var_max=3 }
+    flag "--hidden" hide=#true
+    clause "source" separator=":::" {
+        arg "<name>"
+        flag "--follow"
+    }
+}
+"#;
+        let assembled = nusage_spec::assemble_text("tool", spec).unwrap();
+        let tree = model(&assembled).unwrap();
+        let run = &tree.commands[1];
+        assert_eq!(run.flags.len(), 3);
+        assert!(run.flags[0].inherited);
+        let Some(ParamUsage::Flag(config)) = &run.flags[0].usage else {
+            panic!("missing inherited flag");
+        };
+        assert!(config.required);
+        assert_eq!(config.env_fallback, ["ALT_CFG"]);
+        let Some(ParamUsage::Flag(pair)) = &run.flags[1].usage else {
+            panic!("missing multi-value flag");
+        };
+        assert_eq!(run.flags[1].kind, ParamKind::Repeated);
+        assert!(!pair.var);
+        let arg = pair.arg.as_ref().unwrap();
+        assert!(arg.var);
+        assert_eq!((arg.var_min, arg.var_max), (Some(2), Some(3)));
+        assert_eq!(
+            run.usage.clause.as_ref().unwrap().separator.as_deref(),
+            Some(":::")
+        );
+        assert!(run.flags[2].clause);
+        assert_eq!(run.positionals[0].kind, ParamKind::Rest);
+        assert!(
+            matches!(&run.positionals[0].usage, Some(ParamUsage::Arg(a)) if a.required && !a.var)
+        );
+    }
+
+    #[test]
     fn positional_colliding_with_flag_is_disambiguated() {
         let spec = r#"
 name "demo"
@@ -2092,5 +2474,98 @@ cmd "get" {
         let assembled = nusage_spec::assemble_text("tool", spec).unwrap();
         let err = model(&assembled).unwrap_err();
         assert!(err.to_string().contains("exit `code`"), "{err}");
+    }
+
+    #[test]
+    fn task_backed_type_does_not_privately_discover_mise_workspace() {
+        let dir = std::env::temp_dir().join(format!(
+            "nusage-model-no-private-mise-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".config/mise/conf.d")).unwrap();
+        std::fs::create_dir_all(dir.join(".config/mise/tasks/env")).unwrap();
+        std::fs::create_dir_all(dir.join(".config/mise/tasks/app")).unwrap();
+        std::fs::write(dir.join("mise.toml"), "").unwrap();
+        std::fs::write(
+            dir.join(".config/mise/tasks/env/bin.nu"),
+            "#!/usr/bin/env nus\n#USAGE output (path)\"nuon\" default=#true\nexport def parse [raw: string]: nothing -> path { $raw | into path }\n",
+        )
+        .unwrap();
+        let script = dir.join(".config/mise/tasks/app/open.nu");
+        std::fs::write(
+            &script,
+            "#!/usr/bin/env nus\n#USAGE flag (env:bin)\"--bin <name>\"\n$usage\n",
+        )
+        .unwrap();
+
+        let assembled = nusage_spec::assemble(&script).unwrap();
+        let err = model(&assembled).expect_err(
+            "standalone nusage_model::model must diagnose unresolved task-backed type instead of privately discovering MiseWorkspace",
+        );
+        assert!(err.message.contains("env:bin"), "{err}");
+
+        // Explicit supplied facts resolve both single-task file modules and 2-arg shared template modules without Mise discovery.
+        let shared = dir.join(".config/mise/lib/change.nu");
+        std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+        std::fs::write(
+            &shared,
+            "export def parse [kind: string, raw: string]: nothing -> record<kind: string, id: string> { { kind: $kind, id: $raw } }\n",
+        )
+        .unwrap();
+        let multi = dir.join(".config/mise/tasks/app/multi.nu");
+        std::fs::write(
+            &multi,
+            "#!/usr/bin/env nus\n#USAGE flag (env:bin)\"--bin <name>\"\n#USAGE arg (demo:item)\"<item>\"\n$usage\n",
+        )
+        .unwrap();
+        let mut ctx = SpecContext::default();
+        ctx.task_types.insert(
+            "env:bin".into(),
+            nusage_spec::SuppliedTaskType {
+                module: dir.join(".config/mise/tasks/env/bin.nu"),
+                return_type: None,
+                kind_arg: None,
+            },
+        );
+        ctx.task_types.insert(
+            "demo:item".into(),
+            nusage_spec::SuppliedTaskType {
+                module: shared.clone(),
+                return_type: None,
+                kind_arg: None,
+            },
+        );
+        let multi_assembled = nusage_spec::assemble(&multi).unwrap();
+        let tree = model_with_context(&multi_assembled, Some(&ctx)).unwrap();
+        assert_eq!(tree.commands[0].flags[0].ty.as_str(), "path");
+        assert_eq!(tree.commands[0].flags[0].task_types[0].kind_arg, None);
+        assert_eq!(
+            tree.commands[0].positionals[0].ty.as_str(),
+            "record<kind: string, id: string>"
+        );
+        assert_eq!(
+            tree.commands[0].positionals[0].task_types[0]
+                .kind_arg
+                .as_deref(),
+            Some("demo:item")
+        );
+
+        // Missing task in an explicit context fails with an explicit diagnostic (never silently falls back).
+        ctx.task_types.remove("demo:item");
+        let missing = model_with_context(&multi_assembled, Some(&ctx)).unwrap_err();
+        assert!(missing.message.contains("demo:item"), "{missing}");
+
+        // Valid control: plain Nu types remain independent of Mise.
+        let plain = dir.join(".config/mise/tasks/app/plain.nu");
+        std::fs::write(
+            &plain,
+            "#!/usr/bin/env nus\n#USAGE flag (path)\"--bin <name>\"\n$usage\n",
+        )
+        .unwrap();
+        let plain_tree = model(&nusage_spec::assemble(&plain).unwrap()).unwrap();
+        assert_eq!(plain_tree.commands[0].flags[0].ty.as_str(), "path");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

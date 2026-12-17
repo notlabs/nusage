@@ -14,7 +14,8 @@ mod syntax;
 
 pub use calls::{ScriptCall, Word, script_calls};
 pub use check::{
-    Decl, DeclArg, DeclFlag, check_module, exported_return_type, main_takes_arg, reserved_variable,
+    Decl, DeclArg, DeclFlag, ScriptBindings, check_module, exported_positional_arity,
+    exported_return_type, main_takes_arg, reserved_variable, script_bindings, script_bindings_at,
     signatures,
 };
 pub use literal::{Value, check_default, default_text, nuon};

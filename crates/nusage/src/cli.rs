@@ -33,6 +33,7 @@ pub enum Commands {
     Nu(Nu),
     Activate(Activate),
     Modules(Modules),
+    MiseContext(MiseContext),
     Parse(Parse),
     Prelude(Prelude),
     Inspect(Inspect),
@@ -51,6 +52,7 @@ pub enum Commands {
 /// A script's interface is the `#USAGE` header at the top of the file.
 /// A directory is a tree: its `mod.nu` is the root command, each `x.nu` the subcommand `x`, each subdirectory with its own `mod.nu` a group.
 /// The module defines one typed command per script whose body hands the script its `$usage` record and `run`s it.
+/// A script that captures `$mise` also needs `nus` on PATH and the Mise task exports when called.
 /// A `.kdl` spec file describes a binary on PATH: the module defines a command per command of the binary that runs it and decodes its output; write it as `<bin>.nu` and `use <bin>.nu *`.
 #[derive(Args)]
 pub struct Generate {
@@ -141,8 +143,11 @@ impl Run for Spec {
 
 /// Print the command model of a script, a tree or a spec, as NUON
 ///
-/// What a target is handed: every command with its parameters, their types and defaults, its output and how a binary's or a service's is selected and decoded, and what runs when it is called, after every decision between usage's vocabulary and a Nushell signature is made and before any Nushell is written.
-/// `spec` prints the stage before it, `generate` the one after.
+/// Each parameter carries its effective Usage declaration in `usage`.
+/// A flag's `usage.required` governs presence and `usage.arg.required` governs its value.
+/// Read `usage.groups` for relationships and `usage.hidden_flags` for hidden flags.
+/// The `usage.ancestors` entries group parent-only parameters by declaring command.
+/// Use `spec` to see the assembled input and `generate` to produce the module.
 #[derive(Args)]
 pub struct Model {
     /// The script, the directory of scripts, or the `.kdl` spec file
@@ -398,7 +403,7 @@ pub struct Plan {
     /// Additional declared tool names on top of host/workspace mise `[tools]`
     #[usage(long)]
     tool: Vec<String>,
-    /// Concrete `$env` / template var override as `KEY=VALUE` (JSON literal or plain string)
+    /// Bind an `$env` entry as `KEY=VALUE` (JSON literal or plain string)
     #[usage(long)]
     var: Vec<String>,
     /// Host-provided capability name (discharges matching `nusage-require` without erasing `nusage-effect`)
@@ -410,10 +415,11 @@ pub struct Plan {
     /// Explicit JSON value supplied on pipeline input (`$in`); omitted means absent input, whereas `null` is a present finite `null` value
     #[usage(long)]
     input_json: Option<String>,
-    /// Path to a JSON file containing an authoritative host `MiseContext` (or raw `mise tasks info --json` output)
+    /// JSON file with task info, explicit host facts, or native Mise template fields.
+    /// For `$mise`, supply template fields such as `vars` and `tools`, optionally with task execution fields such as `MISE_TASK_NAME` in `env`.
     #[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("json"))]
     context: Option<PathBuf>,
-    /// Inline JSON string containing an authoritative host `MiseContext` (or raw `mise tasks info --json` output)
+    /// Inline equivalent of `--context`. Only task execution fields are accepted inside `env`.
     #[usage(long)]
     context_json: Option<String>,
     /// Explicit workspace root directory (auto-discovered when absent)
@@ -506,7 +512,7 @@ impl Run for Plan {
 /// Print the line that stands in for a script's first where Nushell checks it
 ///
 /// For an editor or a linter: with this line in place of the shebang, Nushell checks the script as nusage runs it.
-/// The line binds `$usage` with its type, and defines a shadow for each script the script calls by its path, as `./x.nu`, `nus x.nu` or `nu x.nu`: that script's typed command, named as the call writes it, which the interpreter and the module define too.
+/// The line declares `$usage` with its type, the host record `$mise` and the typed commands for the scripts it calls.
 /// Every other line stays where it was.
 /// What the calls get wrong goes to standard error, a line each, `<script>:<line>:<column>: <what>`.
 #[derive(Args)]
@@ -600,6 +606,24 @@ impl Run for Activate {
 
     fn run(self) -> Self::Output {
         print!("{}", self.shell.script());
+        Ok(())
+    }
+}
+
+/// Print the current task's $mise record as JSON for generated modules
+///
+/// Reads the task exports at invocation time. Project variables may contain sensitive values.
+#[derive(Args)]
+pub struct MiseContext;
+
+impl Run for MiseContext {
+    type Output = Result<(), String>;
+
+    fn run(self) -> Self::Output {
+        let binding = crate::mise_host::task_binding()?.ok_or(
+            "the script needs $mise, but this invocation has no Mise task context (NUS_MISE_VARS)",
+        )?;
+        println!("{}", serde_json::Value::Object(binding));
         Ok(())
     }
 }

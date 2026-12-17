@@ -1,5 +1,6 @@
 //! What a script has before its first line.
-//! Where it runs, the interpreter defines the shadows of the scripts it calls ([`crate::calls`]) and binds `$usage`; where Nushell checks it, as an editor does, one line stands in for the script's first, the shebang, saying the same: `$usage` with its type, and the shadows as the interpreter defines them.
+//! The interpreter binds `$usage` and any host-supplied `$mise` before running the script.
+//! An editor sees these bindings and the called scripts' definitions ([`crate::calls`]) in place of the shebang.
 //! Replacing a line with a line keeps every other line where it was.
 
 use std::ops::Range;
@@ -7,10 +8,10 @@ use std::path::{Path, PathBuf};
 
 use nusage_model::{Command, Param, ParamKind};
 use nusage_nu::{Def, Item, Module};
-use nusage_spec::{Diagnostic, Texts};
+use nusage_spec::{Diagnostic, SpecContext, Texts};
 
 use crate::calls::{self, Calls, Paths};
-use crate::modules;
+use crate::{mise_host, modules};
 
 /// The same dependencies for execution and checking, including each called script's imports inside its definition.
 /// A package failure anywhere stops preparation.
@@ -38,6 +39,8 @@ fn prepare(script: &Path, source: &str, texts: &Texts) -> Result<Prepared, Diagn
 #[derive(Debug, Clone)]
 pub struct Analysis {
     pub line: String,
+    /// Only this declaration on the generated line originates in the script's Usage header.
+    pub usage_span: Range<usize>,
     /// Where on the line each shadow is defined, by byte range, and the script it runs.
     pub shadows: Vec<(Range<usize>, PathBuf)>,
     /// What the script's calls of scripts get wrong.
@@ -53,6 +56,19 @@ pub struct Analysis {
 /// The analysis of the script at `script` as `source` has it, with the other scripts it reads as `texts` has them: an editor's, saved or not.
 /// The script must be one nusage runs: its shebang names it.
 pub fn analyze(script: &Path, source: &str, texts: &Texts) -> Result<Analysis, Diagnostic> {
+    analyze_with_context(script, source, texts, &[], None, None)
+}
+
+/// [`analyze`], with optional explicit error-catalog specs, `NU_LIB_DIRS`, and [`SpecContext`] facts.
+/// Never privately discovers unactivated `.config/mise/conf.d` files.
+pub fn analyze_with_context(
+    script: &Path,
+    source: &str,
+    texts: &Texts,
+    specs: &[PathBuf],
+    explicit_nu_lib_dirs: Option<&[PathBuf]>,
+    spec_context: Option<&SpecContext>,
+) -> Result<Analysis, Diagnostic> {
     if !calls::names_nusage(source) {
         return Err(Diagnostic::new(
             script,
@@ -83,7 +99,8 @@ pub fn analyze(script: &Path, source: &str, texts: &Texts) -> Result<Analysis, D
             Some(why.to_string()),
         ),
     };
-    let header = match command_of(script, &texts) {
+    let usage_start = line.len();
+    let header = match command_of(script, &texts, spec_context) {
         Ok((command, alone)) => {
             // A script that runs commands its spec declares below its own reads a different
             // `$usage` for each, which `cmd` says: no one command's arguments are its type.
@@ -100,6 +117,9 @@ pub fn analyze(script: &Path, source: &str, texts: &Texts) -> Result<Analysis, D
             Some(err)
         }
     };
+    let usage_span = usage_start..line.len();
+    // Checking a file needs the lexical name alone. Never embed live host data in the editor.
+    line.push_str("; let mise: record = {}; let __nus_mise = $mise");
     let mut shadows = Vec::new();
     // Made for each check, never kept, so it can name the script where it is.
     for (shadow, def) in calls.shadows.iter().zip(&defs) {
@@ -109,12 +129,21 @@ pub fn analyze(script: &Path, source: &str, texts: &Texts) -> Result<Analysis, D
         shadows.push((start..line.len(), shadow.target.clone()));
     }
     let mut error_catalog = nusage_nu::plan::EffectCatalog::default();
+    for spec_path in specs {
+        error_catalog.load_spec_file(spec_path);
+    }
     let mut nu_lib_dirs = Vec::new();
-    if let Some(ws) = nusage_spec::mise::MiseWorkspace::discover(script) {
-        for spec_path in &ws.usage_specs {
-            error_catalog.load_spec_file(spec_path);
+    match explicit_nu_lib_dirs {
+        Some(dirs) => nu_lib_dirs.extend(dirs.iter().cloned()),
+        None => {
+            if let Some(raw_dirs) = std::env::var_os("NU_LIB_DIRS") {
+                for dir in std::env::split_paths(&raw_dirs) {
+                    if !dir.as_os_str().is_empty() && !nu_lib_dirs.contains(&dir) {
+                        nu_lib_dirs.push(dir);
+                    }
+                }
+            }
         }
-        nu_lib_dirs.extend(ws.nu_lib_dirs);
     }
     let check_src = match source.split_once('\n') {
         Some((_, rest)) => format!("{line}\n{rest}"),
@@ -129,6 +158,7 @@ pub fn analyze(script: &Path, source: &str, texts: &Texts) -> Result<Analysis, D
     );
     Ok(Analysis {
         line,
+        usage_span,
         shadows,
         calls,
         header,
@@ -167,10 +197,14 @@ fn read(script: &Path) -> Result<String, Diagnostic> {
 }
 
 /// The command the script is in its tree, and whether it is the only command the script runs, or its spec declares more below it.
-fn command_of(script: &Path, texts: &Texts) -> Result<(Command, bool), Diagnostic> {
+fn command_of(
+    script: &Path,
+    texts: &Texts,
+    spec_context: Option<&SpecContext>,
+) -> Result<(Command, bool), Diagnostic> {
     let (root, path) = calls::place_in_tree(script)?;
-    let assembled = nusage_spec::assemble_in(&root, texts)?;
-    let commands = nusage_model::model(&assembled)?.commands;
+    let (_, tree) = mise_host::assemble_and_model(&root, texts, spec_context)?;
+    let commands = tree.commands;
     let command = commands
         .iter()
         .find(|command| command.path == path)
@@ -217,5 +251,58 @@ fn param_type(param: &Param) -> String {
         ParamKind::Rest | ParamKind::Repeated => format!("list<{ty}>"),
         ParamKind::Switch => "bool".to_string(),
         ParamKind::Count => "int".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn analyze_does_not_privately_discover_unactivated_mise_conf_d() {
+        let dir = std::env::temp_dir().join(format!(
+            "nusage-prelude-no-private-mise-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".config/mise/conf.d/ghost")).unwrap();
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::write(dir.join("mise.toml"), "").unwrap();
+        let ghost_spec = dir.join(".config/mise/conf.d/ghost/ghost.usage.kdl");
+        std::fs::write(
+            &ghost_spec,
+            "name \"ghost\"\nbin \"ghost\"\ncmd \"run\" {\n    nusage-error \"GhostFail\" code=2 channel=\"none\"\n}\n",
+        )
+        .unwrap();
+        let script = dir.join("scripts/caller.nu");
+        let source = "#!/usr/bin/env nus\nghost run\n";
+        std::fs::write(&script, source).unwrap();
+
+        let analysis = analyze(&script, source, &Texts::new()).unwrap();
+        assert!(
+            analysis.error_diagnostics.is_empty(),
+            "prelude::analyze (used by LSP) must not privately scan .config/mise/conf.d: {:?}",
+            analysis.error_diagnostics
+        );
+
+        let with_spec = analyze_with_context(
+            &script,
+            source,
+            &Texts::new(),
+            &[ghost_spec],
+            Some(&[]),
+            None,
+        )
+        .unwrap();
+        assert!(
+            with_spec
+                .error_diagnostics
+                .iter()
+                .any(|d| d.message.contains("GhostFail")),
+            "explicitly supplied spec must produce GhostFail diagnostic: {:?}",
+            with_spec.error_diagnostics
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

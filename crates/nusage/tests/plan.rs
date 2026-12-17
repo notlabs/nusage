@@ -78,7 +78,11 @@ if $usage.flags.live {
         },
     )
     .unwrap();
-    assert_eq!(report_offline.schema_version, 2);
+    assert_eq!(
+        report_offline.schema_version,
+        nusage::PLAN_REPORT_SCHEMA_VERSION
+    );
+    assert_eq!(report_offline.schema_version, 3);
     assert_eq!(report_offline.static_audit.verdict, "observe");
     assert_eq!(report_offline.partial_eval.verdict, "pure");
     assert_eq!(report_offline.analysis.kind, AnalysisKind::Closed);
@@ -745,6 +749,380 @@ open "data.nuon" | helper materialize $"residuals/($usage.args.id).nu" {|x| $x }
     assert_eq!(parsed["call"]["pipeline_input"]["state"], "present");
     assert_eq!(parsed["call"]["pipeline_input"]["value"], json!(null));
     assert_eq!(parsed["analysis"]["pure"], true);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mise_binding_accepts_a_selected_field_without_a_process_environment() {
+    let ctx = parse_context_json(r#"{"vars":{"channel":"preview"}}"#).unwrap();
+    let report = nusage_nu::plan::plan_script(&nusage_nu::plan::PlanInput {
+        source: "$mise.vars.channel".into(),
+        context: Some(ctx),
+        ..Default::default()
+    });
+    assert_eq!(report.analysis.kind, AnalysisKind::Closed);
+    assert_eq!(report.partial_eval.residual_script.trim(), r#""preview""#);
+    for rejected in [
+        r#"{"env":{}}"#,
+        r#"{"env":{"MISE_TASK_NAME":42}}"#,
+        r#"{"env":{"MISE_GITHUB_TOKEN":"sensitive"}}"#,
+    ] {
+        let err = parse_context_json(rejected).unwrap_err();
+        assert!(!err.contains("sensitive"));
+    }
+}
+
+#[test]
+fn mise_binding_preserves_native_tool_keys_and_execution_fields() {
+    let tools = json!({"github:owner/tool": {"version": "0.1.1"}, "a b": {"version": "stable"}});
+    let ctx = json!({
+        "tools": tools, "config_root": "/root", "mise_env": ["work"],
+        "env": {
+            "MISE_CONFIG_ROOT": "/root/child", "MISE_TASK_NAME": "//child:status",
+            "MISE_AFFECTED": "1", "MISE_AFFECTED_BASE": "base", "MISE_AFFECTED_HEAD": "head",
+            "MISE_ENV": "work", "MISE_ENV_FILE": "work.env"
+        }
+    });
+    let report = nusage_nu::plan::plan_script(&nusage_nu::plan::PlanInput {
+        source: "{tools: $mise.tools, root: $mise.config_root, task: $mise.task.name, affected: $mise.affected, profile: $mise.env, profiles: $mise.mise_env}".into(),
+        context: Some(parse_context_json(&ctx.to_string()).unwrap()),
+        ..Default::default()
+    });
+    assert_eq!(
+        report.analysis.kind,
+        AnalysisKind::Closed,
+        "{:?}",
+        report.diagnostics
+    );
+    let record = nuon::from_nuon(report.partial_eval.residual_script.trim(), None).unwrap();
+    let expected = nuon::from_nuon(
+        r#"{
+        tools: {"github:owner/tool": {version: "0.1.1"}, "a b": {version: stable}},
+        root: "/root/child",
+        task: "//child:status",
+        affected: {value: "1", base: base, head: head},
+        profile: {value: work, file: "work.env"},
+        profiles: [work]
+    }"#,
+        None,
+    )
+    .unwrap();
+    assert_eq!(record, expected);
+}
+
+#[test]
+fn native_mise_tera_context_preserves_profiles_tool_paths_and_diagnoses_invalid_inputs() {
+    let dir = std::env::temp_dir().join(format!(
+        "nusage-plan-native-tera-ctx-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let script = dir.join("recipient.nu");
+    std::fs::write(&script, "#!/usr/bin/env nus\n\"ok\"\n").unwrap();
+
+    // 1. Exact dev.301 CLI counterexample from Bri / Mise 2026.12.6 run Tera context.
+    let raw_native =
+        r#"{"mise_env":["demo"],"tools":{"nu":{"version":"0.117.0","path":"/example/nu"}}}"#;
+    let ctx = parse_context_json(raw_native).unwrap();
+    assert_eq!(ctx.active_profiles, vec!["demo"]);
+
+    let report = plan(
+        &script,
+        &PlanOptions {
+            context: Some(ctx),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let report_json = serde_json::to_value(&report).unwrap();
+    assert_eq!(report.schema_version, 3);
+    assert_eq!(
+        report_json["context"]["active_profiles"],
+        json!(["demo"]),
+        "native mise_env must not be dropped into empty context: {report_json}"
+    );
+    assert_eq!(
+        report_json["context"]["selected_tools"]["nu"]["version"],
+        json!("0.117.0"),
+        "native tools.<name>.version must be preserved: {report_json}"
+    );
+    assert_eq!(
+        report_json["context"]["selected_tools"]["nu"]["path"],
+        json!("/example/nu"),
+        "native tools.<name>.path must be preserved: {report_json}"
+    );
+    assert_eq!(
+        report_json["context"]["kind"],
+        json!("template_context"),
+        "must distinguish native template context from task info: {report_json}"
+    );
+    // Report `context` stays a normalized projection distinct from native Mise keys.
+    for raw_key in ["mise_env", "tools", "name", "usage_spec", "env"] {
+        assert!(
+            report_json["context"].get(raw_key).is_none(),
+            "report context projection must not leak raw native key `{raw_key}`: {report_json}"
+        );
+    }
+    assert_matches_plan_schema(&report, &dir, "native-tera-ctx");
+
+    // 2. CLI end-to-end check with ambient MISE_ENV set: explicit context stays authoritative (no ambient leak).
+    let cli_native = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "plan",
+            "--context-json",
+            raw_native,
+            script.to_str().unwrap(),
+        ])
+        .env("MISE_ENV", "ambient_leak")
+        .output()
+        .unwrap();
+    assert!(
+        cli_native.status.success(),
+        "CLI native Tera context failed: {}",
+        String::from_utf8_lossy(&cli_native.stderr)
+    );
+    let cli_json: serde_json::Value = serde_json::from_slice(&cli_native.stdout).unwrap();
+    assert_eq!(cli_json["context"]["kind"], json!("template_context"));
+    assert_eq!(cli_json["context"]["active_profiles"], json!(["demo"]));
+    assert_eq!(
+        cli_json["context"]["selected_tools"]["nu"],
+        json!({"version": "0.117.0", "path": "/example/nu"})
+    );
+
+    // 3. Native Mise 2026.12.6 unset-MISE_ENV shape (`mise_env: null`, `config_root`, `cwd`, `vars`).
+    let var_script = dir.join("with_var.nu");
+    std::fs::write(
+        &var_script,
+        "#!/usr/bin/env nus\nif $mise.vars.mode == \"check\" { \"ok\" } else { \"other\" }\n",
+    )
+    .unwrap();
+    let raw_null_env = r#"{"mise_env":null,"tools":{"nu":{"version":"0.117.0","path":"/example/nu"}},"config_root":"/repo","cwd":"/repo/sub","vars":{"mode":"check"}}"#;
+    let cli_null = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "plan",
+            "--context-json",
+            raw_null_env,
+            var_script.to_str().unwrap(),
+        ])
+        .env("MISE_ENV", "ambient_leak")
+        .output()
+        .unwrap();
+    assert!(
+        cli_null.status.success(),
+        "CLI null mise_env template context failed: {}",
+        String::from_utf8_lossy(&cli_null.stderr)
+    );
+    let null_report: nusage_nu::plan::PlanReport =
+        serde_json::from_slice(&cli_null.stdout).unwrap();
+    let null_json = serde_json::to_value(&null_report).unwrap();
+    assert_eq!(null_json["context"]["kind"], json!("template_context"));
+    assert!(null_json["context"].get("active_profiles").is_none());
+    assert_eq!(null_json["context"]["config_root"], json!("/repo"));
+    assert_eq!(null_json["context"]["cwd"], json!("/repo/sub"));
+    assert_eq!(
+        null_json["context"]["selected_tools"]["nu"],
+        json!({"version": "0.117.0", "path": "/example/nu"})
+    );
+    assert!(null_report.analysis.pure);
+    assert!(
+        null_report
+            .partial_eval
+            .residual_script
+            .trim()
+            .ends_with("\"ok\"")
+            && !null_report
+                .partial_eval
+                .residual_script
+                .contains("\"other\""),
+        "expected vars.mode=\"check\" to fold branch to \"ok\": {}",
+        null_report.partial_eval.residual_script
+    );
+    assert_matches_plan_schema(&null_report, &dir, "native-tera-null-env");
+    assert!(null_report.partial_eval.bindings.get("env.mode").is_none());
+    std::fs::write(&var_script, "#!/usr/bin/env nus\n$env.mode\n").unwrap();
+    let unexported = plan(
+        &var_script,
+        &PlanOptions {
+            context: Some(parse_context_json(raw_null_env).unwrap()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        unexported
+            .analysis
+            .still_requires
+            .iter()
+            .any(|r| r.capability == "env:mode")
+    );
+
+    // 4. Explicit nusage MiseContext (`kind = "explicit"`) vs native Mise task info (`kind = "task_info"`).
+    let raw_explicit = r#"{"active_profiles":["demo"],"selected_tools":{"nu":"0.117.0"}}"#;
+    let explicit_report = plan(
+        &script,
+        &PlanOptions {
+            context: Some(parse_context_json(raw_explicit).unwrap()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let explicit_json = serde_json::to_value(&explicit_report).unwrap();
+    assert_eq!(explicit_json["context"]["kind"], json!("explicit"));
+    assert_eq!(explicit_json["context"]["active_profiles"], json!(["demo"]));
+    assert_eq!(
+        explicit_json["context"]["selected_tools"]["nu"],
+        json!({"version": "0.117.0"})
+    );
+    assert_matches_plan_schema(&explicit_report, &dir, "explicit-ctx");
+
+    let sub_dir = dir.join("sub");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let raw_task_info = json!({
+        "name": "demo:recipient",
+        "dir": sub_dir.to_string_lossy(),
+        "file": script.to_string_lossy(),
+        "config_sources": [dir.join("mise.toml").to_string_lossy()],
+        "tools": {"nu": "0.117.0"},
+        "env": []
+    })
+    .to_string();
+    let task_info_report = plan(
+        &script,
+        &PlanOptions {
+            context: Some(parse_context_json(&raw_task_info).unwrap()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let task_info_json = serde_json::to_value(&task_info_report).unwrap();
+    assert_eq!(task_info_report.schema_version, 3);
+    assert_eq!(task_info_json["context"]["kind"], json!("task_info"));
+    assert_eq!(
+        task_info_json["call"]["public_task"],
+        json!("demo:recipient")
+    );
+    assert_eq!(
+        task_info_json["context"]["selected_tools"]["nu"],
+        json!({"version": "0.117.0"})
+    );
+    assert_eq!(
+        task_info_json["context"]["cwd"],
+        json!(sub_dir.to_string_lossy()),
+        "task info `dir` is a working directory (`cwd`), not `config_root`: {task_info_json}"
+    );
+    assert!(
+        task_info_json["context"].get("config_root").is_none(),
+        "task info `dir` must not be mislabeled as `config_root`: {task_info_json}"
+    );
+    assert_matches_plan_schema(&task_info_report, &dir, "task-info-ctx");
+
+    // 4b. Schema v3 explicitly rejects incompatible v2 payloads (schema_version=2 or bare string selected_tools).
+    let schema = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("schemas/plan-report.schema.json");
+    let mut v2_shape = explicit_json.clone();
+    v2_shape["schema_version"] = json!(2);
+    v2_shape["context"] = json!({"active_profiles": ["demo"], "selected_tools": {"nu": "0.117.0"}});
+    let v2_path = dir.join("report-v2-incompatible.json");
+    std::fs::write(&v2_path, serde_json::to_string_pretty(&v2_shape).unwrap()).unwrap();
+    let v2_findings = nusage::validate(&schema, &[v2_path], false).unwrap();
+    assert!(
+        !v2_findings.is_empty(),
+        "v3 plan-report.schema.json must reject incompatible v2 report payloads"
+    );
+
+    // 5. Explicit context authority: a template context without a `task` must NOT shell out to ambient `mise` for a task name.
+    let task_missing = plan(
+        std::path::Path::new("demo:nonexistent"),
+        &PlanOptions {
+            context: Some(parse_context_json(raw_native).unwrap()),
+            ..Default::default()
+        },
+    )
+    .expect_err(
+        "template context must fail closed instead of querying ambient mise for task names",
+    );
+    assert!(
+        task_missing.message.contains("context task missing")
+            && task_missing.message.contains("template_context"),
+        "{task_missing}"
+    );
+
+    // 6. Explicit context authority on `#MISE extends`: template_context without templates fails closed (no ambient mise),
+    //    whereas explicit `templates` OR `task_info` carrying `usage_spec` resolves authoritatively.
+    let ext_script = dir.join("extends_recipient.nu");
+    std::fs::write(
+        &ext_script,
+        "#!/usr/bin/env nus\n#MISE extends=\"tpl\"\n#USAGE arg \"<name>\"\n$usage.args.name\n",
+    )
+    .unwrap();
+    let ext_missing = plan(
+        &ext_script,
+        &PlanOptions {
+            cli_args: vec!["hello".into()],
+            context: Some(parse_context_json(raw_native).unwrap()),
+            ..Default::default()
+        },
+    )
+    .expect_err("template_context without `templates` must not fall back to ambient mise");
+    assert!(ext_missing.message.contains("tpl"), "{ext_missing}");
+
+    let ext_explicit = json!({
+        "active_profiles": ["demo"],
+        "templates": {
+            "tpl": {
+                "usage": "flag \"--loud\"\n"
+            }
+        }
+    })
+    .to_string();
+    let ext_ok = plan(
+        &ext_script,
+        &PlanOptions {
+            cli_args: vec!["--loud".into(), "hello".into()],
+            context: Some(parse_context_json(&ext_explicit).unwrap()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ext_ok.call.bound_arguments["args"]["name"], json!("hello"));
+    assert_eq!(ext_ok.call.bound_arguments["flags"]["loud"], json!(true));
+
+    // 7. Unsupported / ambiguous / empty / full-env-dump inputs must be diagnosed (library + CLI), never treated as empty!
+    for bad in [
+        "{}",
+        r#"{"unknown_field": 1}"#,
+        r#"{"name": "demo:task", "mise_env": ["demo"]}"#,
+        r#"{"name": "demo:task", "tools": {"nu": {"version": "0.117.0"}}}"#,
+        r#"{"name": "demo:task", "env": {"PATH": "/usr/bin"}}"#,
+        r#"{"mise_env": ["demo"], "active_profiles": ["other"]}"#,
+        r#"{"mise_env": ["demo"], "env": {"PATH": "/usr/bin"}}"#,
+        r#"{"env": {"PATH": "/usr/bin"}}"#,
+        r#"{"mise_env": "demo"}"#,
+        r#"{"tools": {"nu": {}}}"#,
+        r#"{"tools": {"nu": "0.117.0"}}"#,
+        r#"{"tools": {"nu": {"version": "0.117.0", "extra": true}}}"#,
+    ] {
+        let res = parse_context_json(bad);
+        assert!(
+            res.is_err(),
+            "expected diagnostic error for invalid/ambiguous context JSON `{bad}`, got: {res:?}"
+        );
+    }
+
+    let cli_bad = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "plan",
+            "--context-json",
+            r#"{"mise_env":["demo"],"env":{"PATH":"/usr/bin"}}"#,
+            script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!cli_bad.status.success());
+    let cli_bad_err = String::from_utf8_lossy(&cli_bad.stderr);
+    assert!(cli_bad_err.contains("env"), "{cli_bad_err}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -376,6 +376,7 @@ mod tests {
     fn command(about: &str, long: &str) -> Command {
         Command {
             path: CommandPath::default(),
+            usage: (&usage::SpecCommand::default()).into(),
             about: Some(about.to_string()),
             about_long: Some(long.to_string()),
             positionals: vec![],

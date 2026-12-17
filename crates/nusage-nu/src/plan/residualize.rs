@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use nu_protocol::ast::{
-    Argument, Block, Boolean, Call, Comparison, Expr, Expression, ExternalArgument, ListItem,
-    MatchPattern, Math, Operator, PathMember, Pattern, Pipeline, RecordItem,
+    Argument, Block, Boolean, Call, Expr, Expression, ExternalArgument, ListItem, MatchPattern,
+    Operator, PathMember, Pattern, Pipeline, RecordItem,
 };
 use nu_protocol::engine::StateWorkingSet;
 use nu_protocol::{BlockId, DeclId, Value, VarId};
@@ -61,24 +61,17 @@ impl AbsVal {
 #[derive(Debug, Clone, Default)]
 struct EnvScope {
     by_id: HashMap<VarId, AbsVal>,
-    by_name: HashMap<String, AbsVal>,
 }
 
 impl EnvScope {
-    fn set(&mut self, id: Option<VarId>, name: Option<&str>, val: AbsVal) {
+    fn set(&mut self, id: Option<VarId>, val: AbsVal) {
         if let Some(vid) = id {
-            self.by_id.insert(vid, val.clone());
-        }
-        if let Some(n) = name {
-            self.by_name
-                .insert(n.trim_start_matches('$').to_string(), val);
+            self.by_id.insert(vid, val);
         }
     }
 
-    fn get(&self, id: VarId, name: &str) -> Option<&AbsVal> {
-        self.by_id
-            .get(&id)
-            .or_else(|| self.by_name.get(name.trim_start_matches('$')))
+    fn get(&self, id: VarId) -> Option<&AbsVal> {
+        self.by_id.get(&id)
     }
 }
 
@@ -107,6 +100,8 @@ impl PevalState {
 
 struct PevalCtx<'a> {
     prog: &'a ParsedProgram<'a>,
+    usage: &'a JVal,
+    mise: Option<&'a JVal>,
     pure_decls: &'a HashSet<DeclId>,
     catalog: &'a EffectCatalog,
     env_vars: &'a BTreeMap<String, JVal>,
@@ -126,19 +121,23 @@ pub(crate) struct PartialEvalOutput {
 }
 
 /// Run Phase B partial evaluation on `prog` with concrete argument/var/pipeline bindings.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn partial_eval(
     prog: &ParsedProgram<'_>,
     pure_decls: &HashSet<DeclId>,
-    catalog: &EffectCatalog,
-    args: &serde_json::Map<String, JVal>,
+    input: &super::PlanInput,
+    open_mise: bool,
     pipeline_input: &PipelineInput,
-    vars: &BTreeMap<String, JVal>,
-    tool_specs: &BTreeMap<String, (String, String)>,
     workspace_root: &str,
-    nu_lib_dirs: &[PathBuf],
     declared_input: Option<&InputSpec>,
 ) -> PartialEvalOutput {
+    let super::PlanInput {
+        args,
+        vars,
+        catalog,
+        tool_specs,
+        nu_lib_dirs,
+        ..
+    } = input;
     let mut scope = EnvScope::default();
     let mut bindings = args.clone();
     for (k, v) in vars {
@@ -149,7 +148,7 @@ pub(crate) fn partial_eval(
     let initial_pipe_in = match pipeline_input {
         PipelineInput::Present { value } => {
             let v = AbsVal::Known(value.clone());
-            scope.set(Some(nu_protocol::IN_VARIABLE_ID), Some("in"), v.clone());
+            scope.set(Some(nu_protocol::IN_VARIABLE_ID), v.clone());
             Some(v)
         }
         PipelineInput::Absent => {
@@ -157,7 +156,7 @@ pub(crate) fn partial_eval(
                 && !inp.required
             {
                 let v = AbsVal::Known(JVal::Null);
-                scope.set(Some(nu_protocol::IN_VARIABLE_ID), Some("in"), v.clone());
+                scope.set(Some(nu_protocol::IN_VARIABLE_ID), v.clone());
                 Some(v)
             } else {
                 None
@@ -174,16 +173,16 @@ pub(crate) fn partial_eval(
         obj.insert("flags".into(), JVal::Object(args.clone()));
         JVal::Object(obj)
     };
-    scope.set(None, Some("usage"), AbsVal::Known(usage_record));
+    let mise_record = input
+        .context
+        .as_ref()
+        .and_then(|ctx| ctx.binding.clone())
+        .map(JVal::Object);
 
     // Also bind direct `main` parameters from `args` + signature defaults.
     if let Some(main_id) = prog.entrypoint_decl {
         let sig = prog.working_set.get_decl(main_id).signature();
         bind_signature_params(&sig, args, &mut scope);
-    } else {
-        for (k, v) in args {
-            scope.set(None, Some(k), AbsVal::Known(v.clone()));
-        }
     }
 
     let mut initial_files = HashSet::new();
@@ -194,6 +193,8 @@ pub(crate) fn partial_eval(
     let mut state = PevalState::default();
     let mut ctx = PevalCtx {
         prog,
+        usage: &usage_record,
+        mise: mise_record.as_ref(),
         pure_decls,
         catalog,
         env_vars: vars,
@@ -244,10 +245,8 @@ pub(crate) fn partial_eval(
                         .into(),
                 );
             }
-            AbsVal::Known(v)
-                if !v.is_null() && state.statements.is_empty() && state.calls.is_empty() =>
-            {
-                // A closed pure script returning a concrete non-null value keeps that value in its residual.
+            AbsVal::Known(v) if !v.is_null() => {
+                // A preceding effect does not consume the return value.
                 state.statements.push(jval_to_nu_literal(v));
             }
             AbsVal::Known(_) => {}
@@ -298,7 +297,7 @@ pub(crate) fn partial_eval(
         &state.statements,
     );
     let (residual_parses, residual_parse_error) =
-        match verify_residual_parses(&residual_script, prog, nu_lib_dirs) {
+        match verify_residual_parses(&residual_script, prog, nu_lib_dirs, open_mise) {
             Ok(()) => (true, None),
             Err(msg) => (false, Some(msg)),
         };
@@ -345,7 +344,7 @@ fn bind_signature_params(
             .cloned()
             .or_else(|| p.default_value.as_ref().map(nu_value_to_jval))
             .unwrap_or(JVal::Null);
-        scope.set(p.var_id, Some(&alt), AbsVal::Known(val));
+        scope.set(p.var_id, AbsVal::Known(val));
     }
     for f in &sig.named {
         if f.long == "help" {
@@ -365,7 +364,7 @@ fn bind_signature_params(
                     JVal::Null
                 }
             });
-        scope.set(f.var_id, Some(&alt), AbsVal::Known(val));
+        scope.set(f.var_id, AbsVal::Known(val));
     }
 }
 
@@ -380,7 +379,7 @@ fn eval_def_body(
     emit_stmt: bool,
 ) -> (AbsVal, bool) {
     if let Some(pin) = pipe_in {
-        scope.set(Some(nu_protocol::IN_VARIABLE_ID), Some("in"), pin.clone());
+        scope.set(Some(nu_protocol::IN_VARIABLE_ID), pin.clone());
     }
     let block = ctx.prog.working_set.get_block(bid).clone();
     if block.pipelines.len() == 1
@@ -430,7 +429,11 @@ fn eval_block_ref(
     let mut last = AbsVal::Known(JVal::Null);
     let mut last_emitted = false;
     let mut first_real = true;
-    for pipeline in &block.pipelines {
+    // Inside an expression, the preceding pipelines belong to the value's own
+    // scope. Keep their order, including fallible calls with no declared effects.
+    let local = !emit_stmt && block.pipelines.len() > 1;
+    let start = state.statements.len();
+    for (index, pipeline) in block.pipelines.iter().enumerate() {
         if skip_preamble
             && pipeline
                 .elements
@@ -446,7 +449,7 @@ fn eval_block_ref(
             && let Expr::Block(bid) = inner.expr
         {
             if let Some(pin) = initial_pipe_in {
-                scope.set(Some(*vid), Some("in"), pin.clone());
+                scope.set(Some(*vid), pin.clone());
             }
             let inner_blk = ctx.prog.working_set.get_block(bid).clone();
             return eval_block_ref(
@@ -467,8 +470,38 @@ fn eval_block_ref(
         } else {
             None
         };
-        last = eval_pipeline(ctx, pipeline, pipe_seed, scope, guard, state, emit_stmt);
+        last = eval_pipeline(
+            ctx,
+            pipeline,
+            pipe_seed,
+            scope,
+            guard,
+            state,
+            emit_stmt || local,
+        );
         last_emitted = state.statements.len() > stmts_before;
+        if !last_emitted && index + 1 < block.pipelines.len() {
+            match &last {
+                AbsVal::Unknown(Some(text)) => state.statements.push(text.clone()),
+                AbsVal::Unknown(None) => state.push_unsupported(
+                    "an intermediate pipeline could not be preserved in the residual".into(),
+                ),
+                _ => {}
+            }
+        }
+    }
+    if local && state.statements.len() > start {
+        let mut pipelines = state.statements.split_off(start);
+        if !last_emitted {
+            if matches!(last, AbsVal::Unknown(None)) {
+                state.push_unsupported("the final expression has no replayable value".into());
+            }
+            pipelines.push(last.to_nu_expr());
+        }
+        return (
+            AbsVal::Unknown(Some(format!("({})", pipelines.join("; ")))),
+            false,
+        );
     }
     (last, last_emitted)
 }
@@ -519,12 +552,10 @@ fn eval_pipeline(
                     if had_effects || matches!(val, AbsVal::Unknown(_)) {
                         let mut emitted_binding = emitted_inlined;
                         if emit_stmt
-                            && had_effects
                             && !emitted_inlined
                             && let Some(vn) = vname.as_deref()
                             && let AbsVal::Unknown(Some(s)) = &val
                             && !s.is_empty()
-                            && !s.contains('$')
                         {
                             state.statements.push(format!("{name} {vn} = {s}"));
                             emitted_binding = true;
@@ -535,17 +566,19 @@ fn eval_pipeline(
                                 "binding `${label}` depends on effectful/runtime computation that could not be reduced into a self-contained residual"
                             ));
                         }
-                        if !had_effects && matches!(val, AbsVal::Unknown(Some(_))) {
-                            scope.set(vid, vname.as_deref(), val);
+                        if !emitted_binding
+                            && !had_effects
+                            && matches!(val, AbsVal::Unknown(Some(_)))
+                        {
+                            scope.set(vid, val);
                         } else {
                             scope.set(
                                 vid,
-                                vname.as_deref(),
                                 AbsVal::Unknown(vname.as_ref().map(|n| format!("${n}"))),
                             );
                         }
                     } else {
-                        scope.set(vid, vname.as_deref(), val);
+                        scope.set(vid, val);
                     }
                 }
                 return AbsVal::Known(JVal::Null);
@@ -620,6 +653,37 @@ fn eval_pipeline(
     final_val
 }
 
+/// Preserve spreads, comments and interpolation delimiters while substituting the specialized child expressions.
+fn residual_composite(
+    prog: &ParsedProgram<'_>,
+    expr: &Expression,
+    parts: Vec<(&Expression, AbsVal)>,
+) -> AbsVal {
+    let mut source = prog.span_text(expr.span);
+    for (part, value) in parts.into_iter().rev() {
+        if matches!(value, AbsVal::Unknown(None)) || matches!(part.expr, Expr::String(_)) {
+            continue;
+        }
+        let range = part.span.start - expr.span.start..part.span.end - expr.span.start;
+        let original = &source[range.clone()];
+        let mut text = value.to_nu_expr();
+        if original == text {
+            continue;
+        }
+        // Interpolation needs its delimiters. A residual pipeline or operation
+        // must remain a single expression wherever the original value appeared.
+        if matches!(
+            expr.expr,
+            Expr::StringInterpolation(_) | Expr::GlobInterpolation(..)
+        ) || matches!(value, AbsVal::Unknown(_))
+        {
+            text = format!("({text})");
+        }
+        source.replace_range(range, &text);
+    }
+    AbsVal::Unknown(Some(source))
+}
+
 fn eval_expr(
     ctx: &mut PevalCtx<'_>,
     expr: &Expression,
@@ -649,31 +713,33 @@ fn eval_expr(
         Expr::Keyword(kw) => eval_expr(ctx, &kw.expr, pipe_in, scope, guard, state, emit_stmt),
         Expr::Collect(vid, inner) => {
             if let Some(pin) = pipe_in {
-                scope.set(Some(*vid), Some("in"), pin.clone());
-            } else if let Some(in_val) = scope.get(nu_protocol::IN_VARIABLE_ID, "in").cloned() {
-                scope.set(Some(*vid), Some("in"), in_val);
+                scope.set(Some(*vid), pin.clone());
+            } else if let Some(in_val) = scope.get(nu_protocol::IN_VARIABLE_ID).cloned() {
+                scope.set(Some(*vid), in_val);
             }
             eval_expr(ctx, inner, pipe_in, scope, guard, state, emit_stmt)
         }
-        Expr::Var(vid) => {
-            let name = ctx.prog.span_text(expr.span);
-            if *vid == nu_protocol::IN_VARIABLE_ID || name == "$in" {
-                pipe_in
-                    .cloned()
-                    .or_else(|| scope.get(*vid, "in").cloned())
-                    .unwrap_or_else(|| AbsVal::Unknown(Some("$in".into())))
-            } else if let Some(val) = scope.get(*vid, &name) {
-                val.clone()
-            } else {
-                AbsVal::Unknown(Some(name))
-            }
-        }
+        Expr::Var(vid) if *vid == ctx.prog.usage_id => AbsVal::Known(ctx.usage.clone()),
+        Expr::Var(vid) if *vid == ctx.prog.mise_id => ctx
+            .mise
+            .cloned()
+            .map(AbsVal::Known)
+            .unwrap_or_else(|| AbsVal::Unknown(Some("$mise".into()))),
+        Expr::Var(vid) if *vid == nu_protocol::IN_VARIABLE_ID => pipe_in
+            .or_else(|| scope.get(*vid))
+            .cloned()
+            .unwrap_or_else(|| AbsVal::Unknown(Some("$in".into()))),
+        Expr::Var(vid) => scope
+            .get(*vid)
+            .cloned()
+            .unwrap_or_else(|| AbsVal::Unknown(Some(ctx.prog.span_text(expr.span)))),
         Expr::FullCellPath(fcp) => {
             eval_full_cell_path(ctx, expr, fcp, pipe_in, scope, guard, state)
         }
         Expr::StringInterpolation(parts) | Expr::GlobInterpolation(parts, _) => {
             let mut all_known = true;
             let mut out = String::new();
+            let mut evaluated = Vec::new();
             for p in parts {
                 let v = eval_expr(ctx, p, None, scope, guard, state, false);
                 if let Some(s) = v.as_string_val() {
@@ -681,16 +747,18 @@ fn eval_expr(
                 } else {
                     all_known = false;
                 }
+                evaluated.push((p, v));
             }
             if all_known {
                 AbsVal::Known(JVal::String(out))
             } else {
-                AbsVal::Unknown(Some(ctx.prog.span_text(expr.span)))
+                residual_composite(ctx.prog, expr, evaluated)
             }
         }
         Expr::List(items) => {
             let mut out = Vec::new();
             let mut all_known = true;
+            let mut evaluated = Vec::new();
             for item in items {
                 match item {
                     ListItem::Item(e) => {
@@ -700,6 +768,7 @@ fn eval_expr(
                         } else {
                             all_known = false;
                         }
+                        evaluated.push((e, v));
                     }
                     ListItem::Spread(_, e) => {
                         let v = eval_expr(ctx, e, None, scope, guard, state, false);
@@ -708,18 +777,20 @@ fn eval_expr(
                         } else {
                             all_known = false;
                         }
+                        evaluated.push((e, v));
                     }
                 }
             }
             if all_known {
                 AbsVal::Known(JVal::Array(out))
             } else {
-                AbsVal::Unknown(Some(ctx.prog.span_text(expr.span)))
+                residual_composite(ctx.prog, expr, evaluated)
             }
         }
         Expr::Record(items) => {
             let mut map = serde_json::Map::new();
             let mut all_known = true;
+            let mut evaluated = Vec::new();
             for item in items {
                 match item {
                     RecordItem::Pair(k, v) => {
@@ -730,6 +801,8 @@ fn eval_expr(
                         } else {
                             all_known = false;
                         }
+                        evaluated.push((k, kv));
+                        evaluated.push((v, vv));
                     }
                     RecordItem::Spread(_, e) => {
                         let v = eval_expr(ctx, e, None, scope, guard, state, false);
@@ -738,13 +811,14 @@ fn eval_expr(
                         } else {
                             all_known = false;
                         }
+                        evaluated.push((e, v));
                     }
                 }
             }
             if all_known {
                 AbsVal::Known(JVal::Object(map))
             } else {
-                AbsVal::Unknown(Some(ctx.prog.span_text(expr.span)))
+                residual_composite(ctx.prog, expr, evaluated)
             }
         }
         Expr::UnaryNot(inner) => {
@@ -756,11 +830,30 @@ fn eval_expr(
             }
         }
         Expr::BinaryOp(lhs, op_expr, rhs) => {
-            eval_binary_op(ctx, lhs, op_expr, rhs, scope, guard, state)
+            let Expr::Operator(op) = &op_expr.expr else {
+                return AbsVal::Unknown(Some(ctx.prog.span_text(expr.span)));
+            };
+            let left = eval_expr(ctx, lhs, None, scope, guard, state, false);
+            if matches!(
+                (op, left.as_bool()),
+                (Operator::Boolean(Boolean::And), Some(false))
+                    | (Operator::Boolean(Boolean::Or), Some(true))
+            ) {
+                return left;
+            }
+            let right = eval_expr(ctx, rhs, None, scope, guard, state, false);
+            if let (Some(l), Some(r)) = (left.as_known(), right.as_known())
+                && let Some(result) = eval_known_binop(*op, l, r)
+            {
+                return AbsVal::Known(result);
+            }
+            // Substitute within the original AST spans so a nested pipeline or
+            // lower-precedence operation still forms a single operand.
+            residual_composite(ctx.prog, expr, vec![(lhs, left), (rhs, right)])
         }
         Expr::Subexpression(bid) => {
             let block = ctx.prog.working_set.get_block(*bid).clone();
-            eval_block_ref(ctx, &block, scope, pipe_in, guard, state, false, emit_stmt).0
+            eval_block_ref(ctx, &block, scope, pipe_in, guard, state, false, false).0
         }
         Expr::Block(bid) => eval_block(ctx, *bid, scope, guard, state, false, emit_stmt),
         Expr::Closure(bid) => AbsVal::Closure {
@@ -837,7 +930,7 @@ fn eval_full_cell_path(
             }
         };
     }
-    AbsVal::Unknown(Some(ctx.prog.span_text(expr.span)))
+    residual_composite(ctx.prog, expr, vec![(&fcp.head, head_val)])
 }
 
 fn apply_cell_path(base: &JVal, tail: &[PathMember]) -> Option<JVal> {
@@ -875,157 +968,27 @@ fn apply_cell_path(base: &JVal, tail: &[PathMember]) -> Option<JVal> {
     Some(cur.clone())
 }
 
-fn eval_binary_op(
-    ctx: &mut PevalCtx<'_>,
-    lhs_e: &Expression,
-    op_expr: &Expression,
-    rhs_e: &Expression,
-    scope: &mut EnvScope,
-    guard: Option<&str>,
-    state: &mut PevalState,
-) -> AbsVal {
-    let Expr::Operator(op) = &op_expr.expr else {
-        return AbsVal::Unknown(Some(ctx.prog.span_text(op_expr.span)));
-    };
-
-    // Short-circuit boolean `and` / `or` before evaluating RHS.
-    if matches!(op, Operator::Boolean(Boolean::And)) {
-        let lv = eval_expr(ctx, lhs_e, None, scope, guard, state, false);
-        if lv.as_bool() == Some(false) {
-            return AbsVal::Known(JVal::Bool(false));
-        }
-        let rv = eval_expr(ctx, rhs_e, None, scope, guard, state, false);
-        if lv.as_bool() == Some(true) {
-            return rv;
-        }
-        return AbsVal::Unknown(Some(format!("{} and {}", lv.to_nu_expr(), rv.to_nu_expr())));
-    }
-    if matches!(op, Operator::Boolean(Boolean::Or)) {
-        let lv = eval_expr(ctx, lhs_e, None, scope, guard, state, false);
-        if lv.as_bool() == Some(true) {
-            return AbsVal::Known(JVal::Bool(true));
-        }
-        let rv = eval_expr(ctx, rhs_e, None, scope, guard, state, false);
-        if lv.as_bool() == Some(false) {
-            return rv;
-        }
-        return AbsVal::Unknown(Some(format!("{} or {}", lv.to_nu_expr(), rv.to_nu_expr())));
-    }
-
-    let lv = eval_expr(ctx, lhs_e, None, scope, guard, state, false);
-    let rv = eval_expr(ctx, rhs_e, None, scope, guard, state, false);
-
-    if let (Some(l), Some(r)) = (lv.as_known(), rv.as_known())
-        && let Some(res) = eval_known_binop(*op, l, r)
-    {
-        return AbsVal::Known(res);
-    }
-
-    AbsVal::Unknown(Some(format!(
-        "{} {} {}",
-        lv.to_nu_expr(),
-        op.as_str(),
-        rv.to_nu_expr()
-    )))
-}
-
+/// Give Nu only the two resolved values so folding an operator cannot run its operands again.
 fn eval_known_binop(op: Operator, l: &JVal, r: &JVal) -> Option<JVal> {
-    match op {
-        Operator::Comparison(c) => {
-            let b = match c {
-                Comparison::Equal => l == r,
-                Comparison::NotEqual => l != r,
-                Comparison::LessThan => compare_num_or_str(l, r)? < std::cmp::Ordering::Equal,
-                Comparison::LessThanOrEqual => {
-                    compare_num_or_str(l, r)? <= std::cmp::Ordering::Equal
-                }
-                Comparison::GreaterThan => compare_num_or_str(l, r)? > std::cmp::Ordering::Equal,
-                Comparison::GreaterThanOrEqual => {
-                    compare_num_or_str(l, r)? >= std::cmp::Ordering::Equal
-                }
-                Comparison::StartsWith => {
-                    jval_to_plain_string(l).starts_with(&jval_to_plain_string(r))
-                }
-                Comparison::NotStartsWith => {
-                    !jval_to_plain_string(l).starts_with(&jval_to_plain_string(r))
-                }
-                Comparison::EndsWith => jval_to_plain_string(l).ends_with(&jval_to_plain_string(r)),
-                Comparison::NotEndsWith => {
-                    !jval_to_plain_string(l).ends_with(&jval_to_plain_string(r))
-                }
-                Comparison::In => match r {
-                    JVal::Array(arr) => arr.contains(l),
-                    JVal::Object(map) => map.contains_key(&jval_to_plain_string(l)),
-                    JVal::String(s) => s.contains(&jval_to_plain_string(l)),
-                    _ => return None,
-                },
-                Comparison::NotIn => !match r {
-                    JVal::Array(arr) => arr.contains(l),
-                    JVal::Object(map) => map.contains_key(&jval_to_plain_string(l)),
-                    JVal::String(s) => s.contains(&jval_to_plain_string(l)),
-                    _ => return None,
-                },
-                Comparison::Has => match l {
-                    JVal::Array(arr) => arr.contains(r),
-                    JVal::Object(map) => map.contains_key(&jval_to_plain_string(r)),
-                    _ => return None,
-                },
-                Comparison::NotHas => !match l {
-                    JVal::Array(arr) => arr.contains(r),
-                    JVal::Object(map) => map.contains_key(&jval_to_plain_string(r)),
-                    _ => return None,
-                },
-                _ => return None,
-            };
-            Some(JVal::Bool(b))
-        }
-        Operator::Boolean(Boolean::Xor) => Some(JVal::Bool(l.as_bool()? ^ r.as_bool()?)),
-        Operator::Math(m) => match m {
-            Math::Add => {
-                if let (Some(a), Some(b)) = (l.as_i64(), r.as_i64()) {
-                    Some(JVal::from(a + b))
-                } else if let (Some(a), Some(b)) = (l.as_str(), r.as_str()) {
-                    Some(JVal::String(format!("{a}{b}")))
-                } else {
-                    None
-                }
-            }
-            Math::Subtract => Some(JVal::from(l.as_i64()? - r.as_i64()?)),
-            Math::Multiply => Some(JVal::from(l.as_i64()? * r.as_i64()?)),
-            Math::Divide => {
-                let b = r.as_i64()?;
-                (b != 0).then(|| JVal::from(l.as_i64().unwrap_or(0) / b))
-            }
-            Math::Modulo => {
-                let b = r.as_i64()?;
-                (b != 0).then(|| JVal::from(l.as_i64().unwrap_or(0) % b))
-            }
-            Math::Concatenate => match (l, r) {
-                (JVal::Array(a), JVal::Array(b)) => {
-                    let mut out = a.clone();
-                    out.extend(b.iter().cloned());
-                    Some(JVal::Array(out))
-                }
-                (JVal::String(a), JVal::String(b)) => Some(JVal::String(format!("{a}{b}"))),
-                _ => None,
-            },
-            _ => None,
-        },
-        _ => None,
-    }
-}
+    use nu_protocol::{Span, Type, eval_const::eval_constant};
 
-fn compare_num_or_str(l: &JVal, r: &JVal) -> Option<std::cmp::Ordering> {
-    if let (Some(a), Some(b)) = (l.as_i64(), r.as_i64()) {
-        return Some(a.cmp(&b));
+    let mut constants = StateWorkingSet::new(&crate::check::ENGINE);
+    let span = Span::unknown();
+    let mut operand = |v: &JVal| {
+        let value = super::jval_to_nu_value(v);
+        let ty = value.get_type();
+        let id = constants.add_variable_without_scope(span, ty.clone(), false);
+        constants.set_variable_const_val(id, value);
+        Box::new(Expression::new_unknown(Expr::Var(id), span, ty))
+    };
+    let operator = Expression::new_unknown(Expr::Operator(op), span, Type::Any);
+    let expr = Expr::BinaryOp(operand(l), Box::new(operator), operand(r));
+    let value = eval_constant(&constants, &Expression::new_unknown(expr, span, Type::Any)).ok()?;
+    // A non-finite result has no JSON representation. Leave it to the residual.
+    if matches!(value, Value::Float { val, .. } if !val.is_finite()) {
+        return None;
     }
-    if let (Some(a), Some(b)) = (l.as_f64(), r.as_f64()) {
-        return a.partial_cmp(&b);
-    }
-    if let (Some(a), Some(b)) = (l.as_str(), r.as_str()) {
-        return Some(a.cmp(b));
-    }
-    None
+    Some(nu_value_to_jval(&value))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1197,7 +1160,7 @@ fn eval_call(
     let line = ctx.prog.line_of(expr.span);
 
     match name.as_str() {
-        "if" => return eval_if(ctx, call, scope, guard, state, emit_stmt),
+        "if" => return eval_if(ctx, call, scope, guard, state),
         "match" => return eval_match(ctx, call, scope, guard, state, emit_stmt),
         "for" => return eval_for(ctx, call, scope, guard, state, emit_stmt),
         "try" => return eval_try(ctx, call, scope, guard, state, emit_stmt),
@@ -1355,13 +1318,12 @@ fn eval_call(
                         .map(|v| AbsVal::Known(nu_value_to_jval(v)))
                 })
                 .unwrap_or(AbsVal::Known(JVal::Null));
-            fn_scope.set(p.var_id, Some(&p.name), val);
+            fn_scope.set(p.var_id, val);
         }
         for f in &sig.named {
             if f.long == "help" {
                 continue;
             }
-            let alt = f.long.replace('-', "_");
             let val = match named_vals
                 .get(&f.long)
                 .or_else(|| f.short.and_then(|c| named_vals.get(&c.to_string())))
@@ -1380,7 +1342,7 @@ fn eval_call(
                         }
                     }),
             };
-            fn_scope.set(f.var_id, Some(&alt), val);
+            fn_scope.set(f.var_id, val);
         }
 
         let is_pure = ctx.pure_decls.contains(&call.decl_id);
@@ -1540,114 +1502,46 @@ fn eval_if(
     scope: &mut EnvScope,
     guard: Option<&str>,
     state: &mut PevalState,
-    emit_stmt: bool,
 ) -> AbsVal {
-    let Some(cond_e) = call.positional_iter().next() else {
+    let mut args = call.positional_iter();
+    let Some(cond_e) = args.next() else {
         return AbsVal::Known(JVal::Null);
     };
-    let cond_val = eval_expr(ctx, cond_e, None, scope, guard, state, false);
-    if let Some(b) = cond_val.as_bool() {
+    let then = args.next();
+    let otherwise = args.next();
+    let cond = eval_expr(ctx, cond_e, None, scope, guard, state, false);
+    if let Some(b) = cond.as_bool() {
         state.pruned_branches += 1;
-        return if b {
-            call.positional_iter()
-                .nth(1)
-                .map(|t| eval_expr(ctx, t, None, scope, guard, state, emit_stmt))
-                .unwrap_or(AbsVal::Known(JVal::Null))
-        } else {
-            call.positional_iter()
-                .nth(2)
-                .map(|e| eval_expr(ctx, e, None, scope, guard, state, emit_stmt))
-                .unwrap_or(AbsVal::Known(JVal::Null))
-        };
+        return (if b { then } else { otherwise })
+            .map(|branch| eval_expr(ctx, branch, None, scope, guard, state, false))
+            .unwrap_or(AbsVal::Known(JVal::Null));
     }
 
-    // Sound widening: condition is runtime-dependent -> evaluate BOTH branches conservatively.
-    let cond_src = cond_val.to_nu_expr();
-    let then_guard = join_guard(guard, &cond_src);
-    let mut then_scope = scope.clone();
-    let then_stmt_start = state.statements.len();
-    let then_val = call
-        .positional_iter()
-        .nth(1)
-        .map(|t| {
-            eval_expr(
-                ctx,
-                t,
-                None,
-                &mut then_scope,
-                Some(&then_guard),
-                state,
-                true,
-            )
-        })
-        .unwrap_or(AbsVal::Known(JVal::Null));
-    let mut then_stmts: Vec<String> = state.statements.drain(then_stmt_start..).collect();
-    if then_stmts.is_empty()
-        && let Some(expr_str) = residual_value_expr(&then_val)
-    {
-        then_stmts.push(expr_str);
+    // Each arm is an expression. Its block keeps any preceding statements
+    // together with the value of its last pipeline, even inside another call.
+    let cond = cond.to_nu_expr();
+    let mut arm = |expr: &Expression, guard: &str| {
+        eval_expr(
+            ctx,
+            expr,
+            None,
+            &mut scope.clone(),
+            Some(guard),
+            state,
+            false,
+        )
+        .to_nu_expr()
+    };
+    let Some(then) = then else {
+        return AbsVal::Unknown(None);
+    };
+    let yes = arm(then, &join_guard(guard, &cond));
+    let mut source = format!("if ({cond}) {{ {yes} }}");
+    if let Some(otherwise) = otherwise {
+        let no = arm(otherwise, &join_guard(guard, &format!("not ({cond})")));
+        source.push_str(&format!(" else {{ {no} }}"));
     }
-
-    let else_guard = join_guard(guard, &format!("not ({cond_src})"));
-    let mut else_scope = scope.clone();
-    let else_stmt_start = state.statements.len();
-    let has_else = call.positional_iter().nth(2).is_some();
-    let else_val = call
-        .positional_iter()
-        .nth(2)
-        .map(|e| {
-            eval_expr(
-                ctx,
-                e,
-                None,
-                &mut else_scope,
-                Some(&else_guard),
-                state,
-                true,
-            )
-        })
-        .unwrap_or(AbsVal::Known(JVal::Null));
-    let mut else_stmts: Vec<String> = state.statements.drain(else_stmt_start..).collect();
-    if else_stmts.is_empty()
-        && has_else
-        && let Some(expr_str) = residual_value_expr(&else_val)
-    {
-        else_stmts.push(expr_str);
-    }
-
-    if !then_stmts.is_empty() || !else_stmts.is_empty() {
-        let cond_wrapped = if cond_src.starts_with('(') && cond_src.ends_with(')') {
-            cond_src
-        } else {
-            format!("({cond_src})")
-        };
-        let mut s = format!("if {cond_wrapped} {{\n");
-        for line in &then_stmts {
-            s.push_str(&format!("  {line}\n"));
-        }
-        s.push('}');
-        if !else_stmts.is_empty() {
-            s.push_str(" else {\n");
-            for line in &else_stmts {
-                s.push_str(&format!("  {line}\n"));
-            }
-            s.push('}');
-        }
-        if emit_stmt {
-            state.statements.push(s.clone());
-        }
-        return AbsVal::Unknown(Some(s));
-    }
-
-    AbsVal::Unknown(None)
-}
-
-fn residual_value_expr(val: &AbsVal) -> Option<String> {
-    match val {
-        AbsVal::Known(v) if !v.is_null() => Some(jval_to_nu_literal(v)),
-        AbsVal::Unknown(Some(s)) if !s.is_empty() => Some(s.clone()),
-        _ => None,
-    }
+    AbsVal::Unknown(Some(source))
 }
 
 fn eval_match(
@@ -1672,7 +1566,7 @@ fn eval_match(
     if let Some(k) = scrut_val.as_known() {
         for (pat, body) in arms {
             let mut bound = scope.clone();
-            if pattern_matches(ctx, pat, k, &mut bound) {
+            if pattern_matches(pat, k, &mut bound) {
                 state.pruned_branches += arms.len().saturating_sub(1);
                 return eval_expr(ctx, body, None, &mut bound, guard, state, emit_stmt);
             }
@@ -1699,27 +1593,21 @@ fn eval_match(
     AbsVal::Unknown(None)
 }
 
-fn pattern_matches(
-    ctx: &PevalCtx<'_>,
-    pat: &MatchPattern,
-    val: &JVal,
-    scope: &mut EnvScope,
-) -> bool {
+fn pattern_matches(pat: &MatchPattern, val: &JVal, scope: &mut EnvScope) -> bool {
     if pat.guard.is_some() {
         return false;
     }
     match &pat.pattern {
         Pattern::IgnoreValue => true,
         Pattern::Variable(vid) => {
-            let name = ctx.prog.span_text(pat.span);
-            scope.set(Some(*vid), Some(&name), AbsVal::Known(val.clone()));
+            scope.set(Some(*vid), AbsVal::Known(val.clone()));
             true
         }
         Pattern::Value(v) => nu_value_to_jval(v) == *val,
         Pattern::Expression(e) => {
             static_literal_string(e).is_some_and(|s| jval_to_plain_string(val) == s)
         }
-        Pattern::Or(alts) => alts.iter().any(|p| pattern_matches(ctx, p, val, scope)),
+        Pattern::Or(alts) => alts.iter().any(|p| pattern_matches(p, val, scope)),
         _ => false,
     }
 }
@@ -1748,7 +1636,7 @@ fn eval_for(
     {
         for item in items {
             let mut iter_scope = scope.clone();
-            iter_scope.set(vid, vname.as_deref(), AbsVal::Known(item.clone()));
+            iter_scope.set(vid, AbsVal::Known(item.clone()));
             eval_expr(ctx, body_e, None, &mut iter_scope, guard, state, emit_stmt);
         }
         return AbsVal::Known(JVal::Null);
@@ -1758,7 +1646,6 @@ fn eval_for(
     let mut loop_scope = scope.clone();
     loop_scope.set(
         vid,
-        vname.as_deref(),
         AbsVal::Unknown(vname.as_ref().map(|n| format!("${n}"))),
     );
     eval_expr(
@@ -2023,23 +1910,8 @@ fn jval_to_plain_string(v: &JVal) -> String {
 }
 
 pub(crate) fn jval_to_nu_literal(v: &JVal) -> String {
-    match v {
-        JVal::Null => "null".into(),
-        JVal::Bool(b) => b.to_string(),
-        JVal::Number(n) => n.to_string(),
-        JVal::String(s) => serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\"")),
-        JVal::Array(arr) => {
-            let parts: Vec<String> = arr.iter().map(jval_to_nu_literal).collect();
-            format!("[{}]", parts.join(", "))
-        }
-        JVal::Object(map) => {
-            let parts: Vec<String> = map
-                .iter()
-                .map(|(k, v)| format!("{k}: {}", jval_to_nu_literal(v)))
-                .collect();
-            format!("{{{}}}", parts.join(", "))
-        }
-    }
+    // Let Nushell quote record keys such as a Mise backend-qualified tool name.
+    crate::nuon(&super::jval_to_nu_value(v))
 }
 
 fn format_ext_arg(arg: &str) -> String {
@@ -2143,6 +2015,8 @@ fn eval_run_child(
     let mut child_state = PevalState::default();
     let mut child_ctx = PevalCtx {
         prog: &child_prog,
+        usage: ctx.usage,
+        mise: ctx.mise,
         pure_decls: &HashSet::new(),
         catalog: ctx.catalog,
         env_vars: ctx.env_vars,
@@ -2203,12 +2077,17 @@ fn verify_residual_parses(
     residual: &str,
     prog: &ParsedProgram<'_>,
     nu_lib_dirs: &[PathBuf],
+    open_mise: bool,
 ) -> Result<(), String> {
     if residual.trim().is_empty() {
         return Ok(());
     }
     let engine = build_engine(prog.file.as_deref(), nu_lib_dirs);
     let mut working_set = StateWorkingSet::new(&engine);
+    // An open program still needs its host. Check a closed residual in bare Nu.
+    if open_mise {
+        super::host_record(&mut working_set, "mise");
+    }
     nu_parser::parse(&mut working_set, None, residual.as_bytes(), false);
     if let Some(first) = working_set.parse_errors.first() {
         Err(first.to_string())
@@ -2221,6 +2100,159 @@ fn verify_residual_parses(
 mod tests {
     use super::super::{AnalysisKind, EffectStatus, PlanInput, plan_script};
     use super::*;
+
+    #[test]
+    fn lexical_bindings_respect_nu_scope_and_pipeline_input() {
+        let subject = "$usage.args.subject";
+        for (src, expected) in [
+            (subject, "sample"),
+            ("# let usage stay visible\n$usage.args.subject", "sample"),
+            ("let note = 'let usage'\n$usage.args.subject", "sample"),
+            (
+                "let usage = {args: {subject: 'local'}}\n$usage.args.subject",
+                "local",
+            ),
+            (
+                "def read [usage: string] { $usage }\nread 'parameter'",
+                "parameter",
+            ),
+            ("def read [] { $usage.args.subject }\nread", "sample"),
+            (
+                "let before = $usage.args.subject\nlet usage = 'local'\n$before",
+                "sample",
+            ),
+        ] {
+            let report = plan_script(&PlanInput {
+                source: src.into(),
+                args: serde_json::from_value(serde_json::json!({"args":{"subject":"sample"}}))
+                    .unwrap(),
+                ..Default::default()
+            });
+            assert_eq!(
+                report.analysis.kind,
+                AnalysisKind::Closed,
+                "{src}: {:?}",
+                report.diagnostics
+            );
+            assert_eq!(
+                report.partial_eval.residual_script.trim(),
+                format!("\"{expected}\""),
+                "{src}"
+            );
+        }
+
+        let report = plan_script(&PlanInput {
+            source: r#"#NUSAGE nusage-input ("record<x: int>")"event" framing="json" required=#true
+{subject: $usage.args.subject, x: $in.x}"#
+                .into(),
+            args: serde_json::from_value(serde_json::json!({"args":{"subject":"sample"}})).unwrap(),
+            pipeline_input: PipelineInput::Present {
+                value: serde_json::json!({"x": 42}),
+            },
+            ..Default::default()
+        });
+        assert_eq!(
+            report.analysis.kind,
+            AnalysisKind::Closed,
+            "{:?}",
+            report.diagnostics
+        );
+        let value = nuon::from_nuon(report.partial_eval.residual_script.trim(), None).unwrap();
+        assert_eq!(
+            nu_value_to_jval(&value),
+            serde_json::json!({"subject": "sample", "x": 42})
+        );
+    }
+
+    #[test]
+    fn open_composites_keep_only_the_unresolved_bindings() {
+        for (src, expected) in [
+            (
+                "{subject: $usage.args.subject, task: $mise.task.name}",
+                "007",
+            ),
+            (r#"[$mise.task.name {α: $usage.args.subject}]"#, "007"),
+            ("{...$usage.args task: $mise.task.name}", "007"),
+            (
+                "({subject: $usage.args.subject, task: $mise.task.name}).task",
+                "007",
+            ),
+            (
+                "let r = {subject: $usage.args.subject, task: $mise.task.name}\n$r.task",
+                "007",
+            ),
+            (r#"$"É ($usage.args.subject) ($mise.task.name)""#, "007"),
+            (
+                "let usage = {args: {subject: 'local'}}\n[$usage.args.subject $mise.task.name]",
+                "local",
+            ),
+        ] {
+            let report = plan_script(&PlanInput {
+                source: src.into(),
+                args: serde_json::from_value(serde_json::json!({"subject": "007"})).unwrap(),
+                ..Default::default()
+            });
+            let residual = &report.partial_eval.residual_script;
+            assert_eq!(
+                report.analysis.kind,
+                AnalysisKind::Open,
+                "{src}: {report:?}"
+            );
+            assert!(report.partial_eval.residual_parses, "{residual}");
+            assert!(residual.contains("$mise.task.name"), "{residual}");
+            assert!(!residual.contains("$usage"), "{residual}");
+            assert!(residual.contains(expected), "{residual}");
+        }
+    }
+
+    #[test]
+    fn lexical_mise_requirement_tracks_the_binding() {
+        for src in [
+            "# $mise.task.name\n'local'",
+            r#"'$mise.task.name'"#,
+            "let mise = {task: {name: 'local'}}\n$mise.task.name",
+            "def read [mise: string] { $mise }\nread 'local'",
+        ] {
+            let report = plan_script(&PlanInput {
+                source: src.into(),
+                ..Default::default()
+            });
+            assert!(report.static_audit.requirements.is_empty(), "{src}");
+            assert_eq!(report.analysis.kind, AnalysisKind::Closed, "{src}");
+        }
+        for (src, kind) in [
+            ("$mise.task.name", AnalysisKind::Open),
+            ("def read [] { $mise.task.name }\nread", AnalysisKind::Open),
+            // `do` remains dynamic. Its capture still needs to be visible.
+            ("do { $mise.task.name }", AnalysisKind::Unsupported),
+        ] {
+            let report = plan_script(&PlanInput {
+                source: format!("#!/usr/bin/env nus\n{src}"),
+                capabilities: vec!["task-context".into()],
+                ..Default::default()
+            });
+            assert!(
+                report
+                    .static_audit
+                    .requirements
+                    .iter()
+                    .any(|r| r.capability == "task-context" && r.line == 2),
+                "{src}"
+            );
+            assert_eq!(
+                report.analysis.kind, kind,
+                "{src}: {:?}",
+                report.diagnostics
+            );
+            assert!(
+                report
+                    .analysis
+                    .still_requires
+                    .iter()
+                    .any(|r| r.capability == "task-context")
+            );
+        }
+    }
 
     #[test]
     fn phase_a_and_b_branch_pruning_and_const_folding() {

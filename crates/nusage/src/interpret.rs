@@ -14,7 +14,7 @@ use nusage_model::{
     Command, Encoder, Execution, Framing, Param, ParamKind, Structured, StructuredInput, TaskType,
     value_from_text,
 };
-use nusage_spec::Diagnostic;
+use nusage_spec::{Diagnostic, SpecContext, Texts};
 use usage::parse::{ParseOutput, ParseValue};
 
 /// What usage made of a script's arguments.
@@ -30,12 +30,31 @@ pub enum Parsed {
 /// Parse the arguments against the script's header, as usage does, into the record a shim would build.
 /// In a tree, the arguments may select a subcommand of the script's command, as usage routes them, by name, alias or `default_subcommand`: the record is then that command's, and [`interpret`] runs its script.
 pub fn parse(script: &Path, args: &[String]) -> Result<Parsed, Diagnostic> {
-    Ok(route_with(script, args, false)?.0)
+    parse_with_context(script, args, None)
+}
+
+/// [`parse`], with explicitly supplied host [`SpecContext`] facts (suppressing live `mise` resolution).
+pub fn parse_with_context(
+    script: &Path,
+    args: &[String],
+    context: Option<&SpecContext>,
+) -> Result<Parsed, Diagnostic> {
+    Ok(route_offline(script, args, context)?.0)
+}
+
+/// Keep the selected body and its input contract together with the offline parse.
+pub(crate) fn route_offline(
+    script: &Path,
+    args: &[String],
+    context: Option<&SpecContext>,
+) -> Result<(Parsed, Option<Command>), Diagnostic> {
+    let (parsed, _, command) = route_with(script, args, false, context)?;
+    Ok((parsed, command))
 }
 
 /// [`parse`], with the script of the command the arguments selected: the one to run.
 pub fn route(script: &Path, args: &[String]) -> Result<(Parsed, PathBuf), Diagnostic> {
-    let (parsed, run, _) = route_with(script, args, true)?;
+    let (parsed, run, _) = route_with(script, args, true, None)?;
     Ok((parsed, run))
 }
 
@@ -81,10 +100,11 @@ fn route_with(
     script: &Path,
     args: &[String],
     run_choices: bool,
+    context: Option<&SpecContext>,
 ) -> Result<(Parsed, PathBuf, Option<Command>), Diagnostic> {
     let (root, path) = crate::calls::place_in_tree(script)?;
-    let mut assembled = nusage_spec::assemble(&root)?;
-    let tree = nusage_model::model(&assembled)?;
+    let (mut assembled, tree) =
+        crate::mise_host::assemble_and_model(&root, &Texts::new(), context)?;
     let command = tree
         .commands
         .iter()
@@ -154,7 +174,7 @@ fn route_with(
 
 /// Run the script with the arguments; the exit code is the script's, or 0 after printing help, or 2 when usage rejects the arguments.
 pub fn interpret(script: &Path, args: &[String]) -> Result<i32, Diagnostic> {
-    let (parsed, run, command) = route_with(script, args, true)?;
+    let (parsed, run, command) = route_with(script, args, true, None)?;
     let record = match parsed {
         Parsed::Help(page) => {
             println!("{page}");
@@ -179,8 +199,16 @@ pub fn interpret(script: &Path, args: &[String]) -> Result<i32, Diagnostic> {
     }
     let path = std::path::absolute(&run)
         .map_err(|err| Diagnostic::new(script, format!("cannot resolve: {err}")))?;
-    let code = program(&path, &record, command.as_ref(), has_stdin)?;
     let mut nu = Process::new(crate::nu::real_nu());
+    let mise = crate::mise_host::task_binding().map_err(|msg| Diagnostic::new(script, msg))?;
+    let mut code = String::new();
+    if let Some(binding) = mise {
+        // Keep values out of the command line and the content-addressed definitions file.
+        // Definitions that close over $mise must be sourced after the binding.
+        nu.env("__NUS_MISE", serde_json::Value::Object(binding).to_string());
+        code.push_str("let __nus_mise = ($env.__NUS_MISE | from json --strict)\nhide-env __NUS_MISE\nlet mise = $__nus_mise\n");
+    }
+    code.push_str(&program(&path, &record, command.as_ref(), has_stdin)?);
     // The script's `$in` is standard input when something is piped in, read only if the
     // script reads it. A terminal, a socket or a closed descriptor gives the script no input.
     if has_stdin {
@@ -279,8 +307,11 @@ fn program(
         emit_input_boundary(&mut code, script, cmd, input)?;
         stdin_var = "$__nusage_in".to_string();
     }
-    let takes_arg =
-        std::fs::read_to_string(script).is_ok_and(|src| nusage_nu::main_takes_arg(&src));
+    let source =
+        std::fs::read_to_string(script).map_err(|err| Diagnostic::new(script, err.to_string()))?;
+    let takes_arg = nusage_nu::script_bindings_at(script, &source)
+        .map_err(|err| Diagnostic::new(script, err.to_string()))?
+        .main_takes_arg;
     let run_expr = if takes_arg {
         format!(
             "{stdin_var} | run {} $usage",

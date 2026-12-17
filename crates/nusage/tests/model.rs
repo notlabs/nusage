@@ -57,6 +57,32 @@ fn a_script_model_carries_its_parameters_and_what_runs() {
 }
 
 #[test]
+fn rest_and_repeated_parameters_keep_their_usage_declarations() {
+    let script = fixtures().join("variadic-choices/script.nu");
+    let tree = model(&[script.to_str().unwrap()]);
+    let root = at(&tree, &["commands"]).into_list().unwrap().remove(0);
+    let files = at(&root, &["positionals"]).into_list().unwrap().remove(0);
+    assert_eq!(at(&files, &["kind"]), Value::test_string("rest"));
+    assert_eq!(at(&files, &["usage", "required"]), Value::test_bool(true));
+    assert_eq!(at(&files, &["usage", "var"]), Value::test_bool(true));
+    let flags = at(&root, &["flags"]).into_list().unwrap();
+    let tag = &flags[0];
+    assert_eq!(at(tag, &["usage", "var"]), Value::test_bool(true));
+    assert_eq!(at(tag, &["usage", "required"]), Value::test_bool(false));
+    assert_eq!(
+        at(tag, &["usage", "arg", "required"]),
+        Value::test_bool(true)
+    );
+    let format = &flags[2];
+    let choices = at(format, &["usage", "arg", "choices"]);
+    assert_eq!(at(&choices, &["strict"]), Value::test_bool(true));
+    assert_eq!(
+        at(&choices, &["choices"]).into_list().unwrap(),
+        [Value::test_string("tar"), Value::test_string("zip")]
+    );
+}
+
+#[test]
 fn a_service_model_carries_the_requests() {
     let dir = fixtures().join("http-petstore");
     let tree = model(&[
@@ -73,6 +99,15 @@ fn a_service_model_carries_the_requests() {
         [Value::test_string("bearer")]
     );
     let commands = at(&tree, &["commands"]).into_list().unwrap();
+    let delete = commands
+        .iter()
+        .find(|cmd| {
+            at(cmd, &["path"]).into_list().unwrap() == [Value::test_string("delete-pets-pet-id")]
+        })
+        .unwrap();
+    let force = at(delete, &["flags"]).into_list().unwrap().remove(0);
+    assert_eq!(at(&force, &["usage_name"]), Value::test_string("force"));
+    assert_eq!(at(&force, &["usage", "required"]), Value::test_bool(true));
     assert_eq!(
         at(&commands[0], &["execution"]).coerce_string().unwrap(),
         "service"

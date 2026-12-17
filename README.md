@@ -15,8 +15,25 @@ Such a call follows Nushell's rules rather than usage's:
 | Declaration | `nus script.nu ...` | Call from another script |
 | --- | --- | --- |
 | Required flag | Omission is rejected | Omission gives `null` unless a default applies |
-| `choices` | Other values are rejected | The choices are completions only |
+| Strict `choices` | Other values are rejected | The choices are completions only |
 | Flag `env` fallback | An omitted flag reads the variable | No fallback |
+
+`nus model script.nu | from nuon` shows each parameter's Usage declaration alongside its Nu type and completer.
+A flag's `usage.required` governs its presence and `usage.arg.required` governs its value.
+Read `usage.arg.choices.strict` to distinguish a closed set from suggestions.
+Positionals carry `choices` directly under `usage`.
+A synthetic forwarding parameter has no declaration.
+
+A command's `usage.groups` includes inherited groups.
+Hidden flags remain in `usage.hidden_flags`.
+Look in `usage.ancestors` for parameters accepted before the subcommand, grouped by declaring path.
+Usage resolves the actual invocation, including defaults and environment values.
+
+Generated commands that need `$mise` call `nus mise-context` on PATH once per exported invocation.
+Nested scripts share that binding.
+The [Mise fixture](crates/nusage/tests/mise/mise.toml) shows the required exports.
+Task values stay out of generated files.
+Without a task context, `nus plan` leaves `$mise` open and substitutes known arguments into the residual script.
 
 A script's spec is its `#USAGE` header, or the hidden `.<filename>.usage.kdl` beside it when present.
 `include` paths resolve against that file, and `mount` adds the spec its command prints.

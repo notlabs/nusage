@@ -17,7 +17,7 @@
   ],
   "additionalProperties": false,
   "properties": {
-    "schema_version": { "const": 2 },
+    "schema_version": { "const": 3 },
     "script": { "type": "string", "minLength": 1 },
     "entrypoint": { "type": "string", "minLength": 1 },
     "call": {
@@ -58,13 +58,16 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "kind": { "type": "string", "enum": ["task_info", "template_context", "explicit"] },
         "active_profiles": { "type": "array", "items": { "type": "string" } },
         "active_fragments": { "type": "array", "items": { "type": "string" } },
         "provided_capabilities": { "type": "array", "items": { "type": "string" } },
         "selected_tools": {
           "type": "object",
-          "additionalProperties": { "type": "string" }
-        }
+          "additionalProperties": { "$ref": "#/$defs/selected_tool" }
+        },
+        "config_root": { "type": "string", "minLength": 1 },
+        "cwd": { "type": "string", "minLength": 1 }
       }
     },
     "analysis": {
@@ -262,6 +265,15 @@
     }
   },
   "$defs": {
+    "selected_tool": {
+      "type": "object",
+      "required": ["version"],
+      "additionalProperties": false,
+      "properties": {
+        "version": { "type": "string", "minLength": 1 },
+        "path": { "type": "string", "minLength": 1 }
+      }
+    },
     "requirement_entry": {
       "type": "object",
       "required": ["capability", "line"],

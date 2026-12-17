@@ -1,0 +1,23 @@
+monorepo_root = true
+
+[monorepo]
+config_roots = ["agent/*"]
+
+[task_config]
+cascade = true
+includes = ["shared.toml"]
+
+[tools]
+nu = "system"
+
+[vars]
+status_script = "{{config_root}}/status.nu"
+channel = "stable"
+
+# Mise resolves tools for the project and the selected task. Keep the process environment out of the transport.
+[env]
+NUS_MISE = { value = '{{ { ...__tera_context, "env": {}, "vars": {} } | json_encode }}', tools = true }
+
+# Effective task vars participate in the cache key. Sort them so equivalent records give the same key.
+[task_templates.nus]
+env.NUS_MISE_VARS = '{{ [[k,v] for k,v in vars] | sort | json_encode }}'

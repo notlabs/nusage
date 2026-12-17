@@ -1,0 +1,3 @@
+[tasks.status]
+vars.channel = "preview"
+tools.usage = "system"

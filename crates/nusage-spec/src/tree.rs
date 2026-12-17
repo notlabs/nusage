@@ -9,8 +9,11 @@ use usage::kdl::{KdlDocument, KdlNode};
 use crate::args::OutputArgs;
 use crate::effect::{CommandEffects, EffectSpec};
 use crate::errors::{CommandErrors, ErrorSpec};
-use crate::header::{header_node, read_header_in, read_subcommand_header_in, strip_decodes};
+use crate::header::{
+    header_node, read_header_with_context, read_subcommand_header_in, strip_decodes,
+};
 use crate::input::{CommandInputs, InputSpec};
+use crate::mise::SpecContext;
 use crate::require::{CommandRequirements, RequirementSpec};
 use crate::{Diagnostic, Header, Texts};
 
@@ -169,7 +172,15 @@ pub fn assemble(source: &Path) -> Result<Assembled, Diagnostic> {
 /// [`assemble`], with overlays merged onto a spec file before usage reads it: each is a usage KDL document whose nodes are added to the spec's, a `cmd` merging into the command of the same name and any other node replacing the one with the same name and first argument.
 /// Scripts take no overlay; their headers are their own.
 pub fn assemble_with(source: &Path, overlays: &[PathBuf]) -> Result<Assembled, Diagnostic> {
-    assemble_from(source, overlays, &Texts::new())
+    assemble_from(source, overlays, &Texts::new(), None)
+}
+
+/// [`assemble`] for a script or script tree with explicitly supplied host facts (`SpecContext`).
+pub fn assemble_with_context(
+    source: &Path,
+    context: Option<&SpecContext>,
+) -> Result<Assembled, Diagnostic> {
+    assemble_from(source, &[], &Texts::new(), context)
 }
 
 /// [`assemble_with`], for a spec file that describes a service rather than a binary: the HTTP mapping at `http`, `<name>.http.kdl` as `openapi-usage` writes it beside the spec, says what each command's call sends.
@@ -179,7 +190,7 @@ pub fn assemble_http(
     overlays: &[PathBuf],
     http: &Path,
 ) -> Result<Assembled, Diagnostic> {
-    let mut assembled = assemble_from(source, overlays, &Texts::new())?;
+    let mut assembled = assemble_from(source, overlays, &Texts::new(), None)?;
     if !matches!(assembled.source, Source::Binary) {
         return Err(Diagnostic::new(
             http,
@@ -196,7 +207,7 @@ pub fn assemble_protocol(
     overlays: &[PathBuf],
     protocol_file: &Path,
 ) -> Result<Assembled, Diagnostic> {
-    let mut assembled = assemble_from(source, overlays, &Texts::new())?;
+    let mut assembled = assemble_from(source, overlays, &Texts::new(), None)?;
     if !matches!(assembled.source, Source::Binary) {
         return Err(Diagnostic::new(
             protocol_file,
@@ -212,13 +223,23 @@ pub fn assemble_protocol(
 
 /// [`assemble`] for a script or a tree, reading each script from the text `texts` holds for it when it holds one: as an editor has the scripts, saved or not.
 pub fn assemble_in(source: &Path, texts: &Texts) -> Result<Assembled, Diagnostic> {
-    assemble_from(source, &[], texts)
+    assemble_from(source, &[], texts, None)
+}
+
+/// [`assemble_in`], with explicitly supplied host facts (`SpecContext`).
+pub fn assemble_in_with_context(
+    source: &Path,
+    texts: &Texts,
+    context: Option<&SpecContext>,
+) -> Result<Assembled, Diagnostic> {
+    assemble_from(source, &[], texts, context)
 }
 
 fn assemble_from(
     source: &Path,
     overlays: &[PathBuf],
     texts: &Texts,
+    context: Option<&SpecContext>,
 ) -> Result<Assembled, Diagnostic> {
     if source.is_file() {
         return if source.extension().and_then(|ext| ext.to_str()) == Some("kdl") {
@@ -229,7 +250,7 @@ fn assemble_from(
                 "an overlay applies to a spec file; a script declares its own header",
             ))
         } else {
-            assemble_single(source, texts)
+            assemble_single(source, texts, context)
         };
     }
     if let Some(overlay) = overlays.first() {
@@ -248,7 +269,7 @@ fn assemble_from(
     let mut inputs = CommandInputs::new();
     let mut errors = CommandErrors::new();
     let root = CommandPath::root();
-    let root_header = group_header(source, texts)?;
+    let root_header = group_header(source, texts, context)?;
     let mut spec = root_header.spec.clone();
     if spec.name.is_empty() {
         let name = dir_name(source)?;
@@ -262,7 +283,15 @@ fn assemble_from(
         inputs: &mut inputs,
         errors: &mut errors,
     };
-    let discovered = children(source, &root, &mut bodies, &mut headers, &mut lifted, texts)?;
+    let discovered = children(
+        source,
+        &root,
+        &mut bodies,
+        &mut headers,
+        &mut lifted,
+        texts,
+        context,
+    )?;
     spec.cmd.subcommands.extend(discovered);
     bodies.insert(root.clone(), source.join("mod.nu"));
     insert_nested(&root, &root_header.nested, &mut headers);
@@ -293,8 +322,12 @@ fn assemble_from(
     Ok(out)
 }
 
-fn assemble_single(path: &Path, texts: &Texts) -> Result<Assembled, Diagnostic> {
-    let script = read_header_in(path, texts)?;
+fn assemble_single(
+    path: &Path,
+    texts: &Texts,
+    context: Option<&SpecContext>,
+) -> Result<Assembled, Diagnostic> {
+    let script = read_header_with_context(path, texts, context)?;
     let mut spec = script.spec.clone();
     if spec.name.is_empty() {
         let stem = file_stem(path)?;
@@ -536,7 +569,11 @@ pub(crate) fn collect_cmd_headers(
     Ok(())
 }
 
-fn group_header(dir: &Path, texts: &Texts) -> Result<crate::ScriptHeader, Diagnostic> {
+fn group_header(
+    dir: &Path,
+    texts: &Texts,
+    context: Option<&SpecContext>,
+) -> Result<crate::ScriptHeader, Diagnostic> {
     let mod_nu = dir.join("mod.nu");
     if !mod_nu.is_file() {
         return Err(Diagnostic::new(
@@ -544,7 +581,7 @@ fn group_header(dir: &Path, texts: &Texts) -> Result<crate::ScriptHeader, Diagno
             "a command directory needs a `mod.nu` with the group's header",
         ));
     }
-    read_header_in(&mod_nu, texts)
+    read_header_with_context(&mod_nu, texts, context)
 }
 
 struct LiftedScriptMeta<'a> {
@@ -563,6 +600,7 @@ fn children(
     headers: &mut BTreeMap<CommandPath, Header>,
     lifted: &mut LiftedScriptMeta<'_>,
     texts: &Texts,
+    context: Option<&SpecContext>,
 ) -> Result<indexmap::IndexMap<String, SpecCommand>, Diagnostic> {
     let mut entries: Vec<PathBuf> = fs::read_dir(dir)
         .map_err(|err| Diagnostic::new(dir, format!("cannot list: {err}")))?
@@ -577,14 +615,14 @@ fn children(
                 continue;
             }
             (
-                read_subcommand_header_in(&entry, &name, texts)?,
+                read_subcommand_header_in(&entry, &name, texts, context)?,
                 entry.clone(),
                 indexmap::IndexMap::new(),
             )
         } else if entry.is_dir() && entry.join("mod.nu").is_file() {
-            let script = read_subcommand_header_in(&entry.join("mod.nu"), &name, texts)?;
+            let script = read_subcommand_header_in(&entry.join("mod.nu"), &name, texts, context)?;
             let path = parent.child(&name);
-            let nested = children(&entry, &path, bodies, headers, lifted, texts)?;
+            let nested = children(&entry, &path, bodies, headers, lifted, texts, context)?;
             (script, entry.join("mod.nu"), nested)
         } else {
             continue;
@@ -792,6 +830,69 @@ pub fn command_at<'a>(root: &'a SpecCommand, path: &CommandPath) -> Option<&'a S
     path.words()
         .iter()
         .try_fold(root, |cmd, word| cmd.subcommands.get(word))
+}
+
+/// True when a KDL type annotation token names a colon-scoped Mise task type (such as `env:bin`, `fs:file`, or `demo:item`).
+pub fn is_task_type_name(token: &str) -> bool {
+    let trimmed = token.trim();
+    !trimmed.is_empty()
+        && trimmed.contains(':')
+        && !trimmed.contains('<')
+        && !trimmed.contains('>')
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_'))
+}
+
+fn split_type_args(inner: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(inner[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+/// Collect unique colon-scoped task-backed KDL type references `(task_name, file, line)` declared on `arg` or `flag` nodes across `assembled.headers`.
+pub fn task_type_refs(assembled: &Assembled) -> Vec<(String, PathBuf, usize)> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for header in assembled.headers.values() {
+        for node in header.all_nodes() {
+            if !matches!(node.name.as_str(), "arg" | "flag") {
+                continue;
+            }
+            let Some(raw) = node.value_type().map(str::trim) else {
+                continue;
+            };
+            if is_task_type_name(raw) {
+                if seen.insert(raw.to_string()) {
+                    out.push((raw.to_string(), header.path.clone(), node.line));
+                }
+            } else if let Some(inner) = raw.strip_prefix("oneof<").and_then(|s| s.strip_suffix('>'))
+            {
+                for member in split_type_args(inner) {
+                    if is_task_type_name(member) && seen.insert(member.to_string()) {
+                        out.push((member.to_string(), header.path.clone(), node.line));
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// A path with `.` and `..` folded, without touching the filesystem.

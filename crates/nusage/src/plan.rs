@@ -11,10 +11,10 @@ use std::process::Command as Process;
 use nu_protocol::Value;
 use nusage_model::Framing as ModelFraming;
 use nusage_nu::plan::{
-    EffectCatalog, InputTypeCheck, MiseContext, MiseTaskContext, PipelineInput, PlanInput,
-    PlanReport, RequirementEntry, check_pipeline_input_type, plan_script,
+    EffectCatalog, InputTypeCheck, MiseContext, MiseContextKind, MiseTaskContext, MiseTool,
+    PipelineInput, PlanInput, PlanReport, RequirementEntry, check_pipeline_input_type, plan_script,
 };
-use nusage_spec::Diagnostic;
+use nusage_spec::{Diagnostic, Texts};
 use serde_json::Value as JVal;
 use usage::parse::{ParseOutput, ParseValue};
 use usage::{
@@ -29,7 +29,7 @@ pub struct PlanOptions {
     pub specs: Vec<PathBuf>,
     /// Additional declared tool names on top of host/workspace mise `[tools]`.
     pub tools: Vec<String>,
-    /// Concrete `$env` / var overrides (`key=value`, parsed as JSON when valid, else string).
+    /// Concrete `$env` overrides (`key=value`, parsed as JSON when valid, else string).
     pub vars: BTreeMap<String, JVal>,
     /// Explicit capabilities supplied by the host (discharges `nusage-require`, never erases `nusage-effect`).
     pub capabilities: Vec<String>,
@@ -46,28 +46,348 @@ pub struct PlanOptions {
     pub context: Option<MiseContext>,
 }
 
-/// Parse a `MiseContext` JSON string, accepting either a full `MiseContext` object or a raw `mise tasks info --json <task>` task object.
+const TASK_INFO_KEYS: &[&str] = &[
+    "name",
+    "aliases",
+    "tags",
+    "description",
+    "source",
+    "config_sources",
+    "depends",
+    "depends_post",
+    "daemons",
+    "secrets",
+    "wait_for",
+    "env",
+    "dir",
+    "hide",
+    "global",
+    "raw",
+    "interactive",
+    "sources",
+    "outputs",
+    "cache",
+    "shell",
+    "skip_if",
+    "lock",
+    "quiet",
+    "silent",
+    "tools",
+    "usage",
+    "timeout",
+    "run",
+    "args",
+    "file",
+    "usage_spec",
+    "history",
+    "template",
+];
+
+const TEMPLATE_ONLY_KEYS: &[&str] = &["mise_env", "tools", "config_root"];
+const TEMPLATE_ALLOWED_KEYS: &[&str] = &[
+    "mise_env",
+    "tools",
+    "config_root",
+    "cwd",
+    "vars",
+    "env",
+    "mise_bin",
+    "mise_pid",
+    "mise_config_dir",
+    "xdg_cache_home",
+    "xdg_config_home",
+    "xdg_state_home",
+    "xdg_data_home",
+    "system_brew_prefix",
+];
+const EXPLICIT_ONLY_KEYS: &[&str] = &[
+    "kind",
+    "task",
+    "active_profiles",
+    "active_fragments",
+    "selected_tools",
+    "capabilities",
+    "workspace_root",
+    "nu_lib_dirs",
+    "usage_specs",
+    "templates",
+    "task_types",
+];
+
+fn validate_task_info_object(obj: &serde_json::Map<String, JVal>) -> Result<(), String> {
+    match obj.get("name").and_then(|v| v.as_str()) {
+        Some(name) if !name.trim().is_empty() => {}
+        _ => return Err("Mise task info `name` must be a non-empty string".into()),
+    }
+    let mixed: Vec<&str> = obj
+        .keys()
+        .map(String::as_str)
+        .filter(|k| {
+            EXPLICIT_ONLY_KEYS.contains(k)
+                || matches!(*k, "mise_env" | "config_root" | "cwd" | "vars")
+        })
+        .collect();
+    if !mixed.is_empty() {
+        return Err(format!(
+            "ambiguous context JSON: combines native Mise task info (`name`) with template/explicit context field(s) ({}); supply one context shape",
+            mixed.join(", ")
+        ));
+    }
+    for key in obj.keys() {
+        if !TASK_INFO_KEYS.contains(&key.as_str()) {
+            return Err(format!("unsupported field `{key}` in Mise task info JSON"));
+        }
+    }
+    if let Some(env_val) = obj.get("env")
+        && !env_val.is_array()
+        && !env_val.is_null()
+    {
+        return Err(
+            "Mise task info `env` must be an array (native `mise tasks info --json` shape), not a full environment map"
+                .into(),
+        );
+    }
+    if let Some(tools_val) = obj.get("tools")
+        && !tools_val.is_null()
+    {
+        let Some(tools_obj) = tools_val.as_object() else {
+            return Err("Mise task info `tools` must be a JSON object mapping tool names to version strings".into());
+        };
+        for (tool_name, ver_val) in tools_obj {
+            if tool_name.trim().is_empty() {
+                return Err("Mise task info `tools` keys must be non-empty strings".into());
+            }
+            match ver_val {
+                JVal::String(s) if !s.trim().is_empty() => {}
+                JVal::Object(_) => {
+                    return Err(format!(
+                        "ambiguous context JSON: Mise task info `tools.{tool_name}` must be a version string (`tools.<name>` objects with `version`/`path` belong to native Mise template context, not task info)"
+                    ));
+                }
+                _ => {
+                    return Err(format!(
+                        "Mise task info `tools.{tool_name}` must be a non-empty version string"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_template_context_object(
+    obj: &serde_json::Map<String, JVal>,
+) -> Result<MiseContext, String> {
+    let explicit_overlap: Vec<&str> = obj
+        .keys()
+        .map(String::as_str)
+        .filter(|k| EXPLICIT_ONLY_KEYS.contains(k))
+        .collect();
+    if !explicit_overlap.is_empty() {
+        let tpl_keys: Vec<&str> = obj
+            .keys()
+            .map(String::as_str)
+            .filter(|k| TEMPLATE_ONLY_KEYS.contains(k))
+            .collect();
+        return Err(format!(
+            "ambiguous context JSON: combines native Mise template context field(s) ({}) with explicit nusage context field(s) ({}); supply one context shape",
+            tpl_keys.join(", "),
+            explicit_overlap.join(", ")
+        ));
+    }
+    for key in obj.keys() {
+        if !TEMPLATE_ALLOWED_KEYS.contains(&key.as_str()) {
+            return Err(format!(
+                "unsupported field `{key}` in native Mise template context"
+            ));
+        }
+    }
+
+    let binding = crate::mise_host::project(obj.clone())?;
+    if binding.is_empty() {
+        return Err("Mise template context supplies no execution fields".into());
+    }
+
+    let mut active_profiles = Vec::new();
+    if let Some(mise_env) = obj.get("mise_env") {
+        match mise_env {
+            JVal::Null => {}
+            JVal::Array(items) => {
+                for item in items {
+                    let Some(s) = item.as_str().filter(|s| !s.trim().is_empty()) else {
+                        return Err(
+                            "invalid `mise_env` in native Mise template context: every profile must be a non-empty string"
+                                .into(),
+                        );
+                    };
+                    active_profiles.push(s.to_string());
+                }
+            }
+            _ => {
+                return Err(
+                    "invalid `mise_env` in native Mise template context: expected `null` or an array of profile strings"
+                        .into(),
+                );
+            }
+        }
+    }
+
+    let mut selected_tools = BTreeMap::new();
+    if let Some(tools_val) = obj.get("tools") {
+        let Some(tools_obj) = tools_val.as_object() else {
+            return Err(
+                "invalid `tools` in native Mise template context: expected an object mapping tool names to `{version, path?}`"
+                    .into(),
+            );
+        };
+        for (name, entry) in tools_obj {
+            if name.trim().is_empty() {
+                return Err(
+                    "invalid `tools` in native Mise template context: tool names must be non-empty"
+                        .into(),
+                );
+            }
+            if !entry.is_object() {
+                return Err(format!(
+                    "invalid `tools.{name}` in native Mise template context: expected an object with `version` (and optional `path`)"
+                ));
+            }
+            let tool: MiseTool = serde_json::from_value(entry.clone()).map_err(|err| {
+                format!("invalid `tools.{name}` in native Mise template context: {err}")
+            })?;
+            if tool.version.trim().is_empty() {
+                return Err(format!(
+                    "invalid `tools.{name}.version` in native Mise template context: must be a non-empty string"
+                ));
+            }
+            if let Some(ref path) = tool.path
+                && path.as_os_str().is_empty()
+            {
+                return Err(format!(
+                    "invalid `tools.{name}.path` in native Mise template context: must be a non-empty path"
+                ));
+            }
+            selected_tools.insert(name.clone(), tool);
+        }
+    }
+
+    let workspace_root = match binding.get("config_root") {
+        None => None,
+        Some(JVal::String(s)) if !s.trim().is_empty() => Some(PathBuf::from(s)),
+        Some(_) => {
+            return Err(
+                "invalid `config_root` in native Mise template context: expected a non-empty path string"
+                    .into(),
+            );
+        }
+    };
+
+    let cwd = match obj.get("cwd") {
+        None => None,
+        Some(JVal::String(s)) if !s.trim().is_empty() => Some(PathBuf::from(s)),
+        Some(_) => {
+            return Err(
+                "invalid `cwd` in native Mise template context: expected a non-empty path string"
+                    .into(),
+            );
+        }
+    };
+
+    let mut vars = BTreeMap::new();
+    if let Some(vars_val) = obj.get("vars") {
+        let Some(vars_obj) = vars_val.as_object() else {
+            return Err(
+                "invalid `vars` in native Mise template context: expected a JSON object".into(),
+            );
+        };
+        for (k, v) in vars_obj {
+            vars.insert(k.clone(), v.clone());
+        }
+    }
+
+    Ok(MiseContext {
+        kind: Some(MiseContextKind::TemplateContext),
+        binding: Some(binding),
+        active_profiles,
+        selected_tools,
+        workspace_root,
+        cwd,
+        vars,
+        ..MiseContext::default()
+    })
+}
+
+/// Parse one of three host context formats.
+///
+/// 1. Native `mise tasks info --json <task>` task info (`kind = "task_info"`),
+/// 2. Selected native Mise template fields and optional task execution fields in `env` (`kind = "template_context"`), and
+/// 3. Explicit nusage `MiseContext` (`kind = "explicit"`).
+///
+/// Rejects empty objects, full `env` dumps, unknown fields, malformed tool/profile entries, and ambiguous mixes across shapes instead of silently treating them as empty.
 pub fn parse_context_json(raw: &str) -> Result<MiseContext, String> {
     let val: JVal =
         serde_json::from_str(raw).map_err(|err| format!("invalid context JSON: {err}"))?;
     let Some(obj) = val.as_object() else {
         return Err("context JSON must be an object".into());
     };
-    if obj.contains_key("name") && !obj.contains_key("task") {
+    if obj.is_empty() {
+        return Err(
+            "context JSON object is empty; supply a native Mise task info (`name`), selected native Mise template context (`mise_env`, `tools`, `config_root`, `cwd`, `vars`), or explicit nusage context fields"
+                .into(),
+        );
+    }
+
+    if obj.contains_key("name") {
+        validate_task_info_object(obj)?;
         let task: MiseTaskContext = serde_json::from_value(val)
-            .map_err(|err| format!("invalid Mise task context JSON: {err}"))?;
+            .map_err(|err| format!("invalid Mise task info JSON: {err}"))?;
         let active_fragments = task.config_sources.clone();
-        let workspace_root = task.dir.clone();
-        let selected_tools = task.tools.clone();
+        let cwd = task.dir.clone();
+        let selected_tools = task
+            .tools
+            .iter()
+            .map(|(k, v)| (k.clone(), MiseTool::version(v.clone())))
+            .collect();
         return Ok(MiseContext {
+            kind: Some(MiseContextKind::TaskInfo),
             task: Some(task),
             active_fragments,
             selected_tools,
-            workspace_root,
+            cwd,
             ..MiseContext::default()
         });
     }
-    serde_json::from_value(val).map_err(|err| format!("invalid MiseContext JSON: {err}"))
+
+    // A selected subset can be as small as `vars` or `cwd`, both of which also occur
+    // in the explicit host representation.
+    if obj
+        .keys()
+        .all(|k| TEMPLATE_ALLOWED_KEYS.contains(&k.as_str()))
+        || obj.keys().any(|k| TEMPLATE_ONLY_KEYS.contains(&k.as_str()))
+        || obj.contains_key("env")
+    {
+        return parse_template_context_object(obj);
+    }
+
+    if let Some(task_val) = obj.get("task").filter(|v| !v.is_null()) {
+        let Some(task_obj) = task_val.as_object() else {
+            return Err("explicit `MiseContext.task` must be a JSON object".into());
+        };
+        validate_task_info_object(task_obj)?;
+    }
+
+    let mut ctx: MiseContext = serde_json::from_value(val)
+        .map_err(|err| format!("invalid explicit MiseContext JSON: {err}"))?;
+    if let Some(kind) = ctx.kind
+        && kind != MiseContextKind::Explicit
+    {
+        return Err(format!(
+            "explicit MiseContext JSON cannot declare `kind`: `{}`",
+            kind.as_str()
+        ));
+    }
+    ctx.kind = Some(MiseContextKind::Explicit);
+    Ok(ctx)
 }
 
 /// Analyze and partially evaluate a Nushell script path (or an active colon-scoped Mise task name).
@@ -79,6 +399,9 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
     let has_explicit_context = explicit_context.is_some();
 
     let mut context = explicit_context.unwrap_or_default();
+    if has_explicit_context && context.kind.is_none() {
+        context.kind = Some(MiseContextKind::Explicit);
+    }
     if context.active_profiles.is_empty()
         && !has_explicit_context
         && let Ok(env_str) = std::env::var("MISE_ENV")
@@ -150,10 +473,28 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
                     ),
                 ));
             }
+        } else if has_explicit_context {
+            let kind_label = context
+                .kind
+                .map(MiseContextKind::as_str)
+                .unwrap_or("explicit");
+            return Err(Diagnostic::new(
+                target,
+                format!(
+                    "context task missing: requested task `{task_name}`, but supplied `{kind_label}` context contains no task definition (supply a native `mise tasks info --json` object or an explicit context with `task`)"
+                ),
+            ));
         } else {
             let probe_dir = initial_ws_root.as_deref().unwrap_or(&cwd);
             match query_mise_task_info(task_name, probe_dir) {
                 MiseQuery::Found(task) => {
+                    context.kind = Some(MiseContextKind::TaskInfo);
+                    for (k, v) in &task.tools {
+                        context
+                            .selected_tools
+                            .entry(k.clone())
+                            .or_insert_with(|| MiseTool::version(v.clone()));
+                    }
                     context.task = Some(*task);
                 }
                 MiseQuery::NotFound(detail) => {
@@ -174,6 +515,22 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
         }
     }
 
+    // Never use the caller's task context for another dispatch or when an explicit
+    // context was supplied. Describing a task alone does not bind its execution fields.
+    if !has_explicit_context
+        && let Some(binding) =
+            crate::mise_host::task_binding().map_err(|why| Diagnostic::new(target, why))?
+        && context.task.as_ref().is_none_or(|task| {
+            binding
+                .get("task")
+                .and_then(|t| t.get("name"))
+                .and_then(JVal::as_str)
+                == Some(task.name.as_str())
+        })
+    {
+        context.binding = Some(binding);
+    }
+
     let workspace_root = initial_ws_root
         .or_else(|| context.task.as_ref().and_then(|t| t.dir.clone()))
         .or_else(|| {
@@ -190,7 +547,7 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
 
     // 2. Resolve backing script (only when target is a file or Mise explicitly gave `task.file`)
     //    and bind public CLI arguments through authoritative Usage before analyzing.
-    let (script_opt, task_bound_args) = if let Some(ref task) = context.task {
+    let (mut script_opt, task_bound_args) = if let Some(ref task) = context.task {
         let task_base = task
             .dir
             .as_deref()
@@ -278,7 +635,6 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
     let mut declared_tools: Vec<String> = vec!["mise".into(), "nu".into()];
     let mut tool_specs: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut nu_lib_dirs: Vec<PathBuf> = Vec::new();
-    let mut vars: BTreeMap<String, JVal> = BTreeMap::new();
 
     for spec_path in &context.usage_specs {
         catalog.load_spec_file(spec_path);
@@ -295,12 +651,12 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
             }
         }
     }
-    for (k, ver) in &context.selected_tools {
+    for (k, tool) in &context.selected_tools {
         for bin in nusage_spec::mise::normalize_mise_tool(k) {
             if !declared_tools.contains(&bin) {
                 declared_tools.push(bin.clone());
             }
-            tool_specs.insert(bin, (k.clone(), ver.clone()));
+            tool_specs.insert(bin, (k.clone(), tool.version.clone()));
         }
     }
     if let Some(ref task) = context.task {
@@ -312,12 +668,6 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
                 tool_specs.insert(bin, (k.clone(), ver.clone()));
             }
         }
-    }
-    for (k, v) in &context.env {
-        vars.insert(k.clone(), v.clone());
-    }
-    for (k, v) in &context.vars {
-        vars.insert(k.clone(), v.clone());
     }
 
     // Overlay exact installed versions from `NUS_TOOLS` (NUON record `{tool: "ver"}`) when no
@@ -355,19 +705,43 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
             declared_tools.push(tool.clone());
         }
     }
-    for (k, v) in &options.vars {
-        vars.insert(k.clone(), v.clone());
-    }
 
-    let source = match &script_opt {
-        Some(path) => std::fs::read_to_string(path)
-            .map_err(|err| Diagnostic::new(path, format!("cannot read: {err}")))?,
-        None => String::new(),
+    let read_source = |path: &Path| {
+        std::fs::read_to_string(path)
+            .map_err(|err| Diagnostic::new(path, format!("cannot read: {err}")))
+    };
+    let mut source = script_opt
+        .as_deref()
+        .map(read_source)
+        .transpose()?
+        .unwrap_or_default();
+
+    let explicit_spec_ctx = if has_explicit_context {
+        let mut spec_ctx = context.spec_context();
+        if let Some(ref script) = script_opt
+            && let Some((tpl_name, _)) = nusage_spec::script_mise_extends(&source)
+            && !spec_ctx.templates.contains_key(&tpl_name)
+            && let Some(ref task) = context.task
+            && let Some(ref usage_spec_json) = task.usage_spec
+            && let Ok(tpl) = crate::mise_host::template_from_usage_spec_json(
+                script,
+                &source,
+                usage_spec_json,
+                &task.name,
+                None,
+            )
+        {
+            spec_ctx.templates.insert(tpl_name, tpl);
+        }
+        Some(spec_ctx)
+    } else {
+        None
     };
 
     // 4. Bind concrete arguments: explicit `--args-json`, else authoritative Mise `usage_spec`
     //    binding, else authoritative `interpret::parse` for `#!/usr/bin/env nus` scripts (always
     //    rejecting invalid or missing required arguments before returning a report).
+    let mut selected = None;
     let args = if let Some(ref explicit) = options.args_json {
         explicit.clone()
     } else if let Some(task_args) = task_bound_args {
@@ -375,11 +749,16 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
     } else if let Some(ref script) = script_opt
         && crate::calls::is_nusage_script(script)
     {
-        match crate::interpret::parse(script, &options.cli_args)? {
-            crate::Parsed::Record(val) => match nu_value_to_jval(&val) {
-                JVal::Object(map) => map,
-                _ => empty_usage_bindings(),
-            },
+        let (parsed, command) =
+            crate::interpret::route_offline(script, &options.cli_args, explicit_spec_ctx.as_ref())?;
+        match parsed {
+            crate::Parsed::Record(val) => {
+                selected = command;
+                match nu_value_to_jval(&val) {
+                    JVal::Object(map) => map,
+                    _ => empty_usage_bindings(),
+                }
+            }
             crate::Parsed::Rejected(why) => {
                 return Err(Diagnostic::new(script, format!("invalid arguments: {why}")));
             }
@@ -394,60 +773,107 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
         empty_usage_bindings()
     };
 
+    // A reified invocation already has a canonical command path. Look up that
+    // exact body in the script tree, without reconstructing argv or treating
+    // the outer Mise task's command as a script subcommand.
+    let bound_path = options
+        .args_json
+        .as_ref()
+        .filter(|record| record.contains_key("args") || record.contains_key("flags"))
+        .and_then(|record| record.get("cmd"));
+    if selected.is_none()
+        && (bound_path.is_some() || matches!(options.pipeline_input, PipelineInput::Present { .. }))
+        && let Some(ref script) = script_opt
+        && crate::calls::is_nusage_script(script)
+    {
+        let (root, path) = crate::calls::place_in_tree(script)?;
+        let target = if let Some(cmd) = bound_path {
+            let words = serde_json::from_value::<Vec<String>>(cmd.clone()).map_err(|_| {
+                Diagnostic::new(script, "expected a list of command names in $usage.cmd")
+            })?;
+            if !words.starts_with(path.words()) {
+                return Err(Diagnostic::new(
+                    script,
+                    "bound $usage.cmd is outside the requested command",
+                ));
+            }
+            nusage_model::CommandPath(words)
+        } else {
+            path
+        };
+        let (_, tree) =
+            crate::mise_host::assemble_and_model(&root, &Texts::new(), explicit_spec_ctx.as_ref())?;
+        selected = Some(
+            tree.commands
+                .into_iter()
+                .find(|c| c.path == target)
+                .ok_or_else(|| {
+                    Diagnostic::new(script, format!("unknown bound command '{target}'"))
+                })?,
+        );
+    }
+
+    // Analyze the body that owns the selected input contract for both binding paths.
+    if let Some(nusage_model::Execution::Script(run)) = selected.as_ref().map(|cmd| &cmd.execution)
+        && script_opt.as_ref() != Some(run)
+    {
+        source = read_source(run)?;
+        script_opt = Some(run.clone());
+    }
+
     // 5. Validate any supplied `PipelineInput::Present` against the script's declared
     //    `nusage-input` contract using native JSON Schema + native Nushell type semantics
     //    (`Value::is_assignable_to`) BEFORE binding it as `Known` in partial evaluation.
     let mut input_validated = false;
     if let PipelineInput::Present { value } = &options.pipeline_input
         && let Some(ref script) = script_opt
-        && crate::calls::is_nusage_script(script)
+        && let Some(cmd) = selected
     {
-        let (root, cmd_path) = crate::calls::place_in_tree(script)?;
-        let assembled = nusage_spec::assemble(&root)?;
-        let tree = nusage_model::model(&assembled)?;
-        if let Some(cmd) = tree.commands.iter().find(|c| c.path == cmd_path) {
-            if let Some(ref input) = cmd.input {
-                if let Some(schema_text) = input.schema.as_deref() {
-                    validate_pipeline_input_schema(
-                        script,
-                        &input.name,
-                        input.framing,
-                        schema_text,
-                        value,
-                    )?;
-                }
-                let expected_ty = cmd.input_type();
-                match check_pipeline_input_type(value, expected_ty.as_str()) {
-                    InputTypeCheck::Valid => {
-                        input_validated = true;
-                    }
-                    InputTypeCheck::Mismatch { expected, actual } => {
-                        return Err(Diagnostic::new(
-                            script,
-                            format!(
-                                "invalid pipeline input `{}`: expected `{expected}`, got `{actual}`",
-                                input.name
-                            ),
-                        ));
-                    }
-                    InputTypeCheck::Unprovable(reason) => {
-                        external_unsupported.push(reason);
-                    }
-                }
-            } else {
-                return Err(Diagnostic::new(
+        if let Some(ref input) = cmd.input {
+            if let Some(schema_text) = input.schema.as_deref() {
+                validate_pipeline_input_schema(
                     script,
-                    "invalid pipeline input: script declares no `nusage-input`",
-                ));
+                    &input.name,
+                    input.framing,
+                    schema_text,
+                    value,
+                )?;
             }
+            let expected_ty = cmd.input_type();
+            match check_pipeline_input_type(value, expected_ty.as_str()) {
+                InputTypeCheck::Valid => {
+                    input_validated = true;
+                }
+                InputTypeCheck::Mismatch { expected, actual } => {
+                    return Err(Diagnostic::new(
+                        script,
+                        format!(
+                            "invalid pipeline input `{}`: expected `{expected}`, got `{actual}`",
+                            input.name
+                        ),
+                    ));
+                }
+                InputTypeCheck::Unprovable(reason) => {
+                    external_unsupported.push(reason);
+                }
+            }
+        } else {
+            return Err(Diagnostic::new(
+                script,
+                "invalid pipeline input: script declares no `nusage-input`",
+            ));
         }
     }
 
-    let has_context = context.task.is_some()
+    let has_context = has_explicit_context
+        || context.binding.is_some()
+        || context.task.is_some()
         || !context.active_profiles.is_empty()
         || !context.active_fragments.is_empty()
         || !context.capabilities.is_empty()
-        || !context.selected_tools.is_empty();
+        || !context.selected_tools.is_empty()
+        || context.workspace_root.is_some()
+        || context.cwd.is_some();
 
     Ok(plan_script(&PlanInput {
         file: script_opt,
@@ -455,7 +881,7 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
         args,
         pipeline_input: options.pipeline_input.clone(),
         input_validated,
-        vars,
+        vars: options.vars.clone(),
         capabilities: options.capabilities.clone(),
         context: has_context.then_some(context),
         declared_tools,
@@ -760,7 +1186,7 @@ fn parse_value_to_jval(v: &ParseValue) -> JVal {
 }
 
 /// Hydrate a native [`usage::Spec`] from Mise's serialized `usage_spec` JSON so argument parsing uses `usage::parse::Parser` directly with zero hand-rolled parser logic.
-fn spec_from_usage_json(val: &JVal, fallback_name: &str) -> Result<Spec, String> {
+pub(crate) fn spec_from_usage_json(val: &JVal, fallback_name: &str) -> Result<Spec, String> {
     let obj = val
         .as_object()
         .ok_or_else(|| "task `usage_spec` must be a JSON object".to_string())?;

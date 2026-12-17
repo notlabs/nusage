@@ -302,6 +302,40 @@ fn a_server_that_exits_early_or_never_answers_cannot_stall_the_session() {
 }
 
 #[test]
+fn mise_is_visible_without_claiming_the_usage_header() {
+    let text = "#!/usr/bin/env nus\n#USAGE arg \"<who>\"\n[$mise.task.name $usage.args.who]\n";
+    let requests = [
+        (
+            "textDocument/hover",
+            json!({"position": at(text, "$mise", 1)}),
+        ),
+        (
+            "textDocument/definition",
+            json!({"position": at(text, "$mise", 1)}),
+        ),
+        (
+            "textDocument/definition",
+            json!({"position": at(text, "$usage", 1)}),
+        ),
+    ];
+    let Some((results, diagnostics)) = session(text, None, &requests) else {
+        return;
+    };
+    assert!(said(&diagnostics).is_empty(), "{diagnostics:?}");
+    assert!(
+        results[0]["contents"]["value"]
+            .as_str()
+            .is_some_and(|s| s.contains("record")),
+        "{results:?}"
+    );
+    assert!(
+        results[1].is_null() || results[1] == json!([]),
+        "{results:?}"
+    );
+    assert_eq!(results[2][0]["range"]["start"]["line"], json!(1));
+}
+
+#[test]
 fn a_script_is_checked_as_nusage_runs_it() {
     let text = std::fs::read_to_string(caller()).unwrap();
     let broken = text.replace("--times 2 --chatty", "--times two --bogus") + "run ./callee.nu\n";

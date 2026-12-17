@@ -391,12 +391,7 @@ impl State {
         let shadow = analysis.shadows.iter().find(|(span, _)| span.contains(&at));
         let (target, range) = match shadow {
             Some((_, script)) => (file_uri(script), zero_range()),
-            // Before the shadows is `$usage`, which the header declares.
-            None if analysis
-                .shadows
-                .first()
-                .is_none_or(|(span, _)| at < span.start) =>
-            {
+            None if analysis.usage_span.contains(&at) => {
                 let line = document.header_line()?;
                 let width = units(document.line(line), self.encoding);
                 (
