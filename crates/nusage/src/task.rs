@@ -170,13 +170,8 @@ impl TaskUsage {
         argv.extend(cli_args.iter().cloned());
         Ok(Self { spec, argv })
     }
-    pub fn parser(
-        &self,
-        mounts: &std::collections::BTreeMap<String, String>,
-    ) -> usage::parse::Parser<'_> {
-        usage::parse::Parser::new(&self.spec)
-            .without_running_commands()
-            .with_mount_outputs(mounts.clone().into_iter().collect())
+    pub fn parser(&self, facts: &nusage_spec::SpecContext) -> usage::parse::Parser<'_> {
+        facts.offline_parser(&self.spec)
     }
     /// Bind fileless tasks like scripts.
     /// Use the canonical command path after resolving aliases and defaults.

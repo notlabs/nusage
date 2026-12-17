@@ -410,13 +410,22 @@ impl Run for Parse {
 /// Arguments and effective environment values can be sensitive.
 #[derive(Args)]
 pub struct Explain {
+    /// Usage KDL overlay to merge before inspecting a spec file
+    #[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("kdl"))]
+    overlay: Vec<PathBuf>,
+    /// HTTP mapping beside the spec
+    #[usage(long)]
+    http: Option<PathBuf>,
+    /// Protocol mapping beside the spec
+    #[usage(long)]
+    protocol: Option<PathBuf>,
     /// JSON file with authoritative task info or host facts, as for plan
     #[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("json"))]
     context: Option<PathBuf>,
     /// Inline equivalent of --context
     #[usage(long)]
     context_json: Option<String>,
-    /// The script or public Mise task name
+    /// Script, public Mise task name or Usage KDL file
     #[usage(value_hint = usage_rs::ValueHint::FilePath)]
     script: PathBuf,
     /// The script's arguments
@@ -428,7 +437,18 @@ impl Run for Explain {
 
     fn run(self) -> Self::Output {
         let context = read_context(self.context.as_deref(), self.context_json.as_deref())?;
-        let report = if let Some(task) =
+        let mapping = self.protocol.as_deref().or(self.http.as_deref());
+        let report = if self.script.extension().is_some_and(|ext| ext == "kdl") {
+            crate::explain::wrapper::wrapper(
+                &self.script,
+                &self.overlay,
+                mapping,
+                &self.args,
+                &context.unwrap_or_default().spec_context(),
+            )
+        } else if mapping.is_some() || !self.overlay.is_empty() {
+            return Err("overlays and protocol mappings require a spec file".into());
+        } else if let Some(task) =
             crate::task_surface::Surface::resolve(&self.script, context.as_ref())
                 .map_err(|e| e.to_string())?
         {

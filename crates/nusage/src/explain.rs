@@ -12,6 +12,7 @@ use usage::parse::{ParseOutput, TokenBinding, TokenRole, ValueOrigin};
 
 mod diagnostics;
 mod occurrences;
+pub(crate) mod wrapper;
 
 pub(crate) fn script(
     script: &Path,
@@ -65,7 +66,7 @@ pub(crate) fn task(
 ) -> Result<Value, Diagnostic> {
     let trace = Trace::read(
         &usage.argv,
-        || usage.parser(&facts.mount_outputs),
+        || usage.parser(facts),
         |run| {
             Diagnostic::new(
                 Path::new(&usage.argv[0]),

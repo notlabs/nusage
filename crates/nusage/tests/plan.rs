@@ -982,6 +982,7 @@ fn native_mise_tera_context_preserves_profiles_tool_paths_and_diagnoses_invalid_
     std::fs::create_dir_all(&sub_dir).unwrap();
     let raw_task_info = json!({
         "name": "demo:recipient",
+        "retry": null,
         "dir": sub_dir.to_string_lossy(),
         "file": script.to_string_lossy(),
         "config_sources": [dir.join("mise.toml").to_string_lossy()],

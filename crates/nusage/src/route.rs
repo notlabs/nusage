@@ -26,13 +26,10 @@ impl Route {
     }
 
     pub fn parser(&self) -> Parser<'_> {
-        let parser = Parser::new(&self.assembled.spec);
         if self.live {
-            parser
+            Parser::new(&self.assembled.spec)
         } else {
-            parser
-                .without_running_commands()
-                .with_mount_outputs(self.facts.mount_outputs.clone().into_iter().collect())
+            self.facts.offline_parser(&self.assembled.spec)
         }
     }
 
@@ -187,7 +184,7 @@ pub(crate) fn select(
             if supply(root, &assembled, &selected, &mut facts, live, &mut host)? {
                 continue;
             }
-            selected = probe(&assembled.spec, &argv);
+            selected = probe(&assembled.spec, &argv, &facts);
             if supply(root, &assembled, &selected, &mut facts, live, &mut host)? {
                 continue;
             }
@@ -227,7 +224,7 @@ fn supply(
 
 /// Only probe authored host declarations.
 /// The final parse owns mount timing, prefix flags, validation and the resulting command chain.
-fn probe(spec: &usage::Spec, argv: &[String]) -> CommandPath {
+fn probe(spec: &usage::Spec, argv: &[String], facts: &SpecContext) -> CommandPath {
     fn defer(cmd: &mut usage::SpecCommand) {
         cmd.mounts.clear();
         for child in cmd.subcommands.values_mut() {
@@ -236,11 +233,7 @@ fn probe(spec: &usage::Spec, argv: &[String]) -> CommandPath {
     }
     let mut local = spec.clone();
     defer(&mut local.cmd);
-    match Parser::new(&local)
-        .without_running_commands()
-        .with_mount_outputs(Default::default())
-        .explain_refused(argv)
-    {
+    match facts.offline_parser(&local).explain_refused(argv) {
         Ok(out) => command_path(&out),
         // A flag supplied by a template may be the refused word.
         // Keep every successful descent before it.

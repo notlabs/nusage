@@ -35,6 +35,10 @@ pub struct SuppliedTaskType {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpecContext {
+    /// Full environment for Usage argument binding. An empty map isolates the parser.
+    /// When absent, Usage reads the caller's environment as usual.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_env: Option<BTreeMap<String, String>>,
     /// Usage specs keyed by the exact `mount run=` declaration.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mount_outputs: BTreeMap<String, String>,
@@ -47,9 +51,23 @@ pub struct SpecContext {
 }
 
 impl SpecContext {
-    /// Whether no templates or task-backed types were supplied.
+    /// Whether no explicit facts were supplied.
     pub fn is_empty(&self) -> bool {
-        self.templates.is_empty() && self.task_types.is_empty() && self.mount_outputs.is_empty()
+        self.usage_env.is_none()
+            && self.templates.is_empty()
+            && self.task_types.is_empty()
+            && self.mount_outputs.is_empty()
+    }
+
+    /// Parse without running choices or mounts, using only the supplied mount results.
+    pub fn offline_parser<'a>(&self, spec: &'a usage::Spec) -> usage::parse::Parser<'a> {
+        let parser = usage::parse::Parser::new(spec)
+            .without_running_commands()
+            .with_mount_outputs(self.mount_outputs.clone().into_iter().collect());
+        match &self.usage_env {
+            Some(env) => parser.with_env(env.clone().into_iter().collect()),
+            None => parser,
+        }
     }
 }
 

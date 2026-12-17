@@ -423,8 +423,12 @@ fn model_with_context(
     http: Option<&Path>,
     context: &SpecContext,
 ) -> Result<String, Diagnostic> {
-    let assembled = declarations(source, overlays, http, context)?;
-    let tree = nusage_model::model_with_context(&assembled, Some(context))?;
+    let tree = if source.extension().is_some_and(|ext| ext == "kdl") && source.is_file() {
+        explain::wrapper::model(source, overlays, http, context)?
+    } else {
+        let assembled = declarations(source, overlays, http, context)?;
+        nusage_model::model_with_context(&assembled, Some(context))?
+    };
     let json = serde_json::to_value(&tree)
         .map_err(|err| Diagnostic::new(source, format!("the model does not serialize: {err}")))?;
     Ok(nusage_nu::nuon(&nu_value(json)))
