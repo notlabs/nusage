@@ -26,13 +26,10 @@ impl Route {
     }
 
     pub fn parser(&self) -> Parser<'_> {
-        let parser = Parser::new(&self.assembled.spec);
         if self.live {
-            parser
+            Parser::new(&self.assembled.spec)
         } else {
-            parser
-                .without_running_commands()
-                .with_mount_outputs(self.facts.mount_outputs.clone().into_iter().collect())
+            self.facts.offline_parser(&self.assembled.spec)
         }
     }
 
@@ -90,7 +87,7 @@ impl Route {
 
 /// A sibling script supplies Nu suggestions. Leave every other choice to Usage.
 /// Match on the declaration so inherited, hidden and parent-only flags keep their meaning.
-fn prepare_choices(assembled: &mut Assembled, live: bool) {
+pub(crate) fn prepare_choices(assembled: &mut Assembled, live: bool) {
     let siblings: BTreeSet<_> = assembled.providers.iter().map(|p| p.key()).collect();
     for (path, header) in &assembled.headers {
         let Some(cmd) = path
@@ -187,7 +184,7 @@ pub(crate) fn select(
             if supply(root, &assembled, &selected, &mut facts, live, &mut host)? {
                 continue;
             }
-            selected = probe(&assembled.spec, &argv);
+            selected = probe(&assembled.spec, &argv, &facts);
             if supply(root, &assembled, &selected, &mut facts, live, &mut host)? {
                 continue;
             }
@@ -227,7 +224,7 @@ fn supply(
 
 /// Only probe authored host declarations.
 /// The final parse owns mount timing, prefix flags, validation and the resulting command chain.
-fn probe(spec: &usage::Spec, argv: &[String]) -> CommandPath {
+fn probe(spec: &usage::Spec, argv: &[String], facts: &SpecContext) -> CommandPath {
     fn defer(cmd: &mut usage::SpecCommand) {
         cmd.mounts.clear();
         for child in cmd.subcommands.values_mut() {
@@ -236,11 +233,7 @@ fn probe(spec: &usage::Spec, argv: &[String]) -> CommandPath {
     }
     let mut local = spec.clone();
     defer(&mut local.cmd);
-    match Parser::new(&local)
-        .without_running_commands()
-        .with_mount_outputs(Default::default())
-        .explain_refused(argv)
-    {
+    match facts.offline_parser(&local).explain_refused(argv) {
         Ok(out) => command_path(&out),
         // A flag supplied by a template may be the refused word.
         // Keep every successful descent before it.
@@ -255,6 +248,29 @@ fn probe(spec: &usage::Spec, argv: &[String]) -> CommandPath {
                 .collect(),
         ),
     }
+}
+
+/// A backing script and a direct invocation use the same tree and implicit command path.
+pub(crate) fn script_tree(
+    script: &Path,
+    facts: &SpecContext,
+    draft: Option<&[String]>,
+) -> Result<(CommandTree, CommandPath), Diagnostic> {
+    let (root, prefix) = crate::calls::place_in_tree(script)?;
+    let texts = Texts::new();
+    let assembled = if let Some(command) = draft {
+        let selected = if command.is_empty() {
+            prefix.clone()
+        } else {
+            CommandPath(command.to_vec())
+        };
+        let mut assembled = nusage_spec::declare_for_record(&root, &texts, facts, &selected)?;
+        prepare_choices(&mut assembled, false);
+        assembled
+    } else {
+        declare_in(&root, &texts, facts)?
+    };
+    Ok((model_with_context(&assembled, Some(facts))?, prefix))
 }
 
 /// A saved record already names a canonical path, so no argv probe is needed.
@@ -285,8 +301,54 @@ fn validator(arg: &usage::SpecArg) -> Option<&usage::SpecChoices> {
         .filter(|c| c.strict && c.run().is_some())
 }
 
-fn pending_choice(section: &str, key: &str) -> String {
-    format!("dynamic choices for $usage.{section}.{key} require a live provider")
+/// Deferred checks keep the source field through planning and explanation.
+/// A provider check is distinct from an unsuccessful validation.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) enum Pending {
+    Mount(String),
+    Field {
+        row: Option<(String, usize)>,
+        section: &'static str,
+        key: String,
+        lookup: bool,
+    },
+}
+
+impl Pending {
+    fn field(row: Option<(&str, usize)>, section: &'static str, key: &str, lookup: bool) -> Self {
+        Self::Field {
+            row: row.map(|(name, i)| (name.to_owned(), i)),
+            section,
+            key: key.to_owned(),
+            lookup,
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            Self::Mount(message) => message.clone(),
+            Self::Field {
+                row,
+                section,
+                key,
+                lookup,
+            } => {
+                let scope = row
+                    .as_ref()
+                    .map(|(name, i)| format!("clauses.{name}.{i}."))
+                    .unwrap_or_default();
+                if *lookup {
+                    format!(
+                        "task type conversion for $usage.{scope}{section}.{key} requires a live provider"
+                    )
+                } else {
+                    format!(
+                        "dynamic choices for $usage.{scope}{section}.{key} require a live provider"
+                    )
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn scoped(out: &ParseOutput, section: &str, name: &str) -> bool {
@@ -298,7 +360,7 @@ pub(crate) fn scoped(out: &ParseOutput, section: &str, name: &str) -> bool {
 
 /// Usage checks each occurrence, even a value replaced by a later word.
 /// Its bindings retain both the exact declaration and the values after delimiter splitting.
-pub(crate) fn pending_argv(out: &ParseOutput) -> Vec<String> {
+pub(crate) fn pending_argv(out: &ParseOutput) -> Vec<Pending> {
     let mut pending = BTreeSet::new();
     let clause = out
         .cmd
@@ -306,24 +368,22 @@ pub(crate) fn pending_argv(out: &ParseOutput) -> Vec<String> {
         .as_ref()
         .map(|c| nusage_model::identifier(&c.name).key);
     let mut row = 0;
-    let mut check =
-        |row: usize, section: &str, name: &str, arg: Option<&usage::SpecArg>, values: &[String]| {
-            if let Some(choices) = arg.and_then(validator)
-                && values.iter().any(|value| !choices.matches(value))
-            {
-                let key = nusage_model::identifier(name).key;
-                if let Some(clause) = &clause
-                    && scoped(out, section, name)
-                {
-                    pending.insert(pending_choice(
-                        &format!("clauses.{clause}.{row}.{section}"),
-                        &key,
-                    ));
-                } else {
-                    pending.insert(pending_choice(section, &key));
-                }
-            }
-        };
+    let mut check = |row: usize,
+                     section: &'static str,
+                     name: &str,
+                     arg: Option<&usage::SpecArg>,
+                     values: &[String]| {
+        if let Some(choices) = arg.and_then(validator)
+            && values.iter().any(|value| !choices.matches(value))
+        {
+            let key = nusage_model::identifier(name).key;
+            let instance = clause
+                .as_deref()
+                .filter(|_| scoped(out, section, name))
+                .map(|c| (c, row));
+            pending.insert(Pending::field(instance, section, &key, false));
+        }
+    };
     for role in out.tokens.iter().flat_map(|t| &t.roles) {
         match role {
             TokenRole::Value { flag, values, .. } => {
@@ -364,11 +424,12 @@ pub(crate) fn pending_argv(out: &ParseOutput) -> Vec<String> {
 pub(crate) fn pending(
     command: &nusage_model::Command,
     record: &serde_json::Map<String, serde_json::Value>,
-    argv_checks: Option<&[String]>,
-) -> Vec<String> {
+    argv_checks: Option<&[Pending]>,
+) -> Vec<Pending> {
     use nusage_model::identifier;
     let mut pending = argv_checks.unwrap_or_default().to_vec();
-    let mut check = |section: &str,
+    let mut check = |row: Option<(&str, usize)>,
+                     section: &'static str,
                      key: &str,
                      arg: Option<&usage::SpecArg>,
                      task: bool,
@@ -380,9 +441,7 @@ pub(crate) fn pending(
             return;
         }
         if task {
-            pending.push(format!(
-                "task type conversion for $usage.{section}.{key} requires a live provider"
-            ));
+            pending.push(Pending::field(row, section, key, true));
         }
         if argv_checks.is_none()
             && let Some(choices) = arg.and_then(validator)
@@ -393,7 +452,7 @@ pub(crate) fn pending(
                 .as_array()
                 .map_or_else(|| accepted(value), |items| items.iter().all(accepted))
             {
-                pending.push(pending_choice(section, key));
+                pending.push(Pending::field(row, section, key, false));
             }
         }
     };
@@ -411,7 +470,8 @@ pub(crate) fn pending(
                 {
                     for (i, row) in rows.iter().enumerate() {
                         check(
-                            &format!("clauses.{key}.{i}.{section}"),
+                            Some((&key, i)),
+                            section,
                             &param.key,
                             param.argument(),
                             !param.task_types.is_empty(),
@@ -421,6 +481,7 @@ pub(crate) fn pending(
                 }
             } else {
                 check(
+                    None,
                     section,
                     &param.key,
                     param.argument(),
@@ -438,6 +499,7 @@ pub(crate) fn pending(
     for arg in parents.iter().flat_map(|parent| &parent.args) {
         let key = identifier(&arg.name).key;
         check(
+            None,
             "args",
             &key,
             Some(arg),
@@ -451,6 +513,7 @@ pub(crate) fn pending(
         .chain(&command.usage.hidden_flags)
     {
         check(
+            None,
             "flags",
             &identifier(&flag.name).key,
             flag.arg.as_ref(),

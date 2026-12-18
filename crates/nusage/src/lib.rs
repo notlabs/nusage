@@ -22,6 +22,7 @@ mod mise_host;
 mod mise_output;
 mod modules;
 mod nu;
+mod observe;
 mod plan;
 mod prelude;
 mod protocol;
@@ -423,7 +424,11 @@ fn model_with_context(
     http: Option<&Path>,
     context: &SpecContext,
 ) -> Result<String, Diagnostic> {
-    let assembled = declarations(source, overlays, http, context)?;
+    let assembled = if source.extension().is_some_and(|ext| ext == "kdl") && source.is_file() {
+        explain::wrapper::model_declarations(source, overlays, http, context)?
+    } else {
+        declarations(source, overlays, http, context)?
+    };
     let tree = nusage_model::model_with_context(&assembled, Some(context))?;
     let json = serde_json::to_value(&tree)
         .map_err(|err| Diagnostic::new(source, format!("the model does not serialize: {err}")))?;

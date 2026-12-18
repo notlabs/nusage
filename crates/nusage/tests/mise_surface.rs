@@ -96,8 +96,13 @@ mount run={} synopsis="[NAME]" overrides_default=#true
     assert_eq!(model["unresolved"][0]["kind"], "mount");
     assert_eq!(model["unresolved"][0]["name"], run);
     let missing = invoke(&snapshot, "explain", name, &args);
-    assert!(!missing.status.success(), "{missing:?}");
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("unresolved mount"));
+    let pending = document(missing, false);
+    assert!(
+        pending["valid"].is_null() && pending["usage"].is_null(),
+        "{pending}"
+    );
+    assert_eq!(pending["diagnostics"][0]["code"], "mount");
+    assert_eq!(pending["fallbacks_applied"], false);
 
     snapshot["mount_outputs"] = json!({(run): r#"cmd "leaf" { arg "<id>" }"#});
     let model = document(invoke(&snapshot, "model", name, &[]), true);
@@ -115,6 +120,25 @@ mount run={} synopsis="[NAME]" overrides_default=#true
     assert_eq!(explain["usage"]["args"]["id"], "abc");
     let plan = document(invoke(&snapshot, "plan", name, &args), false);
     assert_eq!(plan["call"]["bound_arguments"], explain["usage"]);
+    // Reopening the supplied mount needs no discovery. With Mise absent,
+    // the first attempt to run anything is the requested live dispatch.
+    let live = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .env("PATH", "")
+        .args([
+            "observe",
+            "--mise",
+            "--context-json",
+            &snapshot.to_string(),
+            "--draft-json",
+            &explain["draft"].to_string(),
+            name,
+        ])
+        .output()
+        .unwrap();
+    assert!(!live.status.success());
+    let event: Value =
+        serde_json::from_slice(&live.stdout).expect("expected the live spawn failure");
+    assert_eq!(event["failure"]["kind"], "spawn");
     assert!(!marker.exists());
 }
 
@@ -152,13 +176,81 @@ fn script_types_and_task_constraints_survive_the_handoff() {
 }
 
 #[test]
+fn nested_file_tasks_reopen_with_their_implicit_command_prefix() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/subcommands/mycli");
+    let name = "tool:seed";
+    let mut snapshot = json!({"task":{"name":name, "file":root.join("db/seed.nu")}});
+    let reopen = |snapshot: &Value, op: &str, draft: &Value| {
+        let output = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .env("PATH", "")
+            .args([
+                op,
+                "--context-json",
+                &snapshot.to_string(),
+                "--draft-json",
+                &draft.to_string(),
+                name,
+            ])
+            .output()
+            .unwrap();
+        document(output, false)
+    };
+
+    let model = document(invoke(&snapshot, "model", name, &[]), true);
+    let commands = model["commands"].as_array().unwrap();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0]["path"], json!(["db", "seed"]));
+    let raw = document(
+        invoke(&snapshot, "explain", name, &["--verbose", "demo"]),
+        false,
+    );
+    assert_eq!(raw["task"], model["task"]);
+    assert_eq!(raw["prefix_len"], 3);
+    assert_eq!(
+        raw["argv"],
+        json!(["mycli", "db", "seed", "--verbose", "demo"])
+    );
+    let draft = &raw["draft"];
+    assert_eq!(draft["command"], commands[0]["path"]);
+    let resumed = reopen(&snapshot, "explain", draft);
+    assert_eq!(resumed["valid"], true, "{resumed}");
+    for key in ["argv", "prefix_len", "usage", "draft", "task"] {
+        assert_eq!(resumed[key], raw[key], "{key}");
+    }
+    let plan = reopen(&snapshot, "plan", draft);
+    assert_eq!(plan["call"]["bound_arguments"], raw["usage"]);
+    let implicit = json!({"fields": draft["fields"]});
+    assert_eq!(
+        reopen(&snapshot, "explain", &implicit)["usage"],
+        raw["usage"]
+    );
+    let sibling = json!({"command":["db","migrate"],"fields":[]});
+    assert_eq!(
+        reopen(&snapshot, "explain", &sibling)["diagnostics"][0]["code"],
+        "unknown_command"
+    );
+
+    // A public task signature still owns the command path and argument prefix.
+    let spec: usage::Spec = r#"arg "[fixture]""#.parse().unwrap();
+    snapshot["task"]["usage_spec"] = json!(spec);
+    let raw = document(invoke(&snapshot, "explain", name, &["demo"]), false);
+    assert_eq!(raw["draft"]["command"], json!([]));
+    assert_eq!(raw["prefix_len"], 1);
+    assert_eq!(raw["usage"]["cmd"], json!(["db", "seed"]));
+    let resumed = reopen(&snapshot, "explain", &raw["draft"]);
+    assert_eq!(resumed["valid"], true, "{resumed}");
+    assert_eq!(resumed["argv"], raw["argv"]);
+    assert_eq!(resumed["usage"], raw["usage"]);
+}
+
+#[test]
 fn live_alias_and_saved_snapshot_agree_without_running_mise_tasks() {
     if Command::new("mise").arg("--version").output().is_err() {
         assert!(std::env::var("CI").as_deref() != Ok("true"));
         return;
     }
-    let dir = std::env::temp_dir().join(format!("nusage-task-surface-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path();
     std::fs::write(
         dir.join("mise.toml"),
         r#"
@@ -174,8 +266,8 @@ run = "echo executed > marker"
     let isolated = |exe: &str| {
         let mut command = Command::new(exe);
         command
-            .current_dir(&dir)
-            .env("MISE_TRUSTED_CONFIG_PATHS", &dir)
+            .current_dir(dir)
+            .env("MISE_TRUSTED_CONFIG_PATHS", dir)
             .env("MISE_CONFIG_DIR", dir.join("config"))
             .env("MISE_GLOBAL_CONFIG_FILE", dir.join("config/mise.toml"))
             .env("MISE_CEILING_PATHS", dir.parent().unwrap())
@@ -207,8 +299,37 @@ run = "echo executed > marker"
         assert_eq!(live, call(true));
         if op == "explain" {
             assert_eq!(live["usage"]["flags"]["force"], true);
+            assert!(live["draft"].is_null()); // Presence-only --force=false is not editable.
+            let draft = json!({"fields":[{"path":["flags","force"],"value":"true"}]});
+            for saved in [false, true] {
+                let plan = |resume: bool| {
+                    let mut command = isolated(env!("CARGO_BIN_EXE_nus"));
+                    command.arg("plan").env("MISE_ENV", "prod");
+                    if saved {
+                        command.env("PATH", "").args(["--context", "task.json"]);
+                    }
+                    if resume {
+                        command
+                            .arg("--draft-json")
+                            .arg(draft.to_string())
+                            .arg("items");
+                    } else {
+                        command.args(["items", "--", "--force"]);
+                    }
+                    document(command.output().unwrap(), false)
+                };
+                let raw = plan(false);
+                let resumed = plan(true);
+                assert_eq!(resumed["context"], raw["context"]);
+                assert_eq!(resumed["call"]["bound_arguments"], live["usage"]);
+                let profiles = &resumed["context"]["active_profiles"];
+                if saved {
+                    assert!(profiles.is_null());
+                } else {
+                    assert_eq!(profiles, &json!(["prod"]));
+                }
+            }
         }
     }
     assert!(!dir.join("marker").exists());
-    std::fs::remove_dir_all(dir).unwrap();
 }

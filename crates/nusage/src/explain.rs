@@ -10,6 +10,17 @@ use serde_json::{Value, json};
 use usage::error::UsageErr;
 use usage::parse::{ParseOutput, TokenBinding, TokenRole, ValueOrigin};
 
+mod dependencies;
+pub(crate) mod diagnostics;
+mod draft;
+mod encode;
+mod fields;
+mod occurrences;
+mod results;
+pub(crate) mod wrapper;
+pub(crate) use draft::{Draft, attach};
+use occurrences::Occurrence;
+
 pub(crate) fn script(
     script: &Path,
     args: &[String],
@@ -29,11 +40,16 @@ pub(crate) fn script(
         &route.argv,
         || route.parser(),
         |run| route.missing_mount(run),
-    )?;
+    );
     let mut pending = Vec::new();
-    let record = if let Some(out) = trace.complete() {
+    let tree = if let Some(out) = trace.complete() {
+        Some(route.model(out)?)
+    } else {
+        nusage_model::model_with_context(&route.assembled, Some(facts)).ok()
+    };
+    let record = if let (Some(out), Some(tree)) = (trace.complete(), tree.as_ref()) {
         Some(binding(
-            &route.model(out)?,
+            tree,
             crate::route::command_path(out).words(),
             out,
             &mut pending,
@@ -41,7 +57,13 @@ pub(crate) fn script(
     } else {
         None
     };
-    Ok(trace.document(&route.argv, path.words().len() + 1, record, pending))
+    Ok(trace.document(
+        &route.argv,
+        path.words().len() + 1,
+        record,
+        pending,
+        tree.as_ref(),
+    ))
 }
 
 pub(crate) fn task(
@@ -51,17 +73,16 @@ pub(crate) fn task(
 ) -> Result<Value, Diagnostic> {
     let trace = Trace::read(
         &usage.argv,
-        || usage.parser(&facts.mount_outputs),
+        || usage.parser(facts),
         |run| {
             Diagnostic::new(
                 Path::new(&usage.argv[0]),
                 format!("unresolved mount `{run}`"),
             )
         },
-    )?;
+    );
     let mut pending = Vec::new();
     let record = trace.complete().map(|out| {
-        pending.extend(crate::route::pending_argv(out));
         let Some(script) = script else {
             return usage
                 .bound(out, facts)
@@ -85,16 +106,19 @@ pub(crate) fn task(
                 selected.argv_checks.as_deref(),
             ));
         }
-        pending.sort();
-        pending.dedup();
         Ok(value)
     });
-    Ok(trace.document(&usage.argv, 1, record, pending))
+    let headers = script
+        .map(|path| nusage_spec::declare_in(path, &nusage_spec::Texts::new(), facts))
+        .transpose()?;
+    let tree = usage.model(facts, headers)?;
+    Ok(trace.document(&usage.argv, 1, record, pending, Some(&tree)))
 }
 
 struct Trace {
     result: Result<ParseOutput, Vec<TokenBinding>>,
     refused: Option<String>,
+    mount: Option<String>,
 }
 
 impl Trace {
@@ -102,26 +126,34 @@ impl Trace {
         argv: &[String],
         parser: impl Fn() -> usage::parse::Parser<'a>,
         missing: impl FnOnce(&str) -> Diagnostic,
-    ) -> Result<Self, Diagnostic> {
+    ) -> Self {
         // A hard refusal may leave just the tokens, or a partial parse before fallbacks.
         // A completed parse can still carry diagnostics, e.g. a group conflict.
+        let mut mount = None;
         let (result, refused) = match parser().explain(argv) {
             Ok(out) => (Ok(out), None),
             Err(err) => {
-                if let Some(UsageErr::MissingMountOutput(run)) = err.downcast_ref() {
-                    return Err(missing(run));
-                }
-                (parser().explain_refused(argv), Some(err.to_string()))
+                let refused = if let Some(UsageErr::MissingMountOutput(run)) = err.downcast_ref() {
+                    mount = Some(missing(run).message);
+                    None
+                } else {
+                    Some(err.to_string())
+                };
+                (parser().explain_refused(argv), refused)
             }
         };
-        Ok(Self { result, refused })
+        Self {
+            result,
+            refused,
+            mount,
+        }
     }
 
     fn complete(&self) -> Option<&ParseOutput> {
         self.result
             .as_ref()
             .ok()
-            .filter(|out| self.refused.is_none() && out.errors.is_empty())
+            .filter(|out| self.refused.is_none() && self.mount.is_none() && out.errors.is_empty())
     }
 
     /// Usage's indices address the full argv, with the caller's words starting at `prefix_len`.
@@ -130,18 +162,28 @@ impl Trace {
         argv: &[String],
         prefix_len: usize,
         binding: Option<Result<Value, String>>,
-        pending: Vec<String>,
+        mut pending: Vec<crate::route::Pending>,
+        tree: Option<&CommandTree>,
     ) -> Value {
-        let Self { result, refused } = self;
+        let Self {
+            result,
+            refused,
+            mount,
+        } = self;
+        let fallbacks_applied = refused.is_none() && mount.is_none();
+        pending.extend(mount.map(crate::route::Pending::Mount));
         let tokens = match &result {
             Ok(out) => &out.tokens,
             Err(tokens) => tokens,
         };
         let parsed = result.as_ref().ok();
+        let fields = occurrences::collect(tokens, parsed);
+        let mut diagnostics = vec![];
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
         let mut command = None;
         let mut record = None;
+        let mut binding_error = None;
         let mut builtin = None;
         if let Some(out) = parsed {
             let path = crate::route::command_path(out);
@@ -149,7 +191,10 @@ impl Trace {
                 match error {
                     UsageErr::Help(_) => builtin = Some("help"),
                     UsageErr::Version(_) => builtin = Some("version"),
-                    _ => errors.push(error.to_string()),
+                    _ => {
+                        diagnostics.push(diagnostics::native(error, out, &fields));
+                        errors.push(error.to_string());
+                    }
                 }
             }
             warnings.extend(out.warnings.iter().map(|w| w.render()));
@@ -157,10 +202,94 @@ impl Trace {
                 match result {
                     Ok(value) if pending.is_empty() => record = Some(value),
                     Ok(_) => {}
-                    Err(why) => errors.push(why),
+                    Err(why) => binding_error = Some(why),
                 }
             }
             command = Some(path);
+        }
+        if let Some(why) = &refused {
+            diagnostics.push(diagnostics::refusal(why, tokens, &fields, parsed));
+        }
+        let selected = tree.and_then(|t| {
+            t.commands
+                .iter()
+                .find(|c| Some(&c.path) == command.as_ref())
+        });
+        if let Some(cmd) = selected
+            && builtin.is_none()
+        {
+            let mut typed = diagnostics::types(cmd, &fields);
+            if let Some(out) = parsed
+                && fallbacks_applied
+            {
+                typed.extend(diagnostics::fallback_types(cmd, out, &fields));
+            }
+            if !typed.is_empty() {
+                // The binder stops at the first conversion failure. Keep
+                // its message alongside any other independent field errors.
+                errors.extend(binding_error.take());
+                for d in &typed {
+                    let path = d["path"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|p| {
+                            p.as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| p.to_string())
+                        })
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    let why = d["message"].as_str().unwrap();
+                    let message = format!("$usage.{path}: {why}");
+                    if !errors.iter().any(|e| e == &message || e == why) {
+                        errors.push(message);
+                    }
+                }
+                record = None;
+                diagnostics.extend(typed);
+            }
+            pending.extend(diagnostics::lookups(cmd, &fields));
+        }
+        if let Some(why) = binding_error {
+            diagnostics.push(diagnostics::issue("binding", "error", &why));
+            errors.push(why);
+        }
+        if let Some(out) = parsed {
+            pending.extend(crate::route::pending_argv(out));
+        }
+        pending.sort();
+        pending.dedup();
+        diagnostics.extend(
+            pending
+                .iter()
+                .map(|check| diagnostics::deferred(check, &fields, selected)),
+        );
+        let pending = pending
+            .iter()
+            .map(crate::route::Pending::message)
+            .collect::<Vec<_>>();
+        if !pending.is_empty() {
+            record = None;
+        }
+        diagnostics.extend(
+            warnings
+                .iter()
+                .map(|w| diagnostics::issue("usage_warning", "warning", w)),
+        );
+        if let Some(cmd) = selected
+            && builtin.is_none()
+        {
+            let repeats = diagnostics::repetitions(cmd, &fields);
+            warnings.extend(
+                repeats
+                    .iter()
+                    .map(|d| d["message"].as_str().unwrap().to_owned()),
+            );
+            diagnostics.extend(repeats);
+        }
+        for item in &mut diagnostics {
+            item["command"] = json!(command);
         }
         let valid = if refused.is_some() || !errors.is_empty() {
             Some(false)
@@ -169,10 +298,15 @@ impl Trace {
         };
         json!({
             "argv": argv, "prefix_len": prefix_len, "command": command,
+            "contract":selected.map(draft::fingerprint),
+            "editable":fallbacks_applied && builtin.is_none() && occurrences::editable(tokens,parsed),
+            "result": selected.zip(parsed).map(|(cmd,out)|results::inspect(cmd,out)),
             "tokens": tokens.iter().map(token).collect::<Vec<_>>(),
             "origins": origins(tokens, parsed),
+            "occurrences": fields, "diagnostics":diagnostics,
+            "dependencies": selected.zip(parsed).map(|(cmd,out)| dependencies::for_command(cmd,out)).unwrap_or_default(),
             "overridden": parsed.map(|p| &p.overridden_flags),
-            "fallbacks_applied": refused.is_none(),
+            "fallbacks_applied": fallbacks_applied,
             "valid": valid,
             "pending": pending,
             "errors": errors, "warnings": warnings, "refused": refused,
@@ -185,7 +319,7 @@ fn binding(
     tree: &CommandTree,
     path: &[String],
     out: &ParseOutput,
-    pending: &mut Vec<String>,
+    pending: &mut Vec<crate::route::Pending>,
 ) -> Result<Value, String> {
     let command = tree
         .commands
@@ -198,7 +332,8 @@ fn binding(
     let record = crate::interpret::usage_record(command, out)?;
     let value = nusage_plugin::value::to_json(&record).map_err(|e| e.to_string())?;
     if let Some(fields) = value.as_object() {
-        *pending = crate::route::pending(command, fields, Some(&crate::route::pending_argv(out)));
+        // The trace adds argv checks even when the binding is incomplete.
+        *pending = crate::route::pending(command, fields, Some(&[]));
     }
     Ok(value)
 }

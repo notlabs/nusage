@@ -116,14 +116,22 @@ def "openapi edits select only its crate among cargo projects" [] {
 }
 
 @test
-def "fixture edits schedule only the nusage test and verification" [] {
-    isolated fixtures {|_| append-file crates/nusage/fixtures/README.md "\nAcceptance fixture.\n" } {|result, graph|
-        excludes $result ($graph | where id =~ '^cargo:' | get id)
+def "fixture edits affect only the fixture project and checks that depend on its files" [] {
+    isolated fixtures {|_| append-file crates/nusage/fixtures/README.md "\nAcceptance fixture.\n" } {|result, _|
+        assert equal (selected $result) ['nu:fixtures']
+        let check = '//crates/nusage/fixtures:check'
+        assert equal ($result.tasks | where name == $check | get projects) [['nu:fixtures']]
+
+        # Mise also selects checks whose dependencies read the fixture tree.
+        for task in ($result.tasks | where name != $check) {
+            assert equal $task.projects []
+            assert equal ($task.reasons | get type | uniq) ['affected-dependency']
+        }
+
         let tasks = checked mise tasks ls --all --json | from json
-        let scheduled = $result.tasks | get name
-        let fixture = $tasks | where {|task| $task.name in $scheduled } | get depends | flatten | sort
-        assert equal $fixture ['//crates/nusage:test' '//crates/nusage:verify-fixtures']
-        {scheduled: $fixture}
+        let deps = $tasks | where name == $check | get depends | flatten | sort
+        assert equal $deps ['//crates/nusage:test' '//crates/nusage:verify-fixtures']
+        {fixture_dependencies: $deps}
     }
 }
 

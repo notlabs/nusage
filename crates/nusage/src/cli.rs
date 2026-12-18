@@ -37,6 +37,7 @@ pub enum Commands {
     MiseOutput(MiseOutput),
     Parse(Parse),
     Explain(Explain),
+    Observe(Observe),
     Prelude(Prelude),
     Inspect(Inspect),
     Search(Search),
@@ -402,6 +403,36 @@ impl Run for Parse {
     }
 }
 
+#[derive(Args)]
+struct InvocationInput {
+    /// Saved JSON draft, as emitted by explain
+    #[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("json"))]
+    draft: Option<PathBuf>,
+    /// Inline draft with ordered explicit fields
+    #[usage(long)]
+    draft_json: Option<String>,
+    /// JSON file with authoritative host facts, task info or Mise template fields
+    #[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("json"))]
+    context: Option<PathBuf>,
+    /// Inline equivalent of --context. Only task execution fields are accepted inside env.
+    #[usage(long)]
+    context_json: Option<String>,
+}
+
+impl InvocationInput {
+    fn read(
+        &self,
+        args: &[String],
+    ) -> Result<(Option<crate::explain::Draft>, Option<crate::MiseContext>), String> {
+        let draft = crate::explain::Draft::read(self.draft.as_deref(), self.draft_json.as_deref())?;
+        if draft.is_some() && !args.is_empty() {
+            return Err("supply either draft fields or arguments".into());
+        }
+        let context = read_context(self.context.as_deref(), self.context_json.as_deref())?;
+        Ok((draft, context))
+    }
+}
+
 /// Explain argument tokens, origins and validation as JSON without running the script or task
 ///
 /// Put the draft arguments after `--`.
@@ -410,13 +441,18 @@ impl Run for Parse {
 /// Arguments and effective environment values can be sensitive.
 #[derive(Args)]
 pub struct Explain {
-    /// JSON file with authoritative task info or host facts, as for plan
-    #[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("json"))]
-    context: Option<PathBuf>,
-    /// Inline equivalent of --context
+    #[usage(flatten)]
+    input: InvocationInput,
+    /// Usage KDL overlay to merge before inspecting a spec file
+    #[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("kdl"))]
+    overlay: Vec<PathBuf>,
+    /// HTTP mapping beside the spec
     #[usage(long)]
-    context_json: Option<String>,
-    /// The script or public Mise task name
+    http: Option<PathBuf>,
+    /// Protocol mapping beside the spec
+    #[usage(long)]
+    protocol: Option<PathBuf>,
+    /// Script, public Mise task name or Usage KDL file
     #[usage(value_hint = usage_rs::ValueHint::FilePath)]
     script: PathBuf,
     /// The script's arguments
@@ -427,25 +463,97 @@ impl Run for Explain {
     type Output = Result<(), String>;
 
     fn run(self) -> Self::Output {
-        let context = read_context(self.context.as_deref(), self.context_json.as_deref())?;
-        let report = if let Some(task) =
-            crate::task_surface::Surface::resolve(&self.script, context.as_ref())
-                .map_err(|e| e.to_string())?
-        {
-            task.explain(&self.args)
+        let (draft, context) = self.input.read(&self.args)?;
+        let facts = context
+            .as_ref()
+            .map(crate::MiseContext::spec_context)
+            .unwrap_or_default();
+        let mapping = self.protocol.as_deref().or(self.http.as_deref());
+        let mut report = if self.script.extension().is_some_and(|ext| ext == "kdl") {
+            let explain = |args: &[String]| {
+                crate::explain::wrapper::wrapper(&self.script, &self.overlay, mapping, args, &facts)
+            };
+            if let Some(draft) = &draft {
+                // Drafts edit the public flags, including selectors that the
+                // generated Nu wrapper supplies on behalf of its caller.
+                let tree = crate::explain::wrapper::model_declarations(
+                    &self.script,
+                    &self.overlay,
+                    mapping,
+                    &facts,
+                )
+                .and_then(|assembled| nusage_model::task_model(&assembled, &facts))
+                .map_err(|e| e.to_string())?;
+                draft.preview(&tree, &[], explain)
+            } else {
+                explain(&self.args)
+            }
+        } else if mapping.is_some() || !self.overlay.is_empty() {
+            return Err("overlays and protocol mappings require a spec file".into());
         } else {
-            crate::explain::script(
-                &self.script,
-                &self.args,
-                &context.unwrap_or_default().spec_context(),
-            )
+            let task = crate::task_surface::Surface::resolve(&self.script, context.as_ref())
+                .map_err(|e| e.to_string())?;
+            match (&draft, task) {
+                (Some(draft), task) => draft.for_target(&self.script, context.as_ref(), task),
+                (None, Some(task)) => task.explain(&self.args),
+                (None, None) => crate::explain::script(&self.script, &self.args, &facts),
+            }
         }
         .map_err(|e| e.to_string())?;
+        if draft.is_none() {
+            crate::explain::attach(&mut report);
+        }
         println!(
             "{}",
             serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
         );
         Ok(())
+    }
+}
+
+/// Execute a script or Mise task and stream JSON Lines events.
+///
+/// Pass the target's arguments after `--`. The process inherits stdin.
+/// Output chunks are base64 encoded. The exit status follows the child.
+/// Context is used for draft validation only. The child inherits the live environment.
+///
+/// On Unix, keyboard Ctrl-C goes to the foreground child group.
+/// For supervised cancellation, signal the observer directly or use `--timeout-ms`.
+#[derive(Args)]
+pub struct Observe {
+    #[usage(flatten)]
+    input: InvocationInput,
+    /// Run a task through Mise instead of a script through nus
+    #[usage(long)]
+    mise: bool,
+    /// Cancel the process group after this many milliseconds
+    #[usage(long)]
+    timeout_ms: Option<u64>,
+    /// Script file or, with --mise, a public task name
+    target: PathBuf,
+    /// Original argument words
+    args: Vec<String>,
+}
+
+impl Run for Observe {
+    type Output = Result<(), String>;
+    fn run(self) -> Self::Output {
+        let (draft, context) = self.input.read(&self.args)?;
+        let args = if let Some(draft) = draft {
+            if self.mise {
+                let task = crate::task_surface::Surface::named(&self.target, context.as_ref())
+                    .map_err(|e| e.to_string())?;
+                draft.mise_words(task)?
+            } else {
+                draft.words(&self.target, context.as_ref(), None)?
+            }
+        } else {
+            if context.is_some() {
+                return Err("observe uses --context only when rechecking a draft".into());
+            }
+            self.args
+        };
+        crate::observe::run(&self.target, self.mise, &args, self.timeout_ms)
     }
 }
 
@@ -485,6 +593,8 @@ impl Run for Inspect {
 /// Put the script's concrete CLI arguments after `--`, supply structured bindings with `--args-json`, supply an explicit pipeline value (including `null`) with `--input-json`, or supply an authoritative host `MiseContext` via `--context` / `--context-json`.
 #[derive(Args)]
 pub struct Plan {
+    #[usage(flatten)]
+    input: InvocationInput,
     /// The script file path, or an active colon-scoped mise task name (e.g. `nusage:mise:capture`)
     #[usage(value_hint = usage_rs::ValueHint::FilePath)]
     script: PathBuf,
@@ -507,13 +617,6 @@ pub struct Plan {
     /// Explicit JSON value supplied on pipeline input (`$in`); omitted means absent input, whereas `null` is a present finite `null` value
     #[usage(long)]
     input_json: Option<String>,
-    /// JSON file with task info, explicit host facts, or native Mise template fields.
-    /// For `$mise`, supply template fields such as `vars` and `tools`, optionally with task execution fields such as `MISE_TASK_NAME` in `env`.
-    #[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("json"))]
-    context: Option<PathBuf>,
-    /// Inline equivalent of `--context`. Only task execution fields are accepted inside `env`.
-    #[usage(long)]
-    context_json: Option<String>,
     /// Explicit workspace root directory (auto-discovered when absent)
     #[usage(long, value_hint = usage_rs::ValueHint::DirPath)]
     workspace: Option<PathBuf>,
@@ -552,7 +655,10 @@ impl Run for Plan {
             }
             None => crate::PipelineInput::Absent,
         };
-        let context = read_context(self.context.as_deref(), self.context_json.as_deref())?;
+        let (draft, context) = self.input.read(&self.args)?;
+        if draft.is_some() && args_json.is_some() {
+            return Err("supply either a draft, --args-json or arguments".into());
+        }
         let options = crate::PlanOptions {
             specs: self.spec,
             tools: self.tool,
@@ -564,7 +670,8 @@ impl Run for Plan {
             workspace_root: self.workspace,
             context,
         };
-        let report = crate::plan(&self.script, &options).map_err(|e| e.to_string())?;
+        let report = crate::plan::plan_with_draft(&self.script, &options, draft.as_ref())
+            .map_err(|e| e.to_string())?;
         if self.residual {
             if !report.partial_eval.residual_script.is_empty() {
                 println!("{}", report.partial_eval.residual_script);

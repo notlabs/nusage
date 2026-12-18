@@ -35,6 +35,13 @@ fn supplied_default_and_omission_bind_identically_but_have_different_origins() {
     let explicit = explain(&script, &["a", "--format", "tar"], None);
     assert_eq!(omitted["valid"], true);
     assert_eq!(explicit["usage"], omitted["usage"]);
+    assert_eq!(omitted["occurrences"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        explicit["occurrences"][1],
+        json!({
+            "path":["flags","format"],"value":"tar","occurrence":0,"tokens":[3]
+        })
+    );
     assert_eq!(explicit["usage"]["flags"]["format"], "tar");
     assert_eq!(
         omitted["origins"]["flags"]["format"],
@@ -70,6 +77,12 @@ fn repeated_values_bundled_flags_and_separators_retain_the_original_words() {
         json!([3, 5])
     );
     assert_eq!(report["tokens"][6]["roles"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        report["occurrences"][4],
+        json!({
+            "path":["flags","verbose"],"value":"1","occurrence":1,"tokens":[6]
+        })
+    );
     assert_eq!(report["tokens"][7]["roles"][0]["kind"], "separator");
 }
 
@@ -93,6 +106,12 @@ fn refused_partial_and_ill_typed_calls_do_not_publish_a_binding() {
         let report = explain(&script, args, None);
         assert_eq!(report["valid"], false);
         assert!(report["refused"].is_string());
+        let issue = &report["diagnostics"][0];
+        assert_eq!(issue["path"], json!(["flags", "format"]));
+        if args.len() == 3 {
+            assert_eq!(issue["value"], "bad");
+            assert_eq!(issue["tokens"], json!([3]));
+        }
         assert_eq!(report["fallbacks_applied"], false);
         assert!(report["usage"].is_null());
         assert_eq!(report["origins"]["args"]["file"][0]["tokens"], json!([1]));
@@ -108,9 +127,129 @@ fn refused_partial_and_ill_typed_calls_do_not_publish_a_binding() {
 }
 
 #[test]
+fn diagnose_missing_and_invalid_fields_without_losing_duplicate_rows() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let script = dir.join("mix.nu");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env nus
+#USAGE flag "--pet-id <id>" required=#true
+#USAGE clause "loras" {
+#USAGE   arg "<lora>"
+#USAGE   flag (float)"--strength <strength>"
+#USAGE }
+'ran' | save mark.txt
+"#,
+    )
+    .unwrap();
+    let report = explain(
+        &script,
+        &["--strength", "0.6", "a", "--strength", "oops", "a"],
+        None,
+    );
+    assert_eq!(report["valid"], false);
+    assert!(report["usage"].is_null());
+    let issues = report["diagnostics"].as_array().unwrap();
+    let missing = issues.iter().find(|i| i["code"] == "missing_flag").unwrap();
+    assert_eq!(missing["path"], json!(["flags", "pet_id"]));
+    assert_eq!(missing["tokens"], json!([]));
+    let bad = issues.iter().find(|i| i["code"] == "invalid_type").unwrap();
+    assert_eq!(
+        bad["path"],
+        json!(["clauses", "loras", 1, "flags", "strength"])
+    );
+    assert_eq!(bad["value"], "oops");
+    assert_eq!(bad["expected"], "float");
+    assert_eq!(bad["tokens"], json!([5]));
+    assert_eq!(report["occurrences"][3]["value"], "a");
+    assert!(!dir.join("mark.txt").exists());
+}
+
+#[test]
+fn scalar_override_requires_the_same_declaring_command() {
+    let report = |owner: &[&str]| {
+        let draft = json!({"command":[], "fields":[
+            {"path":["args","name"], "value":"Ada"},
+            {"path":["flags","times"], "value":"bad"},
+            {"path":["flags","times"], "value":"2", "owner":owner}
+        ]});
+        let output = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args(["explain", "--draft-json", &draft.to_string()])
+            .arg(fixture("minimal/script.nu"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let overridden = report(&[]);
+    assert_eq!(overridden["valid"], true);
+    assert_eq!(overridden["usage"]["flags"]["times"], 2);
+    let different = report(&["another"]);
+    let issues = different["diagnostics"].as_array().unwrap();
+    assert!(
+        issues
+            .iter()
+            .any(|d| d["code"] == "unknown_field" && d["owner"] == json!(["another"]))
+    );
+    assert!(
+        issues
+            .iter()
+            .any(|d| d["code"] == "invalid_type" && d["value"] == "bad" && d["owner"].is_null())
+    );
+}
+
+#[test]
+fn dependencies_include_hidden_and_ancestor_fields_and_positional_conditions() {
+    let temp = tempfile::tempdir().unwrap();
+    let spec = temp.path().join("tool.usage.kdl");
+    std::fs::write(
+        &spec,
+        r#"name "tool"
+bin "tool"
+flag "--project-id <project>" deprecated_env="NUSAGE_OLD_PROJECT"
+cmd "show" {
+    flag "--secret <secret>" hide=#true env="NUSAGE_SECRET" deprecated_env="NUSAGE_OLD_SECRET"
+    flag "--all"
+    flag "--active"
+    arg "[name]" deprecated_env="NUSAGE_OLD_NAME" {
+        required_unless "--all"
+        required_unless_all "--active" "--secret"
+    }
+}
+"#,
+    )
+    .unwrap();
+    let report = explain(&spec, &["show", "--all"], None);
+    let edges = report["dependencies"].as_array().unwrap();
+    assert!(
+        edges.contains(&json!({"kind":"env", "path":["flags","project_id"],
+        "owner":[], "source":"NUSAGE_OLD_PROJECT"})),
+        "{edges:?}"
+    );
+    for source in ["NUSAGE_SECRET", "NUSAGE_OLD_SECRET"] {
+        assert!(
+            edges.contains(&json!({"kind":"env","path":["flags","secret"],"source":source})),
+            "{edges:?}"
+        );
+    }
+    for (kind, source) in [
+        ("env", "NUSAGE_OLD_NAME"),
+        ("required_unless", "--all"),
+        ("required_unless_all", "--active"),
+        ("required_unless_all", "--secret"),
+    ] {
+        assert!(
+            edges.contains(&json!({"kind":kind,"path":["args","name"],"source":source})),
+            "{edges:?}"
+        );
+    }
+}
+
+#[test]
 fn groups_count_environment_and_explicit_values_but_not_defaults() {
-    let dir = std::env::temp_dir().join(format!("nusage-explain-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
     let script = dir.join("pack.nu");
     std::fs::write(
         &script,
@@ -141,16 +280,17 @@ fn groups_count_environment_and_explicit_values_but_not_defaults() {
         assert_eq!(report["valid"], false);
         assert!(report["refused"].is_null());
         assert!(report["errors"][0].as_str().unwrap().contains("source"));
+        assert_eq!(report["diagnostics"][0]["path"], json!(["flags", "zip"]));
+        assert_eq!(report["diagnostics"][0]["tokens"], json!([1]));
         assert!(report["usage"].is_null());
     }
     assert!(!dir.join("mark.txt").exists());
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn live_choices_stay_pending_and_mounts_need_facts() {
-    let dir = std::env::temp_dir().join(format!("nusage-explain-live-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
     let script = dir.join("tool.nu");
     std::fs::write(
         &script,
@@ -159,6 +299,11 @@ fn live_choices_stay_pending_and_mounts_need_facts() {
     .unwrap();
     let report = explain(&script, &["draft"], None);
     assert!(report["valid"].is_null() && report["usage"].is_null());
+    assert!(
+        report["dependencies"].as_array().unwrap().contains(
+            &json!({"kind":"choices_run","path":["args","name"],"source":"touch called"})
+        )
+    );
     assert!(
         report["pending"][0]
             .as_str()
@@ -172,7 +317,7 @@ fn live_choices_stay_pending_and_mounts_need_facts() {
     .unwrap();
     let run = |extra: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_nus"))
-            .current_dir(&dir)
+            .current_dir(dir)
             .arg("explain")
             .args(extra)
             .args(["tool.nu", "--", "list"])
@@ -180,10 +325,12 @@ fn live_choices_stay_pending_and_mounts_need_facts() {
             .unwrap()
     };
     let missing = run(&[]);
-    assert!(
-        !missing.status.success()
-            && String::from_utf8_lossy(&missing.stderr).contains("unresolved mount")
-    );
+    assert!(missing.status.success(), "{missing:?}");
+    let pending: Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert!(pending["valid"].is_null() && pending["usage"].is_null());
+    assert_eq!(pending["diagnostics"][0]["code"], "mount");
+    assert_eq!(pending["fallbacks_applied"], false);
+    assert!(pending["draft"].is_null());
     let supplied = run(&[
         "--context-json",
         r#"{"mount_outputs":{"touch called":"cmd list"}}"#,
@@ -192,7 +339,6 @@ fn live_choices_stay_pending_and_mounts_need_facts() {
     let report: Value = serde_json::from_slice(&supplied.stdout).unwrap();
     assert_eq!(report["usage"]["cmd"], json!(["list"]));
     assert!(!dir.join("called").exists());
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 // Attached text on an ordinary switch is ignored by Usage. Only bool_value
@@ -204,8 +350,8 @@ flag "--color" default=#true negate="--no-color"
 flag "--cache" bool_value=#true negate="--no-cache"
 flag "-v --verbose" count=#true
 "#;
-    let dir = std::env::temp_dir().join(format!("nus-switches-{}", std::process::id()));
-    std::fs::create_dir(&dir).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
     let script = dir.join("switches.nu");
     let header = source
         .lines()
@@ -235,6 +381,11 @@ flag "-v --verbose" count=#true
         let report = explain(&script, &[word], None);
         assert_eq!(native, expected, "{word}");
         assert_eq!(report["usage"]["flags"][key], native, "{word}");
+        if matches!(word, "--force=false" | "--color=false" | "--verbose=3") {
+            assert_eq!(report["editable"], false, "{report}");
+            assert!(report["draft"].is_null());
+            assert_eq!(report["argv"][1], word);
+        }
     }
     assert_eq!(
         explain(&script, &[], None)["usage"]["flags"]["force"],
@@ -251,5 +402,4 @@ flag "-v --verbose" count=#true
     assert_eq!(flag("color")["usage"]["negate"], "--no-color");
     assert_eq!(flag("cache")["usage"]["bool_value"], true);
     assert_eq!(flag("verbose")["kind"], "count");
-    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -580,12 +580,25 @@ pub struct AncestorUsage {
     pub args: Vec<usage::SpecArg>,
 }
 
+/// Output details from the declaration that are absent from Usage's wire spec.
+#[derive(Debug, Clone, Default)]
+pub struct OutputHints {
+    pub ty: Option<NuType>,
+    pub decoder: Option<Decoder>,
+    pub args: Option<Vec<String>>,
+    /// Effective flags in `nusage-args`, bound once by Usage without fallbacks.
+    pub(crate) selector: Vec<(std::sync::Arc<usage::SpecFlag>, usage::parse::ParseValue)>,
+}
+
 /// Rules that apply to the whole command, including groups from its ancestors.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct CommandUsage {
     /// Effective output choices, including the selector used for a public call.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<usage::SpecOutput>,
+    /// Retain the declaring header's annotations for every output alternative.
+    #[serde(skip)]
+    pub output_hints: BTreeMap<String, OutputHints>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub select: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]

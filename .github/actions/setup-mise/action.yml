@@ -1,16 +1,14 @@
 name: Set up mise and the project graph
 description: Link the local graph plugin before loading the project environment
-inputs:
-  version:
-    description: Mise version to install
-    default: 2026.12.6
 runs:
   using: composite
   steps:
+    # Both phases use the latest stable mise, including on warm runners.
     # Install can load the environment hook, so link the plugin before allowing it.
     - uses: jdx/mise-action@6be3c7ed4c21d4f76b208d351d95aac273ebb76d # v5.2.4
       with:
-        version: ${{ inputs.version }}
+        auto_update: true
+        minimum_release_age: 0s
         install: false
         env: false
         export_path: false
@@ -25,4 +23,5 @@ runs:
       run: mise tasks ls --all
     - uses: jdx/mise-action@6be3c7ed4c21d4f76b208d351d95aac273ebb76d # v5.2.4
       with:
-        version: ${{ inputs.version }}
+        auto_update: true
+        minimum_release_age: 0s

@@ -2,7 +2,7 @@
 use serde_json::{Value, json};
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Output},
 };
 
@@ -12,15 +12,14 @@ const SPEC: &str = r#"clause "loras" {
 }"#;
 const WORDS: &[&str] = &["a", "--strength", "0.6", "a", "--strength", "0.8", "b"];
 
-fn project(label: &str, spec: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("nus-rows-{label}-{}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
+fn project(spec: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
     let header = spec
         .lines()
         .map(|line| format!("#USAGE {line}\n"))
         .collect::<String>();
     fs::write(
-        dir.join("pack.nu"),
+        dir.path().join("pack.nu"),
         format!("#!/usr/bin/env nus\n{header}\"x\" | save -a effects\n$usage | to json -r\n"),
     )
     .unwrap();
@@ -75,9 +74,10 @@ fn rows() -> Value {
 
 #[test]
 fn duplicates_and_scoped_defaults_have_one_binding() {
-    let dir = project("records", SPEC);
+    let temp = project(SPEC);
+    let dir = temp.path();
     let expected = rows();
-    let run = |prefix: &[&str]| nus(&dir, &[prefix, WORDS].concat());
+    let run = |prefix: &[&str]| nus(dir, &[prefix, WORDS].concat());
     let explanation = json(run(&["explain", "pack.nu", "--"]));
     assert_eq!(explanation["usage"], expected);
     let origins = &explanation["origins"]["clauses"]["loras"];
@@ -93,7 +93,7 @@ fn duplicates_and_scoped_defaults_have_one_binding() {
     );
     let replay = |binding: &Value| {
         nus(
-            &dir,
+            dir,
             &["plan", "--args-json", &binding.to_string(), "pack.nu"],
         )
     };
@@ -106,7 +106,7 @@ fn duplicates_and_scoped_defaults_have_one_binding() {
     assert!(!replay(&invalid).status.success());
     assert!(!replay(&json!({"args":{"lora":["a","b"]}})).status.success());
     assert_eq!(
-        json(nus(&dir, &["explain", "pack.nu"]))["usage"]["clauses"]["loras"],
+        json(nus(dir, &["explain", "pack.nu"]))["usage"]["clauses"]["loras"],
         json!([])
     );
     assert!(!dir.join("effects").exists());
@@ -114,7 +114,6 @@ fn duplicates_and_scoped_defaults_have_one_binding() {
         assert_eq!(json(run(&["pack.nu"])), expected);
         assert_eq!(fs::read_to_string(dir.join("effects")).unwrap(), "x");
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -122,8 +121,9 @@ fn generated_and_nested_calls_validate_the_whole_list_before_effects() {
     if Command::new("nu").arg("--version").output().is_err() {
         return;
     }
-    let dir = project("native", SPEC);
-    let generated = nus(&dir, &["generate", "pack.nu", "--out", "example.nu"]);
+    let temp = project(SPEC);
+    let dir = temp.path();
+    let generated = nus(dir, &["generate", "pack.nu", "--out", "example.nu"]);
     assert!(generated.status.success(), "{generated:?}");
     let path = std::env::join_paths(
         std::iter::once(
@@ -142,9 +142,9 @@ fn generated_and_nested_calls_validate_the_whole_list_before_effects() {
         )
         .unwrap();
         [
-            nus(&dir, &["caller.nu"]),
+            nus(dir, &["caller.nu"]),
             Command::new("nu")
-                .current_dir(&dir)
+                .current_dir(dir)
                 .env("PATH", &path)
                 .args(["-n", "-c", &format!("use example.nu; example {input}")])
                 .output()
@@ -174,7 +174,6 @@ fn generated_and_nested_calls_validate_the_whole_list_before_effects() {
             assert!(!effects.exists(), "{bad}: {output:?}");
         }
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -223,7 +222,8 @@ fn task_snapshot_keeps_annotated_clause_providers_pending_by_row() {
         r#"arg "<lora>" { choices "a" "b" }"#,
         r#"arg ("//assets/models:item")"<lora>""#,
     );
-    let dir = project("snapshot", &spec);
+    let temp = project(&spec);
+    let dir = temp.path();
     fs::write(
         dir.join("model.nu"),
         r#"
@@ -244,7 +244,7 @@ export def lookup [id: string]: nothing -> record<id: string> {
     }).to_string();
     let call = |op: &str, args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_nus"))
-            .current_dir(&dir)
+            .current_dir(dir)
             .env("PATH", "")
             .args([op, "--context-json", &context])
             .args(args)
@@ -265,6 +265,22 @@ export def lookup [id: string]: nothing -> record<id: string> {
     assert_eq!(strict.status.code(), Some(1), "{strict:?}");
     for i in 0..3 {
         let path = format!("clauses.loras.{i}.args.lora");
+        let key = json!(["clauses", "loras", i, "args", "lora"]);
+        let diagnostic = explanation["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["path"] == key)
+            .unwrap();
+        assert_eq!(diagnostic["code"], "lookup");
+        assert_eq!(diagnostic["providers"][0]["task"], "//assets/models:item");
+        assert_eq!(diagnostic["tokens"], json!([1 + 3 * i]));
+        assert!(
+            explanation["dependencies"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({"kind":"task","path":key,"source":"//assets/models:item"}))
+        );
         assert!(
             explanation["pending"].to_string().contains(&path),
             "{explanation}"
@@ -274,22 +290,40 @@ export def lookup [id: string]: nothing -> record<id: string> {
             "{strict:?}"
         );
     }
+    let partial = json(call(
+        "explain",
+        &[
+            "//assets:pack",
+            "--",
+            "--strength",
+            "0.6",
+            "a",
+            "--strength",
+            "bad",
+            "a",
+        ],
+    ));
+    assert_eq!(partial["valid"], false, "{partial}");
+    assert!(partial["usage"].is_null());
+    let issues = partial["diagnostics"].as_array().unwrap();
+    assert!(issues.iter().any(|d| d["code"] == "invalid_type"
+        && d["path"] == json!(["clauses", "loras", 1, "flags", "strength"])));
+    assert_eq!(issues.iter().filter(|d| d["code"] == "lookup").count(), 2);
     let omitted = json(call("explain", &["//assets:pack"]));
     assert_eq!(omitted["usage"]["clauses"]["loras"], json!([]), "{omitted}");
     assert!(!dir.join("effects").exists() && !dir.join("lookup-marker").exists());
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn scoped_dynamic_defaults_remain_pending() {
-    let dir = project(
-        "pending",
+    let temp = project(
         r#"clause "items" {
         arg "<name>"
         flag "--site <site>" default="here" { choices run="echo here" }
     }"#,
     );
-    let result = json(nus(&dir, &["explain", "pack.nu", "a", "b"]));
+    let dir = temp.path();
+    let result = json(nus(dir, &["explain", "pack.nu", "a", "b"]));
     assert_eq!(result["valid"], Value::Null);
     assert!(result["usage"].is_null());
     assert!(
@@ -298,6 +332,123 @@ fn scoped_dynamic_defaults_remain_pending() {
             .contains("clauses.items.1.flags.site"),
         "{result}"
     );
-    assert_eq!(json(nus(&dir, &["explain", "pack.nu"]))["valid"], true);
-    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(json(nus(dir, &["explain", "pack.nu"]))["valid"], true);
+}
+
+#[test]
+fn native_errors_retain_the_declaring_row_and_typed_occurrence() {
+    let temp = project(
+        r#"clause "items" separator=":::" {
+        arg "<name>"
+        flag (float)"--item-weight <weight>" required=#true
+        flag "--short" conflicts="--long"
+        flag "--long"
+        flag "--tag <tag>" var=#true var_min=2
+    }"#,
+    );
+    let explain = |tail: &[&str]| {
+        json(nus(
+            temp.path(),
+            &[
+                &[
+                    "explain",
+                    "pack.nu",
+                    "--",
+                    "a",
+                    "--item-weight",
+                    "1.0",
+                    ":::",
+                    "a",
+                ][..],
+                tail,
+            ]
+            .concat(),
+        ))
+    };
+    let issue = |report: &Value, code: &str| {
+        assert_eq!(report["valid"], false, "{report}");
+        report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["code"] == code)
+            .unwrap_or_else(|| panic!("missing {code} in {report}"))
+            .clone()
+    };
+    let weight = json!(["clauses", "items", 1, "flags", "item_weight"]);
+    assert_eq!(issue(&explain(&[]), "missing_flag")["path"], weight);
+    let repeated = explain(&["--item-weight", "bad", "--item-weight", "0.2"]);
+    let duplicate = issue(&repeated, "duplicate_flag");
+    assert_eq!(duplicate["path"], weight);
+    assert_eq!(duplicate["tokens"], json!([9]));
+    assert_eq!(duplicate["occurrence"], 1);
+    let bad = issue(&repeated, "invalid_type");
+    assert_eq!(bad["path"], weight);
+    assert_eq!(bad["tokens"], json!([7]));
+    let contradictory = explain(&["--item-weight", "0.2", "--short", "--long"]);
+    assert_eq!(
+        issue(&contradictory, "invalid_flag")["path"],
+        json!(["clauses", "items", 1, "flags", "short"])
+    );
+    let few = explain(&["--item-weight", "0.2", "--tag", "x"]);
+    assert_eq!(
+        issue(&few, "too_few")["path"],
+        json!(["clauses", "items", 1, "flags", "tag"])
+    );
+    assert_eq!(
+        issue(&explain(&["--item-weight"]), "refused")["path"],
+        weight
+    );
+    assert_eq!(explain(&["--item-weight", "0.2"])["valid"], true);
+    assert!(!temp.path().join("effects").exists());
+}
+
+#[test]
+fn missing_conditional_flags_do_not_guess_a_row() {
+    let temp = project(
+        r#"clause "items" separator=":::" {
+        arg "<name>"
+        flag "--all"
+        flag "--site <site>" required_if="--all"
+    }"#,
+    );
+    let report = json(nus(
+        temp.path(),
+        &["explain", "pack.nu", "--", "a", ":::", "a", "--all"],
+    ));
+    // Both rows omit --site. Usage 7.6 gives no instance for a missing flag,
+    // and only the parser should evaluate required_if.
+    let diagnostic = &report["diagnostics"][0];
+    assert_eq!(diagnostic["code"], "missing_flag", "{report}");
+    assert_eq!(diagnostic["path"], json!(["clauses", "items"]));
+    assert_eq!(diagnostic["tokens"], json!([]));
+}
+
+#[test]
+fn missing_fields_on_multiple_identical_rows_keep_distinct_paths() {
+    let temp = project(
+        r#"clause "items" separator=":::" {
+        arg "<id>..." var_min=2
+        flag "--site <site>" required=#true
+    }"#,
+    );
+    let result = json(nus(
+        temp.path(),
+        &["explain", "pack.nu", "--", "a", "b", ":::", "a"],
+    ));
+    let issues = result["diagnostics"].as_array().unwrap();
+    for i in [0, 1] {
+        assert!(
+            issues.iter().any(|d| d["code"] == "missing_flag"
+                && d["path"] == json!(["clauses", "items", i, "flags", "site"])),
+            "{result}"
+        );
+    }
+    assert!(
+        issues
+            .iter()
+            .any(|d| d["code"] == "too_few"
+                && d["path"] == json!(["clauses", "items", 1, "args", "id"])),
+        "{result}"
+    );
 }

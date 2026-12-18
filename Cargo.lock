@@ -3972,7 +3972,10 @@ dependencies = [
 name = "nusage"
 version = "0.2.0"
 dependencies = [
+ "base64 0.22.1",
+ "blake3",
  "mcp-usage",
+ "nix 0.32.0",
  "nu-cmd-lang",
  "nu-command",
  "nu-parser",
@@ -3984,7 +3987,11 @@ dependencies = [
  "nusage-plugin",
  "nusage-spec",
  "nushell-schema",
+ "process-wrap",
+ "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
  "usage-lib",
  "usage-rs",
 ]

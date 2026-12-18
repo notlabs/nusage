@@ -83,6 +83,33 @@ fn rest_and_repeated_parameters_keep_their_usage_declarations() {
 }
 
 #[test]
+fn binary_model_leaves_the_output_selector_to_the_generated_wrapper() {
+    let dir = fixtures().join("binary-overlay");
+    let source = dir.join("tool.usage.kdl");
+    let overlay = dir.join("tool.overlay.kdl");
+    let tree = model(&[
+        "--overlay",
+        overlay.to_str().unwrap(),
+        source.to_str().unwrap(),
+    ]);
+    let commands = at(&tree, &["commands"]).into_list().unwrap();
+    let ls = commands
+        .iter()
+        .find(|cmd| at(cmd, &["path"]).into_list().unwrap() == [Value::test_string("ls")])
+        .unwrap();
+    assert_eq!(
+        at(ls, &["structured", "args"]).into_list().unwrap(),
+        [Value::test_string("--json")]
+    );
+
+    let module = nusage::generate_with(&source, None, &[overlay], None).unwrap();
+    let signatures = nusage_nu::signatures("tool", &module, None).unwrap();
+    let generated = signatures.iter().find(|cmd| cmd.name == "tool ls").unwrap();
+    assert!(generated.flags.is_empty());
+    assert!(at(ls, &["flags"]).into_list().unwrap().is_empty());
+}
+
+#[test]
 fn a_service_model_carries_the_requests() {
     let dir = fixtures().join("http-petstore");
     let tree = model(&[

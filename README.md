@@ -9,6 +9,7 @@ The command is `nus`, and so is the shebang, `#!/usr/bin/env nus`. Early develop
 ## Scripts
 
 `nus script.nu` runs a script in the `nu` on PATH, with `$usage` bound from its arguments.
+Built-in commands and aliases take precedence over names in the current directory. Use an explicit path such as `nus ./parse` to run a same-named script.
 A script that calls another, `./other.nu ...`, calls a typed Nushell command defined for it, so the other script runs in the same Nushell and returns its value.
 Direct execution, generated Nu commands and calls between scripts bind the same record with `cmd`, `args`, `flags` and, when declared, `clauses`.
 For example, `--env` on the CLI and `--env_` in Nu both bind `$usage.flags.env`.
@@ -73,7 +74,8 @@ The report can contain sensitive arguments and environment values.
 
 A successful `explain` process can describe invalid input.
 Check `valid`, `errors` and `refused` before using `usage`.
-When a live check remains in `pending`, both `valid` and `usage` are null.
+An unresolved check alone leaves `valid` and `usage` null.
+An independent error makes `valid` false even when other checks are pending.
 Help and version requests set `builtin` and have no handler record.
 
 `nus model script.nu | from nuon` shows each parameter's Usage declaration alongside its Nu type and completer.
@@ -98,6 +100,78 @@ A script's spec is its `#USAGE` header, or the hidden `.<filename>.usage.kdl` be
 Type annotations such as `arg (int)"<n>"` are kept from the header and the sidecar, not from included or mounted specs, where the value stays a string.
 
 `nus inspect script.nu | from json` gives the calls the analyzer resolves and its findings without running the script, as `crates/nusage/schemas/inspection.schema.json` describes.
+
+### Edit and resume a draft
+
+Start with raw arguments or pass an ordered list of explicit fields to `nus explain`.
+This example corrects a bad integer, saves the new branch and inspects its plan.
+
+```nu
+let script = "crates/nusage/fixtures/minimal/script.nu"
+let context = '{"usage_env":{}}'
+let preview = (nus explain --context-json $context $script -- Ada --times 4.8 | from json)
+$preview.diagnostics | select code path tokens value expected
+let edit = ($preview.draft | update fields.1.value "2" | to json -r)
+let branch = (nus explain --context-json $context --draft-json $edit $script | from json)
+$branch.draft | to json -r | save draft.json
+nus plan --context-json $context --draft draft.json $script | from json | get call.bound_arguments
+```
+
+For a new draft, supply `{"command":[],"fields":[{"path":["args","name"],"value":"Ada"}]}`.
+Paths use binding keys such as `pet_id`.
+The second row's strength has path `["clauses","loras",1,"flags","strength"]`.
+Row, occurrence and token indices start at zero.
+An optional `owner` command path identifies a parameter on an ancestor.
+Omit an absent field, keep an explicit blank as `""`, and supply one `"1"` per count.
+Use `"true"` or `"false"` for switches.
+A presence-only switch cannot express explicit off.
+Usage decides how repeated scalar flags bind, with a diagnostic for the repeat.
+
+`draft.fields` keeps the supplied order and literal values, including rejected edits.
+`occurrences` follows the parsed words, which may put named flags before positionals.
+`diagnostics` includes a code, severity, message and the available field and token evidence.
+An empty token list means there is no associated word.
+An unrepresentable edit can have `argv: null`.
+For example, a positional that would prevent selection of a child command gets a diagnostic on the parent field.
+When a native error identifies a clause but leaves the row ambiguous, its path stops at the clause name.
+For raw input with no editable draft, keep the original words.
+The draft's `id`, `parent` and `contract` support branching and detect a changed declaration.
+After a change, inspect the new model before submitting fresh fields.
+The caller supplies the target and current facts on each use and owns storage and access control.
+Explicit inputs may contain secrets.
+
+Use `usage_env` in the context to supply the complete environment for Usage defaults.
+An empty object isolates argument binding and omission retains ambient defaults.
+This is separate from Mise's execution environment.
+Supply a task snapshot for offline task discovery.
+The report's `dependencies` lists declared relationships and `origins` records observed sources.
+Missing mount outputs and live lookups appear in `pending`.
+
+### Preview wrappers and observe a run
+
+For a Usage KDL file, `nus explain` also accepts `--overlay`, `--http` and `--protocol`.
+Wrapper mode checks the typed arguments and leaves `usage` null because there is no script binding.
+Compare `original_argv` with `argv` and `injected` for wrapper-selected output flags.
+Preview honors selectors from arguments and the environment. It skips injection for help, version and conflicting options.
+Explicit selector flags remain editable. For `nusage-args`, preview matches effective flag values after aliases and overrides.
+All token indices address the effective `argv`, including its prefix and injected words.
+The optional `result` describes declared output alternatives, decoders, framing, schemas and errors.
+`selected` identifies the requested or default output and `automatic` describes available structured selection.
+Inspection never invokes a decoder.
+
+`nus observe --draft draft.json script.nu` **runs** the script after rechecking the fields.
+Use `nus observe --mise TASK -- ...` for one literal task name or alias. Mise runs its dependencies. Task patterns and additional roots are rejected.
+Both observation modes accept `--draft-json` as well as `--draft`. A supplied `--context` or `--context-json` applies to draft validation only.
+For a Mise draft, observation accounts for the first `--` consumed by `mise run`. It refuses to launch if Mise would bypass task validation for help or give a file different arguments from its Usage binding.
+Raw observation passes the original words through to Mise.
+The child inherits stdin and the live environment.
+The JSON Lines stream carries a `started` event, base64 `stdout` and `stderr` chunks with cumulative byte counts per stream, then `finished` with exit status and any process failure.
+A spawn failure emits only `finished`.
+On Unix the child group gets the foreground terminal for interactive reads. Keyboard Ctrl-C goes to that group. A program can handle or ignore it, and the observer reports the program's actual exit status.
+For supervised cancellation, use `--timeout-ms` or send SIGINT or SIGTERM directly to the `nus observe` process. On Unix the group gets a brief chance to handle the signal before a forced stop.
+If the event reader stalls, cancellation still stops the group. The reader must resume to receive the remaining events.
+If a detached process keeps a pipe open after cancellation, `finished.failure.output_incomplete` is true.
+The observer preserves each stream's bytes and leaves interpretation to the consumer.
 
 ### Provider resolution
 

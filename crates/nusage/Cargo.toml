@@ -13,6 +13,10 @@ name = "nus"
 path = "src/main.rs"
 
 [dependencies]
+blake3 = "1"
+base64 = "0.22"
+process-wrap = { version = "11.1.0", features = ["tokio1"] }
+tokio = { version = "1", features = ["rt", "macros", "signal", "process", "io-util", "io-std", "time"] }
 usage.workspace = true
 nu-protocol.workspace = true
 nusage-client.workspace = true
@@ -22,11 +26,16 @@ nusage-model.workspace = true
 nusage-nu.workspace = true
 usage-rs.workspace = true
 nushell-schema = { workspace = true, features = ["validate"] }
+serde.workspace = true
 serde_json.workspace = true
 nusage-plugin.workspace = true
 nuon.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.32", features = ["process", "signal", "term"] }
+
 [dev-dependencies]
+tempfile = "3"
 nu-parser.workspace = true
 nu-protocol.workspace = true
 nu-cmd-lang.workspace = true

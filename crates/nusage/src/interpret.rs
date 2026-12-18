@@ -48,7 +48,7 @@ pub(crate) struct Selected {
     pub command: Command,
     pub input: Option<nusage_spec::InputSpec>,
     /// Only an offline argv parse can say which occurrences still need a provider.
-    pub argv_checks: Option<Vec<String>>,
+    pub argv_checks: Option<Vec<crate::route::Pending>>,
 }
 
 pub(crate) fn route_offline(

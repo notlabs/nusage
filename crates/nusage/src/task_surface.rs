@@ -6,6 +6,7 @@ use crate::{
     Diagnostic, MiseContext, MiseTaskContext, SpecContext,
     task::{self, TaskUsage},
 };
+use nusage_model::{CommandPath, CommandTree};
 use serde_json::{Value, json};
 
 pub(crate) struct Surface {
@@ -30,15 +31,29 @@ impl Surface {
         {
             return Ok(None);
         }
+        Self::named(target, supplied).map(Some)
+    }
+
+    /// An explicit task name takes precedence over files in the caller's directory.
+    pub fn named(target: &Path, supplied: Option<&MiseContext>) -> Result<Self, Diagnostic> {
         let cwd =
             std::env::current_dir().map_err(|why| Diagnostic::new(target, why.to_string()))?;
         let root = supplied
             .and_then(|ctx| ctx.workspace_root.as_deref())
             .unwrap_or(&cwd);
         let task = task::resolve(target, supplied, root)?;
+        Self::from_task(target, task, supplied, root)
+    }
+
+    pub fn from_task(
+        target: &Path,
+        task: MiseTaskContext,
+        supplied: Option<&MiseContext>,
+        root: &Path,
+    ) -> Result<Self, Diagnostic> {
         let file = task::backing(&task, root);
         let identity =
-            json!({"requested":name, "name":task.name, "aliases":task.aliases, "file":file});
+            json!({"requested":target, "name":task.name, "aliases":task.aliases, "file":file});
         let mut facts = supplied.map(MiseContext::spec_context).unwrap_or_default();
         let script = if let Some(path) = file {
             let source = std::fs::read_to_string(&path)
@@ -52,28 +67,43 @@ impl Surface {
         } else {
             None
         };
-        Ok(Some(Self {
+        Ok(Self {
             task,
             script,
             facts,
             identity,
-        }))
+        })
     }
 
-    pub fn model(self) -> Result<String, Diagnostic> {
-        let target = Path::new(&self.task.name);
+    fn script_contract(&self) -> Option<&Path> {
+        self.script
+            .as_deref()
+            .filter(|_| self.task.usage_spec.is_none())
+    }
+
+    pub fn tree(&self, draft: Option<&[String]>) -> Result<(CommandTree, CommandPath), Diagnostic> {
+        if let Some(script) = self.script_contract() {
+            return crate::route::script_tree(script, &self.facts, draft);
+        }
         let script = self
             .script
             .as_deref()
             .map(|path| nusage_spec::declare_in(path, &nusage_spec::Texts::new(), &self.facts))
             .transpose()?;
-        let tree = if self.task.usage_spec.is_none()
-            && let Some(script) = &script
-        {
-            nusage_model::model_with_context(script, Some(&self.facts))?
-        } else {
-            TaskUsage::new(&self.task, &[])?.model(&self.facts, script)?
-        };
+        let tree = TaskUsage::new(&self.task, &[])?.model(&self.facts, script)?;
+        Ok((tree, CommandPath::root()))
+    }
+
+    pub fn model(self) -> Result<String, Diagnostic> {
+        let target = Path::new(&self.task.name);
+        let (mut tree, prefix) = self.tree(None)?;
+        // The encoder needs ancestors but the task only exposes its own subtree.
+        tree.commands
+            .retain(|c| c.path.words().starts_with(prefix.words()));
+        tree.unresolved.retain(|need| {
+            need.command.words().starts_with(prefix.words())
+                || prefix.words().starts_with(need.command.words())
+        });
         let mut document = serde_json::to_value(tree).map_err(|err| {
             Diagnostic::new(target, format!("the model does not serialize: {err}"))
         })?;
@@ -82,14 +112,27 @@ impl Surface {
     }
 
     pub fn explain(self, args: &[String]) -> Result<Value, Diagnostic> {
-        let mut report = if self.task.usage_spec.is_none()
-            && let Some(script) = &self.script
-        {
+        let mut report = if let Some(script) = self.script_contract() {
             crate::explain::script(script, args, &self.facts)?
         } else {
             let usage = TaskUsage::new(&self.task, args)?;
             crate::explain::task(&usage, &self.facts, self.script.as_deref())?
         };
+        if let Err(why) = task::single_task(args) {
+            let mut issue = crate::explain::diagnostics::issue("multiple_tasks", "error", why);
+            issue["command"] = report["command"].clone();
+            let prefix = report["prefix_len"].as_u64().unwrap_or(1) as usize;
+            issue["tokens"] = json!(
+                args.iter()
+                    .enumerate()
+                    .filter_map(|(i, word)| (word == ":::").then_some(prefix + i))
+                    .collect::<Vec<_>>()
+            );
+            report["errors"].as_array_mut().unwrap().push(json!(why));
+            report["diagnostics"].as_array_mut().unwrap().push(issue);
+            report["valid"] = json!(false);
+            report["usage"] = Value::Null;
+        }
         report["task"] = self.identity;
         Ok(report)
     }

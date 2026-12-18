@@ -65,6 +65,7 @@ const TASK_INFO_KEYS: &[&str] = &[
     "shell",
     "skip_if",
     "lock",
+    "retry",
     "quiet",
     "silent",
     "tools",
@@ -107,6 +108,7 @@ const EXPLICIT_ONLY_KEYS: &[&str] = &[
     "usage_specs",
     "templates",
     "task_types",
+    "usage_env",
     "mount_outputs",
 ];
 
@@ -372,6 +374,10 @@ pub fn parse_context_json(raw: &str) -> Result<MiseContext, String> {
         validate_task_info_object(task_obj)?;
     }
 
+    // An explicit null must never silently resume reading the host environment.
+    if obj.get("usage_env").is_some_and(JVal::is_null) {
+        return Err("usage_env must be an object mapping environment names to strings".into());
+    }
     let mut ctx: MiseContext = serde_json::from_value(val)
         .map_err(|err| format!("invalid explicit MiseContext JSON: {err}"))?;
     if let Some(kind) = ctx.kind
@@ -388,6 +394,14 @@ pub fn parse_context_json(raw: &str) -> Result<MiseContext, String> {
 
 /// Analyze and partially evaluate a Nushell script path (or an active colon-scoped Mise task name).
 pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnostic> {
+    plan_with_draft(target, options, None)
+}
+
+pub(crate) fn plan_with_draft(
+    target: &Path,
+    options: &PlanOptions,
+    draft: Option<&crate::explain::Draft>,
+) -> Result<PlanReport, Diagnostic> {
     let cwd = std::env::current_dir()
         .map_err(|err| Diagnostic::new(target, format!("cannot read cwd: {err}")))?;
 
@@ -421,6 +435,7 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
     // 1. Validate identity when an explicit `MiseTaskContext` was supplied, OR resolve an active
     //    Mise task directly via Mise (`mise tasks info --json <task>`). Never fall back to private
     //    Mise TOML rediscovery.
+    let mut surface = None;
     if target_is_file {
         let target_abs =
             std::path::absolute(target).map_err(|err| Diagnostic::new(target, err.to_string()))?;
@@ -449,15 +464,33 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
             }
         }
     } else {
-        let task = crate::task::resolve(
-            target,
-            has_explicit_context.then_some(&context),
-            initial_ws_root.as_deref().unwrap_or(&cwd),
-        )?;
+        crate::task::single_task(&options.cli_args).map_err(|why| Diagnostic::new(target, why))?;
+        let root = initial_ws_root.as_deref().unwrap_or(&cwd);
+        let task = crate::task::resolve(target, options.context.as_ref(), root)?;
+        // Share the resolved task without promoting live discovery to an
+        // authoritative context, which would disable ambient plan inputs.
+        if draft.is_some() {
+            surface = Some(crate::task_surface::Surface::from_task(
+                target,
+                task.clone(),
+                options.context.as_ref(),
+                root,
+            )?);
+        }
         if !has_explicit_context {
             crate::task::activate(&mut context, task);
         }
     }
+
+    let words;
+    let cli_args = if let Some(draft) = draft {
+        words = draft
+            .words(target, options.context.as_ref(), surface)
+            .map_err(|why| Diagnostic::new(target, why))?;
+        &words
+    } else {
+        &options.cli_args
+    };
 
     // Never use the caller's task context for another dispatch or when an explicit
     // context was supplied. Describing a task alone does not bind its execution fields.
@@ -495,16 +528,21 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
         let bound_from_usage = if options.args_json.is_some() {
             None
         } else if task.usage_spec.is_some() {
-            let invocation = crate::task::TaskUsage::new(task, &options.cli_args)?;
+            let invocation = crate::task::TaskUsage::new(task, cli_args)?;
+            let facts = context.spec_context();
             let parsed = invocation
-                .parser(&context.mount_outputs)
+                .parser(&facts)
                 .parse(&invocation.argv)
                 .map_err(|why| Diagnostic::new(target, format!("invalid arguments: {why}")))?;
             // A script can contribute types, but cannot discharge task-only validation.
-            external_unsupported.extend(crate::route::pending_argv(&parsed));
-            Some(invocation.bound(&parsed, &context.spec_context())?)
+            external_unsupported.extend(
+                crate::route::pending_argv(&parsed)
+                    .iter()
+                    .map(crate::route::Pending::message),
+            );
+            Some(invocation.bound(&parsed, &facts)?)
         } else if task.file.is_none() {
-            if !options.cli_args.is_empty() {
+            if !cli_args.is_empty() {
                 return Err(Diagnostic::new(
                     Path::new(&task.name),
                     format!(
@@ -695,7 +733,11 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
         let value = crate::binding::from_json(&command, explicit.clone())
             .map_err(|why| Diagnostic::new(target, format!("invalid arguments: {why}")))?;
         let fields = usage_json(target, &value)?;
-        external_unsupported.extend(crate::route::pending(&command, &fields, None));
+        external_unsupported.extend(
+            crate::route::pending(&command, &fields, None)
+                .iter()
+                .map(crate::route::Pending::message),
+        );
         fields
     } else if let Some(ref explicit) = options.args_json {
         explicit.clone()
@@ -711,7 +753,7 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
         && is_script
     {
         let (parsed, command) =
-            crate::interpret::route_offline(script, &options.cli_args, explicit_spec_ctx.as_ref())?;
+            crate::interpret::route_offline(script, cli_args, explicit_spec_ctx.as_ref())?;
         match parsed {
             crate::Parsed::Record(val) => {
                 selected = command;
@@ -789,11 +831,11 @@ pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnost
             args = usage_json(run, &record)?;
             usage = Some(record);
         }
-        external_unsupported.extend(crate::route::pending(
-            &selection.command,
-            &args,
-            selection.argv_checks.as_deref(),
-        ));
+        external_unsupported.extend(
+            crate::route::pending(&selection.command, &args, selection.argv_checks.as_deref())
+                .iter()
+                .map(crate::route::Pending::message),
+        );
         if script_opt.as_deref() != Some(run) {
             source = read_source(run)?;
             script_opt = Some(run.to_path_buf());
