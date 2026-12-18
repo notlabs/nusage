@@ -22,5 +22,7 @@ A strict plan can't certify that invocation.
 For an omitted optional input with no default there may be nothing to check.
 
 One subtle case in the [provider tests](../../../../crates/nusage/tests/providers.rs) is `--target outside --target=local`.
-The final value is a known literal. Usage can still reject the earlier occurrence.
+The final [[binding]] contains a known literal. Usage can still reject the earlier occurrence.
 Even knowing the right validator doesn't help if we wait until the occurrence has disappeared.
+
+[binding]: binding.md "How can two calls agree on every value and disagree on validity?"

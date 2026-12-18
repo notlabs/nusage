@@ -27,4 +27,6 @@ Usage has already selected the operation.
 How much code the handlers share is a separate decision.
 
 The test gives the process a `PATH` containing only Nu. That's part of the argument.
-If reorganizing a Nu module suddenly requires a task runner to explain it, we've learned something about where dispatch ended up.
+If reorganizing a Nu module suddenly requires [[Mise]] to explain it, we've learned something about where dispatch ended up.
+
+[Mise]: mise.md "Who owns the run?"

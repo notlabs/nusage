@@ -23,8 +23,10 @@ A bound record still contains enough information to reject an out-of-range liter
 It says nothing about who supplied `tar`.
 Reading today's environment or turning every field back into an explicit flag invents an answer.
 
-An editable draft has a different purpose.
+An editable draft and a bound record are two [[representations]] of a call with different purposes.
 A user who left a default alone may want tomorrow's default.
 Someone who explicitly chose today's value may want it pinned.
 [Saving occurrences](../../../../crates/nusage/tests/draft_conformance.rs) keeps that choice open.
 Serializing the handler's record would quietly make it for them.
+
+[representations]: representations.md "What belongs in the shared representation?"

@@ -14,7 +14,7 @@ The [typed replay test](../../../../crates/nusage/tests/typed_replay.rs) passes 
 After a trip through JSON the label still has to be a string.
 No improvement in date recognition could make that decision. The declaration can.
 
-For task results, the [Nushell dialect](../../../../crates/nushell-schema/src/lib.rs) lets the schema carry the same kind of information.
+For [[Mise]] task results, the [Nushell dialect](../../../../crates/nushell-schema/src/lib.rs) lets the schema carry the same kind of information.
 An integer with `"x-nu": {"type":"datetime","unit":"sec"}` can represent seconds since the epoch.
 A count of zero and the start of 1970 can travel as exactly the same JSON number.
 
@@ -32,3 +32,5 @@ The literal lets the caller reopen the draft and correct it.
 
 There's also a missing required flag. It has a field path and no token at all.
 Both errors are useful before a typed record can exist.
+
+[Mise]: mise.md "Who owns the run?"

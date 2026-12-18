@@ -16,9 +16,16 @@ Usage knows which words the caller supplied. Nu knows what an expression means.
 Mise knows which tasks need to run.
 The interesting work is often in getting an answer from one of them while it still has the information to give it.
 
-- [Dispatch](references/dispatch.md) — What stays the same when a handler moves?
-- [Binding](references/binding.md) — How can two calls agree on every value and disagree on validity?
-- [Representations](references/representations.md) — What can a concrete value, a generated expression and an editable draft share?
-- [Providers](references/providers.md) — When does an answer require running code?
-- [Mise](references/mise.md) — How far can typed results go while Mise still owns the run?
-- [Observation](references/execution.md) — What changes just because someone is watching?
+- [[Dispatch]] — What stays the same when a handler moves?
+- [[Binding]] — How can two calls agree on every value and disagree on validity?
+- [[Representations]] — What can a concrete value, a generated expression and an editable draft share?
+- [[Providers]] — When does an answer require running code?
+- [[Mise]] — How far can typed results go while Mise still owns the run?
+- [[Execution]] — What changes just because someone is watching?
+
+[Dispatch]: references/dispatch.md "What stays the same when a handler moves?"
+[Binding]: references/binding.md "How can two calls agree on every value and disagree on validity?"
+[Representations]: references/representations.md "What belongs in the shared representation?"
+[Providers]: references/providers.md "When does an answer require running code?"
+[Mise]: references/mise.md "Who owns the run?"
+[Execution]: references/execution.md "What changes just because someone is watching?"

@@ -19,7 +19,8 @@ Deduplicating the rows would destroy evidence of a correct result while telling 
 
 ## Can the helper tell us which task ran?
 
-Two public tasks can share a Nu helper.
+The [[dispatch]] example moves the code while keeping the public command the same.
+Here we can do the reverse. Two public tasks can share a Nu helper.
 If we give them different defaults, we might catch a mix-up by checking the output.
 What if even their defaults agree?
 
@@ -39,3 +40,5 @@ Two other tasks both print `[`.
 One succeeds and owes us valid YAML, so a decoding error is exactly right. The other fails.
 Reporting a YAML error there would hide the task failure.
 The fixture compares the exit status and stderr with raw Mise because even the script's own exit code can differ from what a Mise caller sees.
+
+[dispatch]: dispatch.md "What stays the same when a handler moves?"
