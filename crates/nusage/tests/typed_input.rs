@@ -1245,6 +1245,63 @@ $payload | ./event.nu | to nuon
         String::from_utf8_lossy(&opt_absent.stdout).trim(),
         "nothing"
     );
+    // Explicitly piping `null` into an optional non-nullable schema MUST fail (matching JSON `null` on stdin).
+    for (label, cmd) in [
+        (
+            "opt_mod_do_null",
+            format!(
+                "use {}; (do {{ null }}) | opt_mod",
+                nusage_nu::word(&opt_mod.to_string_lossy())
+            ),
+        ),
+        (
+            "opt_mod_null_lit",
+            format!(
+                "use {}; null | opt_mod",
+                nusage_nu::word(&opt_mod.to_string_lossy())
+            ),
+        ),
+        (
+            "opt_stdin_null",
+            format!(
+                "'null' | ^nus {}",
+                nusage_nu::word(&opt_script.to_string_lossy())
+            ),
+        ),
+    ] {
+        let out = run_nu(&cmd, &[]);
+        assert!(
+            !out.status.success(),
+            "{label} must reject explicit null against non-nullable schema: {out:?}"
+        );
+    }
+    // Nested `./opt.nu` also allows absent input and rejects explicit `null`.
+    let opt_caller = dir.join("opt_caller.nu");
+    std::fs::write(
+        &opt_caller,
+        "#!/usr/bin/env nus\n#USAGE flag \"--pass-null\"\nif $usage.flags.pass_null { (do { null }) | ./opt.nu } else { ./opt.nu }\n",
+    )
+    .unwrap();
+    let nested_opt_absent = run_nu(
+        &format!("^nus {}", nusage_nu::word(&opt_caller.to_string_lossy())),
+        &[],
+    );
+    assert!(nested_opt_absent.status.success(), "{nested_opt_absent:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&nested_opt_absent.stdout).trim(),
+        "nothing"
+    );
+    let nested_opt_null = run_nu(
+        &format!(
+            "^nus {} --pass-null",
+            nusage_nu::word(&opt_caller.to_string_lossy())
+        ),
+        &[],
+    );
+    assert!(
+        !nested_opt_null.status.success(),
+        "nested optional non-nullable schema must reject explicit null: {nested_opt_null:?}"
+    );
     let req_null = run_nu(
         &format!(
             "use {}; (do {{ null }}) | req_mod",

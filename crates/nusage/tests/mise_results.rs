@@ -285,6 +285,13 @@ depends = ["//lpg/duckdb:query"]
 [tasks."lpg:query_declared"]
 depends = ["//lpg/duckdb:query"]
 usage = 'output ("list<record<id: int, label: string>>")"nuon" default=#true'
+
+[tasks."lpg:query_text"]
+depends = ["//lpg/duckdb:query"]
+usage = 'output "text" default=#true'
+
+[tasks."lpg:query_via_text"]
+depends = ["//:lpg:query_text"]
 "#,
     )
     .unwrap();
@@ -370,6 +377,20 @@ usage = 'output ("list<record<id: int, label: string>>")"nuon" default=#true'
         let info: serde_json::Value = serde_json::from_slice(&sel.stdout).unwrap();
         assert_eq!(info["format"], "nuon", "{task_name}: {info}");
         assert_eq!(info["objects"], false, "{task_name}: {info}");
+    }
+
+    // A facade declaring its own opaque/text output (or delegating through one) must NOT inherit the dependency's NUON decoder.
+    for text_task in ["//:lpg:query_text", "//:lpg:query_via_text"] {
+        let sel = base_cmd(env!("CARGO_BIN_EXE_nus"))
+            .args(["mise-output", "--", text_task])
+            .output()
+            .unwrap();
+        assert!(sel.status.success(), "{text_task}: {sel:?}");
+        let info: serde_json::Value = serde_json::from_slice(&sel.stdout).unwrap();
+        assert!(
+            info.is_null(),
+            "{text_task} declared text output and must stay null, got: {info}"
+        );
     }
 
     // 2. Raw `^mise run -q //:lpg:query` emits decodable NUON on stdout and executes ONCE.

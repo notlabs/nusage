@@ -1875,7 +1875,14 @@ impl Command {
                 (Some(ty), shape.fills, shape.conversions)
             }
             (None, Some(ty)) => {
-                let conversions = conversions_for(&ty)?;
+                let conversions = match &decoder {
+                    None => Vec::new(),
+                    Some(Decoder::From { format, .. }) if format == "nuon" => Vec::new(),
+                    Some(_) if self.execution.script().is_some() => {
+                        conversions_for(&ty).unwrap_or_default()
+                    }
+                    Some(_) => conversions_for(&ty)?,
+                };
                 (Some(ty), Vec::new(), conversions)
             }
             (None, None) => (None, Vec::new(), Vec::new()),
@@ -1888,6 +1895,14 @@ impl Command {
         } else {
             decoder
         };
+        let selector = hints
+            .map(|h| {
+                h.selector
+                    .iter()
+                    .map(|(flag, pv)| self.selector_condition(flag, pv))
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(OutputContract {
             name: output.name.clone(),
             ty,
@@ -1896,9 +1911,225 @@ impl Command {
             decoder,
             default: output.default,
             select: output.select.clone(),
+            selector,
             fills,
             conversions,
         })
+    }
+
+    /// Lower one `(SpecFlag, ParseValue)` pair from `OutputHints.selector` (`nusage-args`) into a [`SelectorCondition`].
+    fn selector_condition(
+        &self,
+        flag: &SpecFlag,
+        value: &usage::parse::ParseValue,
+    ) -> crate::SelectorCondition {
+        use usage::parse::ParseValue;
+        let span = Span::unknown();
+        let param = self.flags.iter().find(|p| {
+            p.usage_name == flag.name
+                || flag
+                    .long
+                    .iter()
+                    .any(|l| p.long.as_deref() == Some(l.as_str()))
+                || flag.short.iter().any(|s| p.short == Some(*s))
+        });
+        let flag_key = param
+            .map(|p| p.key.clone())
+            .unwrap_or_else(|| identifier(&flag.name).key);
+        let expected = match value {
+            ParseValue::Bool(b) => {
+                if param.is_some_and(|p| p.kind == ParamKind::Count) {
+                    Value::int(if *b { 1 } else { 0 }, span)
+                } else {
+                    Value::bool(*b, span)
+                }
+            }
+            ParseValue::MultiBool(bs) => {
+                if param.is_some_and(|p| p.kind == ParamKind::Count) {
+                    Value::int(bs.iter().filter(|b| **b).count() as i64, span)
+                } else {
+                    Value::list(bs.iter().map(|b| Value::bool(*b, span)).collect(), span)
+                }
+            }
+            ParseValue::String(s) => param
+                .and_then(|p| value_from_text(s, &p.ty).ok())
+                .unwrap_or_else(|| Value::string(s.clone(), span)),
+            ParseValue::MultiString(ss) => Value::list(
+                ss.iter()
+                    .map(|s| {
+                        param
+                            .and_then(|p| value_from_text(s, &p.ty).ok())
+                            .unwrap_or_else(|| Value::string(s.clone(), span))
+                    })
+                    .collect(),
+                span,
+            ),
+        };
+        let default_val = match param {
+            Some(p) => match &p.default {
+                Some(v) => v.clone(),
+                None => match p.kind {
+                    ParamKind::Switch => Value::bool(false, span),
+                    ParamKind::Count => Value::int(0, span),
+                    ParamKind::Repeated | ParamKind::Rest => Value::list(Vec::new(), span),
+                    _ => Value::nothing(span),
+                },
+            },
+            None => Value::nothing(span),
+        };
+        let non_default = expected != default_val;
+        crate::SelectorCondition {
+            flag_key,
+            expected,
+            non_default,
+        }
+    }
+
+    /// Resolve a CLI flag selector word (such as `--json` or `-f`) to its `$usage.flags` key and bound default value.
+    pub fn selector_flag_info(&self, selector: &str) -> Option<(String, Value)> {
+        let span = Span::unknown();
+        let name = selector.trim_start_matches('-');
+        let param = self.flags.iter().find(|f| {
+            f.long.as_deref() == Some(name)
+                || (name.chars().count() == 1 && f.short == name.chars().next())
+        })?;
+        let default_val = match &param.default {
+            Some(v) => v.clone(),
+            None => match param.kind {
+                ParamKind::Switch => Value::bool(false, span),
+                ParamKind::Count => Value::int(0, span),
+                ParamKind::Repeated | ParamKind::Rest => Value::list(Vec::new(), span),
+                _ => Value::nothing(span),
+            },
+        };
+        Some((param.key.clone(), default_val))
+    }
+
+    /// Resolve the active [`OutputContract`] from a bound JSON `$usage.flags` map using the same selector semantics and precedence as [`Self::selected_output`] (`output.select`, `nusage-args`, command-wide `select`, and default fallback).
+    pub fn select_contract_from_flags(
+        &self,
+        flags: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) -> Result<Option<OutputContract>, String> {
+        let contracts = self.all_output_contracts()?;
+        if contracts.is_empty() {
+            return Ok(None);
+        }
+        let Some(flags) = flags else {
+            return Ok(contracts
+                .iter()
+                .find(|c| c.default)
+                .or_else(|| (contracts.len() == 1).then(|| &contracts[0]))
+                .cloned());
+        };
+
+        let json_eq_nu = |actual: &serde_json::Value, expected: &Value| -> bool {
+            match (actual, expected) {
+                (serde_json::Value::Null, Value::Nothing { .. }) => true,
+                (serde_json::Value::Bool(a), Value::Bool { val: b, .. }) => a == b,
+                (serde_json::Value::Number(a), Value::Int { val: b, .. }) => a.as_i64() == Some(*b),
+                (serde_json::Value::Number(a), Value::Float { val: b, .. }) => {
+                    a.as_f64() == Some(*b)
+                }
+                (serde_json::Value::String(a), Value::String { val: b, .. }) => a == b,
+                (serde_json::Value::Array(a), Value::List { vals: b, .. }) => {
+                    a.len() == b.len()
+                        && a.iter().zip(b.iter()).all(|(x, y)| match (x, y) {
+                            (serde_json::Value::Bool(xb), Value::Bool { val: yb, .. }) => xb == yb,
+                            (serde_json::Value::Number(xn), Value::Int { val: yn, .. }) => {
+                                xn.as_i64() == Some(*yn)
+                            }
+                            (serde_json::Value::String(xs), Value::String { val: ys, .. }) => {
+                                xs == ys
+                            }
+                            _ => false,
+                        })
+                }
+                _ => false,
+            }
+        };
+
+        let cmd_select = self
+            .usage
+            .select
+            .as_deref()
+            .and_then(|s| self.selector_flag_info(s));
+
+        // Mirror `selection(..., include_defaults: false)` then `selection(..., include_defaults: true)`.
+        for include_defaults in [false, true] {
+            let mut selected: Option<&str> = None;
+            let mut unresolved = false;
+
+            if let Some((select_key, default_val)) = &cmd_select
+                && let Some(actual) = flags.get(select_key)
+                && !actual.is_null()
+                && (include_defaults || !json_eq_nu(actual, default_val))
+            {
+                match actual.as_str() {
+                    Some(name) => {
+                        if contracts.iter().any(|c| c.name == name) {
+                            selected = Some(name);
+                        } else {
+                            unresolved = true;
+                        }
+                    }
+                    None => unresolved = true,
+                }
+            }
+
+            if !unresolved {
+                for contract in &contracts {
+                    if let Some(switch) = contract.select.as_deref()
+                        && let Some((key, default_val)) = self.selector_flag_info(switch)
+                        && let Some(actual) = flags.get(&key)
+                        && (include_defaults || !json_eq_nu(actual, &default_val))
+                    {
+                        match actual.as_bool() {
+                            Some(true) => {
+                                if selected.is_some_and(|name| name != contract.name) {
+                                    unresolved = true;
+                                    break;
+                                }
+                                selected = Some(&contract.name);
+                            }
+                            Some(false) if include_defaults => {}
+                            _ => {
+                                unresolved = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !contract.selector.is_empty() {
+                        let any_explicit = contract.selector.iter().any(|cond| cond.non_default);
+                        let all_match = contract.selector.iter().all(|cond| {
+                            flags
+                                .get(&cond.flag_key)
+                                .is_some_and(|actual| json_eq_nu(actual, &cond.expected))
+                        });
+                        if all_match && (include_defaults || any_explicit) {
+                            if selected.is_some_and(|name| name != contract.name) {
+                                unresolved = true;
+                                break;
+                            }
+                            selected = Some(&contract.name);
+                        }
+                    }
+                }
+            }
+
+            if unresolved {
+                return Ok(None);
+            }
+            if let Some(name) = selected {
+                let chosen = name.to_string();
+                return Ok(contracts.into_iter().find(|c| c.name == chosen));
+            }
+        }
+
+        Ok(contracts
+            .iter()
+            .find(|c| c.default)
+            .or_else(|| (contracts.len() == 1).then(|| &contracts[0]))
+            .cloned())
     }
 
     /// Resolve the [`OutputContract`] selected by a parsed CLI invocation, if any.
@@ -2001,7 +2232,10 @@ fn structured_output(
             (Some(ty), shape.fills, shape.conversions)
         }
         (None, Some(ty)) => {
-            let conversions = conversions_for(&ty)?;
+            let conversions = match &decoder {
+                Decoder::From { format, .. } if format == "nuon" => Vec::new(),
+                _ => conversions_for(&ty)?,
+            };
             (Some(ty), Vec::new(), conversions)
         }
         (None, None) => (None, Vec::new(), Vec::new()),

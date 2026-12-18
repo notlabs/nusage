@@ -145,17 +145,15 @@ pub fn analyze_with_context(
         error_catalog.load_spec_file(spec_path);
     }
     for shadow in &calls.shadows {
-        if !shadow.command.errors.is_empty() {
-            let words: Vec<&str> = shadow.name.split_whitespace().collect();
-            let tags: Vec<&str> = shadow
-                .command
-                .errors
-                .iter()
-                .map(|e| e.tag.as_str())
-                .collect();
-            if !words.is_empty() {
-                error_catalog.insert_errors(&words, &tags);
-            }
+        let words: Vec<&str> = shadow.name.split_whitespace().collect();
+        let tags: Vec<&str> = shadow
+            .command
+            .errors
+            .iter()
+            .map(|e| e.tag.as_str())
+            .collect();
+        if !words.is_empty() {
+            error_catalog.set_errors(&words, &tags);
         }
     }
     let mut nu_lib_dirs = Vec::new();
@@ -390,6 +388,20 @@ mod tests {
                     && d.message.contains("UnsavedVariant")),
             "LSP prelude analysis must respect unsaved sibling buffers: {:?}",
             u_analysis.error_diagnostics
+        );
+
+        // Deleting the last `#NUSAGE nusage-error` in an unsaved sibling buffer must NOT fall back to stale on-disk tags!
+        let mut cleared = Texts::new();
+        cleared.insert(
+            callee.clone(),
+            "#!/usr/bin/env nus\n#USAGE output (int)\"nuon\" default=#true\n1\n".into(),
+        );
+        let plain_caller = "#!/usr/bin/env nus\n./callee.nu\n";
+        let cleared_analysis = analyze(&caller, plain_caller, &cleared).unwrap();
+        assert!(
+            cleared_analysis.error_diagnostics.is_empty(),
+            "unsaved sibling with removed nusage-error must not resurrect on-disk tags: {:?}",
+            cleared_analysis.error_diagnostics
         );
 
         let _ = std::fs::remove_dir_all(&dir);

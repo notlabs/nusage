@@ -1186,5 +1186,35 @@ match (./query.nu --mode $usage.flags.mode) {
         );
     }
 
+    // 6. Multi-output scripts declaring `#NUSAGE nusage-error` still validate fully literal `Ok` values against the allowed output alternatives.
+    let multi_ok_bad = dir.join("multi_ok_bad.nu");
+    std::fs::write(
+        &multi_ok_bad,
+        "#!/usr/bin/env nus\n#USAGE flag \"--bool\"\n#USAGE output (int)\"num\" default=#true\n#USAGE output (bool)\"flag\" select=\"--bool\"\n#NUSAGE nusage-error \"Boom\"\n{_tag: \"Ok\", value: \"bad\"}\n",
+    )
+    .unwrap();
+    let multi_ok_good = dir.join("multi_ok_good.nu");
+    std::fs::write(
+        &multi_ok_good,
+        "#!/usr/bin/env nus\n#USAGE flag \"--bool\"\n#USAGE output (int)\"num\" default=#true\n#USAGE output (bool)\"flag\" select=\"--bool\"\n#NUSAGE nusage-error \"Boom\"\n{_tag: \"Ok\", value: true}\n",
+    )
+    .unwrap();
+    let chk_bad = Command::new(nus)
+        .args(["check"])
+        .arg(&multi_ok_bad)
+        .output()
+        .unwrap();
+    assert!(!chk_bad.status.success(), "{chk_bad:?}");
+    assert!(
+        String::from_utf8_lossy(&chk_bad.stderr).contains("output_type_mismatch"),
+        "{chk_bad:?}"
+    );
+    let chk_good = Command::new(nus)
+        .args(["check"])
+        .arg(&multi_ok_good)
+        .output()
+        .unwrap();
+    assert!(chk_good.status.success(), "{chk_good:?}");
+
     let _ = std::fs::remove_dir_all(&dir);
 }

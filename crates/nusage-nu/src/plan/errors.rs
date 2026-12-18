@@ -980,22 +980,28 @@ impl ErrorChecker<'_> {
                         .push(static_literal_string(e).unwrap_or_else(|| "<unknown>".into()));
                 }
             }
-            let cat_tags = self.catalog.resolve_errors(bin, &arg_strings);
-            if !cat_tags.is_empty() {
-                return Some(ResultInfo {
-                    command: name,
-                    tags: cat_tags.into_iter().collect(),
-                    line,
-                });
-            }
-            if let Some((cmd_label, script_tags)) =
-                self.resolve_sibling_script_errors(bin, &arg_strings)
-            {
-                return Some(ResultInfo {
-                    command: cmd_label,
-                    tags: script_tags,
-                    line,
-                });
+            match self.catalog.lookup_errors(bin, &arg_strings) {
+                Some(cat_tags) => {
+                    if !cat_tags.is_empty() {
+                        return Some(ResultInfo {
+                            command: name,
+                            tags: cat_tags.into_iter().collect(),
+                            line,
+                        });
+                    }
+                    return None;
+                }
+                None => {
+                    if let Some((cmd_label, script_tags)) =
+                        self.resolve_sibling_script_errors(bin, &arg_strings)
+                    {
+                        return Some(ResultInfo {
+                            command: cmd_label,
+                            tags: script_tags,
+                            line,
+                        });
+                    }
+                }
             }
         }
 
@@ -1023,8 +1029,10 @@ impl ErrorChecker<'_> {
             })
             .collect();
         let line = self.prog.line_of(expr.span);
-        let cat_tags = self.catalog.resolve_errors(&bin, &arg_strings);
-        if !cat_tags.is_empty() {
+        if let Some(cat_tags) = self.catalog.lookup_errors(&bin, &arg_strings) {
+            if cat_tags.is_empty() {
+                return None;
+            }
             let sub_label: Vec<&str> = arg_strings
                 .iter()
                 .take_while(|a| !a.starts_with('-') && !a.starts_with('$') && *a != "<unknown>")

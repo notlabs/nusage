@@ -482,13 +482,18 @@ impl<'a> Writer<'a> {
             Paths::Absolute => crate::script_contract::SchemaRunner::runtime(),
             Paths::From(_) => crate::script_contract::SchemaRunner::Portable,
         };
-        let (input_preamble, input_var) = crate::script_contract::input_stmts(command, &runner)?;
-        body.extend(input_preamble);
+        let (input_capture, input_check, input_var) =
+            crate::script_contract::input_stmts(command, &runner)?;
+        if !input_capture.is_empty() {
+            // Capture pipeline presence/value as the very first statement before any `let`, `def`, or clause check consumes the incoming pipeline.
+            body.splice(0..0, input_capture);
+        }
+        body.extend(input_check);
         let (call_preamble, run_expr) = invocation_parts(
             self.path(&script),
             command.execution.handler(),
             bindings.main_takes_arg,
-            input_var,
+            Some(input_var),
         )?;
         body.extend(call_preamble);
         body.extend(crate::script_contract::output_stmts(
@@ -525,7 +530,7 @@ pub(crate) fn invocation_parts(
     path: String,
     handler: Option<&str>,
     main_takes_arg: bool,
-    input: &str,
+    input: Option<&str>,
 ) -> Result<(Vec<Stmt>, Expr), SyntaxError> {
     let mut preamble = Vec::new();
     let (name, mut args) = match handler {
@@ -541,13 +546,14 @@ pub(crate) fn invocation_parts(
     if handler.is_some() || main_takes_arg {
         args.push(Expr::Var(Ident::new("usage")?));
     }
-    let expr = Expr::Pipeline(vec![
-        Expr::Var(Ident::new(input)?),
-        Expr::Call {
-            name: CommandName::new(name)?,
-            args,
-        },
-    ]);
+    let call = Expr::Call {
+        name: CommandName::new(name)?,
+        args,
+    };
+    let expr = match input {
+        Some(var) => Expr::Pipeline(vec![Expr::Var(Ident::new(var)?), call]),
+        None => call,
+    };
     Ok((preamble, expr))
 }
 

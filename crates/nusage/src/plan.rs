@@ -919,17 +919,15 @@ pub(crate) fn plan_with_draft(
         let scanned =
             crate::calls::scan(script, &source, &Texts::new(), explicit_spec_ctx.as_ref());
         for shadow in &scanned.shadows {
-            if !shadow.command.errors.is_empty() {
-                let words: Vec<&str> = shadow.name.split_whitespace().collect();
-                let tags: Vec<&str> = shadow
-                    .command
-                    .errors
-                    .iter()
-                    .map(|e| e.tag.as_str())
-                    .collect();
-                if !words.is_empty() {
-                    catalog.insert_errors(&words, &tags);
-                }
+            let words: Vec<&str> = shadow.name.split_whitespace().collect();
+            let tags: Vec<&str> = shadow
+                .command
+                .errors
+                .iter()
+                .map(|e| e.tag.as_str())
+                .collect();
+            if !words.is_empty() {
+                catalog.set_errors(&words, &tags);
             }
         }
     }

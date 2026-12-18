@@ -82,6 +82,8 @@ pub struct ScriptHeader {
     pub cmd: usage::SpecCommand,
     /// The declarations of the commands the spec's own `cmd` nodes declare below this one, by their path under it.
     pub nested: BTreeMap<crate::CommandPath, Header>,
+    /// Declared `nusage-args` output selectors lifted from this script's header (and nested `cmd` blocks).
+    pub output_args: crate::args::OutputArgs,
     /// Declared `nusage-error` variants lifted from this script's header (and nested `cmd` blocks).
     pub errors: crate::errors::CommandErrors,
     /// Declared `nusage-input` contracts lifted from this script's header (and nested `cmd` blocks).
@@ -713,13 +715,15 @@ fn read_source(
         Diagnostic::new(spec_path_ref, format!("header is not valid KDL: {err}"))
             .at_line(first_line)
     })?;
+    let output_args = crate::args::lift(&mut merged_doc, spec_path_ref)?;
     let mut effects = crate::effect::lift(&mut merged_doc, spec_path_ref)?;
     let mut inputs = crate::input::lift(&mut merged_doc, spec_path_ref, &[])?;
     let mut requirements = crate::require::lift(&mut merged_doc, spec_path_ref)?;
     let mut errors = crate::errors::lift(&mut merged_doc, spec_path_ref, &[])?;
     let mut for_usage = merged_doc.clone();
     let stripped_decodes = strip_decodes(&mut for_usage);
-    let lifted_any = !effects.is_empty()
+    let lifted_any = !output_args.is_empty()
+        || !effects.is_empty()
         || !inputs.is_empty()
         || !requirements.is_empty()
         || !errors.is_empty()
@@ -840,6 +844,7 @@ fn read_source(
         spec,
         cmd,
         nested,
+        output_args,
         errors,
         inputs,
         effects,

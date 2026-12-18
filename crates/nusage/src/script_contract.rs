@@ -97,6 +97,20 @@ fn nu_string_literal(text: &str) -> String {
     ))
 }
 
+fn nu_value_expr(value: &Value) -> String {
+    match value {
+        Value::List { vals, .. } => format!(
+            "[{}]",
+            vals.iter()
+                .map(nu_value_expr)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Value::Date { .. } => format!("({})", nusage_nu::nuon(value)),
+        _ => nusage_nu::nuon(value),
+    }
+}
+
 /// Split top-level comma-separated type arguments inside `oneof<...>`, respecting nested `<...>`.
 fn split_type_args(inner: &str) -> Vec<&str> {
     let mut parts = Vec::new();
@@ -163,51 +177,79 @@ fn check_nu_type_expr(val_var: &str, ty: &NuType, label: &str) -> String {
 
 /// Statements enforcing a script's declared `nusage-input` contract for in-process Nu callers (`calls.rs` nested calls and `shim.rs` generated modules).
 ///
-/// Returns `(preamble_stmts, input_var_name)` where `input_var_name` is `"__nusage_in"` when input enforcement ran, or `"in"` when Nu's own `def` signature already suffices.
+/// Returns `(capture_stmts, check_stmts, input_var_name)` where `capture_stmts` must be placed at the very start of the `def` body (before any other statement consumes the incoming pipeline) so absent pipeline input is distinguished from an explicitly piped `null`, and `input_var_name` is `"__nusage_in"` when input enforcement ran, or `"in"` when Nu's own `def` signature already suffices.
 pub(crate) fn input_stmts(
     command: &Command,
     runner: &SchemaRunner,
-) -> Result<(Vec<Stmt>, &'static str), SyntaxError> {
+) -> Result<(Vec<Stmt>, Vec<Stmt>, &'static str), SyntaxError> {
     let Some(input) = command.input.as_ref() else {
-        return Ok((Vec::new(), "in"));
+        return Ok((Vec::new(), Vec::new(), "in"));
+    };
+    let capture_stmt = || -> Result<Vec<Stmt>, SyntaxError> {
+        Ok(vec![Stmt::Let {
+            name: Ident::new("__nusage_in_raw")?,
+            value: Expr::Raw(
+                "(metadata access {|__m| {absent: ($__m | is-empty), value: $in}})".into(),
+            ),
+        }])
     };
     if let Some(schema) = input.schema.as_deref() {
         let lines = input.framing == Framing::Jsonl;
         let check = runner.check_expr("__nusage_in_val", schema, lines, false, "nuon", "input");
         let checked_expr = format!("({check} | from nuon)");
         let body = if input.required {
-            checked_expr
+            format!(
+                "(if $__nusage_in_raw.absent {{ error make --unspanned {{msg: \"missing required pipeline input\"}} }} else {{ {checked_expr} }})"
+            )
         } else {
-            format!("(if $__nusage_in_val == null {{ null }} else {{ {checked_expr} }})")
+            format!("(if $__nusage_in_raw.absent {{ null }} else {{ {checked_expr} }})")
         };
-        let stmts = vec![
+        let check_stmts = vec![
             Stmt::Let {
                 name: Ident::new("__nusage_in_val")?,
-                value: Expr::Var(Ident::new("in")?),
+                value: Expr::Raw("$__nusage_in_raw.value".into()),
             },
             Stmt::Let {
                 name: Ident::new("__nusage_in")?,
                 value: Expr::Raw(body),
             },
         ];
-        return Ok((stmts, "__nusage_in"));
+        return Ok((capture_stmt()?, check_stmts, "__nusage_in"));
     }
     let input_ty = command.input_type();
-    if multi_record_oneof_arms(&input_ty).is_some() {
-        let check = check_nu_type_expr("__nusage_in_val", &input_ty, "input");
-        let stmts = vec![
+    if multi_record_oneof_arms(&input_ty).is_some()
+        || (!input.required && !nu_type_is_nullable(&input.ty))
+    {
+        let check = check_nu_type_expr("__nusage_in_val", &input.ty, "input");
+        let body = if input.required {
+            format!(
+                "(if $__nusage_in_raw.absent {{ error make --unspanned {{msg: \"missing required pipeline input\"}} }} else {{ {check} }})"
+            )
+        } else {
+            format!("(if $__nusage_in_raw.absent {{ null }} else {{ {check} }})")
+        };
+        let check_stmts = vec![
             Stmt::Let {
                 name: Ident::new("__nusage_in_val")?,
-                value: Expr::Var(Ident::new("in")?),
+                value: Expr::Raw("$__nusage_in_raw.value".into()),
             },
             Stmt::Let {
                 name: Ident::new("__nusage_in")?,
-                value: Expr::Raw(check),
+                value: Expr::Raw(body),
             },
         ];
-        return Ok((stmts, "__nusage_in"));
+        return Ok((capture_stmt()?, check_stmts, "__nusage_in"));
     }
-    Ok((Vec::new(), "in"))
+    Ok((Vec::new(), Vec::new(), "in"))
+}
+
+fn nu_type_is_nullable(ty: &NuType) -> bool {
+    if let Some(arms) = multi_record_oneof_arms(ty) {
+        return arms
+            .iter()
+            .any(|arm| nu_type_is_nullable(&NuType(arm.clone())));
+    }
+    nu_type(ty).is_ok_and(|parsed| type_is_nullable(&parsed))
 }
 
 /// Statements wrapping `run_expr` (executed once) with output contract enforcement, process-boundary wire serialization, and `#NUSAGE nusage-error` `Ok`/`Err`/`Defect` handling.
@@ -273,7 +315,9 @@ pub(crate) fn output_stmts(
             // without a schema and without pre-encoded wire text decoding.
             if contracts.len() == 1
                 && (contracts[0].default
-                    || (contracts[0].select.is_none() && command.usage.select.is_none()))
+                    || (contracts[0].select.is_none()
+                        && contracts[0].selector.is_empty()
+                        && command.usage.select.is_none()))
             {
                 let contract = &contracts[0];
                 if contract.schema.is_none()
@@ -310,7 +354,7 @@ pub(crate) fn output_stmts(
     }
 }
 
-/// Dispatch `$val_var` to the active `OutputContract` for an in-process Nu call based on `$usage.flags`.
+/// Dispatch `$val_var` to the active `OutputContract` for an in-process Nu call based on `$usage.flags`, mirroring `Command::selected_output` (`output.select`, `nusage-args`, command-wide `select`, and default fallback).
 fn in_process_dispatch_expr(
     command: &Command,
     val_var: &str,
@@ -322,7 +366,9 @@ fn in_process_dispatch_expr(
     }
     if contracts.len() == 1
         && (contracts[0].default
-            || (contracts[0].select.is_none() && command.usage.select.is_none()))
+            || (contracts[0].select.is_none()
+                && contracts[0].selector.is_empty()
+                && command.usage.select.is_none()))
     {
         return Ok(enforce_value_expr(
             &contracts[0],
@@ -332,60 +378,121 @@ fn in_process_dispatch_expr(
         ));
     }
 
-    let flag_key_for = |selector: &str| -> Option<String> {
-        let name = selector.trim_start_matches('-');
-        command
-            .flags
-            .iter()
-            .find(|f| {
-                f.long.as_deref() == Some(name)
-                    || (name.chars().count() == 1 && f.short == name.chars().next())
-            })
-            .map(|f| f.key.clone())
-    };
-    let cmd_select_key = command.usage.select.as_deref().and_then(flag_key_for);
+    let cmd_select = command
+        .usage
+        .select
+        .as_deref()
+        .and_then(|s| command.selector_flag_info(s));
+    let known_names: Vec<String> = contracts
+        .iter()
+        .map(|c| nu_string_literal(&c.name))
+        .collect();
+    let known_names_list = format!("[{}]", known_names.join(", "));
 
-    // Explicit per-output switches take precedence over the command-wide selector flag, matching `Command::selected_output`.
-    let mut branches: Vec<(String, String)> = Vec::new();
+    // Build Pass 1 (explicit / non-default selectors) and Pass 2 (default-inclusive selectors)
+    // matching `Command::selected_output` and `Command::select_contract_from_flags`.
+    let mut p1_checks: Vec<String> = Vec::new();
+    let mut p2_checks: Vec<String> = Vec::new();
+    let mut p1_unresolved: Vec<String> = Vec::new();
+
+    if let Some((select_key, default_val)) = &cmd_select {
+        let def_lit = nu_value_expr(default_val);
+        let flag_ref = format!("$usage.flags.{select_key}?");
+        p1_unresolved.push(format!(
+            "(({flag_ref} != null) and ({flag_ref} != {def_lit}) and ({flag_ref} not-in {known_names_list}))"
+        ));
+        p1_checks.push(format!(
+            "(if ({flag_ref} != null) and ({flag_ref} != {def_lit}) and ({flag_ref} in {known_names_list}) {{ [{flag_ref}] }} else {{ [] }})"
+        ));
+        p2_checks.push(format!(
+            "(if ({flag_ref} != null) and ({flag_ref} in {known_names_list}) {{ [{flag_ref}] }} else {{ [] }})"
+        ));
+    }
+
     for contract in &contracts {
+        let name_lit = nu_string_literal(&contract.name);
         if let Some(switch) = contract.select.as_deref()
-            && let Some(key) = flag_key_for(switch)
+            && let Some((key, default_val)) = command.selector_flag_info(switch)
         {
-            let cond = format!("($usage.flags.{key}? | default false)");
-            let body = enforce_value_expr(contract, val_var, BoundaryMode::InProcess, runner);
-            branches.push((cond, body));
+            let def_lit = nu_value_expr(&default_val);
+            let flag_ref = format!("$usage.flags.{key}?");
+            p1_unresolved.push(format!(
+                "(({flag_ref} != null) and ({flag_ref} != {def_lit}) and ({flag_ref} != true))"
+            ));
+            p1_checks.push(format!(
+                "(if ({flag_ref} == true) and ({flag_ref} != {def_lit}) {{ [{name_lit}] }} else {{ [] }})"
+            ));
+            p2_checks.push(format!(
+                "(if ({flag_ref} == true) {{ [{name_lit}] }} else {{ [] }})"
+            ));
         }
-    }
-    if let Some(key) = &cmd_select_key {
-        for contract in &contracts {
-            if contract.select.is_some() {
-                continue;
+        if !contract.selector.is_empty() {
+            let cond_expr = contract
+                .selector
+                .iter()
+                .map(|cond| {
+                    let exp_lit = nu_value_expr(&cond.expected);
+                    format!("($usage.flags.{}? == {exp_lit})", cond.flag_key)
+                })
+                .collect::<Vec<_>>()
+                .join(" and ");
+            if contract.selector.iter().any(|cond| cond.non_default) {
+                p1_checks.push(format!(
+                    "(if ({cond_expr}) {{ [{name_lit}] }} else {{ [] }})"
+                ));
             }
-            let name_lit = nu_string_literal(&contract.name);
-            let cond = format!("(($usage.flags.{key}? | default \"\") == {name_lit})");
-            let body = enforce_value_expr(contract, val_var, BoundaryMode::InProcess, runner);
-            branches.push((cond, body));
+            p2_checks.push(format!(
+                "(if ({cond_expr}) {{ [{name_lit}] }} else {{ [] }})"
+            ));
         }
     }
-    let default_body = match contracts.iter().find(|c| c.default) {
-        Some(default_contract) => {
-            enforce_value_expr(default_contract, val_var, BoundaryMode::InProcess, runner)
-        }
-        None => format!("${val_var}"),
+
+    let default_name = contracts
+        .iter()
+        .find(|c| c.default)
+        .or_else(|| (contracts.len() == 1).then(|| &contracts[0]))
+        .map(|c| nu_string_literal(&c.name))
+        .unwrap_or_else(|| "null".to_string());
+
+    let p1_list = if p1_checks.is_empty() {
+        "[]".to_string()
+    } else {
+        format!("([{}] | flatten | uniq)", p1_checks.join(", "))
     };
-    if branches.is_empty() {
-        return Ok(default_body);
+    let p2_list = if p2_checks.is_empty() {
+        "[]".to_string()
+    } else {
+        format!("([{}] | flatten | uniq)", p2_checks.join(", "))
+    };
+    let p1_bad = if p1_unresolved.is_empty() {
+        "false".to_string()
+    } else {
+        p1_unresolved.join(" or ")
+    };
+
+    let mut arms = Vec::with_capacity(contracts.len() + 1);
+    for contract in &contracts {
+        let name_lit = nu_string_literal(&contract.name);
+        let enforced = enforce_value_expr(contract, val_var, BoundaryMode::InProcess, runner);
+        arms.push(format!("{name_lit} => {{ {enforced} }}"));
     }
-    let mut expr = String::new();
-    for (idx, (cond, body)) in branches.into_iter().enumerate() {
-        if idx == 0 {
-            expr.push_str(&format!("if {cond} {{ {body} }}"));
-        } else {
-            expr.push_str(&format!(" else if {cond} {{ {body} }}"));
-        }
-    }
-    expr.push_str(&format!(" else {{ {default_body} }}"));
-    Ok(expr)
+    arms.push(format!("_ => {{ ${val_var} }}"));
+
+    Ok(format!(
+        "(do {{ \
+            let __nusage_p1 = {p1_list}; \
+            let __nusage_chosen = if ({p1_bad}) or (($__nusage_p1 | length) > 1) {{ null }} \
+            else if ($__nusage_p1 | length) == 1 {{ $__nusage_p1.0 }} \
+            else {{ \
+                let __nusage_p2 = {p2_list}; \
+                if ($__nusage_p2 | length) > 1 {{ null }} \
+                else if ($__nusage_p2 | length) == 1 {{ $__nusage_p2.0 }} \
+                else {{ {default_name} }} \
+            }}; \
+            match $__nusage_chosen {{ {} }} \
+        }})",
+        arms.join(", ")
+    ))
 }
 
 /// Enforce `contract` on `$val_var` and return the resulting value (in-process) or serialized output (process boundary).
@@ -440,7 +547,7 @@ fn enforce_value_expr(
     if let Some(ty) = &contract.ty {
         return match (mode, wire) {
             (BoundaryMode::InProcess, Some((format, objects))) if !accepts_string => {
-                let decoded = decode_wire_expr(val_var, format, objects);
+                let decoded = decode_wire_expr(contract, val_var, format, objects);
                 let checked = check_nu_type_expr("__nusage_val", ty, "output");
                 format!(
                     "(do {{ let __nusage_val = (if (${val_var} | describe) == \"string\" {{ {decoded} }} else {{ ${val_var} }}); {checked} }})"
@@ -448,7 +555,7 @@ fn enforce_value_expr(
             }
             (BoundaryMode::InProcess, _) => check_nu_type_expr(val_var, ty, "output"),
             (BoundaryMode::Process, Some((format, objects))) if !accepts_string => {
-                let decoded = decode_wire_expr(val_var, format, objects);
+                let decoded = decode_wire_expr(contract, val_var, format, objects);
                 let checked_pre = check_nu_type_expr("__nusage_dec", ty, "output");
                 let emit_pre = emit_preencoded_text_expr(val_var, objects);
                 let checked_native = check_nu_type_expr(val_var, ty, "output");
@@ -472,7 +579,7 @@ fn enforce_value_expr(
         let emit_pre = emit_preencoded_text_expr(val_var, objects);
         let is_already_encoded = already_encoded_check_expr(val_var, format, objects);
         return format!(
-            "(if ${val_var} == null {{ null }} else if (${val_var} | describe) == \"string\" {{ if {is_already_encoded} {{ {emit_pre} }} else {{ {emit_native} }} }} else {{ {emit_native} }})"
+            "(if (${val_var} | describe) == \"string\" {{ if {is_already_encoded} {{ {emit_pre} }} else {{ {emit_native} }} }} else {{ {emit_native} }})"
         );
     }
 
@@ -596,13 +703,38 @@ fn enforce_result_expr(
     )
 }
 
-fn decode_wire_expr(val_var: &str, format: &str, objects: bool) -> String {
-    match (format, objects) {
+fn decode_wire_expr(
+    contract: &OutputContract,
+    val_var: &str,
+    format: &str,
+    objects: bool,
+) -> String {
+    let base = match (format, objects) {
         ("json", true) => format!("${val_var} | from json --strict --objects"),
         ("json", false) => format!("${val_var} | from json --strict"),
         ("nuon", _) => format!("${val_var} | from nuon"),
         (other, _) => format!("${val_var} | from {other}"),
+    };
+    if format != "nuon"
+        && (!contract.fills.is_empty() || !contract.conversions.is_empty())
+        && let Ok(stages) = crate::binary::decode_pipeline(
+            &nusage_model::Decoder::Pipeline(base.clone()),
+            &contract.fills,
+            &contract.conversions,
+        )
+    {
+        let printed = nusage_nu::print(&nusage_nu::Module {
+            preamble: vec![Stmt::Pipeline(stages)],
+            items: Vec::new(),
+        });
+        return printed
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
     }
+    base
 }
 
 fn encode_wire_expr(val_var: &str, format: &str, objects: bool) -> String {
@@ -661,35 +793,7 @@ pub(crate) fn select_contract_from_args(
     args: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<Option<OutputContract>, String> {
     let flags = args.get("flags").and_then(|v| v.as_object());
-    let flag_key_for = |selector: &str| -> Option<String> {
-        let name = selector.trim_start_matches('-');
-        command
-            .flags
-            .iter()
-            .find(|f| {
-                f.long.as_deref() == Some(name)
-                    || (name.chars().count() == 1 && f.short == name.chars().next())
-            })
-            .map(|f| f.key.clone())
-    };
-    if let Some(flags) = flags {
-        for output in &command.usage.outputs {
-            if let Some(switch) = output.select.as_deref()
-                && let Some(key) = flag_key_for(switch)
-                && flags.get(&key).and_then(|v| v.as_bool()) == Some(true)
-            {
-                return command.output_contract(output).map(Some);
-            }
-        }
-        if let Some(select_flag) = command.usage.select.as_deref()
-            && let Some(key) = flag_key_for(select_flag)
-            && let Some(chosen) = flags.get(&key).and_then(|v| v.as_str())
-            && let Some(output) = command.usage.outputs.iter().find(|o| o.name == chosen)
-        {
-            return command.output_contract(output).map(Some);
-        }
-    }
-    command.default_output_contract()
+    command.select_contract_from_flags(flags)
 }
 
 /// Validate a concrete folded return value (from Phase B partial evaluation or constant literal) against a command's declared output contract and `#NUSAGE nusage-error` variants.
@@ -700,7 +804,9 @@ pub(crate) fn check_known_output(
     line: usize,
 ) -> Vec<PlanDiagnostic> {
     if command.has_errors() {
-        return check_concrete_result_value(command, contract, value, line);
+        let allowed = contract.map(std::slice::from_ref).unwrap_or(&[]);
+        let ok_has_untyped = contract.is_none_or(|c| c.ty.is_none() && c.schema.is_none());
+        return check_concrete_result_value(command, allowed, ok_has_untyped, value, line);
     }
     let Some(contract) = contract else {
         return Vec::new();
@@ -738,14 +844,10 @@ pub(crate) fn check_static_outputs(
                 .any(|c| c.ty.is_none() && c.schema.is_none());
         for exit in exits {
             if let Some(val) = &exit.literal {
-                let effective_ok = if allowed_ok.len() == 1 {
-                    Some(&allowed_ok[0])
-                } else {
-                    None
-                };
                 diags.extend(check_concrete_result_value(
                     command,
-                    effective_ok,
+                    &allowed_ok,
+                    ok_has_untyped,
                     val,
                     exit.line,
                 ));
@@ -899,7 +1001,8 @@ fn check_exit_against_contracts(
 
 fn check_concrete_result_value(
     command: &Command,
-    ok_contract: Option<&OutputContract>,
+    allowed_ok: &[OutputContract],
+    ok_has_untyped: bool,
     value: &Value,
     line: usize,
 ) -> Vec<PlanDiagnostic> {
@@ -943,8 +1046,9 @@ fn check_concrete_result_value(
                     "`Ok` Result record is missing `value` field".into(),
                 );
             };
-            if let Some(contract) = ok_contract
-                && let Err((code, msg)) = check_concrete_value_against_contract(val, contract)
+            if !ok_has_untyped
+                && let Some((code, msg)) =
+                    check_exit_against_contracts(allowed_ok, &val.get_type(), Some(val))
             {
                 return err_diag(code, msg);
             }
@@ -1076,18 +1180,33 @@ fn check_concrete_value_against_contract(
         && let Some((format, objects)) = wire
         && let Value::String { val: text, .. } = value
     {
+        let decode_json_doc = |j: serde_json::Value| -> Result<Value, String> {
+            if !contract.fills.is_empty() || !contract.conversions.is_empty() {
+                let shape = nusage_model::Shape {
+                    ty: ty.clone(),
+                    fills: contract.fills.clone(),
+                    conversions: contract.conversions.clone(),
+                };
+                nusage_plugin::value::decode_document(j, &shape)
+            } else {
+                Ok(nusage_plugin::value::from_json(
+                    j,
+                    nu_protocol::Span::unknown(),
+                ))
+            }
+        };
         let decoded = match (format, objects) {
             ("nuon", _) => nuon::from_nuon(text, None).map_err(|e| e.to_string()),
             ("json", false) => serde_json::from_str::<serde_json::Value>(text)
-                .map(|j| nusage_plugin::value::from_json(j, nu_protocol::Span::unknown()))
-                .map_err(|e| e.to_string()),
+                .map_err(|e| e.to_string())
+                .and_then(decode_json_doc),
             ("json", true) => text
                 .lines()
                 .filter(|line| !line.trim().is_empty())
                 .map(|line| {
                     serde_json::from_str::<serde_json::Value>(line)
-                        .map(|j| nusage_plugin::value::from_json(j, nu_protocol::Span::unknown()))
                         .map_err(|e| e.to_string())
+                        .and_then(&decode_json_doc)
                 })
                 .collect::<Result<Vec<_>, _>>()
                 .map(|rows| Value::list(rows, nu_protocol::Span::unknown())),

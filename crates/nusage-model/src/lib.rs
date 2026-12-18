@@ -498,9 +498,20 @@ pub struct Structured {
     pub conversions: Vec<Conversion>,
 }
 
+/// One flag condition from `nusage-args` matching a bound `$usage.flags.<flag_key>` value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SelectorCondition {
+    /// Key in `$usage.flags` (matching [`Param::key`]).
+    pub flag_key: String,
+    /// Expected bound Nushell value of `$usage.flags.<flag_key>`.
+    pub expected: Value,
+    /// Whether `expected` differs from the flag's own declared default value.
+    pub non_default: bool,
+}
+
 /// Resolved contract for one declared `output` alternative on a command.
 /// Shared by static checking, in-process calls, generated modules, and process-boundary serialization.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OutputContract {
     pub name: String,
     pub ty: Option<NuType>,
@@ -509,6 +520,8 @@ pub struct OutputContract {
     pub decoder: Option<Decoder>,
     pub default: bool,
     pub select: Option<String>,
+    /// Flag conditions lowered from `nusage-args`, matching `Command::selected_output`.
+    pub selector: Vec<SelectorCondition>,
     pub fills: Vec<Fill>,
     pub conversions: Vec<Conversion>,
 }

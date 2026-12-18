@@ -351,13 +351,69 @@ fn resolve_local_ref<'a>(
     cur
 }
 
+/// If `node` is a nullable `oneOf`/`anyOf` wrapper (one or more `null` arms plus one non-null arm), unwrap to that single non-null arm.
+fn unwrap_nullable_arm<'a>(
+    root: &'a serde_json::Value,
+    node: &'a serde_json::Value,
+) -> &'a serde_json::Value {
+    let mut cur = resolve_local_ref(root, node);
+    for _ in 0..8 {
+        let Some(obj) = cur.as_object() else {
+            break;
+        };
+        let branches = obj
+            .get("oneOf")
+            .or_else(|| obj.get("anyOf"))
+            .and_then(|v| v.as_array());
+        let Some(branches) = branches else {
+            break;
+        };
+        let is_pure_null = |branch: &serde_json::Value| -> bool {
+            let resolved = resolve_local_ref(root, branch);
+            let Some(bobj) = resolved.as_object() else {
+                return false;
+            };
+            bobj.get("type").and_then(|v| v.as_str()) == Some("null")
+                || bobj.get("const").is_some_and(serde_json::Value::is_null)
+                || bobj
+                    .get("enum")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| {
+                        !arr.is_empty() && arr.iter().all(serde_json::Value::is_null)
+                    })
+        };
+        let mut saw_null = false;
+        let mut non_null: Option<&serde_json::Value> = None;
+        let mut multiple = false;
+        for branch in branches {
+            if is_pure_null(branch) {
+                saw_null = true;
+            } else if non_null.is_none() {
+                non_null = Some(branch);
+            } else {
+                multiple = true;
+                break;
+            }
+        }
+        if saw_null
+            && !multiple
+            && let Some(inner) = non_null
+        {
+            cur = resolve_local_ref(root, inner);
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
 fn property_subschema<'a>(
     root: &'a serde_json::Value,
     node: &'a serde_json::Value,
     key: &str,
 ) -> &'a serde_json::Value {
     static ANY: serde_json::Value = serde_json::Value::Bool(true);
-    let node = resolve_local_ref(root, node);
+    let node = unwrap_nullable_arm(root, node);
     let Some(obj) = node.as_object() else {
         return &ANY;
     };
@@ -389,7 +445,7 @@ fn item_subschema<'a>(
     node: &'a serde_json::Value,
 ) -> &'a serde_json::Value {
     static ANY: serde_json::Value = serde_json::Value::Bool(true);
-    let node = resolve_local_ref(root, node);
+    let node = unwrap_nullable_arm(root, node);
     let Some(obj) = node.as_object() else {
         return &ANY;
     };
@@ -436,13 +492,17 @@ fn subschema_allows_null(
     let Some((key, rest)) = path.split_first() else {
         return node_allows_null(root, node);
     };
-    if let Some(obj) = node.as_object() {
-        if obj.get("type").and_then(|v| v.as_str()) == Some("array")
-            && let Some(items) = obj.get("items")
-        {
+    let unwrapped = unwrap_nullable_arm(root, node);
+    if let Some(obj) = unwrapped.as_object() {
+        let is_array = obj.get("type").and_then(|v| v.as_str()) == Some("array")
+            || obj
+                .get("type")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| arr.iter().any(|t| t.as_str() == Some("array")));
+        if is_array && let Some(items) = obj.get("items") {
             return subschema_allows_null(root, items, path);
         }
-        let next = property_subschema(root, node, key);
+        let next = property_subschema(root, unwrapped, key);
         return subschema_allows_null(root, next, rest);
     }
     false
@@ -803,5 +863,79 @@ mod tests {
             "n" => Value::test_filesize(8000),
         });
         assert!(encode_document(&sneaky, &plain_shape, &plain_json).is_err());
+
+        // Nullable oneOf/anyOf object wrappers still strip optional non-nullable filled nulls.
+        let nullable_schema = r#"{
+            "oneOf": [
+                {"type": "null"},
+                {
+                    "type": "object",
+                    "required": ["id"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "id": {"type": "integer"},
+                        "note": {"type": "string"}
+                    }
+                }
+            ]
+        }"#;
+        let nullable_json: serde_json::Value = serde_json::from_str(nullable_schema).unwrap();
+        let nullable_shape = nusage_model::Shape {
+            ty: nusage_model::NuType(
+                "oneof<nothing, record<id: int, note: oneof<string, nothing>>>".into(),
+            ),
+            fills: vec![nusage_model::Fill {
+                path: vec!["note".into()],
+                nullable: vec![0],
+            }],
+            conversions: Vec::new(),
+        };
+        let dec_obj = decode_document(json!({"id": 1}), &nullable_shape).unwrap();
+        let enc_obj = encode_document(&dec_obj, &nullable_shape, &nullable_json).unwrap();
+        assert_eq!(enc_obj, json!({"id": 1}));
+        let dec_null = decode_document(json!(null), &nullable_shape).unwrap();
+        let enc_null = encode_document(&dec_null, &nullable_shape, &nullable_json).unwrap();
+        assert_eq!(enc_null, json!(null));
+
+        // Nested nullable object arm inside a parent object also strips optional non-nullable fields.
+        let nested_nullable_schema = r#"{
+            "type": "object",
+            "properties": {
+                "peer": {
+                    "anyOf": [
+                        {"type": "null"},
+                        {
+                            "type": "object",
+                            "required": ["host"],
+                            "properties": {
+                                "host": {"type": "string"},
+                                "port": {"type": "integer"}
+                            }
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let nested_json: serde_json::Value = serde_json::from_str(nested_nullable_schema).unwrap();
+        let nested_shape = nusage_model::Shape {
+            ty: nusage_model::NuType(
+                "record<peer: oneof<nothing, record<host: string, port: oneof<int, nothing>>>>"
+                    .into(),
+            ),
+            fills: vec![
+                nusage_model::Fill {
+                    path: vec!["peer".into()],
+                    nullable: vec![],
+                },
+                nusage_model::Fill {
+                    path: vec!["peer".into(), "port".into()],
+                    nullable: vec![1],
+                },
+            ],
+            conversions: Vec::new(),
+        };
+        let dec_nested = decode_document(json!({"peer": {"host": "a"}}), &nested_shape).unwrap();
+        let enc_nested = encode_document(&dec_nested, &nested_shape, &nested_json).unwrap();
+        assert_eq!(enc_nested, json!({"peer": {"host": "a"}}));
     }
 }

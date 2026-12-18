@@ -345,13 +345,13 @@ fn program(
             code.push('\n');
         }
     }
-    let mut stdin_var = "in";
+    let mut stdin_var = has_stdin.then_some("in");
     if has_stdin
         && let Some(cmd) = command
         && let Some(input) = cmd.input.as_ref()
     {
         emit_input_boundary(&mut code, script, cmd, input)?;
-        stdin_var = "__nusage_in";
+        stdin_var = Some("__nusage_in");
     }
     let source =
         std::fs::read_to_string(script).map_err(|err| Diagnostic::new(script, err.to_string()))?;

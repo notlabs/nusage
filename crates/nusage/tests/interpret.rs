@@ -4009,13 +4009,217 @@ if $usage.flags.pre {
     assert!(opaque_out.status.success(), "{opaque_out:?}");
     assert_eq!(stdout(&opaque_out), "raw display text");
 
-    // Untyped `output "json"` encodes native records and avoids double-encoding pre-encoded JSON strings.
+    // Untyped `output "json"` encodes native records, avoids double-encoding pre-encoded JSON strings, and emits `null` rather than empty bytes for native null.
     let untyped_rec = nus(&dir, "untyped_json.nu", &[], None).unwrap();
     assert!(untyped_rec.status.success(), "{untyped_rec:?}");
     assert_eq!(stdout(&untyped_rec), r#"{"ok":true}"#);
     let untyped_pre = nus(&dir, "untyped_json.nu", &["--pre"], None).unwrap();
     assert!(untyped_pre.status.success(), "{untyped_pre:?}");
     assert_eq!(stdout(&untyped_pre), r#"{"ok":true}"#);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn review_regressions_list_datetime_nusage_args_bare_null_and_preencoded_conversions() {
+    let dir = scripts(&[
+        (
+            "dates_nuon.nu",
+            r#"#!/usr/bin/env nus
+#USAGE output ("list<datetime>")"nuon" default=#true
+[("2026-03-22T01:02:03Z" | into datetime)]
+"#,
+        ),
+        (
+            "call_dates.nu",
+            r#"#!/usr/bin/env nus
+let ds = (./dates_nuon.nu)
+[($ds | length) ($ds.0 | describe)] | to nuon
+"#,
+        ),
+        (
+            "bare_null_json.nu",
+            "#!/usr/bin/env nus\n#USAGE output \"json\" default=#true\nnull\n",
+        ),
+        (
+            "nusage_args_out.nu",
+            r#"#!/usr/bin/env nus
+#USAGE flag "--machine"
+#USAGE flag "--bad"
+#USAGE output "human" default=#true
+#USAGE output (int)"json" framing="json" {
+#USAGE   nusage-args "--machine"
+#USAGE }
+if $usage.flags.machine {
+  if $usage.flags.bad { "not-int" } else { 7 }
+} else {
+  "human display"
+}
+"#,
+        ),
+        (
+            "call_nusage_args.nu",
+            r#"#!/usr/bin/env nus
+#USAGE flag "--machine"
+#USAGE flag "--bad"
+if $usage.flags.machine and $usage.flags.bad {
+  ./nusage_args_out.nu --machine --bad
+} else if $usage.flags.machine {
+  ./nusage_args_out.nu --machine
+} else {
+  ./nusage_args_out.nu
+}
+"#,
+        ),
+        (
+            "pre_dt.nu",
+            r#"#!/usr/bin/env nus
+#USAGE flag "--native"
+#USAGE output ("record<at: datetime>")"json" framing="json" default=#true
+if $usage.flags.native {
+  {at: ("2026-03-22T01:02:03Z" | into datetime)}
+} else {
+  '{"at":"2026-03-22T01:02:03Z"}'
+}
+"#,
+        ),
+        (
+            "call_pre_dt.nu",
+            r#"#!/usr/bin/env nus
+let r = (./pre_dt.nu)
+($r.at | describe)
+"#,
+        ),
+        (
+            "static_pre_dt_ok.nu",
+            "#!/usr/bin/env nus\n#USAGE output (\"record<at: datetime>\")\"json\" framing=\"json\" default=#true\n'{\"at\":\"2026-03-22T01:02:03Z\"}'\n",
+        ),
+        (
+            "static_pre_dt_jsonl_ok.nu",
+            "#!/usr/bin/env nus\n#USAGE output (\"table<at: datetime>\")\"jsonl\" framing=\"jsonl\" default=#true\n\"{\\\"at\\\":\\\"2026-03-22T01:02:03Z\\\"}\n{\\\"at\\\":\\\"2026-03-23T01:02:03Z\\\"}\"\n",
+        ),
+        (
+            "static_pre_dt_bad.nu",
+            "#!/usr/bin/env nus\n#USAGE output (\"record<at: datetime>\")\"json\" framing=\"json\" default=#true\n'{\"at\":\"not-a-date\"}'\n",
+        ),
+    ]);
+    let Some(dates_direct) = nus(&dir, "dates_nuon.nu", &[], None) else {
+        std::fs::remove_dir_all(dir).unwrap();
+        return;
+    };
+    // 1. `output ("list<datetime>")"nuon"` works across direct, nested, and generated paths.
+    assert!(dates_direct.status.success(), "{dates_direct:?}");
+    let decoded_dates = nuon::from_nuon(&stdout(&dates_direct), None).unwrap();
+    assert_eq!(decoded_dates.as_list().unwrap().len(), 1);
+    let dates_nested = nus(&dir, "call_dates.nu", &[], None).unwrap();
+    assert!(dates_nested.status.success(), "{dates_nested:?}");
+    assert_eq!(stdout(&dates_nested), "[1, datetime]");
+    let dates_mod = dir.join("dates_mod.nu");
+    std::fs::write(
+        &dates_mod,
+        nusage::generate(&dir.join("dates_nuon.nu"), Some(&dates_mod)).unwrap(),
+    )
+    .unwrap();
+    let dates_gen = Command::new("nu")
+        .args([
+            "-n",
+            "-c",
+            &format!(
+                "use {}; (dates_mod).0 | describe",
+                nusage_nu::word(&dates_mod.to_string_lossy())
+            ),
+        ])
+        .output()
+        .unwrap();
+    assert!(dates_gen.status.success(), "{dates_gen:?}");
+    assert_eq!(stdout(&dates_gen), "datetime");
+
+    // 2. Bare `output "json"` returning `null` serializes `"null"` rather than zero bytes.
+    let null_json = nus(&dir, "bare_null_json.nu", &[], None).unwrap();
+    assert!(null_json.status.success(), "{null_json:?}");
+    assert_eq!(stdout(&null_json), "null");
+
+    // 3. `nusage-args` selector is enforced across direct, nested, generated, and `nus plan --strict`.
+    let nusage_exe = env!("CARGO_BIN_EXE_nus");
+    let na_ok = nus(&dir, "call_nusage_args.nu", &["--machine"], None).unwrap();
+    assert!(na_ok.status.success(), "{na_ok:?}");
+    assert_eq!(stdout(&na_ok), "7");
+    let na_bad = nus(&dir, "call_nusage_args.nu", &["--machine", "--bad"], None).unwrap();
+    assert!(!na_bad.status.success(), "{na_bad:?}");
+    let na_human = nus(&dir, "call_nusage_args.nu", &[], None).unwrap();
+    assert!(na_human.status.success(), "{na_human:?}");
+    assert_eq!(stdout(&na_human), "human display");
+
+    let na_mod = dir.join("na_mod.nu");
+    std::fs::write(
+        &na_mod,
+        nusage::generate(&dir.join("nusage_args_out.nu"), Some(&na_mod)).unwrap(),
+    )
+    .unwrap();
+    let na_gen_bad = Command::new("nu")
+        .args([
+            "-n",
+            "-c",
+            &format!(
+                "use {}; na_mod --machine --bad",
+                nusage_nu::word(&na_mod.to_string_lossy())
+            ),
+        ])
+        .output()
+        .unwrap();
+    assert!(!na_gen_bad.status.success(), "{na_gen_bad:?}");
+
+    let na_plan_bad = Command::new(nusage_exe)
+        .args([
+            "plan",
+            "--strict",
+            "--args-json",
+            r#"{"flags":{"machine":true,"bad":true}}"#,
+        ])
+        .arg(dir.join("nusage_args_out.nu"))
+        .output()
+        .unwrap();
+    assert!(!na_plan_bad.status.success(), "{na_plan_bad:?}");
+    let na_rep: serde_json::Value = serde_json::from_slice(&na_plan_bad.stdout).unwrap();
+    assert!(
+        na_rep["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "output_type_mismatch"),
+        "{na_rep}"
+    );
+
+    // 4. Pre-encoded typed JSON restores native conversions at runtime (process + in-process) and statically (JSON + JSONL).
+    let pre_proc = nus(&dir, "pre_dt.nu", &[], None).unwrap();
+    assert!(pre_proc.status.success(), "{pre_proc:?}");
+    assert_eq!(stdout(&pre_proc), r#"{"at":"2026-03-22T01:02:03Z"}"#);
+    let pre_nested = nus(&dir, "call_pre_dt.nu", &[], None).unwrap();
+    assert!(pre_nested.status.success(), "{pre_nested:?}");
+    assert_eq!(stdout(&pre_nested), "datetime");
+
+    for ok_script in ["static_pre_dt_ok.nu", "static_pre_dt_jsonl_ok.nu"] {
+        let chk = Command::new(nusage_exe)
+            .args(["check"])
+            .arg(dir.join(ok_script))
+            .output()
+            .unwrap();
+        assert!(
+            chk.status.success(),
+            "{ok_script}: {}",
+            String::from_utf8_lossy(&chk.stderr)
+        );
+    }
+    let bad_chk = Command::new(nusage_exe)
+        .args(["check"])
+        .arg(dir.join("static_pre_dt_bad.nu"))
+        .output()
+        .unwrap();
+    assert!(!bad_chk.status.success(), "{bad_chk:?}");
+    assert!(
+        String::from_utf8_lossy(&bad_chk.stderr).contains("output_type_mismatch"),
+        "{bad_chk:?}"
+    );
 
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -166,6 +166,8 @@ pub struct EffectCatalog {
     entries: BTreeMap<CommandPath, EffectSpec>,
     requirements: CommandRequirements,
     errors: CommandErrors,
+    /// Command paths whose declared error set has been authoritatively resolved (for example from an editor buffer shadow), even when empty.
+    authoritative_errors: std::collections::BTreeSet<CommandPath>,
 }
 
 impl EffectCatalog {
@@ -251,10 +253,37 @@ impl EffectCatalog {
         self.errors.entry(path).or_default().extend(specs);
     }
 
+    /// Authoritatively set declared error tags for a command path, replacing any prior entry and preventing stale on-disk fallbacks even when `tags` is empty.
+    pub fn set_errors(&mut self, words: &[&str], tags: &[&str]) {
+        let path = CommandPath(words.iter().map(|s| (*s).to_string()).collect());
+        let specs: Vec<ErrorSpec> = tags
+            .iter()
+            .map(|tag| ErrorSpec {
+                tag: (*tag).to_string(),
+                help: None,
+                matcher: None,
+                ty: None,
+                framing: None,
+                media_type: None,
+                schema: None,
+                decode: None,
+                hide: false,
+                line: 0,
+            })
+            .collect();
+        self.authoritative_errors.insert(path.clone());
+        self.errors.insert(path, specs);
+    }
+
     /// Resolve effective declared `nusage-error` tags for `(bin, args)` using ancestor inheritance (up to 4 leading non-flag subcommand words).
     pub fn resolve_errors(&self, bin: &str, args: &[String]) -> Vec<String> {
-        if self.errors.is_empty() {
-            return Vec::new();
+        self.lookup_errors(bin, args).unwrap_or_default()
+    }
+
+    /// Resolve declared `nusage-error` tags for `(bin, args)`, returning `Some(tags)` (possibly empty) whenever the command path is present in the catalog or marked authoritative via [`Self::set_errors`], and `None` when unknown.
+    pub fn lookup_errors(&self, bin: &str, args: &[String]) -> Option<Vec<String>> {
+        if self.errors.is_empty() && self.authoritative_errors.is_empty() {
+            return None;
         }
         let subwords: Vec<String> = args
             .iter()
@@ -266,10 +295,21 @@ impl EffectCatalog {
         full.push(bin.to_string());
         full.extend(subwords);
         let path = CommandPath(full);
-        match effective_errors(&self.errors, &path, Path::new("<catalog>")) {
-            Ok(resolved) => resolved.into_iter().map(|e| e.tag).collect(),
-            Err(_) => Vec::new(),
+        let resolved: Vec<String> =
+            match effective_errors(&self.errors, &path, Path::new("<catalog>")) {
+                Ok(specs) => specs.into_iter().map(|e| e.tag).collect(),
+                Err(_) => Vec::new(),
+            };
+        if !resolved.is_empty() {
+            return Some(resolved);
         }
+        for depth in (1..=path.words().len()).rev() {
+            let prefix = CommandPath(path.words()[..depth].to_vec());
+            if self.authoritative_errors.contains(&prefix) {
+                return Some(Vec::new());
+            }
+        }
+        None
     }
 
     /// Insert declared capability requirements for a command path directly (useful in tests).

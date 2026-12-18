@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use nu_protocol::ast::{Block, Expr, Expression, ListItem, RecordItem};
+use nu_protocol::ast::{Block, Expr, Expression, ListItem, MatchPattern, Pattern, RecordItem};
 use nu_protocol::{Record, Span, Type, Unit, Value, VarId};
 
 use super::analyze::static_literal_string;
@@ -121,7 +121,7 @@ impl Collector<'_> {
         skip_preamble: bool,
         skip_line_one: bool,
         is_tail: bool,
-    ) {
+    ) -> bool {
         let preamble_end = self.prog.base_offset + self.prog.preamble_len;
         let pipelines: Vec<_> = block
             .pipelines
@@ -150,34 +150,38 @@ impl Collector<'_> {
                     result_literal: None,
                 });
             }
-            return;
+            return false;
         }
 
         for (idx, pipeline) in pipelines.iter().enumerate() {
             let stmt_is_tail = is_tail && idx + 1 == pipelines.len();
-            self.walk_pipeline(pipeline, stmt_is_tail);
+            if self.walk_pipeline(pipeline, stmt_is_tail) {
+                return true;
+            }
         }
+        false
     }
 
-    fn walk_pipeline(&mut self, pipeline: &nu_protocol::ast::Pipeline, is_tail: bool) {
+    fn walk_pipeline(&mut self, pipeline: &nu_protocol::ast::Pipeline, is_tail: bool) -> bool {
         if pipeline.elements.is_empty() {
-            return;
+            return false;
         }
         if pipeline.elements.len() == 1 {
-            self.walk_expr(&pipeline.elements[0].expr, is_tail);
-            return;
+            return self.walk_expr(&pipeline.elements[0].expr, is_tail);
         }
         // Multi-stage pipeline: scan earlier stages for `return`, then evaluate tail stage type.
         for elem in &pipeline.elements[..pipeline.elements.len() - 1] {
-            self.walk_expr(&elem.expr, false);
+            if self.walk_expr(&elem.expr, false) {
+                return true;
+            }
         }
         let last = &pipeline.elements[pipeline.elements.len() - 1].expr;
         self.scan_returns_in_expr(last);
-        if !is_tail {
-            return;
-        }
         if self.is_diverging(last) {
-            return;
+            return true;
+        }
+        if !is_tail {
+            return false;
         }
         let ty = self.expr_type(last);
         self.exits.push(ExitReturn {
@@ -186,9 +190,10 @@ impl Collector<'_> {
             literal: None,
             result_literal: None,
         });
+        false
     }
 
-    fn walk_expr(&mut self, expr: &Expression, is_tail: bool) {
+    fn walk_expr(&mut self, expr: &Expression, is_tail: bool) -> bool {
         match &expr.expr {
             Expr::Call(call) => {
                 let name = self
@@ -208,7 +213,7 @@ impl Collector<'_> {
                                 result_literal: None,
                             });
                         }
-                        return;
+                        return false;
                     }
                     "let" | "const" => {
                         let lhs = call.positional_iter().next().and_then(extract_var_decl);
@@ -228,7 +233,7 @@ impl Collector<'_> {
                                 result_literal: None,
                             });
                         }
-                        return;
+                        return false;
                     }
                     "mut" => {
                         if let Some(vid) = call.positional_iter().next().and_then(extract_var_decl)
@@ -246,7 +251,7 @@ impl Collector<'_> {
                                 result_literal: None,
                             });
                         }
-                        return;
+                        return false;
                     }
                     "return" => {
                         if let Some(arg) = call.positional_iter().next() {
@@ -259,11 +264,11 @@ impl Collector<'_> {
                                 result_literal: None,
                             });
                         }
-                        return;
+                        return true;
                     }
                     "error make" | "exit" => {
                         // Diverging statement: never produces a normal return value.
-                        return;
+                        return true;
                     }
                     "if" => {
                         let pos: Vec<&Expression> = call.positional_iter().collect();
@@ -271,23 +276,26 @@ impl Collector<'_> {
                             self.scan_returns_in_expr(cond);
                         }
                         let saved = self.consts.clone();
-                        if let Some(then_expr) = pos.get(1) {
-                            self.walk_branch_expr(then_expr, is_tail);
-                        }
+                        let then_term = pos
+                            .get(1)
+                            .is_some_and(|then_expr| self.walk_branch_expr(then_expr, is_tail));
                         self.consts = saved.clone();
-                        if let Some(else_expr) = pos.get(2) {
-                            self.walk_branch_expr(else_expr, is_tail);
-                        } else if is_tail {
-                            // `if cond { ... }` with no `else` yields `nothing` when condition is false.
-                            self.exits.push(ExitReturn {
-                                line: self.prog.line_of(expr.span),
-                                ty: Type::Nothing,
-                                literal: Some(Value::nothing(Span::unknown())),
-                                result_literal: None,
-                            });
-                        }
+                        let else_term = if let Some(else_expr) = pos.get(2) {
+                            self.walk_branch_expr(else_expr, is_tail)
+                        } else {
+                            if is_tail {
+                                // `if cond { ... }` with no `else` yields `nothing` when condition is false.
+                                self.exits.push(ExitReturn {
+                                    line: self.prog.line_of(expr.span),
+                                    ty: Type::Nothing,
+                                    literal: Some(Value::nothing(Span::unknown())),
+                                    result_literal: None,
+                                });
+                            }
+                            false
+                        };
                         self.consts = saved;
-                        return;
+                        return then_term && else_term;
                     }
                     "match" => {
                         let pos: Vec<&Expression> = call.positional_iter().collect();
@@ -295,32 +303,47 @@ impl Collector<'_> {
                             self.scan_returns_in_expr(scrut);
                         }
                         let saved = self.consts.clone();
+                        let mut terminates = false;
                         if let Some(arms_expr) = pos.get(1)
                             && let Expr::MatchBlock(arms) = &arms_expr.expr
                         {
+                            let has_catchall =
+                                arms.iter().any(|(pat, _)| is_unconditional_catchall(pat));
+                            let mut all_term = !arms.is_empty();
                             for (_, body) in arms {
                                 self.consts = saved.clone();
-                                self.walk_branch_expr(body, is_tail);
+                                all_term &= self.walk_branch_expr(body, is_tail);
                             }
+                            terminates = has_catchall && all_term;
                         }
                         self.consts = saved;
-                        return;
+                        return terminates;
                     }
                     "try" => {
                         let pos: Vec<&Expression> = call.positional_iter().collect();
                         let saved = self.consts.clone();
-                        if let Some(try_expr) = pos.first() {
-                            self.walk_branch_expr(try_expr, is_tail);
-                        }
+                        let try_term = pos
+                            .first()
+                            .is_some_and(|try_expr| self.walk_branch_expr(try_expr, is_tail));
                         self.consts = saved.clone();
-                        if let Some(catch_expr) = pos.get(1) {
-                            self.walk_branch_expr(catch_expr, is_tail);
-                        }
+                        let catch_term = if let Some(catch_expr) = pos.get(1) {
+                            self.walk_branch_expr(catch_expr, is_tail)
+                        } else {
+                            false
+                        };
                         self.consts = saved;
-                        return;
+                        return try_term && catch_term;
                     }
                     "do" => {
-                        if let Some(first) = call.positional_iter().next()
+                        // A `return` inside `do { ... }` exits only the closure, not the enclosing script.
+                        // Collect the closure's exits only when `do` itself is in tail position.
+                        let mut pos = call.positional_iter();
+                        let first = pos.next();
+                        for extra in pos {
+                            self.scan_returns_in_expr(extra);
+                        }
+                        if is_tail
+                            && let Some(first) = first
                             && let Expr::Closure(bid) = &first.expr
                         {
                             let blk = self.prog.working_set.get_block(*bid).clone();
@@ -328,10 +351,13 @@ impl Collector<'_> {
                                 && blk.signature.optional_positional.is_empty()
                             {
                                 let saved = self.consts.clone();
-                                self.walk_block(&blk, false, false, is_tail);
+                                self.walk_block(&blk, false, false, true);
                                 self.consts = saved;
-                                return;
+                                return false;
                             }
+                        }
+                        if !is_tail {
+                            return false;
                         }
                     }
                     "for" | "while" | "loop" => {
@@ -348,7 +374,7 @@ impl Collector<'_> {
                                 result_literal: None,
                             });
                         }
-                        return;
+                        return false;
                     }
                     _ => {}
                 }
@@ -360,16 +386,17 @@ impl Collector<'_> {
                 if is_tail {
                     self.record_value_exit(expr);
                 }
+                false
             }
+            Expr::Keyword(kw) => self.walk_expr(&kw.expr, is_tail),
             Expr::Subexpression(bid) | Expr::Block(bid) | Expr::RowCondition(bid) => {
                 let blk = self.prog.working_set.get_block(*bid).clone();
                 let saved = self.consts.clone();
-                self.walk_block(&blk, false, false, is_tail);
+                let term = self.walk_block(&blk, false, false, is_tail);
                 self.consts = saved;
+                term
             }
-            Expr::FullCellPath(fcp) if fcp.tail.is_empty() => {
-                self.walk_expr(&fcp.head, is_tail);
-            }
+            Expr::FullCellPath(fcp) if fcp.tail.is_empty() => self.walk_expr(&fcp.head, is_tail),
             Expr::BinaryOp(lhs, op, rhs) => {
                 if let Expr::Operator(nu_protocol::ast::Operator::Assignment(_)) = &op.expr {
                     if let Some(vid) = extract_var_id(lhs) {
@@ -384,32 +411,35 @@ impl Collector<'_> {
                             result_literal: None,
                         });
                     }
-                    return;
+                    return false;
                 }
                 self.scan_returns_in_expr(lhs);
                 self.scan_returns_in_expr(rhs);
                 if is_tail {
                     self.record_value_exit(expr);
                 }
+                false
             }
             _ => {
                 self.scan_returns_in_expr(expr);
                 if is_tail {
                     self.record_value_exit(expr);
                 }
+                false
             }
         }
     }
 
-    fn walk_branch_expr(&mut self, expr: &Expression, is_tail: bool) {
+    fn walk_branch_expr(&mut self, expr: &Expression, is_tail: bool) -> bool {
         match &expr.expr {
+            Expr::Keyword(kw) => self.walk_branch_expr(&kw.expr, is_tail),
             Expr::Block(bid) | Expr::Subexpression(bid) => {
                 let blk = self.prog.working_set.get_block(*bid).clone();
-                self.walk_block(&blk, false, false, is_tail);
+                self.walk_block(&blk, false, false, is_tail)
             }
             Expr::Closure(bid) => {
                 let blk = self.prog.working_set.get_block(*bid).clone();
-                self.walk_block(&blk, false, false, is_tail);
+                self.walk_block(&blk, false, false, is_tail)
             }
             _ => self.walk_expr(expr, is_tail),
         }
@@ -444,6 +474,7 @@ impl Collector<'_> {
                     }
                 }
             }
+            Expr::Keyword(kw) => self.scan_returns_in_expr(&kw.expr),
             Expr::Block(bid) | Expr::Subexpression(bid) | Expr::RowCondition(bid) => {
                 let blk = self.prog.working_set.get_block(*bid).clone();
                 let saved = self.consts.clone();
@@ -727,6 +758,17 @@ impl Collector<'_> {
     }
 }
 
+fn is_unconditional_catchall(pat: &MatchPattern) -> bool {
+    if pat.guard.is_some() {
+        return false;
+    }
+    match &pat.pattern {
+        Pattern::IgnoreValue | Pattern::Variable(_) => true,
+        Pattern::Or(subs) => subs.iter().any(is_unconditional_catchall),
+        _ => false,
+    }
+}
+
 fn extract_var_decl(expr: &Expression) -> Option<VarId> {
     match &expr.expr {
         Expr::VarDecl(vid) => Some(*vid),
@@ -740,5 +782,43 @@ fn extract_var_id(expr: &Expression) -> Option<VarId> {
         Expr::Var(vid) => Some(*vid),
         Expr::FullCellPath(fcp) if fcp.tail.is_empty() => extract_var_id(&fcp.head),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stops_after_unconditional_return_and_ignores_non_tail_do_returns() {
+        let unreachable_src = "def main [] {\n  return 42\n  \"unreachable\"\n}\n";
+        let exits = collect_exit_returns(unreachable_src, unreachable_src, None, None, &[]);
+        assert_eq!(exits.len(), 1, "{exits:?}");
+        assert_eq!(exits[0].ty, Type::Int);
+        assert_eq!(exits[0].literal, Some(Value::int(42, Span::unknown())));
+
+        let branched_term =
+            "def main [c: bool] {\n  if $c { return 1 } else { return 2 }\n  \"unreachable\"\n}\n";
+        let exits = collect_exit_returns(branched_term, branched_term, None, None, &[]);
+        assert_eq!(exits.len(), 2, "{exits:?}");
+        assert!(exits.iter().all(|e| e.ty == Type::Int), "{exits:?}");
+
+        let try_term =
+            "def main [] {\n  try { return 1 } catch { return 2 }\n  \"unreachable\"\n}\n";
+        let exits = collect_exit_returns(try_term, try_term, None, None, &[]);
+        assert_eq!(exits.len(), 2, "{exits:?}");
+        assert!(exits.iter().all(|e| e.ty == Type::Int), "{exits:?}");
+
+        let non_tail_do = "do { return \"ignored\" } | ignore\n42\n";
+        let exits = collect_exit_returns(non_tail_do, non_tail_do, None, None, &[]);
+        assert_eq!(exits.len(), 1, "{exits:?}");
+        assert_eq!(exits[0].ty, Type::Int);
+        assert_eq!(exits[0].literal, Some(Value::int(42, Span::unknown())));
+
+        let tail_do = "do { return 7; \"unreachable\" }\n";
+        let exits = collect_exit_returns(tail_do, tail_do, None, None, &[]);
+        assert_eq!(exits.len(), 1, "{exits:?}");
+        assert_eq!(exits[0].ty, Type::Int);
+        assert_eq!(exits[0].literal, Some(Value::int(7, Span::unknown())));
     }
 }

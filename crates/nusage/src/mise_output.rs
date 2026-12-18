@@ -51,9 +51,10 @@ fn select(words: Vec<String>) -> Result<Option<Value>, String> {
     let Ok(parsed) = call.parser(&Default::default()).parse(&call.argv) else {
         return Ok(None);
     };
+    let effective_outputs = usage::effective_outputs(&call.spec, &parsed.cmds);
     let output = match nusage_model::invocation_output(&call.spec, &parsed)? {
         Some(output) => output,
-        None if !skip_deps => {
+        None if !skip_deps && effective_outputs.is_empty() => {
             let Some(dep_out) = resolve_depends_facade(&task, &context)? else {
                 return Ok(None);
             };
@@ -144,12 +145,19 @@ fn resolve_depends_facade(
             return Ok(None);
         };
         let has_tera = dep_args.iter().any(|a| a.contains("{{"));
-        if !has_tera
-            && let Ok(dep_call) = TaskUsage::new(&dep_task, dep_args)
+        if has_tera {
+            return Ok(None);
+        }
+        if let Ok(dep_call) = TaskUsage::new(&dep_task, dep_args)
             && let Ok(dep_parsed) = dep_call.parser(&Default::default()).parse(&dep_call.argv)
-            && let Some(output) = nusage_model::invocation_output(&dep_call.spec, &dep_parsed)?
         {
-            return Ok(output.args.is_empty().then_some(output));
+            let dep_outputs = usage::effective_outputs(&dep_call.spec, &dep_parsed.cmds);
+            if !dep_outputs.is_empty() {
+                return Ok(
+                    nusage_model::invocation_output(&dep_call.spec, &dep_parsed)?
+                        .filter(|output| output.args.is_empty()),
+                );
+            }
         }
         current = dep_task;
     }
