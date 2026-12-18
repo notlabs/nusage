@@ -14,6 +14,7 @@ mod dependencies;
 pub(crate) mod diagnostics;
 mod draft;
 mod encode;
+mod fields;
 mod occurrences;
 mod results;
 pub(crate) mod wrapper;

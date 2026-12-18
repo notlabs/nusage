@@ -24,6 +24,183 @@ fn words(report: &Value) -> &[Value] {
     &report["argv"].as_array().unwrap()[prefix..]
 }
 
+fn kdl(spec: &str, command: &[&str], fields: Value) -> Value {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("demo.usage.kdl");
+    std::fs::write(&source, format!("name \"demo\"\nbin \"demo\"\n{spec}\n")).unwrap();
+    draft(source, command, fields)
+}
+
+fn issue<'a>(report: &'a Value, code: &str) -> &'a Value {
+    assert_eq!(report["valid"], false, "{report}");
+    assert!(report["argv"].is_null(), "{report}");
+    report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == code)
+        .unwrap_or_else(|| panic!("missing {code} in {report}"))
+}
+
+#[test]
+fn owner_spelling_does_not_change_the_occurrence_or_diagnostic() {
+    let fields = json!([
+        {"path":["args","file"],"value":"a"},
+        {"path":["flags","tag"],"value":"first"},
+        {"owner":[],"path":["flags","tag"],"value":"second"}
+    ]);
+    let report = draft("fixtures/variadic-choices/script.nu", &[], fields.clone());
+    assert_eq!(words(&report), ["--tag=first", "--tag=second", "a"]);
+    assert_eq!(report["occurrences"][1]["occurrence"], 1);
+    assert_eq!(report["draft"]["fields"], fields);
+
+    let bad = kdl(
+        r#"flag "--label <label>"
+cmd "show" {
+    flag "--trace"
+}"#,
+        &["show"],
+        json!([
+            {"path":["flags","label"],"value":"a"},
+            {"owner":[],"path":["flags","label"],"value":"x\u{0}"},
+            {"owner":["show"],"path":["flags","trace"],"value":"false"}
+        ]),
+    );
+    let parent = issue(&bad, "invalid_word");
+    assert_eq!(parent["owner"], json!([]));
+    assert_eq!(parent["occurrence"], 1);
+    assert_eq!(parent["value"], "x\u{0}");
+    assert!(issue(&bad, "invalid_flag")["owner"].is_null());
+
+    // Both levels declare an item. Omitted owner and explicit local owner
+    // must count the same field even when an ancestor also matches its name.
+    let report = kdl(
+        r#"arg "[item]"
+cmd "show" {
+    arg "<item>..."
+}"#,
+        &["show"],
+        json!([
+            {"path":["args","item"],"value":"first"},
+            {"owner":["show"],"path":["args","item"],"value":"second"}
+        ]),
+    );
+    assert_eq!(words(&report), ["show", "first", "second"]);
+    assert_eq!(report["occurrences"][1]["occurrence"], 1);
+}
+
+#[test]
+fn only_the_last_explicit_clause_row_can_use_a_double_dash() {
+    let mut fields = json!([
+        {"path":["clauses","groups",0,"args","item"],"value":"-x"},
+        {"path":["clauses","groups",1,"flags","label"],"value":"ok"},
+        {"path":["clauses","groups",1,"args","item"],"value":"-x"}
+    ]);
+    let report = draft(DEMO, &["label"], fields.clone());
+    assert_eq!(
+        words(&report),
+        ["label", "-x", ":::", "--label=ok", "--", "-x"]
+    );
+    for literal in ["--", ":::"] {
+        fields[0]["value"] = json!(literal);
+        let report = draft(DEMO, &["label"], fields.clone());
+        let error = issue(&report, "unrepresentable");
+        assert_eq!(error["path"], fields[0]["path"]);
+        assert_eq!(error["value"], literal);
+    }
+    for collision in ["--label", "--no-color", "--help"] {
+        fields[0]["value"] = json!(collision);
+        let report = draft(DEMO, &["label"], fields.clone());
+        assert_eq!(report["valid"], false, "{report}");
+        assert!(
+            report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "unrepresentable"
+                    && d["path"] == fields[0]["path"]
+                    && d["value"] == collision
+                    && d["tokens"] == json!([2])),
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn parent_positionals_need_a_sigil_to_keep_subcommand_selection_open() {
+    let spec = r#"arg "[root]"
+cmd "show" {
+    arg "<item>"
+}"#;
+    let fields = json!([
+        {"owner":[],"path":["args","root"],"value":"-x"},
+        {"path":["args","item"],"value":"y"}
+    ]);
+    let report = kdl(spec, &["show"], fields.clone());
+    let bad = issue(&report, "unrepresentable");
+    assert_eq!(bad["path"], fields[0]["path"]);
+    assert_eq!(bad["owner"], json!([]));
+    let gap = kdl(
+        &format!("arg \"[earlier]\"\n{spec}"),
+        &["show"],
+        fields.clone(),
+    );
+    let missing = issue(&gap, "positional_gap");
+    assert_eq!(missing["owner"], json!([]));
+    assert_eq!(missing["path"], json!(["args", "earlier"]));
+    let sigil = spec.replace("\"[root]\"", "\"[root]\" sigil=\"@\"");
+    assert_eq!(words(&kdl(&sigil, &["show"], fields)), ["@-x", "show", "y"]);
+}
+
+#[test]
+fn variadic_parent_flags_stop_after_the_subcommand_when_usage_can_select_it() {
+    let spec = r#"flag "--ids <id>..."
+cmd "show" {
+    arg "<item>"
+}"#;
+    let fields = json!([
+        {"owner":[],"path":["flags","ids"],"value":"a"},
+        {"path":["args","item"],"value":"x"}
+    ]);
+    let report = kdl(spec, &["show"], fields.clone());
+    let bad = issue(&report, "unrepresentable");
+    assert_eq!(bad["path"], fields[0]["path"]);
+    assert_eq!(bad["owner"], json!([]));
+    let precedence = format!("subcommand_precedence_over_arg #true\n{spec}");
+    let report = kdl(&precedence, &["show"], fields);
+    assert_eq!(words(&report), ["--ids=a", "show", "--", "x"]);
+    assert_eq!(report["occurrences"][0]["owner"], json!([]));
+}
+
+#[test]
+fn one_field_cannot_silently_split_into_several_values() {
+    let spec = r#"arg "<id>..." delimiter=","
+flag "--tags" { arg "<tag>..." delimiter="," }"#;
+    let report = kdl(
+        spec,
+        &[],
+        json!([
+            {"path":["flags","tags"],"value":"a,b"},
+            {"path":["args","id"],"value":"x,y"}
+        ]),
+    );
+    let bad = issue(&report, "delimiter");
+    assert_eq!(bad["path"], json!(["flags", "tags"]));
+    assert_eq!(bad["value"], "a,b");
+    assert!(
+        report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "delimiter"
+                && d["path"] == json!(["args", "id"])
+                && d["value"] == "x,y")
+    );
+    let escape = format!("dont_delimit_trailing_values #true\n{spec}");
+    let report = kdl(&escape, &[], json!([{"path":["args","id"],"value":"x,y"}]));
+    assert_eq!(words(&report), ["--", "x,y"]);
+}
+
 #[test]
 fn omitted_optional_positional_before_separator_does_not_merge_equal_items() {
     let report = draft(
@@ -151,9 +328,8 @@ fn repetitions_are_occurrences_and_omissions_do_not_inject_defaults() {
 
 #[test]
 fn incomplete_drafts_keep_independent_usage_and_type_diagnostics() {
-    let dir = std::env::temp_dir().join(format!("nus-draft-incomplete-{}", std::process::id()));
-    std::fs::create_dir(&dir).unwrap();
-    let source = dir.join("incomplete.nu");
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("incomplete.nu");
     std::fs::write(
         &source,
         r#"#!/usr/bin/env nus
@@ -210,14 +386,12 @@ $usage
     ] {
         assert!(issues.iter().any(|d| d["path"] == path), "{report}");
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn explicit_switches_defaults_and_unrepresentable_edits_are_distinct() {
-    let dir = std::env::temp_dir().join(format!("nus-draft-{}", std::process::id()));
-    std::fs::create_dir(&dir).unwrap();
-    let source = dir.join("switches.nu");
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("switches.nu");
     std::fs::write(
         &source,
         r#"#!/usr/bin/env nus
@@ -275,5 +449,4 @@ error make {msg: "never called"}
             .iter()
             .any(|e| e["code"] == "repeated_scalar" && e["occurrence"] == 1)
     );
-    std::fs::remove_dir_all(dir).unwrap();
 }

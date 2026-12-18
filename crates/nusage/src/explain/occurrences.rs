@@ -12,6 +12,31 @@ pub(crate) struct Occurrence {
     pub owner: Option<Vec<String>>,
 }
 
+/// Evidence omits the owner for a field on the selected command.
+pub(super) fn same_field(left: &Value, right: &Value) -> bool {
+    left["owner"] == right["owner"] && left["path"] == right["path"]
+}
+
+/// Count the same canonical field for a draft and for Usage's token trace.
+#[derive(Default)]
+pub(super) struct Evidence {
+    counts: std::collections::HashMap<(Option<Vec<String>>, Vec<Value>), usize>,
+    pub fields: Vec<Value>,
+}
+
+impl Evidence {
+    pub fn push(&mut self, field: Occurrence, token: Option<usize>) -> usize {
+        let mut item = json!(field);
+        let count = self.counts.entry((field.owner, field.path)).or_default();
+        let index = *count;
+        *count += 1;
+        item["occurrence"] = json!(index);
+        item["tokens"] = json!(token.as_slice());
+        self.fields.push(item);
+        index
+    }
+}
+
 /// Retain raw argv for bare optional flags, restarts and opaque tails.
 pub(super) fn editable(tokens: &[TokenBinding], parsed: Option<&ParseOutput>) -> bool {
     let Some(parsed) = parsed else { return false };
@@ -75,8 +100,7 @@ pub(super) fn path(section: &str, name: &str, clause: Option<(&str, usize)>) -> 
 /// Clause separators are parser events, including implicit boundaries.
 /// A bundled count has one role per occurrence, even on a single token.
 pub(super) fn collect(tokens: &[TokenBinding], parsed: Option<&ParseOutput>) -> Vec<Value> {
-    let mut fields = Vec::new();
-    let mut counts = std::collections::HashMap::new();
+    let mut evidence = Evidence::default();
     let mut row = 0;
     let mut depth = 0;
     for token in tokens {
@@ -139,21 +163,17 @@ pub(super) fn collect(tokens: &[TokenBinding], parsed: Option<&ParseOutput>) -> 
                         .collect::<Vec<_>>()
                 })
             });
-            let occurrence = counts
-                .entry((owner.clone(), path.clone()))
-                .or_insert(0usize);
             for value in values {
-                let mut field = json!(Occurrence {
-                    path: path.clone(),
-                    value,
-                    owner: owner.clone()
-                });
-                field["occurrence"] = json!(*occurrence);
-                field["tokens"] = json!([token.index]);
-                fields.push(field);
-                *occurrence += 1;
+                evidence.push(
+                    Occurrence {
+                        path: path.clone(),
+                        value,
+                        owner: owner.clone(),
+                    },
+                    Some(token.index),
+                );
             }
         }
     }
-    fields
+    evidence.fields
 }

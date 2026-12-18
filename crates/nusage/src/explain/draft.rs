@@ -1,10 +1,9 @@
 //! A draft stores explicit text occurrences. Usage binds the emitted arguments.
-use super::{Occurrence, diagnostics, encode};
+use super::{Occurrence, diagnostics, encode, occurrences::same_field};
 use crate::{Diagnostic, MiseContext};
 use nusage_model::CommandTree;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::path::Path;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -141,28 +140,12 @@ impl Draft {
             .map_err(|why| why.to_string())
     }
 
-    fn evidence(&self) -> Vec<Value> {
-        let mut counts = HashMap::new();
-        self.fields
-            .iter()
-            .map(|field| {
-                let index = counts.entry((&field.owner, &field.path)).or_insert(0usize);
-                let mut item = json!(field);
-                item["tokens"] = json!([]);
-                item["occurrence"] = json!(*index);
-                *index += 1;
-                item
-            })
-            .collect()
-    }
-
     pub(crate) fn preview(
         &self,
         tree: &CommandTree,
         prefix: &[String],
         explain: impl FnOnce(&[String]) -> Result<Value, Diagnostic>,
     ) -> Result<Value, Diagnostic> {
-        let fields = self.evidence();
         let command = if self.command.is_empty() {
             prefix
         } else {
@@ -220,23 +203,17 @@ impl Draft {
                 "The input contract changed. Inspect the new declaration before rebinding these fields.",
             )]);
         }
+        let (fields, encoded) = encode::encode(tree, cmd, &self.fields);
         let mut typed = diagnostics::types(cmd, &fields);
-        let words = match encode::encode(cmd, &self.fields) {
+        let words = match encoded {
             Ok(words) => words,
             Err(mut issues) => {
-                for item in &mut issues {
-                    if let Some(field) = fields.iter().find(|f| {
-                        f["path"] == item["path"] && f["occurrence"] == item["occurrence"]
-                    }) {
-                        diagnostics::locate(item, field);
-                    }
-                }
                 issues.append(&mut typed);
                 issues.extend(diagnostics::repetitions(cmd, &fields));
                 return fail(issues);
             }
         };
-        let Some(args) = words.strip_prefix(prefix) else {
+        let Some(args) = words.argv.strip_prefix(prefix) else {
             return fail(vec![diagnostics::issue(
                 "wrong_prefix",
                 "error",
@@ -245,11 +222,11 @@ impl Draft {
         };
         let mut report = explain(args)?;
         report["draft"] = draft;
-        let mut extra = vec![];
+        let mut extra = words.collisions(&report, &fields);
         let found = report["occurrences"].as_array().unwrap().as_slice();
         // Compare by field and occurrence, not by overall order. The encoder
         // puts named arguments before positionals and keeps each row intact.
-        if report["valid"] != false && report["fallbacks_applied"] == true {
+        if extra.is_empty() && report["valid"] != false && report["fallbacks_applied"] == true {
             if report["command"] != json!(command) {
                 extra.push(diagnostics::issue(
                     "command_changed",
@@ -259,12 +236,9 @@ impl Draft {
             }
             for field in &fields {
                 if !found.iter().any(|f| {
-                    f["path"] == field["path"]
+                    same_field(f, field)
                         && f["occurrence"] == field["occurrence"]
                         && f["value"] == field["value"]
-                        && (field["owner"].is_null()
-                            || f["owner"] == field["owner"]
-                            || (f["owner"].is_null() && field["owner"] == json!(command)))
                 }) {
                     let mut issue = diagnostics::issue(
                         "field_changed",
@@ -290,7 +264,7 @@ impl Draft {
                     .unwrap()
                     .iter()
                     .any(|seen| {
-                        seen["path"] == d["path"]
+                        same_field(seen, &d)
                             && seen["occurrence"] == d["occurrence"]
                             && seen["code"] == d["code"]
                     })
