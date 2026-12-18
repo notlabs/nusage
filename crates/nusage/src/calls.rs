@@ -478,11 +478,25 @@ impl<'a> Writer<'a> {
                 value: Expr::Var(Ident::new("__nus_mise")?),
             });
         }
-        body.extend(invocation(
+        let runner = match self.paths {
+            Paths::Absolute => crate::script_contract::SchemaRunner::runtime(),
+            Paths::From(_) => crate::script_contract::SchemaRunner::Portable,
+        };
+        let (input_preamble, input_var) = crate::script_contract::input_stmts(command, &runner)?;
+        body.extend(input_preamble);
+        let (call_preamble, run_expr) = invocation_parts(
             self.path(&script),
             command.execution.handler(),
             bindings.main_takes_arg,
-            "in",
+            input_var,
+        )?;
+        body.extend(call_preamble);
+        body.extend(crate::script_contract::output_stmts(
+            command,
+            run_expr,
+            crate::script_contract::BoundaryMode::InProcess,
+            None,
+            &runner,
         )?);
         Ok(body)
     }
@@ -506,17 +520,17 @@ impl<'a> Writer<'a> {
     }
 }
 
-/// Keep generated calls and the interpreter on the same Nu calling convention.
-pub(crate) fn invocation(
+/// Keep generated calls and the interpreter on the same Nu calling convention: returns any `use` preamble statements and the single pipeline expression that runs the script once.
+pub(crate) fn invocation_parts(
     path: String,
     handler: Option<&str>,
     main_takes_arg: bool,
     input: &str,
-) -> Result<Vec<Stmt>, SyntaxError> {
-    let mut body = Vec::new();
+) -> Result<(Vec<Stmt>, Expr), SyntaxError> {
+    let mut preamble = Vec::new();
     let (name, mut args) = match handler {
         Some(name) if name != "main" => {
-            body.push(Stmt::Use {
+            preamble.push(Stmt::Use {
                 path,
                 member: Some(CommandName::new(name)?),
             });
@@ -527,14 +541,14 @@ pub(crate) fn invocation(
     if handler.is_some() || main_takes_arg {
         args.push(Expr::Var(Ident::new("usage")?));
     }
-    body.push(Stmt::Pipeline(vec![
+    let expr = Expr::Pipeline(vec![
         Expr::Var(Ident::new(input)?),
         Expr::Call {
             name: CommandName::new(name)?,
             args,
         },
-    ]));
-    Ok(body)
+    ]);
+    Ok((preamble, expr))
 }
 
 /// The script a command runs.
@@ -670,7 +684,14 @@ mod tests {
             "{def}"
         );
         assert!(
-            def.ends_with(&format!("$in | run {:?} }}", path.to_string_lossy())),
+            def.contains(&format!(
+                "let __nusage_raw = ($in | run {:?})",
+                path.to_string_lossy()
+            )),
+            "{def}"
+        );
+        assert!(
+            def.contains("let __nusage_typed: record<greeting: string, times: int, at: datetime>"),
             "{def}"
         );
     }

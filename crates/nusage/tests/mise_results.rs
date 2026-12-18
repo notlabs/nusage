@@ -1,7 +1,8 @@
 //! Exercise the real Mise dependency graph through the script prelude.
 
+use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const PROJECT: &str = r##"
@@ -245,4 +246,174 @@ fn mise_owns_execution_and_only_declared_results_are_decoded() {
         );
     }
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn mise_depends_facade_with_bare_nuon_output_decodes_once() {
+    if Command::new("mise").arg("--version").output().is_err()
+        || Command::new("nu").arg("--version").output().is_err()
+    {
+        assert!(
+            std::env::var("CI").as_deref() != Ok("true"),
+            "CI requires both mise and nu on PATH"
+        );
+        return;
+    }
+    let root = env::temp_dir().join(format!(
+        "nusage-mise-facade-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let dir = root.join("proj");
+    let duckdb = dir.join("lpg/duckdb");
+    fs::create_dir_all(&duckdb).unwrap();
+    let counter = dir.join("runs.txt");
+
+    fs::write(
+        dir.join("mise.toml"),
+        r#"monorepo_root = true
+[monorepo]
+config_roots = ["lpg/duckdb"]
+
+[tasks."lpg:query"]
+depends = ["//lpg/duckdb:query"]
+
+[tasks."lpg:query_declared"]
+depends = ["//lpg/duckdb:query"]
+usage = 'output ("list<record<id: int, label: string>>")"nuon" default=#true'
+"#,
+    )
+    .unwrap();
+    fs::write(
+        duckdb.join("mise.toml"),
+        "[tasks.query]\nfile = \"query.nu\"\n",
+    )
+    .unwrap();
+    let query_script = duckdb.join("query.nu");
+    fs::write(
+        &query_script,
+        format!(
+            "#!/usr/bin/env nus\n#USAGE output (\"list<record<id: int, label: string>>\")\"nuon\" default=#true\n\"x\" | save --append {}\n[{{id: 1, label: \"alpha\"}} {{id: 2, label: \"beta\"}}]\n",
+            nusage_nu::word(&counter.to_string_lossy())
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = fs::metadata(&query_script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&query_script, perms).unwrap();
+
+    let nu_exe = Command::new("nu")
+        .args(["-n", "-c", "$nu.current-exe"])
+        .output()
+        .unwrap();
+    assert!(nu_exe.status.success(), "{nu_exe:?}");
+    let nu_dir = PathBuf::from(String::from_utf8(nu_exe.stdout).unwrap().trim())
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let mut paths = vec![
+        PathBuf::from(env!("CARGO_BIN_EXE_nus"))
+            .parent()
+            .unwrap()
+            .to_path_buf(),
+        nu_dir,
+    ];
+    if let Some(existing) = env::var_os("PATH") {
+        paths.extend(
+            env::split_paths(&existing).filter(|p| !p.ends_with(Path::new("mise").join("shims"))),
+        );
+    }
+    let path_env = env::join_paths(paths).unwrap();
+    let base_cmd = |prog: &str| {
+        let mut cmd = Command::new(prog);
+        cmd.current_dir(&dir)
+            .env("PATH", &path_env)
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("MISE_DATA_DIR", root.join("mise-data"))
+            .env("MISE_CEILING_PATHS", &root)
+            .env("MISE_TRUSTED_CONFIG_PATHS", &dir)
+            .env("MISE_CONFIG_DIR", root.join("cfg"))
+            .env("MISE_GLOBAL_CONFIG_FILE", root.join("global.toml"))
+            .env("MISE_YES", "1")
+            .env_remove("MISE_ENV")
+            .env_remove("MISE_TASK_NAME")
+            .env_remove("NUS_MISE")
+            .env_remove("NUS_MISE_VARS")
+            .env_remove("NUS_MODULES")
+            .env_remove("NUS_TOOLS");
+        for (k, _) in env::vars() {
+            if k.starts_with("__MISE_") {
+                cmd.env_remove(k);
+            }
+        }
+        cmd
+    };
+
+    // 1. Both the pure `depends` facade and the explicit bare-`nuon` facade select `format: "nuon"`.
+    for task_name in [
+        "//:lpg:query",
+        "//:lpg:query_declared",
+        "//lpg/duckdb:query",
+    ] {
+        let sel = base_cmd(env!("CARGO_BIN_EXE_nus"))
+            .args(["mise-output", "--", task_name])
+            .output()
+            .unwrap();
+        assert!(sel.status.success(), "{task_name}: {sel:?}");
+        let info: serde_json::Value = serde_json::from_slice(&sel.stdout).unwrap();
+        assert_eq!(info["format"], "nuon", "{task_name}: {info}");
+        assert_eq!(info["objects"], false, "{task_name}: {info}");
+    }
+
+    // 2. Raw `^mise run -q //:lpg:query` emits decodable NUON on stdout and executes ONCE.
+    let _ = fs::remove_file(&counter);
+    let raw = base_cmd("mise")
+        .args(["run", "-q", "//:lpg:query"])
+        .output()
+        .unwrap();
+    assert!(raw.status.success(), "{raw:?}");
+    let decoded = nuon::from_nuon(String::from_utf8_lossy(&raw.stdout).trim(), None)
+        .expect("facade stdout must be decodable NUON");
+    assert_eq!(decoded.as_list().unwrap().len(), 2);
+    assert_eq!(fs::read_to_string(&counter).unwrap(), "x");
+
+    // 3. `mise-run.nu` overlay wrapper returns native typed table/list and executes ONCE.
+    let module_out = base_cmd(env!("CARGO_BIN_EXE_nus"))
+        .args(["mise-output", "--module"])
+        .output()
+        .unwrap();
+    assert!(module_out.status.success(), "{module_out:?}");
+    let wrapper_file = root.join("mise-run.nu");
+    fs::write(&wrapper_file, &module_out.stdout).unwrap();
+
+    for task_name in ["//:lpg:query", "//:lpg:query_declared"] {
+        let _ = fs::remove_file(&counter);
+        let run = base_cmd("nu")
+            .args([
+                "-n",
+                "-c",
+                &format!(
+                    "use {} *; let rows = (mise run {task_name}); [($rows | length) $rows.0.id $rows.1.label] | to nuon",
+                    nusage_nu::word(&wrapper_file.to_string_lossy())
+                ),
+            ])
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{task_name}: {run:?}");
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "[2, 1, beta]");
+        assert_eq!(
+            fs::read_to_string(&counter).unwrap(),
+            "x",
+            "{task_name} ran twice"
+        );
+    }
+
+    fs::remove_dir_all(root).unwrap();
 }

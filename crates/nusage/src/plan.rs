@@ -813,32 +813,43 @@ pub(crate) fn plan_with_draft(
         selected = Some(crate::interpret::Selected {
             command,
             input: assembled.input(&target),
+            output: None,
             argv_checks: None,
         });
     }
 
     // Analyze the body that owns the selected input contract for both binding paths.
-    if let Some(selection) = &selected {
-        let run = selection.command.execution.script().ok_or_else(|| {
-            Diagnostic::new(
-                script_opt.as_deref().unwrap_or(Path::new("<inline>")),
-                "bound $usage.cmd must select an invocable command; a subcommand is required",
-            )
-        })?;
+    if let Some(selection) = &mut selected {
+        let run = selection
+            .command
+            .execution
+            .script()
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    script_opt.as_deref().unwrap_or(Path::new("<inline>")),
+                    "bound $usage.cmd must select an invocable command; a subcommand is required",
+                )
+            })?
+            .to_path_buf();
         if options.args_json.is_some() {
             let record = crate::binding::from_json(&selection.command, args)
-                .map_err(|why| Diagnostic::new(run, format!("invalid arguments: {why}")))?;
-            args = usage_json(run, &record)?;
+                .map_err(|why| Diagnostic::new(&run, format!("invalid arguments: {why}")))?;
+            args = usage_json(&run, &record)?;
             usage = Some(record);
+        }
+        if selection.output.is_none() {
+            selection.output =
+                crate::script_contract::select_contract_from_args(&selection.command, &args)
+                    .map_err(|why| Diagnostic::new(&run, why))?;
         }
         external_unsupported.extend(
             crate::route::pending(&selection.command, &args, selection.argv_checks.as_deref())
                 .iter()
                 .map(crate::route::Pending::message),
         );
-        if script_opt.as_deref() != Some(run) {
-            source = read_source(run)?;
-            script_opt = Some(run.to_path_buf());
+        if script_opt.as_deref() != Some(run.as_path()) {
+            source = read_source(&run)?;
+            script_opt = Some(run);
         }
     }
 
@@ -902,8 +913,35 @@ pub(crate) fn plan_with_draft(
         || context.workspace_root.is_some()
         || context.cwd.is_some();
 
+    if let Some(ref script) = script_opt
+        && crate::calls::names_nusage(&source)
+    {
+        let scanned =
+            crate::calls::scan(script, &source, &Texts::new(), explicit_spec_ctx.as_ref());
+        for shadow in &scanned.shadows {
+            if !shadow.command.errors.is_empty() {
+                let words: Vec<&str> = shadow.name.split_whitespace().collect();
+                let tags: Vec<&str> = shadow
+                    .command
+                    .errors
+                    .iter()
+                    .map(|e| e.tag.as_str())
+                    .collect();
+                if !words.is_empty() {
+                    catalog.insert_errors(&words, &tags);
+                }
+            }
+        }
+    }
+
     let input_validated = pipeline.is_some();
-    Ok(plan_script(&PlanInput {
+    let contract_check = selected
+        .as_ref()
+        .map(|s| (s.command.clone(), s.output.clone()));
+    let script_for_check = script_opt.clone();
+    let source_for_check = source.clone();
+    let nu_lib_dirs_for_check = nu_lib_dirs.clone();
+    let mut report = plan_script(&PlanInput {
         file: script_opt,
         source,
         invocation: selected.map(|s| nusage_nu::plan::Invocation {
@@ -926,13 +964,41 @@ pub(crate) fn plan_with_draft(
         catalog,
         external_requirements,
         external_unsupported,
-    }))
+    });
+    if let Some((cmd, output_contract)) = contract_check {
+        let output_diags = if let Some(ref folded) = report.known_output {
+            crate::script_contract::check_known_output(&cmd, output_contract.as_ref(), folded, 0)
+        } else {
+            let exits = nusage_nu::plan::collect_exit_returns(
+                &source_for_check,
+                &source_for_check,
+                script_for_check.as_deref(),
+                cmd.execution.handler(),
+                &nu_lib_dirs_for_check,
+            );
+            crate::script_contract::check_static_outputs(&cmd, output_contract.as_ref(), &exits)
+        };
+        for diag in output_diags {
+            let duplicate = report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == diag.code && d.message == diag.message);
+            if !duplicate {
+                report.diagnostics.push(diag);
+            }
+        }
+    }
+    Ok(report)
 }
 
 /// The report retains the original JSON. The handler sees the converted value.
 fn decode_input(input: &nusage_model::StructuredInput, value: &JVal) -> Result<Value, String> {
     let span = nu_protocol::Span::unknown();
-    let Some(shape) = input.shape.as_ref().filter(|s| !s.conversions.is_empty()) else {
+    let Some(shape) = input
+        .shape
+        .as_ref()
+        .filter(|s| !s.conversions.is_empty() || !s.fills.is_empty())
+    else {
         return Ok(nusage_plugin::value::from_json(value.clone(), span));
     };
     let decode = |doc: &JVal| nusage_plugin::value::decode_document(doc.clone(), shape);

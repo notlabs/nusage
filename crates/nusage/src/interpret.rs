@@ -11,7 +11,7 @@ use std::process::Command as Process;
 
 use nu_protocol::{Span, Value};
 use nusage_model::{
-    Command, Encoder, Framing, Param, ParamKind, Structured, StructuredInput, TaskType,
+    Command, Encoder, Framing, OutputContract, Param, ParamKind, StructuredInput, TaskType,
     value_from_text,
 };
 use nusage_spec::{Diagnostic, SpecContext, Texts};
@@ -47,6 +47,8 @@ pub fn parse_with_context(
 pub(crate) struct Selected {
     pub command: Command,
     pub input: Option<nusage_spec::InputSpec>,
+    /// Resolved output contract for the parsed invocation, when declared.
+    pub output: Option<OutputContract>,
     /// Only an offline argv parse can say which occurrences still need a provider.
     pub argv_checks: Option<Vec<crate::route::Pending>>,
 }
@@ -112,9 +114,13 @@ fn route_with(
         .script()
         .ok_or_else(|| Diagnostic::new(script, format!("`{}` needs a subcommand", command.path)))?
         .to_path_buf();
+    let output = command
+        .selected_output_contract(&parsed)
+        .map_err(|message| Diagnostic::new(script, message))?;
     let selected = Selected {
         command: command.clone(),
         input: route.assembled.input(&command.path),
+        output,
         argv_checks: (!run_choices).then(|| crate::route::pending_argv(&parsed)),
     };
     Ok((Parsed::Record(record), run, Some(selected)))
@@ -122,8 +128,11 @@ fn route_with(
 
 /// Run the script with the arguments; the exit code is the script's, or 0 after printing help, or 2 when usage rejects the arguments.
 pub fn interpret(script: &Path, args: &[String]) -> Result<i32, Diagnostic> {
-    let (parsed, run, command) = route_with(script, args, true, None)?;
-    let command = command.map(|selected| selected.command);
+    let (parsed, run, selected) = route_with(script, args, true, None)?;
+    let (command, output_contract) = match selected {
+        Some(sel) => (Some(sel.command), sel.output),
+        None => (None, None),
+    };
     let record = match parsed {
         Parsed::Help(page) => {
             println!("{page}");
@@ -157,7 +166,13 @@ pub fn interpret(script: &Path, args: &[String]) -> Result<i32, Diagnostic> {
         nu.env("__NUS_MISE", serde_json::Value::Object(binding).to_string());
         code.push_str("let __nus_mise = ($env.__NUS_MISE | from json --strict)\nhide-env __NUS_MISE\nlet mise = $__nus_mise\n");
     }
-    code.push_str(&program(&path, &record, command.as_ref(), has_stdin)?);
+    code.push_str(&program(
+        &path,
+        &record,
+        command.as_ref(),
+        output_contract.as_ref(),
+        has_stdin,
+    )?);
     // The script's `$in` is standard input when something is piped in, read only if the
     // script reads it. A terminal, a socket or a closed descriptor gives the script no input.
     if has_stdin {
@@ -307,6 +322,7 @@ fn program(
     script: &Path,
     record: &Value,
     command: Option<&Command>,
+    output_contract: Option<&OutputContract>,
     has_stdin: bool,
 ) -> Result<String, Diagnostic> {
     let mut code = String::new();
@@ -342,51 +358,33 @@ fn program(
     let takes_arg = nusage_nu::script_bindings_at(script, &source)
         .map_err(|err| Diagnostic::new(script, err.to_string()))?
         .main_takes_arg;
-    let invocation = crate::calls::invocation(
+    let (mut stmts, run_expr) = crate::calls::invocation_parts(
         script.to_string_lossy().into_owned(),
         command.and_then(|cmd| cmd.execution.handler()),
         takes_arg,
         stdin_var,
     )
     .map_err(|why| Diagnostic::new(script, why.to_string()))?;
-    let run_expr = nusage_nu::print(&nusage_nu::Module {
-        preamble: invocation,
+    if let Some(cmd) = command {
+        let runner = crate::script_contract::SchemaRunner::runtime();
+        let enforced = crate::script_contract::output_stmts(
+            cmd,
+            run_expr,
+            crate::script_contract::BoundaryMode::Process,
+            output_contract,
+            &runner,
+        )
+        .map_err(|why| Diagnostic::new(script, why.to_string()))?;
+        stmts.extend(enforced);
+    } else {
+        stmts.push(nusage_nu::Stmt::Pipeline(vec![run_expr]));
+    }
+    let rendered = nusage_nu::print(&nusage_nu::Module {
+        preamble: stmts,
         items: Vec::new(),
     });
-    let run_expr = run_expr.trim();
-    if let Some(structured) = command.and_then(|cmd| active_schema(cmd, record))
-        && let Some(schema) = structured.schema.as_deref()
-    {
-        let schema_file = written_schema(schema).map_err(|err| {
-            Diagnostic::new(script, format!("cannot keep its output schema: {err}"))
-        })?;
-        let nus_exe = std::env::current_exe()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| "nus".to_string());
-        let is_jsonl = structured.framing == Framing::Jsonl;
-        let doc_expr = if is_jsonl {
-            "if ($__nusage_out | describe) == \"string\" { $__nusage_out } else { $__nusage_out | each { to json --raw } | str join (char nl) }"
-        } else {
-            "if ($__nusage_out | describe) == \"string\" { $__nusage_out } else { $__nusage_out | to json --raw }"
-        };
-        let lines_flag = if is_jsonl { " --lines" } else { "" };
-        code.push_str(&format!(
-            "let __nusage_out = ({run_expr})\n\
-             if $__nusage_out != null {{\n\
-               let __nusage_doc = ({doc_expr})\n\
-               let __nusage_chk = ($__nusage_doc | ^{nus} validate{lines_flag} {schema} - | complete)\n\
-               if $__nusage_chk.exit_code != 0 {{\n\
-                 error make --unspanned {{msg: $\"output does not match declared schema:\\n($__nusage_chk.stderr | str trim)\"}}\n\
-               }}\n\
-             }}\n\
-             $__nusage_out\n",
-            nus = nusage_nu::word(&nus_exe),
-            schema = nusage_nu::word(&schema_file.to_string_lossy()),
-        ));
-    } else {
-        code.push_str(run_expr);
-        code.push('\n');
-    }
+    code.push_str(rendered.trim());
+    code.push('\n');
     Ok(code)
 }
 
@@ -534,9 +532,13 @@ fn emit_input_boundary(
         ));
     }
 
-    // Validate the wire document before applying the same conversions as a
+    // Validate the wire document before applying the same conversions and optional-field fills as a
     // schema-backed output. JSONL has one document (and one shape) per row.
-    if let Some(shape) = input.shape.as_ref().filter(|s| !s.conversions.is_empty()) {
+    if let Some(shape) = input
+        .shape
+        .as_ref()
+        .filter(|s| !s.conversions.is_empty() || !s.fills.is_empty())
+    {
         let value = if validate_lines {
             "$__row"
         } else {
@@ -577,29 +579,8 @@ fn emit_input_boundary(
     Ok(())
 }
 
-/// Whether `command`'s schema-backed structured output is active for the parsed `$usage` record.
-fn active_schema<'a>(command: &'a Command, record: &Value) -> Option<&'a Structured> {
-    let structured = command.structured.as_ref()?;
-    structured.schema.as_ref()?;
-    if structured.args.is_empty() {
-        return Some(structured);
-    }
-    let flags_val = record.get_data_by_key("flags")?;
-    let selector = structured.args[0].trim_start_matches('-');
-    let flag = command.flags.iter().find(|f| {
-        f.long.as_deref() == Some(selector)
-            || (selector.chars().count() == 1 && f.short == selector.chars().next())
-    })?;
-    let val = flags_val.get_data_by_key(&flag.key)?;
-    match structured.args.as_slice() {
-        [_] => matches!(val, Value::Bool { val: true, .. }).then_some(structured),
-        [_, expected] => (val.as_str().ok() == Some(expected.as_str())).then_some(structured),
-        _ => None,
-    }
-}
-
 /// Write a script's output JSON Schema into the content-addressed cache for runtime validation.
-fn written_schema(text: &str) -> std::io::Result<PathBuf> {
+pub(crate) fn written_schema(text: &str) -> std::io::Result<PathBuf> {
     let dir = crate::common::cache_dir().join("nusage").join("schemas");
     let name = crate::common::fnv1a(text.bytes());
     let file = dir.join(format!("{name}.schema.json"));

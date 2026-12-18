@@ -141,6 +141,7 @@ pub(crate) struct PartialEvalOutput {
     pub missing_requirements: Vec<RequirementEntry>,
     pub unsupported_reasons: Vec<String>,
     pub residual_parse_error: Option<String>,
+    pub known_output: Option<Value>,
 }
 
 /// Run Phase B partial evaluation on `prog` with concrete argument/var/pipeline bindings.
@@ -361,12 +362,18 @@ pub(crate) fn partial_eval(
         residual_parses,
     };
 
+    let known_output = match &last_val {
+        AbsVal::Known(v) if !last_emitted => Some(v.clone()),
+        _ => None,
+    };
+
     PartialEvalOutput {
         partial_eval,
         diagnostics: state.diagnostics,
         missing_requirements: state.missing_requirements,
         unsupported_reasons: state.unsupported_reasons,
         residual_parse_error,
+        known_output,
     }
 }
 

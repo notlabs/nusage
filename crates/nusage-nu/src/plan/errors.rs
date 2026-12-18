@@ -53,6 +53,7 @@ enum Scrutinee {
 struct ErrorChecker<'a> {
     prog: &'a ParsedProgram<'a>,
     catalog: &'a EffectCatalog,
+    has_synthetic_prelude: bool,
     script_errors: BTreeSet<String>,
     local_fn_returns: HashMap<DeclId, ResultInfo>,
     diagnostics: Vec<PlanDiagnostic>,
@@ -79,10 +80,20 @@ fn check_program_errors_with_header(
         .into_iter()
         .map(|e| e.tag)
         .collect();
+    let has_synthetic_prelude = prog.orig_source != header_source;
+    let is_prelude_def = |bid: nu_protocol::BlockId| -> bool {
+        has_synthetic_prelude
+            && prog
+                .working_set
+                .get_block(bid)
+                .span
+                .is_some_and(|s| prog.line_of(s) == 1)
+    };
 
     let mut checker = ErrorChecker {
         prog,
         catalog,
+        has_synthetic_prelude,
         script_errors,
         local_fn_returns: HashMap::new(),
         diagnostics: Vec::new(),
@@ -100,6 +111,9 @@ fn check_program_errors_with_header(
             let Some(bid) = decl.block_id() else {
                 continue;
             };
+            if is_prelude_def(bid) {
+                continue;
+            }
             let mut scope = Scope::default();
             let block = prog.working_set.get_block(bid).clone();
             let mut dummy = Vec::new();
@@ -130,6 +144,9 @@ fn check_program_errors_with_header(
         let Some(bid) = decl.block_id() else {
             continue;
         };
+        if is_prelude_def(bid) {
+            continue;
+        }
         let block = prog.working_set.get_block(bid).clone();
         let mut scope = Scope::default();
         checker.check_block(&block, &mut scope, false, false);
@@ -140,7 +157,9 @@ fn check_program_errors_with_header(
     // `#USAGE nusage-error` propagation rules for any escaping `Result`.
     let mut entry_scope = Scope::default();
     if let Some(main_id) = prog.entrypoint_decl {
-        if let Some(bid) = prog.working_set.get_decl(main_id).block_id() {
+        if let Some(bid) = prog.working_set.get_decl(main_id).block_id()
+            && !is_prelude_def(bid)
+        {
             let block = prog.working_set.get_block(bid).clone();
             let escaped = checker.check_block(&block, &mut entry_scope, false, true);
             if let Some(rv) = escaped {
@@ -216,9 +235,10 @@ impl ErrorChecker<'_> {
             .iter()
             .filter(|p| {
                 !skip_preamble
-                    || p.elements
-                        .first()
-                        .is_none_or(|e| e.expr.span.start >= preamble_end)
+                    || p.elements.first().is_none_or(|e| {
+                        e.expr.span.start >= preamble_end
+                            && (!self.has_synthetic_prelude || self.prog.line_of(e.expr.span) > 1)
+                    })
             })
             .collect();
         let mut last = None;
@@ -310,9 +330,10 @@ impl ErrorChecker<'_> {
             .iter()
             .filter(|p| {
                 !skip_preamble
-                    || p.elements
-                        .first()
-                        .is_none_or(|e| e.expr.span.start >= preamble_end)
+                    || p.elements.first().is_none_or(|e| {
+                        e.expr.span.start >= preamble_end
+                            && (!self.has_synthetic_prelude || self.prog.line_of(e.expr.span) > 1)
+                    })
             })
             .collect();
 
@@ -949,7 +970,7 @@ impl ErrorChecker<'_> {
             });
         }
 
-        // 3. Fallback to `EffectCatalog` `.usage.kdl` error declarations for wrapper calls.
+        // 3. Fallback to `EffectCatalog` `.usage.kdl` / shadow error declarations for wrapper calls.
         let words: Vec<&str> = name.split_whitespace().collect();
         if let Some((&bin, subwords)) = words.split_first() {
             let mut arg_strings: Vec<String> = subwords.iter().map(|s| (*s).to_string()).collect();
@@ -964,6 +985,15 @@ impl ErrorChecker<'_> {
                 return Some(ResultInfo {
                     command: name,
                     tags: cat_tags.into_iter().collect(),
+                    line,
+                });
+            }
+            if let Some((cmd_label, script_tags)) =
+                self.resolve_sibling_script_errors(bin, &arg_strings)
+            {
+                return Some(ResultInfo {
+                    command: cmd_label,
+                    tags: script_tags,
                     line,
                 });
             }
@@ -992,26 +1022,140 @@ impl ErrorChecker<'_> {
                 ExternalArgument::Spread(_) => "<unknown>".into(),
             })
             .collect();
+        let line = self.prog.line_of(expr.span);
         let cat_tags = self.catalog.resolve_errors(&bin, &arg_strings);
-        if cat_tags.is_empty() {
-            return None;
+        if !cat_tags.is_empty() {
+            let sub_label: Vec<&str> = arg_strings
+                .iter()
+                .take_while(|a| !a.starts_with('-') && !a.starts_with('$') && *a != "<unknown>")
+                .take(3)
+                .map(String::as_str)
+                .collect();
+            let command = if sub_label.is_empty() {
+                bin
+            } else {
+                format!("{bin} {}", sub_label.join(" "))
+            };
+            return Some(ResultInfo {
+                command,
+                tags: cat_tags.into_iter().collect(),
+                line,
+            });
         }
-        let sub_label: Vec<&str> = arg_strings
-            .iter()
-            .take_while(|a| !a.starts_with('-') && !a.starts_with('$') && *a != "<unknown>")
-            .take(3)
-            .map(String::as_str)
-            .collect();
-        let command = if sub_label.is_empty() {
-            bin
-        } else {
-            format!("{bin} {}", sub_label.join(" "))
-        };
+        let (command, tags) = self.resolve_sibling_script_errors(&bin, &arg_strings)?;
         Some(ResultInfo {
             command,
-            tags: cat_tags.into_iter().collect(),
-            line: self.prog.line_of(expr.span),
+            tags,
+            line,
         })
+    }
+
+    /// Resolve declared `#NUSAGE nusage-error` tags from a sibling `#!/usr/bin/env nus` script called as `./callee.nu`, `../callee.nu`, `nus callee.nu`, `nu callee.nu`, or a `mod.nu` tree.
+    fn resolve_sibling_script_errors(
+        &self,
+        bin: &str,
+        arg_strings: &[String],
+    ) -> Option<(String, BTreeSet<String>)> {
+        let base_dir = self.prog.file.as_deref().and_then(Path::parent)?;
+        let (script_word, rest_args, label_prefix) = if matches!(bin, "nus" | "nu")
+            && let Some(first) = arg_strings.first()
+            && !first.starts_with('-')
+            && first.ends_with(".nu")
+        {
+            (first.as_str(), &arg_strings[1..], format!("{bin} {first}"))
+        } else if bin.starts_with("./")
+            || bin.starts_with("../")
+            || bin.starts_with('/')
+            || bin.starts_with("~/")
+            || (bin.ends_with(".nu") && bin.contains('/'))
+        {
+            (bin, arg_strings, bin.to_string())
+        } else {
+            return None;
+        };
+
+        let resolved = if let Some(rest) = script_word.strip_prefix("~/") {
+            PathBuf::from(std::env::var_os("HOME")?).join(rest)
+        } else if Path::new(script_word).is_absolute() {
+            PathBuf::from(script_word)
+        } else {
+            base_dir.join(script_word)
+        };
+        if !resolved.is_file() {
+            return None;
+        }
+
+        // Collect files along the command path: for a `mod.nu` tree, descend into subcommand files.
+        let mut chain: Vec<PathBuf> = vec![resolved.clone()];
+        let mut label_parts: Vec<String> = vec![label_prefix];
+        if resolved.file_name().and_then(|n| n.to_str()) == Some("mod.nu")
+            && let Some(mut dir) = resolved.parent().map(Path::to_path_buf)
+        {
+            for word in rest_args {
+                if word.starts_with('-') || word.starts_with('$') || word == "<unknown>" {
+                    break;
+                }
+                let leaf = dir.join(format!("{word}.nu"));
+                let sub_mod = dir.join(word).join("mod.nu");
+                if leaf.is_file() {
+                    chain.push(leaf);
+                    label_parts.push(word.clone());
+                    break;
+                } else if sub_mod.is_file() {
+                    dir = dir.join(word);
+                    chain.push(sub_mod);
+                    label_parts.push(word.clone());
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let mut tags = BTreeSet::new();
+        for file in &chain {
+            let Ok(text) = std::fs::read_to_string(file) else {
+                continue;
+            };
+            let is_nus = text.lines().next().is_some_and(|first| {
+                first.starts_with("#!") && (first.contains("nus") || first.contains("nusage"))
+            });
+            let sidecar = file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| file.with_file_name(format!(".{n}.usage.kdl")))
+                .filter(|p| p.is_file());
+            if !is_nus && sidecar.is_none() {
+                continue;
+            }
+            if let Ok(specs) = parse_script_header_errors(&text, file) {
+                for spec in specs {
+                    if spec.hide {
+                        tags.remove(&spec.tag);
+                    } else {
+                        tags.insert(spec.tag);
+                    }
+                }
+            }
+            if let Some(sidecar_path) = sidecar
+                && let Ok(kdl) = std::fs::read_to_string(&sidecar_path)
+                && let Ok(parsed) = nusage_spec::errors::parse_catalog_kdl(&kdl, &sidecar_path)
+            {
+                for specs in parsed.values() {
+                    for spec in specs {
+                        if spec.hide {
+                            tags.remove(&spec.tag);
+                        } else {
+                            tags.insert(spec.tag.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        if tags.is_empty() {
+            return None;
+        }
+        Some((label_parts.join(" "), tags))
     }
 
     /// Detect `{ _tag: "Err", error: $e }` or `{ _tag: "Err", error: { _tag: "Tag", ... } }` returned from a match arm or script tail so propagation is checked against `#USAGE nusage-error`.
@@ -1416,5 +1560,38 @@ match (tool check) {
         let src = "^tool check\n\"done\"\n";
         let diags = check_script_errors(src, None, &[], &catalog_with_tool());
         assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn resolves_sibling_script_and_wrapper_calls_and_ignores_caret_script_calls() {
+        let dir =
+            std::env::temp_dir().join(format!("nusage-nu-sibling-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let callee = dir.join("callee.nu");
+        std::fs::write(
+            &callee,
+            "#!/usr/bin/env nus\n#NUSAGE nusage-error \"NoVertexShards\"\n#NUSAGE nusage-error \"Empty\"\n{_tag: \"Ok\", value: 1}\n",
+        )
+        .unwrap();
+        let caller = dir.join("caller.nu");
+        let cat = EffectCatalog::with_defaults();
+
+        for bad_src in [
+            "match (./callee.nu) {\n  {_tag: \"Ok\", value: $v} => $v\n}\n",
+            "match (nus callee.nu) {\n  {_tag: \"Ok\", value: $v} => $v\n}\n",
+            "match (nu callee.nu) {\n  {_tag: \"Ok\", value: $v} => $v\n}\n",
+        ] {
+            let diags = check_script_errors(bad_src, Some(&caller), &[], &cat);
+            assert_eq!(diags.len(), 1, "{bad_src}: {diags:?}");
+            assert_eq!(diags[0].code, "non_exhaustive_result_match");
+            assert!(diags[0].message.contains("NoVertexShards"), "{diags:?}");
+            assert!(diags[0].message.contains("Empty"), "{diags:?}");
+        }
+
+        let caret_diags = check_script_errors("^./callee.nu\n\"done\"\n", Some(&caller), &[], &cat);
+        assert!(caret_diags.is_empty(), "{caret_diags:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

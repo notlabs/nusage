@@ -268,6 +268,7 @@ fn collect_extends_in(path: &Path, texts: &Texts, out: &mut Vec<(PathBuf, String
 
 fn kdl_output_type(kdl: &str) -> Option<String> {
     let doc: KdlDocument = kdl.parse().ok()?;
+    let mut fallback = None;
     for node in doc.nodes() {
         if node.name().value() == "output"
             && let Some(ty) = node
@@ -276,10 +277,19 @@ fn kdl_output_type(kdl: &str) -> Option<String> {
                 .find(|e| e.name().is_none())
                 .and_then(|e| e.ty())
         {
-            return Some(ty.value().to_string());
+            let is_default = node
+                .get("default")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if is_default {
+                return Some(ty.value().to_string());
+            }
+            if node.get("select").is_none() && fallback.is_none() {
+                fallback = Some(ty.value().to_string());
+            }
         }
     }
-    None
+    fallback
 }
 
 fn require_resolved_template_usage(

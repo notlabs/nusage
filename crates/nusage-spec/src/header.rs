@@ -373,6 +373,7 @@ pub(crate) fn read_subcommand_header_in(
 }
 
 /// Read the script's own declared `#USAGE output (<type>)` annotation directly without resolving `#MISE extends`.
+/// Prefers the output marked `default=#true` when multiple outputs are declared.
 pub fn own_output_type(path: &Path) -> Option<String> {
     let source = fs::read_to_string(path).ok()?;
     let lines = extract(path, &source).ok()?;
@@ -382,6 +383,7 @@ pub fn own_output_type(path: &Path) -> Option<String> {
         kdl.push('\n');
     }
     let doc: KdlDocument = kdl.parse().ok()?;
+    let mut fallback = None;
     for node in doc.nodes() {
         if node.name().value() == "output"
             && let Some(ty) = node
@@ -390,10 +392,19 @@ pub fn own_output_type(path: &Path) -> Option<String> {
                 .find(|e| e.name().is_none())
                 .and_then(|e| e.ty())
         {
-            return Some(ty.value().to_string());
+            let is_default = node
+                .get("default")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if is_default {
+                return Some(ty.value().to_string());
+            }
+            if node.get("select").is_none() && fallback.is_none() {
+                fallback = Some(ty.value().to_string());
+            }
         }
     }
-    None
+    fallback
 }
 
 /// usage's spec beside a script, `.<file name>.usage.kdl`, which usage reads in place of the script's header; with its text, as `texts` holds it or as it is on disk.

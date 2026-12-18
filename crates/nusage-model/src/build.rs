@@ -12,9 +12,9 @@ use usage::{SpecArg, SpecCommand, SpecComplete, SpecFlag, SpecOutput};
 use crate::{
     AncestorUsage, Body, Command, CommandTree, CommandUsage, Completer, Conversion, Decoder,
     Encoder, ErrorVariant, Execution, Framing, GraphqlCall, GrpcCall, InputReplacement, McpCall,
-    NuType, OutputHints, Param, ParamKind, ParamUsage, ProtocolService, Request, ResolvedBody,
-    ResolvedParam, RpcCall, Service, Structured, StructuredError, StructuredInput, TaskType, Value,
-    Wire,
+    NuType, OutputContract, OutputHints, Param, ParamKind, ParamUsage, ProtocolService, Request,
+    ResolvedBody, ResolvedParam, RpcCall, Service, Structured, StructuredError, StructuredInput,
+    TaskType, Value, Wire,
 };
 
 /// Header nodes that have a native place in the module and so do not become attributes.
@@ -1431,21 +1431,61 @@ fn output_annotation(chain: &[Level<'_>], name: &str) -> Option<NuType> {
         .map(|ty| NuType(ty.to_string()))
 }
 
-/// How the output is decoded, when it is: the `nusage-decode` pipeline its declaration states, else Nushell's reader for its media type, else `from json` for the JSON framings.
+/// How the output is decoded, when it is: the `nusage-decode` pipeline its declaration states, else Nushell's reader for its explicit `media_type`, else `from json` for explicit JSON framings, else Nushell's reader for a well-known bare format name (`nuon`, `json`, `jsonl`, `yaml`, `toml`, `csv`, `tsv`, `xml`).
+/// An explicit undecodable `media_type` (such as `text/plain` or `application/octet-stream`) suppresses bare-name fallback.
 fn decoder_of(output: &SpecOutput, chain: &[Level<'_>]) -> Option<Decoder> {
     if let Some(pipeline) = output_node(chain, &output.name).and_then(|node| node.decode.clone()) {
         return Some(Decoder::Pipeline(pipeline));
     }
-    let objects = output.framing == usage::Framing::Jsonl;
-    let reader = match output.media_type.as_deref().and_then(crate::reader_for) {
-        Some(reader) => reader,
-        None if objects || output.framing == usage::Framing::Json => "json",
-        None => return None,
-    };
-    Some(Decoder::From {
-        format: reader.to_string(),
-        objects,
-    })
+    if let Some(mt) = output.media_type.as_deref() {
+        if let Some(reader) = crate::reader_for(mt) {
+            let objects = output.framing == usage::Framing::Jsonl || crate::is_jsonl_media_type(mt);
+            return Some(Decoder::From {
+                format: reader.to_string(),
+                objects,
+            });
+        }
+        if matches!(output.framing, usage::Framing::Json | usage::Framing::Jsonl) {
+            return Some(Decoder::From {
+                format: "json".to_string(),
+                objects: output.framing == usage::Framing::Jsonl,
+            });
+        }
+        return None;
+    }
+    match output.framing {
+        usage::Framing::Json => Some(Decoder::From {
+            format: "json".to_string(),
+            objects: false,
+        }),
+        usage::Framing::Jsonl => Some(Decoder::From {
+            format: "json".to_string(),
+            objects: true,
+        }),
+        usage::Framing::Text => {
+            crate::reader_for_name(&output.name).map(|(format, objects)| Decoder::From {
+                format: format.to_string(),
+                objects,
+            })
+        }
+    }
+}
+
+fn effective_framing(output: &SpecOutput, decoder: Option<&Decoder>) -> Framing {
+    match output.framing {
+        usage::Framing::Json => Framing::Json,
+        usage::Framing::Jsonl => Framing::Jsonl,
+        usage::Framing::Text => match decoder {
+            Some(Decoder::From { format, objects }) if format == "json" => {
+                if *objects {
+                    Framing::Jsonl
+                } else {
+                    Framing::Json
+                }
+            }
+            _ => Framing::Text,
+        },
+    }
 }
 
 /// Whether a selector word, `--json` or `-j`, names the flag.
@@ -1481,7 +1521,7 @@ fn script_output(
         let secondary = outputs
             .iter()
             .filter(|o| o.name != out.name && o.schema.is_some())
-            .find(|o| o.framing == usage::Framing::Json)
+            .find(|o| effective_framing(o, decoder_of(o, chain).as_ref()) == Framing::Json)
             .or_else(|| {
                 outputs
                     .iter()
@@ -1496,7 +1536,7 @@ fn script_output(
     let chosen = outputs
         .iter()
         .filter(|o| o.schema.is_some())
-        .find(|o| o.framing == usage::Framing::Json)
+        .find(|o| effective_framing(o, decoder_of(o, chain).as_ref()) == Framing::Json)
         .or_else(|| outputs.iter().find(|o| o.schema.is_some()));
     match chosen {
         Some(out) => Ok((None, Some(schema_structured(out, select_args(out), chain)?))),
@@ -1519,11 +1559,6 @@ fn schema_structured(
         .schema
         .as_deref()
         .expect("schema_structured requires output.schema");
-    let framing = match output.framing {
-        usage::Framing::Json => Framing::Json,
-        usage::Framing::Jsonl => Framing::Jsonl,
-        usage::Framing::Text => Framing::Text,
-    };
     let decoder = match decoder_of(output, chain) {
         Some(decoder) if !decoder.is_json() => {
             return Err(format!(
@@ -1534,9 +1569,10 @@ fn schema_structured(
         Some(decoder) => decoder,
         None => Decoder::From {
             format: "json".to_string(),
-            objects: framing == Framing::Jsonl,
+            objects: output.framing == usage::Framing::Jsonl,
         },
     };
+    let framing = effective_framing(output, Some(&decoder));
     let shape = nushell_schema::shape(schema)
         .map_err(|why| format!("the schema of output `{}`: {why}", output.name))?;
     let ty = match framing {
@@ -1804,6 +1840,92 @@ impl Command {
         }
         hints
     }
+
+    /// Resolve one declared `output` alternative into its unified [`OutputContract`].
+    pub fn output_contract(&self, output: &SpecOutput) -> Result<OutputContract, String> {
+        let hints = self.usage.output_hints.get(&output.name);
+        let decoder = hints
+            .and_then(|h| h.decoder.clone())
+            .or_else(|| decoder_of(output, &[]));
+        let framing = effective_framing(output, decoder.as_ref());
+        let annotation = hints.and_then(|h| h.ty.clone());
+        let (ty, fills, conversions) = match (&output.schema, annotation) {
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "output `{}` has both a schema and a type annotation; declare one",
+                    output.name
+                ));
+            }
+            (Some(_), None) if decoder.as_ref().is_some_and(|d| !d.is_json()) => {
+                return Err(format!(
+                    "output `{}` has a schema, which describes JSON, but is not decoded by `from json`; annotate its Nushell type instead",
+                    output.name
+                ));
+            }
+            (Some(schema), None) => {
+                let shape = nushell_schema::shape(schema)
+                    .map_err(|why| format!("the schema of output `{}`: {why}", output.name))?;
+                let ty = match framing {
+                    Framing::Jsonl => match shape.ty.0.strip_prefix("record<") {
+                        Some(rest) => NuType(format!("table<{rest}")),
+                        None => NuType(format!("list<{}>", shape.ty.0)),
+                    },
+                    _ => shape.ty,
+                };
+                (Some(ty), shape.fills, shape.conversions)
+            }
+            (None, Some(ty)) => {
+                let conversions = conversions_for(&ty)?;
+                (Some(ty), Vec::new(), conversions)
+            }
+            (None, None) => (None, Vec::new(), Vec::new()),
+        };
+        let decoder = if output.schema.is_some() && decoder.is_none() {
+            Some(Decoder::From {
+                format: "json".to_string(),
+                objects: framing == Framing::Jsonl,
+            })
+        } else {
+            decoder
+        };
+        Ok(OutputContract {
+            name: output.name.clone(),
+            ty,
+            schema: output.schema.clone(),
+            framing,
+            decoder,
+            default: output.default,
+            select: output.select.clone(),
+            fills,
+            conversions,
+        })
+    }
+
+    /// Resolve the [`OutputContract`] selected by a parsed CLI invocation, if any.
+    pub fn selected_output_contract(
+        &self,
+        parsed: &usage::parse::ParseOutput,
+    ) -> Result<Option<OutputContract>, String> {
+        self.selected_output(parsed)
+            .map(|output| self.output_contract(output))
+            .transpose()
+    }
+
+    /// Resolve the default [`OutputContract`] declared on this command, if any.
+    pub fn default_output_contract(&self) -> Result<Option<OutputContract>, String> {
+        default_output(&self.usage.outputs)
+            .map(|output| self.output_contract(output))
+            .transpose()
+    }
+
+    /// Resolve all declared [`OutputContract`] alternatives on this command, in declaration order.
+    pub fn all_output_contracts(&self) -> Result<Vec<OutputContract>, String> {
+        self.usage
+            .outputs
+            .iter()
+            .map(|output| self.output_contract(output))
+            .collect()
+    }
 }
 
 /// The structured output a wrapper asks for, chosen as [`crate::Structured`] says; `None` for a text command.
@@ -1814,11 +1936,6 @@ fn structured_output(
     hints: &BTreeMap<String, OutputHints>,
     already_selected: bool,
 ) -> Result<Option<Structured>, String> {
-    let framing_of = |output: &SpecOutput| match output.framing {
-        usage::Framing::Json => Framing::Json,
-        usage::Framing::Jsonl => Framing::Jsonl,
-        usage::Framing::Text => Framing::Text,
-    };
     let args_of = |output: &SpecOutput| -> Option<Vec<String>> {
         if already_selected {
             Some(Vec::new())
@@ -1843,11 +1960,16 @@ fn structured_output(
     };
     let chosen = candidates()
         .find(|(output, _, _)| output.default)
-        .or_else(|| candidates().find(|(output, _, _)| output.framing == usage::Framing::Json))
+        .or_else(|| {
+            candidates().find(|(output, _, decoder)| {
+                effective_framing(output, Some(decoder)) == Framing::Json
+            })
+        })
         .or_else(|| candidates().next());
     let Some((output, args, decoder)) = chosen else {
         return Ok(None);
     };
+    let framing = effective_framing(output, Some(&decoder));
     // The type: the output's schema, which usage carries, else the annotation on its
     // declaration, which is nusage's own and says the same thing in Nushell's words.
     let annotation = hints.get(&output.name).and_then(|h| h.ty.clone());
@@ -1869,7 +1991,7 @@ fn structured_output(
                 .map_err(|why| format!("the schema of output `{}`: {why}", output.name))?;
             // A schema describes one document; JSON lines are a list of them, a table when
             // they are objects, and the fills and conversions apply to every row.
-            let ty = match framing_of(output) {
+            let ty = match framing {
                 Framing::Jsonl => match shape.ty.0.strip_prefix("record<") {
                     Some(rest) => NuType(format!("table<{rest}")),
                     None => NuType(format!("list<{}>", shape.ty.0)),
@@ -1888,7 +2010,7 @@ fn structured_output(
         name: output.name.clone(),
         schema: output.schema.clone(),
         args,
-        framing: framing_of(output),
+        framing,
         decoder,
         ty,
         fills,

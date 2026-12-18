@@ -21,6 +21,7 @@ fn select(words: Vec<String>) -> Result<Option<Value>, String> {
     }
     let mut context = Vec::new();
     let mut quiet = false;
+    let mut skip_deps = false;
     let mut iter = words.iter().enumerate();
     let index = loop {
         let Some((index, word)) = iter.next() else {
@@ -35,7 +36,8 @@ fn select(words: Vec<String>) -> Result<Option<Value>, String> {
                 context.extend([word.as_str(), value.as_str()]);
             }
             w if w.starts_with("--cd=") || w.starts_with("--env=") => context.push(w),
-            "-f" | "--force" | "--no-deps" | "--skip-deps" | "--skip-tools" | "--raw" => (),
+            "--no-deps" | "--skip-deps" => skip_deps = true,
+            "-f" | "--force" | "--skip-tools" | "--raw" => (),
             w if w.starts_with('-') => return Ok(None),
             _ => break index,
         }
@@ -49,8 +51,15 @@ fn select(words: Vec<String>) -> Result<Option<Value>, String> {
     let Ok(parsed) = call.parser(&Default::default()).parse(&call.argv) else {
         return Ok(None);
     };
-    let Some(output) = nusage_model::invocation_output(&call.spec, &parsed)? else {
-        return Ok(None);
+    let output = match nusage_model::invocation_output(&call.spec, &parsed)? {
+        Some(output) => output,
+        None if !skip_deps => {
+            let Some(dep_out) = resolve_depends_facade(&task, &context)? else {
+                return Ok(None);
+            };
+            dep_out
+        }
+        None => return Ok(None),
     };
     let Decoder::From { format, objects } = output.decoder else {
         return Ok(None);
@@ -106,6 +115,45 @@ fn select(words: Vec<String>) -> Result<Option<Value>, String> {
     Ok(Some(
         json!({"argv":argv,"format":format,"objects":objects,"schema":output.schema}),
     ))
+}
+
+/// Follow a pure single-dependency `depends` facade (no `run`, `file`, `depends_post`, or `wait_for`) to its target task's already-active structured output (`args.is_empty()`).
+fn resolve_depends_facade(
+    initial: &nusage_nu::plan::MiseTaskContext,
+    context: &[&str],
+) -> Result<Option<nusage_model::Structured>, String> {
+    let mut visited = std::collections::BTreeSet::new();
+    visited.insert(initial.name.clone());
+    let mut current = initial.clone();
+    for _ in 0..8 {
+        if !current.run.is_empty()
+            || current.file.is_some()
+            || !current.depends_post.is_empty()
+            || !current.wait_for.is_empty()
+            || current.depends.len() != 1
+        {
+            return Ok(None);
+        }
+        let Some((dep_name, dep_args)) = current.depends[0].split() else {
+            return Ok(None);
+        };
+        if dep_name.contains("{{") || !visited.insert(dep_name.to_string()) {
+            return Ok(None);
+        }
+        let Ok(dep_task) = task::query(Path::new(dep_name), Path::new("."), context) else {
+            return Ok(None);
+        };
+        let has_tera = dep_args.iter().any(|a| a.contains("{{"));
+        if !has_tera
+            && let Ok(dep_call) = TaskUsage::new(&dep_task, dep_args)
+            && let Ok(dep_parsed) = dep_call.parser(&Default::default()).parse(&dep_call.argv)
+            && let Some(output) = nusage_model::invocation_output(&dep_call.spec, &dep_parsed)?
+        {
+            return Ok(output.args.is_empty().then_some(output));
+        }
+        current = dep_task;
+    }
+    Ok(None)
 }
 
 pub(crate) fn run(decode: bool, words: Vec<String>) -> Result<(), String> {

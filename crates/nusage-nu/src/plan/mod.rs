@@ -3,6 +3,7 @@
 pub mod analyze;
 pub mod catalog;
 pub mod errors;
+pub mod outputs;
 pub mod residualize;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,6 +18,7 @@ use nusage_spec::EffectKind;
 use crate::check::{ENGINE, host_record};
 pub use catalog::{Classification, EffectCatalog, classify_effects};
 pub use errors::{check_script_errors, check_script_errors_with_header};
+pub use outputs::{ExitReturn, ResultLiteral, collect_exit_returns};
 
 /// Explicit pipeline input association: distinguishes an absent pipeline input from a supplied finite `null` value (`nusage.tonto`: *"A finite input can itself be null.
 /// Its absence is a missing association."*).
@@ -55,6 +57,32 @@ pub enum MiseTaskOutputs {
     Auto { auto: bool },
 }
 
+/// A dependency entry in `mise tasks info --json`: `"task"`, `["task", "arg1", ...]`, or `{"task": "name", "args": [...]}`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum MiseTaskDep {
+    Name(String),
+    WithArgs(Vec<String>),
+    Object {
+        task: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
+    Other(serde_json::Value),
+}
+
+impl MiseTaskDep {
+    /// Split into `(task_name, args)`. Returns `None` for unrecognized or empty entries.
+    pub fn split(&self) -> Option<(&str, &[String])> {
+        match self {
+            Self::Name(name) => Some((name.as_str(), &[])),
+            Self::WithArgs(words) => words.split_first().map(|(h, t)| (h.as_str(), t)),
+            Self::Object { task, args } => Some((task.as_str(), args.as_slice())),
+            Self::Other(_) => None,
+        }
+    }
+}
+
 /// Public Mise task metadata projected from the host (`mise tasks info --json` compatible).
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MiseTaskContext {
@@ -83,6 +111,12 @@ pub struct MiseTaskContext {
     pub file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub run: Vec<MiseRunEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends: Vec<MiseTaskDep>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_post: Vec<MiseTaskDep>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wait_for: Vec<MiseTaskDep>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -323,6 +357,9 @@ pub struct PlanReport {
     pub static_audit: StaticAudit,
     pub partial_eval: PartialEval,
     pub diagnostics: Vec<PlanDiagnostic>,
+    /// Folded return value when Phase B partial evaluation reduced the script's return value to a constant.
+    #[serde(skip)]
+    pub known_output: Option<Value>,
 }
 
 /// Preserved call binding (`CallRepresentation` / `BoundCall`), keeping public Mise task identity separate from any underlying helper script.
@@ -891,6 +928,7 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
         declared_input.as_ref(),
     );
     let partial_eval = peval_out.partial_eval;
+    let known_output = peval_out.known_output;
     diagnostics.extend(peval_out.diagnostics);
 
     // Collect blocking unsupported reasons across host wrapper, input validation, static audit, and partial eval.
@@ -1219,6 +1257,7 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
         static_audit,
         partial_eval,
         diagnostics,
+        known_output,
     }
 }
 

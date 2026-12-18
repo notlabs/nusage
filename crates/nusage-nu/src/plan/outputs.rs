@@ -1,0 +1,744 @@
+//! Static exit-expression extraction over `nu_protocol::ast` for typed script output checking.
+//!
+//! Walks a script's entrypoint (`handler`, `main`, or top-level block) to collect every statically reachable return expression (tail expressions, `if`/`match`/`try` branches, and explicit `return` statements), along with `nu_parser`'s inferred [`Type`], constant literal [`Value`] when pure, and parsed `Ok`/`Err` `Result` record literal structure when present.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use nu_protocol::ast::{Block, Expr, Expression, ListItem, RecordItem};
+use nu_protocol::{Record, Span, Type, Unit, Value, VarId};
+
+use super::analyze::static_literal_string;
+use super::{ParsedProgram, build_engine, parse_program};
+
+/// One statically reachable exit expression from a script's entrypoint.
+#[derive(Debug, Clone)]
+pub struct ExitReturn {
+    /// 1-based line number in the original script source.
+    pub line: usize,
+    /// Static Nushell type inferred by `nu_parser` (refined for record literals).
+    pub ty: Type,
+    /// Concrete constant value when the expression is a pure literal or `let`-bound constant.
+    pub literal: Option<Value>,
+    /// Extracted `Ok`/`Err` structure when the expression is a `Result` record literal.
+    pub result_literal: Option<ResultLiteral>,
+}
+
+/// Structure of a literal `Result` record (`{_tag: "Ok", value: ...}` or `{_tag: "Err", error: ...}`).
+#[derive(Debug, Clone)]
+pub enum ResultLiteral {
+    Ok {
+        value_line: usize,
+        value_ty: Type,
+        value_literal: Option<Value>,
+    },
+    Err {
+        tag: Option<String>,
+        data_line: usize,
+        data_ty: Type,
+        data_literal: Option<Value>,
+    },
+    Malformed {
+        reason: String,
+    },
+}
+
+/// Parse `parse_source` (typically with line 0 replaced by the `$usage` prelude) and collect statically reachable exit returns of the script's entrypoint.
+///
+/// Returns an empty list if the script has Nushell parse errors so editors and checkers do not emit spurious output-type diagnostics on syntactically incomplete code.
+pub fn collect_exit_returns(
+    parse_source: &str,
+    header_source: &str,
+    file: Option<&Path>,
+    handler: Option<&str>,
+    nu_lib_dirs: &[PathBuf],
+) -> Vec<ExitReturn> {
+    let engine = build_engine(file, nu_lib_dirs);
+    let prog = parse_program(&engine, parse_source, file);
+    if !prog.working_set.parse_errors.is_empty() {
+        return Vec::new();
+    }
+    let has_prelude = parse_source != header_source;
+    collect_from_program(&prog, handler, has_prelude)
+}
+
+pub(crate) fn collect_from_program(
+    prog: &ParsedProgram<'_>,
+    handler: Option<&str>,
+    has_prelude: bool,
+) -> Vec<ExitReturn> {
+    let is_prelude_decl = |decl_id: nu_protocol::DeclId| -> bool {
+        has_prelude
+            && prog
+                .working_set
+                .get_decl(decl_id)
+                .block_id()
+                .and_then(|bid| prog.working_set.get_block(bid).span)
+                .is_some_and(|s| prog.line_of(s) == 1)
+    };
+
+    let target_block: Option<Block> = if let Some(name) = handler.filter(|h| *h != "main") {
+        prog.working_set
+            .find_decl(name.as_bytes())
+            .filter(|id| prog.local_decls.contains(id) && !is_prelude_decl(*id))
+            .and_then(|id| prog.working_set.get_decl(id).block_id())
+            .map(|bid| (**prog.working_set.get_block(bid)).clone())
+    } else if let Some(main_id) = prog.entrypoint_decl.filter(|id| !is_prelude_decl(*id)) {
+        prog.working_set
+            .get_decl(main_id)
+            .block_id()
+            .map(|bid| (**prog.working_set.get_block(bid)).clone())
+    } else {
+        None
+    };
+
+    let mut collector = Collector {
+        prog,
+        consts: HashMap::new(),
+        exits: Vec::new(),
+    };
+
+    if let Some(block) = target_block {
+        collector.walk_block(&block, false, false, true);
+    } else {
+        let root = (*prog.root_block).clone();
+        collector.walk_block(&root, true, has_prelude, true);
+    }
+
+    collector.exits
+}
+
+struct Collector<'a> {
+    prog: &'a ParsedProgram<'a>,
+    consts: HashMap<VarId, Value>,
+    exits: Vec<ExitReturn>,
+}
+
+impl Collector<'_> {
+    fn walk_block(
+        &mut self,
+        block: &Block,
+        skip_preamble: bool,
+        skip_line_one: bool,
+        is_tail: bool,
+    ) {
+        let preamble_end = self.prog.base_offset + self.prog.preamble_len;
+        let pipelines: Vec<_> = block
+            .pipelines
+            .iter()
+            .filter(|p| {
+                let Some(first) = p.elements.first() else {
+                    return false;
+                };
+                if skip_preamble && first.expr.span.start < preamble_end {
+                    return false;
+                }
+                if skip_line_one && self.prog.line_of(first.expr.span) == 1 {
+                    return false;
+                }
+                true
+            })
+            .collect();
+
+        if pipelines.is_empty() {
+            if is_tail {
+                let line = block.span.map(|s| self.prog.line_of(s)).unwrap_or(1);
+                self.exits.push(ExitReturn {
+                    line,
+                    ty: Type::Nothing,
+                    literal: Some(Value::nothing(Span::unknown())),
+                    result_literal: None,
+                });
+            }
+            return;
+        }
+
+        for (idx, pipeline) in pipelines.iter().enumerate() {
+            let stmt_is_tail = is_tail && idx + 1 == pipelines.len();
+            self.walk_pipeline(pipeline, stmt_is_tail);
+        }
+    }
+
+    fn walk_pipeline(&mut self, pipeline: &nu_protocol::ast::Pipeline, is_tail: bool) {
+        if pipeline.elements.is_empty() {
+            return;
+        }
+        if pipeline.elements.len() == 1 {
+            self.walk_expr(&pipeline.elements[0].expr, is_tail);
+            return;
+        }
+        // Multi-stage pipeline: scan earlier stages for `return`, then evaluate tail stage type.
+        for elem in &pipeline.elements[..pipeline.elements.len() - 1] {
+            self.walk_expr(&elem.expr, false);
+        }
+        let last = &pipeline.elements[pipeline.elements.len() - 1].expr;
+        self.scan_returns_in_expr(last);
+        if !is_tail {
+            return;
+        }
+        if self.is_diverging(last) {
+            return;
+        }
+        let ty = self.expr_type(last);
+        self.exits.push(ExitReturn {
+            line: self.prog.line_of(last.span),
+            ty,
+            literal: None,
+            result_literal: None,
+        });
+    }
+
+    fn walk_expr(&mut self, expr: &Expression, is_tail: bool) {
+        match &expr.expr {
+            Expr::Call(call) => {
+                let name = self
+                    .prog
+                    .working_set
+                    .get_decl(call.decl_id)
+                    .name()
+                    .to_string();
+                match name.as_str() {
+                    "def" | "export def" | "alias" | "export alias" | "use" | "export use"
+                    | "module" | "export module" | "extern" | "export extern" | "overlay use" => {
+                        if is_tail {
+                            self.exits.push(ExitReturn {
+                                line: self.prog.line_of(expr.span),
+                                ty: Type::Nothing,
+                                literal: Some(Value::nothing(Span::unknown())),
+                                result_literal: None,
+                            });
+                        }
+                        return;
+                    }
+                    "let" | "const" => {
+                        let lhs = call.positional_iter().next().and_then(extract_var_decl);
+                        if let Some(rhs) = call.positional_iter().nth(1) {
+                            self.scan_returns_in_expr(rhs);
+                            if let (Some(vid), Some(val)) = (lhs, self.eval_const(rhs)) {
+                                self.consts.insert(vid, val);
+                            } else if let Some(vid) = lhs {
+                                self.consts.remove(&vid);
+                            }
+                        }
+                        if is_tail {
+                            self.exits.push(ExitReturn {
+                                line: self.prog.line_of(expr.span),
+                                ty: Type::Nothing,
+                                literal: Some(Value::nothing(Span::unknown())),
+                                result_literal: None,
+                            });
+                        }
+                        return;
+                    }
+                    "mut" => {
+                        if let Some(vid) = call.positional_iter().next().and_then(extract_var_decl)
+                        {
+                            self.consts.remove(&vid);
+                        }
+                        if let Some(rhs) = call.positional_iter().nth(1) {
+                            self.scan_returns_in_expr(rhs);
+                        }
+                        if is_tail {
+                            self.exits.push(ExitReturn {
+                                line: self.prog.line_of(expr.span),
+                                ty: Type::Nothing,
+                                literal: Some(Value::nothing(Span::unknown())),
+                                result_literal: None,
+                            });
+                        }
+                        return;
+                    }
+                    "return" => {
+                        if let Some(arg) = call.positional_iter().next() {
+                            self.walk_expr(arg, true);
+                        } else {
+                            self.exits.push(ExitReturn {
+                                line: self.prog.line_of(expr.span),
+                                ty: Type::Nothing,
+                                literal: Some(Value::nothing(Span::unknown())),
+                                result_literal: None,
+                            });
+                        }
+                        return;
+                    }
+                    "error make" | "exit" => {
+                        // Diverging statement: never produces a normal return value.
+                        return;
+                    }
+                    "if" => {
+                        let pos: Vec<&Expression> = call.positional_iter().collect();
+                        if let Some(cond) = pos.first() {
+                            self.scan_returns_in_expr(cond);
+                        }
+                        let saved = self.consts.clone();
+                        if let Some(then_expr) = pos.get(1) {
+                            self.walk_branch_expr(then_expr, is_tail);
+                        }
+                        self.consts = saved.clone();
+                        if let Some(else_expr) = pos.get(2) {
+                            self.walk_branch_expr(else_expr, is_tail);
+                        } else if is_tail {
+                            // `if cond { ... }` with no `else` yields `nothing` when condition is false.
+                            self.exits.push(ExitReturn {
+                                line: self.prog.line_of(expr.span),
+                                ty: Type::Nothing,
+                                literal: Some(Value::nothing(Span::unknown())),
+                                result_literal: None,
+                            });
+                        }
+                        self.consts = saved;
+                        return;
+                    }
+                    "match" => {
+                        let pos: Vec<&Expression> = call.positional_iter().collect();
+                        if let Some(scrut) = pos.first() {
+                            self.scan_returns_in_expr(scrut);
+                        }
+                        let saved = self.consts.clone();
+                        if let Some(arms_expr) = pos.get(1)
+                            && let Expr::MatchBlock(arms) = &arms_expr.expr
+                        {
+                            for (_, body) in arms {
+                                self.consts = saved.clone();
+                                self.walk_branch_expr(body, is_tail);
+                            }
+                        }
+                        self.consts = saved;
+                        return;
+                    }
+                    "try" => {
+                        let pos: Vec<&Expression> = call.positional_iter().collect();
+                        let saved = self.consts.clone();
+                        if let Some(try_expr) = pos.first() {
+                            self.walk_branch_expr(try_expr, is_tail);
+                        }
+                        self.consts = saved.clone();
+                        if let Some(catch_expr) = pos.get(1) {
+                            self.walk_branch_expr(catch_expr, is_tail);
+                        }
+                        self.consts = saved;
+                        return;
+                    }
+                    "do" => {
+                        if let Some(first) = call.positional_iter().next()
+                            && let Expr::Closure(bid) = &first.expr
+                        {
+                            let blk = self.prog.working_set.get_block(*bid).clone();
+                            if blk.signature.required_positional.is_empty()
+                                && blk.signature.optional_positional.is_empty()
+                            {
+                                let saved = self.consts.clone();
+                                self.walk_block(&blk, false, false, is_tail);
+                                self.consts = saved;
+                                return;
+                            }
+                        }
+                    }
+                    "for" | "while" | "loop" => {
+                        for arg in &call.arguments {
+                            if let Some(e) = arg.expr() {
+                                self.scan_returns_in_expr(e);
+                            }
+                        }
+                        if is_tail {
+                            self.exits.push(ExitReturn {
+                                line: self.prog.line_of(expr.span),
+                                ty: Type::Nothing,
+                                literal: Some(Value::nothing(Span::unknown())),
+                                result_literal: None,
+                            });
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+                for arg in &call.arguments {
+                    if let Some(e) = arg.expr() {
+                        self.scan_returns_in_expr(e);
+                    }
+                }
+                if is_tail {
+                    self.record_value_exit(expr);
+                }
+            }
+            Expr::Subexpression(bid) | Expr::Block(bid) | Expr::RowCondition(bid) => {
+                let blk = self.prog.working_set.get_block(*bid).clone();
+                let saved = self.consts.clone();
+                self.walk_block(&blk, false, false, is_tail);
+                self.consts = saved;
+            }
+            Expr::FullCellPath(fcp) if fcp.tail.is_empty() => {
+                self.walk_expr(&fcp.head, is_tail);
+            }
+            Expr::BinaryOp(lhs, op, rhs) => {
+                if let Expr::Operator(nu_protocol::ast::Operator::Assignment(_)) = &op.expr {
+                    if let Some(vid) = extract_var_id(lhs) {
+                        self.consts.remove(&vid);
+                    }
+                    self.scan_returns_in_expr(rhs);
+                    if is_tail {
+                        self.exits.push(ExitReturn {
+                            line: self.prog.line_of(expr.span),
+                            ty: Type::Nothing,
+                            literal: Some(Value::nothing(Span::unknown())),
+                            result_literal: None,
+                        });
+                    }
+                    return;
+                }
+                self.scan_returns_in_expr(lhs);
+                self.scan_returns_in_expr(rhs);
+                if is_tail {
+                    self.record_value_exit(expr);
+                }
+            }
+            _ => {
+                self.scan_returns_in_expr(expr);
+                if is_tail {
+                    self.record_value_exit(expr);
+                }
+            }
+        }
+    }
+
+    fn walk_branch_expr(&mut self, expr: &Expression, is_tail: bool) {
+        match &expr.expr {
+            Expr::Block(bid) | Expr::Subexpression(bid) => {
+                let blk = self.prog.working_set.get_block(*bid).clone();
+                self.walk_block(&blk, false, false, is_tail);
+            }
+            Expr::Closure(bid) => {
+                let blk = self.prog.working_set.get_block(*bid).clone();
+                self.walk_block(&blk, false, false, is_tail);
+            }
+            _ => self.walk_expr(expr, is_tail),
+        }
+    }
+
+    /// Scan an expression in non-tail position solely for explicit `return` statements (stopping at nested `def` and closure boundaries).
+    fn scan_returns_in_expr(&mut self, expr: &Expression) {
+        match &expr.expr {
+            Expr::Call(call) => {
+                let name = self.prog.working_set.get_decl(call.decl_id).name();
+                if matches!(
+                    name,
+                    "def" | "export def" | "alias" | "export alias" | "use" | "export use"
+                ) {
+                    return;
+                }
+                if name == "return" {
+                    self.walk_expr(expr, true);
+                    return;
+                }
+                if name == "if" || name == "match" || name == "try" {
+                    self.walk_expr(expr, false);
+                    return;
+                }
+                for arg in &call.arguments {
+                    if let Some(e) = arg.expr() {
+                        if matches!(e.expr, Expr::Block(_) | Expr::Subexpression(_)) {
+                            self.walk_branch_expr(e, false);
+                        } else {
+                            self.scan_returns_in_expr(e);
+                        }
+                    }
+                }
+            }
+            Expr::Block(bid) | Expr::Subexpression(bid) | Expr::RowCondition(bid) => {
+                let blk = self.prog.working_set.get_block(*bid).clone();
+                let saved = self.consts.clone();
+                self.walk_block(&blk, false, false, false);
+                self.consts = saved;
+            }
+            Expr::Closure(_) => {
+                // `return` inside a closure returns from the closure, not the enclosing script.
+            }
+            Expr::FullCellPath(fcp) => self.scan_returns_in_expr(&fcp.head),
+            Expr::List(items) => {
+                for item in items {
+                    self.scan_returns_in_expr(item.expr());
+                }
+            }
+            Expr::Record(items) => {
+                for item in items {
+                    match item {
+                        RecordItem::Pair(k, v) => {
+                            self.scan_returns_in_expr(k);
+                            self.scan_returns_in_expr(v);
+                        }
+                        RecordItem::Spread(_, e) => self.scan_returns_in_expr(e),
+                    }
+                }
+            }
+            Expr::Table(tbl) => {
+                for col in tbl.columns.iter() {
+                    self.scan_returns_in_expr(col);
+                }
+                for row in tbl.rows.iter() {
+                    for cell in row.iter() {
+                        self.scan_returns_in_expr(cell);
+                    }
+                }
+            }
+            Expr::BinaryOp(l, _, r) => {
+                self.scan_returns_in_expr(l);
+                self.scan_returns_in_expr(r);
+            }
+            Expr::UnaryNot(inner) => self.scan_returns_in_expr(inner),
+            Expr::StringInterpolation(parts) | Expr::GlobInterpolation(parts, _) => {
+                for p in parts {
+                    self.scan_returns_in_expr(p);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn is_diverging(&self, expr: &Expression) -> bool {
+        if let Expr::Call(call) = &expr.expr {
+            let name = self.prog.working_set.get_decl(call.decl_id).name();
+            return matches!(name, "error make" | "exit");
+        }
+        false
+    }
+
+    fn record_value_exit(&mut self, expr: &Expression) {
+        let line = self.prog.line_of(expr.span);
+        let ty = self.expr_type(expr);
+        let literal = self.eval_const(expr);
+        let result_literal = self.extract_result_literal(expr);
+        self.exits.push(ExitReturn {
+            line,
+            ty,
+            literal,
+            result_literal,
+        });
+    }
+
+    fn expr_type(&self, expr: &Expression) -> Type {
+        match &expr.expr {
+            Expr::Record(items) => {
+                let mut cols = Vec::new();
+                for item in items {
+                    match item {
+                        RecordItem::Pair(k, v) => {
+                            if let Some(key) = static_literal_string(k) {
+                                cols.push((key, self.expr_type(v)));
+                            } else {
+                                return expr.ty.clone();
+                            }
+                        }
+                        RecordItem::Spread(_, _) => return expr.ty.clone(),
+                    }
+                }
+                Type::Record(cols.into())
+            }
+            Expr::List(items) if !items.is_empty() => {
+                if expr.ty != Type::Any {
+                    expr.ty.clone()
+                } else {
+                    Type::List(Box::new(Type::Any))
+                }
+            }
+            Expr::Nothing => Type::Nothing,
+            Expr::Int(_) => Type::Int,
+            Expr::Float(_) => Type::Float,
+            Expr::Bool(_) => Type::Bool,
+            Expr::String(_) | Expr::RawString(_) | Expr::StringInterpolation(_) => Type::String,
+            Expr::DateTime(_) => Type::Date,
+            Expr::Binary(_) => Type::Binary,
+            _ => expr.ty.clone(),
+        }
+    }
+
+    fn eval_const(&self, expr: &Expression) -> Option<Value> {
+        let span = Span::unknown();
+        match &expr.expr {
+            Expr::Nothing => Some(Value::nothing(span)),
+            Expr::Bool(b) => Some(Value::bool(*b, span)),
+            Expr::Int(i) => Some(Value::int(*i, span)),
+            Expr::Float(f) => Some(Value::float(*f, span)),
+            Expr::String(s) | Expr::RawString(s) => Some(Value::string(s.clone(), span)),
+            Expr::DateTime(dt) => Some(Value::date(*dt, span)),
+            Expr::Binary(bytes) => Some(Value::binary(bytes.clone(), span)),
+            Expr::ValueWithUnit(vwu) => {
+                let unit: Unit = vwu.unit.item;
+                match &vwu.expr.expr {
+                    Expr::Int(n) => unit.build_value(*n, span).ok(),
+                    Expr::Float(f) => {
+                        let base = unit.build_value(1, span).ok()?;
+                        base.mul(span, &Value::float(*f, span), span).ok()
+                    }
+                    _ => None,
+                }
+            }
+            Expr::Var(vid) => self.consts.get(vid).cloned(),
+            Expr::FullCellPath(fcp) if fcp.tail.is_empty() => self.eval_const(&fcp.head),
+            Expr::Subexpression(bid) | Expr::Block(bid) => {
+                let blk = self.prog.working_set.get_block(*bid);
+                if blk.pipelines.len() == 1 && blk.pipelines[0].elements.len() == 1 {
+                    self.eval_const(&blk.pipelines[0].elements[0].expr)
+                } else {
+                    None
+                }
+            }
+            Expr::List(items) => {
+                let mut vals = Vec::with_capacity(items.len());
+                for item in items {
+                    match item {
+                        ListItem::Item(e) => vals.push(self.eval_const(e)?),
+                        ListItem::Spread(_, _) => return None,
+                    }
+                }
+                Some(Value::list(vals, span))
+            }
+            Expr::Record(items) => {
+                let mut rec = Record::new();
+                for item in items {
+                    match item {
+                        RecordItem::Pair(k, v) => {
+                            let key = static_literal_string(k)?;
+                            let val = self.eval_const(v)?;
+                            rec.push(key, val);
+                        }
+                        RecordItem::Spread(_, _) => return None,
+                    }
+                }
+                Some(Value::record(rec, span))
+            }
+            Expr::Table(tbl) => {
+                let mut cols = Vec::with_capacity(tbl.columns.len());
+                for col in tbl.columns.iter() {
+                    cols.push(static_literal_string(col)?);
+                }
+                let mut rows = Vec::with_capacity(tbl.rows.len());
+                for row in tbl.rows.iter() {
+                    let mut rec = Record::new();
+                    for (col, cell) in cols.iter().zip(row.iter()) {
+                        rec.push(col.clone(), self.eval_const(cell)?);
+                    }
+                    rows.push(Value::record(rec, span));
+                }
+                Some(Value::list(rows, span))
+            }
+            _ => None,
+        }
+    }
+
+    fn extract_result_literal(&self, expr: &Expression) -> Option<ResultLiteral> {
+        let items = match &expr.expr {
+            Expr::Record(items) => items,
+            Expr::FullCellPath(fcp) if fcp.tail.is_empty() => {
+                return self.extract_result_literal(&fcp.head);
+            }
+            _ => return None,
+        };
+        let mut tag: Option<String> = None;
+        let mut has_tag_field = false;
+        let mut has_spread = false;
+        let mut value_expr: Option<&Expression> = None;
+        let mut error_expr: Option<&Expression> = None;
+        for item in items {
+            match item {
+                RecordItem::Pair(k, v) => match static_literal_string(k).as_deref() {
+                    Some("_tag") => {
+                        has_tag_field = true;
+                        tag = static_literal_string(v);
+                    }
+                    Some("value") => value_expr = Some(v),
+                    Some("error") => error_expr = Some(v),
+                    _ => {}
+                },
+                RecordItem::Spread(_, _) => has_spread = true,
+            }
+        }
+        if has_spread {
+            return None;
+        }
+        if !has_tag_field {
+            return Some(ResultLiteral::Malformed {
+                reason: "record literal is missing `_tag` (`\"Ok\"` or `\"Err\"`)".into(),
+            });
+        }
+        match tag.as_deref() {
+            Some("Ok") => {
+                let Some(v) = value_expr else {
+                    return Some(ResultLiteral::Malformed {
+                        reason: "`Ok` record literal is missing `value` field".into(),
+                    });
+                };
+                Some(ResultLiteral::Ok {
+                    value_line: self.prog.line_of(v.span),
+                    value_ty: self.expr_type(v),
+                    value_literal: self.eval_const(v),
+                })
+            }
+            Some("Err") => {
+                let Some(e) = error_expr else {
+                    return Some(ResultLiteral::Malformed {
+                        reason: "`Err` record literal is missing `error` field".into(),
+                    });
+                };
+                if let Expr::Record(err_items) = &e.expr {
+                    let mut err_tag = None;
+                    let mut has_err_tag = false;
+                    let mut data_expr = None;
+                    for item in err_items {
+                        if let RecordItem::Pair(k, v) = item {
+                            match static_literal_string(k).as_deref() {
+                                Some("_tag") => {
+                                    has_err_tag = true;
+                                    err_tag = static_literal_string(v);
+                                }
+                                Some("data") => data_expr = Some(v),
+                                _ => {}
+                            }
+                        } else {
+                            return None;
+                        }
+                    }
+                    if !has_err_tag {
+                        return Some(ResultLiteral::Malformed {
+                            reason: "`Err.error` record literal is missing `_tag` field".into(),
+                        });
+                    }
+                    let Some(d) = data_expr else {
+                        return Some(ResultLiteral::Malformed {
+                            reason: "`Err.error` record literal is missing `data` field".into(),
+                        });
+                    };
+                    Some(ResultLiteral::Err {
+                        tag: err_tag,
+                        data_line: self.prog.line_of(d.span),
+                        data_ty: self.expr_type(d),
+                        data_literal: self.eval_const(d),
+                    })
+                } else {
+                    None
+                }
+            }
+            Some(other) => Some(ResultLiteral::Malformed {
+                reason: format!(
+                    "unexpected Result `_tag` `{other}` (expected `\"Ok\"` or `\"Err\"`)"
+                ),
+            }),
+            None => None,
+        }
+    }
+}
+
+fn extract_var_decl(expr: &Expression) -> Option<VarId> {
+    match &expr.expr {
+        Expr::VarDecl(vid) => Some(*vid),
+        Expr::FullCellPath(fcp) if fcp.tail.is_empty() => extract_var_decl(&fcp.head),
+        _ => None,
+    }
+}
+
+fn extract_var_id(expr: &Expression) -> Option<VarId> {
+    match &expr.expr {
+        Expr::Var(vid) => Some(*vid),
+        Expr::FullCellPath(fcp) if fcp.tail.is_empty() => extract_var_id(&fcp.head),
+        _ => None,
+    }
+}
