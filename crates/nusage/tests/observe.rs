@@ -390,10 +390,16 @@ fn mise_project(task: &str) -> Option<(TempDir, Command)> {
     }
     let (temp, mut cmd) = project("mise", "")?;
     let dir = temp.path();
-    let shell = serde_json::to_string(&format!(r#""{}" -n -c"#, installed_nu().unwrap())).unwrap();
+    let nu = installed_nu().unwrap();
+    let shell = serde_json::to_string(&format!(r#""{nu}" -n -c"#)).unwrap();
+    // File tasks run outside the configured inline shell. Give their shebang
+    // interpreter the same Nu even when Mise rebuilds PATH for this project.
+    let bin = serde_json::to_string(Path::new(nu).parent().unwrap()).unwrap();
     fs::write(
         dir.join("mise.toml"),
-        format!("[task_config]\nshell = {shell}\n[tasks.record]\n{task}\n"),
+        format!(
+            "[env]\n_.path = [{bin}]\n[task_config]\nshell = {shell}\n[tasks.record]\n{task}\n"
+        ),
     )
     .unwrap();
     cmd.arg("--mise")
@@ -405,6 +411,7 @@ fn mise_project(task: &str) -> Option<(TempDir, Command)> {
             dir.join(".mise-config/config.toml"),
         )
         .env_remove("MISE_TASK_NAME")
+        .env_remove("MISE_NU_VERSION")
         .env_remove("MISE_ENV")
         .env_remove("__MISE_DIFF")
         .env_remove("__MISE_ORIG_PATH")
@@ -543,7 +550,11 @@ fn observe_mise_checks_both_file_argv_and_task_binding() {
             );
             assert!(!received.exists());
         } else {
-            assert!(out.status.success(), "{out:?}");
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&stream(&events(&out.stdout), "stderr"))
+            );
             let got: Value = serde_json::from_slice(&fs::read(received).unwrap()).unwrap();
             assert_eq!(got, serde_json::json!(["--format", "--format"]));
         }
