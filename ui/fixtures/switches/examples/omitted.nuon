@@ -1,0 +1,33 @@
+{
+  expect: {
+    fields: [[name Alice]]
+    argv: [Alice]
+    diagnostics: []
+  }
+  edits: [
+    {
+      set: {trace: false}
+      expect: {
+        fields: [[name Alice] [trace "false"]]
+        argv: [Alice "--trace=false"]
+        trace: {checked: false, origin: argv}
+      }
+    }
+    {
+      set: {force: true}
+      expect: {
+        fields: [[name Alice] [trace "false"] [force "true"]]
+        argv: [Alice "--trace=false" --force]
+        force: {checked: true, origin: argv}
+      }
+    }
+    {
+      set: {force: false}
+      expect: {
+        fields: [[name Alice] [trace "false"]]
+        argv: [Alice "--trace=false"]
+        force: {checked: false}
+      }
+    }
+  ]
+}

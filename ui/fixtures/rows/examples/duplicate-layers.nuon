@@ -1,0 +1,28 @@
+{
+  expect: {
+    fields: [
+      [id dusk]
+      [loras.1.strength "0.25"] [loras.1.lora mist]
+      [loras.2.strength "0.5"] [loras.2.lora mist]
+    ]
+    argv: ["--id=dusk" "--strength=0.25" mist "--strength=0.5" mist]
+    diagnostics: []
+  }
+  edits: [
+    {
+      set: {loras.2.strength: oops}
+      expect: {
+        argv: ["--id=dusk" "--strength=0.25" mist "--strength=oops" mist]
+        errors: {loras.2.strength: "Enter a finite number, such as 0.75."}
+        valid: false
+      }
+    }
+    {
+      set: {loras.2.strength: "0.75"}
+      expect: {
+        argv: ["--id=dusk" "--strength=0.25" mist "--strength=0.75" mist]
+        diagnostics: []
+      }
+    }
+  ]
+}

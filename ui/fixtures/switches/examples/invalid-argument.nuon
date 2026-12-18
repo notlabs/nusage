@@ -1,0 +1,11 @@
+{
+  argv: [Alice "--trace=oops"]
+  expect: {
+    editable: false
+    status: Rejected
+    valid: false
+    fields: null
+    argv: [Alice "--trace=oops"]
+    diagnostics: ["Invalid value for trace: oops: expected `true` or `false`"]
+  }
+}

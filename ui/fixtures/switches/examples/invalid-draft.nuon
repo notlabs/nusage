@@ -1,0 +1,29 @@
+{
+  cmd: []
+  draft: [{key: name, value: Alice} {key: trace, value: oops}]
+  expect: {
+    editable: true
+    fields: [[name Alice] [trace oops]]
+    argv: null
+    diagnostics: ["--trace expects true or false"]
+  }
+  edits: [
+    {
+      set: {name: Bob}
+      expect: {
+        fields: [[name Bob] [trace oops]]
+        argv: null
+        diagnostics: ["--trace expects true or false"]
+      }
+    }
+    {
+      omit: trace
+      expect: {
+        fields: [[name Bob]]
+        trace: {checked: true, origin: default}
+        argv: [Bob]
+        diagnostics: []
+      }
+    }
+  ]
+}

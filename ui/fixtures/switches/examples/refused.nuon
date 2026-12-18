@@ -1,0 +1,11 @@
+{
+  argv: [Alice --bogus]
+  expect: {
+    editable: false
+    status: Rejected
+    valid: false
+    fields: null
+    argv: [Alice --bogus]
+    diagnostics: ["Invalid flag `--bogus`: no such flag"]
+  }
+}
