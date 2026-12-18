@@ -17,6 +17,10 @@ That's why Usage gets to decide while it can still tell who supplied what.
 Once a generated Nu signature has filled in a default, even a perfect implementation of the group rule is too late.
 There's no function of that record alone that can give both answers.
 
+This loss of injectivity matters for some questions and is harmless for others.
+We can still tell whether the effective format is `tar`.
+The same distinction arises when an [Effect Schema decoder supplies a missing key](https://github.com/Effect-TS/effect/blob/main/packages/effect/SCHEMA.md#decoding-defaults).
+
 ## What replay can promise
 
 A bound record still contains enough information to reject an out-of-range literal choice or a malformed second row.

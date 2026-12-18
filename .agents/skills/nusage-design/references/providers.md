@@ -25,4 +25,19 @@ One subtle case in the [provider tests](../../../../crates/nusage/tests/provider
 The final [[binding]] contains a known literal. Usage can still reject the earlier occurrence.
 Even knowing the right validator doesn't help if we wait until the occurrence has disappeared.
 
+## What can two rows share?
+
+The [lookup test](../../../../crates/nusage/tests/interpret.rs) applies `a` twice, then `b`.
+It also supplies `--also a` through the same provider. Here are just the IDs and strengths.
+
+```nu
+[{id: a, strength: 1.0}, {id: a, strength: 0.6}, {id: b, strength: 0.8}]
+```
+
+In one call the provider sees two IDs. The handler gets three rows and a flag.
+Sharing the lookup gives all three uses of `a` the same answer.
+Sharing the row would lose a strength. Which row would we blame for a bad edit?
+That's why the [[representations]] used by the editor carry positions as well as values.
+
 [binding]: binding.md "How can two calls agree on every value and disagree on validity?"
+[representations]: representations.md "What belongs in the shared representation?"

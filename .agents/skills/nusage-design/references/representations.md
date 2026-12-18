@@ -8,6 +8,17 @@ Choosing `Value` or `Expr` leaves each side free to do the work that actually di
 
 The interesting limit is the first consumer for whom that structure would lose information.
 
+## Does this command have a JSON flag?
+
+For `tool ls`, the [generated Nu signature](../../../../crates/nusage/tests/model.rs) leaves out `--json`.
+The wrapper already selects JSON. What would flipping that switch do?
+
+Now reopen a [draft](../../../../crates/nusage/tests/wrapper_preview.rs) of `tool ls -J a`.
+The caller explicitly selected JSON.
+A reader using only the generated signature would reject `-J` or forget who supplied it.
+The same declaration answers two questions. What can I ask the wrapper to do?
+What did the caller ask the binary to do?
+
 ## The same text can have different types
 
 The [typed replay test](../../../../crates/nusage/tests/typed_replay.rs) passes the very same timestamp as a label and as a datetime.
