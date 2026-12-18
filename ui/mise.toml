@@ -1,5 +1,9 @@
 [_.nusage.project]
 
+[settings]
+# The Actions runner exports the workspace build ahead of Mise's shims.
+activate_aggressive = true
+
 [tools]
 "github:cablehead/http-nu" = "0.19.1"
 "github:notlabs/nusage" = { version = "0.2.0", version_prefix = "v" }
