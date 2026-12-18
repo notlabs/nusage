@@ -1,5 +1,5 @@
 //! What a Nushell plugin of nusage's shares, so that a plugin is its commands and nothing else.
-//! A plugin here stands for a command line: the hot path of a CLI whose wrappers a module already carries, inside the interpreter rather than a process per call.
+//! A plugin here stands for a command line: a CLI's commands inside the interpreter rather than a process per call.
 //! So the plugin's commands are the CLI's, by the same usage spec, and the spec is the one place the interface is declared: [`commands`] reads the spec into nusage's command model, and [`signature`] writes a command of it as the signature a plugin declares, named as the module's wrappers are named, `<bin> <command>`, with the same parameters, types and help.
 //! A plugin registered under the CLI's name shadows the external of the same words, and a shell without the plugin runs the external where the plugin would answer.
 //!
