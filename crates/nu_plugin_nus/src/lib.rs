@@ -1,6 +1,6 @@
-//! nusage's commands as a Nushell plugin: the same commands as the CLI, with the same parameters, by the CLI's own usage spec, which `usage-rs` derives from the CLI and the plugin reads at startup.
-//! A module whose wrappers call `nus validate` calls this plugin when it is registered and the `nus` binary when it is not, the words being the same; the plugin's process lives across calls, so a module that checks every output pays no process per check.
-//! Where the CLI prints and exits, a plugin command returns the data: the findings, as a table, not a line each on standard error and an exit code.
+//! nusage's commands as a Nushell plugin ([`Commands`]): each the CLI's command of the same words, with the same parameters, by the CLI's own usage spec, which `usage-rs` derives from the CLI and the plugin reads at startup.
+//! A call of those words (such as `nus rpc call` or `nus grpc call` in protocol wrappers) reaches the plugin when it is registered and the `nus` binary when it is not; one written `^nus`, as generated modules call `^nus validate`, reaches the binary.
+//! Where the CLI prints and exits, a plugin command returns structured Nushell data (such as validation findings as a table rather than a line each on standard error and an exit code).
 
 use nusage::commands::Commands;
 use nusage_plugin::nu_plugin::{Plugin, PluginCommand};
