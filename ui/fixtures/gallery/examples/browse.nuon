@@ -1,0 +1,23 @@
+{
+  expect: {
+    fields: [[fixture subcommands/nested-defaults]]
+    view: {value: preview, origin: default}
+    argv: [subcommands/nested-defaults]
+  }
+  edits: [
+    {
+      set: {view: spec}
+      expect: {
+        view: {value: spec, origin: argv}
+        argv: [subcommands/nested-defaults "--view=spec"]
+      }
+    }
+    {
+      omit: view
+      expect: {
+        view: {value: preview, origin: default}
+        argv: [subcommands/nested-defaults]
+      }
+    }
+  ]
+}

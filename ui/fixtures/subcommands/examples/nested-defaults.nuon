@@ -1,0 +1,39 @@
+{
+  expect: {
+    command: [db migrate]
+    fields: [[target dev]]
+    color: {checked: true, origin: default}
+    limit: {origin: default}
+    argv: [db migrate dev]
+    diagnostics: []
+  }
+  edits: [
+    {
+      set: {color: false}
+      expect: {
+        fields: [[target dev] [color "false"]]
+        color: {checked: false, origin: argv}
+        argv: [db migrate dev --no-color]
+        diagnostics: []
+      }
+    }
+    {
+      set: {color: true}
+      expect: {
+        fields: [[target dev] [color "true"]]
+        color: {checked: true, origin: argv}
+        argv: [db migrate dev --color]
+        diagnostics: []
+      }
+    }
+    {
+      omit: color
+      expect: {
+        fields: [[target dev]]
+        color: {checked: true, origin: default}
+        argv: [db migrate dev]
+        diagnostics: []
+      }
+    }
+  ]
+}

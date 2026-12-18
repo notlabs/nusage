@@ -1,0 +1,11 @@
+{
+  "name": "nus-ui-interactions",
+  "private": true,
+  "scripts": {
+    "browser": "playwright install chromium --only-shell",
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.1"
+  }
+}

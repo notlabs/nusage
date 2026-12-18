@@ -1,0 +1,9 @@
+{
+  expect: {
+    editable: false
+    status: Offline
+    fields: null
+    argv: [dispatch --verbose build prod]
+    diagnostics: ["unexpected word: build"]
+  }
+}

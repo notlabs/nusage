@@ -1,0 +1,10 @@
+{
+  argv: [db migrate dev --limit "10"]
+  expect: {
+    command: [db migrate]
+    fields: [[target dev] [limit "10"]]
+    limit: {origin: argv}
+    argv: [db migrate dev "--limit=10"]
+    diagnostics: []
+  }
+}

@@ -1,0 +1,13 @@
+{
+  argv: [db migrate dev --limit "7" --limit "10"]
+  expect: {
+    command: [db migrate]
+    editable: false
+    status: Bound
+    valid: true
+    fields: null
+    argv: [db migrate dev --limit "7" --limit "10"]
+    limit: {value: 10, origin: argv}
+    diagnostics: []
+  }
+}

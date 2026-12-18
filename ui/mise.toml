@@ -1,0 +1,56 @@
+[_.nusage.project]
+
+[tools]
+"github:cablehead/http-nu" = "0.19.1"
+"github:notlabs/nusage" = { version = "0.2.0", version_prefix = "v" }
+
+[env]
+# Keep the script shebang and the HTTP process on the same release, even
+# when the parent project prepends its development build to PATH.
+_.path = { path = "{{ tools['notlabs/nusage'].path }}", tools = true }
+UI_NUS = { value = "{{ tools['notlabs/nusage'].path }}/nus", tools = true }
+
+[daemons.usage-gallery]
+task = "//ui:serve"
+autostart = false
+port = { expect = [7332], bump = false }
+ready_port = 7332
+proxy = false
+
+[tasks.gallery]
+description = "Start the Usage Gallery in Pitchfork at http://127.0.0.1:7332/"
+run = "exec mise daemons start usage-gallery"
+dir = "{{ config_root }}"
+
+[tasks.browse]
+description = "Browse the same fixtures from the command line"
+file = "fixtures/gallery/gallery/mod.nu"
+dir = "{{ config_root }}/fixtures/gallery/gallery"
+raw_args = true
+
+[tasks.serve]
+description = "Serve the Usage Gallery in the foreground"
+run = "exec nu --no-config-file gallery/serve.nu"
+dir = "{{ config_root }}"
+
+[tasks.check]
+alias = "test"
+description = "Check Usage controls, fixture pages, draft edits and immutable HTTP history"
+file = "tests/check.nu"
+dir = "{{ config_root }}"
+
+[tasks."test:browser-deps"]
+description = "Install the gallery's pinned Playwright test runner"
+dir = "{{ config_root }}/tests/browser"
+tools = { node = "24.22.3" }
+sources = ["package.json", "package-lock.json"]
+outputs = ["node_modules/.package-lock.json"]
+run = "npm ci --no-fund --no-audit"
+
+[tasks."test:interactions"]
+description = "Exercise the gallery through named controls in an isolated Chromium browser"
+depends = ["test:browser-deps"]
+dir = "{{ config_root }}/tests/browser"
+tools = { node = "24.22.3" }
+env = { PLAYWRIGHT_SKIP_BROWSER_GC = "1" }
+run = ["npm run browser", "nu --no-config-file run.nu"]
