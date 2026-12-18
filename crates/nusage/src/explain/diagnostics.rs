@@ -1,8 +1,9 @@
 //! Keep the parser's evidence when it exists. Never recover a path by parsing prose.
-use super::occurrences::path;
+use super::occurrences::{path, same_field};
 use nusage_model::{Command, Param, ParamKind, identifier, value_from_text};
 use serde_json::{Value, json};
 use usage::error::UsageErr;
+use usage::parse::{ParseOutput, ParseValue};
 
 pub(super) fn deferred(
     check: &crate::route::Pending,
@@ -78,7 +79,12 @@ pub(super) fn locate(issue: &mut Value, field: &Value) {
 }
 
 /// A refused flag can retain its declaration even when the value has no token role.
-pub(super) fn refusal(why: &str, tokens: &[usage::parse::TokenBinding], fields: &[Value]) -> Value {
+pub(super) fn refusal(
+    why: &str,
+    tokens: &[usage::parse::TokenBinding],
+    fields: &[Value],
+    parsed: Option<&ParseOutput>,
+) -> Value {
     use usage::parse::TokenRole;
     let mut item = issue("refused", "error", why);
     if let Some(t) = tokens.iter().find(|t| {
@@ -99,7 +105,18 @@ pub(super) fn refusal(why: &str, tokens: &[usage::parse::TokenBinding], fields: 
     if let Some(TokenRole::Flag { flag, .. }) = token.roles.last()
         && flag.arg.as_ref().is_some_and(|a| a.required)
     {
-        let target = json!(path("flags", &flag.name, None));
+        let clause = parsed
+            .filter(|out| crate::route::scoped(out, "flags", &flag.name))
+            .and_then(|out| out.cmd.clause.as_ref())
+            .map(|clause| {
+                let row = tokens[..=i]
+                    .iter()
+                    .flat_map(|t| &t.roles)
+                    .filter(|role| matches!(role, TokenRole::ClauseSeparator { .. }))
+                    .count();
+                (clause.name.as_str(), row)
+            });
+        let target = json!(path("flags", &flag.name, clause));
         item["occurrence"] = json!(fields.iter().filter(|f| f["path"] == target).count());
         item["path"] = target;
         item["tokens"] = json!([token.index]);
@@ -113,10 +130,91 @@ pub(super) fn refusal(why: &str, tokens: &[usage::parse::TokenBinding], fields: 
     item
 }
 
-pub(super) fn native(error: &UsageErr, out: &usage::parse::ParseOutput, fields: &[Value]) -> Value {
+/// Match errors that lack a row number against the rows Usage bound.
+fn native_path(
+    error: &UsageErr,
+    out: &ParseOutput,
+    fields: &[Value],
+    section: &str,
+    name: &str,
+) -> Vec<Value> {
     use UsageErr::*;
-    let arg = |name: &str| Some(path("args", name, None));
-    let flag = |name: &str| Some(path("flags", name, None));
+    let Some(clause) = &out.cmd.clause else {
+        return path(section, name, None);
+    };
+    let rows = out.clauses.get(&clause.name).map_or(&[][..], Vec::as_slice);
+    let at = |i, key| path(section, key, Some((&clause.name, i)));
+    if matches!(error, VarArgTooFew { .. } | VarArgTooMany { .. }) {
+        // Usage 7.6 qualifies the structured name of a variadic clause
+        // positional. Compare known identifiers, never the rendered error.
+        for (i, row) in rows.iter().enumerate() {
+            for arg in row.keys().filter(|a| a.var) {
+                if name == format!("{} instance {}: {}", clause.name, i + 1, arg.name) {
+                    return at(i, &arg.name);
+                }
+            }
+        }
+    }
+    if !crate::route::scoped(out, section, name) {
+        return path(section, name, None);
+    }
+    let flags = out.clause_flags.get(&clause.name);
+    let candidates: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, args)| {
+            let value = if section == "args" {
+                args.iter().find_map(|(a, v)| (a.name == name).then_some(v))
+            } else {
+                flags?
+                    .get(i)?
+                    .iter()
+                    .find_map(|(f, v)| (f.name == name).then_some(v))
+            };
+            let matches = match error {
+                MissingFlag(_) | MissingArg(_) => value.is_none(),
+                DuplicateFlag(_) => {
+                    let target = json!(at(i, name));
+                    fields
+                        .iter()
+                        .any(|f| f["path"] == target && f["occurrence"] != 0)
+                }
+                VarFlagTooFew { got, .. }
+                | VarFlagTooMany { got, .. }
+                | VarArgTooFew { got, .. }
+                | VarArgTooMany { got, .. } => match value? {
+                    ParseValue::MultiString(v) => v.len() == *got,
+                    ParseValue::MultiBool(v) => v.len() == *got,
+                    _ => *got == 1,
+                },
+                _ => value.is_some(),
+            };
+            matches.then_some(i)
+        })
+        .collect();
+    if let [i] = candidates.as_slice() {
+        return at(*i, name);
+    }
+    // Missing flags are emitted in row order. A conditional requirement
+    // can leave several absent rows but only one error. Never guess which.
+    if let MissingFlag(_) = error {
+        let mut missing = out
+            .errors
+            .iter()
+            .filter(|e| matches!(e, MissingFlag(n) if n == name));
+        if missing.clone().count() == candidates.len()
+            && let Some(n) = missing.position(|e| std::ptr::eq(e, error))
+        {
+            return at(candidates[n], name);
+        }
+    }
+    vec![json!("clauses"), json!(identifier(&clause.name).key)]
+}
+
+pub(super) fn native(error: &UsageErr, out: &ParseOutput, fields: &[Value]) -> Value {
+    use UsageErr::*;
+    let arg = |name: &str| Some(native_path(error, out, fields, "args", name));
+    let flag = |name: &str| Some(native_path(error, out, fields, "flags", name));
     let (code, target) = match error {
         MissingFlag(name) => ("missing_flag", flag(name)),
         MissingArg(name) => ("missing_arg", arg(name)),
@@ -148,10 +246,11 @@ pub(super) fn native(error: &UsageErr, out: &usage::parse::ParseOutput, fields: 
             // Usage also uses this variant for conflicting positionals.
             if let Some(decl) = out.available_flags.get(token) {
                 ("invalid_flag", flag(&decl.name))
-            } else if out
-                .cmds
-                .iter()
-                .any(|c| c.args.iter().any(|a| a.name == *token))
+            } else if crate::route::scoped(out, "args", token)
+                || out
+                    .cmds
+                    .iter()
+                    .any(|c| c.args.iter().any(|a| a.name == *token))
             {
                 ("invalid_arg", arg(token))
             } else {
@@ -184,7 +283,9 @@ pub(super) fn native(error: &UsageErr, out: &usage::parse::ParseOutput, fields: 
             .iter()
             .filter(|f| f["path"] == item["path"])
             .collect::<Vec<_>>();
-        if matches.len() == 1 {
+        if matches!(error, DuplicateFlag(_)) && matches.len() == 2 {
+            locate(&mut item, matches[1]);
+        } else if matches.len() == 1 {
             locate(&mut item, matches[0]);
         } else {
             item["tokens"] = json!(
@@ -281,11 +382,13 @@ pub(super) fn fallback_types(
     out: &usage::parse::ParseOutput,
     fields: &[Value],
 ) -> Vec<Value> {
-    use usage::parse::ParseValue;
     let mut implicit = Vec::new();
     let mut add = |section: &str, name: &str, row, value: &ParseValue| {
         let target = json!(path(section, name, row));
-        if fields.iter().any(|f| f["path"] == target) {
+        if fields
+            .iter()
+            .any(|f| f["path"] == target && f["owner"].is_null())
+        {
             return;
         }
         let values = match value {
@@ -331,10 +434,9 @@ pub(super) fn types(cmd: &Command, fields: &[Value]) -> Vec<Value> {
             continue;
         }
         if cmd.usage.args_override_self
+            && !p.clause
             && p.kind == ParamKind::Valued
-            && fields[index + 1..]
-                .iter()
-                .any(|f| f["path"] == field["path"])
+            && fields[index + 1..].iter().any(|f| same_field(f, field))
         {
             continue;
         }

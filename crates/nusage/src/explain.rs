@@ -208,7 +208,7 @@ impl Trace {
             command = Some(path);
         }
         if let Some(why) = &refused {
-            diagnostics.push(diagnostics::refusal(why, tokens, &fields));
+            diagnostics.push(diagnostics::refusal(why, tokens, &fields, parsed));
         }
         let selected = tree.and_then(|t| {
             t.commands

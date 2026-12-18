@@ -15,6 +15,7 @@ pub(super) struct Field<'a> {
     pub(super) section: &'static str,
     pub(super) key: String,
     pub(super) param: Parameter<'a>,
+    pub(super) model: Option<&'a nusage_model::Param>,
 }
 
 /// Keep parent-only parameters at their original depth.
@@ -30,6 +31,7 @@ pub(super) fn declarations(cmd: &Command) -> Vec<Field<'_>> {
                 section: "args",
                 key: identifier(&arg.name).key,
                 param: Parameter::Arg(arg),
+                model: None,
             });
         }
         for flag in &ancestor.flags {
@@ -39,6 +41,7 @@ pub(super) fn declarations(cmd: &Command) -> Vec<Field<'_>> {
                 section: "flags",
                 key: identifier(&flag.name).key,
                 param: Parameter::Flag(flag),
+                model: None,
             });
         }
     }
@@ -49,6 +52,7 @@ pub(super) fn declarations(cmd: &Command) -> Vec<Field<'_>> {
             section: "flags",
             key: identifier(&flag.name).key,
             param: Parameter::Flag(flag),
+            model: None,
         });
     }
     for param in cmd.positionals.iter().chain(&cmd.flags) {
@@ -63,6 +67,7 @@ pub(super) fn declarations(cmd: &Command) -> Vec<Field<'_>> {
             section,
             key: param.key.clone(),
             param: kind,
+            model: Some(param),
         });
     }
     fields
