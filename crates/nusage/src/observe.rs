@@ -1,5 +1,6 @@
 //! Observe one foreground invocation. An interrupt or termination signal cancels the group.
-//! Each stream is lossless. The two independent pipes have no shared ordering guarantee.
+//! Each pipe preserves its own ordering.
+//! Cancellation reports incomplete output if a detached writer holds a pipe open.
 
 use std::{
     io,
@@ -10,11 +11,12 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use process_wrap::tokio::{CommandWrap, KillOnDrop};
+use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    process::{ChildStderr, ChildStdout, Command},
+    process::Command,
+    time::sleep,
 };
 
 pub(crate) fn run(
@@ -24,10 +26,7 @@ pub(crate) fn run(
     timeout_ms: Option<u64>,
 ) -> Result<(), String> {
     let mut command = if mise {
-        let task = target.to_string_lossy();
-        if task.is_empty() || task.starts_with('-') || task == ":::" {
-            return Err("expected a Mise task name".into());
-        }
+        crate::task::task_name(target).map_err(|why| why.to_string())?;
         crate::task::single_task(args)?;
         let mut command = Command::new("mise");
         command.arg("run").arg(target);
@@ -53,8 +52,19 @@ pub(crate) fn run(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum Cancellation {
+    Interrupt,
+    Terminate,
+    Timeout,
+}
+
+#[cfg(unix)]
+const SIGNAL_GRACE: Duration = Duration::from_millis(250);
+const DRAIN_LIMIT: Duration = Duration::from_millis(250);
+
 /// Register handlers before spawning so a supervisor can cancel on the started event.
-fn cancellation(timeout_ms: Option<u64>) -> io::Result<impl Future<Output = (&'static str, i32)>> {
+fn cancellation(timeout_ms: Option<u64>) -> io::Result<impl Future<Output = Cancellation>> {
     #[cfg(unix)]
     let (mut interrupt, mut terminate) = {
         use tokio::signal::unix::{SignalKind, signal};
@@ -70,10 +80,10 @@ fn cancellation(timeout_ms: Option<u64>) -> io::Result<impl Future<Output = (&'s
     };
     Ok(async move {
         tokio::select! {
-            _ = interrupt.recv() => ("interrupt", 130),
-            _ = terminate.recv() => ("terminate", 143),
-            _ = tokio::time::sleep(Duration::from_millis(timeout_ms.unwrap_or_default())),
-                if timeout_ms.is_some() => ("timeout", 124),
+            _ = interrupt.recv() => Cancellation::Interrupt,
+            _ = terminate.recv() => Cancellation::Terminate,
+            _ = sleep(Duration::from_millis(timeout_ms.unwrap_or_default())),
+                if timeout_ms.is_some() => Cancellation::Timeout,
         }
     })
 }
@@ -88,43 +98,18 @@ async fn observe(mut command: CommandWrap, timeout_ms: Option<u64>) -> io::Resul
     command.wrap(process_wrap::tokio::JobObject);
     let mut child = match command.spawn() {
         Ok(child) => child,
+        Err(error) => return failed("spawn", error).await,
+    };
+    match forward(child.as_mut(), cancel).await {
+        Ok((status, cancelled, incomplete)) => finish(status, cancelled, incomplete).await,
         Err(error) => {
-            emit(json!({"event":"finished","reason":"spawn","exit_code":1,"signal":null,
-                "failure":{"kind":"spawn","message":error.to_string(),"os_code":error.raw_os_error()}})).await?;
-            return Ok(1);
-        }
-    };
-    let pid = child.id();
-    let stdout = child.stdout().take().expect("piped stdout");
-    let stderr = child.stderr().take().expect("piped stderr");
-    let mut stream = pin!(forward(pid, stdout, stderr));
-    // Keep ownership of the PID until both pipes close. A descendant can
-    // still hold a writer after its immediate parent exits.
-    let mut drained = false;
-    let (status, cancelled) = tokio::select! {
-        result = async {
-            stream.as_mut().await?;
-            drained = true;
-            child.wait().await
-        } => match result {
-            Ok(status) => (status, None),
-            Err(error) => {
-                // A failed reader or event sink must not orphan the workload.
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-                return Err(error);
+            // A failed reader or event sink must not orphan the workload.
+            if child.id().is_some() {
+                let _ = kill_and_wait(child.as_mut()).await;
             }
-        },
-        reason = cancel => {
-            child.start_kill()?;
-            let status = child.wait().await?;
-            if !drained {
-                stream.await?;
-            }
-            (status, Some(reason))
+            failed("observe", error).await
         }
-    };
-    finish(status, cancelled).await
+    }
 }
 
 async fn emit(event: Value) -> io::Result<()> {
@@ -135,17 +120,80 @@ async fn emit(event: Value) -> io::Result<()> {
     sink.flush().await
 }
 
+async fn failed(kind: &str, error: io::Error) -> io::Result<i32> {
+    emit(
+        json!({"event":"finished","reason":kind,"exit_code":1,"signal":null,
+        "failure":{"kind":kind,"message":error.to_string(),"os_code":error.raw_os_error()}}),
+    )
+    .await?;
+    Ok(1)
+}
+
+async fn kill_and_wait(child: &mut dyn ChildWrapper) -> io::Result<ExitStatus> {
+    // The group can disappear between the cancellation request and the signal.
+    // Only ignore a failed kill if the child has actually exited.
+    if let Err(error) = child.start_kill() {
+        return child.try_wait()?.ok_or(error);
+    }
+    child.wait().await
+}
+
 async fn forward(
-    pid: Option<u32>,
-    mut stdout: ChildStdout,
-    mut stderr: ChildStderr,
-) -> io::Result<()> {
-    emit(json!({"event": "started", "pid": pid})).await?;
+    child: &mut dyn ChildWrapper,
+    cancel: impl Future<Output = Cancellation>,
+) -> io::Result<(ExitStatus, Option<Cancellation>, bool)> {
+    let mut stdout = child.stdout().take().expect("piped stdout");
+    let mut stderr = child.stderr().take().expect("piped stderr");
+    emit(json!({"event": "started", "pid": child.id()})).await?;
+    let mut cancel = pin!(cancel);
+    let mut cancelled = None;
+    let mut deadline = pin!(sleep(Duration::ZERO));
+    let mut stopped = None;
     let (mut out, mut err) = ([0; 8192], [0; 8192]);
     let (mut stdout_bytes, mut stderr_bytes) = (0_u64, 0_u64);
     let (mut out_open, mut err_open) = (true, true);
-    while out_open || err_open {
+    // Select only between reads, never in the middle of a JSON Lines write.
+    // Keep the leader unreaped during the grace period so we can still signal
+    // the same group if a descendant ignores the first signal.
+    let status = loop {
+        let drained = !out_open && !err_open;
+        if drained && let Some(status) = stopped {
+            break status;
+        }
         let (event, bytes, total) = tokio::select! {
+            status = async { child.wait().await }, if drained && cancelled.is_none() => break status?,
+            reason = &mut cancel, if cancelled.is_none() => {
+                cancelled = Some(reason);
+                #[cfg(unix)]
+                {
+                    use tokio::signal::unix::SignalKind;
+                    // A previous wait may have reaped the leader. Avoid sending
+                    // a signal to a group ID that could already be reused.
+                    if child.id().is_none() {
+                        break child.wait().await?;
+                    }
+                    let signal = match reason {
+                        Cancellation::Interrupt => SignalKind::interrupt(),
+                        Cancellation::Terminate | Cancellation::Timeout => SignalKind::terminate(),
+                    };
+                    if child.signal(signal.as_raw_value()).is_ok() {
+                        deadline.set(sleep(SIGNAL_GRACE));
+                        continue;
+                    }
+                }
+                // Windows job objects and failed signal delivery use a hard stop.
+                deadline.set(sleep(Duration::ZERO));
+                continue;
+            }
+            _ = &mut deadline, if cancelled.is_some() => {
+                if let Some(status) = stopped {
+                    // A descendant outside the group still has a writer.
+                    break status;
+                }
+                stopped = Some(kill_and_wait(child).await?);
+                deadline.set(sleep(DRAIN_LIMIT));
+                continue;
+            }
             n = stdout.read(&mut out), if out_open => {
                 let n = n?;
                 out_open = n != 0;
@@ -162,21 +210,28 @@ async fn forward(
             emit(json!({"event": event, "base64": STANDARD.encode(bytes), "bytes": *total}))
                 .await?;
         }
-    }
-    Ok(())
+    };
+    Ok((status, cancelled, out_open || err_open))
 }
 
-async fn finish(status: ExitStatus, cancelled: Option<(&str, i32)>) -> io::Result<i32> {
+async fn finish(
+    status: ExitStatus,
+    cancelled: Option<Cancellation>,
+    incomplete: bool,
+) -> io::Result<i32> {
     #[cfg(unix)]
     let signal = std::os::unix::process::ExitStatusExt::signal(&status);
     #[cfg(not(unix))]
     let signal: Option<i32> = None;
-    let (reason, exit_code) = cancelled.unwrap_or_else(|| match signal {
-        Some(number) => ("signal", 128 + number),
-        None => ("exited", status.code().unwrap_or(1)),
-    });
+    let (reason, exit_code) = match (cancelled, signal) {
+        (Some(Cancellation::Interrupt), _) => ("interrupt", 130),
+        (Some(Cancellation::Terminate), _) => ("terminate", 143),
+        (Some(Cancellation::Timeout), _) => ("timeout", 124),
+        (None, Some(number)) => ("signal", 128 + number),
+        (None, None) => ("exited", status.code().unwrap_or(1)),
+    };
     let failure = if cancelled.is_some() {
-        Some(json!({"kind":"cancelled", "reason":reason}))
+        Some(json!({"kind":"cancelled", "reason":reason, "output_incomplete":incomplete}))
     } else if let Some(number) = signal {
         Some(json!({"kind":"signal", "signal":number}))
     } else if exit_code != 0 {
