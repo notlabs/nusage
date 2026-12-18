@@ -153,6 +153,7 @@ For a Usage KDL file, `nus explain` also accepts `--overlay`, `--http` and `--pr
 Wrapper mode checks the typed arguments and leaves `usage` null because there is no script binding.
 Compare `original_argv` with `argv` and `injected` for wrapper-selected output flags.
 Preview honors selectors from arguments and the environment. It skips injection for help, version and conflicting options.
+Explicit selector flags remain editable. For `nusage-args`, preview matches effective flag values after aliases and overrides.
 All token indices address the effective `argv`, including its prefix and injected words.
 The optional `result` describes declared output alternatives, decoders, framing, schemas and errors.
 `selected` identifies the requested or default output and `automatic` describes available structured selection.
@@ -161,11 +162,14 @@ Inspection never invokes a decoder.
 `nus observe --draft draft.json script.nu` **runs** the script after rechecking the fields.
 Use `nus observe --mise TASK -- ...` for one literal task name or alias. Mise runs its dependencies. Task patterns and additional roots are rejected.
 Both observation modes accept `--draft-json` as well as `--draft`. A supplied `--context` or `--context-json` applies to draft validation only.
+For a Mise draft, observation accounts for the first `--` consumed by `mise run`. It refuses to launch if Mise would bypass task validation for help or give a file different arguments from its Usage binding.
+Raw observation passes the original words through to Mise.
 The child inherits stdin and the live environment.
 The JSON Lines stream carries a `started` event, base64 `stdout` and `stderr` chunks with cumulative byte counts per stream, then `finished` with exit status and any process failure.
 A spawn failure emits only `finished`.
 Send an interrupt to the observer or use `--timeout-ms` to cancel the process group.
-On Unix the group gets a brief chance to handle the signal before a forced stop.
+On Unix the observer gives its foreground terminal to the child group for interactive reads. The group gets a brief chance to handle cancellation before a forced stop.
+If the event reader stalls, cancellation still stops the group. The reader must resume to receive the remaining events.
 If a detached process keeps a pipe open after cancellation, `finished.failure.output_incomplete` is true.
 The observer preserves each stream's bytes and leaves interpretation to the consumer.
 
