@@ -27,6 +27,27 @@ Both know the command path, the field names and where each field belongs in `$us
 That's the part [`Usage<T>`][] expresses once.
 Choosing `Value` or `Expr` leaves each side free to do the work that actually differs.
 
+## Why can `from nuon` fail on a script that declares NUON?
+
+The [callee][] returns a record with a datetime. Here are two ways to ask for that timestamp.
+
+```nu
+# Inside a nusage script
+./callee.nu ana | get at | describe  # datetime
+
+# At the Nu prompt in the same directory
+^nus callee.nu ana | from nuon | get at  # fails on the rendered table
+```
+
+The [calling script][] receives a Nu value. The external caller receives stdout.
+Once Nu displays a relative time like “2 years ago” in a table, no decoder can recover the original instant.
+Adding `to nuon` to the callee would fix the pipe and break its promise to return a record inside Nu.
+
+Even a successful schema check leaves this question open.
+In the [JSON output test][], a record and its JSON encoding both pass.
+The [interpreter][] serializes the record for validation and returns the original value.
+When a [[Mise]] task promises JSON, can a caller actually parse its stdout?
+
 ## The same text can have different types
 
 The [typed replay test][] passes the very same timestamp as a label and as a datetime.
@@ -65,3 +86,8 @@ Both errors are useful before a typed record can exist.
 [duplicate row example]: ../../../../crates/nusage/tests/explain.rs
 
 [wrapper round trip]: ../../../../crates/nusage/tests/draft_conformance.rs
+
+[callee]: ../../../../crates/nusage/fixtures/script-calls/callee.nu
+[calling script]: ../../../../crates/nusage/fixtures/script-calls/script.nu
+[JSON output test]: ../../../../crates/nusage/tests/interpret.rs
+[interpreter]: ../../../../crates/nusage/src/interpret.rs
