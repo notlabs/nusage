@@ -150,6 +150,42 @@ fn zero_timeout_still_brackets_the_invocation() {
     assert_eq!(events.last().unwrap()["reason"], "timeout");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_event_pipe_does_not_delay_process_group_cancellation() {
+    use std::{
+        io::{BufRead, BufReader, Read},
+        time::{Duration, Instant},
+    };
+    let Some((dir, mut cmd)) = project("slow-reader", "^cat payload; sleep 20sec") else {
+        return;
+    };
+    fs::write(dir.path().join("payload"), vec![b'x'; 2 * 1024 * 1024]).unwrap();
+    let mut child = cmd
+        .args(["--timeout-ms", "1200", "run.nu"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut bytes = vec![];
+    reader.read_until(b'\n', &mut bytes).unwrap();
+    let started: Value = serde_json::from_slice(&bytes).unwrap();
+    let leader = Path::new("/proc").join(started["pid"].to_string());
+    // Let stdout fill, leaving the reader open. The leader must be reaped
+    // before we accept any more events, including the end of a partial line.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while leader.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let reaped = !leader.exists();
+    reader.read_to_end(&mut bytes).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(124));
+    assert!(reaped, "the child survived until the event pipe drained");
+    let events = events(&bytes);
+    assert!(!stream(&events, "stdout").is_empty());
+    assert_eq!(events.last().unwrap()["reason"], "timeout");
+}
+
 #[cfg(unix)]
 fn terminate_after_progress(mut cmd: Command) -> Value {
     use std::{

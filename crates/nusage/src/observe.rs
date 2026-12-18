@@ -144,7 +144,10 @@ async fn forward(
 ) -> io::Result<(ExitStatus, Option<Cancellation>, bool)> {
     let mut stdout = child.stdout().take().expect("piped stdout");
     let mut stderr = child.stderr().take().expect("piped stderr");
-    emit(json!({"event": "started", "pid": child.id()})).await?;
+    // Keep at most one write in flight. Backpressure pauses both reads, but
+    // the same write stays pinned while we supervise and reap the group.
+    let mut write = pin!(emit(json!({"event": "started", "pid": child.id()})));
+    let mut writing = true;
     let mut cancel = pin!(cancel);
     let mut cancelled = None;
     let mut deadline = pin!(sleep(Duration::ZERO));
@@ -152,7 +155,6 @@ async fn forward(
     let (mut out, mut err) = ([0; 8192], [0; 8192]);
     let (mut stdout_bytes, mut stderr_bytes) = (0_u64, 0_u64);
     let (mut out_open, mut err_open) = (true, true);
-    // Select only between reads, never in the middle of a JSON Lines write.
     // Keep the leader unreaped during the grace period so we can still signal
     // the same group if a descendant ignores the first signal.
     let status = loop {
@@ -194,12 +196,17 @@ async fn forward(
                 deadline.set(sleep(DRAIN_LIMIT));
                 continue;
             }
-            n = stdout.read(&mut out), if out_open => {
+            done = &mut write, if writing => {
+                done?;
+                writing = false;
+                continue;
+            }
+            n = stdout.read(&mut out), if out_open && !writing => {
                 let n = n?;
                 out_open = n != 0;
                 ("stdout", &out[..n], &mut stdout_bytes)
             },
-            n = stderr.read(&mut err), if err_open => {
+            n = stderr.read(&mut err), if err_open && !writing => {
                 let n = n?;
                 err_open = n != 0;
                 ("stderr", &err[..n], &mut stderr_bytes)
@@ -207,10 +214,17 @@ async fn forward(
         };
         if !bytes.is_empty() {
             *total += bytes.len() as u64;
-            emit(json!({"event": event, "base64": STANDARD.encode(bytes), "bytes": *total}))
-                .await?;
+            write.set(emit(json!({
+                "event": event, "base64": STANDARD.encode(bytes), "bytes": *total
+            })));
+            writing = true;
         }
     };
+    // A drain timeout may leave part of a line in the pipe. Finish that
+    // line before the terminal event, after the child has been stopped.
+    if writing {
+        write.await?;
+    }
     Ok((status, cancelled, out_open || err_open))
 }
 
