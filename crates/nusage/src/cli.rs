@@ -474,9 +474,16 @@ impl Run for Explain {
                 crate::explain::wrapper::wrapper(&self.script, &self.overlay, mapping, args, &facts)
             };
             if let Some(draft) = &draft {
-                let tree =
-                    crate::explain::wrapper::model(&self.script, &self.overlay, mapping, &facts)
-                        .map_err(|e| e.to_string())?;
+                // Drafts edit the public flags, including selectors that the
+                // generated Nu wrapper supplies on behalf of its caller.
+                let tree = crate::explain::wrapper::model_declarations(
+                    &self.script,
+                    &self.overlay,
+                    mapping,
+                    &facts,
+                )
+                .and_then(|assembled| nusage_model::task_model(&assembled, &facts))
+                .map_err(|e| e.to_string())?;
                 draft.preview(&tree, &[], explain)
             } else {
                 explain(&self.args)

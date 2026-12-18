@@ -23,19 +23,18 @@ fn declarations(
     crate::declarations(source, overlays, mapping, facts)
 }
 
-pub(crate) fn model(
+/// Resolve the same declarations for the generated signature and the editable CLI.
+pub(crate) fn model_declarations(
     source: &Path,
     overlays: &[PathBuf],
     mapping: Option<&Path>,
     facts: &SpecContext,
-) -> Result<CommandTree, Diagnostic> {
+) -> Result<nusage_spec::Assembled, Diagnostic> {
     let mut assembled = declarations(source, overlays, mapping, facts)?;
     if !facts.mount_outputs.is_empty() {
         assembled.apply_supplied(facts, None)?;
     }
-    // Drafts edit the public flags, including selectors a generated Nu
-    // command omits from its own signature.
-    nusage_model::task_model(&assembled, facts)
+    Ok(assembled)
 }
 
 /// Use Usage's command descent, including aliases and globals before a subcommand.
