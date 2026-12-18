@@ -94,19 +94,14 @@ impl Draft {
     pub(crate) fn for_target(
         &self,
         target: &Path,
-        context: &mut Option<MiseContext>,
+        context: Option<&MiseContext>,
+        task: Option<crate::task_surface::Surface>,
     ) -> Result<Value, Diagnostic> {
-        if let Some(task) = crate::task_surface::Surface::resolve(target, context.as_ref())? {
+        if let Some(task) = task {
             let tree = task.tree()?;
-            if context.is_none() {
-                *context = Some(task.snapshot());
-            }
             return self.preview(&tree, &[], |args| task.explain(args));
         }
-        let facts = context
-            .as_ref()
-            .map(MiseContext::spec_context)
-            .unwrap_or_default();
+        let facts = context.map(MiseContext::spec_context).unwrap_or_default();
         let (root, prefix) = crate::calls::place_in_tree(target)?;
         let path = if self.command.is_empty() {
             prefix.clone()
@@ -126,10 +121,11 @@ impl Draft {
     pub(crate) fn words(
         &self,
         target: &Path,
-        context: &mut Option<MiseContext>,
+        context: Option<&MiseContext>,
+        task: Option<crate::task_surface::Surface>,
     ) -> Result<Vec<String>, String> {
         let report = self
-            .for_target(target, context)
+            .for_target(target, context, task)
             .map_err(|e| e.to_string())?;
         if report["valid"] == false
             || report["fallbacks_applied"] != true

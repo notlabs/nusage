@@ -9,6 +9,25 @@ use usage::{
     SpecFlag, SpecGroup, SpecOutput, SpecRequiredIfEq, SpecRequiresIf, UnknownFlags,
 };
 
+/// Mise can expand a pattern into several task roots even without `:::`.
+pub(crate) fn task_name(target: &Path) -> Result<&str, Diagnostic> {
+    let name = target
+        .to_str()
+        .ok_or_else(|| Diagnostic::new(target, "invalid task name"))?;
+    if name.is_empty()
+        || name.starts_with('-')
+        || name == ":::"
+        || name.contains(['*', '?', '[', '{'])
+        || name.contains("...")
+    {
+        return Err(Diagnostic::new(
+            target,
+            "expected one literal Mise task name or alias",
+        ));
+    }
+    Ok(name)
+}
+
 /// Mise starts another task at a standalone separator even in a variadic argument.
 pub(crate) fn single_task(args: &[String]) -> Result<(), &'static str> {
     if args.iter().any(|arg| arg == ":::") {
@@ -22,9 +41,7 @@ pub(crate) fn resolve(
     supplied: Option<&MiseContext>,
     dir: &Path,
 ) -> Result<MiseTaskContext, Diagnostic> {
-    let name = target
-        .to_str()
-        .ok_or_else(|| Diagnostic::new(target, "target name is not valid UTF-8"))?;
+    let name = task_name(target)?;
     if let Some(context) = supplied {
         let task = context.task.as_ref().ok_or_else(|| {
             let kind = context.kind.map(MiseContextKind::as_str).unwrap_or("explicit");
@@ -49,9 +66,7 @@ pub(crate) fn query(
     dir: &Path,
     context: &[&str],
 ) -> Result<MiseTaskContext, Diagnostic> {
-    let name = target
-        .to_str()
-        .ok_or_else(|| Diagnostic::new(target, "invalid task name"))?;
+    let name = task_name(target)?;
     let output = std::process::Command::new("mise")
         .args(context).args(["tasks","info","--json","--",name]).current_dir(dir).output()
         .map_err(|e| Diagnostic::new(target,format!("cannot resolve Mise task `{name}`: `mise` is not available on PATH or could not start ({e})")))?;

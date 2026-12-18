@@ -30,15 +30,29 @@ impl Surface {
         {
             return Ok(None);
         }
+        Self::named(target, supplied).map(Some)
+    }
+
+    /// An explicit task name takes precedence over files in the caller's directory.
+    pub fn named(target: &Path, supplied: Option<&MiseContext>) -> Result<Self, Diagnostic> {
         let cwd =
             std::env::current_dir().map_err(|why| Diagnostic::new(target, why.to_string()))?;
         let root = supplied
             .and_then(|ctx| ctx.workspace_root.as_deref())
             .unwrap_or(&cwd);
         let task = task::resolve(target, supplied, root)?;
+        Self::from_task(target, task, supplied, root)
+    }
+
+    pub fn from_task(
+        target: &Path,
+        task: MiseTaskContext,
+        supplied: Option<&MiseContext>,
+        root: &Path,
+    ) -> Result<Self, Diagnostic> {
         let file = task::backing(&task, root);
         let identity =
-            json!({"requested":name, "name":task.name, "aliases":task.aliases, "file":file});
+            json!({"requested":target, "name":task.name, "aliases":task.aliases, "file":file});
         let mut facts = supplied.map(MiseContext::spec_context).unwrap_or_default();
         let script = if let Some(path) = file {
             let source = std::fs::read_to_string(&path)
@@ -52,19 +66,12 @@ impl Surface {
         } else {
             None
         };
-        Ok(Some(Self {
+        Ok(Self {
             task,
             script,
             facts,
             identity,
-        }))
-    }
-
-    /// Bind and plan the same native task description, even if discovery changes.
-    pub fn snapshot(&self) -> MiseContext {
-        let mut context = MiseContext::default();
-        task::activate(&mut context, self.task.clone());
-        context
+        })
     }
 
     pub fn tree(&self) -> Result<nusage_model::CommandTree, Diagnostic> {

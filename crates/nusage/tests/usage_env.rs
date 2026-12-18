@@ -82,6 +82,21 @@ $usage
     assert_eq!(bad["diagnostics"][0]["path"], json!(["flags", "weight"]));
     assert_eq!(bad["diagnostics"][0]["tokens"], json!([]));
     assert_eq!(bad["draft"]["fields"], json!([]));
+    let refused = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "observe",
+            "--draft-json",
+            &bad["draft"].to_string(),
+            "--context-json",
+            &ctx.to_string(),
+            source,
+        ])
+        .env_remove("NUS_TEST_WEIGHT")
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty(), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("invalid_type"));
     let explicit = inspect("explain", source, &ctx, &["--weight=7"]);
     assert_eq!(explicit["usage"]["flags"]["weight"], 7);
 }
