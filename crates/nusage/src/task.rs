@@ -28,6 +28,43 @@ pub(crate) fn task_name(target: &Path) -> Result<&str, Diagnostic> {
     Ok(name)
 }
 
+/// Preserve the task's checked argv through the separate `mise run` parser.
+pub(crate) fn for_observed_run(
+    mut args: Vec<String>,
+    command: &nusage_model::Command,
+    file: bool,
+) -> Result<Vec<String>, String> {
+    let Some(at) = args.iter().position(|word| word == "--") else {
+        return Ok(args);
+    };
+    let tail = &args[at + 1..];
+    if tail
+        .iter()
+        .any(|word| matches!(word.as_str(), "-h" | "--help"))
+    {
+        return Err("Mise bypasses task Usage for a help flag after `--`".into());
+    }
+    // Mise consumes the first --. Task::args_for_usage_parser restores it
+    // only for required/preserved boundaries with nonempty trailing args.
+    // A file must receive the checked argv too. When only the script contract
+    // is available, we cannot assume that Mise will restore its boundary.
+    let restores = command.positionals.iter().any(|p| {
+        !p.clause
+            && matches!(
+                p.double_dash,
+                SpecDoubleDashChoices::Required | SpecDoubleDashChoices::Preserve
+            )
+    });
+    if !restores {
+        args.insert(at, "--".into());
+    } else if file || tail.is_empty() {
+        return Err(
+            "Mise cannot preserve this `--` in both task arguments and Usage binding".into(),
+        );
+    }
+    Ok(args)
+}
+
 /// Mise starts another task at a standalone separator even in a variadic argument.
 pub(crate) fn single_task(args: &[String]) -> Result<(), &'static str> {
     if args.iter().any(|arg| arg == ":::") {

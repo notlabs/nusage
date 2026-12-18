@@ -1,7 +1,7 @@
 //! A draft stores explicit text occurrences. Usage binds the emitted arguments.
 use super::{Occurrence, diagnostics, encode, occurrences::same_field};
 use crate::{Diagnostic, MiseContext};
-use nusage_model::CommandTree;
+use nusage_model::{Command, CommandTree};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -97,8 +97,7 @@ impl Draft {
         task: Option<crate::task_surface::Surface>,
     ) -> Result<Value, Diagnostic> {
         if let Some(task) = task {
-            let (tree, prefix) = task.tree(Some(&self.command))?;
-            return self.preview(&tree, prefix.words(), |args| task.explain(args));
+            return self.for_task(task).map(|(report, _)| report);
         }
         let facts = context.map(MiseContext::spec_context).unwrap_or_default();
         let (tree, prefix) = crate::route::script_tree(target, &facts, Some(&self.command))?;
@@ -107,7 +106,39 @@ impl Draft {
         })
     }
 
-    /// Only the checked words cross into planning or live execution.
+    fn command_or<'a>(&'a self, prefix: &'a [String]) -> &'a [String] {
+        if self.command.is_empty() {
+            prefix
+        } else {
+            &self.command
+        }
+    }
+
+    fn for_task(
+        &self,
+        task: crate::task_surface::Surface,
+    ) -> Result<(Value, Option<Command>), Diagnostic> {
+        let (tree, prefix) = task.tree(Some(&self.command))?;
+        let report = self.preview(&tree, prefix.words(), |args| task.explain(args))?;
+        let selected = self.command_or(prefix.words());
+        let cmd = tree
+            .commands
+            .into_iter()
+            .find(|c| c.path.words() == selected);
+        Ok((report, cmd))
+    }
+
+    /// Only observation passes the checked task words through the Mise CLI.
+    pub(crate) fn mise_words(
+        &self,
+        task: crate::task_surface::Surface,
+    ) -> Result<Vec<String>, String> {
+        let (report, cmd) = self.for_task(task).map_err(|e| e.to_string())?;
+        let file = !report["task"]["file"].is_null();
+        let args = Self::checked_words(report)?;
+        crate::task::for_observed_run(args, &cmd.ok_or("missing task command")?, file)
+    }
+
     pub(crate) fn words(
         &self,
         target: &Path,
@@ -117,6 +148,11 @@ impl Draft {
         let report = self
             .for_target(target, context, task)
             .map_err(|e| e.to_string())?;
+        Self::checked_words(report)
+    }
+
+    /// Only the checked words cross into planning or live execution.
+    fn checked_words(report: Value) -> Result<Vec<String>, String> {
         if report["valid"] == false
             || report["fallbacks_applied"] != true
             || !report["builtin"].is_null()
@@ -137,11 +173,7 @@ impl Draft {
         prefix: &[String],
         explain: impl FnOnce(&[String]) -> Result<Value, Diagnostic>,
     ) -> Result<Value, Diagnostic> {
-        let command = if self.command.is_empty() {
-            prefix
-        } else {
-            self.command.as_slice()
-        };
+        let command = self.command_or(prefix);
         let selected = tree
             .commands
             .iter()

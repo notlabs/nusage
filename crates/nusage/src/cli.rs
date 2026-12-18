@@ -530,12 +530,13 @@ impl Run for Observe {
     fn run(self) -> Self::Output {
         let (draft, context) = self.input.read(&self.args)?;
         let args = if let Some(draft) = draft {
-            let task = self
-                .mise
-                .then(|| crate::task_surface::Surface::named(&self.target, context.as_ref()))
-                .transpose()
-                .map_err(|e| e.to_string())?;
-            draft.words(&self.target, context.as_ref(), task)?
+            if self.mise {
+                let task = crate::task_surface::Surface::named(&self.target, context.as_ref())
+                    .map_err(|e| e.to_string())?;
+                draft.mise_words(task)?
+            } else {
+                draft.words(&self.target, context.as_ref(), None)?
+            }
         } else {
             if context.is_some() {
                 return Err("observe uses --context only when rechecking a draft".into());

@@ -291,50 +291,20 @@ fn a_broken_event_sink_stops_the_invocation() {
     assert!(!dir.path().join("escaped").exists());
 }
 
-#[test]
-fn observe_mise_runs_once_in_the_callers_project() {
+fn mise_project(task: &str) -> Option<(TempDir, Command)> {
     if Command::new("mise").arg("--version").output().is_err() {
         assert_ne!(std::env::var("CI").as_deref(), Ok("true"));
-        return;
+        return None;
     }
-    for draft in [false, true] {
-        observe_mise_alias(draft);
-    }
-}
-
-fn observe_mise_alias(draft: bool) {
-    let Some((dir, mut cmd)) = project("mise", "") else {
-        return;
-    };
-    let dir = dir.path();
-    fs::create_dir(dir.join("rows")).unwrap();
-    // A project cannot replace the observing entry point with a local script.
-    fs::write(dir.join("observe"), "#!/usr/bin/env nus\nexit 41\n").unwrap();
+    let (temp, mut cmd) = project("mise", "")?;
+    let dir = temp.path();
     let shell = serde_json::to_string(&format!(r#""{}" -n -c"#, installed_nu().unwrap())).unwrap();
     fs::write(
         dir.join("mise.toml"),
-        format!(
-            r#"[task_config]
-shell = {shell}
-[tasks.record]
-alias = "rows"
-usage = 'arg "<message>"'
-run = '''
-"x" | save -a -r calls
-print $env.usage_message
-'''
-"#
-        ),
+        format!("[task_config]\nshell = {shell}\n[tasks.record]\n{task}\n"),
     )
     .unwrap();
-    if draft {
-        let fields =
-            serde_json::json!({"fields":[{"path":["args","message"],"value":"a; $x ' b"}]});
-        cmd.args(["--mise", "--draft-json", &fields.to_string(), "rows"]);
-    } else {
-        cmd.args(["--mise", "rows", "--", "a; $x ' b"]);
-    }
-    let out = cmd
+    cmd.arg("--mise")
         .env("MISE_TRUSTED_CONFIG_PATHS", dir)
         .env("MISE_CEILING_PATHS", dir.parent().unwrap())
         .env("MISE_CONFIG_DIR", dir.join(".mise-config"))
@@ -346,9 +316,40 @@ print $env.usage_message
         .env_remove("MISE_ENV")
         .env_remove("__MISE_DIFF")
         .env_remove("__MISE_ORIG_PATH")
-        .env_remove("__MISE_SESSION")
-        .output()
-        .unwrap();
+        .env_remove("__MISE_SESSION");
+    Some((temp, cmd))
+}
+
+#[test]
+fn observe_mise_runs_once_in_the_callers_project() {
+    for draft in [false, true] {
+        observe_mise_alias(draft);
+    }
+}
+
+fn observe_mise_alias(draft: bool) {
+    let Some((dir, mut cmd)) = mise_project(
+        r#"alias = "rows"
+usage = 'arg "<message>"'
+run = '''
+"x" | save -a -r calls
+print $env.usage_message
+'''"#,
+    ) else {
+        return;
+    };
+    let dir = dir.path();
+    fs::create_dir(dir.join("rows")).unwrap();
+    // A project cannot replace the observing entry point with a local script.
+    fs::write(dir.join("observe"), "#!/usr/bin/env nus\nexit 41\n").unwrap();
+    if draft {
+        let fields =
+            serde_json::json!({"fields":[{"path":["args","message"],"value":"a; $x ' b"}]});
+        cmd.args(["--draft-json", &fields.to_string(), "rows"]);
+    } else {
+        cmd.args(["rows", "--", "a; $x ' b"]);
+    }
+    let out = cmd.output().unwrap();
     let events = events(&out.stdout);
     assert!(
         out.status.success(),
@@ -357,6 +358,134 @@ print $env.usage_message
     );
     assert_eq!(stream(&events, "stdout"), b"a; $x ' b\n");
     assert_eq!(fs::read_to_string(dir.join("calls")).unwrap(), "x");
+}
+
+fn message_draft(values: &[&str]) -> String {
+    let fields = values
+        .iter()
+        .map(|value| serde_json::json!({"path":["args","message"],"value":value}))
+        .collect::<Vec<_>>();
+    serde_json::json!({"fields": fields}).to_string()
+}
+
+#[test]
+fn observe_mise_preserves_the_checked_separator_once() {
+    for (mode, values) in [
+        ("optional", &["--format"][..]),
+        ("automatic", &["--format"]),
+        ("optional", &["--"]),
+        ("required", &["--format"]),
+        ("preserve", &["--", "--format"]),
+        ("optional", &["--help"]),
+        ("required", &["-h"]),
+        ("preserve", &["--"]),
+    ] {
+        let Some((dir, mut cmd)) = mise_project(&format!(
+            r#"usage = '''
+flag "--format"
+arg "<message>..." double_dash="{mode}"
+'''
+run = '[$env.usage_message? $env.usage_format?] | to json -r | save received'"#
+        )) else {
+            return;
+        };
+        let out = cmd
+            .args(["--draft-json", &message_draft(values), "record"])
+            .output()
+            .unwrap();
+        let received = dir.path().join("received");
+        if matches!(values, ["--help" | "-h"]) || (mode == "preserve" && values == ["--"]) {
+            assert!(
+                !out.status.success() && out.stdout.is_empty(),
+                "{mode} {values:?} {out:?}"
+            );
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("Mise"),
+                "{mode} {values:?} {out:?}"
+            );
+            assert!(!received.exists());
+        } else {
+            assert!(out.status.success(), "{mode} {values:?} {out:?}");
+            let got: Value = serde_json::from_slice(&fs::read(received).unwrap()).unwrap();
+            assert_eq!(
+                got,
+                serde_json::json!([values.join(" "), null]),
+                "{mode} {values:?}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn observe_mise_checks_both_file_argv_and_task_binding() {
+    use std::os::unix::fs::PermissionsExt;
+    for mode in ["optional", "required"] {
+        let Some((dir, mut cmd)) = mise_project(r#"file = "record.nu""#) else {
+            return;
+        };
+        let script = dir.path().join("record.nu");
+        fs::write(
+            &script,
+            format!(
+                r#"#!{}
+#USAGE flag "--format"
+#USAGE arg "<message>" double_dash="{mode}"
+[$usage.args.message $env.usage_message?] | to json -r | save received
+"#,
+                env!("CARGO_BIN_EXE_nus")
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = cmd
+            .args(["--draft-json", &message_draft(&["--format"]), "record"])
+            .output()
+            .unwrap();
+        let received = dir.path().join("received");
+        if mode == "required" {
+            assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("Mise"),
+                "{out:?}"
+            );
+            assert!(!received.exists());
+        } else {
+            assert!(out.status.success(), "{out:?}");
+            let got: Value = serde_json::from_slice(&fs::read(received).unwrap()).unwrap();
+            assert_eq!(got, serde_json::json!(["--format", "--format"]));
+        }
+    }
+}
+
+#[test]
+fn observe_mise_uses_the_nested_contract_and_leaves_raw_invocations_alone() {
+    for draft in [false, true] {
+        let Some((dir, mut cmd)) = mise_project(
+            r#"usage = '''
+cmd "show" {
+    flag "--format"
+    arg "<message>..." double_dash="required"
+}
+'''
+run = '$env.usage_message | save received'"#,
+        ) else {
+            return;
+        };
+        if draft {
+            let mut fields: Value = serde_json::from_str(&message_draft(&["--format"])).unwrap();
+            fields["command"] = serde_json::json!(["show"]);
+            cmd.args(["--draft-json", &fields.to_string(), "record"]);
+        } else {
+            cmd.args(["record", "--", "show", "--", "--format"]);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("received")).unwrap(),
+            "--format"
+        );
+    }
 }
 
 #[test]
