@@ -176,6 +176,74 @@ fn script_types_and_task_constraints_survive_the_handoff() {
 }
 
 #[test]
+fn nested_file_tasks_reopen_with_their_implicit_command_prefix() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/subcommands/mycli");
+    let name = "tool:seed";
+    let mut snapshot = json!({"task":{"name":name, "file":root.join("db/seed.nu")}});
+    let reopen = |snapshot: &Value, op: &str, draft: &Value| {
+        let output = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .env("PATH", "")
+            .args([
+                op,
+                "--context-json",
+                &snapshot.to_string(),
+                "--draft-json",
+                &draft.to_string(),
+                name,
+            ])
+            .output()
+            .unwrap();
+        document(output, false)
+    };
+
+    let model = document(invoke(&snapshot, "model", name, &[]), true);
+    let commands = model["commands"].as_array().unwrap();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0]["path"], json!(["db", "seed"]));
+    let raw = document(
+        invoke(&snapshot, "explain", name, &["--verbose", "demo"]),
+        false,
+    );
+    assert_eq!(raw["task"], model["task"]);
+    assert_eq!(raw["prefix_len"], 3);
+    assert_eq!(
+        raw["argv"],
+        json!(["mycli", "db", "seed", "--verbose", "demo"])
+    );
+    let draft = &raw["draft"];
+    assert_eq!(draft["command"], commands[0]["path"]);
+    let resumed = reopen(&snapshot, "explain", draft);
+    assert_eq!(resumed["valid"], true, "{resumed}");
+    for key in ["argv", "prefix_len", "usage", "draft", "task"] {
+        assert_eq!(resumed[key], raw[key], "{key}");
+    }
+    let plan = reopen(&snapshot, "plan", draft);
+    assert_eq!(plan["call"]["bound_arguments"], raw["usage"]);
+    let implicit = json!({"fields": draft["fields"]});
+    assert_eq!(
+        reopen(&snapshot, "explain", &implicit)["usage"],
+        raw["usage"]
+    );
+    let sibling = json!({"command":["db","migrate"],"fields":[]});
+    assert_eq!(
+        reopen(&snapshot, "explain", &sibling)["diagnostics"][0]["code"],
+        "unknown_command"
+    );
+
+    // A public task signature still owns the command path and argument prefix.
+    let spec: usage::Spec = r#"arg "[fixture]""#.parse().unwrap();
+    snapshot["task"]["usage_spec"] = json!(spec);
+    let raw = document(invoke(&snapshot, "explain", name, &["demo"]), false);
+    assert_eq!(raw["draft"]["command"], json!([]));
+    assert_eq!(raw["prefix_len"], 1);
+    assert_eq!(raw["usage"]["cmd"], json!(["db", "seed"]));
+    let resumed = reopen(&snapshot, "explain", &raw["draft"]);
+    assert_eq!(resumed["valid"], true, "{resumed}");
+    assert_eq!(resumed["argv"], raw["argv"]);
+    assert_eq!(resumed["usage"], raw["usage"]);
+}
+
+#[test]
 fn live_alias_and_saved_snapshot_agree_without_running_mise_tasks() {
     if Command::new("mise").arg("--version").output().is_err() {
         assert!(std::env::var("CI").as_deref() != Ok("true"));

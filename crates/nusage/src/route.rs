@@ -250,6 +250,29 @@ fn probe(spec: &usage::Spec, argv: &[String], facts: &SpecContext) -> CommandPat
     }
 }
 
+/// A backing script and a direct invocation use the same tree and implicit command path.
+pub(crate) fn script_tree(
+    script: &Path,
+    facts: &SpecContext,
+    draft: Option<&[String]>,
+) -> Result<(CommandTree, CommandPath), Diagnostic> {
+    let (root, prefix) = crate::calls::place_in_tree(script)?;
+    let texts = Texts::new();
+    let assembled = if let Some(command) = draft {
+        let selected = if command.is_empty() {
+            prefix.clone()
+        } else {
+            CommandPath(command.to_vec())
+        };
+        let mut assembled = nusage_spec::declare_for_record(&root, &texts, facts, &selected)?;
+        prepare_choices(&mut assembled, false);
+        assembled
+    } else {
+        declare_in(&root, &texts, facts)?
+    };
+    Ok((model_with_context(&assembled, Some(facts))?, prefix))
+}
+
 /// A saved record already names a canonical path, so no argv probe is needed.
 pub(crate) fn bound(
     root: &Path,

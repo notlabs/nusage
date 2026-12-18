@@ -97,20 +97,11 @@ impl Draft {
         task: Option<crate::task_surface::Surface>,
     ) -> Result<Value, Diagnostic> {
         if let Some(task) = task {
-            let tree = task.tree()?;
-            return self.preview(&tree, &[], |args| task.explain(args));
+            let (tree, prefix) = task.tree(Some(&self.command))?;
+            return self.preview(&tree, prefix.words(), |args| task.explain(args));
         }
         let facts = context.map(MiseContext::spec_context).unwrap_or_default();
-        let (root, prefix) = crate::calls::place_in_tree(target)?;
-        let path = if self.command.is_empty() {
-            prefix.clone()
-        } else {
-            nusage_model::CommandPath(self.command.clone())
-        };
-        let mut asm =
-            nusage_spec::declare_for_record(&root, &nusage_spec::Texts::new(), &facts, &path)?;
-        crate::route::prepare_choices(&mut asm, false);
-        let tree = nusage_model::model_with_context(&asm, Some(&facts))?;
+        let (tree, prefix) = crate::route::script_tree(target, &facts, Some(&self.command))?;
         self.preview(&tree, prefix.words(), |args| {
             super::script(target, args, &facts)
         })
