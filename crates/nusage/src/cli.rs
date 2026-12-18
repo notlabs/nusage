@@ -516,6 +516,9 @@ impl Run for Explain {
 /// Pass the target's arguments after `--`. The process inherits stdin.
 /// Output chunks are base64 encoded. The exit status follows the child.
 /// Context is used for draft validation only. The child inherits the live environment.
+///
+/// On Unix, keyboard Ctrl-C goes to the foreground child group.
+/// For supervised cancellation, signal the observer directly or use `--timeout-ms`.
 #[derive(Args)]
 pub struct Observe {
     #[usage(flatten)]

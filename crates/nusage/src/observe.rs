@@ -1,5 +1,5 @@
-//! Observe one foreground invocation. An interrupt or termination signal cancels the group.
-//! Each pipe preserves its own ordering.
+//! Observe one foreground invocation. Each pipe preserves its own ordering.
+//! The foreground child handles terminal interrupts. Signal the observer to cancel the group.
 //! Cancellation reports incomplete output if a detached writer holds a pipe open.
 
 use std::{

@@ -142,28 +142,120 @@ fn observe_deadline_stops_a_silent_child() {
 #[cfg(target_os = "linux")]
 #[test]
 fn terminal_input_reaches_the_observed_process_group() {
-    use std::{fs::File, io::Write};
-    let Some((dir, cmd)) = project("tty", "^head -n 1 /dev/tty") else {
+    use std::{
+        fs::File,
+        io::{BufRead, BufReader, Read, Write},
+    };
+    // This foreground reader deliberately handles Ctrl-C by ignoring it.
+    let Some((dir, cmd)) = project("tty", "exec env --ignore-signal=INT cat /dev/tty") else {
         return;
     };
     // Give the observer its own controlling terminal, with an ordinary
     // pipe for events. A reader left in the background would stop on SIGTTIN.
     let tty = nix::pty::openpty(None, None).unwrap();
     let mut master = File::from(tty.master);
-    master.write_all(b"from terminal\n").unwrap();
-    let out = Command::new("setsid")
+    let mut child = Command::new("setsid")
         .args(["--ctty", "--wait"])
         .arg(cmd.get_program())
         .args(cmd.get_args())
-        .args(["--timeout-ms", "3000", "run.nu"])
+        .args(["--timeout-ms", "5000", "run.nu"])
         .current_dir(dir.path())
         .envs(cmd.get_envs().filter_map(|(k, v)| Some((k, v?))))
         .stdin(tty.slave)
-        .output()
+        .stdout(Stdio::piped())
+        .spawn()
         .unwrap();
-    let events = events(&out.stdout);
-    assert!(out.status.success(), "{events:?}");
-    assert_eq!(stream(&events, "stdout"), b"from terminal\n", "{events:?}");
+    let mut lines = BufReader::new(child.stdout.take().unwrap());
+    let mut bytes = vec![];
+    master.write_all(b"ready\n").unwrap();
+    for event in ["started", "stdout"] {
+        let start = bytes.len();
+        lines.read_until(b'\n', &mut bytes).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes[start..]).unwrap()["event"],
+            event
+        );
+    }
+    // The terminal sends SIGINT to cat. The observer must not manufacture
+    // a cancellation when the foreground program continues and exits normally.
+    master.write_all(b"\x03still here\n\x04").unwrap();
+    lines.read_to_end(&mut bytes).unwrap();
+    let events = events(&bytes);
+    assert!(child.wait().unwrap().success(), "{events:?}");
+    assert_eq!(
+        stream(&events, "stdout"),
+        b"ready\nstill here\n",
+        "{events:?}"
+    );
+    assert_eq!(events.last().unwrap()["reason"], "exited");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn observer_reclaims_the_terminal_after_a_nested_handoff() {
+    use nix::{
+        sys::signal::{SigSet, SigmaskHow, Signal, kill},
+        unistd::{Pid, getpgrp, tcgetpgrp, tcsetpgrp},
+    };
+    use std::{
+        io::{BufRead, BufReader, stdin},
+        os::unix::process::CommandExt,
+    };
+
+    // Isolate job control from the test runner and its other tests.
+    if std::env::var_os("NUS_TEST_TTY_SESSION").is_none() {
+        let tty = nix::pty::openpty(None, None).unwrap();
+        let result = Command::new("setsid")
+            .args(["--ctty", "--wait"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("NUS_TEST_TTY_SESSION", "1")
+            .stdin(tty.slave)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        return;
+    }
+    let Some((_dir, mut cmd)) = project("nested-tty", "print ready; sleep 20sec") else {
+        return;
+    };
+    let mut observer = cmd
+        .args(["--timeout-ms", "5000", "run.nu"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut events = BufReader::new(observer.stdout.take().unwrap())
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap());
+    let started = events.next().unwrap();
+    assert_eq!(events.next().unwrap()["event"], "stdout");
+    assert_eq!(
+        tcgetpgrp(stdin()).unwrap().as_raw(),
+        started["pid"].as_i64().unwrap() as i32
+    );
+
+    // Simulate a shell handing the terminal to a second group and dying
+    // without reclaiming it. Only the observer can return it to our group.
+    let mut nested = Command::new("sleep")
+        .arg("5")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let mut block = SigSet::empty();
+    block.add(Signal::SIGTTOU);
+    let old = block.thread_swap_mask(SigmaskHow::SIG_BLOCK).unwrap();
+    tcsetpgrp(stdin(), Pid::from_raw(nested.id() as i32)).unwrap();
+    old.thread_set_mask().unwrap();
+    kill(Pid::from_raw(observer.id() as i32), Signal::SIGINT).unwrap();
+    let finished = events.last().unwrap();
+    let status = observer.wait().unwrap();
+    let foreground = tcgetpgrp(stdin()).unwrap();
+    let _ = nested.kill();
+    nested.wait().unwrap();
+    assert_eq!(foreground, getpgrp());
+    assert_eq!(status.code(), Some(130));
+    assert_eq!(finished["reason"], "interrupt");
+    assert_eq!(finished["failure"]["kind"], "cancelled");
 }
 
 #[test]
