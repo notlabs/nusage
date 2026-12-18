@@ -139,6 +139,33 @@ fn observe_deadline_stops_a_silent_child() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn terminal_input_reaches_the_observed_process_group() {
+    use std::{fs::File, io::Write};
+    let Some((dir, cmd)) = project("tty", "^head -n 1 /dev/tty") else {
+        return;
+    };
+    // Give the observer its own controlling terminal, with an ordinary
+    // pipe for events. A reader left in the background would stop on SIGTTIN.
+    let tty = nix::pty::openpty(None, None).unwrap();
+    let mut master = File::from(tty.master);
+    master.write_all(b"from terminal\n").unwrap();
+    let out = Command::new("setsid")
+        .args(["--ctty", "--wait"])
+        .arg(cmd.get_program())
+        .args(cmd.get_args())
+        .args(["--timeout-ms", "3000", "run.nu"])
+        .current_dir(dir.path())
+        .envs(cmd.get_envs().filter_map(|(k, v)| Some((k, v?))))
+        .stdin(tty.slave)
+        .output()
+        .unwrap();
+    let events = events(&out.stdout);
+    assert!(out.status.success(), "{events:?}");
+    assert_eq!(stream(&events, "stdout"), b"from terminal\n", "{events:?}");
+}
+
 #[test]
 fn zero_timeout_still_brackets_the_invocation() {
     let Some((_dir, mut cmd)) = project("zero", "sleep 20sec") else {

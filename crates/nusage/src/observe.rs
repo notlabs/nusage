@@ -19,6 +19,9 @@ use tokio::{
     time::sleep,
 };
 
+#[cfg(unix)]
+mod terminal;
+
 pub(crate) fn run(
     target: &Path,
     mise: bool,
@@ -142,6 +145,8 @@ async fn forward(
     child: &mut dyn ChildWrapper,
     cancel: impl Future<Output = Cancellation>,
 ) -> io::Result<(ExitStatus, Option<Cancellation>, bool)> {
+    #[cfg(unix)]
+    let terminal = terminal::give_to(child)?;
     let mut stdout = child.stdout().take().expect("piped stdout");
     let mut stderr = child.stderr().take().expect("piped stderr");
     // Keep at most one write in flight. Backpressure pauses both reads, but
@@ -220,6 +225,8 @@ async fn forward(
             writing = true;
         }
     };
+    #[cfg(unix)]
+    drop(terminal);
     // A drain timeout may leave part of a line in the pipe. Finish that
     // line before the terminal event, after the child has been stopped.
     if writing {

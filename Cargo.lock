@@ -3975,6 +3975,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "mcp-usage",
+ "nix 0.32.0",
  "nu-cmd-lang",
  "nu-command",
  "nu-parser",
