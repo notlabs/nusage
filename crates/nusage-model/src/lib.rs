@@ -581,11 +581,13 @@ pub struct AncestorUsage {
 }
 
 /// Output details from the declaration that are absent from Usage's wire spec.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct OutputHints {
     pub ty: Option<NuType>,
     pub decoder: Option<Decoder>,
     pub args: Option<Vec<String>>,
+    /// Effective flags in `nusage-args`, bound once by Usage without fallbacks.
+    pub(crate) selector: Vec<(std::sync::Arc<usage::SpecFlag>, usage::parse::ParseValue)>,
 }
 
 /// Rules that apply to the whole command, including groups from its ancestors.

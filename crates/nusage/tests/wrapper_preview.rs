@@ -24,7 +24,9 @@ fn preview(dir: &Path, spec: &str, options: &[&str], words: &[&str]) -> Value {
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["mode"], "wrapper");
     assert_eq!(report["prefix_len"], 1);
-    assert_eq!(report["original_argv"].as_array().unwrap()[1..], *words);
+    if !options.contains(&"--draft-json") {
+        assert_eq!(report["original_argv"].as_array().unwrap()[1..], *words);
+    }
     assert!(report["usage"].is_null());
     report
 }
@@ -82,6 +84,21 @@ fn overlay_selector_is_injected_once_before_a_literal_tail() {
         assert_eq!(supplied["valid"], true, "{supplied}");
         assert_eq!(supplied["injected"], json!([]));
         assert_eq!(supplied["argv"], supplied["original_argv"]);
+        let reopened = preview(
+            &fixture("binary-overlay"),
+            "tool.usage.kdl",
+            &[
+                "--overlay",
+                "tool.overlay.kdl",
+                "--draft-json",
+                &supplied["draft"].to_string(),
+            ],
+            &[],
+        );
+        assert_eq!(reopened["valid"], true, "{reopened}");
+        assert_eq!(reopened["draft"]["fields"], supplied["draft"]["fields"]);
+        assert_eq!(reopened["injected"], json!([]));
+        assert_eq!(reopened["result"]["selected"], "json");
     }
 }
 
@@ -145,18 +162,29 @@ cmd "view" {
 
 #[test]
 fn overlay_words_follow_the_path_even_with_prefix_flags() {
-    let report = preview(
-        &fixture("binary-args"),
-        "vcs.usage.kdl",
-        &["--overlay", "vcs.overlay.kdl"],
-        &["-R", "log", "log", "--limit", "3"],
-    );
+    let call = |words: &[&str]| {
+        preview(
+            &fixture("binary-args"),
+            "vcs.usage.kdl",
+            &["--overlay", "vcs.overlay.kdl"],
+            words,
+        )
+    };
+    let report = call(&["-R", "log", "log", "--limit", "3"]);
     assert_eq!(report["valid"], true, "{report}");
     assert_eq!(report["injected"], json!([4, 5, 6]));
     assert_eq!(report["argv"][4], "--no-graph");
     assert_eq!(report["argv"][5], "--template");
     assert_eq!(report["argv"][7], "--limit");
     assert_eq!(report["occurrences"].as_array().unwrap().len(), 2);
+
+    let template = report["argv"][6].as_str().unwrap();
+    let supplied = call(&["log", "-G", &format!("--template={template}")]);
+    assert_eq!(supplied["injected"], json!([]));
+    assert_eq!(supplied["result"]["selected"], "json");
+    let other = call(&["log", "-T", "other"]);
+    assert_eq!(other["injected"], json!([]));
+    assert_eq!(other["result"]["selected"], "text");
 }
 
 #[test]
@@ -233,10 +261,19 @@ fn offline_previews_keep_unresolved_mounts_and_choices_pending() {
 bin "tool"
 cmd "dynamic" { mount run="touch mounted" }
 cmd "check" { arg "<item>" { choices run="touch looked-up" } }
+cmd "render" {
+    flag "--template <format>" { choices run="touch selected" }
+    output "text" default=#true
+    output "json" framing="json" { nusage-args "--template" "json" }
+}
 "#,
     )
     .unwrap();
-    for words in [["dynamic", "leaf"], ["check", "a"]] {
+    for words in [
+        ["dynamic", "leaf"],
+        ["check", "a"],
+        ["render", "--template=json"],
+    ] {
         let report = preview(dir, spec, &[], &words);
         assert!(report["valid"].is_null(), "{report}");
         assert!(!report["pending"].as_array().unwrap().is_empty());
@@ -275,4 +312,5 @@ cmd "check" { arg "<item>" { choices run="touch looked-up" } }
     );
     assert!(!dir.join("mounted").exists());
     assert!(!dir.join("looked-up").exists());
+    assert!(!dir.join("selected").exists());
 }

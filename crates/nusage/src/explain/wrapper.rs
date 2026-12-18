@@ -33,7 +33,9 @@ pub(crate) fn model(
     if !facts.mount_outputs.is_empty() {
         assembled.apply_supplied(facts, None)?;
     }
-    nusage_model::model_with_context(&assembled, Some(facts))
+    // Drafts edit the public flags, including selectors a generated Nu
+    // command omits from its own signature.
+    nusage_model::task_model(&assembled, facts)
 }
 
 /// Use Usage's command descent, including aliases and globals before a subcommand.
@@ -79,7 +81,7 @@ pub(crate) fn wrapper(
     if let Ok(out) = &trace.result {
         assembled.apply_route(&out.cmds)?;
     }
-    let tree = nusage_model::model_with_context(&assembled, Some(facts))?;
+    let tree = nusage_model::task_model(&assembled, facts)?;
     let mut injected = 0..0;
     if let Some(out) = trace.complete()
         && let Some((at, words)) = selector(&tree, out)

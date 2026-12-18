@@ -145,5 +145,46 @@ fn alternatives_retain_annotations_and_never_execute_a_decoder() {
     assert_eq!(alternate["decoder"]["pipeline"], pipeline);
     assert!(alternative(&result, "opaque")["decoder"].is_null());
     assert_eq!(alternative(&result, "json")["ty"], "record<ok: bool>");
+    let chosen = inspect(&file, &[], &["--format=alternate"]);
+    assert_eq!(chosen["selected"], "alternate");
+    assert_eq!(chosen["automatic"], json!({"name":"alternate","args":[]}));
     assert!(!marker.exists());
+}
+
+#[test]
+fn custom_output_follows_effective_flags_across_spellings_and_overrides() {
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("render.usage.kdl");
+    std::fs::write(
+        &file,
+        r#"
+        name "render"
+        bin "render"
+        args_override_self #true
+        flag "-T --template <template>"
+        flag "-G --flat"
+        arg "[tail]..."
+        output "text" default=#true
+        output "json" framing="json" { nusage-args "--flat" "--template" "json" }
+    "#,
+    )
+    .unwrap();
+    for words in [
+        &["--flat", "--template=json"][..],
+        &["-T", "json", "-G"],
+        &["--template=text", "-G", "--template", "json"],
+    ] {
+        let result = inspect(&file, &[], words);
+        assert_eq!(result["selected"], "json", "{words:?}");
+        assert_eq!(result["automatic"], json!({"name":"json","args":[]}));
+    }
+    for words in [
+        &["--flat", "--template", "json", "--template", "text"][..],
+        &["--flat", "--", "--template", "json"],
+        &["--template=json"],
+    ] {
+        let result = inspect(&file, &[], words);
+        assert_eq!(result["selected"], "text", "{words:?}");
+        assert!(result["automatic"].is_null(), "{words:?}");
+    }
 }
