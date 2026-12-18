@@ -1,36 +1,47 @@
 # How can two calls agree on every value and disagree on validity?
 
-In the [pack example](../../../../crates/nusage/tests/interpret.rs), `--format` defaults to `tar` and belongs to a required, mutually exclusive group with `--zip`.
+Suppose an editor opens `pack --zip` and shows `tar` in the format field.
+Should Save include that value?
+In the [pack example][], `--format` defaults to `tar` and Usage allows only one of `--format` and `--zip`.
 
 ```sh
-pack --zip
-pack --format tar --zip
+pack --zip               # accepted
+pack --format tar --zip  # rejected
 ```
 
-If we kept only the effective flags, both calls would give us `{format: tar, zip: true}`.
-Usage accepts the first and rejects the second.
-Supplying `tar` through the declared environment variable also creates a conflict with `--zip`.
-Yet `pack` on its own succeeds.
-The default counts towards satisfying the group without competing with an explicit choice.
+The first call gives the handler `{format: tar, zip: true}` in `$usage.flags`.
+Saving both fields as explicit flags produces the second call. It never reaches the handler.
 
-That's why Usage gets to decide while it can still tell who supplied what.
-Once a generated Nu signature has filled in a default, even a perfect implementation of the group rule is too late.
-There's no function of that record alone that can give both answers.
+The group is also required. Why does `pack` on its own succeed?
+The default satisfies the requirement without competing with an explicit choice.
+Setting `NUSAGE_GROUP_FORMAT=tar` in the environment does compete with `--zip`.
 
-This loss of injectivity matters for some questions and is harmless for others.
+Usage checks the group while it can still tell who supplied what.
+If a generated Nu signature filled in the default first, both calls would look like `{format: tar, zip: true}`.
+What could a validator inspect to distinguish them?
+
+Filling in a default is non-injective. Two different inputs can give the same result.
+The same thing happens when an [Effect Schema decoder supplies a missing key][].
 We can still tell whether the effective format is `tar`.
-The same distinction arises when an [Effect Schema decoder supplies a missing key](https://github.com/Effect-TS/effect/blob/main/packages/effect/SCHEMA.md#decoding-defaults).
 
 ## What replay can promise
 
-A bound record still contains enough information to reject an out-of-range literal choice or a malformed second row.
-It says nothing about who supplied `tar`.
+Suppose we save `$usage` and pass it to `nus plan --args-json`.
+In a [variant of pack][] the allowed formats are `tar` and `zip`.
+Replay can reject `{format: bad}` by inspecting the value alone.
+In the group example, the record says nothing about who supplied `tar`.
 Reading today's environment or turning every field back into an explicit flag invents an answer.
 
 An editable draft and a bound record are two [[representations]] of a call with different purposes.
 A user who left a default alone may want tomorrow's default.
 Someone who explicitly chose today's value may want it pinned.
-[Saving occurrences](../../../../crates/nusage/tests/draft_conformance.rs) keeps that choice open.
-Serializing the handler's record would quietly make it for them.
+[Saving occurrences][] in `draft.fields` preserves that choice.
+For `pack --zip` the only field to save is `--zip`, even when the editor displays `tar`.
 
 [representations]: representations.md "What belongs in the shared representation?"
+
+[pack example]: ../../../../crates/nusage/tests/interpret.rs
+[Effect Schema decoder supplies a missing key]: https://github.com/Effect-TS/effect/blob/main/packages/effect/SCHEMA.md#decoding-defaults
+[Saving occurrences]: ../../../../crates/nusage/tests/draft_conformance.rs
+
+[variant of pack]: ../../../../crates/nusage/fixtures/variadic-choices/script.nu

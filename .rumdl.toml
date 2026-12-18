@@ -5,10 +5,6 @@
 include = ["**/*.md", "**/*.rs"]
 exclude = ["CHANGELOG.md"]
 
-[per-file-ignores]
-# Foam generates definitions for [[wikilinks]]. MD053 counts only ordinary Markdown references.
-".agents/skills/nusage-design/**/*.md" = ["MD053"]
-
 [MD013]
 line-length = 95
 tables = false
