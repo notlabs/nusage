@@ -1,0 +1,24 @@
+---
+name: nusage-design
+description: Designing or reviewing how nusage binds, checks, generates, replays and runs commands across Usage, Nushell and Mise.
+---
+
+# nusage design
+
+A change in physical organization is a useful test of whether an abstraction has accidentally incorporated its environment.
+
+Moving a handler into its own file should change where the planner says it lives.
+Why would it change which arguments the handler receives?
+Asking both halves of that question gives us a much better test than comparing two plans for equality.
+
+Much of nusage consists of finding the right place to make a decision.
+Usage knows which words the caller supplied. Nu knows what an expression means.
+Mise knows which tasks need to run.
+The interesting work is often in getting an answer from one of them while it still has the information to give it.
+
+- [Dispatch](references/dispatch.md) — What stays the same when a handler moves?
+- [Binding](references/binding.md) — How can two calls agree on every value and disagree on validity?
+- [Representations](references/representations.md) — What can a concrete value, a generated expression and an editable draft share?
+- [Providers](references/providers.md) — When does an answer require running code?
+- [Mise](references/mise.md) — How far can typed results go while Mise still owns the run?
+- [Observation](references/execution.md) — What changes just because someone is watching?
