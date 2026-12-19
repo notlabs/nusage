@@ -147,10 +147,7 @@ pub(super) fn resolve(
 fn check_fields(command: &Command, view: &HandlerView) -> Result<(), Diagnostic> {
     let handler = &view.handler;
     let actual = &view.ty;
-    if let Type::Record(columns) = &handler.parameter
-        && !columns.is_empty()
-        && !actual.is_assignable_to(&handler.parameter)
-    {
+    if !actual.is_assignable_to(&handler.parameter) {
         let mut error = Diagnostic::new(
             &handler.file,
             format!(
@@ -235,9 +232,59 @@ pub fn usage_type(command: &Command) -> String {
             )
         })
         .unwrap_or_default();
+    let external = if command.usage.external_subcommand {
+        ", external: list<string>"
+    } else {
+        ""
+    };
     format!(
-        "record<cmd: list<string>, args: record<{}>, flags: record<{}>{clauses}>",
+        "record<cmd: list<string>, args: record<{}>, flags: record<{}>{clauses}{external}>",
         fields(&command.positionals, false, Param::bound_type),
         fields(&command.flags, false, Param::bound_type)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_non_record_handler_param_and_includes_external_in_usage_type() {
+        let dir = std::env::temp_dir().join(format!("nusage-dispatch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bad = dir.join("bad.nu");
+        std::fs::write(
+            &bad,
+            "#!/usr/bin/env nus\n#USAGE cmd \"go\" { arg \"<x>\" }\nexport def go [usage: int] { $usage }\n",
+        )
+        .unwrap();
+        let assembled = nusage_spec::assemble(&bad).unwrap();
+        assert!(crate::model(&assembled).is_err());
+
+        let ext = dir.join("ext.nu");
+        std::fs::write(
+            &ext,
+            "#!/usr/bin/env nus\n#USAGE subcommand_required #true\n#USAGE cmd \"proxy\" { external_subcommand #true }\nexport def proxy [usage: record<cmd: list<string>, args: record<>, flags: record<>, external: list<string>>] { $usage.external }\n",
+        )
+        .unwrap();
+        let assembled = nusage_spec::assemble(&ext).unwrap();
+        let mut views = Vec::new();
+        let tree = crate::model_with_handlers(&assembled, None, &Texts::new(), &mut views).unwrap();
+        let proxy = tree
+            .commands
+            .iter()
+            .find(|c| c.path.words() == ["proxy"])
+            .unwrap();
+        assert!(usage_type(proxy).contains("external: list<string>"));
+
+        // check_fields itself rejects non-record parameter types rather than skipping them.
+        let mut bad_view = views.pop().unwrap();
+        bad_view.handler.parameter = Type::Int;
+        let err = check_fields(proxy, &bad_view).unwrap_err();
+        assert!(err.message.contains("expects `int`"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

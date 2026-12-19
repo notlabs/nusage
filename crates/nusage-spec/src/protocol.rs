@@ -557,6 +557,7 @@ fn parse_rpc_cmd(
 pub enum McpTransport {
     Stdio,
     Http,
+    #[serde(rename = "webmcp")]
     WebMcp,
 }
 
@@ -931,4 +932,25 @@ fn int_prop(node: &KdlNode, name: &str) -> Option<usize> {
     node.get(name)
         .and_then(|value| value.as_integer())
         .and_then(|n| usize::try_from(n).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_webmcp_transport() {
+        for transport in ["webmcp", "cdp"] {
+            let kdl = format!(
+                "transport \"{transport}\"\nendpoint \"ws://127.0.0.1:9222/devtools/browser\"\ncmd \"click\" kind=\"tool\" target=\"click\"\n"
+            );
+            let doc: KdlDocument = kdl.parse().unwrap();
+            let mcp = parse_mcp(&doc, &kdl, Path::new("browser.mcp.kdl")).unwrap();
+            assert_eq!(mcp.transport, McpTransport::WebMcp);
+            assert_eq!(
+                toml::Value::try_from(mcp.transport).unwrap(),
+                toml::Value::String("webmcp".into())
+            );
+        }
+    }
 }

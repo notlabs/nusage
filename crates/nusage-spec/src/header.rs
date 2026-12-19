@@ -30,12 +30,26 @@ pub struct Header {
 }
 
 impl Header {
-    /// Iterate the command's own nodes followed by nodes expanded from `include` and `#MISE extends`.
+    /// Iterate the command's own nodes followed by nodes expanded from `include` and `#MISE extends`, including clause members.
     pub fn all_nodes(&self) -> impl Iterator<Item = &HeaderNode> {
         self.nodes
             .iter()
             .chain(&self.extra_nodes)
             .flat_map(|node| std::iter::once(node).chain(&node.members))
+    }
+
+    /// Iterate command-level nodes (excluding members nested inside `clause` blocks).
+    pub fn command_nodes(&self) -> impl Iterator<Item = &HeaderNode> {
+        self.nodes.iter().chain(&self.extra_nodes)
+    }
+
+    /// Iterate parameter nodes nested inside `clause` blocks.
+    pub fn clause_nodes(&self) -> impl Iterator<Item = &HeaderNode> {
+        self.nodes
+            .iter()
+            .chain(&self.extra_nodes)
+            .filter(|node| node.name == "clause")
+            .flat_map(|node| &node.members)
     }
 }
 
@@ -148,7 +162,7 @@ pub fn extract_nusage_lines(path: &Path, source: &str) -> Result<Vec<(usize, Str
     Ok(lines)
 }
 
-fn is_nusage_extension_node(name: &str) -> bool {
+pub(crate) fn is_nusage_extension_node(name: &str) -> bool {
     matches!(
         name,
         crate::errors::NODE | crate::input::NODE | crate::effect::NODE | crate::require::NODE
@@ -171,14 +185,58 @@ fn validate_nusage_only_nodes(
             }
             continue;
         }
+        if name == "output" {
+            let Some(children) = node.children() else {
+                return Err(Diagnostic::new(
+                    path,
+                    format!(
+                        "`#NUSAGE` `output` must carry `{}` or `{DECODE}` children; declare the output itself in `#USAGE`",
+                        crate::args::NODE,
+                    ),
+                )
+                .at_line(line_of(node.span().offset())));
+            };
+            if children.nodes().is_empty() {
+                return Err(Diagnostic::new(
+                    path,
+                    format!(
+                        "`#NUSAGE` `output` must carry `{}` or `{DECODE}` children",
+                        crate::args::NODE,
+                    ),
+                )
+                .at_line(line_of(node.span().offset())));
+            }
+            for child in children.nodes() {
+                let child_name = child.name().value();
+                if child_name != crate::args::NODE && child_name != DECODE {
+                    return Err(Diagnostic::new(
+                        path,
+                        format!(
+                            "`#NUSAGE` `output` only accepts `{}` and `{DECODE}` children; declare `{child_name}` in `#USAGE`",
+                            crate::args::NODE,
+                        ),
+                    )
+                    .at_line(line_of(child.span().offset())));
+                }
+            }
+            continue;
+        }
+        if name == crate::args::NODE || name == DECODE {
+            return Err(Diagnostic::new(
+                path,
+                format!("`{name}` must be declared inside an `output \"<name>\" {{ ... }}` block"),
+            )
+            .at_line(line_of(node.span().offset())));
+        }
         return Err(Diagnostic::new(
             path,
             format!(
-                "`#NUSAGE` only accepts nusage extension nodes (`{}`, `{}`, `{}`, `{}`); declare `{name}` in `#USAGE`",
+                "`#NUSAGE` only accepts nusage extension nodes (`{}`, `{}`, `{}`, `{}`, or `output` carrying `{}`/`{DECODE}`); declare `{name}` in `#USAGE`",
                 crate::input::NODE,
                 crate::errors::NODE,
                 crate::effect::NODE,
                 crate::require::NODE,
+                crate::args::NODE,
             ),
         )
         .at_line(line_of(node.span().offset())));
@@ -229,7 +287,7 @@ fn extract<'a>(
     let mut started = false;
     for (index, line) in source.lines().enumerate() {
         let trimmed = line.trim();
-        if !require_shebang && index == 0 && trimmed.starts_with("#!") {
+        if index == 0 && trimmed.starts_with("#!") {
             continue;
         }
         let candidate = if require_shebang {
@@ -245,7 +303,7 @@ fn extract<'a>(
                 continue;
             }
             break;
-        } else if !require_shebang && !trimmed.is_empty() && !trimmed.starts_with('#') {
+        } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
             break;
         }
     }
@@ -402,39 +460,70 @@ pub(crate) fn read_subcommand_header_in(
     .map(Some)
 }
 
-/// Read the script's own declared `#USAGE output (<type>)` annotation directly without resolving `#MISE extends`.
+/// Read the script's own declared `output (<type>)` annotation directly without resolving `#MISE extends`.
 /// Prefers the output marked `default=#true` when multiple outputs are declared.
 pub fn own_output_type(path: &Path) -> Option<String> {
-    let source = fs::read_to_string(path).ok()?;
-    let lines = extract(path, &source, true).ok()?;
-    let mut kdl = String::new();
-    for (_, text) in lines {
-        kdl.push_str(text);
-        kdl.push('\n');
+    own_output_type_in(path, &Texts::new())
+}
+
+/// [`own_output_type`], honoring editor `texts`, `.usage.kdl` sidecars, and `include` directives.
+pub fn own_output_type_in(path: &Path, texts: &Texts) -> Option<String> {
+    let (spec_path, raw_kdl) = if let Some((file, text)) = sidecar(path, texts) {
+        (file, text)
+    } else {
+        let source = script_text(path, texts).ok()?;
+        let lines = extract(path, &source, true).ok()?;
+        let mut kdl = String::new();
+        for (_, text) in lines {
+            kdl.push_str(text);
+            kdl.push('\n');
+        }
+        (path.to_path_buf(), kdl)
+    };
+    let spec_dir = spec_path.parent().unwrap_or(Path::new("."));
+    let mut visited = BTreeSet::new();
+    if let Ok(abs) = std::path::absolute(&spec_path) {
+        visited.insert(abs);
     }
-    let doc: KdlDocument = kdl.parse().ok()?;
-    let mut fallback = None;
+    let inlined = inline_template_includes(&raw_kdl, spec_dir, texts, &mut visited);
+    let doc: KdlDocument = inlined.parse().ok()?;
+    let mut by_name: Vec<(String, Option<String>, bool, bool, bool)> = Vec::new();
     for node in doc.nodes() {
-        if node.name().value() == "output"
-            && let Some(ty) = node
-                .entries()
-                .iter()
-                .find(|e| e.name().is_none())
-                .and_then(|e| e.ty())
-        {
-            let is_default = node
-                .get("default")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if is_default {
-                return Some(ty.value().to_string());
+        if node.name().value() != "output" {
+            continue;
+        }
+        let Some(name) = string_arg(node, 0) else {
+            continue;
+        };
+        let ty = first_arg_ty(node);
+        let is_default = node
+            .get("default")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let has_select = node.get("select").is_some();
+        let is_hide = node.get("hide").and_then(|v| v.as_bool()).unwrap_or(false);
+        if let Some(existing) = by_name.iter_mut().find(|(n, ..)| n == &name) {
+            if ty.is_some() {
+                existing.1 = ty;
             }
-            if node.get("select").is_none() && fallback.is_none() {
-                fallback = Some(ty.value().to_string());
-            }
+            existing.2 = is_default;
+            existing.3 = has_select;
+            existing.4 = is_hide;
+        } else {
+            by_name.push((name, ty, is_default, has_select, is_hide));
         }
     }
-    fallback
+    if let Some((_, Some(ty), _, _, _)) = by_name
+        .iter()
+        .rev()
+        .find(|(_, ty, is_default, _, is_hide)| !*is_hide && *is_default && ty.is_some())
+    {
+        return Some(ty.clone());
+    }
+    by_name
+        .into_iter()
+        .find(|(_, ty, _, has_select, is_hide)| !*is_hide && !*has_select && ty.is_some())
+        .and_then(|(_, ty, _, _, _)| ty)
 }
 
 /// usage's spec beside a script, `.<file name>.usage.kdl`, which usage reads in place of the script's header; with its text, as `texts` holds it or as it is on disk.
@@ -486,16 +575,207 @@ pub fn script_mise_extends(source: &str) -> Option<(String, usize)> {
         })
 }
 
-/// Expand `include file="..."` nodes recursively to collect `HeaderNode`s (preserving KDL type annotations) and, when `inline_kdl` is true, produce self-contained KDL whose relative includes have already been resolved.
-pub(crate) fn expand_included_nodes(
-    doc: &KdlDocument,
+fn ensure_node_newline(node: &mut KdlNode) {
+    if let Some(fmt) = node.format_mut() {
+        if fmt.terminator.is_empty() {
+            fmt.terminator = "\n".into();
+        }
+    } else {
+        node.set_format(usage::kdl::KdlNodeFormat {
+            terminator: "\n".into(),
+            ..Default::default()
+        });
+    }
+}
+
+fn rewrite_relative_schema_paths(doc: &mut KdlDocument, inc_dir: &Path) {
+    for node in doc.nodes_mut() {
+        if node.name().value() == "schema"
+            && let Some(entry) = node.entry_mut("file")
+            && let Some(raw) = entry.value().as_string()
+        {
+            let p = Path::new(raw);
+            if !p.is_absolute() {
+                let candidate = inc_dir.join(p);
+                if candidate.is_file() {
+                    let abs = std::path::absolute(&candidate).unwrap_or(candidate);
+                    if let Some(abs_str) = abs.to_str() {
+                        *entry.value_mut() = usage::kdl::KdlValue::String(abs_str.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(children) = node.children_mut() {
+            rewrite_relative_schema_paths(children, inc_dir);
+        }
+    }
+}
+
+/// Whether `doc` contains any `include` directive at top level or inside any nested `cmd` block.
+pub(crate) fn doc_has_includes(doc: &KdlDocument) -> bool {
+    doc.nodes().iter().any(|node| {
+        node.name().value() == "include" || node.children().is_some_and(doc_has_includes)
+    })
+}
+
+/// Recursively inline `include file="..."` nodes inside `doc`, including inside `cmd { ... }` blocks.
+/// Returns `true` if any `include` was expanded.
+pub(crate) fn inline_includes_in_doc(
+    doc: &mut KdlDocument,
     base_dir: &Path,
     texts: &Texts,
     visited: &mut BTreeSet<PathBuf>,
-    extra: &mut Vec<HeaderNode>,
+) -> bool {
+    let mut changed = false;
+    let mut out = Vec::with_capacity(doc.nodes().len());
+    for mut node in std::mem::take(doc.nodes_mut()) {
+        if node.name().value() == "include"
+            && let Some(file) = node
+                .entries()
+                .iter()
+                .find(|e| e.name().is_some_and(|n| n.value() == "file"))
+                .and_then(|e| e.value().as_string())
+        {
+            let p = Path::new(file);
+            let joined = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                base_dir.join(p)
+            };
+            let target = std::path::absolute(&joined).unwrap_or(joined);
+            if visited.insert(target.clone()) {
+                let inc_text = texts
+                    .get(&target)
+                    .cloned()
+                    .or_else(|| fs::read_to_string(&target).ok());
+                if let Some(inc_text) = inc_text
+                    && let Ok(mut inc_doc) = inc_text.parse::<KdlDocument>()
+                {
+                    let inc_dir = target.parent().unwrap_or(base_dir);
+                    if inc_dir != base_dir {
+                        rewrite_relative_schema_paths(&mut inc_doc, inc_dir);
+                    }
+                    inline_includes_in_doc(&mut inc_doc, inc_dir, texts, visited);
+                    for mut inc_node in inc_doc.nodes_mut().drain(..) {
+                        ensure_node_newline(&mut inc_node);
+                        out.push(inc_node);
+                    }
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+        if let Some(children) = node.children_mut() {
+            let mut child_visited = visited.clone();
+            if inline_includes_in_doc(children, base_dir, texts, &mut child_visited) {
+                changed = true;
+            }
+        }
+        out.push(node);
+    }
+    *doc.nodes_mut() = out;
+    changed
+}
+
+/// Harvest `HeaderNode`s (annotations + `nusage-decode`) from `nodes` into `headers` as `extra_nodes`, recursing into `cmd { ... }` blocks and creating `Header` entries for subcommands present in `parent_cmd` that do not yet have one.
+pub(crate) fn collect_extra_headers(
+    nodes: &[KdlNode],
+    parent: &crate::CommandPath,
+    parent_cmd: &usage::SpecCommand,
+    source_path: &Path,
+    text: &str,
+    line_of: &impl Fn(usize) -> usize,
+    headers: &mut BTreeMap<crate::CommandPath, Header>,
 ) {
-    for node in doc.nodes() {
-        if node.name().value() != "include" {
+    for node in nodes {
+        let name = node.name().value();
+        if name == "include" || is_nusage_extension_node(name) {
+            continue;
+        }
+        if name == "cmd" {
+            let Some(cmd_name) = string_arg(node, 0) else {
+                continue;
+            };
+            let cmd_path = parent.child(&cmd_name);
+            let Some(sub_cmd) = parent_cmd.subcommands.get(&cmd_name) else {
+                continue;
+            };
+            headers.entry(cmd_path.clone()).or_insert_with(|| Header {
+                path: source_path.to_path_buf(),
+                declaration_span: None,
+                alias_spans: Vec::new(),
+                nodes: Vec::new(),
+                extra_nodes: Vec::new(),
+                about: sub_cmd.help.clone(),
+                about_long: sub_cmd.help_long.clone(),
+            });
+            if let Some(children) = node.children() {
+                collect_extra_headers(
+                    children.nodes(),
+                    &cmd_path,
+                    sub_cmd,
+                    source_path,
+                    text,
+                    line_of,
+                    headers,
+                );
+            }
+            continue;
+        }
+        if let Some(header) = headers.get_mut(parent) {
+            header.extra_nodes.push(header_node(node, text, line_of));
+        }
+    }
+}
+
+/// Expand `include file="..."` nodes recursively (both top-level and inside `cmd { ... }` blocks) to collect `HeaderNode`s and subcommand `Header`s (preserving KDL type annotations and `nusage-decode`).
+pub(crate) fn expand_included_headers(
+    nodes: &[KdlNode],
+    parent: &crate::CommandPath,
+    parent_cmd: &usage::SpecCommand,
+    base_dir: &Path,
+    texts: &Texts,
+    visited: &mut BTreeSet<PathBuf>,
+    headers: &mut BTreeMap<crate::CommandPath, Header>,
+) {
+    for node in nodes {
+        let name = node.name().value();
+        if name == "cmd" {
+            let Some(cmd_name) = string_arg(node, 0) else {
+                continue;
+            };
+            let cmd_path = parent.child(&cmd_name);
+            let Some(sub_cmd) = parent_cmd.subcommands.get(&cmd_name) else {
+                continue;
+            };
+            let parent_path = headers
+                .get(parent)
+                .map(|h| h.path.clone())
+                .unwrap_or_else(|| base_dir.to_path_buf());
+            headers.entry(cmd_path.clone()).or_insert_with(|| Header {
+                path: parent_path,
+                declaration_span: None,
+                alias_spans: Vec::new(),
+                nodes: Vec::new(),
+                extra_nodes: Vec::new(),
+                about: sub_cmd.help.clone(),
+                about_long: sub_cmd.help_long.clone(),
+            });
+            if let Some(children) = node.children() {
+                let mut cmd_visited = visited.clone();
+                expand_included_headers(
+                    children.nodes(),
+                    &cmd_path,
+                    sub_cmd,
+                    base_dir,
+                    texts,
+                    &mut cmd_visited,
+                    headers,
+                );
+            }
+            continue;
+        }
+        if name != "include" {
             continue;
         }
         let Some(file) = node
@@ -529,63 +809,133 @@ pub(crate) fn expand_included_nodes(
             continue;
         };
         let line_of = |offset: usize| text[..offset.min(text.len())].matches('\n').count() + 1;
-        for inc_node in inc_doc.nodes() {
-            if inc_node.name().value() != "include" {
-                extra.push(header_node(inc_node, &text, line_of));
-            }
-        }
+        collect_extra_headers(
+            inc_doc.nodes(),
+            parent,
+            parent_cmd,
+            &target,
+            &text,
+            &line_of,
+            headers,
+        );
         let inc_dir = target.parent().unwrap_or(base_dir);
-        expand_included_nodes(&inc_doc, inc_dir, texts, visited, extra);
+        expand_included_headers(
+            inc_doc.nodes(),
+            parent,
+            parent_cmd,
+            inc_dir,
+            texts,
+            visited,
+            headers,
+        );
     }
 }
 
-/// Inline relative `include file="..."` inside a template's KDL against `template_dir` so `usage` resolves them cleanly when the template KDL is prepended to a script in another directory.
-fn inline_template_includes(
+/// Inline relative `include file="..."` inside KDL against `template_dir` (including inside `cmd { ... }` blocks) so `usage` resolves them cleanly when the KDL is prepended or evaluated in another directory.
+pub(crate) fn inline_template_includes(
     kdl: &str,
     template_dir: &Path,
     texts: &Texts,
     visited: &mut BTreeSet<PathBuf>,
 ) -> String {
-    let Ok(doc) = kdl.parse::<KdlDocument>() else {
+    let Ok(mut doc) = kdl.parse::<KdlDocument>() else {
         return kdl.to_string();
     };
-    let mut out = String::new();
-    for node in doc.nodes() {
-        let span = node.span();
-        let text = kdl[span.offset()..span.offset() + span.len()].trim();
-        if node.name().value() == "include"
-            && let Some(file) = node
-                .entries()
-                .iter()
-                .find(|e| e.name().is_some_and(|n| n.value() == "file"))
-                .and_then(|e| e.value().as_string())
-        {
-            let p = Path::new(file);
-            let joined = if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                template_dir.join(p)
-            };
-            let target = std::path::absolute(&joined).unwrap_or(joined);
-            if visited.insert(target.clone()) {
-                let inc_text = texts
-                    .get(&target)
-                    .cloned()
-                    .or_else(|| fs::read_to_string(&target).ok());
-                if let Some(inc_text) = inc_text {
-                    let inc_dir = target.parent().unwrap_or(template_dir);
-                    out.push_str(&inline_template_includes(
-                        &inc_text, inc_dir, texts, visited,
-                    ));
-                    out.push('\n');
-                    continue;
+    if !inline_includes_in_doc(&mut doc, template_dir, texts, visited) {
+        return kdl.to_string();
+    }
+    doc.to_string()
+}
+
+fn collect_nusage_decodes(
+    nodes: &[KdlNode],
+    parent: &crate::CommandPath,
+    path: &Path,
+    line_of: &impl Fn(usize) -> usize,
+    out: &mut Vec<(crate::CommandPath, String, String, usize)>,
+) -> Result<(), Diagnostic> {
+    for node in nodes {
+        match node.name().value() {
+            "cmd" => {
+                let cmd_name = string_arg(node, 0).ok_or_else(|| {
+                    Diagnostic::new(path, "a `cmd` node needs a name")
+                        .at_line(line_of(node.span().offset()))
+                })?;
+                if let Some(children) = node.children() {
+                    collect_nusage_decodes(
+                        children.nodes(),
+                        &parent.child(&cmd_name),
+                        path,
+                        line_of,
+                        out,
+                    )?;
                 }
             }
+            "output" => {
+                let Some(children) = node.children() else {
+                    continue;
+                };
+                let mut found = None;
+                for child in children.nodes() {
+                    if child.name().value() != DECODE {
+                        continue;
+                    }
+                    let line = line_of(child.span().offset());
+                    let pipeline = string_arg(child, 0).ok_or_else(|| {
+                        Diagnostic::new(path, format!("`{DECODE}` requires a pipeline string"))
+                            .at_line(line)
+                    })?;
+                    if found.is_some() {
+                        return Err(Diagnostic::new(
+                            path,
+                            format!("duplicate `{DECODE}` on `output`"),
+                        )
+                        .at_line(line));
+                    }
+                    found = Some((pipeline, line));
+                }
+                if let Some((pipeline, line)) = found {
+                    let output_name = string_arg(node, 0).ok_or_else(|| {
+                        Diagnostic::new(path, "an `output` node needs a name")
+                            .at_line(line_of(node.span().offset()))
+                    })?;
+                    out.push((parent.clone(), output_name, pipeline, line));
+                }
+            }
+            _ => {}
         }
-        out.push_str(text);
-        out.push('\n');
     }
-    out
+    Ok(())
+}
+
+fn apply_nusage_decodes(
+    decodes: Vec<(crate::CommandPath, String, String, usize)>,
+    headers: &mut BTreeMap<crate::CommandPath, Header>,
+) {
+    for (cmd_path, output_name, pipeline, line) in decodes {
+        let Some(header) = headers.get_mut(&cmd_path) else {
+            continue;
+        };
+        if let Some(existing) = header
+            .nodes
+            .iter_mut()
+            .chain(&mut header.extra_nodes)
+            .find(|node| node.name == "output" && node.first.as_deref() == Some(&output_name))
+        {
+            existing.decode = Some(pipeline);
+        } else {
+            header.extra_nodes.push(HeaderNode {
+                members: Vec::new(),
+                name: "output".to_string(),
+                text: format!("output {output_name:?} {{ {DECODE} {pipeline:?} }}"),
+                first: Some(output_name),
+                ty: None,
+                nested_arg_ty: None,
+                decode: Some(pipeline),
+                line,
+            });
+        }
+    }
 }
 
 pub(crate) fn script_text(path: &Path, texts: &Texts) -> Result<String, Diagnostic> {
@@ -674,15 +1024,13 @@ fn read_source(
     source: String,
     options: ReadOptions<'_>,
 ) -> Result<ScriptHeader, Diagnostic> {
-    let header = extract(path, &source, options.require_shebang)?;
-    let nusage_lines = extract_nusage_lines(path, &source)?;
     // As usage reads a script: the hidden spec beside it when there is one, in place of its
-    // header, else its header. Either is read with its own path, which a relative `include`
-    // is relative to.
+    // header, else its header. Check the sidecar before requiring a `#!` shebang on the script.
     let used_sidecar = options
         .allow_sidecar
         .then(|| sidecar(path, texts))
         .flatten();
+    let nusage_lines = extract_nusage_lines(path, &source)?;
     let (spec_path_ref, spec_source, lines) = match &used_sidecar {
         Some((file, text)) => {
             let lines = text
@@ -692,7 +1040,10 @@ fn read_source(
                 .collect();
             (file.as_path(), text.as_str(), lines)
         }
-        None => (path, source.as_str(), header),
+        None => {
+            let header = extract(path, &source, options.require_shebang)?;
+            (path, source.as_str(), header)
+        }
     };
     // Keep both starts. Joining trimmed directives loses indentation, skipped comments and CRLFs.
     let mut offsets = Vec::with_capacity(lines.len());
@@ -726,20 +1077,15 @@ fn read_source(
         .map(|node| header_node(node, &own_kdl, line_of))
         .collect();
 
-    let mut extra_nodes = Vec::new();
-    let mut visited = BTreeSet::new();
-    if let Ok(abs) = std::path::absolute(spec_path_ref) {
-        visited.insert(abs);
-    }
     let spec_dir = options
         .base_dir
         .unwrap_or_else(|| spec_path_ref.parent().unwrap_or(Path::new(".")));
-    expand_included_nodes(&own_doc, spec_dir, texts, &mut visited, &mut extra_nodes);
 
     // If the script has `#MISE extends="<template>"`, require explicitly supplied template facts
     // instead of privately discovering Mise workspaces or silently dropping the inherited contract.
     let mut kdl = String::new();
     let mut missing_template = None;
+    let mut tpl_inlined: Option<String> = None;
     let extends = script_mise_extends(&source);
     if options.allow_missing
         && extends
@@ -769,20 +1115,13 @@ fn read_source(
         let mut tpl_visited = BTreeSet::new();
         let tpl_dir = template.source_dir.as_deref().unwrap_or(spec_dir);
         let inlined = inline_template_includes(&template.usage, tpl_dir, texts, &mut tpl_visited);
-        if let Ok(tpl_doc) = inlined.parse::<KdlDocument>() {
-            let tpl_line_of =
-                |offset: usize| inlined[..offset.min(inlined.len())].matches('\n').count() + 1;
-            for node in tpl_doc.nodes() {
-                if node.name().value() != "include" {
-                    extra_nodes.push(header_node(node, &inlined, tpl_line_of));
-                }
-            }
-        }
         kdl.push_str(&inlined);
         if !kdl.ends_with('\n') {
             kdl.push('\n');
         }
+        tpl_inlined = Some(inlined);
     }
+    let template_prefix_len = kdl.len();
     // Inline relative `include`s in the KDL fed to `usage` so flags declared before `include`
     // (including flags inherited via `#MISE extends`) are never overwritten by `usage-lib`'s include merge,
     // while `header.nodes` keeps the verbatim `include` directives.
@@ -797,11 +1136,18 @@ fn read_source(
         Diagnostic::new(spec_path_ref, format!("header is not valid KDL: {err}"))
             .at_line(first_line)
     })?;
-    let output_args = crate::args::lift(&mut merged_doc, spec_path_ref)?;
-    let mut effects = crate::effect::lift(&mut merged_doc, spec_path_ref)?;
-    let mut inputs = crate::input::lift(&mut merged_doc, spec_path_ref, &[])?;
-    let mut requirements = crate::require::lift(&mut merged_doc, spec_path_ref)?;
-    let mut errors = crate::errors::lift(&mut merged_doc, spec_path_ref, &[])?;
+    let merged_line_of = |offset: usize| {
+        if inlined_own == own_kdl && offset >= template_prefix_len {
+            line_of(offset - template_prefix_len)
+        } else {
+            kdl[..offset.min(kdl.len())].matches('\n').count() + 1
+        }
+    };
+    let mut output_args = crate::args::lift(&mut merged_doc, spec_path_ref, &merged_line_of)?;
+    let mut effects = crate::effect::lift(&mut merged_doc, spec_path_ref, &merged_line_of)?;
+    let mut inputs = crate::input::lift(&mut merged_doc, spec_path_ref, &[], &merged_line_of)?;
+    let mut requirements = crate::require::lift(&mut merged_doc, spec_path_ref, &merged_line_of)?;
+    let mut errors = crate::errors::lift(&mut merged_doc, spec_path_ref, &[], &merged_line_of)?;
     let mut for_usage = merged_doc.clone();
     let stripped_decodes = strip_decodes(&mut for_usage);
     let lifted_any = !output_args.is_empty()
@@ -818,6 +1164,7 @@ fn read_source(
 
     // Parse `#NUSAGE` extension lines from the script itself, validating that only `nusage-*`
     // extension nodes appear there so `#USAGE` remains canonical for Mise and raw `usage`.
+    let mut nusage_decodes = Vec::new();
     if !nusage_lines.is_empty() {
         let mut nusage_offsets = Vec::with_capacity(nusage_lines.len());
         let mut nusage_kdl = String::new();
@@ -840,10 +1187,21 @@ fn read_source(
                 .unwrap_or(nusage_first_line)
         };
         validate_nusage_only_nodes(nusage_doc.nodes(), path, &nusage_line_of)?;
-        let n_effects = crate::effect::lift(&mut nusage_doc, path)?;
-        let n_inputs = crate::input::lift(&mut nusage_doc, path, &[])?;
-        let n_requirements = crate::require::lift(&mut nusage_doc, path)?;
-        let n_errors = crate::errors::lift(&mut nusage_doc, path, &[])?;
+        collect_nusage_decodes(
+            nusage_doc.nodes(),
+            &crate::CommandPath::root(),
+            path,
+            &nusage_line_of,
+            &mut nusage_decodes,
+        )?;
+        let n_output_args = crate::args::lift(&mut nusage_doc, path, &nusage_line_of)?;
+        let n_effects = crate::effect::lift(&mut nusage_doc, path, &nusage_line_of)?;
+        let n_inputs = crate::input::lift(&mut nusage_doc, path, &[], &nusage_line_of)?;
+        let n_requirements = crate::require::lift(&mut nusage_doc, path, &nusage_line_of)?;
+        let n_errors = crate::errors::lift(&mut nusage_doc, path, &[], &nusage_line_of)?;
+        for (p, by_output) in n_output_args {
+            output_args.entry(p).or_default().extend(by_output);
+        }
         effects.extend(n_effects);
         inputs.extend(n_inputs);
         for (p, reqs) in n_requirements {
@@ -894,38 +1252,68 @@ fn read_source(
             (spec, cmd, about, about_long)
         }
     };
-    let mut nested = BTreeMap::new();
-    crate::tree::collect_cmd_headers(
-        own_doc.nodes(),
-        &crate::CommandPath::root(),
-        &cmd,
-        spec_path_ref,
-        &own_kdl,
-        &line_of,
-        &mut nested,
-    )?;
+    let root = crate::CommandPath::root();
     let byte_of = |offset| location(offset).1;
-    crate::tree::set_command_spans(
-        own_doc.nodes(),
-        &crate::CommandPath::root(),
-        &byte_of,
-        &mut nested,
-    );
-    Ok(ScriptHeader {
-        missing_template,
-        header: Header {
+    let mut all_headers = BTreeMap::new();
+    all_headers.insert(
+        root.clone(),
+        Header {
             path: spec_path_ref.to_path_buf(),
             declaration_span: None,
             alias_spans: crate::tree::alias_spans(own_doc.nodes(), &byte_of),
             nodes,
-            extra_nodes,
+            extra_nodes: Vec::new(),
             about,
             about_long,
         },
+    );
+    crate::tree::collect_cmd_headers(
+        own_doc.nodes(),
+        &root,
+        &cmd,
+        spec_path_ref,
+        &own_kdl,
+        &line_of,
+        &mut all_headers,
+    )?;
+    crate::tree::set_command_spans(own_doc.nodes(), &root, &byte_of, &mut all_headers);
+    let mut visited = BTreeSet::new();
+    if let Ok(abs) = std::path::absolute(spec_path_ref) {
+        visited.insert(abs);
+    }
+    expand_included_headers(
+        own_doc.nodes(),
+        &root,
+        &cmd,
+        spec_dir,
+        texts,
+        &mut visited,
+        &mut all_headers,
+    );
+    if let Some(tpl_text) = tpl_inlined
+        && let Ok(tpl_doc) = tpl_text.parse::<KdlDocument>()
+    {
+        let tpl_line_of =
+            |offset: usize| tpl_text[..offset.min(tpl_text.len())].matches('\n').count() + 1;
+        collect_extra_headers(
+            tpl_doc.nodes(),
+            &root,
+            &cmd,
+            spec_path_ref,
+            &tpl_text,
+            &tpl_line_of,
+            &mut all_headers,
+        );
+    }
+    apply_nusage_decodes(nusage_decodes, &mut all_headers);
+    let header = all_headers.remove(&root).expect("root header was inserted");
+    Ok(ScriptHeader {
+        missing_template,
+        header,
         kdl: usage_kdl,
         spec,
         cmd,
-        nested,
+        nested: all_headers,
         output_args,
         errors,
         inputs,
@@ -1260,6 +1648,158 @@ mod tests {
         let assembled_plain =
             crate::declare_inline_script(plain, &dir, &SpecContext::default()).unwrap();
         assert!(assembled_plain.spec.cmd.flags.is_empty());
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn extract_stops_at_first_code_line_and_sidecar_needs_no_shebang() {
+        let dir = dir_of("extract-sidecar");
+        let body_comment = dir.join("body.nu");
+        fs::write(
+            &body_comment,
+            "#!/usr/bin/env nus\nlet x = 1\n#USAGE flag \"--late\"\n$x\n",
+        )
+        .unwrap();
+        let read = read_header(&body_comment).unwrap();
+        assert!(read.cmd.flags.is_empty(), "{:?}", read.cmd.flags);
+
+        // Sidecar stands in for a script that has no shebang.
+        let plain = dir.join("plain.nu");
+        let sidecar_path = dir.join(".plain.nu.usage.kdl");
+        fs::write(&plain, "echo hi\n").unwrap();
+        fs::write(&sidecar_path, "arg (int)\"<count>\"\n").unwrap();
+        let read = read_header(&plain).unwrap();
+        assert_eq!(read.header.path, sidecar_path);
+        assert_eq!(read.cmd.args[0].name, "count");
+        assert_eq!(read.header.nodes[0].value_type(), Some("int"));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn own_output_type_in_honors_sidecars_includes_and_texts() {
+        let dir = dir_of("own-output-type");
+        let shared = dir.join("shared.kdl");
+        let script = dir.join("task.nu");
+        let sidecar_path = dir.join(".task.nu.usage.kdl");
+        let mut texts = Texts::new();
+        texts.insert(
+            shared.clone(),
+            "output (\"record<id: int>\")\"json\" default=#true\n".into(),
+        );
+        texts.insert(
+            script.clone(),
+            "#!/usr/bin/env nus\n#USAGE include file=\"shared.kdl\"\n".into(),
+        );
+        assert_eq!(
+            own_output_type_in(&script, &texts).as_deref(),
+            Some("record<id: int>")
+        );
+
+        // Sidecar without shebang on the script itself overrides the header.
+        texts.insert(script.clone(), "{ id: 1 }\n".into());
+        texts.insert(
+            sidecar_path,
+            "output (\"list<string>\")\"nuon\" default=#true\n".into(),
+        );
+        assert_eq!(
+            own_output_type_in(&script, &texts).as_deref(),
+            Some("list<string>")
+        );
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn nusage_header_allows_output_args_and_decode() {
+        let dir = dir_of("nusage-output-ext");
+        let script = dir.join("ext.nu");
+        fs::write(
+            &script,
+            "#!/usr/bin/env nus\n\
+             #USAGE output (\"list<int>\")\"text\" default=#true\n\
+             #NUSAGE output \"text\" {\n\
+             #NUSAGE     nusage-args \"--plain\"\n\
+             #NUSAGE     nusage-decode \"lines | each { into int }\"\n\
+             #NUSAGE }\n\
+             echo 1\n",
+        )
+        .unwrap();
+        let read = read_header(&script).unwrap();
+        assert_eq!(
+            read.output_args
+                .get(&crate::CommandPath::root())
+                .and_then(|m| m.get("text"))
+                .map(Vec::as_slice),
+            Some(["--plain".to_string()].as_slice())
+        );
+        let out_node = read
+            .header
+            .command_nodes()
+            .find(|n| n.name == "output" && n.first.as_deref() == Some("text"))
+            .unwrap();
+        assert_eq!(out_node.value_type(), Some("list<int>"));
+        assert_eq!(
+            out_node.decode.as_deref(),
+            Some("lines | each { into int }")
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn includes_inside_cmd_and_template_subcommands_preserve_annotations_and_decode() {
+        let dir = dir_of("nested-include-template");
+        let shared = dir.join("shared.kdl");
+        fs::write(
+            &shared,
+            "flag (int)\"--limit <n>\"\noutput (\"list<string>\")\"text\" default=#true {\n    nusage-decode \"lines\"\n}\n",
+        )
+        .unwrap();
+        let script = dir.join("tool.nu");
+        fs::write(
+            &script,
+            "#!/usr/bin/env nus\n\
+             #MISE extends=\"base\"\n\
+             #USAGE cmd \"list\" {\n\
+             #USAGE     include file=\"shared.kdl\"\n\
+             #USAGE }\n",
+        )
+        .unwrap();
+        let mut ctx = SpecContext::default();
+        ctx.templates.insert(
+            "base".into(),
+            crate::mise::SuppliedTemplate {
+                usage: "cmd \"status\" {\n    arg (path)\"<root>\"\n    output (\"record<ok: bool>\")\"json\" default=#true\n}\n".into(),
+                source_dir: Some(dir.clone()),
+            },
+        );
+        let read = read_header_with_context(&script, &Texts::new(), Some(&ctx)).unwrap();
+
+        let list = &read.nested[&crate::CommandPath::root().child("list")];
+        let limit = list
+            .command_nodes()
+            .find(|n| n.name == "flag" && n.first.as_deref() == Some("--limit <n>"))
+            .unwrap();
+        assert_eq!(limit.value_type(), Some("int"));
+        let out = list
+            .command_nodes()
+            .find(|n| n.name == "output" && n.first.as_deref() == Some("text"))
+            .unwrap();
+        assert_eq!(out.value_type(), Some("list<string>"));
+        assert_eq!(out.decode.as_deref(), Some("lines"));
+
+        let status = &read.nested[&crate::CommandPath::root().child("status")];
+        let root_arg = status
+            .command_nodes()
+            .find(|n| n.name == "arg" && n.first.as_deref() == Some("<root>"))
+            .unwrap();
+        assert_eq!(root_arg.value_type(), Some("path"));
+        let status_out = status
+            .command_nodes()
+            .find(|n| n.name == "output" && n.first.as_deref() == Some("json"))
+            .unwrap();
+        assert_eq!(status_out.value_type(), Some("record<ok: bool>"));
 
         fs::remove_dir_all(dir).unwrap();
     }

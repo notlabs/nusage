@@ -6,22 +6,94 @@
 use usage::kdl::{KdlDocument, KdlDocumentFormat, KdlNode, KdlNodeFormat};
 
 /// Merge `overlay` into `base`.
-/// A node merges into the base node with the same name and the same first argument: the overlay's arguments, annotations included, replace the base's, its properties go over the base's, and its children merge recursively; a node with no counterpart is added, and an `include` always is.
-/// So an overlay that states only a type on an output keeps the output's framing and selector.
+/// A node merges into the base node with the same Usage identity: the overlay's arguments, annotations included, replace (or enrich) the base's, its properties go over the base's, and its children merge recursively; a node with no counterpart is added, and an `include` always is.
+/// So an overlay that states only a type on an output keeps the output's framing and selector, and an overlay targeting `--limit` merges cleanly into `-l --limit <n>`.
 pub(crate) fn merge(base: &mut KdlDocument, overlay: &KdlDocument) {
     merge_nodes(base.nodes_mut(), overlay.nodes());
+}
+
+fn same_node(candidate: &KdlNode, incoming: &KdlNode) -> bool {
+    let name = incoming.name().value();
+    if candidate.name().value() != name {
+        return false;
+    }
+    match name {
+        "include" => false,
+        "flag" => match (first_arg(candidate), first_arg(incoming)) {
+            (Some(a), Some(b)) => {
+                match (a.parse::<usage::SpecFlag>(), b.parse::<usage::SpecFlag>()) {
+                    (Ok(fa), Ok(fb)) => {
+                        fa.name == fb.name
+                            || fa.long.iter().any(|l| fb.long.contains(l))
+                            || fa.short.iter().any(|s| fb.short.contains(s))
+                    }
+                    _ => a == b,
+                }
+            }
+            (a, b) => a == b,
+        },
+        "arg" => match (first_arg(candidate), first_arg(incoming)) {
+            (Some(a), Some(b)) => {
+                match (a.parse::<usage::SpecArg>(), b.parse::<usage::SpecArg>()) {
+                    (Ok(aa), Ok(ab)) => aa.name == ab.name,
+                    _ => a == b,
+                }
+            }
+            (a, b) => a == b,
+        },
+        "complete" => match (first_arg(candidate), first_arg(incoming)) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
+            (a, b) => a == b,
+        },
+        "mount" => {
+            candidate.get("run").and_then(|v| v.as_string())
+                == incoming.get("run").and_then(|v| v.as_string())
+        }
+        "cmd"
+        | "output"
+        | "choice"
+        | "example"
+        | "alias"
+        | "clause"
+        | "group"
+        | "flagset"
+        | "use"
+        | "env"
+        | crate::errors::NODE
+        | crate::require::NODE => first_arg(candidate) == first_arg(incoming),
+        // Singleton directives and nusage singleton extensions (`about`, `version`, `select`,
+        // `nusage-effect`, `nusage-input`, `nusage-args`, `nusage-decode`, `schema`, etc.)
+        // identify by node name alone.
+        _ => true,
+    }
+}
+
+fn flag_overlay_is_subset(base: &KdlNode, overlay: &KdlNode) -> bool {
+    let (Some(a), Some(b)) = (first_arg(base), first_arg(overlay)) else {
+        return false;
+    };
+    let (Ok(fa), Ok(fb)) = (a.parse::<usage::SpecFlag>(), b.parse::<usage::SpecFlag>()) else {
+        return false;
+    };
+    let longs_subset = fb.long.iter().all(|l| fa.long.contains(l));
+    let shorts_subset = fb.short.iter().all(|s| fa.short.contains(s));
+    let arg_compatible = match (&fa.arg, &fb.arg) {
+        (_, None) => true,
+        (Some(aa), Some(ab)) => {
+            aa.name == ab.name && aa.required == ab.required && aa.var == ab.var
+        }
+        (None, Some(_)) => false,
+    };
+    longs_subset && shorts_subset && arg_compatible && a != b
 }
 
 fn merge_nodes(base: &mut Vec<KdlNode>, overlay: &[KdlNode]) {
     for node in overlay {
         let name = node.name().value();
-        let first = first_arg(node);
-        let same =
-            |candidate: &KdlNode| candidate.name().value() == name && first_arg(candidate) == first;
         let target = if name == "include" {
             None
         } else {
-            base.iter_mut().find(|candidate| same(candidate))
+            base.iter_mut().find(|candidate| same_node(candidate, node))
         };
         let Some(target) = target else {
             base.push(node.clone());
@@ -29,12 +101,38 @@ fn merge_nodes(base: &mut Vec<KdlNode>, overlay: &[KdlNode]) {
         };
         // Arguments as a whole from the overlay, when it gives any: that is where a type
         // annotation sits. Properties one by one over the base's.
-        let (args, props): (Vec<_>, Vec<_>) = node
+        let (mut args, props): (Vec<_>, Vec<_>) = node
             .entries()
             .iter()
             .cloned()
             .partition(|entry| entry.name().is_none());
         if !args.is_empty() {
+            let base_args: Vec<_> = target
+                .entries()
+                .iter()
+                .filter(|entry| entry.name().is_none())
+                .cloned()
+                .collect();
+            // When an overlay writes a shorthand spelling of a base flag (e.g. `flag (int)"--limit"`
+            // or `flag (int)"--limit <n>"` over `flag "-l --limit <n>"`), keep the base's full
+            // flag spelling while adopting the overlay's KDL type annotation.
+            if name == "flag"
+                && args.len() == 1
+                && base_args.len() == 1
+                && flag_overlay_is_subset(target, node)
+            {
+                let mut merged_entry = base_args[0].clone();
+                if let Some(ty) = args[0].ty() {
+                    merged_entry.set_ty(ty.clone());
+                }
+                args[0] = merged_entry;
+            } else if let (Some(overlay_first), Some(base_first)) =
+                (args.first_mut(), base_args.first())
+                && overlay_first.ty().is_none()
+                && let Some(base_ty) = base_first.ty()
+            {
+                overlay_first.set_ty(base_ty.clone());
+            }
             let mut entries = args;
             entries.extend(
                 target
@@ -179,5 +277,84 @@ cmd "ls" {
             ),
             "{text}"
         );
+    }
+
+    #[test]
+    fn merges_flags_and_singleton_extensions_by_usage_identity() {
+        let mut base: KdlDocument = r#"
+name "tool"
+about "Old"
+nusage-effect "read" authority="workspace"
+nusage-input "text" framing="text"
+cmd "ls" {
+    flag "-l --limit <n>" help="Max items"
+    arg "<target>" help="Target"
+}
+"#
+        .parse()
+        .unwrap();
+        let overlay: KdlDocument = r#"
+about "New"
+nusage-effect "write" authority="network"
+nusage-input ("record<id: int>")"json" framing="json"
+cmd "ls" {
+    flag (int)"--limit <n>"
+    arg (path)"[target]"
+}
+"#
+        .parse()
+        .unwrap();
+        merge(&mut base, &overlay);
+        let text = base.to_string();
+        assert_eq!(
+            base.nodes()
+                .iter()
+                .filter(|n| n.name().value() == "about")
+                .count(),
+            1
+        );
+        assert_eq!(
+            base.nodes()
+                .iter()
+                .filter(|n| n.name().value() == crate::effect::NODE)
+                .count(),
+            1
+        );
+        assert_eq!(
+            base.nodes()
+                .iter()
+                .filter(|n| n.name().value() == crate::input::NODE)
+                .count(),
+            1
+        );
+        let ls_nodes = base
+            .nodes()
+            .iter()
+            .find(|n| n.name().value() == "cmd")
+            .unwrap()
+            .children()
+            .unwrap()
+            .nodes();
+        assert_eq!(
+            ls_nodes
+                .iter()
+                .filter(|n| n.name().value() == "flag")
+                .count(),
+            1,
+            "flag should merge instead of duplicating: {text}"
+        );
+        assert_eq!(
+            ls_nodes
+                .iter()
+                .filter(|n| n.name().value() == "arg")
+                .count(),
+            1,
+            "arg should merge instead of duplicating: {text}"
+        );
+        // Preserves `-l` short flag and adds `(int)` annotation.
+        let flag_text = ls_nodes[0].to_string();
+        assert!(flag_text.contains("(int)"), "{flag_text}");
+        assert!(flag_text.contains("-l --limit <n>"), "{flag_text}");
+        assert!(flag_text.contains("help=\"Max items\""), "{flag_text}");
     }
 }

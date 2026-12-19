@@ -241,6 +241,7 @@ pub(crate) fn lift(
     doc: &mut KdlDocument,
     file: &Path,
     extra_dirs: &[PathBuf],
+    line_of: &impl Fn(usize) -> usize,
 ) -> Result<CommandErrors, Diagnostic> {
     let mut found = CommandErrors::new();
     let base_dir = file.parent().unwrap_or(Path::new("."));
@@ -251,6 +252,7 @@ pub(crate) fn lift(
         base_dir,
         extra_dirs,
         true,
+        line_of,
         &mut found,
     )?;
     Ok(found)
@@ -267,6 +269,7 @@ pub fn parse_catalog_kdl(kdl: &str, file: &Path) -> Result<CommandErrors, Diagno
             .then(|| first_arg(node))
             .flatten()
     });
+    let line_of = |offset: usize| kdl[..offset.min(kdl.len())].matches('\n').count() + 1;
     let mut raw = CommandErrors::new();
     let base_dir = file.parent().unwrap_or(Path::new("."));
     lift_nodes(
@@ -276,6 +279,7 @@ pub fn parse_catalog_kdl(kdl: &str, file: &Path) -> Result<CommandErrors, Diagno
         base_dir,
         &[],
         false,
+        &line_of,
         &mut raw,
     )?;
     if let Some(bin_name) = bin {
@@ -299,14 +303,26 @@ pub fn parse_script_header_errors(source: &str, file: &Path) -> Result<Vec<Error
     if lines.is_empty() {
         return Ok(Vec::new());
     }
+    let mut offsets = Vec::with_capacity(lines.len());
     let mut kdl = String::new();
-    for (_, text) in &lines {
+    for (line, text) in &lines {
+        offsets.push((kdl.len(), *line));
         kdl.push_str(text);
         kdl.push('\n');
     }
+    let first_line = lines.first().map(|(l, _)| *l).unwrap_or(1);
     let mut doc: KdlDocument = kdl.parse().map_err(|err| {
         Diagnostic::new(file, format!("`#NUSAGE` header is not valid KDL: {err}"))
+            .at_line(first_line)
     })?;
+    let line_of = |offset: usize| {
+        offsets
+            .iter()
+            .take_while(|(start, _)| *start <= offset)
+            .last()
+            .map(|(_, line)| *line)
+            .unwrap_or(first_line)
+    };
     let mut found = CommandErrors::new();
     let base_dir = file.parent().unwrap_or(Path::new("."));
     lift_nodes(
@@ -316,6 +332,7 @@ pub fn parse_script_header_errors(source: &str, file: &Path) -> Result<Vec<Error
         base_dir,
         &[],
         false,
+        &line_of,
         &mut found,
     )?;
     effective_errors(&found, &CommandPath::root(), file)
@@ -335,6 +352,7 @@ pub fn parse_attr_tag(attr_text: &str) -> Option<String> {
     first_arg(node)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lift_nodes(
     nodes: &mut Vec<KdlNode>,
     path: &CommandPath,
@@ -342,6 +360,7 @@ fn lift_nodes(
     base_dir: &Path,
     extra_dirs: &[PathBuf],
     load_schemas: bool,
+    line_of: &impl Fn(usize) -> usize,
     found: &mut CommandErrors,
 ) -> Result<(), Diagnostic> {
     let mut lifted: Vec<KdlNode> = Vec::new();
@@ -370,6 +389,7 @@ fn lift_nodes(
                             base_dir,
                             extra_dirs,
                             load_schemas,
+                            line_of,
                             found,
                         )?;
                         if children.nodes().is_empty() {
@@ -398,11 +418,22 @@ fn lift_nodes(
     let mut seen_matchers: BTreeMap<ErrorMatcher, String> = BTreeMap::new();
 
     for node in &lifted {
-        let spec = parse_error_node(node, path, file, base_dir, extra_dirs, load_schemas)?;
+        let line = line_of(node.span().offset());
+        let spec = parse_error_node(
+            node,
+            path,
+            file,
+            base_dir,
+            extra_dirs,
+            load_schemas,
+            line,
+            line_of,
+        )?;
         if !seen_tags.insert(spec.tag.clone()) {
             return Err(at(
                 path,
                 file,
+                line,
                 &format!(
                     "error variant `{}` declared more than once on the same command",
                     spec.tag
@@ -416,6 +447,7 @@ fn lift_nodes(
             return Err(at(
                 path,
                 file,
+                line,
                 &format!(
                     "error variants `{prev}` and `{}` declare the same wire matcher ({})",
                     spec.tag,
@@ -430,6 +462,7 @@ fn lift_nodes(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_error_node(
     node: &KdlNode,
     path: &CommandPath,
@@ -437,6 +470,8 @@ fn parse_error_node(
     base_dir: &Path,
     extra_dirs: &[PathBuf],
     load_schemas: bool,
+    line: usize,
+    line_of: &impl Fn(usize) -> usize,
 ) -> Result<ErrorSpec, Diagnostic> {
     let mut tag: Option<String> = None;
     let mut ty: Option<String> = None;
@@ -461,6 +496,7 @@ fn parse_error_node(
                     return Err(at(
                         path,
                         file,
+                        line,
                         "takes a single error variant tag positional argument",
                     ));
                 }
@@ -468,6 +504,7 @@ fn parse_error_node(
                     return Err(at(
                         path,
                         file,
+                        line,
                         &format!("tag must be a string, got `{}`", entry.value()),
                     ));
                 };
@@ -475,6 +512,7 @@ fn parse_error_node(
                     return Err(at(
                         path,
                         file,
+                        line,
                         &format!("tag `{raw}` must be a non-empty identifier without whitespace"),
                     ));
                 }
@@ -487,6 +525,7 @@ fn parse_error_node(
                         return Err(at(
                             path,
                             file,
+                            line,
                             &format!(
                                 "property `code` must be an integer (1..=255), got `{}`",
                                 entry.value()
@@ -497,6 +536,7 @@ fn parse_error_node(
                         return Err(at(
                             path,
                             file,
+                            line,
                             &format!(
                                 "property `code` must be in 1..=255 (exit 0 is Success), got `{val}`"
                             ),
@@ -509,6 +549,7 @@ fn parse_error_node(
                         return Err(at(
                             path,
                             file,
+                            line,
                             &format!(
                                 "property `channel` must be a string, got `{}`",
                                 entry.value()
@@ -519,6 +560,7 @@ fn parse_error_node(
                         return Err(at(
                             path,
                             file,
+                            line,
                             &format!("unknown channel `{raw}` (expected stdout, stderr, or none)"),
                         ));
                     };
@@ -530,6 +572,7 @@ fn parse_error_node(
                             return Err(at(
                                 path,
                                 file,
+                                line,
                                 &format!(
                                     "property `status` must be a non-2xx HTTP status (100..=599), got `{val}`"
                                 ),
@@ -550,6 +593,7 @@ fn parse_error_node(
                             return Err(at(
                                 path,
                                 file,
+                                line,
                                 &format!(
                                     "property `status` string must be `1XX`, `3XX`, `4XX`, `5XX`, or `default`, got `{raw}`"
                                 ),
@@ -559,6 +603,7 @@ fn parse_error_node(
                         return Err(at(
                             path,
                             file,
+                            line,
                             &format!(
                                 "property `status` must be an HTTP status integer or class (`4XX`, `5XX`, `default`), got `{}`",
                                 entry.value()
@@ -571,6 +616,7 @@ fn parse_error_node(
                         return Err(at(
                             path,
                             file,
+                            line,
                             &format!(
                                 "property `rpc_code` must be an integer, got `{}`",
                                 entry.value()
@@ -581,6 +627,7 @@ fn parse_error_node(
                         return Err(at(
                             path,
                             file,
+                            line,
                             &format!("property `rpc_code` is out of i64 range: `{val}`"),
                         ));
                     };
@@ -591,6 +638,7 @@ fn parse_error_node(
                         return Err(at(
                             path,
                             file,
+                            line,
                             &format!(
                                 "property `grpc_status` must be a string, got `{}`",
                                 entry.value()
@@ -602,6 +650,7 @@ fn parse_error_node(
                         return Err(at(
                             path,
                             file,
+                            line,
                             "property `grpc_status` cannot be `OK` (OK is Success)",
                         ));
                     }
@@ -609,6 +658,7 @@ fn parse_error_node(
                         return Err(at(
                             path,
                             file,
+                            line,
                             &format!(
                                 "unknown `grpc_status` `{raw}` (expected a canonical non-OK gRPC status such as NOT_FOUND, INVALID_ARGUMENT, PERMISSION_DENIED)"
                             ),
@@ -621,6 +671,7 @@ fn parse_error_node(
                         return Err(at(
                             path,
                             file,
+                            line,
                             &format!(
                                 "property `graphql_code` must be a string, got `{}`",
                                 entry.value()
@@ -629,7 +680,12 @@ fn parse_error_node(
                     };
                     let trimmed = raw.trim();
                     if trimmed.is_empty() {
-                        return Err(at(path, file, "property `graphql_code` must be non-empty"));
+                        return Err(at(
+                            path,
+                            file,
+                            line,
+                            "property `graphql_code` must be non-empty",
+                        ));
                     }
                     graphql_code = Some(trimmed.to_string());
                 }
@@ -638,6 +694,7 @@ fn parse_error_node(
                         return Err(at(
                             path,
                             file,
+                            line,
                             &format!(
                                 "property `mcp_error` must be a boolean, got `{}`",
                                 entry.value()
@@ -648,6 +705,7 @@ fn parse_error_node(
                         return Err(at(
                             path,
                             file,
+                            line,
                             "property `mcp_error` must be `#true` when specified",
                         ));
                     }
@@ -658,6 +716,7 @@ fn parse_error_node(
                         return Err(at(
                             path,
                             file,
+                            line,
                             &format!(
                                 "property `framing` must be a string, got `{}`",
                                 entry.value()
@@ -668,6 +727,7 @@ fn parse_error_node(
                         return Err(at(
                             path,
                             file,
+                            line,
                             &format!("unknown framing `{raw}` (expected text, json, or jsonl)"),
                         ));
                     }
@@ -678,6 +738,7 @@ fn parse_error_node(
                         return Err(at(
                             path,
                             file,
+                            line,
                             &format!(
                                 "property `media_type` must be a string, got `{}`",
                                 entry.value()
@@ -691,6 +752,7 @@ fn parse_error_node(
                         return Err(at(
                             path,
                             file,
+                            line,
                             &format!("property `help` must be a string, got `{}`", entry.value()),
                         ));
                     };
@@ -701,6 +763,7 @@ fn parse_error_node(
                         return Err(at(
                             path,
                             file,
+                            line,
                             &format!("property `hide` must be a boolean, got `{}`", entry.value()),
                         ));
                     };
@@ -710,6 +773,7 @@ fn parse_error_node(
                     return Err(at(
                         path,
                         file,
+                        line,
                         &format!(
                             "unknown property `{other}` (expected code, channel, status, rpc_code, grpc_status, graphql_code, mcp_error, framing, media_type, help, or hide)"
                         ),
@@ -720,7 +784,7 @@ fn parse_error_node(
     }
 
     let Some(tag) = tag else {
-        return Err(at(path, file, "missing error variant tag"));
+        return Err(at(path, file, line, "missing error variant tag"));
     };
 
     let matcher_count = usize::from(exit_code.is_some())
@@ -735,6 +799,7 @@ fn parse_error_node(
         return Err(at(
             path,
             file,
+            line,
             &format!(
                 "variant `{tag}` declares multiple wire matchers; specify at most one of code, status, rpc_code, grpc_status, graphql_code, or mcp_error"
             ),
@@ -744,6 +809,7 @@ fn parse_error_node(
         return Err(at(
             path,
             file,
+            line,
             &format!("variant `{tag}`: property `channel` is only valid with `code`"),
         ));
     }
@@ -771,19 +837,23 @@ fn parse_error_node(
         None
     };
 
+    let mut has_schema = false;
     let mut schema: Option<String> = None;
     let mut decode: Option<String> = None;
     if let Some(children) = node.children() {
         for child in children.nodes() {
+            let child_line = line_of(child.span().offset());
             match child.name().value() {
                 "schema" => {
-                    if schema.is_some() {
+                    if has_schema {
                         return Err(at(
                             path,
                             file,
+                            child_line,
                             &format!("variant `{tag}` declares `schema` more than once"),
                         ));
                     }
+                    has_schema = true;
                     schema = parse_schema_child(
                         child,
                         path,
@@ -792,6 +862,7 @@ fn parse_error_node(
                         base_dir,
                         extra_dirs,
                         load_schemas,
+                        child_line,
                     )?;
                 }
                 DECODE => {
@@ -799,6 +870,7 @@ fn parse_error_node(
                         return Err(at(
                             path,
                             file,
+                            child_line,
                             &format!("variant `{tag}` declares `{DECODE}` more than once"),
                         ));
                     }
@@ -806,6 +878,7 @@ fn parse_error_node(
                         return Err(at(
                             path,
                             file,
+                            child_line,
                             &format!(
                                 "variant `{tag}`: `{DECODE}` requires a Nushell pipeline string"
                             ),
@@ -817,6 +890,7 @@ fn parse_error_node(
                     return Err(at(
                         path,
                         file,
+                        child_line,
                         &format!(
                             "variant `{tag}`: unknown child node `{other}` (expected `schema` or `{DECODE}`)"
                         ),
@@ -832,7 +906,7 @@ fn parse_error_node(
             channel: ErrorChannel::None,
             ..
         })
-    ) && (schema.is_some()
+    ) && (has_schema
         || decode.is_some()
         || framing.is_some()
         || media_type.is_some()
@@ -841,16 +915,18 @@ fn parse_error_node(
         return Err(at(
             path,
             file,
+            line,
             &format!(
                 "variant `{tag}` with `channel=\"none\"` carries no payload and cannot declare a type, schema, framing, media_type, or `{DECODE}`"
             ),
         ));
     }
 
-    if schema.is_some() && ty.is_some() {
+    if has_schema && ty.is_some() {
         return Err(at(
             path,
             file,
+            line,
             &format!("variant `{tag}` has both a schema and a type annotation; declare one"),
         ));
     }
@@ -865,10 +941,11 @@ fn parse_error_node(
         schema,
         decode,
         hide,
-        line: 0,
+        line,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_schema_child(
     child: &KdlNode,
     path: &CommandPath,
@@ -877,6 +954,7 @@ fn parse_schema_child(
     base_dir: &Path,
     extra_dirs: &[PathBuf],
     load_schemas: bool,
+    line: usize,
 ) -> Result<Option<String>, Diagnostic> {
     let inline = first_arg(child);
     let schema_file = child
@@ -889,6 +967,7 @@ fn parse_schema_child(
         (Some(_), Some(_)) => Err(at(
             path,
             file,
+            line,
             &format!(
                 "variant `{tag}`: `schema` takes either an inline JSON string or `file=\"...\"`, not both"
             ),
@@ -917,6 +996,7 @@ fn parse_schema_child(
                 at(
                     path,
                     file,
+                    line,
                     &format!(
                         "variant `{tag}`: cannot read schema file `{}` ({}): {err}",
                         rel,
@@ -929,6 +1009,7 @@ fn parse_schema_child(
         (None, None) => Err(at(
             path,
             file,
+            line,
             &format!("variant `{tag}`: `schema` requires an inline JSON string or `file=\"...\"`"),
         )),
     }
@@ -947,13 +1028,14 @@ fn describe_matcher(matcher: &ErrorMatcher) -> String {
     }
 }
 
-fn at(path: &CommandPath, file: &Path, what: &str) -> Diagnostic {
+fn at(path: &CommandPath, file: &Path, line: usize, what: &str) -> Diagnostic {
     let command = if path.is_root() {
         String::new()
     } else {
         format!("`{path}`: ")
     };
-    Diagnostic::new(file, format!("{command}`{NODE}`: {what}"))
+    let diag = Diagnostic::new(file, format!("{command}`{NODE}`: {what}"));
+    if line > 0 { diag.at_line(line) } else { diag }
 }
 
 fn first_arg(node: &KdlNode) -> Option<String> {
@@ -990,14 +1072,20 @@ cmd "grpc" {
     nusage-error "Missing" grpc_status="not_found"
 }
 "#;
+        fn line_of(text: &str) -> impl Fn(usize) -> usize + '_ {
+            move |offset: usize| text[..offset.min(text.len())].matches('\n').count() + 1
+        }
         let mut doc: KdlDocument = src.parse().unwrap();
-        let found = lift(&mut doc, Path::new("tool.usage.kdl"), &[]).unwrap();
+        let found = lift(&mut doc, Path::new("tool.usage.kdl"), &[], &line_of(src)).unwrap();
         let rest = doc.to_string();
         assert!(!rest.contains(NODE), "{rest}");
 
         let check = CommandPath::root().child("check");
         assert_eq!(found[&check].len(), 3);
         assert_eq!(found[&check][0].tag, "ValidationFailed");
+        assert_eq!(found[&check][0].line, 7);
+        assert_eq!(found[&check][1].line, 10);
+        assert_eq!(found[&check][2].line, 13);
         assert_eq!(
             found[&check][0].matcher,
             Some(ErrorMatcher::ExitCode {
@@ -1045,8 +1133,11 @@ cmd "get" {
     nusage-error "NotFound" status=404
 }
 "#;
+        fn line_of(text: &str) -> impl Fn(usize) -> usize + '_ {
+            move |offset: usize| text[..offset.min(text.len())].matches('\n').count() + 1
+        }
         let mut doc: KdlDocument = src.parse().unwrap();
-        let found = lift(&mut doc, Path::new("api.usage.kdl"), &[]).unwrap();
+        let found = lift(&mut doc, Path::new("api.usage.kdl"), &[], &line_of(src)).unwrap();
 
         let health = effective_errors(
             &found,
@@ -1106,9 +1197,11 @@ cmd "get" {
                 "same wire matcher",
             ),
         ] {
+            let line_of = |offset: usize| src[..offset.min(src.len())].matches('\n').count() + 1;
             let mut doc: KdlDocument = src.parse().unwrap();
-            let err = lift(&mut doc, Path::new("bad.usage.kdl"), &[]).unwrap_err();
+            let err = lift(&mut doc, Path::new("bad.usage.kdl"), &[], &line_of).unwrap_err();
             assert!(err.to_string().contains(why), "{src}: {err}");
+            assert_eq!(err.line, Some(1), "{src}: {err:?}");
         }
     }
 
@@ -1119,7 +1212,9 @@ cmd "get" {
         assert_eq!(errs.len(), 2);
         assert_eq!(errs[0].tag, "NotFound");
         assert_eq!(errs[0].matcher, None);
+        assert_eq!(errs[0].line, 3);
         assert_eq!(errs[1].tag, "Invalid");
         assert_eq!(errs[1].ty.as_deref(), Some("record<msg: string>"));
+        assert_eq!(errs[1].line, 4);
     }
 }
