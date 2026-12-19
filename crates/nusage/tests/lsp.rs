@@ -779,3 +779,145 @@ cmd "check" {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn lsp_spec_flag_code_actions_hover_and_cross_file_sync_work_end_to_end() {
+    if Command::new("nu").arg("--version").output().is_err() {
+        assert!(
+            std::env::var("CI").as_deref() != Ok("true"),
+            "CI runs the language server against nu, and nu is not on PATH"
+        );
+        eprintln!("skipped: nu is not on PATH");
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("nusage-lsp-e2e-v2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let spec_path = dir.join("gate.usage.kdl");
+    std::fs::write(
+        &spec_path,
+        "name \"gate\"\nbin \"gate\"\ncmd \"check\" {\n    nusage-error \"Missing\" code=2 channel=\"none\"\n}\n",
+    )
+    .unwrap();
+
+    // 1. `--spec`, `codeAction`, and handler/header `hover` end-to-end against real `nu --lsp`.
+    let text = r#"#!/usr/bin/env nus
+#USAGE subcommand_required #true
+#USAGE cmd "show" { arg (int)"<id>" help="Item id" }
+export def show [request] {
+    let _ = $request.args.id
+    match (gate check) {
+        { _tag: "Ok", value: $v } => $v
+    }
+}
+"#;
+    let spec_arg = spec_path.to_string_lossy().into_owned();
+    let requests = [
+        (
+            "textDocument/codeAction",
+            json!({
+                "range": {"start": {"line": 5, "character": 0}, "end": {"line": 5, "character": 10}},
+                "context": {"diagnostics": []}
+            }),
+        ),
+        (
+            "textDocument/hover",
+            json!({"position": at(text, "$request.args.id", "$request.args.".len())}),
+        ),
+        (
+            "textDocument/hover",
+            json!({"position": at(text, "cmd \"show\"", 1)}),
+        ),
+    ];
+    let (results, diagnostics) =
+        session_with(&["lsp", "--spec", &spec_arg], &[], text, None, &requests).unwrap();
+
+    assert!(
+        said(&diagnostics)
+            .iter()
+            .any(|(_, m)| m.contains("non-exhaustive match") && m.contains("Missing")),
+        "expected --spec diagnostic: {diagnostics:?}"
+    );
+    let actions = results[0].as_array().unwrap();
+    assert!(
+        actions.iter().any(|a| a["title"]
+            .as_str()
+            .is_some_and(|t| t.contains("Insert missing match arms"))),
+        "expected match arm quickfix: {actions:?}"
+    );
+    let field_hover = results[1]["contents"]["value"].as_str().unwrap();
+    assert!(
+        field_hover.contains("$usage.args.id: int") && field_hover.contains("Item id"),
+        "{field_hover}"
+    );
+    let header_hover = results[2]["contents"]["value"].as_str().unwrap();
+    assert!(header_hover.contains("cmd \"show\""), "{header_hover}");
+
+    // 2. Cross-file edit on open `callee.nu` sends synthetic `didChange` to real `nu --lsp`,
+    // updating Nu type diagnostics on open `caller.nu` immediately!
+    let callee = dir.join("callee.nu");
+    let caller_file = dir.join("caller.nu");
+    let callee_v1 = "#!/usr/bin/env nus\n#USAGE flag (int)\"--times <n>\"\n$usage.flags.times\n";
+    let callee_v2 = "#!/usr/bin/env nus\n#USAGE flag (int)\"--count <n>\"\n$usage.flags.count\n";
+    let caller_text = "#!/usr/bin/env nus\n./callee.nu --times 2\n";
+    std::fs::write(&callee, callee_v1).unwrap();
+    std::fs::write(&caller_file, caller_text).unwrap();
+
+    let callee_uri = uri(&callee);
+    let caller_uri = uri(&caller_file);
+    let messages = [
+        json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"processId": null, "rootUri": null, "capabilities": {}}}),
+        json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
+        json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": callee_uri, "languageId": "nushell", "version": 1, "text": callee_v1}}}),
+        json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": caller_uri, "languageId": "nushell", "version": 1, "text": caller_text}}}),
+        json!({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": callee_uri, "version": 2}, "contentChanges": [{"text": callee_v2}]}}),
+        json!({"jsonrpc": "2.0", "id": 999, "method": "shutdown"}),
+    ];
+    let mut input = Vec::new();
+    for message in &messages {
+        let body = serde_json::to_vec(message).unwrap();
+        write!(input, "Content-Length: {}\r\n\r\n", body.len()).unwrap();
+        input.extend(body);
+    }
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let mut server = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .arg("lsp")
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = Some(server.stdin.take().unwrap());
+    let stdout = server.stdout.take().unwrap();
+    stdin.as_mut().unwrap().write_all(&input).unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut caller_diags = Vec::new();
+    while let Some(body) = response(&mut reader).unwrap() {
+        if body["id"] == 999 {
+            let exit = br#"{"jsonrpc":"2.0","method":"exit"}"#;
+            let mut s = stdin.take().unwrap();
+            write!(s, "Content-Length: {}\r\n\r\n", exit.len()).unwrap();
+            s.write_all(exit).unwrap();
+        } else if body["method"] == "textDocument/publishDiagnostics"
+            && body["params"]["uri"] == caller_uri
+        {
+            caller_diags = body["params"]["diagnostics"].as_array().unwrap().clone();
+        }
+    }
+    drop(stdin);
+    let status = server.wait().unwrap();
+    assert!(status.success(), "server exited {status}");
+    let caller_said = said(&caller_diags);
+    assert!(
+        caller_said
+            .iter()
+            .any(|(line, msg)| *line == 1 && msg.contains("flag `times`")),
+        "expected synthetic didChange to make nu --lsp diagnose stale --times flag on caller.nu: {caller_said:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -9,7 +9,7 @@ use nu_protocol::ast::{Block, Expr, Expression, ListItem, MatchPattern, Pattern,
 use nu_protocol::{Record, Span, Type, Unit, Value, VarId};
 
 use super::analyze::static_literal_string;
-use super::{ParsedProgram, build_engine, parse_program};
+use super::{ParsedProgram, build_engine, parse_program_with_header};
 
 /// One statically reachable exit expression from a script's entrypoint.
 #[derive(Debug, Clone)]
@@ -54,7 +54,7 @@ pub fn collect_exit_returns(
     nu_lib_dirs: &[PathBuf],
 ) -> Vec<ExitReturn> {
     let engine = build_engine(file, nu_lib_dirs);
-    let prog = parse_program(&engine, parse_source, file);
+    let prog = parse_program_with_header(&engine, parse_source, header_source, file);
     if !prog.working_set.parse_errors.is_empty() {
         return Vec::new();
     }
