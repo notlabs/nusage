@@ -206,9 +206,7 @@ fn block_body_line(expr: &Expr) -> String {
     }
 }
 
-/// Flatten arbitrary raw Nushell source onto one safe line for [`print_line`]:
-/// strips `#` line comments outside strings (so they cannot swallow the rest of the single-line `def`),
-/// joins statement-separating newlines with `; `, and escapes literal newlines inside string literals.
+/// Flatten arbitrary raw Nushell source onto one safe line for [`print_line`]: strips `#` line comments outside strings (so they cannot swallow the rest of the single-line `def`), joins statement-separating newlines with `; `, and escapes literal newlines inside string literals.
 fn flatten_raw(text: &str) -> String {
     flatten_nu_source(text, true)
 }
