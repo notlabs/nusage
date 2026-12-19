@@ -1,22 +1,23 @@
 //! The script analysis as data, without generated source or execution.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use nusage_spec::{Diagnostic, Texts};
 use serde_json::{Value, json};
 
-/// Inspect the calls known to the same analysis the interpreter and language server use.
+/// Inspect the calls, handlers, and static diagnostics known to the same analysis the interpreter and language server use.
 ///
 /// Paths are absolute, as they are in the analysis; spans are zero-based, end-exclusive UTF-8 byte offsets in the caller.
 /// Calls list resolved command shadows, not every call occurrence or a complete dependency graph.
-/// Header, package and call findings are data, even when incomplete; failure to read the script or a missing nusage shebang is an error.
+/// Header, package, call, and typed-error findings are data, even when incomplete; failure to read the script or a missing nusage shebang is an error.
 /// The wire shape is documented by `crates/nusage/schemas/inspection.schema.json`.
 pub fn inspect(script: &Path) -> Result<Value, Diagnostic> {
-    with_context(script, &crate::SpecContext::default())
+    with_context(script, &crate::SpecContext::default(), &[])
 }
 
 pub(crate) fn with_context(
     script: &Path,
     context: &crate::SpecContext,
+    specs: &[PathBuf],
 ) -> Result<Value, Diagnostic> {
     let script =
         std::path::absolute(script).map_err(|err| Diagnostic::new(script, err.to_string()))?;
@@ -26,7 +27,7 @@ pub(crate) fn with_context(
         &script,
         &source,
         &Texts::new(),
-        &[],
+        specs,
         None,
         Some(context),
     )?;
@@ -60,11 +61,49 @@ pub(crate) fn with_context(
             "message": finding.message,
         })
     });
+    let error_diagnostics: Vec<_> = analysis
+        .error_diagnostics
+        .iter()
+        .map(|diag| {
+            json!({
+                "level": diag.level,
+                "code": diag.code,
+                "message": diag.message,
+                "line": diag.line,
+            })
+        })
+        .collect();
+    let handlers: Vec<_> = analysis
+        .handlers
+        .iter()
+        .map(|view| {
+            let declaration = view.declaration.as_ref().map(|decl| {
+                json!({
+                    "file": decl.file,
+                    "span": {"start": decl.name.start, "end": decl.name.end},
+                })
+            });
+            json!({
+                "command": view.command,
+                "file": view.handler.file,
+                "definition": view.handler.definition,
+                "line": view.handler.line_at(view.handler.definition_span.start),
+                "span": {
+                    "start": view.handler.definition_span.start,
+                    "end": view.handler.definition_span.end,
+                },
+                "usage_type": view.ty.to_string(),
+                "declaration": declaration,
+            })
+        })
+        .collect();
     Ok(json!({
         "script": script,
         "calls": calls,
         "findings": findings,
         "header": header,
         "module_error": analysis.modules,
+        "error_diagnostics": error_diagnostics,
+        "handlers": handlers,
     }))
 }

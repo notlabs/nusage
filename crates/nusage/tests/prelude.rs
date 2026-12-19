@@ -101,3 +101,43 @@ fn a_run_of_a_script_nusage_runs_says_what_to_write() {
     };
     assert_eq!(findings, [said(2, "./chatty.nu"), said(3, "chatty.nu")]);
 }
+
+#[test]
+fn quoted_script_paths_and_leading_global_flags_work_in_prelude() {
+    let dir = std::env::temp_dir().join(format!("nusage-prelude-quoted-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("tool")).unwrap();
+    std::fs::write(
+        dir.join("my script.nu"),
+        "#!/usr/bin/env nus\n#USAGE arg \"<name>\"\n$usage.args.name\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("tool/mod.nu"),
+        "#!/usr/bin/env nus\n#USAGE subcommand_required #true\n#USAGE flag \"-v --verbose\" global=#true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("tool/sub.nu"),
+        "#!/usr/bin/env nus\n#USAGE arg (int)\"<n>\"\n$usage.args.n\n",
+    )
+    .unwrap();
+    let caller = dir.join("caller.nu");
+    std::fs::write(
+        &caller,
+        "#!/usr/bin/env nus\n./tool/mod.nu -v sub 1\nrun \"./my script.nu\"\n",
+    )
+    .unwrap();
+    let (line, findings) = nusage::prelude(&caller).unwrap();
+    assert!(
+        line.contains("def \"./tool/mod.nu sub\""),
+        "expected subcommand shadow across leading -v flag: {line}"
+    );
+    assert!(
+        findings.iter().any(
+            |f| f.contains("`run ./my script.nu`") && f.contains("call it as `./my script.nu`")
+        ),
+        "expected finding for quoted run path: {findings:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
