@@ -93,8 +93,9 @@ pub(crate) fn task_binding() -> Result<Option<Map<String, Value>>, String> {
     task_binding_from(|name| std::env::var_os(name))
 }
 
-fn task_binding_from(
-    get: impl Fn(&str) -> Option<OsString>,
+/// [`task_binding`], reading environment variables from `get` (for plugin callers whose environment differs from the plugin process's).
+pub(crate) fn task_binding_from(
+    mut get: impl FnMut(&str) -> Option<OsString>,
 ) -> Result<Option<Map<String, Value>>, String> {
     let raw_vars = get("NUS_MISE_VARS");
     let raw_mise = get("NUS_MISE");
@@ -716,8 +717,19 @@ fn resolve_live_templates(
 
 pub(crate) fn search_provider(name: &str) -> Result<BTreeMap<String, SuppliedTaskType>, String> {
     let dir = std::env::current_dir().map_err(|e| e.to_string())?;
-    resolve_live_task_types(&dir, vec![(name.to_owned(), dir.clone(), 1)], &mut None)
-        .map_err(|why| why.to_string())
+    search_provider_in(name, &dir)
+}
+
+pub(crate) fn search_provider_in(
+    name: &str,
+    dir: &Path,
+) -> Result<BTreeMap<String, SuppliedTaskType>, String> {
+    resolve_live_task_types(
+        dir,
+        vec![(name.to_owned(), dir.to_path_buf(), 1)],
+        &mut None,
+    )
+    .map_err(|why| why.to_string())
 }
 
 fn resolve_live_task_types(

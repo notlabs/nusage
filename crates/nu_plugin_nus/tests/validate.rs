@@ -43,12 +43,12 @@ fn the_signature_is_the_clis() {
     let state = test.engine_state();
     let decl = state.get_decl(state.find_decl(b"nus validate", &[]).unwrap());
     let signature = decl.signature();
-    // The CLI's words: its positionals, its flag, its description.
+    // The CLI's words: its positionals, its flags, its description.
     assert_eq!(
         signature.description,
         "Hold JSON documents to a JSON Schema"
     );
-    assert_eq!(signature.required_positional[0].name, "schema");
+    assert_eq!(signature.optional_positional[0].name, "schema");
     assert_eq!(
         signature.rest_positional.as_ref().unwrap().name,
         "documents"
@@ -58,6 +58,12 @@ fn the_signature_is_the_clis() {
             .named
             .iter()
             .any(|flag| flag.long == "lines" && flag.arg.is_none())
+    );
+    assert!(
+        signature
+            .named
+            .iter()
+            .any(|flag| flag.long == "schema-json" && flag.arg.is_some())
     );
     assert!(signature.extra_description.contains("exit code 2"));
 }
@@ -302,4 +308,46 @@ fn plugin_register_writes_isolated_plugin_config() {
     assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "1");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inline_schema_json_validates_without_temp_files() {
+    let mut test = harness("nus", NusagePlugin::new().unwrap()).unwrap();
+    let schema_lit = format!("r#'{SCHEMA}'#");
+
+    let ok = value(
+        &mut test,
+        &format!("{{ok: true}} | nus validate --schema-json {schema_lit}"),
+    )
+    .unwrap();
+    assert!(ok.into_list().unwrap().is_empty());
+
+    let bad = value(
+        &mut test,
+        &format!(r#"'{{"ok": "nope"}}' | nus validate --schema-json {schema_lit} -"#),
+    )
+    .unwrap();
+    assert_eq!(rows(&bad), [("-".to_string(), None, "/ok".to_string())]);
+
+    let lines = value(
+        &mut test,
+        &format!(
+            "\"{{\\\"ok\\\": true}}\\n{{\\\"ok\\\": 9}}\\n\" | nus validate --schema-json {schema_lit} --lines -"
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&lines),
+        [("-".to_string(), Some(2), "/ok".to_string())]
+    );
+
+    let err = value(
+        &mut test,
+        r#"'{}' | nus validate --schema-json '{"type":"bogus"}'"#,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("not in the dialect"), "{err}");
+
+    let missing = value(&mut test, "nus validate").unwrap_err();
+    assert!(missing.to_string().contains("missing schema"), "{missing}");
 }

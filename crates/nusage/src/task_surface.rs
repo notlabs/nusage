@@ -33,6 +33,16 @@ impl Surface {
         target: &Path,
         supplied: Option<&MiseContext>,
     ) -> Result<Option<Self>, Diagnostic> {
+        let cwd =
+            std::env::current_dir().map_err(|why| Diagnostic::new(target, why.to_string()))?;
+        Self::resolve_in(target, supplied, &cwd)
+    }
+
+    pub fn resolve_in(
+        target: &Path,
+        supplied: Option<&MiseContext>,
+        cwd: &Path,
+    ) -> Result<Option<Self>, Diagnostic> {
         // Keep file and directory lookup local, including typos in script and spec paths.
         let name = target.to_string_lossy();
         if target.exists()
@@ -43,16 +53,24 @@ impl Surface {
         {
             return Ok(None);
         }
-        Self::named(target, supplied).map(Some)
+        Self::named_in(target, supplied, cwd).map(Some)
     }
 
     /// An explicit task name takes precedence over files in the caller's directory.
     pub fn named(target: &Path, supplied: Option<&MiseContext>) -> Result<Self, Diagnostic> {
         let cwd =
             std::env::current_dir().map_err(|why| Diagnostic::new(target, why.to_string()))?;
+        Self::named_in(target, supplied, &cwd)
+    }
+
+    pub fn named_in(
+        target: &Path,
+        supplied: Option<&MiseContext>,
+        cwd: &Path,
+    ) -> Result<Self, Diagnostic> {
         let root = supplied
             .and_then(|ctx| ctx.workspace_root.as_deref())
-            .unwrap_or(&cwd);
+            .unwrap_or(cwd);
         let task = task::resolve(target, supplied, root)?;
         Self::from_task(target, task, supplied, root)
     }

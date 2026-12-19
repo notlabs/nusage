@@ -65,6 +65,20 @@ impl Args {
             .collect()
     }
 
+    /// Remaining positional arguments starting at `start`, coerced into strings (so integers and booleans pass cleanly as CLI words).
+    pub fn rest_strings(&self, start: usize) -> Result<Vec<String>, LabeledError> {
+        self.positional
+            .iter()
+            .skip(start)
+            .map(|value| {
+                value
+                    .clone()
+                    .coerce_into_string()
+                    .map_err(LabeledError::from)
+            })
+            .collect()
+    }
+
     /// Whether the switch is given; a switch given as `--flag=false` is not.
     pub fn has_flag(&self, name: &str) -> bool {
         self.named.iter().any(|(flag, value)| {
@@ -79,6 +93,39 @@ impl Args {
             .and_then(|(_, value)| value.clone())
             .map(|value| T::from_value(value).map_err(LabeledError::from))
             .transpose()
+    }
+
+    /// Read a repeated string flag as a `Vec<String>`, accepting either a Nu list or a single scalar value.
+    pub fn get_flag_strings(&self, name: &str) -> Result<Vec<String>, LabeledError> {
+        let mut out = Vec::new();
+        for (flag, value) in &self.named {
+            if flag != name {
+                continue;
+            }
+            let Some(val) = value else {
+                continue;
+            };
+            match val {
+                Value::List { vals, .. } => {
+                    for item in vals {
+                        out.push(
+                            item.clone()
+                                .coerce_into_string()
+                                .map_err(LabeledError::from)?,
+                        );
+                    }
+                }
+                other => {
+                    out.push(
+                        other
+                            .clone()
+                            .coerce_into_string()
+                            .map_err(LabeledError::from)?,
+                    );
+                }
+            }
+        }
+        Ok(out)
     }
 }
 

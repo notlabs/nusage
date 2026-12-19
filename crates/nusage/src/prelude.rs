@@ -20,6 +20,7 @@ struct Prepared {
     modules: Vec<PathBuf>,
     calls: Calls,
     definitions: Vec<Def>,
+    needs_mise_output: bool,
 }
 
 fn prepare(
@@ -28,17 +29,53 @@ fn prepare(
     texts: &Texts,
     facts: Option<&SpecContext>,
 ) -> Result<Prepared, Diagnostic> {
+    let mut host = crate::mise_host::Resolver::default();
+    prepare_with_host(script, source, texts, facts, &mut host)
+}
+
+fn prepare_with_host(
+    script: &Path,
+    source: &str,
+    texts: &Texts,
+    facts: Option<&SpecContext>,
+    host: &mut crate::mise_host::Resolver,
+) -> Result<Prepared, Diagnostic> {
     let context = modules::Context::from_env().map_err(|why| Diagnostic::new(script, why))?;
-    let modules = context
-        .implicit(script, source)
-        .map_err(|why| Diagnostic::new(script, why))?;
-    let mut calls = calls::scan(script, source, texts, facts);
-    let definitions =
-        calls::definitions(script, &mut calls, Paths::Absolute, texts, &context, facts)?;
+    let wants_modules = context.has_modules();
+    let wants_nu_calls = source.contains(".nu");
+    let parsed_calls = if wants_modules || wants_nu_calls {
+        nusage_nu::script_calls(source, script)
+    } else {
+        Vec::new()
+    };
+    let modules = if wants_modules {
+        context
+            .implicit_from_calls(&parsed_calls)
+            .map_err(|why| Diagnostic::new(script, why))?
+    } else {
+        Vec::new()
+    };
+    let mut calls = if wants_nu_calls {
+        calls::scan_from_calls(script, &parsed_calls, texts, facts, host)
+    } else {
+        Calls::default()
+    };
+    let mut needs_mise_output = calls::script_may_invoke_mise(source) || !modules.is_empty();
+    let definitions = calls::definitions_with_host(
+        script,
+        &mut calls,
+        Paths::Absolute,
+        texts,
+        &context,
+        facts,
+        host,
+        &mut needs_mise_output,
+    )?;
     Ok(Prepared {
         modules,
         calls,
         definitions,
+        needs_mise_output,
     })
 }
 
@@ -257,15 +294,32 @@ pub fn line(script: &Path, facts: &SpecContext) -> Result<(String, Calls), Diagn
     }
 }
 
-/// The imports and definitions the interpreter places before the script, with each called script's dependencies in its own definition.
-/// Paths are absolute.
-pub fn runtime(script: &Path) -> Result<String, Diagnostic> {
-    definitions(script, None)
+/// Prepared runtime prelude output along with whether `mise_output::module` may be needed.
+pub(crate) struct RuntimePrepared {
+    pub definitions: String,
+    pub needs_mise_output: bool,
 }
 
-/// [`runtime`] for an inline script anchored at `anchor` without reading it from disk.
-pub(crate) fn runtime_inline(anchor: &Path, source: &str) -> Result<String, Diagnostic> {
-    definitions_of(anchor, source, None)
+/// The imports and definitions the interpreter places before the script, reusing already-read script text and a shared [`crate::mise_host::Resolver`].
+pub(crate) fn runtime_with(
+    script: &Path,
+    source: &str,
+    texts: &Texts,
+    host: &mut crate::mise_host::Resolver,
+) -> Result<RuntimePrepared, Diagnostic> {
+    let prepared = prepare_with_host(script, source, texts, None, host)?;
+    let definitions = if prepared.modules.is_empty() && prepared.definitions.is_empty() {
+        String::new()
+    } else {
+        nusage_nu::print(&Module {
+            preamble: modules::statements(&prepared.modules),
+            items: prepared.definitions.into_iter().map(Item::Def).collect(),
+        })
+    };
+    Ok(RuntimePrepared {
+        definitions,
+        needs_mise_output: prepared.needs_mise_output,
+    })
 }
 
 pub fn definitions(script: &Path, facts: Option<&SpecContext>) -> Result<String, Diagnostic> {

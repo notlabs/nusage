@@ -10,12 +10,13 @@
 #
 # The environment mise resolves for the working directory and `MISE_ENV` is an overlay,
 # `mise-<n>`, and the typed commands of the packages it names, `NUS_MODULES`, another,
-# `nus-<n>`. Before each prompt a hook asks mise for the environment and, when it changed,
-# hides the overlays of the last one and uses those of this one, so the line after a `cd` has
-# the directory's tools and commands, and leaving takes them away with all they set. Above
-# them is `prompt`, where what is set at the prompt lands, so it stays from one directory to
-# the next, with `mise shell`. Only an interactive shell is activated: a script, or `nu
-# --mcp`, keeps the environment it started with.
+# `nus-<n>`. Before each prompt a hook checks whether `PWD`, `MISE_ENV`, or relevant mise
+# config/lockfiles changed and, when they did, asks mise for the environment and hides the
+# overlays of the last one and uses those of this one, so the line after a `cd` has the
+# directory's tools and commands, and leaving takes them away with all they set. Above them
+# is `prompt`, where what is set at the prompt lands, so it stays from one directory to the
+# next, with `mise shell`. Only an interactive shell is activated: a script, or `nu --mcp`,
+# keeps the environment it started with.
 
 # Make this shell's own environment the one from before mise, and keep its PATH as the one
 # mise resolves from. A shell can start with mise's environment for its directory already
@@ -72,7 +73,14 @@ export def --env --wrapped "mise shell" [...args: string] {
     | each { str substring ("set,__MISE_DIFF," | str length).. }
     | get -o 0
     | default ""
-    let rows = with-env {MISE_SHELL: nu, __MISE_DIFF: $diff} { ^mise shell ...$args }
+    let result = with-env {MISE_SHELL: nu, __MISE_DIFF: $diff} { ^mise shell ...$args | complete }
+    if ($result.stderr | is-not-empty) {
+        print --stderr --no-newline $result.stderr
+    }
+    if $result.exit_code != 0 {
+        error make --unspanned {msg: $"mise shell exited with code ($result.exit_code)"}
+    }
+    let rows = $result.stdout
     | lines
     | where $it != ""
     | each {|line| $line | split row --number 3 "," }
@@ -86,13 +94,184 @@ export def --env --wrapped "mise sh" [...args: string] {
 }
 '##
 
+# Stat a single path (file or directory) into a lightweight [path, mtime_ns, size] entry when it
+# exists, avoiding external commands on every prompt.
+def nus-stat-entry [p: path]: nothing -> any {
+    if not ($p | path exists) {
+        return null
+    }
+    let meta = try { ls --all --directory $p | get -o 0 } catch { null }
+    if $meta == null {
+        return null
+    }
+    [$p ($meta.modified | into int) $meta.size]
+}
+
+# Stat a conf.d directory and its entries when it exists.
+def nus-stat-dir-entries [dir: path]: nothing -> list<any> {
+    if not ($dir | path exists) {
+        return []
+    }
+    let self = nus-stat-entry $dir
+    let children = try { ls --all $dir } catch { [] }
+    | each {|child| [$child.name ($child.modified | into int) $child.size] }
+    if $self != null {
+        [$self] | append $children
+    } else {
+        $children
+    }
+}
+
+# Fingerprint everything that can change `^mise env --json` output for this prompt: `PWD`,
+# `MISE_*` selector variables (excluding internal `__MISE_*`), and mtimes/sizes of mise config
+# and lockfiles along the ancestor chain plus global config.
+def nus-mise-fingerprint []: nothing -> string {
+    let pwd = $env.PWD
+    let mise_vars = $env
+    | transpose key val
+    | where {|row| ($row.key starts-with "MISE_") and (not ($row.key starts-with "__MISE_")) }
+    | sort-by key
+    | each {|row| [$row.key (try { $row.val | to nuon } catch { $row.val | describe })] }
+    let mise_envs = ($env.MISE_ENV? | default "" | split row "," | each { str trim } | where $it != "")
+
+    let base_names = [
+        "mise.toml"
+        "mise.local.toml"
+        ".mise.toml"
+        ".mise.local.toml"
+        "mise.lock"
+        ".tool-versions"
+        ".env"
+        ".env.local"
+        "mise/config.toml"
+        "mise/config.local.toml"
+        ".mise/config.toml"
+        ".mise/config.local.toml"
+        ".config/mise.toml"
+        ".config/mise.local.toml"
+        ".config/mise/config.toml"
+        ".config/mise/config.local.toml"
+        ".config/mise/mise.toml"
+        ".config/mise/mise.local.toml"
+    ]
+    let env_names = $mise_envs | each {|e|
+        [
+            $"mise.($e).toml"
+            $"mise.($e).local.toml"
+            $".mise.($e).toml"
+            $".mise.($e).local.toml"
+            $".config/mise.($e).toml"
+            $".config/mise/config.($e).toml"
+            $".mise/config.($e).toml"
+            $"mise/config.($e).toml"
+        ]
+    } | flatten
+    let rel_names = $base_names | append $env_names
+
+    mut dirs = []
+    mut cur = $pwd
+    loop {
+        $dirs = ($dirs | append $cur)
+        let parent = $cur | path dirname
+        if $parent == $cur {
+            break
+        }
+        $cur = $parent
+    }
+
+    let ancestor_files = $dirs | each {|d|
+        let direct = $rel_names | each {|rel| nus-stat-entry ($d | path join $rel) } | compact
+        let conf_d = ["mise/conf.d" ".mise/conf.d" ".config/mise/conf.d"]
+        | each {|sub| nus-stat-dir-entries ($d | path join $sub) }
+        | flatten
+        $direct | append $conf_d
+    } | flatten
+
+    let global_dir = $env.MISE_CONFIG_DIR? | default ($nu.home-dir | path join .config mise)
+    let global_rels = ["config.toml" "config.local.toml" "mise.toml" "mise.local.toml"]
+    | append ($mise_envs | each {|e| [$"config.($e).toml" $"mise.($e).toml"] } | flatten)
+    let global_files = ($global_rels | each {|rel| nus-stat-entry ($global_dir | path join $rel) } | compact)
+    | append (nus-stat-dir-entries ($global_dir | path join conf.d))
+
+    let extra_files = [$env.MISE_GLOBAL_CONFIG_FILE? $env.MISE_CONFIG_FILE? $env.MISE_ENV_FILE?]
+    | where {|p| ($p != null) and ($p != "") }
+    | each {|p| nus-stat-entry $p }
+    | compact
+
+    let files = $ancestor_files | append $global_files | append $extra_files
+    {pwd: $pwd, mise_vars: $mise_vars, files: $files} | to nuon | hash sha256
+}
+
+# Reconcile user prompt-level PATH edits against the base PATH and the entries mise last added.
+def nus-path-state [dir: path]: nothing -> record {
+    let cur_path = $env.PATH
+    | if ($in | describe) == "string" { split row (char esep) } else { $in }
+    let last_path = try { open ($dir | path join last-path.nuon) } catch { null }
+    let mise_added = try { open ($dir | path join mise-added.nuon) } catch { [] }
+    let saved_base = try { open ($dir | path join base-path.nuon) } catch { $env.__NUS_PATH }
+    let saved_prepend = try { open ($dir | path join user-prepend.nuon) } catch { [] }
+    let path_dirty = ($last_path != null) and ($cur_path != $last_path)
+
+    if not $path_dirty {
+        return {
+            cur_path: $cur_path
+            user_base: $saved_base
+            user_prepend: $saved_prepend
+            path_dirty: false
+        }
+    }
+
+    let user_base = $cur_path | where $it not-in $mise_added
+    let anchor = if ($mise_added | is-not-empty) {
+        $cur_path | enumerate | where {|row| $row.item in $mise_added } | get index.0?
+    } else {
+        $cur_path | enumerate | where {|row| $row.item in $env.__NUS_PATH } | get index.0?
+    }
+    let user_prepend = if $anchor != null and $anchor > 0 {
+        $cur_path | first $anchor | where $it not-in $mise_added
+    } else {
+        []
+    }
+    $user_base | to nuon | save --force ($dir | path join base-path.nuon)
+    $user_prepend | to nuon | save --force ($dir | path join user-prepend.nuon)
+    "1" | save --force ($dir | path join prompt-owns-path)
+    {
+        cur_path: $cur_path
+        user_base: $user_base
+        user_prepend: $user_prepend
+        path_dirty: true
+    }
+}
+
 # Write what changes this shell's overlays into `dir`, and whether the environment changed:
-# the module of the environment mise resolves from the PATH from before mise, the module
-# `nus modules` writes for the packages it names, each named by what it holds, and
-# `switch.nu`, which hides the overlays in use and uses these.
+# the module of the environment mise resolves from the PATH from before mise (plus any user
+# prompt-level PATH edits), the module `nus modules` writes for the packages it names, each
+# named by what it holds, and `switch.nu`, which hides the overlays in use and uses these.
 def nus-overlays [dir: path]: nothing -> bool {
     mkdir $dir
-    let found = with-env {PATH: $env.__NUS_PATH} { ^mise env --json | complete }
+    let pstate = nus-path-state $dir
+    let prompt = $dir | path join prompt.nu
+    let prompt_wrapper_flag = $dir | path join prompt-has-wrapper
+    let prev_has_wrapper = (try { open --raw $prompt_wrapper_flag } catch { "" }) == "1"
+    let has_plugin = (which "nus mise-output" | where type == plugin | is-not-empty)
+    let can_wrap_now = $has_plugin or ((with-env {PATH: $pstate.cur_path} {
+        which --all nus | where type == external | get path.0?
+    }) != null)
+    let prompt_needs_upgrade = (not ($prompt | path exists)) or ((not $prev_has_wrapper) and $can_wrap_now)
+
+    # Fast-path: skip spawning `^mise env --json` when PWD, MISE_*, and config/lockfile
+    # mtimes are unchanged, the previous refresh succeeded, and prompt.nu needs no upgrade.
+    let stamp = nus-mise-fingerprint
+    let prev_stamp = try { open --raw ($dir | path join stamp) } catch { "" }
+    let prev_key = try { open --raw ($dir | path join key) } catch { "" }
+    if ($stamp == $prev_stamp) and ($prev_key != "") and (not $prompt_needs_upgrade) {
+        if $pstate.path_dirty {
+            $pstate.cur_path | to nuon | save --force ($dir | path join last-path.nuon)
+        }
+        return false
+    }
+
+    let found = with-env {PATH: $pstate.user_base} { ^mise env --json | complete }
     if $found.exit_code != 0 {
         # Said once for each cause, not at every prompt.
         let why = $found.stderr | str trim
@@ -104,31 +283,60 @@ def nus-overlays [dir: path]: nothing -> bool {
     }
     rm --force ($dir | path join why)
     let key = $found.stdout | hash sha256
-    if (try { open --raw ($dir | path join key) } catch { "" }) == $key {
+    if ($prev_key == $key) and (not $prompt_needs_upgrade) and (not $pstate.path_dirty) {
+        $stamp | save --force ($dir | path join stamp)
         return false
     }
-    let vars = $found.stdout
+
+    let raw_vars = $found.stdout
     | from json
-    | if "PATH" in $in { update PATH {|vars| $vars.PATH | split row (char esep) } } else { $in }
+    | if "PATH" in $in { update PATH {|v| $v.PATH | split row (char esep) | where $it != "" } } else { $in }
+    let mise_path = $raw_vars.PATH? | default $pstate.user_base
+    let new_mise_added = $mise_path | where $it not-in $pstate.user_base
+    let final_path = $pstate.user_prepend | append $mise_path | uniq
+    let vars = if "PATH" in $raw_vars or ($pstate.user_prepend | is-not-empty) {
+        $raw_vars | upsert PATH $final_path
+    } else {
+        $raw_vars
+    }
+    $new_mise_added | to nuon | save --force ($dir | path join mise-added.nuon)
+    $final_path | to nuon | save --force ($dir | path join last-path.nuon)
+    $pstate.user_base | to nuon | save --force ($dir | path join base-path.nuon)
+    $pstate.user_prepend | to nuon | save --force ($dir | path join user-prepend.nuon)
+
     let environment = [
         "# An environment mise resolves, as `nus-overlays` writes it."
         ("export-env { load-env " + ($vars | to nuon) + " }")
     ]
     | str join "\n"
+
+    # The nus the environment has (including any project tool PATH), falling back to the base PATH.
+    let nus = with-env {PATH: ($final_path | append $env.__NUS_PATH | uniq)} {
+        which --all nus | where type == external | get path.0?
+    }
+    mut modules_ok = true
     let packages = if "NUS_MODULES" in $vars {
-        # The nus the environment has, as the packages are its; else the one outside it.
-        let nus = with-env {PATH: ($vars.PATH? | default [] | append $env.__NUS_PATH)} {
-            which nus | get path.0?
-        }
         if $nus == null {
             print --stderr "nus: the environment names packages, and nus is not on its PATH"
+            $modules_ok = false
             ""
         } else {
-            try {
-                with-env $vars { ^$nus modules }
-            } catch {|err|
-                print --stderr $err.msg
+            let mod_res = with-env $vars { ^$nus modules | complete }
+            if $mod_res.exit_code != 0 {
+                let why = $mod_res.stderr | str trim
+                if ($why | is-not-empty) {
+                    print --stderr $why
+                } else {
+                    print --stderr $"nus modules exited with code ($mod_res.exit_code)"
+                }
+                $modules_ok = false
                 ""
+            } else {
+                let warn = $mod_res.stderr | str trim
+                if ($warn | is-not-empty) {
+                    print --stderr $warn
+                }
+                $mod_res.stdout
             }
         }
     } else {
@@ -155,14 +363,39 @@ def nus-overlays [dir: path]: nothing -> bool {
         }
         {file: $file, name: $"($module.kind)-($count)"}
     }
-    let prompt = $dir | path join prompt.nu
-    if not ($prompt | path exists) {
-        let wrapper = try { ^nus mise-output --module } catch { "" }
-        [$PROMPT $wrapper] | str join (char nl) | save $prompt
+    let can_wrap = $has_plugin or ($nus != null)
+    mut reload_prompt = false
+    if (not ($prompt | path exists)) or ((not $prev_has_wrapper) and $can_wrap) {
+        let wrapper = if $has_plugin {
+            try { nus mise-output --module } catch { "" }
+        } else if $nus != null {
+            let res = with-env $vars { ^$nus mise-output --module | complete }
+            if $res.exit_code == 0 { $res.stdout } else { "" }
+        } else {
+            ""
+        }
+        [$PROMPT $wrapper] | str join (char nl) | save --force $prompt
+        if ($wrapper | str trim | is-not-empty) {
+            "1" | save --force $prompt_wrapper_flag
+        } else {
+            "0" | save --force $prompt_wrapper_flag
+        }
+        $reload_prompt = true
     }
     let used = overlay list
     | where active and (($it.name starts-with "mise-") or ($it.name starts-with "nus-"))
     | get name
+    let prompt_owns_path = (try { open --raw ($dir | path join prompt-owns-path) } catch { "" }) == "1"
+    let prompt_use = if $reload_prompt {
+        $"overlay use --reload ($prompt | to nuon) as prompt"
+    } else {
+        $"overlay use ($prompt | to nuon) as prompt"
+    }
+    let path_sync = if $prompt_owns_path {
+        [$"$env.PATH = ($final_path | to nuon)"]
+    } else {
+        []
+    }
     [
         "# How this shell's overlays change, as `nus-overlays` writes it."
         ...($used | each {|name| $"overlay hide ($name | to nuon)" })
@@ -170,11 +403,18 @@ def nus-overlays [dir: path]: nothing -> bool {
             $modules
             | each {|module| $"overlay use ($module.file | to nuon) as ($module.name | to nuon)" }
         )
-        $"overlay use ($prompt | to nuon)"
+        $prompt_use
+        ...$path_sync
     ]
     | str join "\n"
     | save --force ($dir | path join switch.nu)
-    $key | save --force ($dir | path join key)
+    if $modules_ok {
+        let post_stamp = with-env $vars { nus-mise-fingerprint }
+        $key | save --force ($dir | path join key)
+        $post_stamp | save --force ($dir | path join stamp)
+    } else {
+        rm --force ($dir | path join key) ($dir | path join stamp)
+    }
     true
 }
 
@@ -200,7 +440,7 @@ export-env {
         for dir in $old {
             rm --recursive --force $dir
         }
-        let dir = $root | path join ($nu.pid | into string)
+        let dir = $root | path join $"($nu.pid)-(random uuid)"
         $env.config.hooks.pre_prompt = (
             $env.config.hooks.pre_prompt?
             | default []

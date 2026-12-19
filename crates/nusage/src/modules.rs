@@ -6,10 +6,23 @@
 //!
 //! A package records in `package.nuon`, beside its module, the tool and version its wrappers were generated from, and its wrappers run that tool's binary from PATH: a project whose own version of the tool differs cannot have the module, since its types describe another binary.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use nu_protocol::Value;
+
+/// Memoized result of reading `package.nuon` -> optional `(tool_name, tool_version)`.
+type PackageCache = BTreeMap<PathBuf, Result<Option<(String, String)>, String>>;
+
+/// Outcome of checking a module directory and its optional `package.nuon` tool pin.
+enum CheckOutcome {
+    Ok,
+    /// The directory named by `NUS_MODULES` no longer exists on disk (stale entry).
+    MissingDir(String),
+    /// A package tool pin mismatch or malformed `package.nuon`.
+    Error(String),
+}
 
 /// The variable naming the modules, by the first word of the commands they export.
 pub const MODULES: &str = "NUS_MODULES";
@@ -22,6 +35,7 @@ pub const TOOLS: &str = "NUS_TOOLS";
 pub struct Context {
     modules: BTreeMap<String, String>,
     tools: Option<BTreeMap<String, String>>,
+    packages: RefCell<PackageCache>,
 }
 
 impl Context {
@@ -32,15 +46,25 @@ impl Context {
         Ok(Self {
             modules,
             tools: record(TOOLS)?,
+            packages: RefCell::new(BTreeMap::new()),
         })
     }
 
-    /// The modules this script's unresolved calls name, with their tool versions checked.
-    pub fn implicit(&self, script: &Path, source: &str) -> Result<Vec<PathBuf>, String> {
+    /// Whether any project modules are declared in `NUS_MODULES`.
+    pub fn has_modules(&self) -> bool {
+        !self.modules.is_empty()
+    }
+
+    /// The modules these parsed calls name, with their tool versions checked.
+    pub fn implicit_from_calls(
+        &self,
+        calls: &[nusage_nu::ScriptCall],
+    ) -> Result<Vec<PathBuf>, String> {
         if self.modules.is_empty() {
             return Ok(Vec::new());
         }
-        select(script, source, &self.modules, self.tools.as_ref())
+        let mut cache = self.packages.borrow_mut();
+        select_from_calls(calls, &self.modules, self.tools.as_ref(), &mut cache)
     }
 }
 
@@ -55,6 +79,7 @@ pub fn every() -> (Vec<PathBuf>, Vec<String>) {
         Ok(tools) => tools,
         Err(why) => return (Vec::new(), vec![why]),
     };
+    let mut cache = PackageCache::new();
     let mut found: Vec<PathBuf> = Vec::new();
     let mut left = Vec::new();
     for (word, dir) in &modules {
@@ -62,9 +87,9 @@ pub fn every() -> (Vec<PathBuf>, Vec<String>) {
         if found.contains(&dir) {
             continue;
         }
-        match check(word, &dir, tools.as_ref()) {
-            Ok(()) => found.push(dir),
-            Err(why) => left.push(why),
+        match check(word, &dir, tools.as_ref(), &mut cache) {
+            CheckOutcome::Ok => found.push(dir),
+            CheckOutcome::MissingDir(why) | CheckOutcome::Error(why) => left.push(why),
         }
     }
     (found, left)
@@ -98,14 +123,26 @@ pub fn statements(modules: &[PathBuf]) -> Vec<nusage_nu::Stmt> {
         .collect()
 }
 
+#[cfg(test)]
 fn select(
     script: &Path,
     source: &str,
     modules: &BTreeMap<String, String>,
     tools: Option<&BTreeMap<String, String>>,
 ) -> Result<Vec<PathBuf>, String> {
+    let calls = nusage_nu::script_calls(source, script);
+    let mut cache = PackageCache::new();
+    select_from_calls(&calls, modules, tools, &mut cache)
+}
+
+fn select_from_calls(
+    calls: &[nusage_nu::ScriptCall],
+    modules: &BTreeMap<String, String>,
+    tools: Option<&BTreeMap<String, String>>,
+    cache: &mut PackageCache,
+) -> Result<Vec<PathBuf>, String> {
     let mut found: Vec<PathBuf> = Vec::new();
-    for call in nusage_nu::script_calls(source, script) {
+    for call in calls {
         let nusage_nu::ScriptCall::External { head, .. } = call else {
             continue;
         };
@@ -116,63 +153,99 @@ fn select(
         if found.contains(&dir) {
             continue;
         }
-        check(&head.text, &dir, tools)?;
-        found.push(dir);
+        match check(&head.text, &dir, tools, cache) {
+            CheckOutcome::Ok => found.push(dir),
+            CheckOutcome::MissingDir(why) => {
+                eprintln!("nus: {why}");
+            }
+            CheckOutcome::Error(why) => return Err(why),
+        }
     }
     Ok(found)
 }
 
-/// Whether the project's own version of the tool the module's package wraps is the version the package was generated from.
+/// Read and parse a package's optional `tool` pin from `package.nuon`, memoized per invocation.
+fn read_package_tool(
+    file: &Path,
+    cache: &mut PackageCache,
+) -> Result<Option<(String, String)>, String> {
+    if let Some(cached) = cache.get(file) {
+        return cached.clone();
+    }
+    let parsed = (|| {
+        let text = std::fs::read_to_string(file)
+            .map_err(|err| format!("cannot read {}: {err}", file.display()))?;
+        let package = nuon::from_nuon(&text, None)
+            .map_err(|err| format!("{} does not read as NUON: {err}", file.display()))?;
+        let field = |value: &Value, name: &str| -> Option<String> {
+            Some(
+                value
+                    .as_record()
+                    .ok()?
+                    .get(name)?
+                    .as_str()
+                    .ok()?
+                    .to_string(),
+            )
+        };
+        let Some(tool) = package
+            .as_record()
+            .ok()
+            .and_then(|record| record.get("tool"))
+        else {
+            return Ok(None);
+        };
+        let (Some(name), Some(version)) = (field(tool, "name"), field(tool, "version")) else {
+            return Err(format!(
+                "{}: `tool` names no `name` and `version`",
+                file.display()
+            ));
+        };
+        Ok(Some((name, version)))
+    })();
+    cache.insert(file.to_path_buf(), parsed.clone());
+    parsed
+}
+
+/// Whether the module directory exists and the project's own version of the tool the module's package wraps matches the version the package was generated from.
 /// A module with no package record, or a package that pins no tool, has nothing to hold.
-fn check(word: &str, dir: &Path, tools: Option<&BTreeMap<String, String>>) -> Result<(), String> {
+fn check(
+    word: &str,
+    dir: &Path,
+    tools: Option<&BTreeMap<String, String>>,
+    cache: &mut PackageCache,
+) -> CheckOutcome {
+    if !dir.exists() {
+        return CheckOutcome::MissingDir(format!(
+            "`{word}` points to {}, which does not exist (stale {MODULES} entry)",
+            dir.display()
+        ));
+    }
     let Some(file) = dir
         .parent()
         .map(|parent| parent.join("package.nuon"))
         .filter(|file| file.is_file())
     else {
-        return Ok(());
+        return CheckOutcome::Ok;
     };
-    let text = std::fs::read_to_string(&file)
-        .map_err(|err| format!("cannot read {}: {err}", file.display()))?;
-    let package = nuon::from_nuon(&text, None)
-        .map_err(|err| format!("{} does not read as NUON: {err}", file.display()))?;
-    let field = |value: &Value, name: &str| -> Option<String> {
-        Some(
-            value
-                .as_record()
-                .ok()?
-                .get(name)?
-                .as_str()
-                .ok()?
-                .to_string(),
-        )
-    };
-    let Some(tool) = package
-        .as_record()
-        .ok()
-        .and_then(|record| record.get("tool"))
-    else {
-        return Ok(());
-    };
-    let (Some(name), Some(version)) = (field(tool, "name"), field(tool, "version")) else {
-        return Err(format!(
-            "{}: `tool` names no `name` and `version`",
-            file.display()
-        ));
+    let (name, version) = match read_package_tool(&file, cache) {
+        Ok(Some(pair)) => pair,
+        Ok(None) => return CheckOutcome::Ok,
+        Err(why) => return CheckOutcome::Error(why),
     };
     let Some(tools) = tools else {
-        return Err(format!(
+        return CheckOutcome::Error(format!(
             "`{word}` is from a package generated from {name} {version}, and {TOOLS} is not \
              set, so the project's {name} cannot be held to it"
         ));
     };
     match tools.get(&name) {
-        Some(have) if *have == version => Ok(()),
-        Some(have) => Err(format!(
+        Some(have) if *have == version => CheckOutcome::Ok,
+        Some(have) => CheckOutcome::Error(format!(
             "`{word}` is from a package generated from {name} {version}, and this project \
              has {name} {have}: pin {name} {version}, or use a package generated from {have}"
         )),
-        None => Err(format!(
+        None => CheckOutcome::Error(format!(
             "`{word}` is from a package generated from {name} {version}, which this project \
              does not install: pin {name} {version}"
         )),
@@ -301,5 +374,43 @@ mod tests {
         );
         assert!(strings(MODULES, "[1 2]").is_err());
         assert!(strings(MODULES, "{jj: 1}").is_err());
+    }
+
+    #[test]
+    fn stale_missing_module_dirs_are_skipped_without_crashing_and_package_reads_memoize() {
+        let root = scratch("stale");
+        let existing = package(&root, Some("1.0.0"));
+        let missing = root.join("deleted/ghost");
+        let modules = map(&[
+            ("greet", &existing.to_string_lossy()),
+            ("greet2", &existing.to_string_lossy()),
+            ("ghost", &missing.to_string_lossy()),
+        ]);
+        let tools = map(&[("greeter", "1.0.0")]);
+        let script = root.join("script.nu");
+
+        // Stale missing dir is skipped cleanly instead of returning a broken path for `use`.
+        let found = select(&script, "ghost\ngreet\n", &modules, Some(&tools)).unwrap();
+        assert_eq!(found, std::slice::from_ref(&existing));
+
+        // Direct `check` reports missing dir cleanly as `MissingDir`, and memoizes `package.nuon`.
+        let mut cache = PackageCache::new();
+        assert!(matches!(
+            check("ghost", &missing, Some(&tools), &mut cache),
+            CheckOutcome::MissingDir(ref msg) if msg.contains("does not exist")
+        ));
+        assert!(matches!(
+            check("greet", &existing, Some(&tools), &mut cache),
+            CheckOutcome::Ok
+        ));
+        assert_eq!(cache.len(), 1);
+        // Remove `package.nuon` after first read; second check hits the per-invocation memo cache.
+        std::fs::remove_file(root.join("package.nuon")).unwrap();
+        assert!(matches!(
+            check("greet2", &existing, Some(&tools), &mut cache),
+            CheckOutcome::Ok
+        ));
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

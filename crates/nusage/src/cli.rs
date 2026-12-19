@@ -379,9 +379,12 @@ impl Run for MergeKdl {
 /// What a binary prints for an `output` whose schema a spec or overlay declares can be held to that schema this way, before a module decodes it.
 #[derive(Args)]
 pub struct Validate {
-    /// The JSON Schema
+    /// Inline JSON Schema document (instead of reading a schema file)
+    #[usage(long)]
+    schema_json: Option<String>,
+    /// The JSON Schema file path (or the first document when `--schema-json` is given)
     #[usage(value_hint = usage_rs::ValueHint::FilePath)]
-    schema: PathBuf,
+    schema: Option<PathBuf>,
     /// The JSON documents, `-` for standard input
     #[usage(value_hint = usage_rs::ValueHint::FilePath)]
     documents: Vec<PathBuf>,
@@ -394,7 +397,20 @@ impl Run for Validate {
     type Output = Result<(), String>;
 
     fn run(self) -> Self::Output {
-        let findings = match crate::validate(&self.schema, &self.documents, self.lines) {
+        let result = match (self.schema_json.as_deref(), self.schema) {
+            (Some(raw), first_doc) => {
+                let mut docs =
+                    Vec::with_capacity(self.documents.len() + usize::from(first_doc.is_some()));
+                if let Some(first) = first_doc {
+                    docs.push(first);
+                }
+                docs.extend(self.documents);
+                crate::validate::validate_inline(raw, &docs, self.lines)
+            }
+            (None, Some(schema)) => crate::validate(&schema, &self.documents, self.lines),
+            (None, None) => Err("missing schema: supply a schema path or --schema-json".into()),
+        };
+        let findings = match result {
             Ok(findings) => findings,
             // Not a finding: nothing was held to anything, as the exit code says.
             Err(why) => {
@@ -415,9 +431,12 @@ impl Run for Validate {
 /// Validate a native NUON value or JSON text against a JSON Schema and optionally emit JSON or decoded NUON
 #[derive(Args)]
 pub struct SchemaValue {
-    /// Path to a JSON Schema file (when omitted, read `{schema, value}` or `{schema, text}` NUON from stdin)
+    /// Path to a JSON Schema file (when omitted along with `--schema-json`, read `{schema, value}` or `{schema, text}` NUON from stdin)
     #[usage(long, value_hint = usage_rs::ValueHint::FilePath)]
     schema: Option<PathBuf>,
+    /// Inline JSON Schema document (instead of reading a schema file or NUON envelope)
+    #[usage(long)]
+    schema_json: Option<String>,
     /// Validate as JSON lines (list of documents for native values, line-by-line for JSON text)
     #[usage(long)]
     lines: bool,
@@ -448,6 +467,7 @@ impl Run for SchemaValue {
         let label = self.label.as_deref().unwrap_or("output");
         match crate::validate::check_schema_value(
             self.schema.as_deref(),
+            self.schema_json.as_deref(),
             self.lines,
             self.from_json,
             emit,
@@ -1020,7 +1040,7 @@ impl Run for Prelude {
     }
 }
 
-fn read_context(
+pub(crate) fn read_context(
     path: Option<&std::path::Path>,
     json: Option<&str>,
 ) -> Result<Option<crate::MiseContext>, String> {
@@ -1035,7 +1055,7 @@ fn read_context(
     }
 }
 
-fn facts(json: Option<&str>) -> Result<crate::SpecContext, String> {
+pub(crate) fn facts(json: Option<&str>) -> Result<crate::SpecContext, String> {
     json.map(crate::parse_context_json)
         .transpose()
         .map(|ctx| ctx.unwrap_or_default().spec_context())
