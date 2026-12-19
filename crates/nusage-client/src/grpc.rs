@@ -852,8 +852,7 @@ fn apply_headers<T>(req: &mut Request<T>, headers: &BTreeMap<String, String>) ->
     Ok(())
 }
 
-/// Deterministic 128-bit FNV-1a fingerprint of canonicalized headers so reflection cache entries
-/// are auth/tenant-scoped without retaining plaintext credentials in map keys.
+/// Deterministic 128-bit FNV-1a fingerprint of canonicalized headers so reflection cache entries are auth/tenant-scoped without retaining plaintext credentials in map keys.
 fn headers_fingerprint(headers: &BTreeMap<String, String>) -> u128 {
     let mut normalized: BTreeMap<String, &str> = BTreeMap::new();
     for (k, v) in headers {

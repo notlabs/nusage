@@ -1,5 +1,4 @@
-//! Shared target parsing, header loading, envelope shaping, JSON formatting, and dynamic MCP
-//! dispatch helpers shared between the CLI (`cli_clients.rs`) and `nu_plugin_nus` (`commands/clients.rs`).
+//! Shared target parsing, header loading, envelope shaping, JSON formatting, and dynamic MCP dispatch helpers shared between the CLI (`cli_clients.rs`) and `nu_plugin_nus` (`commands/clients.rs`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -29,8 +28,7 @@ pub(crate) fn parse_headers_json(raw: Option<&str>) -> Result<BTreeMap<String, S
     }
 }
 
-/// Load bridge upstream headers from `--headers-file` (unlinked immediately after reading so
-/// credentials do not linger on disk) and optional `--headers-json` (merged on top).
+/// Load bridge upstream headers from `--headers-file` (unlinked immediately after reading so credentials do not linger on disk) and optional `--headers-json` (merged on top).
 pub(crate) fn load_bridge_headers(
     headers_file: Option<&Path>,
     headers_json: Option<&str>,
@@ -222,8 +220,7 @@ pub(crate) fn format_cli_json<T: serde::Serialize>(val: &T, raw: bool) -> Result
     }
 }
 
-/// Format a non-envelope gRPC output for CLI stdout (`--raw` emits compact JSON or JSONL lines;
-/// default emits pretty-printed JSON).
+/// Format a non-envelope gRPC output for CLI stdout (`--raw` emits compact JSON or JSONL lines; default emits pretty-printed JSON).
 pub(crate) fn format_cli_grpc_output(out: &GrpcOutput, raw: bool) -> Result<String, String> {
     match out {
         GrpcOutput::Unary(v) => format_cli_json(v, raw),
@@ -260,9 +257,7 @@ pub(crate) fn mcp_mount_renderer(name: Option<String>) -> KdlRenderer {
     })
 }
 
-/// Dynamically dispatch an MCP tool/resource/prompt invocation parsed against the server's live
-/// mounted Usage spec, using the bridge's cached `/catalog` when available and supporting both
-/// JSON-parsed `--<param> <json>` flags and piped stdin JSON object bodies.
+/// Dynamically dispatch an MCP tool/resource/prompt invocation parsed against the server's live mounted Usage spec, using the bridge's cached `/catalog` when available and supporting both JSON-parsed `--<param> <json>` flags and piped stdin JSON object bodies.
 pub(crate) fn mcp_exec_dispatch(
     pool: &ClientPool,
     target: &McpTarget,

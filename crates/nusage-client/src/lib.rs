@@ -38,8 +38,7 @@ static SHARED_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
 /// Shared process-wide `reqwest::Client` with connection pooling and connect timeout.
 ///
-/// Per-request timeouts should be applied on individual `RequestBuilder`s so tight health probes
-/// and long-running streaming/wait-event calls do not interfere with each other.
+/// Per-request timeouts should be applied on individual `RequestBuilder`s so tight health probes and long-running streaming/wait-event calls do not interfere with each other.
 pub(crate) fn shared_http_client() -> &'static reqwest::Client {
     SHARED_HTTP_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
@@ -561,9 +560,7 @@ impl ClientPool {
         self.mcp.introspect(&eff).await
     }
 
-    /// Fetch the MCP server catalog (`tools`, `resources`, `prompts`), taking the fast cached
-    /// bridge `GET /catalog` path whenever backed by a `nus bridge --kind mcp` or `--kind webmcp`,
-    /// and falling back to live 3-RPC `mcp_introspect` otherwise.
+    /// Fetch the MCP server catalog (`tools`, `resources`, `prompts`), taking the fast cached bridge `GET /catalog` path whenever backed by a `nus bridge --kind mcp` or `--kind webmcp`, and falling back to live 3-RPC `mcp_introspect` otherwise.
     pub async fn mcp_catalog(&self, target: &McpTarget) -> Result<Introspected, Error> {
         match target {
             McpTarget::Stdio { .. } if self.uses_pitchfork_async().await? => {

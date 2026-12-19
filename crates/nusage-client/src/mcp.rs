@@ -181,8 +181,7 @@ impl McpPool {
 
     /// Call an MCP tool on a warm pooled session and convert the result into structured JSON.
     ///
-    /// Retries once **only** when the underlying session transport is dead/closed — never on
-    /// MCP protocol/application errors, authorization errors, cancellations, or timeouts.
+    /// Retries once **only** when the underlying session transport is dead/closed — never on MCP protocol/application errors, authorization errors, cancellations, or timeouts.
     pub async fn call_tool(
         &self,
         target: &McpTarget,
