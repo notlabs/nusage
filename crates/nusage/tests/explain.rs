@@ -403,3 +403,53 @@ flag "-v --verbose" count=#true
     assert_eq!(flag("cache")["usage"]["bool_value"], true);
     assert_eq!(flag("verbose")["kind"], "count");
 }
+
+#[test]
+fn validate_expressions_report_located_invalid_value_diagnostics() {
+    let temp = tempfile::tempdir().unwrap();
+    let script = temp.path().join("slug.nu");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env nus
+#USAGE arg "<slug>" validate="value matches '^[a-z0-9][a-z0-9-]*$'" validate_error="must be a kebab-case semantic identifier"
+#USAGE flag "--port" default="8080" { arg (int)"<port>" validate="int(value) >= 1 && int(value) <= 65535" }
+$usage
+"#,
+    )
+    .unwrap();
+
+    let ok = explain(&script, &["valid-slug-1", "--port", "9229"], None);
+    assert_eq!(ok["valid"], true, "{ok}");
+    assert_eq!(ok["usage"]["args"]["slug"], "valid-slug-1");
+    assert_eq!(ok["usage"]["flags"]["port"], 9229);
+
+    let bad_arg = explain(&script, &["Bad_Slug"], None);
+    assert_eq!(bad_arg["valid"], false, "{bad_arg}");
+    let diag = &bad_arg["diagnostics"][0];
+    assert_eq!(diag["code"], "invalid_value", "{bad_arg}");
+    assert_eq!(diag["path"], json!(["args", "slug"]), "{bad_arg}");
+    assert_eq!(diag["tokens"], json!([1]), "{bad_arg}");
+    assert_eq!(diag["value"], "Bad_Slug", "{bad_arg}");
+    assert!(
+        diag["message"]
+            .as_str()
+            .unwrap()
+            .contains("must be a kebab-case semantic identifier"),
+        "{bad_arg}"
+    );
+
+    let bad_flag = explain(&script, &["valid-slug-1", "--port", "0"], None);
+    assert_eq!(bad_flag["valid"], false, "{bad_flag}");
+    let diag = &bad_flag["diagnostics"][0];
+    assert_eq!(diag["code"], "invalid_value", "{bad_flag}");
+    assert_eq!(diag["path"], json!(["flags", "port"]), "{bad_flag}");
+    assert_eq!(diag["tokens"], json!([3]), "{bad_flag}");
+    assert_eq!(diag["value"], "0", "{bad_flag}");
+    assert!(
+        diag["message"]
+            .as_str()
+            .unwrap()
+            .contains("does not satisfy the validation expression"),
+        "{bad_flag}"
+    );
+}

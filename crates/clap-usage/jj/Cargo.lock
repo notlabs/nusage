@@ -870,6 +870,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "expr-lang"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ccbe01093a53933ac2e794bf8de543359ba840520304a6b93b8d00d0b99ceaf"
+dependencies = [
+ "indexmap",
+ "log",
+ "pest",
+ "pest_derive",
+ "regex",
+]
+
+[[package]]
 name = "fancy-regex"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4375,7 +4388,17 @@ dependencies = [
  "thiserror 2.0.21",
  "unicode-width 0.2.3",
  "usage-argv",
+ "usage-validation",
  "winnow",
+]
+
+[[package]]
+name = "usage-validation"
+version = "7.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2cbec76d306f719ba98094c1d1c26f34c062f553ce4fd29f87e513e7a7bbe4e"
+dependencies = [
+ "expr-lang",
 ]
 
 [[package]]

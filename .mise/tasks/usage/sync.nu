@@ -38,7 +38,7 @@ for manifest in [Cargo.toml crates/clap-usage/jj/Cargo.toml] {
     let lock = $manifest | path parse | update extension lock | path join
     if not $check {
         let packages = usage-packages $lock
-        for name in [usage-lib usage-rs usage-derive usage-argv] {
+        for name in [usage-lib usage-rs usage-derive usage-argv usage-validation] {
             if ($packages | any {|pkg| $pkg.name == $name and $pkg.version != $version }) {
                 ^cargo update --manifest-path $manifest --package $name --precise $version
             }

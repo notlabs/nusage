@@ -25,9 +25,10 @@ nusage-nu = { path = "crates/nusage-nu" }
 nushell-schema = { path = "crates/nushell-schema" }
 # Both workspaces lock the release in share/nusage.toml via `mise run usage:sync`.
 # `cli-help` renders the help page usage's parser returns for `--help`, which the
-# interpreter prints.
+# interpreter prints, and `validation` evaluates `#USAGE` `validate=` expressions.
 usage = { package = "usage-lib", version = "7", default-features = false, features = [
   "cli-help",
+  "validation",
 ] }
 usage-rs = "7"
 thiserror = "2"

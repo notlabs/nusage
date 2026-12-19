@@ -4223,3 +4223,160 @@ let r = (./pre_dt.nu)
 
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn validate_expressions_evaluate_at_runtime_and_check_syntax() {
+    let dir = scripts(&[
+        (
+            "slug.nu",
+            r#"#!/usr/bin/env nus
+#USAGE arg "<slug>" validate="value matches '^[a-z0-9][a-z0-9-]*$'" validate_error="must be a kebab-case semantic identifier"
+#USAGE flag "--port" default="8080" { arg (int)"<port>" validate="int(value) >= 1 && int(value) <= 65535" }
+#USAGE flag "--tag" var=#true { arg "<tag>" validate="value startsWith 'v'" validate_error="tags must start with v" }
+$usage | to nuon
+"#,
+        ),
+        (
+            "broken.nu",
+            r#"#!/usr/bin/env nus
+#USAGE arg "<port>" validate="int(value) >"
+$usage
+"#,
+        ),
+    ]);
+
+    let script = dir.join("slug.nu");
+    let broken = dir.join("broken.nu");
+
+    // `nus check` and `nus spec` accept valid expressions and reject malformed ones.
+    let nusage_exe = env!("CARGO_BIN_EXE_nus");
+    for subcmd in ["check", "spec"] {
+        let ok = Command::new(nusage_exe)
+            .arg(subcmd)
+            .arg(&script)
+            .output()
+            .unwrap();
+        assert!(ok.status.success(), "{subcmd}: {ok:?}");
+
+        let bad = Command::new(nusage_exe)
+            .arg(subcmd)
+            .arg(&broken)
+            .output()
+            .unwrap();
+        assert!(!bad.status.success(), "{subcmd}: {bad:?}");
+        let stderr = String::from_utf8_lossy(&bad.stderr);
+        assert!(
+            stderr.contains("usage rejects the header"),
+            "{subcmd}: {stderr}"
+        );
+    }
+
+    // Lowering to a pure Nu signature still refuses `validate=` rather than dropping it.
+    let gen_err = nusage::generate_with(&script, None, &[], None).unwrap_err();
+    assert!(gen_err.to_string().contains("validate"), "{gen_err}");
+
+    // `nusage::parse` evaluates `validate` and `validate_error` without requiring `nu`.
+    let parsed = nusage::parse(&script, &["valid-slug-1".into()]).unwrap();
+    let nusage::Parsed::Record(record) = parsed else {
+        panic!("expected valid slug to bind");
+    };
+    let rec = record.as_record().unwrap();
+    assert_eq!(
+        rec["args"].as_record().unwrap()["slug"].as_str().unwrap(),
+        "valid-slug-1"
+    );
+    assert_eq!(
+        rec["flags"].as_record().unwrap()["port"].as_int().unwrap(),
+        8080
+    );
+
+    let rejected_slug = nusage::parse(&script, &["Bad_Slug".into()]).unwrap();
+    let nusage::Parsed::Rejected(why) = rejected_slug else {
+        panic!("expected invalid slug to be rejected");
+    };
+    assert!(
+        why.contains("must be a kebab-case semantic identifier"),
+        "{why}"
+    );
+    assert!(!why.contains("requires the `validation` feature"), "{why}");
+
+    let rejected_port = nusage::parse(
+        &script,
+        &["valid-slug-1".into(), "--port".into(), "0".into()],
+    )
+    .unwrap();
+    let nusage::Parsed::Rejected(why) = rejected_port else {
+        panic!("expected out-of-range port to be rejected");
+    };
+    assert!(
+        why.contains("does not satisfy the validation expression"),
+        "{why}"
+    );
+
+    let rejected_tag = nusage::parse(
+        &script,
+        &[
+            "valid-slug-1".into(),
+            "--tag".into(),
+            "v1".into(),
+            "--tag".into(),
+            "bad".into(),
+        ],
+    )
+    .unwrap();
+    let nusage::Parsed::Rejected(why) = rejected_tag else {
+        panic!("expected invalid repeated flag item to be rejected");
+    };
+    assert!(why.contains("tags must start with v"), "{why}");
+
+    // End-to-end runtime execution through `nus <script>`.
+    if let Some(ok) = nus(
+        &dir,
+        "slug.nu",
+        &[
+            "valid-slug-1",
+            "--port",
+            "9229",
+            "--tag",
+            "v1",
+            "--tag",
+            "v2",
+        ],
+        None,
+    ) {
+        assert!(ok.status.success(), "{ok:?}");
+        let value = nuon::from_nuon(&stdout(&ok), None).unwrap();
+        let rec = value.as_record().unwrap();
+        assert_eq!(
+            rec["args"].as_record().unwrap()["slug"].as_str().unwrap(),
+            "valid-slug-1"
+        );
+        let flags = rec["flags"].as_record().unwrap();
+        assert_eq!(flags["port"].as_int().unwrap(), 9229);
+        let tags: Vec<&str> = flags["tag"]
+            .as_list()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(tags, ["v1", "v2"]);
+
+        let bad_slug = nus(&dir, "slug.nu", &["Bad_Slug"], None).unwrap();
+        assert_eq!(bad_slug.status.code(), Some(2), "{bad_slug:?}");
+        let stderr = String::from_utf8_lossy(&bad_slug.stderr);
+        assert!(
+            stderr.contains("must be a kebab-case semantic identifier"),
+            "{stderr}"
+        );
+
+        let bad_port = nus(&dir, "slug.nu", &["valid-slug-1", "--port", "0"], None).unwrap();
+        assert_eq!(bad_port.status.code(), Some(2), "{bad_port:?}");
+        let stderr = String::from_utf8_lossy(&bad_port.stderr);
+        assert!(
+            stderr.contains("does not satisfy the validation expression"),
+            "{stderr}"
+        );
+    }
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
