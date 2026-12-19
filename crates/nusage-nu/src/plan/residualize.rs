@@ -204,8 +204,7 @@ struct PevalState {
     statements: Vec<String>,
     diagnostics: Vec<PlanDiagnostic>,
     flow: ControlFlow,
-    /// Set when an unknown conditional branch exited early (`return`/`break`/`continue`/`error make`),
-    /// so subsequent statements in the enclosing block are conditionally executed (`may`).
+    /// Set when an unknown conditional branch exited early (`return`/`break`/`continue`/`error make`), so subsequent statements in the enclosing block are conditionally executed (`may`).
     may_exit_guard: Option<String>,
 }
 
@@ -1676,8 +1675,7 @@ fn materialize_mut_var(vid: VarId, scope: &mut EnvScope, state: &mut PevalState)
     }
 }
 
-/// Parenthesize a `let`/`mut`/assignment RHS whenever it contains a top-level pipeline, statement
-/// separator, or newline so Nu never splits `let x = a | b` into `(let x = a) | b`.
+/// Parenthesize a `let`/`mut`/assignment RHS whenever it contains a top-level pipeline, statement separator, or newline so Nu never splits `let x = a | b` into `(let x = a) | b`.
 fn format_binding_rhs(raw: &str) -> String {
     let trimmed = raw.trim();
     let mut depth_paren = 0usize;

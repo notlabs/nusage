@@ -1799,8 +1799,7 @@ impl ErrorChecker<'_> {
     }
 
     /// Merge multiple conditional branches (`if`, `match`, `try`).
-    /// Outer variables are only marked consumed when the construct is exhaustive and EVERY branch
-    /// consumes them; outer `mut` variables assigned a `Result` in any branch bubble up to `outer`.
+    /// Outer variables are only marked consumed when the construct is exhaustive and EVERY branch consumes them; outer `mut` variables assigned a `Result` in any branch bubble up to `outer`.
     fn merge_branches(
         &mut self,
         outer: &mut Scope,
@@ -1884,9 +1883,7 @@ impl ErrorChecker<'_> {
         merged
     }
 
-    /// Merge a loop body (`for`, `while`, `loop`): never propagates outer consumption out of a
-    /// loop (which may execute 0 times), reports unconsumed loop-local bindings, and bubbles up
-    /// outer `mut` variables newly assigned a `Result`.
+    /// Merge a loop body (`for`, `while`, `loop`): never propagates outer consumption out of a loop (which may execute 0 times), reports unconsumed loop-local bindings, and bubbles up outer `mut` variables newly assigned a `Result`.
     fn merge_loop_child(&mut self, outer: &mut Scope, child: &Scope) {
         for (vid, rv) in &child.results {
             if child.declared_in_scope.contains(vid) {
