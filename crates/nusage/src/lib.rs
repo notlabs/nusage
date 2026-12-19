@@ -36,6 +36,12 @@ mod validate;
 
 use std::path::{Path, PathBuf};
 
+pub use explain::{
+    DiagnosticProvider, Draft, EXPLAIN_REPORT_SCHEMA_VERSION, ExplainAlternative, ExplainAutomatic,
+    ExplainClauseOrigins, ExplainDependency, ExplainDiagnostic, ExplainEffect, ExplainInput,
+    ExplainOccurrence, ExplainOrigin, ExplainOrigins, ExplainReport, ExplainResult, ExplainToken,
+    ExplainTokenRole, FieldResolution, Occurrence, SavedDraft, TaskIdentity, WireBody, WirePreview,
+};
 pub use inspect::inspect;
 pub use interpret::{Parsed, interpret, parse, parse_with_context, route};
 pub use nusage_nu::plan::{
@@ -420,15 +426,35 @@ fn model_with_context(
     http: Option<&Path>,
     context: &SpecContext,
 ) -> Result<String, Diagnostic> {
+    let json = model_value_with_context(source, overlays, http, context)?;
+    Ok(nusage_nu::nuon(&nu_value(json)))
+}
+
+fn model_json_with_context(
+    source: &Path,
+    overlays: &[PathBuf],
+    http: Option<&Path>,
+    context: &SpecContext,
+) -> Result<String, Diagnostic> {
+    let json = model_value_with_context(source, overlays, http, context)?;
+    serde_json::to_string_pretty(&json)
+        .map_err(|err| Diagnostic::new(source, format!("the model does not serialize: {err}")))
+}
+
+fn model_value_with_context(
+    source: &Path,
+    overlays: &[PathBuf],
+    http: Option<&Path>,
+    context: &SpecContext,
+) -> Result<serde_json::Value, Diagnostic> {
     let assembled = if source.extension().is_some_and(|ext| ext == "kdl") && source.is_file() {
         explain::wrapper::model_declarations(source, overlays, http, context)?
     } else {
         declarations(source, overlays, http, context)?
     };
     let tree = nusage_model::model_with_context(&assembled, Some(context))?;
-    let json = serde_json::to_value(&tree)
-        .map_err(|err| Diagnostic::new(source, format!("the model does not serialize: {err}")))?;
-    Ok(nusage_nu::nuon(&nu_value(json)))
+    serde_json::to_value(&tree)
+        .map_err(|err| Diagnostic::new(source, format!("the model does not serialize: {err}")))
 }
 
 /// A JSON value as a Nushell one, for printing as NUON.

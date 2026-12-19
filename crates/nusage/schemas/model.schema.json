@@ -1,0 +1,763 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://notlabs.dev/domains/nusage/model.schema.json",
+  "title": "Nusage Command Model",
+  "description": "Structured command tree emitted by `nus model --json` (and in NUON by `nus model`): resolved commands, parameters, Usage declarations, structured outputs/inputs/errors, effects, requirements, and service/protocol mappings.",
+  "type": "object",
+  "required": ["bin", "commands", "service"],
+  "additionalProperties": false,
+  "properties": {
+    "unresolved": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/dependency" }
+    },
+    "bin": { "type": "string" },
+    "commands": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/command" }
+    },
+    "service": {
+      "oneOf": [
+        { "type": "null" },
+        { "$ref": "#/$defs/service" }
+      ]
+    },
+    "protocol": {
+      "oneOf": [
+        { "type": "null" },
+        { "$ref": "#/$defs/protocol_service" }
+      ]
+    },
+    "task": { "$ref": "#/$defs/task_identity" }
+  },
+  "$defs": {
+    "dependency": {
+      "type": "object",
+      "required": ["command", "file", "line", "kind", "name"],
+      "additionalProperties": false,
+      "properties": {
+        "command": { "type": "array", "items": { "type": "string" } },
+        "file": { "type": "string" },
+        "line": { "type": ["integer", "null"], "minimum": 1 },
+        "kind": { "type": "string", "enum": ["mount", "template", "task_type"] },
+        "name": { "type": "string" }
+      }
+    },
+    "task_identity": {
+      "type": "object",
+      "required": ["requested", "name", "aliases", "file"],
+      "additionalProperties": false,
+      "properties": {
+        "requested": { "type": "string" },
+        "name": { "type": "string" },
+        "aliases": { "type": "array", "items": { "type": "string" } },
+        "file": { "type": ["string", "null"] }
+      }
+    },
+    "auth": {
+      "oneOf": [
+        { "type": "string", "enum": ["bearer", "basic"] },
+        {
+          "type": "object",
+          "required": ["header"],
+          "additionalProperties": false,
+          "properties": { "header": { "type": "string" } }
+        },
+        {
+          "type": "object",
+          "required": ["query"],
+          "additionalProperties": false,
+          "properties": { "query": { "type": "string" } }
+        },
+        {
+          "type": "object",
+          "required": ["other"],
+          "additionalProperties": false,
+          "properties": { "other": { "type": "string" } }
+        }
+      ]
+    },
+    "service": {
+      "type": "object",
+      "required": ["base", "auths"],
+      "additionalProperties": false,
+      "properties": {
+        "base": { "type": ["string", "null"] },
+        "auths": { "type": "array", "items": { "$ref": "#/$defs/auth" } }
+      }
+    },
+    "protocol_service": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind", "endpoint", "auths"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "graphql" },
+            "endpoint": { "type": ["string", "null"] },
+            "auths": { "type": "array", "items": { "$ref": "#/$defs/auth" } }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "transport",
+            "endpoint",
+            "command",
+            "args",
+            "framing",
+            "omit_jsonrpc",
+            "auths"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "rpc" },
+            "transport": { "type": "string", "enum": ["http", "stdio", "ws"] },
+            "endpoint": { "type": ["string", "null"] },
+            "command": { "type": ["string", "null"] },
+            "args": { "type": "array", "items": { "type": "string" } },
+            "framing": { "type": "string", "enum": ["ndjson", "content-length"] },
+            "omit_jsonrpc": { "type": "boolean" },
+            "auths": { "type": "array", "items": { "$ref": "#/$defs/auth" } }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "transport", "endpoint", "command", "args", "auths"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "mcp" },
+            "transport": { "type": "string", "enum": ["stdio", "http"] },
+            "endpoint": { "type": ["string", "null"] },
+            "command": { "type": ["string", "null"] },
+            "args": { "type": "array", "items": { "type": "string" } },
+            "auths": { "type": "array", "items": { "$ref": "#/$defs/auth" } }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "endpoint", "descriptor", "reflection", "auths"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "grpc" },
+            "endpoint": { "type": ["string", "null"] },
+            "descriptor": { "type": ["string", "null"] },
+            "reflection": { "type": "boolean" },
+            "auths": { "type": "array", "items": { "$ref": "#/$defs/auth" } }
+          }
+        }
+      ]
+    },
+    "framing": {
+      "type": "string",
+      "enum": ["text", "json", "jsonl"]
+    },
+    "decoder": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["from"],
+          "additionalProperties": false,
+          "properties": {
+            "from": {
+              "type": "object",
+              "required": ["format", "objects"],
+              "additionalProperties": false,
+              "properties": {
+                "format": { "type": "string" },
+                "objects": { "type": "boolean" }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["pipeline"],
+          "additionalProperties": false,
+          "properties": {
+            "pipeline": { "type": "string" }
+          }
+        }
+      ]
+    },
+    "encoder": {
+      "oneOf": [
+        { "const": "raw" },
+        {
+          "type": "object",
+          "required": ["to"],
+          "additionalProperties": false,
+          "properties": {
+            "to": {
+              "type": "object",
+              "required": ["format", "lines"],
+              "additionalProperties": false,
+              "properties": {
+                "format": { "type": "string" },
+                "lines": { "type": "boolean" }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["pipeline"],
+          "additionalProperties": false,
+          "properties": {
+            "pipeline": { "type": "string" }
+          }
+        }
+      ]
+    },
+    "fill": {
+      "type": "object",
+      "required": ["path", "nullable"],
+      "additionalProperties": false,
+      "properties": {
+        "path": { "type": "array", "items": { "type": "string" } },
+        "nullable": { "type": "array", "items": { "type": "integer", "minimum": 0 } }
+      }
+    },
+    "conversion": {
+      "type": "object",
+      "required": ["path", "ty", "unit", "nullable", "tables"],
+      "additionalProperties": false,
+      "properties": {
+        "path": { "type": "array", "items": { "type": "string" } },
+        "ty": { "type": "string" },
+        "unit": { "type": ["string", "null"] },
+        "nullable": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+        "tables": { "type": "array", "items": { "type": "integer", "minimum": 0 } }
+      }
+    },
+    "structured": {
+      "type": "object",
+      "required": ["name", "schema", "args", "framing", "decoder", "ty", "fills", "conversions"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string" },
+        "schema": { "type": ["string", "null"] },
+        "args": { "type": "array", "items": { "type": "string" } },
+        "framing": { "$ref": "#/$defs/framing" },
+        "decoder": { "$ref": "#/$defs/decoder" },
+        "ty": { "type": ["string", "null"] },
+        "fills": { "type": "array", "items": { "$ref": "#/$defs/fill" } },
+        "conversions": { "type": "array", "items": { "$ref": "#/$defs/conversion" } }
+      }
+    },
+    "structured_input": {
+      "type": "object",
+      "required": ["name", "framing", "encoder", "ty", "required"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string" },
+        "doc": { "type": "string" },
+        "schema": { "type": "string" },
+        "framing": { "$ref": "#/$defs/framing" },
+        "media_type": { "type": "string" },
+        "encoder": { "$ref": "#/$defs/encoder" },
+        "ty": { "type": "string" },
+        "required": { "type": "boolean" },
+        "via": { "type": "array", "items": { "type": "string" } },
+        "replaces": {
+          "type": "object",
+          "required": ["spec_ref", "var"],
+          "additionalProperties": false,
+          "properties": {
+            "spec_ref": { "type": "string" },
+            "var": { "type": "string" }
+          }
+        }
+      }
+    },
+    "error_matcher": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind", "code", "channel"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "exit_code" },
+            "code": { "type": "integer", "minimum": 0, "maximum": 255 },
+            "channel": { "type": "string", "enum": ["stdout", "stderr", "none"] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "status"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "http_status" },
+            "status": { "type": "integer", "minimum": 100, "maximum": 599 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "code"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "rpc_code" },
+            "code": { "type": "integer" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "status"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "grpc_status" },
+            "status": { "type": "string" }
+          }
+        }
+      ]
+    },
+    "structured_error": {
+      "type": "object",
+      "required": ["framing", "decoder", "fills", "conversions"],
+      "additionalProperties": false,
+      "properties": {
+        "schema": { "type": "string" },
+        "framing": { "$ref": "#/$defs/framing" },
+        "decoder": { "$ref": "#/$defs/decoder" },
+        "fills": { "type": "array", "items": { "$ref": "#/$defs/fill" } },
+        "conversions": { "type": "array", "items": { "$ref": "#/$defs/conversion" } }
+      }
+    },
+    "error_variant": {
+      "type": "object",
+      "required": ["tag", "payload_type"],
+      "additionalProperties": false,
+      "properties": {
+        "tag": { "type": "string" },
+        "doc": { "type": "string" },
+        "matcher": { "$ref": "#/$defs/error_matcher" },
+        "structured": { "$ref": "#/$defs/structured_error" },
+        "payload_type": { "type": "string" }
+      }
+    },
+    "effect_spec": {
+      "type": "object",
+      "required": ["kind", "authority"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["pure", "read", "write", "delegate", "observe", "mutate", "unknown"]
+        },
+        "authority": { "type": "string" },
+        "reads": { "type": "array", "items": { "type": "string" } },
+        "writes": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "requirement_spec": {
+      "type": "object",
+      "required": ["capability", "line"],
+      "additionalProperties": false,
+      "properties": {
+        "capability": { "type": "string" },
+        "env": { "type": "string" },
+        "help": { "type": "string" },
+        "hide": { "type": "boolean" },
+        "line": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "task_type": {
+      "type": "object",
+      "required": ["task", "module", "lookup", "output"],
+      "additionalProperties": false,
+      "properties": {
+        "task": { "type": "string" },
+        "module": { "type": "string" },
+        "lookup": { "type": "string" },
+        "output": { "type": "string" },
+        "search": { "type": "string" },
+        "kind_arg": { "type": "string" }
+      }
+    },
+    "completer": {
+      "oneOf": [
+        { "const": "spec" },
+        {
+          "type": "object",
+          "required": ["inline"],
+          "additionalProperties": false,
+          "properties": {
+            "inline": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["command"],
+          "additionalProperties": false,
+          "properties": {
+            "command": { "type": "array", "items": { "type": "string" } }
+          }
+        }
+      ]
+    },
+    "param": {
+      "type": "object",
+      "required": [
+        "usage",
+        "usage_name",
+        "key",
+        "var",
+        "kind",
+        "double_dash",
+        "require_equals",
+        "ty",
+        "long",
+        "short",
+        "completer",
+        "default",
+        "negate",
+        "doc",
+        "inherited",
+        "clause"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "usage": { "type": ["object", "null"] },
+        "usage_name": { "type": "string" },
+        "key": { "type": "string" },
+        "var": { "type": "string" },
+        "kind": {
+          "type": "string",
+          "enum": ["required", "optional", "rest", "switch", "valued", "count", "repeated"]
+        },
+        "double_dash": {
+          "type": "string",
+          "enum": ["Automatic", "Optional", "Required", "Preserve"]
+        },
+        "require_equals": { "type": "boolean" },
+        "ty": { "type": "string" },
+        "task_types": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/task_type" }
+        },
+        "long": { "type": ["string", "null"] },
+        "short": { "type": ["string", "null"], "minLength": 1, "maxLength": 1 },
+        "completer": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/completer" }
+          ]
+        },
+        "default": { "type": ["string", "null"] },
+        "negate": { "type": ["string", "null"] },
+        "doc": { "type": ["string", "null"] },
+        "inherited": { "type": "boolean" },
+        "clause": { "type": "boolean" }
+      }
+    },
+    "ancestor_usage": {
+      "type": "object",
+      "required": ["path", "flags", "args"],
+      "additionalProperties": false,
+      "properties": {
+        "path": { "type": "array", "items": { "type": "string" } },
+        "flags": { "type": "array", "items": { "type": "object" } },
+        "args": { "type": "array", "items": { "type": "object" } }
+      }
+    },
+    "command_usage": {
+      "type": "object",
+      "required": [
+        "groups",
+        "clause",
+        "available_if",
+        "unknown_flags",
+        "subcommand_required",
+        "arg_required_else_help",
+        "args_override_self",
+        "subcommand_negates_reqs",
+        "args_conflicts_with_subcommands",
+        "subcommand_precedence_over_arg",
+        "allow_missing_positional",
+        "dont_delimit_trailing_values",
+        "external_subcommand",
+        "restart_token"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "outputs": { "type": "array", "items": { "type": "object" } },
+        "select": { "type": "string" },
+        "hidden": { "type": "boolean" },
+        "groups": { "type": "array", "items": { "type": "object" } },
+        "hidden_flags": { "type": "array", "items": { "type": "object" } },
+        "ancestors": { "type": "array", "items": { "$ref": "#/$defs/ancestor_usage" } },
+        "clause": { "type": ["object", "null"] },
+        "available_if": { "type": "array", "items": { "type": "string" } },
+        "unknown_flags": { "type": ["string", "null"], "enum": ["value", "error", null] },
+        "subcommand_required": { "type": "boolean" },
+        "arg_required_else_help": { "type": "boolean" },
+        "args_override_self": { "type": "boolean" },
+        "subcommand_negates_reqs": { "type": "boolean" },
+        "args_conflicts_with_subcommands": { "type": "boolean" },
+        "subcommand_precedence_over_arg": { "type": "boolean" },
+        "allow_missing_positional": { "type": "boolean" },
+        "dont_delimit_trailing_values": { "type": "boolean" },
+        "external_subcommand": { "type": "boolean" },
+        "restart_token": { "type": ["string", "null"] }
+      }
+    },
+    "resolved_param": {
+      "type": "object",
+      "required": ["wire", "var"],
+      "additionalProperties": false,
+      "properties": {
+        "wire": { "type": "string" },
+        "var": { "type": "string" }
+      }
+    },
+    "resolved_body": {
+      "type": "object",
+      "required": ["wire", "ty", "required"],
+      "additionalProperties": false,
+      "properties": {
+        "wire": { "type": ["string", "null"] },
+        "ty": { "type": ["string", "null"] },
+        "required": { "type": "boolean" }
+      }
+    },
+    "wire": {
+      "type": "object",
+      "required": ["location", "name", "var"],
+      "additionalProperties": false,
+      "properties": {
+        "location": { "type": "string", "enum": ["path", "query", "header"] },
+        "name": { "type": "string" },
+        "var": { "type": "string" }
+      }
+    },
+    "http_body": {
+      "type": "object",
+      "required": ["media", "ty", "required"],
+      "additionalProperties": false,
+      "properties": {
+        "media": { "type": "string" },
+        "ty": { "type": ["string", "null"] },
+        "required": { "type": "boolean" }
+      }
+    },
+    "execution": {
+      "oneOf": [
+        { "type": "string", "enum": ["group", "external", "service"] },
+        {
+          "type": "object",
+          "required": ["script"],
+          "additionalProperties": false,
+          "properties": { "script": { "type": "string" } }
+        },
+        {
+          "type": "object",
+          "required": ["handler"],
+          "additionalProperties": false,
+          "properties": {
+            "handler": {
+              "type": "object",
+              "required": ["script", "name"],
+              "additionalProperties": false,
+              "properties": {
+                "script": { "type": "string" },
+                "name": { "type": "string" }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["request"],
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "type": "object",
+              "required": ["method", "path", "params", "body"],
+              "additionalProperties": false,
+              "properties": {
+                "method": { "type": "string" },
+                "path": { "type": "string" },
+                "params": { "type": "array", "items": { "$ref": "#/$defs/wire" } },
+                "body": {
+                  "oneOf": [
+                    { "type": "null" },
+                    { "$ref": "#/$defs/http_body" }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["graphql"],
+          "additionalProperties": false,
+          "properties": {
+            "graphql": {
+              "type": "object",
+              "required": [
+                "operation",
+                "field",
+                "document",
+                "default_selection",
+                "selections",
+                "select_var",
+                "fields_var",
+                "raw",
+                "query_var",
+                "variables_var",
+                "vars",
+                "body_var"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "operation": { "type": "string" },
+                "field": { "type": ["string", "null"] },
+                "document": { "type": ["string", "null"] },
+                "default_selection": { "type": ["string", "null"] },
+                "selections": { "type": "object", "additionalProperties": { "type": "string" } },
+                "select_var": { "type": ["string", "null"] },
+                "fields_var": { "type": ["string", "null"] },
+                "raw": { "type": "boolean" },
+                "query_var": { "type": ["string", "null"] },
+                "variables_var": { "type": ["string", "null"] },
+                "vars": { "type": "array", "items": { "$ref": "#/$defs/resolved_param" } },
+                "body_var": {
+                  "oneOf": [
+                    { "type": "null" },
+                    { "$ref": "#/$defs/resolved_body" }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["rpc"],
+          "additionalProperties": false,
+          "properties": {
+            "rpc": {
+              "type": "object",
+              "required": ["method", "param_structure", "notification", "params", "body"],
+              "additionalProperties": false,
+              "properties": {
+                "method": { "type": "string" },
+                "param_structure": { "type": "string", "enum": ["by-name", "by-position"] },
+                "notification": { "type": "boolean" },
+                "params": { "type": "array", "items": { "$ref": "#/$defs/resolved_param" } },
+                "body": {
+                  "oneOf": [
+                    { "type": "null" },
+                    { "$ref": "#/$defs/resolved_body" }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["mcp"],
+          "additionalProperties": false,
+          "properties": {
+            "mcp": {
+              "type": "object",
+              "required": ["kind", "target", "uri_var", "args", "body"],
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": ["tool", "resources_list", "resource_read", "prompts_list", "prompt"]
+                },
+                "target": { "type": ["string", "null"] },
+                "uri_var": { "type": ["string", "null"] },
+                "args": { "type": "array", "items": { "$ref": "#/$defs/resolved_param" } },
+                "body": {
+                  "oneOf": [
+                    { "type": "null" },
+                    { "$ref": "#/$defs/resolved_body" }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["grpc"],
+          "additionalProperties": false,
+          "properties": {
+            "grpc": {
+              "type": "object",
+              "required": ["service", "method", "request", "response", "streaming", "fields", "body"],
+              "additionalProperties": false,
+              "properties": {
+                "service": { "type": "string" },
+                "method": { "type": "string" },
+                "request": { "type": "string" },
+                "response": { "type": "string" },
+                "streaming": { "type": "string", "enum": ["unary", "server", "client", "bidi"] },
+                "fields": { "type": "array", "items": { "$ref": "#/$defs/resolved_param" } },
+                "body": {
+                  "oneOf": [
+                    { "type": "null" },
+                    { "$ref": "#/$defs/resolved_body" }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "command": {
+      "type": "object",
+      "required": [
+        "path",
+        "usage",
+        "about",
+        "about_long",
+        "positionals",
+        "flags",
+        "output",
+        "structured",
+        "clause",
+        "attributes",
+        "execution",
+        "is_provider"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "path": { "type": "array", "items": { "type": "string" } },
+        "usage": { "$ref": "#/$defs/command_usage" },
+        "about": { "type": ["string", "null"] },
+        "about_long": { "type": ["string", "null"] },
+        "positionals": { "type": "array", "items": { "$ref": "#/$defs/param" } },
+        "flags": { "type": "array", "items": { "$ref": "#/$defs/param" } },
+        "output": { "type": ["string", "null"] },
+        "structured": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/structured" }
+          ]
+        },
+        "clause": { "type": ["string", "null"] },
+        "attributes": { "type": "array", "items": { "type": "string" } },
+        "execution": { "$ref": "#/$defs/execution" },
+        "effect": { "$ref": "#/$defs/effect_spec" },
+        "requirements": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/requirement_spec" }
+        },
+        "input": { "$ref": "#/$defs/structured_input" },
+        "errors": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/error_variant" }
+        },
+        "is_provider": { "type": "boolean" }
+      }
+    }
+  }
+}

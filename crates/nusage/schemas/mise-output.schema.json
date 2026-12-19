@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://notlabs.dev/domains/nusage/mise-output.schema.json",
+  "title": "Nusage Mise Output Plan",
+  "description": "Structured reader plan emitted by `nus mise-output -- ...words` for the interactive `mise run` wrapper, or null when the invocation should pass through directly to `^mise run`.",
+  "oneOf": [
+    { "type": "null" },
+    {
+      "type": "object",
+      "required": ["argv", "format", "objects", "pipeline", "schema", "typed_errors"],
+      "additionalProperties": false,
+      "properties": {
+        "argv": {
+          "description": "Final argument list passed to `^mise run`, including `--quiet` and any negotiated output selector.",
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string" }
+        },
+        "format": {
+          "description": "Nushell `from <format>` reader name when decoding with a standard codec, or null when using a custom pipeline or opaque text with typed errors.",
+          "type": ["string", "null"],
+          "enum": ["json", "yaml", "csv", "tsv", "xml", "toml", "nuon", null]
+        },
+        "objects": {
+          "description": "True when decoding line-delimited JSON objects (`from json --objects` / JSONL schema validation).",
+          "type": "boolean"
+        },
+        "pipeline": {
+          "description": "Custom Nushell decoder pipeline from `nusage-decode`, or null.",
+          "type": ["string", "null"]
+        },
+        "schema": {
+          "description": "Resolved Draft 2020-12 JSON Schema text used to validate and restore typed values via `nus mise-output --decode`, or null.",
+          "type": ["string", "null"]
+        },
+        "typed_errors": {
+          "description": "True when the task declares `nusage-error` variants and uses exit code 3 for structured `{_tag: \"Err\", error: ...}` envelopes on stderr.",
+          "type": "boolean"
+        }
+      }
+    }
+  ]
+}

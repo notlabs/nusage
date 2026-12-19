@@ -1,0 +1,162 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://notlabs.dev/domains/nusage/observe-event.schema.json",
+  "title": "Nusage Observe Event",
+  "description": "One JSON Lines event emitted by `nus observe`: process start, base64-encoded stdout/stderr byte chunks, and terminal completion or failure.",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": ["event", "pid"],
+      "additionalProperties": false,
+      "properties": {
+        "event": { "const": "started" },
+        "pid": {
+          "description": "OS process identifier of the spawned child process group leader.",
+          "type": ["integer", "null"],
+          "minimum": 0
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": ["event", "base64", "bytes"],
+      "additionalProperties": false,
+      "properties": {
+        "event": { "const": "stdout" },
+        "base64": {
+          "description": "Standard base64 encoding of the raw bytes read from stdout.",
+          "type": "string"
+        },
+        "bytes": {
+          "description": "Cumulative stdout byte count emitted so far.",
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": ["event", "base64", "bytes"],
+      "additionalProperties": false,
+      "properties": {
+        "event": { "const": "stderr" },
+        "base64": {
+          "description": "Standard base64 encoding of the raw bytes read from stderr.",
+          "type": "string"
+        },
+        "bytes": {
+          "description": "Cumulative stderr byte count emitted so far.",
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "event",
+        "exit_code",
+        "signal",
+        "reason",
+        "output_incomplete",
+        "failure"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "event": { "const": "finished" },
+        "exit_code": {
+          "description": "Observer exit status following the child or cancellation policy.",
+          "type": "integer"
+        },
+        "signal": {
+          "description": "Terminating Unix signal number, or null when not terminated by a signal.",
+          "type": ["integer", "null"]
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "exited",
+            "typed_error",
+            "interrupt",
+            "terminate",
+            "hangup",
+            "timeout",
+            "signal",
+            "validation",
+            "spawn",
+            "observe"
+          ]
+        },
+        "output_incomplete": {
+          "description": "True when stdout or stderr stayed open past the post-exit drain deadline.",
+          "type": "boolean"
+        },
+        "failure": {
+          "description": "Structured failure detail, or null on exit_code 0 without cancellation.",
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "required": ["kind", "message"],
+              "additionalProperties": false,
+              "properties": {
+                "kind": { "const": "validation" },
+                "message": { "type": "string" }
+              }
+            },
+            {
+              "type": "object",
+              "required": ["kind", "message", "os_code"],
+              "additionalProperties": false,
+              "properties": {
+                "kind": { "type": "string", "enum": ["spawn", "observe"] },
+                "message": { "type": "string" },
+                "os_code": { "type": ["integer", "null"] }
+              }
+            },
+            {
+              "type": "object",
+              "required": ["kind", "reason", "output_incomplete"],
+              "additionalProperties": false,
+              "properties": {
+                "kind": { "const": "cancelled" },
+                "reason": {
+                  "type": "string",
+                  "enum": ["interrupt", "terminate", "hangup", "timeout"]
+                },
+                "output_incomplete": { "type": "boolean" }
+              }
+            },
+            {
+              "type": "object",
+              "required": ["kind", "signal"],
+              "additionalProperties": false,
+              "properties": {
+                "kind": { "const": "signal" },
+                "signal": { "type": "integer" }
+              }
+            },
+            {
+              "type": "object",
+              "required": ["kind", "code"],
+              "additionalProperties": false,
+              "properties": {
+                "kind": { "const": "typed_error" },
+                "code": { "type": "integer" }
+              }
+            },
+            {
+              "type": "object",
+              "required": ["kind", "code"],
+              "additionalProperties": false,
+              "properties": {
+                "kind": { "const": "exit" },
+                "code": { "type": "integer" }
+              }
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

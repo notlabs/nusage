@@ -111,14 +111,17 @@ pub(crate) fn task_binding() -> Result<Option<Map<String, Value>>, String> {
     project(fields).map(Some)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct MiseListedTask {
     name: String,
     aliases: Vec<String>,
     dir: Option<PathBuf>,
     file: Option<PathBuf>,
     source: Option<PathBuf>,
+    config_sources: Vec<PathBuf>,
+    args: Vec<String>,
     usage: Option<String>,
+    usage_spec: Option<Value>,
 }
 
 impl MiseListedTask {
@@ -140,17 +143,38 @@ impl MiseListedTask {
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
         };
+        let config_sources = obj
+            .get("config_sources")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(PathBuf::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let args = match obj.get("args") {
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect(),
+            Some(Value::String(s)) => s.split_whitespace().map(str::to_string).collect(),
+            _ => Vec::new(),
+        };
         let usage = obj
             .get("usage")
             .and_then(|v| v.as_str())
             .map(str::to_string);
+        let usage_spec = obj.get("usage_spec").filter(|v| v.is_object()).cloned();
         Some(Self {
             name,
             aliases,
             dir: path_field("dir"),
             file: path_field("file"),
             source: path_field("source"),
+            config_sources,
+            args,
             usage,
+            usage_spec,
         })
     }
 }
@@ -159,6 +183,59 @@ enum MiseTasksQuery {
     Ok(Vec<MiseListedTask>),
     Failed(String),
     Unavailable,
+}
+
+enum MiseTaskInfoQuery {
+    Ok(Box<MiseListedTask>),
+    NotFound,
+    Failed(String),
+    Unavailable,
+}
+
+fn query_mise_task_info(dir: &Path, name: &str) -> MiseTaskInfoQuery {
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let output = match Process::new("mise")
+        .args(["tasks", "info", "--json", "--", name])
+        .current_dir(dir)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return MiseTaskInfoQuery::Unavailable;
+        }
+        Err(err) => return MiseTaskInfoQuery::Failed(err.to_string()),
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let lower = stderr.to_ascii_lowercase();
+        if lower.contains("not found")
+            || lower.contains("no task")
+            || lower.contains("unknown task")
+            || lower.contains("does not exist")
+        {
+            return MiseTaskInfoQuery::NotFound;
+        }
+        return MiseTaskInfoQuery::Failed(if stderr.is_empty() {
+            format!("mise exited with {}", output.status)
+        } else {
+            stderr
+        });
+    }
+    match serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+        Ok(val) => match MiseListedTask::from_json(&val) {
+            Some(task) => MiseTaskInfoQuery::Ok(Box::new(task)),
+            None => MiseTaskInfoQuery::Failed(
+                "`mise tasks info --json` returned an unexpected JSON shape".into(),
+            ),
+        },
+        Err(err) => {
+            MiseTaskInfoQuery::Failed(format!("invalid `mise tasks info --json` output: {err}"))
+        }
+    }
 }
 
 fn query_mise_tasks(dir: &Path) -> MiseTasksQuery {
@@ -197,6 +274,124 @@ fn query_mise_tasks(dir: &Path) -> MiseTasksQuery {
         }
         Err(err) => MiseTasksQuery::Failed(format!("invalid `mise tasks ls --json` output: {err}")),
     }
+}
+
+fn resolve_task_file(task: &MiseListedTask, fallback_dir: Option<&Path>) -> Option<PathBuf> {
+    let file = task.file.as_ref()?;
+    if file.is_absolute() {
+        return Some(file.clone());
+    }
+    if let Some(source) = task.source.as_deref() {
+        if source.extension().and_then(|e| e.to_str()) != Some("toml")
+            && source.ends_with(file)
+            && source.exists()
+        {
+            return Some(std::path::absolute(source).unwrap_or_else(|_| source.to_path_buf()));
+        }
+        if let Some(root) = crate::task::config_root(source) {
+            let candidate = resolve_against(file, root);
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    for source in &task.config_sources {
+        if let Some(root) = crate::task::config_root(source) {
+            let candidate = resolve_against(file, root);
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(dir) = task.dir.as_deref() {
+        let candidate = resolve_against(file, dir);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    task.source
+        .as_deref()
+        .and_then(crate::task::config_root)
+        .or(task.dir.as_deref())
+        .or(fallback_dir)
+        .map(|base| resolve_against(file, base))
+}
+
+/// Infer a candidate Mise file-task name from standard file-task directory layouts.
+fn infer_file_task_name(script: &Path) -> Option<String> {
+    let parts: Vec<&str> = script
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    let tail = (0..parts.len()).rev().find_map(|i| {
+        if parts[i] == "tasks"
+            && ((i >= 2 && parts[i - 2] == ".config" && parts[i - 1] == "mise")
+                || (i >= 1 && matches!(parts[i - 1], ".mise" | "mise")))
+        {
+            return Some(&parts[i + 1..]);
+        }
+        if matches!(parts[i], ".mise-tasks" | "mise-tasks") {
+            return Some(&parts[i + 1..]);
+        }
+        None
+    })?;
+    if tail.is_empty() {
+        return None;
+    }
+    let mut segments: Vec<&str> = tail[..tail.len() - 1].to_vec();
+    let last = Path::new(tail[tail.len() - 1])
+        .file_stem()
+        .and_then(|s| s.to_str())?;
+    if !last.is_empty() {
+        segments.push(last);
+    }
+    (!segments.is_empty()).then(|| segments.join(":"))
+}
+
+fn has_include_directive(raw_usage: &str) -> bool {
+    raw_usage.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed == "include" || trimmed.starts_with("include ") || trimmed.starts_with("include\t")
+    })
+}
+
+fn has_kdl_type_annotation(raw_usage: &str) -> bool {
+    let bytes = raw_usage.as_bytes();
+    let mut i = 0;
+    let mut in_string = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_string => i += 2,
+            b'"' => {
+                in_string = !in_string;
+                i += 1;
+            }
+            b'/' if !in_string && bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'(' if !in_string => {
+                let start = i + 1;
+                if let Some(rel_end) = raw_usage[start..].find(')') {
+                    let after = start + rel_end + 1;
+                    let inner = raw_usage[start..start + rel_end].trim();
+                    if !inner.is_empty() && !inner.contains('\n') && bytes.get(after) == Some(&b'"')
+                    {
+                        return true;
+                    }
+                    i = after;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 fn resolve_against(path: &Path, base: &Path) -> PathBuf {
@@ -310,6 +505,22 @@ fn require_resolved_template_usage(
     Ok(raw_usage.to_string())
 }
 
+fn ensure_task_listing<'a>(
+    probe_dir: &Path,
+    cached: &'a mut Option<Vec<MiseListedTask>>,
+    on_unavailable: impl FnOnce() -> Diagnostic,
+    on_failed: impl FnOnce(String) -> Diagnostic,
+) -> Result<&'a [MiseListedTask], Diagnostic> {
+    if cached.is_none() {
+        match query_mise_tasks(probe_dir) {
+            MiseTasksQuery::Ok(tasks) => *cached = Some(tasks),
+            MiseTasksQuery::Unavailable => return Err(on_unavailable()),
+            MiseTasksQuery::Failed(detail) => return Err(on_failed(detail)),
+        }
+    }
+    Ok(cached.as_deref().unwrap_or(&[]))
+}
+
 fn resolve_live_templates(
     root: &Path,
     refs: Vec<(PathBuf, String, usize)>,
@@ -323,46 +534,98 @@ fn resolve_live_templates(
     } else {
         root.parent().unwrap_or(Path::new("."))
     };
-    if cached.is_none() {
-        match query_mise_tasks(probe_dir) {
-            MiseTasksQuery::Ok(tasks) => *cached = Some(tasks),
-            MiseTasksQuery::Unavailable => {
-                let (script, tpl, line) = &refs[0];
-                return Err(Diagnostic::new(
-                    script,
-                    format!(
-                        "`#MISE extends=\"{tpl}\"` requires native `mise` on PATH or explicit `templates` context"
-                    ),
-                )
-                .at_line(*line));
-            }
-            MiseTasksQuery::Failed(detail) => {
-                let (script, tpl, line) = &refs[0];
-                return Err(Diagnostic::new(
-                    script,
-                    format!("`#MISE extends=\"{tpl}\"` failed native Mise resolution: {detail}"),
-                )
-                .at_line(*line));
-            }
-        }
-    }
-    let tasks = cached.as_deref().unwrap_or(&[]);
     let mut templates = BTreeMap::new();
     for (script, tpl, line) in refs {
         if templates.contains_key(&tpl) {
             continue;
         }
         let script_abs = std::path::absolute(&script).unwrap_or_else(|_| script.clone());
-        let matched = tasks.iter().find(|task| {
-            let Some(ref file) = task.file else {
-                return false;
-            };
-            if file.is_absolute() {
-                same_path(&script_abs, file)
-            } else {
-                same_path(&script_abs, &resolve_against(file, probe_dir))
+        let matches_script = |task: &MiseListedTask| {
+            resolve_task_file(task, Some(probe_dir))
+                .is_some_and(|resolved| same_path(&script_abs, &resolved))
+        };
+
+        // Try targeted `mise tasks info --json` first. Only skip `mise tasks ls` when `info`
+        // actually returns raw template `usage`; file tasks extending `[task_templates.*]` omit
+        // raw `usage` in `tasks info` and need `tasks ls` to preserve KDL type annotations.
+        let mut targeted_spec: Option<Value> = None;
+        let mut matched: Option<MiseListedTask> = cached
+            .as_deref()
+            .and_then(|tasks| tasks.iter().find(|t| matches_script(t)).cloned());
+
+        if matched.is_none() && cached.is_none() {
+            let mut candidates: Vec<String> = Vec::new();
+            if let Ok(env_name) = std::env::var("MISE_TASK_NAME")
+                && !env_name.trim().is_empty()
+            {
+                candidates.push(env_name);
             }
-        });
+            if let Some(inferred) = infer_file_task_name(&script_abs)
+                && !candidates.contains(&inferred)
+            {
+                candidates.push(inferred);
+            }
+            for candidate in candidates {
+                match query_mise_task_info(probe_dir, &candidate) {
+                    MiseTaskInfoQuery::Ok(task) => {
+                        if matches_script(&task) {
+                            if task.usage.as_deref().is_some_and(|u| !u.trim().is_empty()) {
+                                matched = Some(*task);
+                            } else {
+                                targeted_spec = task.usage_spec;
+                            }
+                            break;
+                        }
+                    }
+                    MiseTaskInfoQuery::NotFound => {}
+                    MiseTaskInfoQuery::Unavailable => {
+                        return Err(Diagnostic::new(
+                            &script,
+                            format!(
+                                "`#MISE extends=\"{tpl}\"` requires native `mise` on PATH or explicit `templates` context"
+                            ),
+                        )
+                        .at_line(line));
+                    }
+                    MiseTaskInfoQuery::Failed(detail) => {
+                        return Err(Diagnostic::new(
+                            &script,
+                            format!(
+                                "`#MISE extends=\"{tpl}\"` failed native Mise resolution: {detail}"
+                            ),
+                        )
+                        .at_line(line));
+                    }
+                }
+            }
+        }
+
+        if matched.is_none() {
+            let tasks = ensure_task_listing(
+                probe_dir,
+                cached,
+                || {
+                    Diagnostic::new(
+                        &script,
+                        format!(
+                            "`#MISE extends=\"{tpl}\"` requires native `mise` on PATH or explicit `templates` context"
+                        ),
+                    )
+                    .at_line(line)
+                },
+                |detail| {
+                    Diagnostic::new(
+                        &script,
+                        format!(
+                            "`#MISE extends=\"{tpl}\"` failed native Mise resolution: {detail}"
+                        ),
+                    )
+                    .at_line(line)
+                },
+            )?;
+            matched = tasks.iter().find(|task| matches_script(task)).cloned();
+        }
+
         let Some(task) = matched else {
             return Err(Diagnostic::new(
                 &script,
@@ -374,17 +637,45 @@ fn resolve_live_templates(
             .at_line(line));
         };
         let raw_usage = task.usage.as_deref().unwrap_or("");
-        let usage = require_resolved_template_usage(raw_usage, &script, &tpl, line)?;
-        // Leave `source_dir: None` so `header.rs` resolves any relative `include` against the
-        // script's own directory (`spec_dir`), matching native Mise even when `task.dir` differs
-        // from `config_root`.
-        templates.insert(
-            tpl,
+        let supplied = if !raw_usage.contains("{{") && !raw_usage.contains("{%") {
+            // Leave `source_dir: None` so `header.rs` resolves any relative `include` against the
+            // script's own directory (`spec_dir`), matching native Mise even when `task.dir` differs
+            // from `config_root`.
+            SuppliedTemplate {
+                usage: raw_usage.to_string(),
+                source_dir: None,
+            }
+        } else if !has_include_directive(raw_usage) && !has_kdl_type_annotation(raw_usage) {
+            // Plain Tera (without `include` or KDL type annotations) can safely hydrate from
+            // `mise tasks info --json`'s resolved `usage_spec`.
+            let usage_spec = match task.usage_spec.or(targeted_spec) {
+                Some(spec) => Some(spec),
+                None => match query_mise_task_info(probe_dir, &task.name) {
+                    MiseTaskInfoQuery::Ok(info) => info.usage_spec,
+                    _ => None,
+                },
+            };
+            let own_source = std::fs::read_to_string(&script).unwrap_or_default();
+            match usage_spec.as_ref().and_then(|spec| {
+                template_from_usage_spec_json(&script, &own_source, spec, &task.name, None).ok()
+            }) {
+                Some(hydrated) => hydrated,
+                None => {
+                    let usage = require_resolved_template_usage(raw_usage, &script, &tpl, line)?;
+                    SuppliedTemplate {
+                        usage,
+                        source_dir: None,
+                    }
+                }
+            }
+        } else {
+            let usage = require_resolved_template_usage(raw_usage, &script, &tpl, line)?;
             SuppliedTemplate {
                 usage,
                 source_dir: None,
-            },
-        );
+            }
+        };
+        templates.insert(tpl, supplied);
     }
     Ok(templates)
 }
@@ -408,35 +699,65 @@ fn resolve_live_task_types(
     } else {
         root.parent().unwrap_or(Path::new("."))
     };
-    if cached.is_none() {
-        match query_mise_tasks(probe_dir) {
-            MiseTasksQuery::Ok(tasks) => *cached = Some(tasks),
-            MiseTasksQuery::Unavailable => {
-                let (task_name, file, line) = &refs[0];
-                return Err(Diagnostic::new(
-                    file,
-                    format!(
-                        "task type `{task_name}` requires native `mise` on PATH or explicit `task_types` context"
-                    ),
-                )
-                .at_line(*line));
-            }
-            MiseTasksQuery::Failed(detail) => {
-                let (task_name, file, line) = &refs[0];
-                return Err(Diagnostic::new(
-                    file,
-                    format!("task type `{task_name}` failed native Mise resolution: {detail}"),
-                )
-                .at_line(*line));
-            }
-        }
-    }
-    let tasks = cached.as_deref().unwrap_or(&[]);
     let mut task_types = BTreeMap::new();
     for (task_name, file, line) in refs {
-        let matched = tasks
-            .iter()
-            .find(|t| t.name == task_name || t.aliases.iter().any(|a| a == &task_name));
+        if task_types.contains_key(&task_name) {
+            continue;
+        }
+        let mut matched: Option<MiseListedTask> = cached.as_deref().and_then(|tasks| {
+            tasks
+                .iter()
+                .find(|t| t.name == task_name || t.aliases.iter().any(|a| a == &task_name))
+                .cloned()
+        });
+        if matched.is_none() && cached.is_none() {
+            match query_mise_task_info(probe_dir, &task_name) {
+                MiseTaskInfoQuery::Ok(task) => matched = Some(*task),
+                MiseTaskInfoQuery::NotFound => {}
+                MiseTaskInfoQuery::Unavailable => {
+                    return Err(Diagnostic::new(
+                        &file,
+                        format!(
+                            "task type `{task_name}` requires native `mise` on PATH or explicit `task_types` context"
+                        ),
+                    )
+                    .at_line(line));
+                }
+                MiseTaskInfoQuery::Failed(detail) => {
+                    return Err(Diagnostic::new(
+                        &file,
+                        format!("task type `{task_name}` failed native Mise resolution: {detail}"),
+                    )
+                    .at_line(line));
+                }
+            }
+        }
+        if matched.is_none() {
+            let tasks = ensure_task_listing(
+                probe_dir,
+                cached,
+                || {
+                    Diagnostic::new(
+                        &file,
+                        format!(
+                            "task type `{task_name}` requires native `mise` on PATH or explicit `task_types` context"
+                        ),
+                    )
+                    .at_line(line)
+                },
+                |detail| {
+                    Diagnostic::new(
+                        &file,
+                        format!("task type `{task_name}` failed native Mise resolution: {detail}"),
+                    )
+                    .at_line(line)
+                },
+            )?;
+            matched = tasks
+                .iter()
+                .find(|t| t.name == task_name || t.aliases.iter().any(|a| a == &task_name))
+                .cloned();
+        }
         let Some(task) = matched else {
             return Err(Diagnostic::new(
                 &file,
@@ -444,7 +765,7 @@ fn resolve_live_task_types(
             )
             .at_line(line));
         };
-        let Some(ref task_file) = task.file else {
+        if task.file.is_none() {
             return Err(Diagnostic::new(
                 &file,
                 format!(
@@ -452,30 +773,38 @@ fn resolve_live_task_types(
                 ),
             )
             .at_line(line));
-        };
-        let module = if task_file.is_absolute() {
-            task_file.clone()
-        } else if let Some(base) = task
-            .source
-            .as_deref()
-            .and_then(crate::task::config_root)
-            .or(task.dir.as_deref())
-        {
-            resolve_against(task_file, base)
-        } else {
-            return Err(Diagnostic::new(&file,format!("task type `{task_name}` returned relative file without config_root; supply explicit task_types context")).at_line(line));
+        }
+        let Some(module) = resolve_task_file(&task, None) else {
+            return Err(Diagnostic::new(
+                &file,
+                format!(
+                    "task type `{task_name}` returned relative file without config_root; supply explicit task_types context"
+                ),
+            )
+            .at_line(line));
         };
         let return_type = task
             .usage
             .as_deref()
             .filter(|u| !u.contains("{{") && !u.contains("{%"))
             .and_then(kdl_output_type);
+        let kind_arg = std::fs::read_to_string(&module)
+            .ok()
+            .and_then(|src| nusage_nu::task_exports(&module, &src).ok())
+            .filter(|exports| exports.shared)
+            .map(|_| {
+                task.args
+                    .iter()
+                    .find(|a| !a.starts_with('-') && !a.contains("{{") && !a.contains("{%"))
+                    .cloned()
+                    .unwrap_or_else(|| task.name.clone())
+            });
         task_types.insert(
             task_name,
             SuppliedTaskType {
                 module,
                 return_type,
-                kind_arg: None,
+                kind_arg,
             },
         );
     }
