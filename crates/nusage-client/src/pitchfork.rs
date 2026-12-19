@@ -11,17 +11,22 @@
 
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use tokio::process::Command as AsyncCommand;
+use uuid::Uuid;
 
 use crate::Error;
 use crate::bridge::BridgeEndpoint;
 use crate::jsonrpc::{Framing, Target as RpcTarget};
 use crate::mcp::McpTarget;
 use crate::ws::WsKey;
+
+const DEFAULT_BRIDGE_START_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Supervision mode controlled by `NUSAGE_SUPERVISOR`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,6 +160,22 @@ impl BridgeSpec {
         Some(std::fs::canonicalize(&raw).unwrap_or(raw))
     }
 
+    fn headers(&self) -> Option<&BTreeMap<String, String>> {
+        let headers = match self {
+            BridgeSpec::Mcp { target, .. } => match target {
+                McpTarget::Stdio { .. } => return None,
+                McpTarget::Http { headers, .. } | McpTarget::WebMcp { headers, .. } => headers,
+            },
+            BridgeSpec::WebMcp { headers, .. } => headers,
+            BridgeSpec::Rpc { target, .. } => match target {
+                RpcTarget::Stdio { .. } => return None,
+                RpcTarget::Ws { headers, .. } | RpcTarget::Http { headers, .. } => headers,
+            },
+            BridgeSpec::Ws { key } => &key.headers,
+        };
+        (!headers.is_empty()).then_some(headers)
+    }
+
     fn canonical_key(&self) -> String {
         let cwd = self
             .effective_stdio_cwd()
@@ -212,6 +233,7 @@ pub struct PitchforkSupervisor {
     namespace: String,
     idle: String,
     nus_bin: PathBuf,
+    start_timeout: Duration,
 }
 
 impl PitchforkSupervisor {
@@ -231,11 +253,13 @@ impl PitchforkSupervisor {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "10m".to_string());
         let nus_bin = resolve_nus_bin();
+        let start_timeout = default_bridge_start_timeout();
         Self {
             state_dir,
             namespace,
             idle,
             nus_bin,
+            start_timeout,
         }
     }
 
@@ -251,7 +275,18 @@ impl PitchforkSupervisor {
             namespace: namespace.into(),
             idle: idle.into(),
             nus_bin,
+            start_timeout: default_bridge_start_timeout(),
         }
+    }
+
+    /// Override the cold-start readiness timeout (defaults to `NUSAGE_BRIDGE_START_TIMEOUT` or 10s).
+    pub fn with_start_timeout(mut self, timeout: Duration) -> Self {
+        self.start_timeout = timeout;
+        self
+    }
+
+    pub fn start_timeout(&self) -> Duration {
+        self.start_timeout
     }
 
     pub fn namespace(&self) -> &str {
@@ -270,6 +305,10 @@ impl PitchforkSupervisor {
         self.state_dir.join("locks")
     }
 
+    fn headers_dir(&self) -> PathBuf {
+        self.state_dir.join("headers")
+    }
+
     fn endpoint_file(&self, daemon_name: &str) -> PathBuf {
         self.endpoints_dir().join(format!("{daemon_name}.json"))
     }
@@ -285,6 +324,17 @@ impl PitchforkSupervisor {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    /// Non-blocking async check for whether `pitchfork` is installed and its supervisor is running.
+    pub async fn is_available_async(&self) -> bool {
+        AsyncCommand::new("pitchfork")
+            .args(["supervisor", "status"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await
             .is_ok_and(|s| s.success())
     }
 
@@ -333,23 +383,38 @@ impl PitchforkSupervisor {
         }
 
         let _ = std::fs::remove_file(&ep_file);
-        self.sweep_stopped();
+        self.sweep_stopped().await;
 
         let qualified = format!("{}/{name}", self.namespace);
-        let bridge_argv = self.bridge_argv(spec, &ep_file);
+        let (bridge_argv, headers_file) = self.prepare_bridge_argv(spec, &name, &ep_file)?;
 
-        let mut cmd = Command::new("pitchfork");
+        let mut cmd = AsyncCommand::new("pitchfork");
         if let Some(cwd) = spec.effective_stdio_cwd() {
             cmd.current_dir(cwd);
         }
-        let output = cmd
+        let output = match cmd
             .args([
                 "run", &qualified, "--force", "--retry", "0", "--delay", "0", "--quiet", "--",
             ])
             .args(&bridge_argv)
             .output()
-            .map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("pitchfork run: {e}"))))?;
+            .await
+        {
+            Ok(out) => out,
+            Err(e) => {
+                if let Some(path) = headers_file {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(Error::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("pitchfork run: {e}"),
+                )));
+            }
+        };
         if !output.status.success() {
+            if let Some(path) = headers_file {
+                let _ = std::fs::remove_file(path);
+            }
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);
             return Err(Error::Io(std::io::Error::other(format!(
@@ -358,7 +423,7 @@ impl PitchforkSupervisor {
         }
 
         // Cross-platform readiness poll directly in Rust (avoids POSIX `test -s` shell command).
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + self.start_timeout;
         while Instant::now() < deadline {
             if let Some(ep) = read_endpoint(&ep_file)
                 && probe_health(&ep.url, ep.token.as_deref()).await
@@ -366,6 +431,9 @@ impl PitchforkSupervisor {
                 return Ok(ep);
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        if let Some(path) = headers_file {
+            let _ = std::fs::remove_file(path);
         }
         Err(Error::Io(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
@@ -375,8 +443,8 @@ impl PitchforkSupervisor {
 
     /// List running Pitchfork-supervised bridge sessions, sweeping any exited ghosts first.
     pub async fn sessions(&self, kind: Option<&str>) -> Result<Vec<SupervisedSession>, Error> {
-        self.sweep_stopped();
-        let entries = self.pitchfork_list()?;
+        self.sweep_stopped().await;
+        let entries = self.pitchfork_list().await?;
         let mut out = Vec::new();
         for entry in entries {
             if entry.namespace != self.namespace {
@@ -417,7 +485,7 @@ impl PitchforkSupervisor {
 
     /// Stop and clean Pitchfork-supervised bridge daemons matching `kind` and optional `filter`.
     pub async fn close(&self, kind: Option<&str>, filter: Option<&str>) -> Result<usize, Error> {
-        let entries = self.pitchfork_list()?;
+        let entries = self.pitchfork_list().await?;
         let mut closed = 0;
         for entry in entries {
             if entry.namespace != self.namespace {
@@ -440,43 +508,49 @@ impl PitchforkSupervisor {
                 }
             }
 
-            let _ = Command::new("pitchfork")
+            let _ = AsyncCommand::new("pitchfork")
                 .args(["stop", &entry.id])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .status();
-            let _ = Command::new("pitchfork")
+                .status()
+                .await;
+            let _ = AsyncCommand::new("pitchfork")
                 .args(["clean", "--daemon", &entry.id])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .status();
+                .status()
+                .await;
             let _ = std::fs::remove_file(&ep_file);
+            self.cleanup_headers_files(&entry.name);
             closed += 1;
         }
         Ok(closed)
     }
 
     /// Clean stopped/errored one-off ghosts left in our namespace after idle expiry.
-    fn sweep_stopped(&self) {
-        let Ok(entries) = self.pitchfork_list() else {
+    async fn sweep_stopped(&self) {
+        let Ok(entries) = self.pitchfork_list().await else {
             return;
         };
         for entry in entries {
             if entry.namespace == self.namespace && entry.status != "running" {
-                let _ = Command::new("pitchfork")
+                let _ = AsyncCommand::new("pitchfork")
                     .args(["clean", "--daemon", &entry.id])
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
-                    .status();
+                    .status()
+                    .await;
                 let _ = std::fs::remove_file(self.endpoint_file(&entry.name));
+                self.cleanup_headers_files(&entry.name);
             }
         }
     }
 
-    fn pitchfork_list(&self) -> Result<Vec<PitchforkListEntry>, Error> {
-        let out = Command::new("pitchfork")
+    async fn pitchfork_list(&self) -> Result<Vec<PitchforkListEntry>, Error> {
+        let out = AsyncCommand::new("pitchfork")
             .args(["list", "--json"])
             .output()
+            .await
             .map_err(|e| {
                 Error::Io(std::io::Error::new(
                     e.kind(),
@@ -492,7 +566,67 @@ impl PitchforkSupervisor {
         serde_json::from_slice(&out.stdout).map_err(Error::Json)
     }
 
-    fn bridge_argv(&self, spec: &BridgeSpec, ep_file: &Path) -> Vec<String> {
+    fn write_headers_file(
+        &self,
+        daemon_name: &str,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<PathBuf, Error> {
+        let dir = self.headers_dir();
+        std::fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let path = dir.join(format!("{daemon_name}-{}.json", Uuid::new_v4().simple()));
+        let bytes = serde_json::to_vec(headers)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&path)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        Ok(path)
+    }
+
+    fn cleanup_headers_files(&self, daemon_name: &str) {
+        let prefix = format!("{daemon_name}-");
+        let Ok(entries) = std::fs::read_dir(self.headers_dir()) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with(&prefix) && name_str.ends_with(".json") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    fn prepare_bridge_argv(
+        &self,
+        spec: &BridgeSpec,
+        daemon_name: &str,
+        ep_file: &Path,
+    ) -> Result<(Vec<String>, Option<PathBuf>), Error> {
+        let headers_file = match spec.headers() {
+            Some(headers) => Some(self.write_headers_file(daemon_name, headers)?),
+            None => None,
+        };
+        let argv = self.bridge_argv(spec, ep_file, headers_file.as_deref());
+        Ok((argv, headers_file))
+    }
+
+    fn bridge_argv(
+        &self,
+        spec: &BridgeSpec,
+        ep_file: &Path,
+        headers_file: Option<&Path>,
+    ) -> Vec<String> {
         let mut argv = vec![
             self.nus_bin.to_string_lossy().into_owned(),
             "bridge".to_string(),
@@ -523,17 +657,16 @@ impl PitchforkSupervisor {
                             argv.push(serde_json::to_string(args).unwrap_or_default());
                         }
                     }
-                    McpTarget::Http { url, headers } => {
+                    McpTarget::Http { url, .. } => {
                         argv.push("--transport".to_string());
                         argv.push("http".to_string());
                         argv.push("--target".to_string());
                         argv.push(url.clone());
-                        push_headers_arg(&mut argv, headers);
                     }
                     McpTarget::WebMcp {
                         cdp_url,
-                        headers,
                         session_id,
+                        ..
                     } => {
                         argv.push("--transport".to_string());
                         argv.push("ws".to_string());
@@ -543,15 +676,14 @@ impl PitchforkSupervisor {
                             argv.push("--session-id".to_string());
                             argv.push(sid.clone());
                         }
-                        push_headers_arg(&mut argv, headers);
                     }
                 }
             }
             BridgeSpec::WebMcp {
                 cdp_url,
-                headers,
                 session_id,
                 name,
+                ..
             } => {
                 if let Some(n) = name {
                     argv.push("--name".to_string());
@@ -565,7 +697,6 @@ impl PitchforkSupervisor {
                     argv.push("--session-id".to_string());
                     argv.push(sid.clone());
                 }
-                push_headers_arg(&mut argv, headers);
             }
             BridgeSpec::Rpc { target, .. } => match target {
                 RpcTarget::Stdio {
@@ -591,9 +722,7 @@ impl PitchforkSupervisor {
                     );
                 }
                 RpcTarget::Ws {
-                    url,
-                    headers,
-                    omit_jsonrpc,
+                    url, omit_jsonrpc, ..
                 } => {
                     argv.push("--transport".to_string());
                     argv.push("ws".to_string());
@@ -602,14 +731,12 @@ impl PitchforkSupervisor {
                     if *omit_jsonrpc || crate::jsonrpc::is_cdp_ws_url(url) {
                         argv.push("--no-jsonrpc".to_string());
                     }
-                    push_headers_arg(&mut argv, headers);
                 }
-                RpcTarget::Http { url, headers } => {
+                RpcTarget::Http { url, .. } => {
                     argv.push("--transport".to_string());
                     argv.push("http".to_string());
                     argv.push("--target".to_string());
                     argv.push(url.clone());
-                    push_headers_arg(&mut argv, headers);
                 }
             },
             BridgeSpec::Ws { key } => {
@@ -617,12 +744,20 @@ impl PitchforkSupervisor {
                 argv.push("ws".to_string());
                 argv.push("--target".to_string());
                 argv.push(key.url.clone());
-                push_headers_arg(&mut argv, &key.headers);
             }
+        }
+
+        if let Some(path) = headers_file {
+            argv.push("--headers-file".to_string());
+            argv.push(path.to_string_lossy().into_owned());
         }
 
         argv
     }
+}
+
+fn default_bridge_start_timeout() -> Duration {
+    crate::parse_duration_env("NUSAGE_BRIDGE_START_TIMEOUT").unwrap_or(DEFAULT_BRIDGE_START_TIMEOUT)
 }
 
 fn acquire_lock(path: &Path) -> Result<std::fs::File, Error> {
@@ -636,13 +771,6 @@ fn acquire_lock(path: &Path) -> Result<std::fs::File, Error> {
     Ok(file)
 }
 
-fn push_headers_arg(argv: &mut Vec<String>, headers: &BTreeMap<String, String>) {
-    if !headers.is_empty() {
-        argv.push("--headers-json".to_string());
-        argv.push(serde_json::to_string(headers).unwrap_or_default());
-    }
-}
-
 fn read_endpoint(path: &Path) -> Option<BridgeEndpoint> {
     let bytes = std::fs::read(path).ok()?;
     serde_json::from_slice(&bytes).ok()
@@ -653,11 +781,9 @@ async fn probe_health(base_url: &str, token: Option<&str>) -> bool {
 }
 
 async fn fetch_health(base_url: &str, token: Option<&str>) -> Option<serde_json::Value> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(800))
-        .build()
-        .ok()?;
-    let mut req = client.get(format!("{}/health", base_url.trim_end_matches('/')));
+    let mut req = crate::shared_http_client()
+        .get(format!("{}/health", base_url.trim_end_matches('/')))
+        .timeout(Duration::from_millis(800));
     if let Some(t) = token
         && !t.is_empty()
     {
@@ -759,11 +885,100 @@ mod tests {
             "5m",
             PathBuf::from("/usr/local/bin/nus"),
         );
-        let argv = sup.bridge_argv(&spec_a, Path::new("/tmp/pf-test/ep.json"));
+        let argv = sup.bridge_argv(&spec_a, Path::new("/tmp/pf-test/ep.json"), None);
         assert_eq!(argv[0], "/usr/local/bin/nus");
         assert_eq!(argv[1], "bridge");
         assert!(argv.contains(&"--idle".to_string()));
         assert!(argv.contains(&"5m".to_string()));
         assert!(argv.contains(&"agy".to_string()));
+        assert!(!argv.contains(&"--headers-file".to_string()));
+        assert!(!argv.contains(&"--headers-json".to_string()));
+    }
+
+    #[test]
+    fn bridge_headers_are_written_to_0600_file_never_passed_on_argv() {
+        let dir = std::env::temp_dir().join(format!(
+            "nusage-pf-headers-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let sup = PitchforkSupervisor::new(
+            dir.clone(),
+            "nusage-pool",
+            "5m",
+            PathBuf::from("/usr/local/bin/nus"),
+        )
+        .with_start_timeout(Duration::from_secs(25));
+        assert_eq!(sup.start_timeout(), Duration::from_secs(25));
+
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "Authorization".to_string(),
+            "Bearer top-secret-token-123".to_string(),
+        );
+        headers.insert("X-Api-Key".to_string(), "super-secret-key".to_string());
+
+        let specs = vec![
+            BridgeSpec::Ws {
+                key: WsKey {
+                    url: "wss://example.com/ws".into(),
+                    headers: headers.clone(),
+                },
+            },
+            BridgeSpec::Rpc {
+                target: RpcTarget::Ws {
+                    url: "wss://example.com/rpc".into(),
+                    headers: headers.clone(),
+                    omit_jsonrpc: false,
+                },
+                cwd: None,
+            },
+            BridgeSpec::WebMcp {
+                cdp_url: "ws://127.0.0.1:9222/devtools/browser/1".into(),
+                headers: headers.clone(),
+                session_id: Some("tab-1".into()),
+                name: Some("browser".into()),
+            },
+            BridgeSpec::Mcp {
+                target: McpTarget::Http {
+                    url: "https://example.com/mcp".into(),
+                    headers: headers.clone(),
+                },
+                name: Some("remote".into()),
+                cwd: None,
+            },
+        ];
+
+        for spec in specs {
+            let name = spec.daemon_name();
+            let (argv, hfile) = sup
+                .prepare_bridge_argv(&spec, &name, &dir.join("ep.json"))
+                .expect("prepare argv");
+            assert!(
+                !argv.iter().any(|a| a == "--headers-json"),
+                "must never pass --headers-json on pitchfork argv: {argv:?}"
+            );
+            assert!(
+                !argv
+                    .iter()
+                    .any(|a| a.contains("top-secret-token-123") || a.contains("super-secret-key")),
+                "credentials leaked onto argv: {argv:?}"
+            );
+            let hpath = hfile.expect("headers file created");
+            assert!(argv.contains(&"--headers-file".to_string()));
+            assert!(argv.contains(&hpath.to_string_lossy().into_owned()));
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&hpath).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "headers file must be 0600");
+            }
+            let parsed: BTreeMap<String, String> =
+                serde_json::from_slice(&std::fs::read(&hpath).unwrap()).unwrap();
+            assert_eq!(parsed, headers);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -10,6 +10,7 @@ mod binding;
 mod calls;
 pub mod cli;
 pub mod cli_clients;
+mod client_common;
 pub mod commands;
 mod common;
 mod conform;

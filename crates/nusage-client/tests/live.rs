@@ -1304,3 +1304,1010 @@ fn rpc_cdp_omits_jsonrpc_and_idless_error_does_not_hang() {
 
     let _ = pool.block_on(pool.rpc.close(None));
 }
+
+#[test]
+fn mcp_call_tool_does_not_retry_protocol_tool_or_auth_errors() {
+    use rmcp::handler::server::ServerHandler;
+    use rmcp::model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
+        Implementation, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
+        Tool,
+    };
+    use rmcp::service::{RequestContext, RoleServer};
+    use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+    use rmcp::transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService,
+    };
+
+    #[derive(Clone)]
+    struct CountingMcpServer {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ServerHandler for CountingMcpServer {
+        fn get_info(&self) -> ServerConfig {
+            let mut caps = ServerCapabilities::default();
+            caps.tools = Some(Default::default());
+            let mut info = ServerConfig::default();
+            info.capabilities = caps;
+            info.server_info = Implementation::new("counting-mcp", "0.1.0");
+            info
+        }
+
+        async fn list_tools(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, ErrorData> {
+            let schema = serde_json::from_value(json!({
+                "type": "object",
+                "properties": { "mode": { "type": "string" } }
+            }))
+            .unwrap();
+            Ok(ListToolsResult::with_all_items(vec![Tool::new(
+                "mutate",
+                "Non-idempotent mutation",
+                Arc::new(schema),
+            )]))
+        }
+
+        async fn call_tool(
+            &self,
+            request: CallToolRequestParams,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<CallToolResponse, ErrorData> {
+            let count = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let mode = request
+                .arguments
+                .as_ref()
+                .and_then(|m| m.get("mode"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("ok");
+            match mode {
+                "invalid_params" => Err(ErrorData::invalid_params("bad param", None)),
+                "tool_error" => Ok(CallToolResponse::from(CallToolResult::error(vec![
+                    ContentBlock::text("domain error"),
+                ]))),
+                _ => Ok(CallToolResponse::from(CallToolResult::success(vec![
+                    ContentBlock::text(json!({ "count": count }).to_string()),
+                ]))),
+            }
+        }
+    }
+
+    let pool = ClientPool::new().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = calls.clone();
+    let addr: SocketAddr = pool.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut cfg = StreamableHttpServerConfig::default();
+        cfg.legacy_session_mode = false;
+        cfg.json_response = true;
+        let svc = StreamableHttpService::new(
+            move || {
+                Ok(CountingMcpServer {
+                    calls: calls_srv.clone(),
+                })
+            },
+            Arc::new(LocalSessionManager::default()),
+            cfg,
+        );
+        let app = axum::Router::new().nest_service("/mcp", svc);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    });
+
+    let target = McpTarget::Http {
+        url: format!("http://{addr}/mcp"),
+        headers: BTreeMap::new(),
+    };
+
+    // 1. MCP protocol error (-32602 InvalidParams) MUST NOT retry.
+    let err = pool
+        .block_on(
+            pool.mcp
+                .call_tool(&target, "mutate", json!({ "mode": "invalid_params" })),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("bad param"), "{err}");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "MCP protocol error must never double-execute tool"
+    );
+
+    // 2. Application-level tool error (`is_error: true`) MUST NOT retry.
+    let err = pool
+        .block_on(
+            pool.mcp
+                .call_tool(&target, "mutate", json!({ "mode": "tool_error" })),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("domain error"), "{err}");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "tool is_error must never double-execute tool"
+    );
+
+    // 3. Subsequent normal call still reuses the healthy session cleanly.
+    let ok = pool
+        .block_on(
+            pool.mcp
+                .call_tool(&target, "mutate", json!({ "mode": "ok" })),
+        )
+        .unwrap();
+    assert_eq!(ok, json!({ "count": 3 }));
+
+    // 4. HTTP 401 auth error on `tools/call` after session init MUST NOT retry.
+    let auth_tool_calls = Arc::new(AtomicUsize::new(0));
+    let auth_tool_calls_mw = auth_tool_calls.clone();
+    let calls_auth = Arc::new(AtomicUsize::new(0));
+    let calls_auth_srv = calls_auth.clone();
+    let auth_addr: SocketAddr = pool.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut cfg = StreamableHttpServerConfig::default();
+        cfg.legacy_session_mode = false;
+        cfg.json_response = true;
+        let svc = StreamableHttpService::new(
+            move || {
+                Ok(CountingMcpServer {
+                    calls: calls_auth_srv.clone(),
+                })
+            },
+            Arc::new(LocalSessionManager::default()),
+            cfg,
+        );
+        let reject_tool_calls = move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let counter = auth_tool_calls_mw.clone();
+            async move {
+                let (parts, body) = req.into_parts();
+                let bytes = axum::body::to_bytes(body, 1024 * 1024)
+                    .await
+                    .unwrap_or_default();
+                if bytes
+                    .windows(b"tools/call".len())
+                    .any(|w| w == b"tools/call")
+                {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    return axum::response::IntoResponse::into_response((
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        [(
+                            axum::http::header::WWW_AUTHENTICATE,
+                            "Bearer error=\"invalid_token\"",
+                        )],
+                        "unauthorized",
+                    ));
+                }
+                let rebuilt =
+                    axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+                next.run(rebuilt).await
+            }
+        };
+        let app = axum::Router::new()
+            .nest_service("/mcp", svc)
+            .layer(axum::middleware::from_fn(reject_tool_calls));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    });
+
+    let auth_target = McpTarget::Http {
+        url: format!("http://{auth_addr}/mcp"),
+        headers: BTreeMap::new(),
+    };
+    let auth_err = pool
+        .block_on(
+            pool.mcp
+                .call_tool(&auth_target, "mutate", json!({ "mode": "ok" })),
+        )
+        .unwrap_err();
+    assert!(
+        auth_err.to_string().to_ascii_lowercase().contains("auth")
+            || auth_err.to_string().contains("401"),
+        "expected auth error, got: {auth_err}"
+    );
+    assert_eq!(
+        auth_tool_calls.load(Ordering::SeqCst),
+        1,
+        "401 auth error must never retry tools/call"
+    );
+
+    let _ = pool.block_on(pool.mcp.close(None));
+}
+
+#[test]
+fn ws_pool_is_full_duplex_answers_background_pings_and_evicts_closed_sockets() {
+    let pool = ClientPool::new().unwrap();
+    let (pong_tx, pong_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+    let pong_tx = Arc::new(tokio::sync::Mutex::new(Some(pong_tx)));
+    let connections = Arc::new(AtomicUsize::new(0));
+    let connections_srv = connections.clone();
+
+    let addr: SocketAddr = pool.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let conn_idx = connections_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let pong_tx = pong_tx.clone();
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    if conn_idx == 1 {
+                        // Send a server Ping while client is NOT calling recv().
+                        let _ = ws.send(WsMessage::Ping(b"hb".to_vec().into())).await;
+                    }
+                    while let Some(Ok(msg)) = ws.next().await {
+                        match msg {
+                            WsMessage::Pong(p) => {
+                                if let Some(tx) = pong_tx.lock().await.take() {
+                                    let _ = tx.send(p.to_vec());
+                                }
+                            }
+                            WsMessage::Text(txt) => {
+                                if txt == "close-me" {
+                                    let _ = ws.close(None).await;
+                                    break;
+                                }
+                                let _ = ws
+                                    .send(WsMessage::Text(format!("c{conn_idx}:{txt}").into()))
+                                    .await;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    });
+
+    let key = WsKey {
+        url: format!("ws://{addr}"),
+        headers: BTreeMap::new(),
+    };
+
+    // 1. Connect and verify server Ping is answered in the background even without calling recv().
+    pool.block_on(pool.ws.connect(&key)).unwrap();
+    let pong = pool
+        .block_on(async { tokio::time::timeout(Duration::from_secs(2), pong_rx).await })
+        .expect("background reader must reply to server Ping")
+        .unwrap();
+    assert_eq!(pong, b"hb");
+
+    // 2. Concurrent recv + send_text must NOT deadlock (full-duplex split sink/source).
+    let (recv_res, send_res) = pool.block_on(async {
+        let ws_r = pool.ws.clone();
+        let key_r = key.clone();
+        let recv_task = tokio::spawn(async move { ws_r.recv(&key_r, 1, Some(3000)).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let send_res = pool.ws.send_text(&key, "duplex".into()).await;
+        let recv_res = recv_task.await.unwrap();
+        (recv_res, send_res)
+    });
+    send_res.unwrap();
+    let frames = recv_res.unwrap();
+    assert!(matches!(&frames[..], [WsFrame::Text(t)] if t == "c1:duplex"));
+
+    // 3. Server closes socket -> recv observes Closed and evicts dead entry from WsPool::conns.
+    pool.block_on(pool.ws.send_text(&key, "close-me".into()))
+        .unwrap();
+    let closed_frames = pool.block_on(pool.ws.recv(&key, 1, Some(2000))).unwrap();
+    assert!(matches!(&closed_frames[..], [WsFrame::Closed]));
+    assert!(
+        pool.block_on(pool.ws.sessions()).is_empty(),
+        "closed WebSocket must be evicted from pool"
+    );
+
+    // 4. Subsequent send transparently reconnects on a fresh connection (conn_idx == 2).
+    pool.block_on(pool.ws.send_text(&key, "after-evict".into()))
+        .unwrap();
+    let frames2 = pool.block_on(pool.ws.recv(&key, 1, Some(2000))).unwrap();
+    assert!(matches!(&frames2[..], [WsFrame::Text(t)] if t == "c2:after-evict"));
+
+    let _ = pool.block_on(pool.ws.close(None));
+}
+
+#[test]
+fn ws_bridge_detects_upstream_disconnect_and_exits_cleanly() {
+    let pool = ClientPool::new().unwrap();
+    let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let addr: SocketAddr = pool.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = drop_rx.await;
+            let _ = ws.close(None).await;
+        });
+        addr
+    });
+
+    let running = pool
+        .block_on(start_ws(
+            WsKey {
+                url: format!("ws://{addr}"),
+                headers: BTreeMap::new(),
+            },
+            BridgeConfig {
+                listen: "127.0.0.1:0".into(),
+                idle_timeout: Some(Duration::from_secs(60)),
+                endpoint_file: None,
+                handle_signals: false,
+                require_auth: true,
+                auth_token: None,
+            },
+        ))
+        .unwrap();
+
+    drop_tx.send(()).unwrap();
+    let exited =
+        pool.block_on(async { tokio::time::timeout(Duration::from_secs(5), running.wait()).await });
+    assert!(
+        exited.is_ok(),
+        "WS bridge did not exit promptly after upstream WS closed"
+    );
+    exited.unwrap().unwrap();
+}
+
+#[test]
+fn in_process_stdio_rpc_respects_with_cwd_and_scopes_sessions_by_dir() {
+    use nusage_client::pitchfork::{PitchforkSupervisor, SupervisorMode};
+
+    let base = std::env::temp_dir().join(format!("nusage-cwd-rpc-{}", std::process::id()));
+    let dir_a = base.join("a");
+    let dir_b = base.join("b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    std::fs::write(dir_a.join("marker.txt"), "alpha").unwrap();
+    std::fs::write(dir_b.join("marker.txt"), "beta").unwrap();
+
+    let pool =
+        ClientPool::with_supervisor(PitchforkSupervisor::from_env(), SupervisorMode::InProcess)
+            .unwrap();
+    let script = r#"marker=$(cat marker.txt); awk -v m="$marker" '/"method"/ { id = 0; if (match($0, /"id":[0-9]+/)) { id = substr($0, RSTART + 5, RLENGTH - 5) + 0 } print "{\"jsonrpc\":\"2.0\",\"id\":" id ",\"result\":{\"marker\":\"" m "\"}}"; fflush() }'"#;
+    let target = RpcTarget::Stdio {
+        command: "sh".into(),
+        args: vec!["-c".into(), script.into()],
+        framing: Framing::Ndjson,
+    };
+
+    let pool_a = pool.with_cwd(dir_a);
+    let pool_b = pool.with_cwd(dir_b);
+
+    let res_a = pool_a
+        .block_on(pool_a.rpc_call(&target, "demo/where", json!({})))
+        .unwrap();
+    let res_b = pool_b
+        .block_on(pool_b.rpc_call(&target, "demo/where", json!({})))
+        .unwrap();
+    assert_eq!(res_a, json!({ "marker": "alpha" }));
+    assert_eq!(res_b, json!({ "marker": "beta" }));
+
+    assert_eq!(pool.block_on(pool.rpc_close(None)).unwrap(), 2);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn rpc_request_timeout_fails_promptly_without_hanging() {
+    let pool = ClientPool::new().unwrap();
+    let addr: SocketAddr = pool.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    while let Some(Ok(WsMessage::Text(txt))) = ws.next().await {
+                        let req: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                        if req.get("method").and_then(|v| v.as_str()) == Some("hang") {
+                            // Intentionally never reply.
+                            continue;
+                        }
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": req.get("id"),
+                            "result": { "ok": true }
+                        });
+                        let _ = ws.send(WsMessage::Text(resp.to_string().into())).await;
+                    }
+                });
+            }
+        });
+        addr
+    });
+
+    let target = RpcTarget::Ws {
+        url: format!("ws://{addr}"),
+        headers: BTreeMap::new(),
+        omit_jsonrpc: false,
+    };
+    let fast_rpc = pool
+        .rpc
+        .with_request_timeout(Some(Duration::from_millis(150)));
+    let err = pool
+        .block_on(fast_rpc.call(&target, "hang", json!({})))
+        .unwrap_err();
+    assert!(
+        matches!(err, nusage_client::Error::Io(ref io) if io.kind() == std::io::ErrorKind::TimedOut),
+        "expected TimedOut, got: {err:?}"
+    );
+    // Connection stays healthy and answers a normal call after the timeout.
+    let ok = pool
+        .block_on(fast_rpc.call(&target, "ping", json!({})))
+        .unwrap();
+    assert_eq!(ok, json!({ "ok": true }));
+    let _ = pool.block_on(pool.rpc.close(None));
+}
+
+#[test]
+fn grpc_supports_binary_metadata_status_details_timeout_and_auth_scoped_single_stream_reflection() {
+    use base64::Engine as _;
+    use tonic::server::StreamingService;
+
+    // Proto definitions for testing google.rpc.Status encoding & reflection responses.
+    #[derive(Clone, PartialEq, Message)]
+    struct TestErrorInfo {
+        #[prost(string, tag = "1")]
+        reason: String,
+        #[prost(string, tag = "2")]
+        domain: String,
+    }
+    #[derive(Clone, PartialEq, Message)]
+    struct TestFieldViolation {
+        #[prost(string, tag = "1")]
+        field: String,
+        #[prost(string, tag = "2")]
+        description: String,
+    }
+    #[derive(Clone, PartialEq, Message)]
+    struct TestBadRequest {
+        #[prost(message, repeated, tag = "1")]
+        field_violations: Vec<TestFieldViolation>,
+    }
+    #[derive(Clone, PartialEq, Message)]
+    struct TestGoogleStatus {
+        #[prost(int32, tag = "1")]
+        code: i32,
+        #[prost(string, tag = "2")]
+        message: String,
+        #[prost(message, repeated, tag = "3")]
+        details: Vec<prost_types::Any>,
+    }
+    #[derive(Clone, PartialEq, Message)]
+    struct ReflReq {
+        #[prost(string, tag = "3")]
+        file_by_filename: String,
+        #[prost(string, tag = "4")]
+        file_containing_symbol: String,
+        #[prost(string, tag = "7")]
+        list_services: String,
+    }
+    #[derive(Clone, PartialEq, Message)]
+    struct ReflResp {
+        #[prost(message, optional, tag = "4")]
+        file_descriptor_response: Option<ReflFdr>,
+        #[prost(message, optional, tag = "6")]
+        list_services_response: Option<ReflLsr>,
+    }
+    #[derive(Clone, PartialEq, Message)]
+    struct ReflFdr {
+        #[prost(bytes = "vec", repeated, tag = "1")]
+        file_descriptor_proto: Vec<Vec<u8>>,
+    }
+    #[derive(Clone, PartialEq, Message)]
+    struct ReflLsr {
+        #[prost(message, repeated, tag = "1")]
+        service: Vec<ReflSvc>,
+    }
+    #[derive(Clone, PartialEq, Message)]
+    struct ReflSvc {
+        #[prost(string, tag = "1")]
+        name: String,
+    }
+
+    // Raw bytes codec for the mock reflection server.
+    #[derive(Clone, Default)]
+    struct TestRawCodec;
+    #[derive(Clone, Default)]
+    struct TestRawEnc;
+    #[derive(Clone, Default)]
+    struct TestRawDec;
+    impl tonic::codec::Encoder for TestRawEnc {
+        type Item = Vec<u8>;
+        type Error = Status;
+        fn encode(
+            &mut self,
+            item: Self::Item,
+            dst: &mut tonic::codec::EncodeBuf<'_>,
+        ) -> Result<(), Self::Error> {
+            bytes::BufMut::put_slice(dst, &item);
+            Ok(())
+        }
+    }
+    impl tonic::codec::Decoder for TestRawDec {
+        type Item = Vec<u8>;
+        type Error = Status;
+        fn decode(
+            &mut self,
+            src: &mut tonic::codec::DecodeBuf<'_>,
+        ) -> Result<Option<Self::Item>, Self::Error> {
+            let len = bytes::Buf::remaining(src);
+            Ok(Some(bytes::Buf::copy_to_bytes(src, len).to_vec()))
+        }
+    }
+    impl tonic::codec::Codec for TestRawCodec {
+        type Encode = Vec<u8>;
+        type Decode = Vec<u8>;
+        type Encoder = TestRawEnc;
+        type Decoder = TestRawDec;
+        fn encoder(&mut self) -> Self::Encoder {
+            TestRawEnc
+        }
+        fn decoder(&mut self) -> Self::Decoder {
+            TestRawDec
+        }
+    }
+
+    // Build two descriptors: common.proto (dependency), echo.proto (public), admin.proto (admin-only).
+    let common_file = FileDescriptorProto {
+        name: Some("common.proto".into()),
+        package: Some("demo".into()),
+        syntax: Some("proto3".into()),
+        message_type: vec![DescriptorProto {
+            name: Some("Meta".into()),
+            field: vec![FieldDescriptorProto {
+                name: Some("id".into()),
+                number: Some(1),
+                label: Some(Label::Optional as i32),
+                r#type: Some(Type::String as i32),
+                json_name: Some("id".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let echo_file = FileDescriptorProto {
+        name: Some("echo.proto".into()),
+        package: Some("demo".into()),
+        syntax: Some("proto3".into()),
+        dependency: vec!["common.proto".into()],
+        message_type: vec![
+            DescriptorProto {
+                name: Some("EchoReq".into()),
+                field: vec![FieldDescriptorProto {
+                    name: Some("msg".into()),
+                    number: Some(1),
+                    label: Some(Label::Optional as i32),
+                    r#type: Some(Type::String as i32),
+                    json_name: Some("msg".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            DescriptorProto {
+                name: Some("EchoResp".into()),
+                field: vec![FieldDescriptorProto {
+                    name: Some("reply".into()),
+                    number: Some(1),
+                    label: Some(Label::Optional as i32),
+                    r#type: Some(Type::String as i32),
+                    json_name: Some("reply".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ],
+        service: vec![ServiceDescriptorProto {
+            name: Some("EchoService".into()),
+            method: vec![MethodDescriptorProto {
+                name: Some("Check".into()),
+                input_type: Some(".demo.EchoReq".into()),
+                output_type: Some(".demo.EchoResp".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let admin_file = FileDescriptorProto {
+        name: Some("admin.proto".into()),
+        package: Some("demo".into()),
+        syntax: Some("proto3".into()),
+        dependency: vec!["echo.proto".into()],
+        service: vec![ServiceDescriptorProto {
+            name: Some("AdminService".into()),
+            method: vec![MethodDescriptorProto {
+                name: Some("Check".into()),
+                input_type: Some(".demo.EchoReq".into()),
+                output_type: Some(".demo.EchoResp".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let full_fds = FileDescriptorSet {
+        file: vec![common_file.clone(), echo_file.clone(), admin_file.clone()],
+    };
+    let desc_pool = DescriptorPool::from_file_descriptor_set(full_fds).unwrap();
+    let req_desc = desc_pool.get_message_by_name("demo.EchoReq").unwrap();
+    let resp_desc = desc_pool.get_message_by_name("demo.EchoResp").unwrap();
+
+    #[derive(Clone)]
+    struct CheckUnarySvc(prost_reflect::MessageDescriptor);
+    impl UnaryService<DynamicMessage> for CheckUnarySvc {
+        type Response = DynamicMessage;
+        type Future = Pin<
+            Box<dyn std::future::Future<Output = Result<Response<Self::Response>, Status>> + Send>,
+        >;
+
+        fn call(&mut self, request: Request<DynamicMessage>) -> Self::Future {
+            let out_desc = self.0.clone();
+            Box::pin(async move {
+                let bin_meta = request
+                    .metadata()
+                    .get_bin("x-trace-bin")
+                    .and_then(|v| v.to_bytes().ok())
+                    .map(|b| b.to_vec());
+                let msg_text = request
+                    .into_inner()
+                    .get_field_by_name("msg")
+                    .map(|v| v.as_str().unwrap_or_default().to_string())
+                    .unwrap_or_default();
+                match msg_text.as_str() {
+                    "slow" => {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        let reply = DynamicMessage::new(out_desc);
+                        Ok(Response::new(reply))
+                    }
+                    "rich-err" => {
+                        let bad_req = TestBadRequest {
+                            field_violations: vec![TestFieldViolation {
+                                field: "msg".into(),
+                                description: "must not be empty".into(),
+                            }],
+                        };
+                        let err_info = TestErrorInfo {
+                            reason: "INVALID_MSG".into(),
+                            domain: "demo.example.com".into(),
+                        };
+                        let gstatus = TestGoogleStatus {
+                            code: tonic::Code::InvalidArgument as i32,
+                            message: "validation failed".into(),
+                            details: vec![
+                                prost_types::Any {
+                                    type_url: "type.googleapis.com/google.rpc.BadRequest".into(),
+                                    value: bad_req.encode_to_vec(),
+                                },
+                                prost_types::Any {
+                                    type_url: "type.googleapis.com/google.rpc.ErrorInfo".into(),
+                                    value: err_info.encode_to_vec(),
+                                },
+                            ],
+                        };
+                        Err(Status::with_details(
+                            tonic::Code::InvalidArgument,
+                            "validation failed",
+                            gstatus.encode_to_vec().into(),
+                        ))
+                    }
+                    _ => {
+                        let mut reply = DynamicMessage::new(out_desc);
+                        let rendered = match bin_meta {
+                            Some(b) => format!("{msg_text}|bin:{}", hex_bytes(&b)),
+                            None => msg_text,
+                        };
+                        reply.set_field_by_name("reply", ReflectValue::String(rendered));
+                        Ok(Response::new(reply))
+                    }
+                }
+            })
+        }
+    }
+
+    fn hex_bytes(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[derive(Clone)]
+    struct MockReflectionSvc {
+        stream_opens: Arc<AtomicUsize>,
+        common_bytes: Vec<u8>,
+        echo_bytes: Vec<u8>,
+        admin_bytes: Vec<u8>,
+    }
+
+    impl StreamingService<Vec<u8>> for MockReflectionSvc {
+        type Response = Vec<u8>;
+        type ResponseStream = Pin<Box<dyn Stream<Item = Result<Vec<u8>, Status>> + Send>>;
+        type Future = Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Response<Self::ResponseStream>, Status>>
+                    + Send,
+            >,
+        >;
+
+        fn call(&mut self, request: Request<tonic::Streaming<Vec<u8>>>) -> Self::Future {
+            self.stream_opens.fetch_add(1, Ordering::SeqCst);
+            let is_admin = request
+                .metadata()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                == Some("Bearer admin");
+            let common_bytes = self.common_bytes.clone();
+            let echo_bytes = self.echo_bytes.clone();
+            let admin_bytes = self.admin_bytes.clone();
+
+            Box::pin(async move {
+                let mut inbound = request.into_inner();
+                let (tx, rx) = tokio::sync::mpsc::channel(16);
+                tokio::spawn(async move {
+                    while let Some(Ok(raw)) = inbound.next().await {
+                        let req = ReflReq::decode(raw.as_slice()).unwrap();
+                        let resp = if !req.file_containing_symbol.is_empty() {
+                            let bytes = if req.file_containing_symbol == "demo.AdminService" {
+                                admin_bytes.clone()
+                            } else {
+                                echo_bytes.clone()
+                            };
+                            ReflResp {
+                                file_descriptor_response: Some(ReflFdr {
+                                    file_descriptor_proto: vec![bytes],
+                                }),
+                                list_services_response: None,
+                            }
+                        } else if !req.file_by_filename.is_empty() {
+                            let bytes = match req.file_by_filename.as_str() {
+                                "common.proto" => common_bytes.clone(),
+                                "echo.proto" => echo_bytes.clone(),
+                                _ => admin_bytes.clone(),
+                            };
+                            ReflResp {
+                                file_descriptor_response: Some(ReflFdr {
+                                    file_descriptor_proto: vec![bytes],
+                                }),
+                                list_services_response: None,
+                            }
+                        } else {
+                            let mut svcs = vec![ReflSvc {
+                                name: "demo.EchoService".into(),
+                            }];
+                            if is_admin {
+                                svcs.push(ReflSvc {
+                                    name: "demo.AdminService".into(),
+                                });
+                            }
+                            ReflResp {
+                                file_descriptor_response: None,
+                                list_services_response: Some(ReflLsr { service: svcs }),
+                            }
+                        };
+                        if tx.send(Ok(resp.encode_to_vec())).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                let stream: Self::ResponseStream =
+                    Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx));
+                Ok(Response::new(stream))
+            })
+        }
+    }
+
+    #[derive(Clone)]
+    struct HardenedGrpcRouter {
+        req_desc: prost_reflect::MessageDescriptor,
+        resp_desc: prost_reflect::MessageDescriptor,
+        refl: MockReflectionSvc,
+    }
+    impl tonic::server::NamedService for HardenedGrpcRouter {
+        const NAME: &'static str = "demo.EchoService";
+    }
+    impl tonic::codegen::Service<http::Request<tonic::body::Body>> for HardenedGrpcRouter {
+        type Response = http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future =
+            Pin<Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+        fn call(&mut self, req: http::Request<tonic::body::Body>) -> Self::Future {
+            let req_desc = self.req_desc.clone();
+            let resp_desc = self.resp_desc.clone();
+            let refl = self.refl.clone();
+            Box::pin(async move {
+                match req.uri().path() {
+                    "/demo.EchoService/Check" => {
+                        let mut grpc = GrpcServer::new(DynamicCodec::new(req_desc));
+                        Ok(grpc.unary(CheckUnarySvc(resp_desc), req).await)
+                    }
+                    "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo" => {
+                        let mut grpc = GrpcServer::new(TestRawCodec);
+                        Ok(grpc.streaming(refl, req).await)
+                    }
+                    _ => Ok(Status::unimplemented("unknown").into_http()),
+                }
+            })
+        }
+    }
+
+    #[derive(Clone)]
+    struct ReflectionRouterAlias(HardenedGrpcRouter);
+    impl tonic::server::NamedService for ReflectionRouterAlias {
+        const NAME: &'static str = "grpc.reflection.v1.ServerReflection";
+    }
+    impl tonic::codegen::Service<http::Request<tonic::body::Body>> for ReflectionRouterAlias {
+        type Response = http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future =
+            Pin<Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+        fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            self.0.poll_ready(cx)
+        }
+        fn call(&mut self, req: http::Request<tonic::body::Body>) -> Self::Future {
+            self.0.call(req)
+        }
+    }
+
+    let pool = ClientPool::new().unwrap();
+    let stream_opens = Arc::new(AtomicUsize::new(0));
+    let router = HardenedGrpcRouter {
+        req_desc,
+        resp_desc,
+        refl: MockReflectionSvc {
+            stream_opens: stream_opens.clone(),
+            common_bytes: common_file.encode_to_vec(),
+            echo_bytes: echo_file.encode_to_vec(),
+            admin_bytes: admin_file.encode_to_vec(),
+        },
+    };
+    let addr: SocketAddr = pool.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let refl_router = ReflectionRouterAlias(router.clone());
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(router)
+                .add_service(refl_router)
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+        addr
+    });
+
+    let endpoint = format!("http://{addr}");
+
+    // 1. Single-stream reflection + auth-scoped cache keys.
+    let mut user_headers = BTreeMap::new();
+    user_headers.insert("Authorization".into(), "Bearer user".into());
+    let user_svcs = pool
+        .block_on(
+            pool.grpc
+                .list_services(Some(&endpoint), None, &user_headers),
+        )
+        .unwrap();
+    assert_eq!(user_svcs, vec!["demo.EchoService".to_string()]);
+    assert_eq!(
+        stream_opens.load(Ordering::SeqCst),
+        1,
+        "reflection must complete list_services + symbols + deps on one shared stream"
+    );
+
+    // Cache hit for same endpoint + headers opens 0 new streams.
+    let user_svcs_2 = pool
+        .block_on(
+            pool.grpc
+                .list_services(Some(&endpoint), None, &user_headers),
+        )
+        .unwrap();
+    assert_eq!(user_svcs_2, user_svcs);
+    assert_eq!(stream_opens.load(Ordering::SeqCst), 1);
+
+    // Different auth header gets its own reflected pool (not poisoned by `user`).
+    let mut admin_headers = BTreeMap::new();
+    admin_headers.insert("Authorization".into(), "Bearer admin".into());
+    let admin_svcs = pool
+        .block_on(
+            pool.grpc
+                .list_services(Some(&endpoint), None, &admin_headers),
+        )
+        .unwrap();
+    assert_eq!(
+        admin_svcs,
+        vec![
+            "demo.AdminService".to_string(),
+            "demo.EchoService".to_string()
+        ]
+    );
+    assert_eq!(stream_opens.load(Ordering::SeqCst), 2);
+
+    // 2. `-bin` binary metadata header (including unpadded base64) is decoded and forwarded.
+    let mut bin_headers = user_headers.clone();
+    bin_headers.insert(
+        "X-Trace-Bin".into(),
+        base64::engine::general_purpose::STANDARD_NO_PAD.encode([0xde, 0xad, 0xbe, 0xef]),
+    );
+    let out = pool
+        .block_on(pool.grpc.call(
+            &endpoint,
+            None,
+            "demo.EchoService",
+            "Check",
+            json!({ "msg": "ok" }),
+            &bin_headers,
+        ))
+        .unwrap();
+    assert!(matches!(out, GrpcOutput::Unary(v) if v == json!({ "reply": "ok|bin:deadbeef" })));
+
+    // 3. `google.rpc.Status` (`grpc-status-details-bin`) is decoded into structured `details`.
+    let err = pool
+        .block_on(pool.grpc.call(
+            &endpoint,
+            None,
+            "demo.EchoService",
+            "Check",
+            json!({ "msg": "rich-err" }),
+            &user_headers,
+        ))
+        .unwrap_err();
+    match err {
+        nusage_client::Error::GrpcStatus {
+            status,
+            message,
+            details,
+        } => {
+            assert_eq!(status, "INVALID_ARGUMENT");
+            assert_eq!(message, "validation failed");
+            assert_eq!(details.len(), 2, "details: {details:?}");
+            assert_eq!(details[0]["fieldViolations"][0]["field"], json!("msg"));
+            assert_eq!(details[1]["reason"], json!("INVALID_MSG"));
+            assert_eq!(details[1]["domain"], json!("demo.example.com"));
+        }
+        other => panic!("expected GrpcStatus with decoded details, got: {other:?}"),
+    }
+
+    // 4. Configurable gRPC request timeout bounds stalled RPCs cleanly.
+    let fast_grpc = pool
+        .grpc
+        .with_request_timeout(Some(Duration::from_millis(200)));
+    let timeout_err = pool
+        .block_on(fast_grpc.call(
+            &endpoint,
+            None,
+            "demo.EchoService",
+            "Check",
+            json!({ "msg": "slow" }),
+            &user_headers,
+        ))
+        .unwrap_err();
+    assert!(
+        matches!(
+            timeout_err,
+            nusage_client::Error::GrpcStatus { ref status, .. } if status == "DEADLINE_EXCEEDED"
+        ) || timeout_err
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("timeout")
+            || timeout_err
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("deadline")
+            || timeout_err
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("cancelled"),
+        "expected timeout/deadline error, got: {timeout_err:?}"
+    );
+}
