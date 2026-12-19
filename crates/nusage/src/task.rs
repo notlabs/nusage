@@ -112,10 +112,31 @@ pub(crate) fn query_with_usage(
     dir: &Path,
     context: &[&str],
 ) -> Result<(MiseTaskContext, Option<String>), Diagnostic> {
+    query_with_usage_in(target, dir, context, None)
+}
+
+pub(crate) fn query_with_usage_in(
+    target: &Path,
+    dir: &Path,
+    context: &[&str],
+    env: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<(MiseTaskContext, Option<String>), Diagnostic> {
     let name = task_name(target)?;
-    let output = std::process::Command::new("mise")
-        .args(context).args(["tasks","info","--json","--",name]).current_dir(dir).output()
-        .map_err(|e| Diagnostic::new(target,format!("cannot resolve Mise task `{name}`: `mise` is not available on PATH or could not start ({e})")))?;
+    let mut cmd = std::process::Command::new("mise");
+    cmd.args(context)
+        .args(["tasks", "info", "--json", "--", name])
+        .current_dir(dir);
+    if let Some(vars) = env {
+        cmd.env_clear().envs(vars);
+    }
+    let output = cmd.output().map_err(|e| {
+        Diagnostic::new(
+            target,
+            format!(
+                "cannot resolve Mise task `{name}`: `mise` is not available on PATH or could not start ({e})"
+            ),
+        )
+    })?;
     if !output.status.success() {
         return Err(Diagnostic::new(
             target,

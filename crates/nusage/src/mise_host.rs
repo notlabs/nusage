@@ -76,10 +76,17 @@ pub(crate) fn project(mut fields: Map<String, Value>) -> Result<Map<String, Valu
 /// The project export can exist outside a task.
 /// The task template supplies the effective variables, including an empty list when there are none.
 pub(crate) fn task_binding() -> Result<Option<Map<String, Value>>, String> {
-    let Some(vars) = std::env::var_os("NUS_MISE_VARS") else {
+    task_binding_from(|name| std::env::var(name).ok())
+}
+
+/// [`task_binding`], reading environment variables from `get` (for plugin callers whose environment differs from the plugin process's).
+pub(crate) fn task_binding_from(
+    mut get: impl FnMut(&str) -> Option<String>,
+) -> Result<Option<Map<String, Value>>, String> {
+    let Some(vars) = get("NUS_MISE_VARS") else {
         return Ok(None);
     };
-    let raw = std::env::var("NUS_MISE").map_err(|_| "NUS_MISE_VARS requires NUS_MISE")?;
+    let raw = get("NUS_MISE").ok_or("NUS_MISE_VARS requires NUS_MISE")?;
     let mut fields: Map<String, Value> =
         serde_json::from_str(&raw).map_err(|_| "NUS_MISE must be a JSON object")?;
     if fields
@@ -91,9 +98,8 @@ pub(crate) fn task_binding() -> Result<Option<Map<String, Value>>, String> {
     // These are specific to template rendering. The interpreter already binds $usage.
     fields.remove("config_source");
     fields.remove("usage");
-    let pairs: Vec<(String, Value)> =
-        serde_json::from_str(vars.to_str().ok_or("invalid NUS_MISE_VARS")?)
-            .map_err(|_| "NUS_MISE_VARS must contain JSON [name, value] pairs")?;
+    let pairs: Vec<(String, Value)> = serde_json::from_str(&vars)
+        .map_err(|_| "NUS_MISE_VARS must contain JSON [name, value] pairs")?;
     let mut vars = Map::new();
     for (key, value) in pairs {
         if vars.insert(key, value).is_some() {
@@ -103,7 +109,7 @@ pub(crate) fn task_binding() -> Result<Option<Map<String, Value>>, String> {
     fields.insert("vars".into(), Value::Object(vars));
     let mut env = Map::new();
     for &name in TASK_ENV {
-        if let Ok(value) = std::env::var(name) {
+        if let Some(value) = get(name) {
             env.insert(name.into(), Value::String(value));
         }
     }
@@ -682,8 +688,19 @@ fn resolve_live_templates(
 
 pub(crate) fn search_provider(name: &str) -> Result<BTreeMap<String, SuppliedTaskType>, String> {
     let dir = std::env::current_dir().map_err(|e| e.to_string())?;
-    resolve_live_task_types(&dir, vec![(name.to_owned(), dir.clone(), 1)], &mut None)
-        .map_err(|why| why.to_string())
+    search_provider_in(name, &dir)
+}
+
+pub(crate) fn search_provider_in(
+    name: &str,
+    dir: &Path,
+) -> Result<BTreeMap<String, SuppliedTaskType>, String> {
+    resolve_live_task_types(
+        dir,
+        vec![(name.to_owned(), dir.to_path_buf(), 1)],
+        &mut None,
+    )
+    .map_err(|why| why.to_string())
 }
 
 fn resolve_live_task_types(

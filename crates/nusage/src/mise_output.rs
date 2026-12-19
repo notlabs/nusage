@@ -203,6 +203,15 @@ impl ResolvedTask {
 /// Negotiate output for a single task.
 /// Pass through runner modes with different output or discovery rules and leave syntax diagnostics to Mise.
 pub(crate) fn select(words: Vec<String>) -> Result<Option<MiseOutputPlan>, String> {
+    select_in(words, Path::new("."), None)
+}
+
+/// [`select`], executing `mise` in `cwd` with optional explicit environment variables (for plugin callers).
+pub(crate) fn select_in(
+    words: Vec<String>,
+    cwd: &Path,
+    env: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<Option<MiseOutputPlan>, String> {
     if words.iter().any(|w| w == ":::") {
         return Ok(None);
     }
@@ -310,9 +319,14 @@ pub(crate) fn select(words: Vec<String>) -> Result<Option<MiseOutputPlan>, Strin
     };
 
     let context_refs: Vec<&str> = context.iter().map(String::as_str).collect();
-    let root = cd_dir.as_deref().unwrap_or(Path::new("."));
+    let root_buf = match &cd_dir {
+        Some(cd) if cd.is_absolute() => cd.clone(),
+        Some(cd) => cwd.join(cd),
+        None => cwd.to_path_buf(),
+    };
+    let root = root_buf.as_path();
     let Ok((task, raw_usage)) =
-        task::query_with_usage(Path::new(&words[index]), Path::new("."), &context_refs)
+        task::query_with_usage_in(Path::new(&words[index]), cwd, &context_refs, env)
     else {
         return Ok(None);
     };
@@ -329,7 +343,9 @@ pub(crate) fn select(words: Vec<String>) -> Result<Option<MiseOutputPlan>, Strin
                 &task,
                 Some((&resolved.spec, &resolved.parsed)),
                 &context_refs,
+                cwd,
                 root,
+                env,
             )? {
                 (dep_out, resolved.typed_errors || dep_err)
             } else if resolved.typed_errors {
@@ -549,7 +565,9 @@ fn resolve_depends_facade(
     initial: &MiseTaskContext,
     initial_parse: Option<(&usage::Spec, &ParseOutput)>,
     context: &[&str],
+    cwd: &Path,
     root: &Path,
+    env: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<Option<(Option<Structured>, bool)>, String> {
     let mut visited = BTreeSet::new();
     visited.insert(initial.name.clone());
@@ -578,7 +596,7 @@ fn resolve_depends_facade(
             return Ok(None);
         }
         let Ok((dep_task, dep_raw_usage)) =
-            task::query_with_usage(Path::new(&dep_name), Path::new("."), context)
+            task::query_with_usage_in(Path::new(&dep_name), cwd, context, env)
         else {
             return Ok(None);
         };
@@ -674,17 +692,7 @@ fn decode_text_as_json(format: &str, text: &str) -> Result<Value, String> {
     }
 }
 
-pub(crate) fn run(decode: bool, words: Vec<String>) -> Result<(), String> {
-    if !decode {
-        let plan = select(words)?;
-        println!(
-            "{}",
-            serde_json::to_string(&plan).map_err(|e| e.to_string())?
-        );
-        return Ok(());
-    }
-    let input = std::io::stdin().lock();
-    let input: Value = serde_json::from_reader(input).map_err(|e| e.to_string())?;
+pub(crate) fn decode_value(input: Value) -> Result<nu_protocol::Value, String> {
     let schema = input["schema"].as_str().ok_or("missing output schema")?;
     let shape = nushell_schema::shape(schema).map_err(|e| e.to_string())?;
     let document = serde_json::from_str(schema).map_err(|e| e.to_string())?;
@@ -699,7 +707,7 @@ pub(crate) fn run(decode: bool, words: Vec<String>) -> Result<(), String> {
         nusage_plugin::value::decode_document(value, &shape)
     };
     let lines = input["lines"] == true;
-    let result = if let Some(value) = input.get("value").cloned() {
+    if let Some(value) = input.get("value").cloned() {
         if lines {
             let Value::Array(items) = value else {
                 return Err("expected array value for line-framed output".into());
@@ -708,9 +716,9 @@ pub(crate) fn run(decode: bool, words: Vec<String>) -> Result<(), String> {
                 .into_iter()
                 .map(validate_and_decode)
                 .collect::<Result<Vec<_>, _>>()?;
-            nu_protocol::Value::list(rows, nu_protocol::Span::unknown())
+            Ok(nu_protocol::Value::list(rows, nu_protocol::Span::unknown()))
         } else {
-            validate_and_decode(value)?
+            validate_and_decode(value)
         }
     } else {
         let format = input
@@ -729,7 +737,7 @@ pub(crate) fn run(decode: bool, words: Vec<String>) -> Result<(), String> {
                     validate_and_decode(value)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            nu_protocol::Value::list(rows, nu_protocol::Span::unknown())
+            Ok(nu_protocol::Value::list(rows, nu_protocol::Span::unknown()))
         } else {
             let value = decode_text_as_json(format, text)?;
             if lines {
@@ -740,12 +748,26 @@ pub(crate) fn run(decode: bool, words: Vec<String>) -> Result<(), String> {
                     .into_iter()
                     .map(validate_and_decode)
                     .collect::<Result<Vec<_>, _>>()?;
-                nu_protocol::Value::list(rows, nu_protocol::Span::unknown())
+                Ok(nu_protocol::Value::list(rows, nu_protocol::Span::unknown()))
             } else {
-                validate_and_decode(value)?
+                validate_and_decode(value)
             }
         }
-    };
+    }
+}
+
+pub(crate) fn run(decode: bool, words: Vec<String>) -> Result<(), String> {
+    if !decode {
+        let plan = select(words)?;
+        println!(
+            "{}",
+            serde_json::to_string(&plan).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    let input = std::io::stdin().lock();
+    let input: Value = serde_json::from_reader(input).map_err(|e| e.to_string())?;
+    let result = decode_value(input)?;
     println!("{}", nusage_nu::nuon(&result));
     Ok(())
 }

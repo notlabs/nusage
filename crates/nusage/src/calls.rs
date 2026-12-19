@@ -52,18 +52,46 @@ pub struct Calls {
     pub findings: Vec<Finding>,
 }
 
+/// Conservative check for whether a script source can invoke `mise run` (directly or via dynamic Nu imports/overlays/runs).
+pub(crate) fn script_may_invoke_mise(source: &str) -> bool {
+    source.contains("mise")
+        || source.contains("source ")
+        || source.contains("source\t")
+        || source.contains("source-env ")
+        || source.contains("source-env\t")
+        || source.contains("use ")
+        || source.contains("use\t")
+        || source.contains("overlay ")
+        || source.contains("overlay\t")
+        || source.contains("run ")
+        || source.contains("run\t")
+}
+
 /// The calls of scripts in `source`, the text of the script at `path`, with each script it calls read from `texts` when that holds it.
 /// A call whose script cannot be read as a nusage script is left the external it is: running it says why, and so does a finding here.
 pub fn scan(path: &Path, source: &str, texts: &Texts, facts: Option<&SpecContext>) -> Calls {
-    let mut calls = Calls::default();
     // Every call of a script names a `.nu` file; most scripts have none to parse for.
     if !source.contains(".nu") {
-        return calls;
+        return Calls::default();
     }
+    let parsed = nusage_nu::script_calls(source, path);
+    let mut host = crate::mise_host::Resolver::default();
+    scan_from_calls(path, &parsed, texts, facts, &mut host)
+}
+
+/// [`scan`], reusing already-parsed [`ScriptCall`]s and a shared [`crate::mise_host::Resolver`].
+pub(crate) fn scan_from_calls(
+    path: &Path,
+    script_calls: &[ScriptCall],
+    texts: &Texts,
+    facts: Option<&SpecContext>,
+    host: &mut crate::mise_host::Resolver,
+) -> Calls {
+    let mut calls = Calls::default();
     let dir = path.parent().unwrap_or(Path::new(""));
     let mut shadows = BTreeMap::new();
-    for call in nusage_nu::script_calls(source, path) {
-        let (name, named, words) = match &call {
+    for call in script_calls {
+        let (name, named, words) = match call {
             ScriptCall::External { head, args } => match named_script(head, args) {
                 Some((name, named)) => (name, named, args),
                 None => continue,
@@ -103,7 +131,7 @@ pub fn scan(path: &Path, source: &str, texts: &Texts, facts: Option<&SpecContext
             .take_while(|word| !word.text.starts_with('-'))
             .map(|word| word.text.clone())
             .collect();
-        match commands_of(&target, &prefix, texts, facts) {
+        match commands_of(&target, &prefix, texts, facts, host) {
             Ok(commands) => {
                 for (words, command) in commands {
                     let name = std::iter::once(name.as_str())
@@ -217,9 +245,11 @@ fn commands_of(
     prefix: &[String],
     texts: &Texts,
     facts: Option<&SpecContext>,
+    host: &mut crate::mise_host::Resolver,
 ) -> Result<Vec<(Vec<String>, Command)>, Diagnostic> {
     let (root, path) = place_in_tree(script)?;
-    let mut route = crate::route::select(&root, &path, prefix, texts, facts, facts.is_none())?;
+    let mut route =
+        crate::route::select_with_host(&root, &path, prefix, texts, facts, facts.is_none(), host)?;
     let tree = route.shadows(texts)?;
     let depth = path.words().len();
     Ok(tree
@@ -322,6 +352,7 @@ impl From<SyntaxError> for Unwritten {
 /// The definitions of the shadows of `calls`, the calls of the script at `script`, as they stand before the script: each with the definitions its own script needs inside its body.
 /// A shadow whose definition cannot be written is taken out of `calls`, the call left the external it is, and what kept it out joins the findings at its call; the definitions follow the shadows that remain, one each, in order.
 /// A required package that cannot be used is an error, including in nested calls.
+#[cfg(test)]
 pub fn definitions(
     script: &Path,
     calls: &mut Calls,
@@ -330,7 +361,32 @@ pub fn definitions(
     modules: &modules::Context,
     facts: Option<&SpecContext>,
 ) -> Result<Vec<Def>, Diagnostic> {
-    let mut writer = Writer::new(paths, texts, Some(modules), facts);
+    let mut host = crate::mise_host::Resolver::default();
+    let mut needs_mise_output = false;
+    definitions_with_host(
+        script,
+        calls,
+        paths,
+        texts,
+        modules,
+        facts,
+        &mut host,
+        &mut needs_mise_output,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn definitions_with_host(
+    script: &Path,
+    calls: &mut Calls,
+    paths: Paths,
+    texts: &Texts,
+    modules: &modules::Context,
+    facts: Option<&SpecContext>,
+    host: &mut crate::mise_host::Resolver,
+    needs_mise_output: &mut bool,
+) -> Result<Vec<Def>, Diagnostic> {
+    let mut writer = Writer::new(paths, texts, Some(modules), facts, host);
     writer.chain.push(script.to_path_buf());
     writer.scope.push(names(&calls.shadows));
     let mut defs = Vec::new();
@@ -348,6 +404,7 @@ pub fn definitions(
             }),
         }
     }
+    *needs_mise_output |= writer.needs_mise_output;
     calls.shadows = kept;
     Ok(defs)
 }
@@ -355,7 +412,8 @@ pub fn definitions(
 /// The body of a definition that runs `command`'s script: the definitions of the scripts it calls, `$usage` from the definition's parameters, and the script `run` with the definition's input.
 pub fn script_body(command: &Command, paths: Paths, texts: &Texts) -> Result<Vec<Stmt>, Unwritten> {
     // Exported modules are independent of the generating project's installed packages.
-    Writer::new(paths, texts, None, None).body(command)
+    let mut host = crate::mise_host::Resolver::default();
+    Writer::new(paths, texts, None, None, &mut host).body(command)
 }
 
 /// What the definitions are written with: the scripts the definition being written sits inside, outermost first, and the names each of them defines around it.
@@ -364,9 +422,11 @@ struct Writer<'a> {
     texts: &'a Texts,
     modules: Option<&'a modules::Context>,
     facts: Option<&'a SpecContext>,
+    host: &'a mut crate::mise_host::Resolver,
     chain: Vec<PathBuf>,
     scope: Vec<Vec<(String, PathBuf)>>,
     captures_mise: bool,
+    needs_mise_output: bool,
 }
 
 impl<'a> Writer<'a> {
@@ -375,15 +435,18 @@ impl<'a> Writer<'a> {
         texts: &'a Texts,
         modules: Option<&'a modules::Context>,
         facts: Option<&'a SpecContext>,
+        host: &'a mut crate::mise_host::Resolver,
     ) -> Self {
         Writer {
             paths,
             texts,
             modules,
             facts,
+            host,
             chain: Vec::new(),
             scope: Vec::new(),
             captures_mise: false,
+            needs_mise_output: false,
         }
     }
 
@@ -403,14 +466,33 @@ impl<'a> Writer<'a> {
     fn body(&mut self, command: &Command) -> Result<Vec<Stmt>, Unwritten> {
         let script = script_of(command)?;
         let source = self.source_of(&script)?;
+        if script_may_invoke_mise(&source) {
+            self.needs_mise_output = true;
+        }
         let mut body = Vec::new();
-        if let Some(context) = self.modules {
+        let wants_modules = self.modules.is_some_and(modules::Context::has_modules);
+        let wants_nu_calls = source.contains(".nu");
+        let parsed_calls = if wants_modules || wants_nu_calls {
+            nusage_nu::script_calls(&source, &script)
+        } else {
+            Vec::new()
+        };
+        if let Some(context) = self.modules
+            && wants_modules
+        {
             let imports = context
-                .implicit(&script, &source)
+                .implicit_from_calls(&parsed_calls)
                 .map_err(|why| Unwritten::Modules(Diagnostic::new(&script, why)))?;
+            if !imports.is_empty() {
+                self.needs_mise_output = true;
+            }
             body.extend(modules::statements(&imports));
         }
-        let nested = scan(&script, &source, self.texts, self.facts);
+        let nested = if wants_nu_calls {
+            scan_from_calls(&script, &parsed_calls, self.texts, self.facts, self.host)
+        } else {
+            Calls::default()
+        };
         if self.facts.is_some()
             && let Some(finding) = nested.findings.first()
         {
@@ -449,7 +531,20 @@ impl<'a> Writer<'a> {
             body.extend(defs?.into_iter().map(|def| Stmt::Def(Box::new(def))));
         }
         body.extend(script_bindings(command)?);
-        let bindings = nusage_nu::script_bindings_at(&script, &source)?;
+        let bindings = if source.contains("main")
+            || source.contains("mise")
+            || source.contains("source")
+            || source.contains("use")
+            || source.contains("run")
+            || source.contains("overlay")
+        {
+            nusage_nu::script_bindings_at(&script, &source)?
+        } else {
+            nusage_nu::ScriptBindings {
+                main_takes_arg: false,
+                captures_mise: false,
+            }
+        };
         self.captures_mise |= bindings.captures_mise;
         // The interpreter supplies this binding before sourcing the definitions.
         // An export supplies it once, before any nested definition captures it.
@@ -458,16 +553,9 @@ impl<'a> Writer<'a> {
                 0,
                 Stmt::Let {
                     name: Ident::new("__nus_mise")?,
-                    value: Expr::Group(Box::new(Expr::Pipeline(vec![
-                        Expr::External {
-                            name: "nus".into(),
-                            args: vec![Expr::Str("mise-context".into())],
-                        },
-                        Expr::Call {
-                            name: CommandName::new("from json")?,
-                            args: vec![Expr::Raw("--strict".into())],
-                        },
-                    ]))),
+                    value: Expr::Raw(
+                        "(if (which \"nus mise-context\" | where type == plugin | is-not-empty) { nus mise-context } else { ^nus mise-context | from json --strict })".into(),
+                    ),
                 },
             );
         }

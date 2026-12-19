@@ -26,9 +26,10 @@ pub use command::{Adapter, Args, Context, Run};
 
 /// The commands a usage spec declares, as the model every target of nusage's is handed.
 /// `name` stands for the spec's file, and names the spec when it names itself in no `name` node; the spec of a CLI built with usage-rs is its `to_kdl()`.
+/// Keeps the public Usage signature (including output-selector flags such as `--json`, `--residual`, `--decode`, and `--module`) because the plugin serves the CLI's own commands rather than a hidden-selector wrapper.
 pub fn commands(name: &str, kdl: &str) -> Result<CommandTree, Diagnostic> {
     let assembled = nusage_spec::assemble_text(name, kdl)?;
-    nusage_model::model(&assembled)
+    nusage_model::task_model(&assembled, &nusage_spec::SpecContext::default())
 }
 
 /// The command at `words` under the root, `[]` for the root itself.
@@ -72,8 +73,13 @@ pub fn signature(tree: &CommandTree, command: &Command) -> Result<Signature, Str
         };
     }
     for param in &command.flags {
-        let Some(long) = param.nushell_long() else {
-            continue;
+        let long = match param.nushell_long() {
+            Some(long) => long,
+            None => match param.short {
+                Some(short) if param.usage_name.is_empty() => short.to_string(),
+                Some(_) => param.usage_name.clone(),
+                None => continue,
+            },
         };
         let doc = param.doc.clone().unwrap_or_default();
         signature = match param.kind {
@@ -94,6 +100,56 @@ pub fn signature(tree: &CommandTree, command: &Command) -> Result<Signature, Str
     Ok(signature)
 }
 
+/// Derive a plugin command's Nushell output type from its declared Usage `output` and `nusage-error` contracts.
+///
+/// - Commands with `nusage-error` variants use their `Result` union type.
+/// - Single-contract outputs use their schema/annotated Nu type when declared, `any` for untyped structured formats (`json`/`jsonl`/`nuon`/etc.), and `string` for plain text.
+/// - Multi-output commands return the simplified union of their declared contracts (`any` if any contract is `any`, else `oneof<...>`).
+pub fn output_type(command: &Command) -> Result<nu_protocol::Type, String> {
+    use nu_protocol::Type;
+    if command.has_errors()
+        && let Some(result_ty) = command.result_type()
+    {
+        return nu_type(result_ty.as_str());
+    }
+    let contracts = command.all_output_contracts()?;
+    if contracts.is_empty() {
+        return match &command.output {
+            Some(ty) => nu_type(ty.as_str()),
+            None if command.structured.is_some() => Ok(Type::Any),
+            None => Ok(Type::String),
+        };
+    }
+    let mut members: Vec<Type> = Vec::new();
+    for contract in &contracts {
+        let ty = if let Some(ty) = &contract.ty {
+            nu_type(ty.as_str())?
+        } else if contract.decoder.is_some() {
+            Type::Any
+        } else {
+            Type::String
+        };
+        if ty == Type::Any {
+            return Ok(Type::Any);
+        }
+        members.push(ty);
+    }
+    Ok(match members.len() {
+        0 => Type::String,
+        1 => members.remove(0),
+        _ => Type::one_of(members),
+    })
+}
+
+/// Derive a plugin command's Nushell pipeline input type from its declared `nusage-input` contract (`nothing` when none is declared).
+pub fn input_type(command: &Command) -> Result<nu_protocol::Type, String> {
+    if command.input.is_some() {
+        nu_type(command.input_type().as_str())
+    } else {
+        Ok(nu_protocol::Type::Nothing)
+    }
+}
+
 /// A type written as Nushell writes it, `table<name: string, size: filesize>`, read as the checker holds a value to it: for the input and output types a command adds to its signature.
 pub fn nu_type(ty: &str) -> Result<nu_protocol::Type, String> {
     nusage_model::nu_type(&nusage_model::NuType(ty.to_string()))
@@ -110,7 +166,7 @@ pub struct Declared {
 }
 
 impl Declared {
-    /// The command at `words` of the spec, with `io` as its input and output types; the output type is the one the spec's `output` declares when `io` names none.
+    /// The command at `words` of the spec, with `io` as its input and output types; the output type is derived from the spec's declared `output` contracts when `io` names none.
     pub fn new(
         tree: &CommandTree,
         words: &[&str],
@@ -118,10 +174,7 @@ impl Declared {
     ) -> Result<Self, String> {
         let command =
             command(tree, words).ok_or_else(|| format!("the spec has no `{}`", words.join(" ")))?;
-        let declared = match &command.output {
-            Some(ty) => nu_type(ty.as_str())?,
-            None => nu_protocol::Type::String,
-        };
+        let declared = output_type(command)?;
         let io = io
             .into_iter()
             .map(|(input, output)| (input, output.unwrap_or_else(|| declared.clone())))
@@ -132,6 +185,15 @@ impl Declared {
             description: command.about.clone().unwrap_or_default(),
             extra_description: command.about_long.clone().unwrap_or_default(),
         })
+    }
+
+    /// The command at `words` of the spec, deriving both input and output types directly from its declared Usage contracts.
+    pub fn from_spec(tree: &CommandTree, words: &[&str]) -> Result<Self, String> {
+        let command =
+            command(tree, words).ok_or_else(|| format!("the spec has no `{}`", words.join(" ")))?;
+        let input = input_type(command)?;
+        let output = output_type(command)?;
+        Self::new(tree, words, vec![(input, Some(output))])
     }
 }
 
@@ -180,5 +242,92 @@ pub mod test {
     /// `source` evaluated to one value.
     pub fn value(test: &mut PluginTest, source: &str) -> Result<Value, ShellError> {
         test.eval(source)?.into_value(Span::test_data())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nu_protocol::Type;
+
+    #[test]
+    fn short_only_flags_are_preserved_in_plugin_signatures() {
+        let kdl = r#"
+name "demo"
+bin "demo"
+cmd "run" help="Run demo" {
+    flag "-v" help="Verbose"
+    flag "-n <count>" help="Count"
+    flag "-d" count=#true help="Debug level"
+    flag "-I <dir>" var=#true help="Include dirs"
+    flag "-o --output <file>" help="Output path"
+}
+"#;
+        let tree = commands("demo", kdl).unwrap();
+        let cmd = command(&tree, &["run"]).unwrap();
+        let sig = signature(&tree, cmd).unwrap();
+
+        let by_short = |c: char| sig.named.iter().find(|f| f.short == Some(c));
+        let v = by_short('v').expect("short-only switch `-v` must not be dropped");
+        assert!(!v.long.is_empty());
+        assert!(v.arg.is_none());
+
+        let n = by_short('n').expect("short-only valued `-n` must not be dropped");
+        assert!(!n.long.is_empty());
+        assert!(n.arg.is_some());
+
+        let d = by_short('d').expect("short-only count `-d` must not be dropped");
+        assert_eq!(d.arg, Some(SyntaxShape::Int));
+
+        let inc = by_short('I').expect("short-only repeated `-I` must not be dropped");
+        assert!(matches!(inc.arg, Some(SyntaxShape::List(_))));
+
+        let out = by_short('o').expect("long+short `-o --output` present");
+        assert_eq!(out.long, "output");
+    }
+
+    #[test]
+    fn output_contracts_and_selector_flags_drive_plugin_signatures() {
+        let kdl = r##"
+name "demo"
+bin "demo"
+
+cmd "report" {
+    flag "--residual" help="Print residual script"
+    output "json" framing="json" media_type="application/json" default=#true {
+        schema #"{"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}}}"#
+    }
+    output "text" framing="text" media_type="text/plain" select="--residual"
+}
+
+cmd "raw-json" {
+    output "json" framing="json" media_type="application/json" default=#true
+}
+
+cmd "plain" {
+    output "text" framing="text" media_type="text/plain" default=#true
+}
+"##;
+        let tree = commands("demo", kdl).unwrap();
+
+        let report = Declared::from_spec(&tree, &["report"]).unwrap();
+        // Public selector flag `--residual` is preserved on the plugin command signature.
+        assert!(
+            report.signature.named.iter().any(|f| f.long == "residual"),
+            "selector flag `--residual` must remain on plugin signature: {:?}",
+            report.signature.named
+        );
+        // Output type is `oneof<record<ok: bool>, string>`.
+        let report_out = &report.signature.input_output_types[0].1;
+        assert!(
+            matches!(report_out, Type::OneOf(_)),
+            "expected OneOf for json+text outputs, got {report_out:?}"
+        );
+
+        let raw = Declared::from_spec(&tree, &["raw-json"]).unwrap();
+        assert_eq!(raw.signature.input_output_types[0].1, Type::Any);
+
+        let plain = Declared::from_spec(&tree, &["plain"]).unwrap();
+        assert_eq!(plain.signature.input_output_types[0].1, Type::String);
     }
 }
