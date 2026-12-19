@@ -1,47 +1,45 @@
 //! An OpenAPI document as a usage spec, with the HTTP mapping beside it.
 //!
-//! usage describes a CLI: commands, their arguments and flags, and what they return.
-//! An API described by OpenAPI is the same shape once each operation is a command: a path parameter is a positional, a query or header parameter a flag, a JSON response an output with its schema. [`transform`] writes that spec, which usage's own tools then complete, document and check.
-//! What usage has no words for, the method, the path template, where each parameter goes on the wire, the request body and how the API is authenticated, goes in a second KDL document beside the spec, the [HTTP mapping](Transformed::http), for whatever runs the commands.
-//! Each output's schema is bundled into a file of its own, every `#/components/schemas/...` it reaches in its `$defs`, read as draft 2020-12 whatever version the document is.
+//! Each operation is a command: path parameters become positionals, query and header parameters become flags, and JSON or binary responses become typed outputs. [`transform`] and [`transform_with_base`] write the canonical spec, the [HTTP mapping](Transformed::http), optional [capability/effect overlay](Transformed::overlay), and optional [error overlay](Transformed::errors_overlay).
 //!
-//! OpenAPI 3.0 and 3.1 are read, from the document as a JSON value, which the `openapi-usage` binary reads from JSON or YAML.
-//! What is not read: cookie parameters, parameters with a `content` rather than a `schema`, per-operation security, and callbacks, links and webhooks.
-//! A boolean query or header parameter is a switch, sent as `true` when given, since a Nushell flag takes no boolean value.
+//! OpenAPI 3.0 and 3.1 are read from a JSON value (or YAML via the `openapi-usage` CLI), supporting RFC 6901 JSON Pointer escapes, sub-pointers, `#/$defs`, chained `$ref`s, OpenAPI 3.1 `PathItem` `$ref`s, relative external file `$ref`s, and `discriminator.mapping`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-/// What to call the spec.
+/// Options controlling the generated spec, HTTP mapping, and overlays.
 #[derive(Debug, Clone, Default)]
 pub struct Options {
     /// The spec's `name`: the document's title as a word when absent.
     pub name: Option<String>,
     /// The spec's `bin`: the name when absent.
     pub bin: Option<String>,
-    /// Extract documented non-2xx HTTP error responses into [`Transformed::errors_overlay`] (`nusage-error` nodes + bundled error schemas) while keeping [`Transformed::spec`] pure canonical Usage KDL.
+    /// Extract non-2xx, `4XX`/`5XX`, and `default` responses into [`Transformed::errors_overlay`].
     pub typed_errors: bool,
 }
 
-/// The spec and what goes beside it.
+/// The spec, HTTP mapping, overlays, and bundled JSON Schemas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transformed {
-    /// The usage spec, as KDL.
+    /// The canonical usage spec, as KDL.
     pub spec: String,
-    /// The HTTP mapping, as KDL: `base`, `auth`, and a `cmd` per command with its method, path template, where each parameter goes and its body.
+    /// The HTTP mapping, as KDL: `base`, `auth`, and per-command wire bindings.
     pub http: String,
-    /// Optional `nusage-error` overlay KDL generated when `options.typed_errors` is enabled and at least one operation documents a non-2xx HTTP response.
+    /// Optional capability/effect overlay (`nusage-require` and `nusage-effect`).
+    pub overlay: Option<String>,
+    /// Optional `nusage-error` overlay KDL generated when `options.typed_errors` is enabled.
     pub errors_overlay: Option<String>,
-    /// Each schema the spec and the mapping name, by the path they name it with, relative to the spec: `schemas/<cmd>.schema.json` for a command's output, `schemas/<cmd>.body.schema.json` for its request body.
+    /// Bundled Draft 2020-12 JSON Schemas keyed by relative path (`schemas/...`).
     pub schemas: BTreeMap<String, Value>,
 }
 
-/// Why a document cannot be transformed.
+/// Why an OpenAPI document cannot be transformed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -51,8 +49,8 @@ pub enum Error {
     /// A version other than 3.0 or 3.1.
     #[error("OpenAPI {0} is not read; 3.0 and 3.1 are")]
     Version(String),
-    /// A `$ref` outside the document's components.
-    #[error("{at}: `$ref` {reference:?} cannot be followed; only `#/components/...` can")]
+    /// A `$ref` that could not be resolved or is a remote URL.
+    #[error("{at}: `$ref` {reference:?} cannot be resolved")]
     Reference {
         /// The operation or component it is in.
         at: String,
@@ -69,8 +67,17 @@ pub enum Error {
     },
 }
 
-/// The document as a spec.
+/// Transform an OpenAPI 3.0 or 3.1 document into a canonical Usage spec and HTTP mapping.
 pub fn transform(document: &Value, options: &Options) -> Result<Transformed, Error> {
+    transform_with_base(document, None, options)
+}
+
+/// Transform an OpenAPI document with a base directory for resolving relative file `$ref`s.
+pub fn transform_with_base(
+    document: &Value,
+    base_dir: Option<&Path>,
+    options: &Options,
+) -> Result<Transformed, Error> {
     let doc: Document =
         serde_json::from_value(document.clone()).map_err(|err| Error::Document(err.to_string()))?;
     let version = doc.openapi.as_str();
@@ -85,8 +92,8 @@ pub fn transform(document: &Value, options: &Options) -> Result<Transformed, Err
     let bin = options.bin.clone().unwrap_or_else(|| name.clone());
 
     let mut spec = vec![
-        Node::new("name").arg(name),
-        Node::new("bin").arg(bin),
+        Node::new("name").arg(&name),
+        Node::new("bin").arg(&bin),
         Node::new("about").arg(line(&doc.info.title)),
     ];
     if let Some(description) = doc
@@ -103,38 +110,54 @@ pub fn transform(document: &Value, options: &Options) -> Result<Transformed, Err
 
     let mut http = Vec::new();
     if let Some(server) = doc.servers.first() {
-        http.push(Node::new("base").arg(&server.url));
+        http.push(Node::new("base").arg(expand_server_url(server)));
     }
-    http.extend(auths(&doc));
+    let auth_specs = extract_auths(&doc);
+    for auth in &auth_specs {
+        let mut node = Node::new("auth").arg(&auth.kind);
+        if let Some(key_name) = &auth.name {
+            node = node.prop("name", key_name);
+        }
+        http.push(node);
+    }
+
+    let mut overlay_nodes = build_auth_requirements(&bin, &auth_specs);
+    let mut resolver = Resolver::new(document.clone(), base_dir.map(Path::to_path_buf));
 
     let mut schemas = BTreeMap::new();
     let mut error_nodes: Vec<Node> = Vec::new();
-    let mut names: Vec<String> = Vec::new();
-    for (path, item) in &doc.paths {
+    let mut used_names: BTreeSet<String> = BTreeSet::new();
+
+    for (path, raw_item) in &doc.paths {
+        let (resolved_item, item_file) = resolver.deref_chain(None, raw_item, path)?;
         let item: PathItem =
-            serde_json::from_value(item.clone()).map_err(|err| Error::Operation {
+            serde_json::from_value(resolved_item).map_err(|err| Error::Operation {
                 at: path.clone(),
                 what: err.to_string(),
             })?;
         for method in METHODS {
-            let Some(operation) = item.operations.get(*method) else {
+            let Some(operation_val) = item.operations.get(*method) else {
                 continue;
             };
             let at = format!("{} {path}", method.to_uppercase());
+            let (resolved_op, op_file) =
+                resolver.deref_chain(item_file.as_deref(), operation_val, &at)?;
             let operation: Operation =
-                serde_json::from_value(operation.clone()).map_err(|err| Error::Operation {
+                serde_json::from_value(resolved_op).map_err(|err| Error::Operation {
                     at: at.clone(),
                     what: err.to_string(),
                 })?;
-            let mut name = command_name(&operation, method, path);
-            if names.contains(&name) {
-                name = format!("{name}-{method}");
-            }
-            names.push(name.clone());
+            let cmd_name = unique_command_name(
+                command_name(&operation, method, path),
+                method,
+                &mut used_names,
+            );
             let command = Command::read(
-                &doc,
+                &mut resolver,
+                item_file.as_deref(),
+                op_file.as_deref(),
                 &at,
-                &name,
+                &cmd_name,
                 method,
                 path,
                 &item,
@@ -143,11 +166,11 @@ pub fn transform(document: &Value, options: &Options) -> Result<Transformed, Err
             )?;
             spec.push(command.spec_node());
             http.push(command.http_node());
+            overlay_nodes.push(command.effect_overlay_node());
             if let Some(err_cmd) = command.errors_overlay_node() {
                 error_nodes.push(err_cmd);
             }
-            for (file, schema) in command.schemas {
-                let mut schema = schema;
+            for (file, mut schema) in command.schemas {
                 if is_30 {
                     nushell_schema::dialect::from_openapi_30(&mut schema);
                 }
@@ -155,9 +178,11 @@ pub fn transform(document: &Value, options: &Options) -> Result<Transformed, Err
             }
         }
     }
+
     Ok(Transformed {
         spec: document_text(&spec),
         http: document_text(&http),
+        overlay: (!overlay_nodes.is_empty()).then(|| document_text(&overlay_nodes)),
         errors_overlay: (!error_nodes.is_empty()).then(|| document_text(&error_nodes)),
         schemas,
     })
@@ -193,18 +218,17 @@ struct Info {
 #[derive(Deserialize)]
 struct Server {
     url: String,
+    #[serde(default)]
+    variables: BTreeMap<String, ServerVariable>,
+}
+
+#[derive(Deserialize)]
+struct ServerVariable {
+    default: String,
 }
 
 #[derive(Deserialize, Default)]
 struct Components {
-    #[serde(default)]
-    schemas: Map<String, Value>,
-    #[serde(default)]
-    parameters: Map<String, Value>,
-    #[serde(default)]
-    responses: Map<String, Value>,
-    #[serde(default, rename = "requestBodies")]
-    request_bodies: Map<String, Value>,
     #[serde(default, rename = "securitySchemes")]
     security_schemes: Map<String, Value>,
 }
@@ -256,7 +280,29 @@ struct Content {
     required: bool,
 }
 
-/// A command of the spec, with its transport.
+struct AuthSpec {
+    kind: String,
+    name: Option<String>,
+}
+
+enum ErrorMatcherKind {
+    Exact(u16),
+    Class(u8),
+    Default,
+}
+
+struct ErrorResponse {
+    matcher: ErrorMatcherKind,
+    tag: String,
+    help: Option<String>,
+    schema: Option<String>,
+}
+
+enum CommandOutput {
+    JsonSchema(String),
+    Binary(String),
+}
+
 struct Command {
     name: String,
     method: String,
@@ -266,25 +312,13 @@ struct Command {
     positionals: Vec<Param>,
     flags: Vec<Param>,
     body: Option<Body>,
-    /// The output schema's file, when the success response, a 2xx or else `default`, is JSON.
-    output: Option<String>,
-    /// Extracted non-2xx HTTP error responses, when `options.typed_errors` is enabled.
+    output: Option<CommandOutput>,
     errors: Vec<ErrorResponse>,
     schemas: Vec<(String, Value)>,
 }
 
-struct ErrorResponse {
-    status: u16,
-    tag: String,
-    help: Option<String>,
-    schema: Option<String>,
-}
-
-/// A parameter as the spec spells it and as the wire names it.
 struct Param {
-    /// On the wire.
     wire: String,
-    /// In the spec: a word.
     spec: String,
     location: String,
     required: bool,
@@ -293,27 +327,24 @@ struct Param {
 }
 
 enum ParamType {
-    /// Text, or anything the spec cannot type.
     Text,
-    /// A Nushell type annotation: `int`, `float`, `bool`.
     Typed(&'static str),
-    /// One of these values.
     Choices(Vec<String>),
-    /// Several values of the type.
     List(Box<ParamType>),
 }
 
 struct Body {
     media: String,
     required: bool,
-    /// The schema's file, when the body is JSON.
     schema: Option<String>,
 }
 
 impl Command {
     #[allow(clippy::too_many_arguments)]
     fn read(
-        doc: &Document,
+        resolver: &mut Resolver,
+        item_file: Option<&Path>,
+        op_file: Option<&Path>,
         at: &str,
         name: &str,
         method: &str,
@@ -322,101 +353,154 @@ impl Command {
         operation: &Operation,
         typed_errors: bool,
     ) -> Result<Command, Error> {
-        // The path item's parameters apply to every operation; an operation's own override
-        // them by name and location.
-        let mut parameters: Vec<Parameter> = Vec::new();
-        for raw in item.parameters.iter().chain(&operation.parameters) {
-            let resolved = resolve(doc, at, raw, "parameters")?;
+        // Path item parameters apply to every operation; operation params override by name+in.
+        let mut parameters: Vec<(Parameter, Option<PathBuf>)> = Vec::new();
+        for (raw, src_file) in item
+            .parameters
+            .iter()
+            .map(|v| (v, item_file))
+            .chain(operation.parameters.iter().map(|v| (v, op_file)))
+        {
+            let (resolved, param_file) = resolver.deref_chain(src_file, raw, at)?;
             let parameter: Parameter =
                 serde_json::from_value(resolved).map_err(|err| Error::Operation {
                     at: at.to_string(),
                     what: format!("a parameter: {err}"),
                 })?;
-            parameters
-                .retain(|seen| seen.name != parameter.name || seen.location != parameter.location);
-            parameters.push(parameter);
+            parameters.retain(|(seen, _)| {
+                seen.name != parameter.name || seen.location != parameter.location
+            });
+            parameters.push((parameter, param_file));
         }
+
         let mut positionals = Vec::new();
         let mut flags = Vec::new();
-        for parameter in parameters {
+        let mut used_flags = BTreeSet::new();
+        let mut used_positionals = BTreeSet::new();
+
+        for (parameter, param_file) in parameters {
+            let base_spec = word(&parameter.name);
+            let spec_name = match parameter.location.as_str() {
+                "path" => unique_param_name(base_spec, "path", &mut used_positionals),
+                "query" | "header" => {
+                    unique_param_name(base_spec, &parameter.location, &mut used_flags)
+                }
+                // Cookies are not a CLI's to set.
+                _ => continue,
+            };
+            let ty = param_type(
+                resolver,
+                param_file.as_deref(),
+                parameter.schema.as_ref(),
+                at,
+                0,
+            )?;
             let param = Param {
                 wire: parameter.name.clone(),
-                spec: word(&parameter.name),
+                spec: spec_name,
                 location: parameter.location.clone(),
                 required: parameter.required || parameter.location == "path",
                 help: parameter.description.as_deref().map(line),
-                ty: param_type(parameter.schema.as_ref()),
+                ty,
             };
-            match parameter.location.as_str() {
-                "path" => positionals.push(param),
-                "query" | "header" => flags.push(param),
-                // Cookies are not a CLI's to set.
-                _ => {}
+            if parameter.location == "path" {
+                positionals.push(param);
+            } else {
+                flags.push(param);
             }
         }
-        // The positionals in the order the path names them.
         positionals.sort_by_key(|param| path.find(&format!("{{{}}}", param.wire)));
 
         let mut schemas = Vec::new();
         let body = match &operation.request_body {
             Some(raw) => {
-                let resolved = resolve(doc, at, raw, "requestBodies")?;
+                let (resolved, body_file) = resolver.deref_chain(op_file, raw, at)?;
                 let content: Content =
                     serde_json::from_value(resolved).map_err(|err| Error::Operation {
                         at: at.to_string(),
                         what: format!("the request body: {err}"),
                     })?;
-                content.content.iter().next().map(|(media, media_type)| {
-                    let schema = is_json(media)
-                        .then(|| media_type.get("schema"))
-                        .flatten()
-                        .map(|schema| {
-                            let file = format!("schemas/{name}.body.schema.json");
-                            schemas.push((file.clone(), bundle(doc, at, schema)));
-                            file
-                        });
-                    Body {
-                        media: media.clone(),
-                        required: content.required,
-                        schema,
-                    }
-                })
+                pick_request_media(&content.content)
+                    .map(|(media, media_type)| -> Result<Body, Error> {
+                        let schema = if is_json(media) {
+                            match media_type.get("schema") {
+                                Some(raw_schema) => {
+                                    let file = format!("schemas/{name}.body.schema.json");
+                                    let bundled =
+                                        resolver.bundle(body_file.as_deref(), at, raw_schema)?;
+                                    schemas.push((file.clone(), bundled));
+                                    Some(file)
+                                }
+                                None => None,
+                            }
+                        } else {
+                            None
+                        };
+                        Ok(Body {
+                            media: media.clone(),
+                            required: content.required,
+                            schema,
+                        })
+                    })
+                    .transpose()?
             }
             None => None,
         };
+
         let mut output = None;
+        let has_explicit_2xx = operation.responses.keys().any(|code| code.starts_with('2'));
         if let Some(response) = success(&operation.responses) {
-            let resolved = resolve(doc, at, response, "responses")?;
+            let (resolved, resp_file) = resolver.deref_chain(op_file, response, at)?;
             let content: Content =
                 serde_json::from_value(resolved).map_err(|err| Error::Operation {
                     at: at.to_string(),
                     what: format!("a response: {err}"),
                 })?;
-            if let Some(schema) = content
-                .content
-                .iter()
-                .find(|(media, _)| is_json(media))
+            if let Some(raw_schema) = pick_json_media(&content.content)
                 .and_then(|(_, media_type)| media_type.get("schema"))
             {
                 let file = format!("schemas/{name}.schema.json");
-                schemas.push((file.clone(), bundle(doc, at, schema)));
-                output = Some(file);
+                let bundled = resolver.bundle(resp_file.as_deref(), at, raw_schema)?;
+                schemas.push((file.clone(), bundled));
+                output = Some(CommandOutput::JsonSchema(file));
+            } else if let Some((media, _)) = content
+                .content
+                .iter()
+                .find(|(media, _)| is_binary_media(media))
+            {
+                output = Some(CommandOutput::Binary(media.clone()));
             }
         }
+
         let mut errors = Vec::new();
         if typed_errors {
-            let mut entries: Vec<(u16, &Value)> = operation
-                .responses
-                .iter()
-                .filter_map(|(k, v)| {
-                    let status: u16 = k.parse().ok()?;
-                    ((100..=599).contains(&status) && !(200..=299).contains(&status))
-                        .then_some((status, v))
-                })
-                .collect();
-            entries.sort_by_key(|(status, _)| *status);
-            for (status, raw_response) in entries {
-                let resolved = resolve(doc, at, raw_response, "responses")?;
+            let mut exact_entries: Vec<(u16, &Value)> = Vec::new();
+            let mut class_entries: Vec<(u8, &Value)> = Vec::new();
+            let mut default_entry: Option<&Value> = None;
+
+            for (k, v) in &operation.responses {
+                if let Ok(status) = k.parse::<u16>() {
+                    if (100..=599).contains(&status) && !(200..=299).contains(&status) {
+                        exact_entries.push((status, v));
+                    }
+                } else if let Some(class) = parse_status_class(k) {
+                    if class != 2 {
+                        class_entries.push((class, v));
+                    }
+                } else if k.eq_ignore_ascii_case("default") && has_explicit_2xx {
+                    default_entry = Some(v);
+                }
+            }
+            exact_entries.sort_by_key(|(status, _)| *status);
+            class_entries.sort_by_key(|(class, _)| *class);
+
+            let mut used_tags = BTreeSet::new();
+            let mut push_err = |matcher: ErrorMatcherKind,
+                                raw_response: &Value,
+                                base_tag: String,
+                                suffix: String|
+             -> Result<(), Error> {
+                let (resolved, err_file) = resolver.deref_chain(op_file, raw_response, at)?;
                 let help = resolved
                     .get("description")
                     .and_then(Value::as_str)
@@ -425,30 +509,55 @@ impl Command {
                 let content: Content =
                     serde_json::from_value(resolved).map_err(|err| Error::Operation {
                         at: at.to_string(),
-                        what: format!("error response {status}: {err}"),
+                        what: format!("error response {suffix}: {err}"),
                     })?;
-                let schema = content
-                    .content
-                    .iter()
-                    .find(|(media, _)| is_json(media))
+                let schema = match pick_json_media(&content.content)
                     .and_then(|(_, media_type)| media_type.get("schema"))
-                    .map(|schema| {
-                        let file = format!("schemas/{name}.error.{status}.schema.json");
-                        schemas.push((file.clone(), bundle(doc, at, schema)));
-                        file
-                    });
+                {
+                    Some(raw_schema) => {
+                        let file = format!("schemas/{name}.error.{suffix}.schema.json");
+                        let bundled = resolver.bundle(err_file.as_deref(), at, raw_schema)?;
+                        schemas.push((file.clone(), bundled));
+                        Some(file)
+                    }
+                    None => None,
+                };
+                let tag = unique_tag(base_tag, &mut used_tags);
                 errors.push(ErrorResponse {
-                    status,
-                    tag: http_status_tag(status),
+                    matcher,
+                    tag,
                     help,
                     schema,
                 });
+                Ok(())
+            };
+
+            for (status, raw_response) in exact_entries {
+                push_err(
+                    ErrorMatcherKind::Exact(status),
+                    raw_response,
+                    http_status_tag(status),
+                    status.to_string(),
+                )?;
+            }
+            for (class, raw_response) in class_entries {
+                push_err(
+                    ErrorMatcherKind::Class(class),
+                    raw_response,
+                    http_class_tag(class),
+                    format!("{class}xx"),
+                )?;
+            }
+            if let Some(raw_response) = default_entry {
+                push_err(
+                    ErrorMatcherKind::Default,
+                    raw_response,
+                    "Error".into(),
+                    "default".into(),
+                )?;
             }
         }
-        let schemas = schemas
-            .into_iter()
-            .map(|(file, schema)| schema.map(|schema| (file, schema)))
-            .collect::<Result<Vec<_>, _>>()?;
+
         Ok(Command {
             name: name.to_string(),
             method: method.to_string(),
@@ -513,15 +622,37 @@ impl Command {
             }
             cmd = cmd.child(arg);
         }
-        if let Some(file) = &self.output {
-            let output = Node::new("output")
-                .arg("json")
-                .prop("framing", "json")
-                .flag("default")
-                .child(Node::new("schema").prop("file", file));
-            cmd = cmd.child(output);
+        match &self.output {
+            Some(CommandOutput::JsonSchema(file)) => {
+                let output = Node::new("output")
+                    .arg("json")
+                    .prop("framing", "json")
+                    .flag("default")
+                    .child(Node::new("schema").prop("file", file));
+                cmd = cmd.child(output);
+            }
+            Some(CommandOutput::Binary(media)) => {
+                let output = Node::new("output")
+                    .arg("binary")
+                    .prop("media_type", media)
+                    .flag("default");
+                cmd = cmd.child(output);
+            }
+            None => {}
         }
         cmd
+    }
+
+    fn effect_overlay_node(&self) -> Node {
+        let effect = match self.method.as_str() {
+            "get" | "head" | "options" | "trace" => "observe",
+            _ => "mutate",
+        };
+        Node::new("cmd").arg(&self.name).child(
+            Node::new("nusage-effect")
+                .arg(effect)
+                .prop("authority", "network"),
+        )
     }
 
     fn errors_overlay_node(&self) -> Option<Node> {
@@ -530,9 +661,12 @@ impl Command {
         }
         let mut cmd = Node::new("cmd").arg(&self.name);
         for err in &self.errors {
-            let mut node = Node::new("nusage-error")
-                .arg(&err.tag)
-                .prop_int("status", i64::from(err.status));
+            let mut node = Node::new("nusage-error").arg(&err.tag);
+            node = match err.matcher {
+                ErrorMatcherKind::Exact(status) => node.prop_int("status", i64::from(status)),
+                ErrorMatcherKind::Class(class) => node.prop("status", format!("{class}XX")),
+                ErrorMatcherKind::Default => node.prop("status", "default"),
+            };
             if let Some(help) = &err.help {
                 node = node.prop("help", help);
             }
@@ -575,7 +709,436 @@ impl Command {
     }
 }
 
-/// The type annotation and the choices a parameter's spec arg carries.
+// ============================================================================
+// RFC 6901 $ref Resolver & Schema Bundler
+// ============================================================================
+
+struct Resolver {
+    root: Value,
+    base_dir: Option<PathBuf>,
+    external: BTreeMap<PathBuf, Value>,
+}
+
+struct BundleState {
+    defs: Map<String, Value>,
+    key_by_target: BTreeMap<(Option<PathBuf>, String), String>,
+    used_keys: BTreeSet<String>,
+    pending: Vec<(String, Option<PathBuf>, Value)>,
+}
+
+impl Resolver {
+    fn new(root: Value, base_dir: Option<PathBuf>) -> Self {
+        Self {
+            root,
+            base_dir,
+            external: BTreeMap::new(),
+        }
+    }
+
+    fn load_external(&mut self, path: &Path, at: &str, reference: &str) -> Result<PathBuf, Error> {
+        let clean = normalize_path(path);
+        if self.external.contains_key(&clean) {
+            return Ok(clean);
+        }
+        let text = std::fs::read_to_string(&clean).map_err(|_| Error::Reference {
+            at: at.to_string(),
+            reference: reference.to_string(),
+        })?;
+        let yaml = clean
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"));
+        let parsed: Value = if yaml {
+            serde_saphyr::from_str(&text)
+                .map_err(|e| Error::Document(format!("{}: {e}", clean.display())))?
+        } else {
+            serde_json::from_str(&text)
+                .or_else(|_| serde_saphyr::from_str(&text))
+                .map_err(|e| Error::Document(format!("{}: {e}", clean.display())))?
+        };
+        self.external.insert(clean.clone(), parsed);
+        Ok(clean)
+    }
+
+    fn resolve_ref(
+        &mut self,
+        current_file: Option<&Path>,
+        local_root: Option<&Value>,
+        reference: &str,
+        at: &str,
+    ) -> Result<(Value, Option<PathBuf>, String), Error> {
+        let (file_part, pointer) = match reference.split_once('#') {
+            Some((f, p)) => (f, p),
+            None => (reference, ""),
+        };
+        if file_part.contains("://") || file_part.starts_with("urn:") {
+            return Err(Error::Reference {
+                at: at.to_string(),
+                reference: reference.to_string(),
+            });
+        }
+        if file_part.is_empty() {
+            if let Some(local) = local_root
+                && pointer.starts_with("/$defs/")
+                && let Some(found) = resolve_json_pointer(local, pointer)
+            {
+                return Ok((
+                    found.clone(),
+                    current_file.map(Path::to_path_buf),
+                    pointer.to_string(),
+                ));
+            }
+            let doc = match current_file {
+                Some(file) => self.external.get(file).unwrap_or(&self.root),
+                None => &self.root,
+            };
+            let found = resolve_json_pointer(doc, pointer).ok_or_else(|| Error::Reference {
+                at: at.to_string(),
+                reference: reference.to_string(),
+            })?;
+            return Ok((
+                found.clone(),
+                current_file.map(Path::to_path_buf),
+                pointer.to_string(),
+            ));
+        }
+        let parent = current_file
+            .and_then(Path::parent)
+            .or(self.base_dir.as_deref())
+            .ok_or_else(|| Error::Reference {
+                at: at.to_string(),
+                reference: reference.to_string(),
+            })?;
+        let target_path = self.load_external(&parent.join(file_part), at, reference)?;
+        let doc = &self.external[&target_path];
+        let found = resolve_json_pointer(doc, pointer).ok_or_else(|| Error::Reference {
+            at: at.to_string(),
+            reference: reference.to_string(),
+        })?;
+        Ok((found.clone(), Some(target_path), pointer.to_string()))
+    }
+
+    fn deref_chain(
+        &mut self,
+        current_file: Option<&Path>,
+        value: &Value,
+        at: &str,
+    ) -> Result<(Value, Option<PathBuf>), Error> {
+        let mut cur = value.clone();
+        let mut cur_file = current_file.map(Path::to_path_buf);
+        let mut seen = BTreeSet::new();
+        for _ in 0..32 {
+            let Some(reference) = cur.get("$ref").and_then(Value::as_str).map(str::to_owned) else {
+                return Ok((cur, cur_file));
+            };
+            let visit_key = (cur_file.clone(), reference.clone());
+            if !seen.insert(visit_key) {
+                return Err(Error::Reference {
+                    at: at.to_string(),
+                    reference,
+                });
+            }
+            let siblings: Option<Map<String, Value>> = cur.as_object().map(|m| {
+                m.iter()
+                    .filter(|(k, _)| k.as_str() != "$ref")
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            });
+            let (mut target, next_file, _) =
+                self.resolve_ref(cur_file.as_deref(), None, &reference, at)?;
+            if let (Some(Value::Object(t_map)), Some(sib)) = (Some(&mut target), siblings)
+                && !sib.is_empty()
+            {
+                for (k, v) in sib {
+                    t_map.insert(k, v);
+                }
+            }
+            cur = target;
+            cur_file = next_file;
+        }
+        Err(Error::Reference {
+            at: at.to_string(),
+            reference: cur
+                .get("$ref")
+                .and_then(Value::as_str)
+                .unwrap_or("$ref cycle")
+                .to_string(),
+        })
+    }
+
+    fn bundle(
+        &mut self,
+        current_file: Option<&Path>,
+        at: &str,
+        schema: &Value,
+    ) -> Result<Value, Error> {
+        let mut state = BundleState {
+            defs: Map::new(),
+            key_by_target: BTreeMap::new(),
+            used_keys: BTreeSet::new(),
+            pending: Vec::new(),
+        };
+        let local_root = schema.clone();
+        let mut root = schema.clone();
+        if let Some(obj) = root.as_object_mut()
+            && let Some(Value::Object(local_defs)) = obj.remove("$defs")
+        {
+            for (k, v) in local_defs {
+                let target_id = (current_file.map(Path::to_path_buf), format!("/$defs/{k}"));
+                let key = unique_def_key(k, &mut state.used_keys);
+                state.key_by_target.insert(target_id, key.clone());
+                state
+                    .pending
+                    .push((key, current_file.map(Path::to_path_buf), v));
+            }
+        }
+        self.rewrite_value(&mut state, current_file, Some(&local_root), &mut root, at)?;
+        while let Some((key, def_file, mut def_schema)) = state.pending.pop() {
+            if state.defs.contains_key(&key) {
+                continue;
+            }
+            self.rewrite_value(
+                &mut state,
+                def_file.as_deref(),
+                Some(&local_root),
+                &mut def_schema,
+                at,
+            )?;
+            state.defs.insert(key, def_schema);
+        }
+        let mut bundled = Map::new();
+        bundled.insert(
+            "$schema".into(),
+            Value::String("https://json-schema.org/draft/2020-12/schema".into()),
+        );
+        if !state.defs.is_empty() {
+            bundled.insert("$defs".into(), Value::Object(state.defs));
+        }
+        match root {
+            Value::Object(fields) => bundled.extend(fields),
+            other => return Ok(other),
+        }
+        Ok(Value::Object(bundled))
+    }
+
+    fn register_ref(
+        &mut self,
+        state: &mut BundleState,
+        current_file: Option<&Path>,
+        local_root: Option<&Value>,
+        reference: &str,
+        at: &str,
+    ) -> Result<String, Error> {
+        let (target_val, target_file, pointer) =
+            self.resolve_ref(current_file, local_root, reference, at)?;
+        let target_id = (target_file.clone(), pointer.clone());
+        if let Some(existing) = state.key_by_target.get(&target_id) {
+            return Ok(format!("#/$defs/{existing}"));
+        }
+        let base_key = def_key_for_target(target_file.as_deref(), &pointer);
+        let key = unique_def_key(base_key, &mut state.used_keys);
+        state.key_by_target.insert(target_id, key.clone());
+        state.pending.push((key.clone(), target_file, target_val));
+        Ok(format!("#/$defs/{key}"))
+    }
+
+    fn rewrite_value(
+        &mut self,
+        state: &mut BundleState,
+        current_file: Option<&Path>,
+        local_root: Option<&Value>,
+        node: &mut Value,
+        at: &str,
+    ) -> Result<(), Error> {
+        match node {
+            Value::Object(object) => {
+                if let Some(reference) = object
+                    .get("$ref")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                {
+                    let rewritten =
+                        self.register_ref(state, current_file, local_root, &reference, at)?;
+                    object.insert("$ref".into(), Value::String(rewritten));
+                }
+                if let Some(Value::Object(disc)) = object.get_mut("discriminator")
+                    && let Some(Value::Object(mapping)) = disc.get_mut("mapping")
+                {
+                    let entries: Vec<(String, String)> = mapping
+                        .iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect();
+                    for (k, raw_ref) in entries {
+                        let ref_str = if raw_ref.starts_with('#')
+                            || raw_ref.contains('/')
+                            || raw_ref.contains('.')
+                        {
+                            raw_ref
+                        } else {
+                            format!("#/components/schemas/{raw_ref}")
+                        };
+                        let rewritten =
+                            self.register_ref(state, current_file, local_root, &ref_str, at)?;
+                        mapping.insert(k, Value::String(rewritten));
+                    }
+                }
+                let keys: Vec<String> = object
+                    .keys()
+                    .filter(|k| k.as_str() != "$ref" && k.as_str() != "discriminator")
+                    .cloned()
+                    .collect();
+                for key in keys {
+                    if let Some(member) = object.get_mut(&key) {
+                        self.rewrite_value(state, current_file, local_root, member, at)?;
+                    }
+                }
+            }
+            Value::Array(members) => {
+                for member in members {
+                    self.rewrite_value(state, current_file, local_root, member, at)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn decode_pointer_segment(seg: &str) -> String {
+    let pct = percent_decode(seg);
+    pct.replace("~1", "/").replace("~0", "~")
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn resolve_json_pointer<'a>(doc: &'a Value, pointer: &str) -> Option<&'a Value> {
+    if pointer.is_empty() {
+        return Some(doc);
+    }
+    let rest = pointer.strip_prefix('/')?;
+    let mut cur = doc;
+    for raw_seg in rest.split('/') {
+        let seg = decode_pointer_segment(raw_seg);
+        cur = match cur {
+            Value::Object(map) => map.get(&seg)?,
+            Value::Array(arr) => arr.get(seg.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
+fn def_key_for_target(file: Option<&Path>, pointer: &str) -> String {
+    let sanitize = |s: &str| {
+        let cleaned: String = s
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        if cleaned.is_empty() {
+            "Schema".to_string()
+        } else {
+            cleaned
+        }
+    };
+    if file.is_none()
+        && let Some(rest) = pointer.strip_prefix("/components/schemas/")
+    {
+        if !rest.contains('/') && !rest.contains('~') && !rest.contains('%') {
+            return rest.to_string();
+        }
+        let segs: Vec<String> = rest.split('/').map(decode_pointer_segment).collect();
+        return sanitize(&segs.join("_"));
+    }
+    if file.is_none()
+        && let Some(rest) = pointer.strip_prefix("/$defs/")
+    {
+        let segs: Vec<String> = rest.split('/').map(decode_pointer_segment).collect();
+        return sanitize(&segs.join("_"));
+    }
+    let mut parts = Vec::new();
+    if let Some(f) = file
+        && let Some(stem) = f.file_stem().and_then(|s| s.to_str())
+    {
+        parts.push(stem.to_string());
+    }
+    if let Some(rest) = pointer.strip_prefix('/') {
+        for raw_seg in rest.split('/') {
+            let seg = decode_pointer_segment(raw_seg);
+            if seg != "components" && seg != "schemas" && seg != "$defs" {
+                parts.push(seg);
+            }
+        }
+    }
+    sanitize(&parts.join("_"))
+}
+
+fn unique_def_key(base: String, used: &mut BTreeSet<String>) -> String {
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut idx = 2usize;
+    loop {
+        let candidate = format!("{base}_{idx}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        idx += 1;
+    }
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Parameter Typing, Media Selection, Server Variables, Auth & Overlays
+// ============================================================================
+
 fn annotation(ty: &ParamType) -> (Option<&'static str>, Option<&[String]>) {
     match ty {
         ParamType::Text => (None, None),
@@ -585,11 +1148,21 @@ fn annotation(ty: &ParamType) -> (Option<&'static str>, Option<&[String]>) {
     }
 }
 
-fn param_type(schema: Option<&Value>) -> ParamType {
+fn param_type(
+    resolver: &mut Resolver,
+    current_file: Option<&Path>,
+    schema: Option<&Value>,
+    at: &str,
+    depth: usize,
+) -> Result<ParamType, Error> {
+    if depth >= 16 {
+        return Ok(ParamType::Text);
+    }
     let Some(schema) = schema else {
-        return ParamType::Text;
+        return Ok(ParamType::Text);
     };
-    if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+    let (resolved, file) = resolver.deref_chain(current_file, schema, at)?;
+    if let Some(values) = resolved.get("enum").and_then(Value::as_array) {
         let choices: Vec<String> = values
             .iter()
             .filter_map(|value| match value {
@@ -600,27 +1173,76 @@ fn param_type(schema: Option<&Value>) -> ParamType {
             })
             .collect();
         if !choices.is_empty() {
-            return ParamType::Choices(choices);
+            return Ok(ParamType::Choices(choices));
         }
     }
-    let ty = match schema.get("type") {
-        Some(Value::String(ty)) => Some(ty.as_str()),
+    let ty = match resolved.get("type") {
+        Some(Value::String(ty)) if ty != "null" => Some(ty.as_str()),
         Some(Value::Array(types)) => types
             .iter()
             .filter_map(Value::as_str)
             .find(|t| *t != "null"),
         _ => None,
     };
-    match ty {
-        Some("integer") => ParamType::Typed("int"),
-        Some("number") => ParamType::Typed("float"),
-        Some("boolean") => ParamType::Typed("bool"),
-        Some("array") => ParamType::List(Box::new(param_type(schema.get("items")))),
-        _ => ParamType::Text,
+    if let Some(ty) = ty {
+        return Ok(match ty {
+            "integer" => ParamType::Typed("int"),
+            "number" => ParamType::Typed("float"),
+            "boolean" => ParamType::Typed("bool"),
+            "string" if resolved.get("format").and_then(Value::as_str) == Some("date-time") => {
+                ParamType::Typed("datetime")
+            }
+            "array" => ParamType::List(Box::new(param_type(
+                resolver,
+                file.as_deref(),
+                resolved.get("items"),
+                at,
+                depth + 1,
+            )?)),
+            _ => ParamType::Text,
+        });
     }
+    for kw in ["anyOf", "oneOf"] {
+        if let Some(branches) = resolved.get(kw).and_then(Value::as_array) {
+            for branch in branches {
+                if is_null_schema(resolver, file.as_deref(), branch) {
+                    continue;
+                }
+                let inner = param_type(resolver, file.as_deref(), Some(branch), at, depth + 1)?;
+                if !matches!(inner, ParamType::Text) {
+                    return Ok(inner);
+                }
+            }
+        }
+    }
+    if let Some(branches) = resolved.get("allOf").and_then(Value::as_array) {
+        for branch in branches {
+            let inner = param_type(resolver, file.as_deref(), Some(branch), at, depth + 1)?;
+            if !matches!(inner, ParamType::Text) {
+                return Ok(inner);
+            }
+        }
+    }
+    Ok(ParamType::Text)
 }
 
-/// The first response that says success, a `2xx` before `2XX` before `default`.
+fn is_null_schema(resolver: &mut Resolver, current_file: Option<&Path>, schema: &Value) -> bool {
+    let resolved = resolver
+        .deref_chain(current_file, schema, "schema")
+        .map(|(v, _)| v)
+        .unwrap_or_else(|_| schema.clone());
+    matches!(resolved.get("type"), Some(Value::String(s)) if s == "null")
+        || matches!(resolved.get("const"), Some(Value::Null))
+}
+
+fn expand_server_url(server: &Server) -> String {
+    let mut url = server.url.clone();
+    for (name, var) in &server.variables {
+        url = url.replace(&format!("{{{name}}}"), &var.default);
+    }
+    url
+}
+
 fn success(responses: &Map<String, Value>) -> Option<&Value> {
     let mut codes: Vec<&String> = responses
         .keys()
@@ -633,101 +1255,57 @@ fn success(responses: &Map<String, Value>) -> Option<&Value> {
         .or_else(|| responses.get("default"))
 }
 
+fn is_exact_json(media: &str) -> bool {
+    media
+        .split(';')
+        .next()
+        .unwrap_or(media)
+        .trim()
+        .eq_ignore_ascii_case("application/json")
+}
+
 fn is_json(media: &str) -> bool {
-    let media = media.split(';').next().unwrap_or(media).trim();
-    media == "application/json" || media.ends_with("+json")
+    let base = media
+        .split(';')
+        .next()
+        .unwrap_or(media)
+        .trim()
+        .to_ascii_lowercase();
+    base == "application/json" || base.ends_with("+json")
 }
 
-/// `value`, or the component it refers to.
-fn resolve(doc: &Document, at: &str, value: &Value, kind: &str) -> Result<Value, Error> {
-    let Some(reference) = value.get("$ref").and_then(Value::as_str) else {
-        return Ok(value.clone());
-    };
-    let components = match kind {
-        "parameters" => &doc.components.parameters,
-        "responses" => &doc.components.responses,
-        "requestBodies" => &doc.components.request_bodies,
-        _ => unreachable!("a component kind"),
-    };
-    reference
-        .strip_prefix(&format!("#/components/{kind}/"))
-        .and_then(|name| components.get(name))
-        .cloned()
-        .ok_or_else(|| Error::Reference {
-            at: at.to_string(),
-            reference: reference.to_string(),
-        })
+fn is_binary_media(media: &str) -> bool {
+    let base = media
+        .split(';')
+        .next()
+        .unwrap_or(media)
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "application/octet-stream"
+            | "application/pdf"
+            | "application/zip"
+            | "application/gzip"
+            | "application/wasm"
+    ) || base.starts_with("image/")
+        || base.starts_with("audio/")
+        || base.starts_with("video/")
+        || base.starts_with("font/")
 }
 
-/// The schema on its own: every `#/components/schemas/<name>` it reaches in its `$defs`, and the references rewritten to them.
-fn bundle(doc: &Document, at: &str, schema: &Value) -> Result<Value, Error> {
-    let mut defs = Map::new();
-    let mut pending: Vec<String> = Vec::new();
-    let mut root = schema.clone();
-    rewrite(&mut root, at, &mut pending)?;
-    while let Some(name) = pending.pop() {
-        if defs.contains_key(&name) {
-            continue;
-        }
-        let Some(component) = doc.components.schemas.get(&name) else {
-            return Err(Error::Reference {
-                at: at.to_string(),
-                reference: format!("#/components/schemas/{name}"),
-            });
-        };
-        let mut component = component.clone();
-        rewrite(&mut component, at, &mut pending)?;
-        defs.insert(name, component);
-    }
-    let mut bundled = Map::new();
-    bundled.insert(
-        "$schema".into(),
-        Value::String("https://json-schema.org/draft/2020-12/schema".into()),
-    );
-    if !defs.is_empty() {
-        bundled.insert("$defs".into(), Value::Object(defs));
-    }
-    match root {
-        Value::Object(fields) => bundled.extend(fields),
-        // `true` or `false`: anything, or nothing.
-        other => return Ok(other),
-    }
-    Ok(Value::Object(bundled))
+fn pick_json_media(content: &Map<String, Value>) -> Option<(&String, &Value)> {
+    content
+        .iter()
+        .find(|(m, _)| is_exact_json(m))
+        .or_else(|| content.iter().find(|(m, _)| is_json(m)))
 }
 
-/// Every `$ref` in `schema` as `#/$defs/<name>`, the names collected.
-fn rewrite(schema: &mut Value, at: &str, pending: &mut Vec<String>) -> Result<(), Error> {
-    match schema {
-        Value::Object(object) => {
-            if let Some(Value::String(reference)) = object.get_mut("$ref") {
-                let Some(name) = reference.strip_prefix("#/components/schemas/") else {
-                    return Err(Error::Reference {
-                        at: at.to_string(),
-                        reference: reference.clone(),
-                    });
-                };
-                let name = name.to_string();
-                *reference = format!("#/$defs/{name}");
-                pending.push(name);
-            }
-            for (key, member) in object.iter_mut() {
-                if key != "$ref" {
-                    rewrite(member, at, pending)?;
-                }
-            }
-        }
-        Value::Array(members) => {
-            for member in members {
-                rewrite(member, at, pending)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
+fn pick_request_media(content: &Map<String, Value>) -> Option<(&String, &Value)> {
+    pick_json_media(content).or_else(|| content.iter().next())
 }
 
-/// How the API is authenticated, from the document's `security` and the schemes it names: an `auth` node per scheme, `"bearer"`, `"basic"`, `"header"` or `"query"` with the `name` of the key, or the scheme's type as written for the rest.
-fn auths(doc: &Document) -> Vec<Node> {
+fn extract_auths(doc: &Document) -> Vec<AuthSpec> {
     let Some(requirement) = doc.security.first() else {
         return Vec::new();
     };
@@ -743,16 +1321,114 @@ fn auths(doc: &Document) -> Vec<Node> {
                 ("apiKey", _, Some(location)) => location.to_string(),
                 _ => ty.to_string(),
             };
-            let mut auth = Node::new("auth").arg(kind);
-            if ty == "apiKey" {
-                auth = auth.prop("name", text("name").unwrap_or_default());
-            }
-            Some(auth)
+            let key_name = (ty == "apiKey").then(|| text("name").unwrap_or_default());
+            Some(AuthSpec {
+                kind,
+                name: key_name,
+            })
         })
         .collect()
 }
 
-/// The command's name: `operationId` as a word, else the method and the path's words.
+fn build_auth_requirements(bin: &str, auths: &[AuthSpec]) -> Vec<Node> {
+    let prefix = bin.to_ascii_uppercase().replace('-', "_");
+    let mut needs_token = false;
+    let mut needs_basic = false;
+    for auth in auths {
+        match auth.kind.as_str() {
+            "bearer" | "header" | "query" => needs_token = true,
+            "basic" => needs_basic = true,
+            _ => {}
+        }
+    }
+    let mut nodes = Vec::new();
+    if needs_token {
+        nodes.push(
+            Node::new("nusage-require")
+                .arg(format!("credential:{bin}"))
+                .prop("env", format!("{prefix}_TOKEN"))
+                .prop("help", format!("{bin} API authentication token")),
+        );
+    }
+    if needs_basic {
+        let cap = if needs_token {
+            format!("credential:{bin}:basic")
+        } else {
+            format!("credential:{bin}")
+        };
+        nodes.push(
+            Node::new("nusage-require")
+                .arg(cap)
+                .prop("env", format!("{prefix}_USER"))
+                .prop("help", format!("{bin} API basic authentication username")),
+        );
+    }
+    nodes
+}
+
+fn unique_command_name(base: String, method: &str, used: &mut BTreeSet<String>) -> String {
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let with_method = format!("{base}-{method}");
+    if used.insert(with_method.clone()) {
+        return with_method;
+    }
+    let mut idx = 2usize;
+    loop {
+        let candidate = format!("{with_method}-{idx}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        idx += 1;
+    }
+}
+
+fn unique_param_name(base: String, location: &str, used: &mut BTreeSet<String>) -> String {
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let with_loc = format!("{base}-{location}");
+    if used.insert(with_loc.clone()) {
+        return with_loc;
+    }
+    let mut idx = 2usize;
+    loop {
+        let candidate = format!("{base}-{idx}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        idx += 1;
+    }
+}
+
+fn unique_tag(base: String, used: &mut BTreeSet<String>) -> String {
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut idx = 2usize;
+    loop {
+        let candidate = format!("{base}{idx}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        idx += 1;
+    }
+}
+
+fn parse_status_class(key: &str) -> Option<u8> {
+    let bytes = key.as_bytes();
+    if bytes.len() == 3
+        && matches!(bytes[0], b'1'..=b'5')
+        && bytes[1].eq_ignore_ascii_case(&b'X')
+        && bytes[2].eq_ignore_ascii_case(&b'X')
+    {
+        Some(bytes[0] - b'0')
+    } else {
+        None
+    }
+}
+
 fn command_name(operation: &Operation, method: &str, path: &str) -> String {
     if let Some(id) = operation
         .operation_id
@@ -769,7 +1445,6 @@ fn command_name(operation: &Operation, method: &str, path: &str) -> String {
     word(&format!("{method} {}", words.join(" ")))
 }
 
-/// Text as a word of a spec: lower case, the words joined by `-`, a camel-case boundary a word boundary too.
 fn word(text: &str) -> String {
     let mut out = String::new();
     let mut previous_lower = false;
@@ -790,7 +1465,6 @@ fn word(text: &str) -> String {
     out.trim_end_matches('-').to_string()
 }
 
-/// Text on one line, for a `help`: the first paragraph, its lines joined.
 fn line(text: &str) -> String {
     text.trim()
         .split("\n\n")
@@ -801,7 +1475,6 @@ fn line(text: &str) -> String {
         .join(" ")
 }
 
-/// A KDL node as a spec is written by hand: `name "arg" key="value" { children }`, every string quoted.
 struct Node {
     name: String,
     args: Vec<Entry>,
@@ -811,7 +1484,6 @@ struct Node {
 
 enum Entry {
     Str(String),
-    /// `(ty)"text"`: a string with a type annotation.
     Typed(&'static str, String),
     Bool(bool),
     Int(i64),
@@ -852,7 +1524,6 @@ impl Node {
         self
     }
 
-    /// `key=#true`.
     fn flag(mut self, key: &str) -> Node {
         self.props.push((key.to_string(), Entry::Bool(true)));
         self
@@ -935,7 +1606,16 @@ fn http_status_tag(status: u16) -> String {
     }
 }
 
-/// The text as a KDL quoted string.
+fn http_class_tag(class: u8) -> String {
+    match class {
+        1 => "Informational".into(),
+        3 => "Redirect".into(),
+        4 => "ClientError".into(),
+        5 => "ServerError".into(),
+        other => format!("Http{other}xx"),
+    }
+}
+
 fn quote(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
@@ -994,5 +1674,12 @@ mod tests {
             line("  List all\n  pets.\n\nThe long story."),
             "List all pets."
         );
+    }
+
+    #[test]
+    fn decodes_rfc6901_and_percent_escapes() {
+        assert_eq!(decode_pointer_segment("a~1b~0c"), "a/b~c");
+        assert_eq!(decode_pointer_segment("~01"), "~1");
+        assert_eq!(decode_pointer_segment("my%20type%2Fv1"), "my type/v1");
     }
 }

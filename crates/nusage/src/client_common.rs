@@ -183,6 +183,44 @@ pub(crate) fn rpc_call_value(
     }
 }
 
+/// Convert an MCP tool call outcome into either the raw result value or a structured `{ok, result|error}` envelope.
+pub(crate) fn mcp_call_value(
+    outcome: Result<Value, nusage_client::Error>,
+    envelope: bool,
+) -> Result<Value, String> {
+    match outcome {
+        Ok(result) if envelope => Ok(serde_json::json!({ "ok": true, "result": result })),
+        Ok(result) => Ok(result),
+        Err(nusage_client::Error::McpTool {
+            message,
+            content,
+            structured_content,
+        }) if envelope => {
+            let mut err_obj = serde_json::json!({
+                "kind": "tool",
+                "message": message,
+                "content": *content,
+            });
+            if let Some(sc) = structured_content {
+                err_obj["structuredContent"] = *sc;
+            }
+            Ok(serde_json::json!({
+                "ok": false,
+                "error": err_obj,
+            }))
+        }
+        Err(nusage_client::Error::Rpc {
+            code,
+            message,
+            data,
+        }) if envelope => Ok(serde_json::json!({
+            "ok": false,
+            "error": { "kind": "rpc", "code": code, "message": message, "data": data },
+        })),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
 /// Convert a gRPC call outcome into a structured `{ok, result|error}` envelope.
 pub(crate) fn grpc_call_envelope(
     outcome: Result<GrpcOutput, nusage_client::Error>,
@@ -244,6 +282,7 @@ pub(crate) fn mcp_mount_renderer(name: Option<String>) -> KdlRenderer {
         let catalog = mcp_usage::Catalog {
             tools: intro.tools.clone(),
             resources: intro.resources.clone(),
+            resource_templates: intro.resource_templates.clone(),
             prompts: intro.prompts.clone(),
         };
         let options = mcp_usage::Options {
@@ -272,6 +311,9 @@ pub(crate) fn mcp_exec_dispatch(
             Some("list") | None => pool
                 .block_on(pool.mcp_list_resources(target))
                 .map_err(|e| e.to_string()),
+            Some("templates") => pool
+                .block_on(pool.mcp_list_resource_templates(target))
+                .map_err(|e| e.to_string()),
             Some("read") => {
                 let uri = argv
                     .get(2)
@@ -280,7 +322,7 @@ pub(crate) fn mcp_exec_dispatch(
                     .map_err(|e| e.to_string())
             }
             Some(other) => Err(format!(
-                "unknown resources subcommand `{other}` (expected `list` or `read`)"
+                "unknown resources subcommand `{other}` (expected `list`, `templates`, or `read`)"
             )),
         };
     }
@@ -401,18 +443,18 @@ pub(crate) fn mcp_exec_dispatch(
     let parsed = parse_mounted_argv(&kdl, &normalized_argv)?;
 
     let mut args_obj = base_body;
-    if let Some(props) = tool
-        .input_schema
-        .get("properties")
-        .and_then(Value::as_object)
-    {
+    let root_schema = Value::Object(tool.input_schema.as_ref().clone());
+    if let Some(props) = root_schema.get("properties").and_then(Value::as_object) {
         // Match `mcp-usage`'s deterministic BTreeMap + unique_name flag assignment.
         let ordered: BTreeMap<&str, &Value> = props.iter().map(|(k, v)| (k.as_str(), v)).collect();
         let mut used_flags = BTreeSet::new();
         for (prop_name, prop_schema) in ordered {
             let flag_name = unique_flag_name(mcp_usage::kebab_case(prop_name), &mut used_flags);
             if let Some(val) = find_parsed_flag(&parsed, &flag_name) {
-                args_obj.insert(prop_name.to_string(), coerce_parse_value(val, prop_schema)?);
+                args_obj.insert(
+                    prop_name.to_string(),
+                    coerce_parse_value_with_root(val, prop_schema, &root_schema)?,
+                );
             }
         }
     }
@@ -466,45 +508,158 @@ fn parse_value_to_string_json(val: &ParseValue) -> Value {
     }
 }
 
-fn schema_primary_type(schema: &Value) -> Option<&str> {
-    match schema.get("type") {
-        Some(Value::String(s)) => Some(s.as_str()),
-        Some(Value::Array(arr)) => arr.iter().filter_map(Value::as_str).find(|t| *t != "null"),
-        _ if schema.get("properties").is_some() => Some("object"),
-        _ => None,
+fn resolve_json_pointer<'a>(root: &'a Value, pointer: &str) -> Option<&'a Value> {
+    let rest = pointer.strip_prefix('#')?;
+    if rest.is_empty() {
+        return Some(root);
     }
+    let rest = rest.strip_prefix('/')?;
+    let mut cur = root;
+    for raw_seg in rest.split('/') {
+        let seg = raw_seg.replace("~1", "/").replace("~0", "~");
+        cur = match cur {
+            Value::Object(map) => map.get(&seg)?,
+            Value::Array(arr) => arr.get(seg.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(cur)
 }
 
-fn schema_allows_null(schema: &Value) -> bool {
-    match schema.get("type") {
-        Some(Value::String(s)) => s == "null",
-        Some(Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some("null")),
-        _ => false,
+fn resolve_schema_ref<'a>(schema: &'a Value, root: &'a Value, depth: usize) -> &'a Value {
+    if depth >= 16 {
+        return schema;
     }
+    if let Some(reference) = schema.get("$ref").and_then(Value::as_str)
+        && let Some(target) = resolve_json_pointer(root, reference)
+    {
+        return resolve_schema_ref(target, root, depth + 1);
+    }
+    schema
 }
 
+fn schema_is_null_branch(schema: &Value, root: &Value, depth: usize) -> bool {
+    let resolved = resolve_schema_ref(schema, root, depth);
+    matches!(resolved.get("type"), Some(Value::String(s)) if s == "null")
+        || matches!(resolved.get("const"), Some(Value::Null))
+}
+
+fn schema_primary_type_with_root<'a>(
+    schema: &'a Value,
+    root: &'a Value,
+    depth: usize,
+) -> Option<&'a str> {
+    if depth >= 16 {
+        return None;
+    }
+    let resolved = resolve_schema_ref(schema, root, depth);
+    match resolved.get("type") {
+        Some(Value::String(s)) => return Some(s.as_str()),
+        Some(Value::Array(arr)) => {
+            if let Some(t) = arr.iter().filter_map(Value::as_str).find(|t| *t != "null") {
+                return Some(t);
+            }
+        }
+        _ => {}
+    }
+    if resolved.get("properties").is_some() {
+        return Some("object");
+    }
+    if resolved.get("items").is_some() {
+        return Some("array");
+    }
+    for kw in ["anyOf", "oneOf", "allOf"] {
+        if let Some(branches) = resolved.get(kw).and_then(Value::as_array) {
+            for branch in branches {
+                if !schema_is_null_branch(branch, root, depth + 1)
+                    && let Some(t) = schema_primary_type_with_root(branch, root, depth + 1)
+                {
+                    return Some(t);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn schema_allows_null_with_root(schema: &Value, root: &Value, depth: usize) -> bool {
+    if depth >= 16 {
+        return false;
+    }
+    let resolved = resolve_schema_ref(schema, root, depth);
+    match resolved.get("type") {
+        Some(Value::String(s)) if s == "null" => return true,
+        Some(Value::Array(arr)) if arr.iter().any(|v| v.as_str() == Some("null")) => return true,
+        _ => {}
+    }
+    for kw in ["anyOf", "oneOf"] {
+        if let Some(branches) = resolved.get(kw).and_then(Value::as_array)
+            && branches
+                .iter()
+                .any(|b| schema_allows_null_with_root(b, root, depth + 1))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn schema_items_with_root<'a>(schema: &'a Value, root: &'a Value, depth: usize) -> &'a Value {
+    if depth >= 16 {
+        return &Value::Null;
+    }
+    let resolved = resolve_schema_ref(schema, root, depth);
+    if let Some(items) = resolved.get("items") {
+        return resolve_schema_ref(items, root, depth + 1);
+    }
+    for kw in ["anyOf", "oneOf", "allOf"] {
+        if let Some(branches) = resolved.get(kw).and_then(Value::as_array) {
+            for branch in branches {
+                if !schema_is_null_branch(branch, root, depth + 1) {
+                    let found = schema_items_with_root(branch, root, depth + 1);
+                    if !found.is_null() {
+                        return found;
+                    }
+                }
+            }
+        }
+    }
+    &Value::Null
+}
+
+#[cfg(test)]
 pub(crate) fn coerce_parse_value(val: &ParseValue, schema: &Value) -> Result<Value, String> {
-    let ty = schema_primary_type(schema);
+    coerce_parse_value_with_root(val, schema, schema)
+}
+
+pub(crate) fn coerce_parse_value_with_root(
+    val: &ParseValue,
+    schema: &Value,
+    root: &Value,
+) -> Result<Value, String> {
+    let ty = schema_primary_type_with_root(schema, root, 0);
     match val {
         ParseValue::Bool(b) => Ok(Value::Bool(*b)),
         ParseValue::MultiBool(v) => Ok(Value::from(v.len() as i64)),
         ParseValue::MultiString(items) => {
-            let item_schema = schema.get("items").unwrap_or(&Value::Null);
+            let item_schema = schema_items_with_root(schema, root, 0);
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                out.push(coerce_item(item, item_schema)?);
+                out.push(coerce_item(item, item_schema, root)?);
             }
             Ok(Value::Array(out))
         }
         ParseValue::String(text) => {
-            if text.trim() == "null" && schema_allows_null(schema) {
+            if text.trim() == "null" && schema_allows_null_with_root(schema, root, 0) {
                 return Ok(Value::Null);
             }
             match ty {
                 Some("array") => {
-                    let item_schema = schema.get("items").unwrap_or(&Value::Null);
-                    let complex_items =
-                        matches!(schema_primary_type(item_schema), Some("object" | "array"));
+                    let item_schema = schema_items_with_root(schema, root, 0);
+                    let complex_items = matches!(
+                        schema_primary_type_with_root(item_schema, root, 0),
+                        Some("object" | "array")
+                    );
                     if complex_items {
                         match serde_json::from_str::<Value>(text) {
                             Ok(Value::Array(arr)) => Ok(Value::Array(arr)),
@@ -514,7 +669,7 @@ pub(crate) fn coerce_parse_value(val: &ParseValue, schema: &Value) -> Result<Val
                     } else if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(text) {
                         Ok(Value::Array(arr))
                     } else {
-                        Ok(Value::Array(vec![coerce_scalar(text, item_schema)?]))
+                        Ok(Value::Array(vec![coerce_scalar(text, item_schema, root)?]))
                     }
                 }
                 Some("object") => match serde_json::from_str::<Value>(text) {
@@ -522,14 +677,14 @@ pub(crate) fn coerce_parse_value(val: &ParseValue, schema: &Value) -> Result<Val
                     Ok(other) => Err(format!("expected JSON object, got `{other}`")),
                     Err(e) => Err(format!("expected JSON object, got `{text}`: {e}")),
                 },
-                _ => coerce_scalar(text, schema),
+                _ => coerce_scalar(text, schema, root),
             }
         }
     }
 }
 
-fn coerce_item(text: &str, schema: &Value) -> Result<Value, String> {
-    match schema_primary_type(schema) {
+fn coerce_item(text: &str, schema: &Value, root: &Value) -> Result<Value, String> {
+    match schema_primary_type_with_root(schema, root, 0) {
         Some("object") => match serde_json::from_str::<Value>(text) {
             Ok(Value::Object(map)) => Ok(Value::Object(map)),
             Ok(other) => Err(format!("expected JSON object, got `{other}`")),
@@ -540,12 +695,12 @@ fn coerce_item(text: &str, schema: &Value) -> Result<Value, String> {
             Ok(other) => Err(format!("expected JSON array, got `{other}`")),
             Err(e) => Err(format!("expected JSON array, got `{text}`: {e}")),
         },
-        _ => coerce_scalar(text, schema),
+        _ => coerce_scalar(text, schema, root),
     }
 }
 
-fn coerce_scalar(text: &str, schema: &Value) -> Result<Value, String> {
-    match schema_primary_type(schema) {
+fn coerce_scalar(text: &str, schema: &Value, root: &Value) -> Result<Value, String> {
+    match schema_primary_type_with_root(schema, root, 0) {
         Some("integer") => text
             .parse::<i64>()
             .map(Value::from)

@@ -3,7 +3,7 @@ use std::process::ExitCode;
 
 use usage_rs::Cli;
 
-/// Convert a GraphQL schema (introspection JSON, SDL, or live `--introspect` URL) into a canonical Usage spec (`<name>.usage.kdl`), `.graphql.kdl` wire mapping, and bundled JSON Schemas.
+/// Convert a GraphQL schema (introspection JSON, SDL, or live `--introspect` URL) into a canonical Usage spec (`<name>.usage.kdl`), `.graphql.kdl` wire mapping, overlay, and schemas.
 #[derive(Cli)]
 #[usage(bin = "graphql-usage", version)]
 struct GraphqlUsage {
@@ -12,7 +12,7 @@ struct GraphqlUsage {
     /// Live GraphQL endpoint URL to introspect directly via POST
     #[usage(long)]
     introspect: Option<String>,
-    /// Directory to write `<name>.usage.kdl`, `<name>.graphql.kdl`, and `schemas/` into
+    /// Directory to write `<name>.usage.kdl`, `<name>.graphql.kdl`, overlay, and `schemas/` into
     #[usage(long, short = 'o')]
     out: Option<PathBuf>,
     /// The spec's `name`
@@ -24,16 +24,19 @@ struct GraphqlUsage {
     /// GraphQL HTTP endpoint URL recorded in `.graphql.kdl` (defaults to `--introspect` URL)
     #[usage(long)]
     endpoint: Option<String>,
-    /// Authentication scheme(s) recorded in `.graphql.kdl` (`bearer`, `basic`, `header:<Name>`, `query:<Name>`)
+    /// Authentication scheme(s) recorded in `.graphql.kdl` (`bearer`, `basic`, `header:<Name>`)
     #[usage(long)]
     auth: Vec<String>,
     /// Bearer token used only during `--introspect`
     #[usage(long)]
     token: Option<String>,
+    /// Extra HTTP headers (`Key: Value`, repeatable) sent during `--introspect`
+    #[usage(long)]
+    header: Vec<String>,
     /// Optional custom `.graphql` operation files to include as additional commands
     #[usage(long)]
     operation: Vec<PathBuf>,
-    /// Emit only commands from `--operation` (plus raw `query`), skipping auto-generated root fields
+    /// Emit only commands from `--operation` (plus raw `query`), skipping auto-generated roots
     #[usage(long)]
     only_operations: bool,
 }
@@ -75,6 +78,12 @@ fn run(cli: GraphqlUsage) -> Result<(), String> {
         if let Some(token) = &cli.token {
             req = req.bearer_auth(token);
         }
+        for raw in &cli.header {
+            let (k, v) = raw
+                .split_once(':')
+                .ok_or_else(|| format!("invalid --header `{raw}` (expected `Key: Value`)"))?;
+            req = req.header(k.trim(), v.trim());
+        }
         let resp = req
             .send()
             .map_err(|err| format!("introspect {url}: {err}"))?;
@@ -109,6 +118,9 @@ fn run(cli: GraphqlUsage) -> Result<(), String> {
     };
     write(out.join(format!("{name}.usage.kdl")), transformed.spec)?;
     write(out.join(format!("{name}.graphql.kdl")), transformed.graphql)?;
+    if let Some(overlay) = transformed.overlay {
+        write(out.join(format!("{name}.overlay.kdl")), overlay)?;
+    }
     for (file, schema) in transformed.schemas {
         let text = serde_json::to_string_pretty(&schema).map_err(|e| e.to_string())?;
         write(out.join(file), format!("{text}\n"))?;

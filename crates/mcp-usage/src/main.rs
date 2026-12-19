@@ -6,26 +6,32 @@ use nusage_client::ClientPool;
 use nusage_client::mcp::McpTarget;
 use usage_rs::Cli;
 
-/// Introspect a live MCP server (stdio or Streamable HTTP via `rmcp`) or read a snapshot JSON and write a canonical Usage spec (`<name>.usage.kdl`), `.mcp.kdl` wire mapping, and schemas.
+/// Introspect a live MCP server (stdio, Streamable HTTP, or WebMCP over CDP) or read a snapshot JSON and write a canonical Usage spec (`<name>.usage.kdl`), `.mcp.kdl` wire mapping, capability/effect overlay, and schemas.
 #[derive(Cli)]
 #[usage(bin = "mcp-usage", version)]
 struct McpUsage {
-    /// Offline MCP catalog snapshot JSON (`{ "tools": [...], "resources": [...], "prompts": [...] }`)
+    /// Offline MCP catalog snapshot JSON (`{ "tools": [...], "resources": [...], ... }`)
     #[usage(long)]
     from_json: Option<PathBuf>,
     /// Streamable HTTP MCP server URL to introspect
     #[usage(long)]
     url: Option<String>,
+    /// WebMCP Chrome DevTools Protocol WebSocket URL (`ws://...`) to introspect
+    #[usage(long)]
+    webmcp: Option<String>,
+    /// Optional CDP flat-session `sessionId` (used with `--webmcp`)
+    #[usage(long)]
+    session_id: Option<String>,
     /// Stdio MCP server executable to spawn and introspect
     #[usage(long)]
     command: Option<String>,
     /// Arguments passed to `--command` (repeatable)
     #[usage(long)]
     arg: Vec<String>,
-    /// Extra HTTP headers (`Key: Value`, repeatable) used for Streamable HTTP introspection
+    /// Extra HTTP headers (`Key: Value`, repeatable) used for HTTP or WebMCP introspection
     #[usage(long)]
     header: Vec<String>,
-    /// Directory to write `<name>.usage.kdl`, `<name>.mcp.kdl`, and `schemas/` into
+    /// Directory to write `<name>.usage.kdl`, `<name>.mcp.kdl`, overlay, and `schemas/` into
     #[usage(long, short = 'o')]
     out: Option<PathBuf>,
     /// Spec `name`
@@ -34,7 +40,7 @@ struct McpUsage {
     /// Spec `bin` (defaults to `name`)
     #[usage(long)]
     bin: Option<String>,
-    /// Auth scheme(s) recorded in `.mcp.kdl` (`bearer`, `header:<Name>`)
+    /// Auth scheme(s) recorded in `.mcp.kdl` (`bearer`, `header:<Name>`, `basic`)
     #[usage(long)]
     auth: Vec<String>,
     /// Emit a self-contained `usage mount run=` KDL fragment (no top-level `name`/`bin` or `schemas/` files)
@@ -53,22 +59,33 @@ fn main() -> ExitCode {
     }
 }
 
+fn parse_headers(raw: &[String]) -> BTreeMap<String, String> {
+    let mut headers = BTreeMap::new();
+    for h in raw {
+        if let Some((k, v)) = h.split_once(':') {
+            headers.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    headers
+}
+
 fn run(cli: McpUsage) -> Result<(), String> {
+    let headers = parse_headers(&cli.header);
     let catalog = if let Some(path) = &cli.from_json {
         let text =
             std::fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
         serde_json::from_str(&text).map_err(|err| format!("{}: {err}", path.display()))?
     } else {
-        let target = if let Some(url) = &cli.url {
-            let mut headers = BTreeMap::new();
-            for h in &cli.header {
-                if let Some((k, v)) = h.split_once(':') {
-                    headers.insert(k.trim().to_string(), v.trim().to_string());
-                }
+        let target = if let Some(cdp_url) = &cli.webmcp {
+            McpTarget::WebMcp {
+                cdp_url: cdp_url.clone(),
+                headers: headers.clone(),
+                session_id: cli.session_id.clone(),
             }
+        } else if let Some(url) = &cli.url {
             McpTarget::Http {
                 url: url.clone(),
-                headers,
+                headers: headers.clone(),
             }
         } else if let Some(cmd) = &cli.command {
             McpTarget::Stdio {
@@ -77,7 +94,8 @@ fn run(cli: McpUsage) -> Result<(), String> {
             }
         } else {
             return Err(
-                "provide `--command <exe>`, `--url <http://...>`, or `--from-json <file>`".into(),
+                "provide `--command <exe>`, `--url <http://...>`, `--webmcp <ws://...>`, or `--from-json <file>`"
+                    .into(),
             );
         };
         let pool = ClientPool::new().map_err(|e| e.to_string())?;
@@ -90,21 +108,27 @@ fn run(cli: McpUsage) -> Result<(), String> {
         mcp_usage::Catalog {
             tools: intro.tools,
             resources: intro.resources,
+            resource_templates: intro.resource_templates,
             prompts: intro.prompts,
         }
     };
 
+    let (transport, endpoint) = if let Some(cdp_url) = cli.webmcp {
+        (Some("webmcp".into()), Some(cdp_url))
+    } else if let Some(url) = cli.url {
+        (Some("http".into()), Some(url))
+    } else {
+        (Some("stdio".into()), None)
+    };
     let options = mcp_usage::Options {
         name: cli.name.clone(),
         bin: cli.bin.clone(),
-        transport: if cli.url.is_some() {
-            Some("http".into())
-        } else {
-            Some("stdio".into())
-        },
-        endpoint: cli.url,
+        transport,
+        endpoint,
         command: cli.command,
         args: cli.arg,
+        headers,
+        session_id: cli.session_id,
         auths: cli.auth,
         mount: cli.mount,
     };
@@ -124,6 +148,9 @@ fn run(cli: McpUsage) -> Result<(), String> {
     };
     write(out.join(format!("{name}.usage.kdl")), transformed.spec)?;
     write(out.join(format!("{name}.mcp.kdl")), transformed.mcp)?;
+    if let Some(overlay) = transformed.overlay {
+        write(out.join(format!("{name}.overlay.kdl")), overlay)?;
+    }
     for (file, schema) in transformed.schemas {
         let text = serde_json::to_string_pretty(&schema).map_err(|e| e.to_string())?;
         write(out.join(file), format!("{text}\n"))?;

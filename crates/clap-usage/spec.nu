@@ -10,7 +10,7 @@ let extractor = $usage.args.dir
 let manifest = $extractor | path join Cargo.toml
 let package = open $manifest
 let target = $package.package.metadata.clap-spec
-let found = ^$target.bin --version | parse --regex '(?<version>\d+\.\d+\.\d+)'
+let found = ^$target.bin --version | parse --regex '(?<version>\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)'
 if ($found | is-empty) {
     error make {msg: $"($target.bin) --version names no version"}
 }

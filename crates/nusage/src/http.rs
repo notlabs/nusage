@@ -4,7 +4,8 @@
 //! The root says where the service is.
 
 use nusage_model::{
-    Auth, Body, Command, CommandTree, ErrorMatcher, Execution, Location, Request, Service,
+    Auth, Body, Command, CommandTree, ErrorMatcher, Execution, Location, ParamKind, Request,
+    Service,
 };
 use nusage_nu::{CommandName, Def, Expr, Ident, Item, Module, Params, Stmt, SyntaxError, Type};
 
@@ -115,6 +116,7 @@ fn wrapper(tree: &CommandTree, service: &Service, command: &Command) -> Result<D
     };
     let output = match command.result_type() {
         Some(output) => Type::new(output.as_str())?,
+        None if command.structured.is_some() => Type::new("any")?,
         None => Type::new("string")?,
     };
     // When `nusage-error` variants are declared, capture status + body via `nus request-raw` so
@@ -137,7 +139,9 @@ fn wrapper(tree: &CommandTree, service: &Service, command: &Command) -> Result<D
             name: resp.clone(),
             value: call(
                 "nus request-raw",
-                vec![request_record(tree, service, base, request, carried)?],
+                vec![request_record(
+                    tree, service, command, base, request, carried,
+                )?],
             )?,
         });
         let resp_body = Expr::Cell {
@@ -145,24 +149,52 @@ fn wrapper(tree: &CommandTree, service: &Service, command: &Command) -> Result<D
             path: vec!["body".into()],
         };
         let mut arms = Vec::with_capacity(command.errors.len() + 2);
-        let ok_val = ok_value_expr(resp_body.clone(), command.structured.as_ref())?;
+        let ok_val = if command.structured.is_none()
+            && command.output.as_ref().map(|t| t.as_str()) == Some("binary")
+        {
+            Expr::Pipeline(vec![resp_body.clone(), call("into binary", vec![])?])
+        } else {
+            ok_value_expr(resp_body.clone(), command.structured.as_ref())?
+        };
         arms.push(("200..299".to_string(), ok_record(ok_val)));
+        // Order: exact status codes first, then 1XX/3XX/4XX/5XX classes, then `default` fallback.
+        let mut exact_variants = Vec::new();
+        let mut class_variants = Vec::new();
+        let mut default_variant = None;
         for variant in &command.errors {
-            let Some(ErrorMatcher::HttpStatus { status }) = &variant.matcher else {
-                return Err(SyntaxError(format!(
-                    "HTTP error `{}` requires a status code matcher",
-                    variant.tag
-                )));
-            };
-            let data = err_value_expr(resp_body.clone(), variant)?;
-            arms.push((status.to_string(), err_record(&variant.tag, data)));
+            match &variant.matcher {
+                Some(ErrorMatcher::HttpStatus { status }) => {
+                    exact_variants.push((status.to_string(), variant));
+                }
+                Some(ErrorMatcher::HttpStatusClass { class }) => {
+                    class_variants.push((format!("{class}00..{class}99"), variant));
+                }
+                Some(ErrorMatcher::HttpDefault) => {
+                    default_variant = Some(variant);
+                }
+                _ => {
+                    return Err(SyntaxError(format!(
+                        "HTTP error `{}` requires a status code, class (4XX/5XX), or `default` matcher",
+                        variant.tag
+                    )));
+                }
+            }
         }
-        arms.push((
-            "$status".to_string(),
-            defect_expr(
-                r#"$"($resp.method | str uppercase) ($resp.url) answered undeclared status ($status)\n($resp.body)""#,
-            )?,
-        ));
+        for (pattern, variant) in exact_variants.into_iter().chain(class_variants) {
+            let data = err_value_expr(resp_body.clone(), variant)?;
+            arms.push((pattern, err_record(&variant.tag, data)));
+        }
+        if let Some(variant) = default_variant {
+            let data = err_value_expr(resp_body.clone(), variant)?;
+            arms.push(("_".to_string(), err_record(&variant.tag, data)));
+        } else {
+            arms.push((
+                "$status".to_string(),
+                defect_expr(
+                    r#"$"($resp.method | str uppercase) ($resp.url) answered undeclared status ($status)\n($resp.body)""#,
+                )?,
+            ));
+        }
         stmts.push(Stmt::Pipeline(vec![Expr::Match {
             scrutinee: Box::new(Expr::Cell {
                 var: resp,
@@ -201,7 +233,9 @@ fn wrapper(tree: &CommandTree, service: &Service, command: &Command) -> Result<D
                 };
                 let run = call(
                     "nus request",
-                    vec![request_record(tree, service, base, request, carried)?],
+                    vec![request_record(
+                        tree, service, command, base, request, carried,
+                    )?],
                 )?;
                 body.push(Stmt::Let {
                     name: text,
@@ -216,6 +250,7 @@ fn wrapper(tree: &CommandTree, service: &Service, command: &Command) -> Result<D
                     vec![request_record(
                         tree,
                         service,
+                        command,
                         base,
                         request,
                         Ident::new("in")?,
@@ -225,16 +260,24 @@ fn wrapper(tree: &CommandTree, service: &Service, command: &Command) -> Result<D
                 stages.extend(decode_stages(structured)?);
                 vec![Stmt::Pipeline(stages)]
             }
-            None => vec![Stmt::Pipeline(vec![call(
-                "nus request",
-                vec![request_record(
-                    tree,
-                    service,
-                    base,
-                    request,
-                    Ident::new("in")?,
-                )?],
-            )?])],
+            None => {
+                let run = call(
+                    "nus request",
+                    vec![request_record(
+                        tree,
+                        service,
+                        command,
+                        base,
+                        request,
+                        Ident::new("in")?,
+                    )?],
+                )?;
+                if output.as_str() == "binary" {
+                    vec![Stmt::Pipeline(vec![run, call("into binary", vec![])?])]
+                } else {
+                    vec![Stmt::Pipeline(vec![run])]
+                }
+            }
         }
     };
     Ok(Def {
@@ -252,6 +295,7 @@ fn wrapper(tree: &CommandTree, service: &Service, command: &Command) -> Result<D
 fn request_record(
     tree: &CommandTree,
     service: &Service,
+    command: &Command,
     base: Expr,
     request: &Request,
     carried: Ident,
@@ -279,7 +323,30 @@ fn request_record(
             .params
             .iter()
             .filter(|wire| wire.location == location)
-            .map(|wire| Ok((wire.name.clone(), Expr::Var(Ident::new(&wire.var)?))))
+            .map(|wire| {
+                let var = Ident::new(&wire.var)?;
+                let param = command
+                    .positionals
+                    .iter()
+                    .chain(command.flags.iter())
+                    .find(|p| p.var == wire.var);
+                let expr = match param {
+                    Some(p) if p.kind == ParamKind::Switch => {
+                        if let Some(neg) = &p.negate {
+                            let neg_var = Ident::new(neg.replace('-', "_"))?;
+                            Expr::Raw(format!(
+                                "(if ${} {{ true }} else if ${} {{ false }} else {{ null }})",
+                                var.as_str(),
+                                neg_var.as_str()
+                            ))
+                        } else {
+                            Expr::Raw(format!("(if ${} {{ true }} else {{ null }})", var.as_str()))
+                        }
+                    }
+                    _ => Expr::Var(var),
+                };
+                Ok((wire.name.clone(), expr))
+            })
             .collect::<Result<Vec<_>, SyntaxError>>()
             .map(Expr::Record)
     };

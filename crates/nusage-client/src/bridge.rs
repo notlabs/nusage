@@ -376,16 +376,40 @@ impl McpBridgeState {
         if let Some(cat) = self.cache.read().await.catalog.clone() {
             return Ok(cat);
         }
+        let peer = self.upstream.peer_info();
+        let has_resources = peer
+            .as_ref()
+            .is_none_or(|p| p.capabilities.resources.is_some());
+        let has_prompts = peer
+            .as_ref()
+            .is_none_or(|p| p.capabilities.prompts.is_some());
         let tools = self
             .upstream
             .list_all_tools()
             .await
             .map_err(|e| Error::Mcp(format!("tools/list failed: {e}")))?;
-        let resources = self.upstream.list_all_resources().await.unwrap_or_default();
-        let prompts = self.upstream.list_all_prompts().await.unwrap_or_default();
+        let resources = if has_resources {
+            self.upstream.list_all_resources().await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let resource_templates = if has_resources {
+            self.upstream
+                .list_all_resource_templates()
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let prompts = if has_prompts {
+            self.upstream.list_all_prompts().await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let cat = Introspected {
             tools,
             resources,
+            resource_templates,
             prompts,
         };
         let mut guard = self.cache.write().await;
@@ -866,6 +890,7 @@ impl WebMcpState {
         Introspected {
             tools: self.active_tools().await,
             resources: Vec::new(),
+            resource_templates: Vec::new(),
             prompts: Vec::new(),
         }
     }

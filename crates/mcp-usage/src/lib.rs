@@ -1,13 +1,13 @@
-//! Convert an MCP server catalog (introspected via `rmcp` over stdio or Streamable HTTP, or loaded from a snapshot JSON) into a canonical `.usage.kdl` spec, `.mcp.kdl` wire mapping, and bundled Draft 2020-12 JSON Schemas.
+//! Convert an MCP server catalog (introspected via `rmcp` over stdio, Streamable HTTP, or WebMCP, or loaded from a snapshot JSON) into a canonical `.usage.kdl` spec, `.mcp.kdl` wire mapping, optional capability/effect overlay, and bundled Draft 2020-12 JSON Schemas.
 //!
-//! Models tools (with `nusage-effect` derived from `ToolAnnotations` and `outputSchema` wired to `output json`), resources (`resources list` / `resources read`), prompts (`prompts list` / `prompt <name>`), and MCP `completion/complete` as Usage `complete run=` providers.
+//! Models tools (with `effect=` and `nusage-effect` derived from `ToolAnnotations`, `$ref`/`$defs`/`anyOf`/`oneOf`/`allOf` input schema resolution, and `outputSchema` wired to `output json`), resources (`resources list` / `resources templates` / `resources read`), prompts (`prompts list` / `prompts <name>`), and MCP `completion/complete` as Usage `complete run=` providers.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rmcp::model::{Prompt, Resource, Tool, ToolAnnotations};
+use rmcp::model::{Prompt, Resource, ResourceTemplate, Tool, ToolAnnotations};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -18,17 +18,21 @@ pub struct Options {
     pub name: Option<String>,
     /// Spec `bin` (defaults to `name`).
     pub bin: Option<String>,
-    /// Transport: `"stdio"` (default) or `"http"`.
+    /// Transport: `"stdio"` (default), `"http"`, or `"webmcp"`.
     pub transport: Option<String>,
-    /// Streamable HTTP endpoint URL (for `transport = "http"`).
+    /// Streamable HTTP or WebMCP CDP endpoint URL.
     pub endpoint: Option<String>,
     /// Executable command (for `transport = "stdio"`).
     pub command: Option<String>,
     /// Arguments passed to the stdio executable.
     pub args: Vec<String>,
-    /// Authentication schemes (`bearer`, `header:<Name>`).
+    /// Extra HTTP headers recorded for completion helpers.
+    pub headers: BTreeMap<String, String>,
+    /// Optional CDP flat-session `sessionId` (for `transport = "webmcp"`).
+    pub session_id: Option<String>,
+    /// Authentication schemes (`bearer`, `header:<Name>`, `basic`).
     pub auths: Vec<String>,
-    /// Emit a self-contained `usage mount run=` fragment (omits top-level `name`/`bin` and external `schemas/*.schema.json` file references so stdout or `/usage.kdl` parses from any cwd).
+    /// Emit a self-contained `usage mount run=` fragment (omits top-level `name`/`bin` and external `schemas/*.schema.json` file references so stdout parses from any cwd).
     pub mount: bool,
 }
 
@@ -41,18 +45,23 @@ pub struct Catalog {
     /// Declared MCP resources (`resources/list`).
     #[serde(default)]
     pub resources: Vec<Resource>,
+    /// Declared MCP resource templates (`resources/templates/list`).
+    #[serde(default)]
+    pub resource_templates: Vec<ResourceTemplate>,
     /// Declared MCP prompts (`prompts/list`).
     #[serde(default)]
     pub prompts: Vec<Prompt>,
 }
 
-/// Generated canonical `.usage.kdl`, `.mcp.kdl` mapping, and bundled JSON Schemas.
+/// Generated canonical `.usage.kdl`, `.mcp.kdl` mapping, overlay, and bundled JSON Schemas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transformed {
     /// Canonical `.usage.kdl` spec.
     pub spec: String,
     /// Companion `.mcp.kdl` mapping.
     pub mcp: String,
+    /// Optional capability/effect overlay (`nusage-require` and `nusage-effect`).
+    pub overlay: Option<String>,
     /// Bundled Draft 2020-12 JSON Schemas (`schemas/...`).
     pub schemas: BTreeMap<String, Value>,
 }
@@ -98,6 +107,9 @@ pub fn transform(catalog: &Catalog, options: &Options) -> Result<Transformed, Er
     for a in &options.args {
         mcp_nodes.push(Node::new("arg").arg(a));
     }
+    if let Some(sid) = options.session_id.as_deref().filter(|s| !s.is_empty()) {
+        mcp_nodes.push(Node::new("session_id").arg(sid));
+    }
     for auth in &options.auths {
         if let Some((kind, param)) = auth.split_once(':') {
             mcp_nodes.push(Node::new("auth").arg(kind).prop("name", param));
@@ -106,32 +118,59 @@ pub fn transform(catalog: &Catalog, options: &Options) -> Result<Transformed, Er
         }
     }
 
+    let mut overlay_nodes = build_auth_requirements(&bin, &options.auths);
     let mut schemas = BTreeMap::new();
     let mut used_cmds = BTreeSet::new();
 
     for tool in &catalog.tools {
         let cmd_name = unique_name(kebab_case(&tool.name), &mut used_cmds);
-        let (s_cmd, m_cmd) = build_tool_nodes(tool, &cmd_name, &mut schemas, options.mount);
+        let (s_cmd, m_cmd, o_cmd) = build_tool_nodes(tool, &cmd_name, &mut schemas, options.mount);
         spec_nodes.push(s_cmd);
         mcp_nodes.push(m_cmd);
+        overlay_nodes.push(o_cmd);
     }
 
-    // Resources subgroup (when server declares any resources)
-    if !catalog.resources.is_empty() {
+    // Resources subgroup (when server declares any resources or resource templates)
+    if !catalog.resources.is_empty() || !catalog.resource_templates.is_empty() {
         let mut res_group = Node::new("cmd")
             .arg("resources")
             .prop("help", "Inspect and read MCP server resources");
-        let mut res_list = Node::new("cmd")
-            .arg("list")
-            .prop("help", "List available MCP resources")
-            .prop("effect", "read");
-        res_list.push(
-            Node::new("output")
-                .arg("json")
-                .prop("framing", "json")
-                .prop_bool("default", true),
-        );
-        res_group.push(res_list);
+        if !catalog.resources.is_empty() {
+            let mut res_list = Node::new("cmd")
+                .arg("list")
+                .prop("help", "List available MCP resources")
+                .prop("effect", "read");
+            res_list.push(
+                Node::new("output")
+                    .arg("json")
+                    .prop("framing", "json")
+                    .prop_bool("default", true),
+            );
+            res_group.push(res_list);
+            mcp_nodes.push(
+                Node::new("cmd")
+                    .arg("resources list")
+                    .prop("kind", "resources_list"),
+            );
+        }
+        if !catalog.resource_templates.is_empty() {
+            let mut res_templates = Node::new("cmd")
+                .arg("templates")
+                .prop("help", "List available MCP resource URI templates")
+                .prop("effect", "read");
+            res_templates.push(
+                Node::new("output")
+                    .arg("json")
+                    .prop("framing", "json")
+                    .prop_bool("default", true),
+            );
+            res_group.push(res_templates);
+            mcp_nodes.push(
+                Node::new("cmd")
+                    .arg("resources templates")
+                    .prop("kind", "resource_templates_list"),
+            );
+        }
 
         let mut res_read = Node::new("cmd")
             .arg("read")
@@ -139,8 +178,16 @@ pub fn transform(catalog: &Catalog, options: &Options) -> Result<Transformed, Er
             .prop("effect", "read");
         let mut uri_arg = Node::new("arg").arg("<uri>").prop("help", "Resource URI");
         let mut choices = Node::new("choices").prop_bool("strict", false);
+        let mut seen_uris = BTreeSet::new();
         for r in &catalog.resources {
-            choices = choices.arg(&r.uri);
+            if seen_uris.insert(r.uri.clone()) {
+                choices = choices.arg(&r.uri);
+            }
+        }
+        for t in &catalog.resource_templates {
+            if seen_uris.insert(t.uri_template.clone()) {
+                choices = choices.arg(&t.uri_template);
+            }
         }
         uri_arg.push(choices);
         res_read.push(uri_arg);
@@ -155,15 +202,18 @@ pub fn transform(catalog: &Catalog, options: &Options) -> Result<Transformed, Er
 
         mcp_nodes.push(
             Node::new("cmd")
-                .arg("resources list")
-                .prop("kind", "resources_list"),
-        );
-        mcp_nodes.push(
-            Node::new("cmd")
                 .arg("resources read")
                 .prop("kind", "resource_read")
                 .prop("uri_arg", "uri"),
         );
+
+        let mut res_overlay = Node::new("cmd").arg("resources");
+        res_overlay.push(
+            Node::new("nusage-effect")
+                .arg("observe")
+                .prop("authority", "network"),
+        );
+        overlay_nodes.push(res_overlay);
     }
 
     // Prompts subgroup (when server declares any prompts)
@@ -248,11 +298,20 @@ pub fn transform(catalog: &Catalog, options: &Options) -> Result<Transformed, Er
         }
         spec_nodes.push(prompts_group);
         spec_nodes.extend(completers);
+
+        let mut prompts_overlay = Node::new("cmd").arg("prompts");
+        prompts_overlay.push(
+            Node::new("nusage-effect")
+                .arg("observe")
+                .prop("authority", "network"),
+        );
+        overlay_nodes.push(prompts_overlay);
     }
 
     Ok(Transformed {
         spec: render_nodes(&spec_nodes),
         mcp: render_nodes(&mcp_nodes),
+        overlay: (!overlay_nodes.is_empty()).then(|| render_nodes(&overlay_nodes)),
         schemas,
     })
 }
@@ -264,19 +323,92 @@ fn mcp_complete_command(
     ref_name: &str,
     arg_name: &str,
 ) -> Option<String> {
-    let target = if transport == "http" {
-        options.endpoint.as_deref()?
-    } else {
-        options.command.as_deref()?
+    let target = match transport {
+        "http" | "webmcp" => options.endpoint.as_deref()?,
+        _ => options.command.as_deref()?,
     };
-    let args_json = serde_json::to_string(&options.args).ok()?;
-    Some(format!(
-        "nus mcp complete --transport {transport} --target '{}' --args-json '{}' --ref-kind {ref_kind} --ref-name '{}' --arg-name '{}' --prefix \"\" 2>/dev/null || true",
-        target.replace('\'', "'\\''"),
-        args_json.replace('\'', "'\\''"),
-        ref_name.replace('\'', "'\\''"),
-        arg_name.replace('\'', "'\\''"),
-    ))
+    let mut parts = vec![
+        "nus mcp complete --quiet".to_string(),
+        format!("--transport {transport}"),
+        format!("--target {}", shell_double_quote(target)),
+    ];
+    if !options.args.is_empty() {
+        let args_json = serde_json::to_string(&options.args).ok()?;
+        parts.push(format!("--args-json {}", shell_double_quote(&args_json)));
+    }
+    if !options.headers.is_empty() {
+        let headers_json = serde_json::to_string(&options.headers).ok()?;
+        parts.push(format!(
+            "--headers-json {}",
+            shell_double_quote(&headers_json)
+        ));
+    }
+    if let Some(sid) = options.session_id.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(format!("--session-id {}", shell_double_quote(sid)));
+    }
+    parts.push(format!("--ref-kind {ref_kind}"));
+    parts.push(format!("--ref-name {}", shell_double_quote(ref_name)));
+    parts.push(format!("--arg-name {}", shell_double_quote(arg_name)));
+    parts.push("--prefix={{ words[CURRENT] | shell_quote }}".to_string());
+    Some(parts.join(" "))
+}
+
+/// Quote a static command-line argument using double quotes so it parses cleanly under both POSIX `sh -c` and Windows `cmd /c` without POSIX-only single quotes.
+fn shell_double_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' | '"' | '$' | '`' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn build_auth_requirements(bin: &str, auths: &[String]) -> Vec<Node> {
+    let prefix = bin.to_ascii_uppercase().replace('-', "_");
+    let mut nodes = Vec::new();
+    for auth in auths {
+        if let Some((kind, param)) = auth.split_once(':') {
+            if kind.eq_ignore_ascii_case("header") {
+                nodes.push(
+                    Node::new("nusage-require")
+                        .arg("credential")
+                        .prop("name", param)
+                        .prop("env", format!("{prefix}_TOKEN")),
+                );
+            }
+        } else if auth.eq_ignore_ascii_case("bearer") {
+            let env = format!("{prefix}_TOKEN");
+            nodes.push(
+                Node::new("nusage-require")
+                    .arg("credential")
+                    .prop("name", &env)
+                    .prop("env", &env),
+            );
+        } else if auth.eq_ignore_ascii_case("basic") {
+            let user_env = format!("{prefix}_USER");
+            let pass_env = format!("{prefix}_PASSWORD");
+            nodes.push(
+                Node::new("nusage-require")
+                    .arg("credential")
+                    .prop("name", &user_env)
+                    .prop("env", &user_env),
+            );
+            nodes.push(
+                Node::new("nusage-require")
+                    .arg("credential")
+                    .prop("name", &pass_env)
+                    .prop("env", &pass_env),
+            );
+        }
+    }
+    nodes
 }
 
 fn build_tool_nodes(
@@ -284,7 +416,7 @@ fn build_tool_nodes(
     cmd_name: &str,
     schemas: &mut BTreeMap<String, Value>,
     mount: bool,
-) -> (Node, Node) {
+) -> (Node, Node, Node) {
     let mut s_cmd = Node::new("cmd").arg(cmd_name);
     if let Some(desc) = tool
         .description
@@ -297,24 +429,23 @@ fn build_tool_nodes(
     let effect = classify_effect(tool.annotations.as_ref());
     s_cmd = s_cmd.prop("effect", effect);
 
+    let (overlay_kind, overlay_authority) = overlay_effect(tool.annotations.as_ref());
+    let mut o_cmd = Node::new("cmd").arg(cmd_name);
+    o_cmd.push(
+        Node::new("nusage-effect")
+            .arg(overlay_kind)
+            .prop("authority", overlay_authority),
+    );
+
     let mut m_cmd = Node::new("cmd")
         .arg(cmd_name)
         .prop("kind", "tool")
         .prop("target", tool.name.as_ref());
 
-    let required_set: BTreeSet<&str> = tool
-        .input_schema
-        .get("required")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-
-    let props: BTreeMap<&str, &Value> = tool
-        .input_schema
-        .get("properties")
-        .and_then(Value::as_object)
-        .map(|m| m.iter().map(|(k, v)| (k.as_str(), v)).collect())
-        .unwrap_or_default();
+    let root_input = Value::Object(tool.input_schema.as_ref().clone());
+    let mut required_set: BTreeSet<&str> = BTreeSet::new();
+    let mut props: BTreeMap<&str, &Value> = BTreeMap::new();
+    collect_object_properties(&root_input, &root_input, &mut props, &mut required_set, 0);
 
     let mut has_complex = false;
     let mut complex_required = false;
@@ -322,26 +453,36 @@ fn build_tool_nodes(
 
     for (prop_name, prop_schema) in &props {
         let is_req = required_set.contains(prop_name);
-        if is_complex_schema(prop_schema) {
+        if is_complex_schema(prop_schema, &root_input, 0) {
             has_complex = true;
             if is_req {
                 complex_required = true;
             }
             if mount {
                 let flag_name = unique_name(kebab_case(prop_name), &mut used_flags);
-                s_cmd.push(complex_schema_flag(prop_schema, &flag_name, is_req));
-                m_cmd.push(Node::new("arg").arg(*prop_name).prop("flag", &flag_name));
+                s_cmd.push(complex_schema_flag(
+                    prop_schema,
+                    &root_input,
+                    &flag_name,
+                    is_req,
+                ));
+                m_cmd.push(
+                    Node::new("arg")
+                        .arg(*prop_name)
+                        .prop("flag", &flag_name)
+                        .prop_bool("json", true),
+                );
             }
             continue;
         }
         let flag_name = unique_name(kebab_case(prop_name), &mut used_flags);
-        s_cmd.push(schema_flag(prop_schema, &flag_name, is_req));
+        s_cmd.push(schema_flag(prop_schema, &root_input, &flag_name, is_req));
         m_cmd.push(Node::new("arg").arg(*prop_name).prop("flag", &flag_name));
     }
 
     if has_complex && !mount {
         let input_schema_path = format!("schemas/{cmd_name}.input.schema.json");
-        let mut full_input = Value::Object(tool.input_schema.as_ref().clone());
+        let mut full_input = root_input;
         if let Some(obj) = full_input.as_object_mut() {
             obj.entry("$schema".to_string()).or_insert_with(|| {
                 Value::String("https://json-schema.org/draft/2020-12/schema".into())
@@ -372,7 +513,7 @@ fn build_tool_nodes(
     }
     s_cmd.push(out);
 
-    (s_cmd, m_cmd)
+    (s_cmd, m_cmd, o_cmd)
 }
 
 fn classify_effect(ann: Option<&ToolAnnotations>) -> &'static str {
@@ -388,41 +529,357 @@ fn classify_effect(ann: Option<&ToolAnnotations>) -> &'static str {
     }
 }
 
-fn schema_primary_type(schema: &Value) -> Option<&str> {
-    match schema.get("type") {
-        Some(Value::String(s)) => Some(s.as_str()),
-        Some(Value::Array(arr)) => arr.iter().filter_map(Value::as_str).find(|t| *t != "null"),
-        _ => None,
-    }
-}
-
-fn is_complex_schema(schema: &Value) -> bool {
-    match schema_primary_type(schema) {
-        Some("object") => true,
-        Some("array") => schema.get("items").is_some_and(|items| {
-            matches!(schema_primary_type(items), Some("object" | "array"))
-                || items.get("properties").is_some()
-        }),
-        _ => schema.get("properties").is_some(),
-    }
-}
-
-fn complex_schema_flag(schema: &Value, flag_name: &str, required: bool) -> Node {
-    let mut f = Node::new("flag").arg(format!("--{flag_name} <json>"));
-    if required {
-        f = f.prop_bool("required", true);
-    }
-    let kind = if schema_primary_type(schema) == Some("array") {
-        "JSON array"
+fn overlay_effect(ann: Option<&ToolAnnotations>) -> (&'static str, &'static str) {
+    let authority = if ann.is_some_and(|a| a.open_world_hint == Some(false)) {
+        "workspace"
     } else {
-        "JSON object"
+        "network"
     };
-    let help = match schema
+    let kind = if ann.is_some_and(|a| a.read_only_hint == Some(true)) {
+        if authority == "workspace" {
+            "read"
+        } else {
+            "observe"
+        }
+    } else if ann.is_some_and(|a| a.destructive_hint == Some(true)) {
+        if authority == "workspace" {
+            "write"
+        } else {
+            "mutate"
+        }
+    } else if ann.is_some_and(|a| a.idempotent_hint == Some(true)) || authority == "workspace" {
+        "write"
+    } else {
+        "mutate"
+    };
+    (kind, authority)
+}
+
+fn resolve_pointer<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
+    let pointer = reference.strip_prefix('#')?;
+    if pointer.is_empty() || pointer == "/" {
+        return Some(root);
+    }
+    let pointer = pointer.strip_prefix('/')?;
+    let mut cur = root;
+    for raw_seg in pointer.split('/') {
+        let seg = decode_pointer_segment(raw_seg);
+        match cur {
+            Value::Object(map) => cur = map.get(seg.as_str())?,
+            Value::Array(arr) => {
+                let idx: usize = seg.parse().ok()?;
+                cur = arr.get(idx)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(cur)
+}
+
+fn decode_pointer_segment(raw: &str) -> String {
+    let mut pct = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            pct.push(byte as char);
+            i += 3;
+            continue;
+        }
+        pct.push(bytes[i] as char);
+        i += 1;
+    }
+    pct.replace("~1", "/").replace("~0", "~")
+}
+
+fn resolve_ref<'a>(schema: &'a Value, root: &'a Value, depth: usize) -> &'a Value {
+    if depth >= 16 {
+        return schema;
+    }
+    if let Some(reference) = schema.get("$ref").and_then(Value::as_str)
+        && let Some(target) = resolve_pointer(root, reference)
+    {
+        return resolve_ref(target, root, depth + 1);
+    }
+    schema
+}
+
+fn schema_is_null_branch(schema: &Value, root: &Value, depth: usize) -> bool {
+    if depth >= 16 {
+        return false;
+    }
+    let resolved = resolve_ref(schema, root, depth);
+    resolved.get("type").and_then(Value::as_str) == Some("null")
+        || resolved.get("const").is_some_and(Value::is_null)
+}
+
+fn collect_object_properties<'a>(
+    schema: &'a Value,
+    root: &'a Value,
+    props: &mut BTreeMap<&'a str, &'a Value>,
+    required: &mut BTreeSet<&'a str>,
+    depth: usize,
+) {
+    if depth >= 16 {
+        return;
+    }
+    let resolved = resolve_ref(schema, root, depth);
+    if let Some(arr) = resolved.get("allOf").and_then(Value::as_array) {
+        for branch in arr {
+            collect_object_properties(branch, root, props, required, depth + 1);
+        }
+    }
+    if let Some(arr) = resolved.get("required").and_then(Value::as_array) {
+        for req in arr.iter().filter_map(Value::as_str) {
+            required.insert(req);
+        }
+    }
+    if let Some(obj) = resolved.get("properties").and_then(Value::as_object) {
+        for (k, v) in obj {
+            props.insert(k.as_str(), v);
+        }
+    }
+}
+
+fn schema_primary_type<'a>(schema: &'a Value, root: &'a Value, depth: usize) -> Option<&'a str> {
+    if depth >= 16 {
+        return None;
+    }
+    let resolved = resolve_ref(schema, root, depth);
+    match resolved.get("type") {
+        Some(Value::String(s)) if s != "null" => return Some(s.as_str()),
+        Some(Value::Array(arr)) => {
+            if let Some(ty) = arr.iter().filter_map(Value::as_str).find(|t| *t != "null") {
+                return Some(ty);
+            }
+        }
+        _ => {}
+    }
+    for kw in ["anyOf", "oneOf", "allOf"] {
+        if let Some(branches) = resolved.get(kw).and_then(Value::as_array) {
+            for branch in branches {
+                if !schema_is_null_branch(branch, root, depth + 1)
+                    && let Some(ty) = schema_primary_type(branch, root, depth + 1)
+                {
+                    return Some(ty);
+                }
+            }
+        }
+    }
+    if resolved.get("properties").is_some()
+        || resolved
+            .get("additionalProperties")
+            .is_some_and(Value::is_object)
+    {
+        return Some("object");
+    }
+    if resolved.get("items").is_some() {
+        return Some("array");
+    }
+    if let Some(arr) = resolved.get("enum").and_then(Value::as_array) {
+        if arr.iter().any(Value::is_string) {
+            return Some("string");
+        }
+        if arr.iter().any(Value::is_i64) {
+            return Some("integer");
+        }
+        if arr.iter().any(Value::is_f64) {
+            return Some("number");
+        }
+        if arr.iter().any(Value::is_boolean) {
+            return Some("boolean");
+        }
+    }
+    if let Some(c) = resolved.get("const") {
+        return match c {
+            Value::String(_) => Some("string"),
+            Value::Bool(_) => Some("boolean"),
+            Value::Number(n) if n.is_i64() || n.is_u64() => Some("integer"),
+            Value::Number(_) => Some("number"),
+            Value::Array(_) => Some("array"),
+            Value::Object(_) => Some("object"),
+            Value::Null => None,
+        };
+    }
+    None
+}
+
+fn schema_format<'a>(schema: &'a Value, root: &'a Value, depth: usize) -> Option<&'a str> {
+    if depth >= 16 {
+        return None;
+    }
+    if let Some(fmt) = schema.get("format").and_then(Value::as_str) {
+        return Some(fmt);
+    }
+    let resolved = resolve_ref(schema, root, depth);
+    if let Some(fmt) = resolved.get("format").and_then(Value::as_str) {
+        return Some(fmt);
+    }
+    for kw in ["anyOf", "oneOf", "allOf"] {
+        if let Some(branches) = resolved.get(kw).and_then(Value::as_array) {
+            for branch in branches {
+                if !schema_is_null_branch(branch, root, depth + 1)
+                    && let Some(fmt) = schema_format(branch, root, depth + 1)
+                {
+                    return Some(fmt);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn schema_description(schema: &Value, root: &Value, depth: usize) -> Option<String> {
+    if depth >= 16 {
+        return None;
+    }
+    if let Some(desc) = schema
         .get("description")
         .and_then(Value::as_str)
         .map(one_line)
         .filter(|s| !s.is_empty())
     {
+        return Some(desc);
+    }
+    let resolved = resolve_ref(schema, root, depth);
+    if !std::ptr::eq(resolved, schema)
+        && let Some(desc) = resolved
+            .get("description")
+            .and_then(Value::as_str)
+            .map(one_line)
+            .filter(|s| !s.is_empty())
+    {
+        return Some(desc);
+    }
+    for kw in ["anyOf", "oneOf", "allOf"] {
+        if let Some(branches) = resolved.get(kw).and_then(Value::as_array) {
+            for branch in branches {
+                if !schema_is_null_branch(branch, root, depth + 1)
+                    && let Some(desc) = schema_description(branch, root, depth + 1)
+                {
+                    return Some(desc);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn schema_items<'a>(schema: &'a Value, root: &'a Value, depth: usize) -> Option<&'a Value> {
+    if depth >= 16 {
+        return None;
+    }
+    let resolved = resolve_ref(schema, root, depth);
+    if let Some(items) = resolved.get("items") {
+        return Some(items);
+    }
+    for kw in ["anyOf", "oneOf", "allOf"] {
+        if let Some(branches) = resolved.get(kw).and_then(Value::as_array) {
+            for branch in branches {
+                if !schema_is_null_branch(branch, root, depth + 1)
+                    && let Some(items) = schema_items(branch, root, depth + 1)
+                {
+                    return Some(items);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn schema_enum_values(schema: &Value, root: &Value, depth: usize) -> Vec<String> {
+    if depth >= 16 {
+        return Vec::new();
+    }
+    let resolved = resolve_ref(schema, root, depth);
+    if let Some(arr) = resolved.get("enum").and_then(Value::as_array) {
+        return arr
+            .iter()
+            .filter_map(|v| match v {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .collect();
+    }
+    if let Some(c) = resolved.get("const") {
+        return match c {
+            Value::String(s) => vec![s.clone()],
+            Value::Number(n) => vec![n.to_string()],
+            _ => Vec::new(),
+        };
+    }
+    for kw in ["anyOf", "oneOf", "allOf"] {
+        if let Some(branches) = resolved.get(kw).and_then(Value::as_array) {
+            let mut vals = Vec::new();
+            let mut seen = BTreeSet::new();
+            for branch in branches {
+                if schema_is_null_branch(branch, root, depth + 1) {
+                    continue;
+                }
+                for v in schema_enum_values(branch, root, depth + 1) {
+                    if seen.insert(v.clone()) {
+                        vals.push(v);
+                    }
+                }
+            }
+            if !vals.is_empty() {
+                return vals;
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn is_complex_schema(schema: &Value, root: &Value, depth: usize) -> bool {
+    if depth >= 16 {
+        return false;
+    }
+    let resolved = resolve_ref(schema, root, depth);
+    if resolved.get("properties").is_some()
+        || resolved
+            .get("additionalProperties")
+            .is_some_and(Value::is_object)
+    {
+        return true;
+    }
+    for kw in ["anyOf", "oneOf", "allOf"] {
+        if let Some(branches) = resolved.get(kw).and_then(Value::as_array)
+            && branches
+                .iter()
+                .filter(|b| !schema_is_null_branch(b, root, depth + 1))
+                .any(|b| is_complex_schema(b, root, depth + 1))
+        {
+            return true;
+        }
+    }
+    match schema_primary_type(resolved, root, depth) {
+        Some("object") => true,
+        Some("array") => schema_items(resolved, root, depth).is_some_and(|items| {
+            matches!(
+                schema_primary_type(items, root, depth + 1),
+                Some("object" | "array")
+            ) || is_complex_schema(items, root, depth + 1)
+        }),
+        _ => false,
+    }
+}
+
+fn complex_schema_flag(schema: &Value, root: &Value, flag_name: &str, required: bool) -> Node {
+    let mut f = Node::new("flag").arg(format!("--{flag_name} <json>"));
+    if required {
+        f = f.prop_bool("required", true);
+    }
+    let kind = if schema_primary_type(schema, root, 0) == Some("array") {
+        "JSON array"
+    } else {
+        "JSON object"
+    };
+    let help = match schema_description(schema, root, 0) {
         Some(desc) => format!("{desc} ({kind})"),
         None => kind.to_string(),
     };
@@ -430,15 +887,11 @@ fn complex_schema_flag(schema: &Value, flag_name: &str, required: bool) -> Node 
     f
 }
 
-fn schema_flag(schema: &Value, flag_name: &str, required: bool) -> Node {
-    let ty_str = schema_primary_type(schema);
+fn schema_flag(schema: &Value, root: &Value, flag_name: &str, required: bool) -> Node {
+    let ty_str = schema_primary_type(schema, root, 0);
     let is_array = ty_str == Some("array");
     let is_bool = ty_str == Some("boolean");
-    let desc = schema
-        .get("description")
-        .and_then(Value::as_str)
-        .map(one_line)
-        .filter(|s| !s.is_empty());
+    let desc = schema_description(schema, root, 0);
 
     if is_bool && !required {
         let mut f = Node::new("flag").arg(format!("--{flag_name}"));
@@ -449,15 +902,22 @@ fn schema_flag(schema: &Value, flag_name: &str, required: bool) -> Node {
     }
 
     let placeholder = flag_name.replace('-', "_");
+    let item_schema = if is_array {
+        schema_items(schema, root, 0).unwrap_or(schema)
+    } else {
+        schema
+    };
     let item_ty = if is_array {
-        schema.get("items").and_then(schema_primary_type)
+        schema_primary_type(item_schema, root, 0)
     } else {
         ty_str
     };
-    let ty_annot = match item_ty {
-        Some("integer") => Some("int"),
-        Some("number") => Some("float"),
-        Some("boolean") => Some("bool"),
+    let item_fmt = schema_format(item_schema, root, 0);
+    let ty_annot = match (item_ty, item_fmt) {
+        (Some("integer"), _) => Some("int"),
+        (Some("number"), _) => Some("float"),
+        (Some("boolean"), _) => Some("bool"),
+        (Some("string") | None, Some("date-time")) => Some("datetime"),
         _ => None,
     };
 
@@ -474,27 +934,13 @@ fn schema_flag(schema: &Value, flag_name: &str, required: bool) -> Node {
     if let Some(h) = desc {
         f = f.prop("help", h);
     }
-    let enum_holder = if is_array {
-        schema.get("items").unwrap_or(schema)
-    } else {
-        schema
-    };
-    if let Some(arr) = enum_holder.get("enum").and_then(Value::as_array) {
-        let vals: Vec<String> = arr
-            .iter()
-            .filter_map(|v| match v {
-                Value::String(s) => Some(s.clone()),
-                Value::Number(n) => Some(n.to_string()),
-                _ => None,
-            })
-            .collect();
-        if !vals.is_empty() {
-            let mut c = Node::new("choices");
-            for v in vals {
-                c = c.arg(v);
-            }
-            f.push(c);
+    let vals = schema_enum_values(item_schema, root, 0);
+    if !vals.is_empty() {
+        let mut c = Node::new("choices");
+        for v in vals {
+            c = c.arg(v);
         }
+        f.push(c);
     }
     f
 }
@@ -823,6 +1269,175 @@ mod tests {
             standard
                 .mcp
                 .contains("body schema=\"schemas/batch-update.input.schema.json\"")
+        );
+    }
+
+    #[test]
+    fn resolves_defs_anyof_oneof_resource_templates_completer_and_overlay() {
+        let input_schema = serde_json::from_value(json!({
+            "type": "object",
+            "$defs": {
+                "SortMode": {
+                    "type": "string",
+                    "enum": ["asc", "desc"],
+                    "description": "Sort direction"
+                },
+                "FilterSpec": {
+                    "type": "object",
+                    "properties": { "tag": { "type": "string" } }
+                }
+            },
+            "required": ["since"],
+            "properties": {
+                "limit": {
+                    "anyOf": [{ "type": "integer" }, { "type": "null" }],
+                    "description": "Max items"
+                },
+                "since": {
+                    "oneOf": [{ "type": "string", "format": "date-time" }, { "type": "null" }]
+                },
+                "mode": {
+                    "anyOf": [{ "$ref": "#/$defs/SortMode" }, { "type": "null" }]
+                },
+                "filter": {
+                    "anyOf": [{ "$ref": "#/$defs/FilterSpec" }, { "type": "null" }]
+                }
+            }
+        }))
+        .unwrap();
+
+        let mut ann_local_idemp = ToolAnnotations::default();
+        ann_local_idemp.idempotent_hint = Some(true);
+        ann_local_idemp.open_world_hint = Some(false);
+        let tool = Tool::new("sync_index", "Sync local index", Arc::new(input_schema))
+            .with_annotations(ann_local_idemp);
+
+        let mut ann_local_read = ToolAnnotations::default();
+        ann_local_read.read_only_hint = Some(true);
+        ann_local_read.open_world_hint = Some(false);
+        let empty_schema = serde_json::from_value(json!({ "type": "object" })).unwrap();
+        let read_tool = Tool::new("read_index", "Read local index", Arc::new(empty_schema))
+            .with_annotations(ann_local_read);
+
+        let tmpl: ResourceTemplate = serde_json::from_value(json!({
+            "uriTemplate": "file:///{path}",
+            "name": "workspace-file",
+            "description": "Workspace file by path"
+        }))
+        .unwrap();
+        let prompt: Prompt = serde_json::from_value(json!({
+            "name": "review_pr",
+            "description": "Review pull request",
+            "arguments": [{ "name": "branch", "required": true }]
+        }))
+        .unwrap();
+
+        let cat = Catalog {
+            tools: vec![tool, read_tool],
+            resources: Vec::new(),
+            resource_templates: vec![tmpl],
+            prompts: vec![prompt],
+        };
+        let mut headers = BTreeMap::new();
+        headers.insert("X-Tenant".into(), "acme".into());
+
+        let out = transform(
+            &cat,
+            &Options {
+                name: Some("browser".into()),
+                transport: Some("webmcp".into()),
+                endpoint: Some("ws://127.0.0.1:9222/devtools/browser".into()),
+                headers,
+                session_id: Some("sess-1".into()),
+                auths: vec!["bearer".into()],
+                mount: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Resolved `$defs` + `anyOf`/`oneOf` + `date-time` types
+        assert!(
+            out.spec.contains("flag (int)\"--limit <limit>\""),
+            "{}",
+            out.spec
+        );
+        assert!(
+            out.spec
+                .contains("flag (datetime)\"--since <since>\" required=#true"),
+            "{}",
+            out.spec
+        );
+        assert!(
+            out.spec.contains("choices \"asc\" \"desc\""),
+            "{}",
+            out.spec
+        );
+        // Complex `$ref` behind `anyOf` triggers body schema in non-mount mode.
+        assert!(
+            out.mcp
+                .contains("body schema=\"schemas/sync-index.input.schema.json\""),
+            "{}",
+            out.mcp
+        );
+        // Resource templates command + URI template choice.
+        assert!(out.spec.contains("cmd \"templates\""), "{}", out.spec);
+        assert!(out.spec.contains("file:///{path}"), "{}", out.spec);
+        assert!(
+            out.mcp
+                .contains("cmd \"resources templates\" kind=\"resource_templates_list\""),
+            "{}",
+            out.mcp
+        );
+        // WebMCP transport + session_id + cross-platform completer.
+        assert!(out.mcp.contains("transport \"webmcp\""), "{}", out.mcp);
+        assert!(out.mcp.contains("session_id \"sess-1\""), "{}", out.mcp);
+        assert!(
+            out.spec
+                .contains("--prefix={{ words[CURRENT] | shell_quote }}"),
+            "{}",
+            out.spec
+        );
+        assert!(out.spec.contains("--headers-json"), "{}", out.spec);
+        assert!(out.spec.contains("--session-id"), "{}", out.spec);
+        assert!(
+            out.spec.contains("nus mcp complete --quiet"),
+            "{}",
+            out.spec
+        );
+        assert!(!out.spec.contains("2>/dev/null"), "{}", out.spec);
+
+        // Overlay maps auth + openWorldHint/idempotentHint/readOnlyHint.
+        let overlay = out.overlay.as_deref().expect("overlay");
+        assert!(
+            overlay.contains("nusage-require \"credential\" name=\"BROWSER_TOKEN\""),
+            "{overlay}"
+        );
+        assert!(
+            overlay.contains("nusage-effect \"write\" authority=\"workspace\""),
+            "{overlay}"
+        );
+        assert!(
+            overlay.contains("nusage-effect \"read\" authority=\"workspace\""),
+            "{overlay}"
+        );
+
+        // Spec parses cleanly with `usage::Spec`.
+        let dir =
+            std::env::temp_dir().join(format!("mcp-usage-upgrade-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("schemas")).unwrap();
+        let spec_path = dir.join("browser.usage.kdl");
+        std::fs::write(&spec_path, &out.spec).unwrap();
+        for (rel, schema) in &out.schemas {
+            std::fs::write(dir.join(rel), serde_json::to_string_pretty(schema).unwrap()).unwrap();
+        }
+        let parsed = usage::Spec::parse_file(&spec_path).expect("valid usage KDL");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(parsed.cmd.subcommands.contains_key("sync-index"));
+        assert!(
+            parsed.cmd.subcommands["resources"]
+                .subcommands
+                .contains_key("templates")
         );
     }
 }

@@ -92,10 +92,18 @@ pub enum ErrorMatcher {
     ExitCode { code: u8, channel: ErrorChannel },
     /// Non-2xx HTTP status code (`100..=199` or `300..=599`).
     HttpStatus { status: u16 },
-    /// JSON-RPC 2.0 / OpenRPC error object `code`.
+    /// Non-2xx HTTP status class (`1XX`, `3XX`, `4XX`, or `5XX`).
+    HttpStatusClass { class: u8 },
+    /// Fallback matcher for any undeclared non-2xx HTTP status (`status="default"`).
+    HttpDefault,
+    /// JSON-RPC 2.0 / OpenRPC / MCP error object `code`.
     RpcCode { code: i64 },
     /// Canonical gRPC non-OK status name (e.g. `"NOT_FOUND"`, `"INVALID_ARGUMENT"`).
     GrpcStatus { status: String },
+    /// GraphQL error `extensions.code` string (e.g. `"UNAUTHENTICATED"`).
+    GraphqlCode { code: String },
+    /// MCP tool execution failure (`CallToolResult { isError: true }`).
+    McpToolError,
 }
 
 /// One declared `nusage-error` variant on a command or script header.
@@ -143,11 +151,23 @@ impl ErrorSpec {
             Some(ErrorMatcher::HttpStatus { status }) => {
                 out.push_str(&format!(" status={status}"));
             }
+            Some(ErrorMatcher::HttpStatusClass { class }) => {
+                out.push_str(&format!(" status=\"{class}XX\""));
+            }
+            Some(ErrorMatcher::HttpDefault) => {
+                out.push_str(" status=\"default\"");
+            }
             Some(ErrorMatcher::RpcCode { code }) => {
                 out.push_str(&format!(" rpc_code={code}"));
             }
             Some(ErrorMatcher::GrpcStatus { status }) => {
                 out.push_str(&format!(" grpc_status={status:?}"));
+            }
+            Some(ErrorMatcher::GraphqlCode { code }) => {
+                out.push_str(&format!(" graphql_code={code:?}"));
+            }
+            Some(ErrorMatcher::McpToolError) => {
+                out.push_str(" mcp_error=#true");
             }
             None => {}
         }
@@ -424,8 +444,12 @@ fn parse_error_node(
     let mut exit_code: Option<u8> = None;
     let mut channel: Option<ErrorChannel> = None;
     let mut http_status: Option<u16> = None;
+    let mut http_status_class: Option<u8> = None;
+    let mut http_default = false;
     let mut rpc_code: Option<i64> = None;
     let mut grpc_status: Option<String> = None;
+    let mut graphql_code: Option<String> = None;
+    let mut mcp_error = false;
     let mut framing: Option<String> = None;
     let mut media_type: Option<String> = None;
     let mut hide = false;
@@ -501,26 +525,46 @@ fn parse_error_node(
                     channel = Some(parsed);
                 }
                 "status" => {
-                    let Some(val) = entry.value().as_integer() else {
+                    if let Some(val) = entry.value().as_integer() {
+                        if !(100..=599).contains(&val) || (200..=299).contains(&val) {
+                            return Err(at(
+                                path,
+                                file,
+                                &format!(
+                                    "property `status` must be a non-2xx HTTP status (100..=599), got `{val}`"
+                                ),
+                            ));
+                        }
+                        http_status = Some(val as u16);
+                    } else if let Some(raw) = entry.value().as_string() {
+                        let upper = raw.trim().to_ascii_uppercase();
+                        if upper == "DEFAULT" {
+                            http_default = true;
+                        } else if upper.len() == 3
+                            && upper.ends_with("XX")
+                            && let Some(first) = upper.chars().next()
+                            && matches!(first, '1' | '3' | '4' | '5')
+                        {
+                            http_status_class = Some(first as u8 - b'0');
+                        } else {
+                            return Err(at(
+                                path,
+                                file,
+                                &format!(
+                                    "property `status` string must be `1XX`, `3XX`, `4XX`, `5XX`, or `default`, got `{raw}`"
+                                ),
+                            ));
+                        }
+                    } else {
                         return Err(at(
                             path,
                             file,
                             &format!(
-                                "property `status` must be an HTTP status integer, got `{}`",
+                                "property `status` must be an HTTP status integer or class (`4XX`, `5XX`, `default`), got `{}`",
                                 entry.value()
                             ),
                         ));
-                    };
-                    if !(100..=599).contains(&val) || (200..=299).contains(&val) {
-                        return Err(at(
-                            path,
-                            file,
-                            &format!(
-                                "property `status` must be a non-2xx HTTP status (100..=599), got `{val}`"
-                            ),
-                        ));
                     }
-                    http_status = Some(val as u16);
                 }
                 "rpc_code" => {
                     let Some(val) = entry.value().as_integer() else {
@@ -571,6 +615,43 @@ fn parse_error_node(
                         ));
                     }
                     grpc_status = Some(upper);
+                }
+                "graphql_code" => {
+                    let Some(raw) = entry.value().as_string() else {
+                        return Err(at(
+                            path,
+                            file,
+                            &format!(
+                                "property `graphql_code` must be a string, got `{}`",
+                                entry.value()
+                            ),
+                        ));
+                    };
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Err(at(path, file, "property `graphql_code` must be non-empty"));
+                    }
+                    graphql_code = Some(trimmed.to_string());
+                }
+                "mcp_error" => {
+                    let Some(val) = entry.value().as_bool() else {
+                        return Err(at(
+                            path,
+                            file,
+                            &format!(
+                                "property `mcp_error` must be a boolean, got `{}`",
+                                entry.value()
+                            ),
+                        ));
+                    };
+                    if !val {
+                        return Err(at(
+                            path,
+                            file,
+                            "property `mcp_error` must be `#true` when specified",
+                        ));
+                    }
+                    mcp_error = true;
                 }
                 "framing" => {
                     let Some(raw) = entry.value().as_string() else {
@@ -630,7 +711,7 @@ fn parse_error_node(
                         path,
                         file,
                         &format!(
-                            "unknown property `{other}` (expected code, channel, status, rpc_code, grpc_status, framing, media_type, help, or hide)"
+                            "unknown property `{other}` (expected code, channel, status, rpc_code, grpc_status, graphql_code, mcp_error, framing, media_type, help, or hide)"
                         ),
                     ));
                 }
@@ -644,14 +725,18 @@ fn parse_error_node(
 
     let matcher_count = usize::from(exit_code.is_some())
         + usize::from(http_status.is_some())
+        + usize::from(http_status_class.is_some())
+        + usize::from(http_default)
         + usize::from(rpc_code.is_some())
-        + usize::from(grpc_status.is_some());
+        + usize::from(grpc_status.is_some())
+        + usize::from(graphql_code.is_some())
+        + usize::from(mcp_error);
     if matcher_count > 1 {
         return Err(at(
             path,
             file,
             &format!(
-                "variant `{tag}` declares multiple wire matchers; specify at most one of code, status, rpc_code, or grpc_status"
+                "variant `{tag}` declares multiple wire matchers; specify at most one of code, status, rpc_code, grpc_status, graphql_code, or mcp_error"
             ),
         ));
     }
@@ -670,10 +755,20 @@ fn parse_error_node(
         })
     } else if let Some(status) = http_status {
         Some(ErrorMatcher::HttpStatus { status })
+    } else if let Some(class) = http_status_class {
+        Some(ErrorMatcher::HttpStatusClass { class })
+    } else if http_default {
+        Some(ErrorMatcher::HttpDefault)
     } else if let Some(code) = rpc_code {
         Some(ErrorMatcher::RpcCode { code })
+    } else if let Some(status) = grpc_status {
+        Some(ErrorMatcher::GrpcStatus { status })
+    } else if let Some(code) = graphql_code {
+        Some(ErrorMatcher::GraphqlCode { code })
+    } else if mcp_error {
+        Some(ErrorMatcher::McpToolError)
     } else {
-        grpc_status.map(|status| ErrorMatcher::GrpcStatus { status })
+        None
     };
 
     let mut schema: Option<String> = None;
@@ -843,8 +938,12 @@ fn describe_matcher(matcher: &ErrorMatcher) -> String {
     match matcher {
         ErrorMatcher::ExitCode { code, .. } => format!("code={code}"),
         ErrorMatcher::HttpStatus { status } => format!("status={status}"),
+        ErrorMatcher::HttpStatusClass { class } => format!("status=\"{class}XX\""),
+        ErrorMatcher::HttpDefault => "status=\"default\"".to_string(),
         ErrorMatcher::RpcCode { code } => format!("rpc_code={code}"),
         ErrorMatcher::GrpcStatus { status } => format!("grpc_status={status:?}"),
+        ErrorMatcher::GraphqlCode { code } => format!("graphql_code={code:?}"),
+        ErrorMatcher::McpToolError => "mcp_error=#true".to_string(),
     }
 }
 
