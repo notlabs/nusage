@@ -33,7 +33,9 @@ impl Validate {
 struct Held {
     schema: Schema,
     schema_json: serde_json::Value,
-    shape: Option<nusage_model::Shape>,
+    schema_path: std::path::PathBuf,
+    schema_span: Span,
+    shape: Result<nusage_model::Shape, nushell_schema::Error>,
     lines: bool,
     span: Span,
     findings: Vec<Value>,
@@ -53,16 +55,21 @@ impl Held {
         line: Option<usize>,
         val: &Value,
     ) -> Result<(), LabeledError> {
-        let document = if let Some(shape) = &self.shape {
-            match value::encode_document(val, shape, &self.schema_json) {
-                Ok(doc) => doc,
-                Err(why) => {
-                    self.findings.push(row(name, line, "", &why, self.span));
-                    return Ok(());
-                }
+        let shape = match &self.shape {
+            Ok(shape) => shape,
+            Err(err) => {
+                return Err(
+                    LabeledError::new(format!("{}: {err}", self.schema_path.display()))
+                        .with_label("schema cannot be read as a Nushell shape", self.schema_span),
+                );
             }
-        } else {
-            value::to_json(val)?
+        };
+        let document = match value::encode_document(val, shape, &self.schema_json) {
+            Ok(doc) => doc,
+            Err(why) => {
+                self.findings.push(row(name, line, "", &why, self.span));
+                return Ok(());
+            }
         };
         self.json(name, line, &document);
         Ok(())
@@ -135,25 +142,28 @@ impl Run for Validate {
     ) -> Result<PipelineData, LabeledError> {
         let span = args.head;
         let schema: Spanned<String> = args.req(0)?;
+        let schema_span = schema.span;
         let documents: Vec<Spanned<String>> = args.rest(1)?;
         let lines = args.has_flag("lines");
         let cwd = std::path::PathBuf::from(cx.cwd()?);
         let schema_path = cwd.join(&schema.item);
         let (text, spec_lines) = crate::validate::resolve_schema(&schema_path)
-            .map_err(|err| LabeledError::new(err).with_label("the schema", schema.span))?;
+            .map_err(|err| LabeledError::new(err).with_label("the schema", schema_span))?;
         let lines = lines || spec_lines;
         let schema_json: serde_json::Value = serde_json::from_str(&text).map_err(|err| {
             LabeledError::new(format!("{}: {err}", schema_path.display()))
-                .with_label("not JSON", schema.span)
+                .with_label("not JSON", schema_span)
         })?;
         let schema = Schema::new(&schema_json).map_err(|err| {
             LabeledError::new(format!("{}: {err}", schema_path.display()))
-                .with_label("not a schema in the dialect", schema.span)
+                .with_label("not a schema in the dialect", schema_span)
         })?;
-        let shape = nushell_schema::shape_of(&schema_json).ok();
+        let shape = nushell_schema::shape_of(&schema_json);
         let mut held = Held {
             schema,
             schema_json,
+            schema_path,
+            schema_span,
             shape,
             lines,
             span,
@@ -182,5 +192,98 @@ impl Run for Validate {
         }
         let findings = held.findings;
         Ok(PipelineData::value(Value::list(findings, span), None))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    struct TestCtx(PathBuf);
+
+    impl Context for TestCtx {
+        fn env(&self, _name: &str) -> Result<Option<String>, LabeledError> {
+            Ok(None)
+        }
+
+        fn environment(&self) -> Result<HashMap<String, Value>, LabeledError> {
+            Ok(HashMap::new())
+        }
+
+        fn cwd(&self) -> Result<String, LabeledError> {
+            Ok(self.0.to_string_lossy().into_owned())
+        }
+    }
+
+    #[test]
+    fn shape_errors_are_propagated_for_nu_values_while_raw_json_still_validates() {
+        let dir = tempfile::tempdir().unwrap();
+        // Valid JSON Schema in the dialect, but an undiscriminated union with `date-time`
+        // cannot be read as a Nu shape (`ConvertedInUnion`).
+        let schema_path = dir.path().join("undiscriminated.schema.json");
+        std::fs::write(
+            &schema_path,
+            r#"{
+                "oneOf": [
+                    {"type": "string"},
+                    {
+                        "type": "object",
+                        "required": ["at"],
+                        "properties": {"at": {"type": "string", "format": "date-time"}}
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let tree = super::super::tree().unwrap();
+        let cmd = Validate::new(&tree).unwrap();
+        let cx = TestCtx(dir.path().to_path_buf());
+        let args = Args::new(
+            Span::test_data(),
+            vec![Value::test_string("undiscriminated.schema.json")],
+            Vec::new(),
+        );
+
+        // 1. Raw JSON text validates cleanly (both conforming and failing documents).
+        let ok_raw = cmd
+            .run(
+                &cx,
+                &args,
+                PipelineData::value(
+                    Value::test_string(r#"{"at": "2026-03-22T01:02:03Z"}"#),
+                    None,
+                ),
+            )
+            .unwrap()
+            .into_value(Span::test_data())
+            .unwrap();
+        assert!(ok_raw.into_list().unwrap().is_empty());
+
+        let bad_raw = cmd
+            .run(
+                &cx,
+                &args,
+                PipelineData::value(Value::test_string(r#"{"at": "not-a-date"}"#), None),
+            )
+            .unwrap()
+            .into_value(Span::test_data())
+            .unwrap();
+        assert!(!bad_raw.into_list().unwrap().is_empty());
+
+        // 2. Native Nushell value propagates the `shape_of` error instead of silently falling back to `to_json`.
+        let nu_rec = Value::test_record(nusage_plugin::nu_protocol::record! {
+            "at" => Value::date("2026-03-22T01:02:03Z".parse().unwrap(), Span::test_data()),
+        });
+        let err = cmd
+            .run(&cx, &args, PipelineData::value(nu_rec, None))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("cannot be converted"),
+            "expected shape_of error to propagate, got: {err}"
+        );
     }
 }

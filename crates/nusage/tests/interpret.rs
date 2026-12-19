@@ -3043,7 +3043,7 @@ if $usage.flags.json {
     // 6. `nus generate` produces a conforming shim typed from the JSON Schema and preserves `--json`.
     let generated = nusage::generate(&dir.join("audit.nu"), None).unwrap();
     assert!(
-        generated.contains("nothing -> record<verdict: string, score: float>"),
+        generated.contains("nothing -> record<verdict: string, score: number>"),
         "{generated}"
     );
     let dual_generated = nusage::generate(&dir.join("dual.nu"), None).unwrap();
