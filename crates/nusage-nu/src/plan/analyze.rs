@@ -4,12 +4,15 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use nu_protocol::ast::{
-    Argument, Block, Call, Expr, Expression, ExternalArgument, ListItem, PathMember, RecordItem,
+    Argument, Assignment, Block, Call, Expr, Expression, ExternalArgument, ListItem, Operator,
+    PathMember, PipelineRedirection, RecordItem, RedirectionSource, RedirectionTarget,
 };
 use nu_protocol::{BlockId, DeclId, VarId};
 use nusage_spec::EffectKind;
 
-use super::catalog::{EffectCatalog, classify_effects, lookup_builtin_effect_paths};
+use super::catalog::{
+    EffectCatalog, classify_effects, is_external_fs_path, lookup_builtin_effect_paths,
+};
 use super::{
     ConstFunction, EffectEntry, EnvRead, Gate, MiseTaskCall, ParsedProgram, PlanDiagnostic,
     RequirementEntry, StaticAudit, ToolAudit, build_engine, parse_program, push_requirement,
@@ -88,6 +91,9 @@ pub(crate) fn analyze_static(
 
     // 1. Analyze every local `def` for purity & verify `@const` assertions.
     for &decl_id in &prog.local_decls {
+        if prog.is_prelude_decl(decl_id) {
+            continue;
+        }
         let decl = prog.working_set.get_decl(decl_id);
         let name = decl.name().to_string();
         if Some(decl_id) == prog.entrypoint_decl {
@@ -132,6 +138,18 @@ pub(crate) fn analyze_static(
                 "ambient $env.{} read at line {}",
                 env_r.name, env_r.line
             ));
+        }
+        for req in &fn_state.requirements {
+            if req.source.as_deref() == Some("env_read") {
+                continue;
+            }
+            violations.push(format!(
+                "requirement `{}` at line {}",
+                req.capability, req.line
+            ));
+        }
+        for reason in &fn_state.unsupported_reasons {
+            violations.push(format!("unsupported construct: {reason}"));
         }
 
         let inferred_pure = violations.is_empty();
@@ -287,19 +305,93 @@ fn walk_block_ref(
                 continue;
             }
             if skip_preamble
-                && elem.expr.span.start < preamble_end
                 && let Expr::Collect(_, inner) = &elem.expr.expr
-                && let Expr::Block(bid) = inner.expr
+                && let Expr::Block(bid) | Expr::Subexpression(bid) = inner.expr
             {
                 let inner_blk = ctx.prog.working_set.get_block(bid).clone();
                 walk_block_ref(ctx, &inner_blk, guard, state, true, is_entrypoint);
                 continue;
             }
+            if skip_preamble
+                && ctx.prog.has_synthetic_prelude
+                && ctx.prog.line_of(elem.expr.span) == 1
+            {
+                continue;
+            }
             ctx.at_entrypoint_pipeline_head = is_entrypoint && idx == 0;
             walk_expr(ctx, &elem.expr, guard, state);
+            if let Some(redir) = &elem.redirection {
+                walk_redirection(ctx, redir, guard, state);
+            }
         }
     }
     ctx.at_entrypoint_pipeline_head = prev_head;
+}
+
+fn walk_redirection(
+    ctx: &mut AuditCtx<'_>,
+    redir: &PipelineRedirection,
+    guard: Option<&str>,
+    state: &mut AuditState,
+) {
+    match redir {
+        PipelineRedirection::Single { source, target } => {
+            walk_redirection_target(ctx, *source, target, guard, state);
+        }
+        PipelineRedirection::Separate { out, err } => {
+            walk_redirection_target(ctx, RedirectionSource::Stdout, out, guard, state);
+            walk_redirection_target(ctx, RedirectionSource::Stderr, err, guard, state);
+        }
+    }
+}
+
+fn walk_redirection_target(
+    ctx: &mut AuditCtx<'_>,
+    source: RedirectionSource,
+    target: &RedirectionTarget,
+    guard: Option<&str>,
+    state: &mut AuditState,
+) {
+    let RedirectionTarget::File { expr, append, span } = target else {
+        return;
+    };
+    walk_expr(ctx, expr, guard, state);
+    let op = redirection_op(source, *append);
+    let path_opt = static_literal_string(expr);
+    let external = path_opt
+        .as_deref()
+        .is_none_or(|p| is_external_fs_path(p, ctx.workspace_root));
+    let (kind, authority) = if external {
+        (EffectKind::Mutate, "external-fs")
+    } else {
+        (EffectKind::Write, "workspace")
+    };
+    let writes = path_opt.clone().into_iter().collect();
+    state.push_effect(
+        EffectEntry {
+            kind,
+            authority: authority.into(),
+            command: op.into(),
+            args_summary: path_opt,
+            escaped: false,
+            guard: None,
+            reads: Vec::new(),
+            writes,
+            line: ctx.prog.line_of(*span),
+        },
+        guard,
+    );
+}
+
+pub(crate) fn redirection_op(source: RedirectionSource, append: bool) -> &'static str {
+    match (source, append) {
+        (RedirectionSource::Stdout, false) => "o>",
+        (RedirectionSource::Stdout, true) => "o>>",
+        (RedirectionSource::Stderr, false) => "e>",
+        (RedirectionSource::Stderr, true) => "e>>",
+        (RedirectionSource::StdoutAndStderr, false) => "o+e>",
+        (RedirectionSource::StdoutAndStderr, true) => "o+e>>",
+    }
 }
 
 fn walk_expr(
@@ -313,7 +405,7 @@ fn walk_expr(
             walk_expr(ctx, &ab.item, guard, state);
         }
         Expr::Var(vid) => {
-            if *vid == ctx.prog.mise_id {
+            if ctx.prog.is_mise_var(*vid) {
                 push_requirement(
                     &mut state.requirements,
                     RequirementEntry {
@@ -322,6 +414,25 @@ fn walk_expr(
                         source: Some("mise_binding".into()),
                         detail: Some("the script reads the host's $mise binding".into()),
                         line: ctx.prog.line_of(expr.span),
+                    },
+                );
+            }
+            if *vid == nu_protocol::ENV_VARIABLE_ID || ctx.prog.span_text(expr.span) == "$env" {
+                let line = ctx.prog.line_of(expr.span);
+                state.env_reads.push(EnvRead {
+                    name: "*".into(),
+                    conditional: guard.is_some(),
+                    guard: guard.map(str::to_string),
+                    line,
+                });
+                push_requirement(
+                    &mut state.requirements,
+                    RequirementEntry {
+                        capability: "env:*".into(),
+                        env: None,
+                        source: Some("env_read".into()),
+                        detail: Some("script accesses `$env` dynamically or indirectly".into()),
+                        line,
                     },
                 );
             }
@@ -348,10 +459,38 @@ fn walk_expr(
         Expr::Keyword(kw) => {
             walk_expr(ctx, &kw.expr, guard, state);
         }
-        Expr::UnaryNot(inner) | Expr::Collect(_, inner) => {
+        Expr::UnaryNot(inner) | Expr::UnaryMinus(inner) | Expr::Collect(_, inner) => {
             walk_expr(ctx, inner, guard, state);
         }
-        Expr::BinaryOp(lhs, _op, rhs) => {
+        Expr::BinaryOp(lhs, op_expr, rhs) => {
+            if let Expr::Operator(Operator::Assignment(assign)) = &op_expr.expr
+                && let Expr::FullCellPath(fcp) = &lhs.expr
+                && is_env_var(ctx, &fcp.head)
+            {
+                if *assign != Assignment::Assign {
+                    walk_expr(ctx, lhs, guard, state);
+                }
+                walk_expr(ctx, rhs, guard, state);
+                let key = fcp.tail.first().map(|m| match m {
+                    PathMember::String { val, .. } => val.clone(),
+                    PathMember::Int { val, .. } => val.to_string(),
+                });
+                state.push_effect(
+                    EffectEntry {
+                        kind: EffectKind::Mutate,
+                        authority: "env".into(),
+                        command: "$env=".into(),
+                        args_summary: key,
+                        escaped: false,
+                        guard: None,
+                        reads: Vec::new(),
+                        writes: Vec::new(),
+                        line: ctx.prog.line_of(expr.span),
+                    },
+                    guard,
+                );
+                return;
+            }
             walk_expr(ctx, lhs, guard, state);
             walk_expr(ctx, rhs, guard, state);
         }
