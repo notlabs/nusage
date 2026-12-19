@@ -1,0 +1,505 @@
+//! Shared KDL emission, naming, header parsing, and output-bundle writing helpers for spec extractors.
+//!
+//! Used across `openapi-usage`, `graphql-usage`, `openrpc-usage`, `mcp-usage`, and `proto-usage` so every extractor formats canonical Usage KDL, protocol sidecars, overlays, and bundled JSON Schemas identically.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+/// A KDL argument or property value emitted by [`Node`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Value {
+    /// A double-quoted KDL string literal.
+    Str(String),
+    /// A type-annotated KDL string literal, e.g. `(int)"<LIMIT>"`.
+    Typed(String, String),
+    /// A KDL v2 boolean literal (`#true` or `#false`).
+    Bool(bool),
+    /// A KDL integer literal.
+    Int(i64),
+}
+
+impl Value {
+    fn write(&self, out: &mut String) {
+        match self {
+            Value::Str(text) => out.push_str(&kdl_str(text)),
+            Value::Typed(ty, text) => {
+                out.push('(');
+                out.push_str(ty);
+                out.push(')');
+                out.push_str(&kdl_str(text));
+            }
+            Value::Bool(true) => out.push_str("#true"),
+            Value::Bool(false) => out.push_str("#false"),
+            Value::Int(n) => out.push_str(&n.to_string()),
+        }
+    }
+}
+
+/// A minimal KDL node builder shared by all spec extractors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Node {
+    /// Node identifier (e.g. `cmd`, `flag`, `arg`, `output`).
+    pub name: String,
+    /// Positional arguments on the node.
+    pub args: Vec<Value>,
+    /// Key-value properties on the node.
+    pub props: Vec<(String, Value)>,
+    /// Nested child nodes rendered inside `{ ... }`.
+    pub children: Vec<Node>,
+    pending_ty: Option<String>,
+}
+
+impl Node {
+    /// Create a new KDL node with the given identifier.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            args: Vec::new(),
+            props: Vec::new(),
+            children: Vec::new(),
+            pending_ty: None,
+        }
+    }
+
+    /// Annotate the node's first argument with a KDL type annotation such as `(int)`.
+    ///
+    /// Works identically whether called before or after [`Self::arg`].
+    pub fn ty(mut self, ty: impl Into<String>) -> Self {
+        let ty = ty.into();
+        if let Some(first) = self.args.first_mut() {
+            if let Value::Str(text) = first {
+                *first = Value::Typed(ty, std::mem::take(text));
+            } else if let Value::Typed(existing, _) = first {
+                *existing = ty;
+            }
+        } else {
+            self.pending_ty = Some(ty);
+        }
+        self
+    }
+
+    /// Append a string positional argument.
+    pub fn arg(mut self, value: impl Into<String>) -> Self {
+        let text = value.into();
+        if self.args.is_empty()
+            && let Some(ty) = self.pending_ty.take()
+        {
+            self.args.push(Value::Typed(ty, text));
+        } else {
+            self.args.push(Value::Str(text));
+        }
+        self
+    }
+
+    /// Append multiple string positional arguments.
+    pub fn args<T: Into<String>>(mut self, values: impl IntoIterator<Item = T>) -> Self {
+        for value in values {
+            self = self.arg(value);
+        }
+        self
+    }
+
+    /// Append an optionally type-annotated string positional argument.
+    pub fn typed_arg(mut self, ty: Option<&str>, value: impl Into<String>) -> Self {
+        let text = value.into();
+        match ty {
+            Some(ty) => self.args.push(Value::Typed(ty.to_string(), text)),
+            None => return self.arg(text),
+        }
+        self
+    }
+
+    /// Append a boolean positional argument (`#true` / `#false`).
+    pub fn arg_bool(mut self, value: bool) -> Self {
+        self.args.push(Value::Bool(value));
+        self
+    }
+
+    /// Append an integer positional argument.
+    pub fn arg_int(mut self, value: i64) -> Self {
+        self.args.push(Value::Int(value));
+        self
+    }
+
+    /// Append a string property `key="value"`.
+    pub fn prop(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.props.push((key.into(), Value::Str(value.into())));
+        self
+    }
+
+    /// Append a boolean property `key=#true` or `key=#false`.
+    pub fn prop_bool(mut self, key: impl Into<String>, value: bool) -> Self {
+        self.props.push((key.into(), Value::Bool(value)));
+        self
+    }
+
+    /// Shorthand for `prop_bool(key, true)`.
+    pub fn flag(self, key: impl Into<String>) -> Self {
+        self.prop_bool(key, true)
+    }
+
+    /// Append an integer property `key=123`.
+    pub fn prop_int(mut self, key: impl Into<String>, value: i64) -> Self {
+        self.props.push((key.into(), Value::Int(value)));
+        self
+    }
+
+    /// Append a child node by value (builder style).
+    pub fn child(mut self, child: Node) -> Self {
+        self.children.push(child);
+        self
+    }
+
+    /// Append a child node in place.
+    pub fn push(&mut self, child: Node) {
+        self.children.push(child);
+    }
+
+    /// Render this node and its descendants into `out` at the given indentation depth.
+    pub fn write(&self, indent: usize, out: &mut String) {
+        for _ in 0..indent {
+            out.push_str("    ");
+        }
+        out.push_str(&self.name);
+        if let Some(ty) = &self.pending_ty {
+            out.push(' ');
+            out.push('(');
+            out.push_str(ty);
+            out.push(')');
+        }
+        for arg in &self.args {
+            out.push(' ');
+            arg.write(out);
+        }
+        for (key, value) in &self.props {
+            out.push(' ');
+            out.push_str(key);
+            out.push('=');
+            value.write(out);
+        }
+        if !self.children.is_empty() {
+            out.push_str(" {\n");
+            for child in &self.children {
+                child.write(indent + 1, out);
+            }
+            for _ in 0..indent {
+                out.push_str("    ");
+            }
+            out.push('}');
+        }
+        out.push('\n');
+    }
+}
+
+/// Render a slice of top-level KDL nodes into a complete KDL document string.
+pub fn render_nodes(nodes: &[Node]) -> String {
+    let mut out = String::new();
+    for node in nodes {
+        node.write(0, &mut out);
+    }
+    out
+}
+
+/// Format a string as a double-quoted KDL v2 string literal.
+pub fn kdl_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Convert an arbitrary API identifier or title into canonical CLI kebab-case.
+pub fn kebab_case(s: &str) -> String {
+    let mut out = String::new();
+    let mut prev_lower = false;
+    for ch in s.chars() {
+        if !ch.is_ascii_alphanumeric() {
+            if !out.ends_with('-') && !out.is_empty() {
+                out.push('-');
+            }
+            prev_lower = false;
+        } else if ch.is_ascii_uppercase() {
+            if prev_lower && !out.ends_with('-') {
+                out.push('-');
+            }
+            out.push(ch.to_ascii_lowercase());
+            prev_lower = false;
+        } else {
+            out.push(ch);
+            prev_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+/// Collapse non-empty lines into a single space-separated line for CLI `help=` strings.
+pub fn one_line(s: &str) -> String {
+    s.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Collapse the first paragraph (before any blank line) into a single space-separated line.
+pub fn first_paragraph_line(s: &str) -> String {
+    s.trim()
+        .split("\n\n")
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Pick a unique name from `base`, appending `-2`, `-3`, ... when already present in `used`.
+pub fn unique_name(base: String, used: &mut BTreeSet<String>) -> String {
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut idx = 2usize;
+    loop {
+        let candidate = format!("{base}-{idx}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        idx += 1;
+    }
+}
+
+/// Parse a single `Key: Value` HTTP or gRPC metadata header string.
+pub fn parse_header(raw: &str) -> Result<(String, String), String> {
+    let (key, value) = raw
+        .split_once(':')
+        .ok_or_else(|| format!("invalid --header `{raw}` (expected `Key: Value`)"))?;
+    let key = key.trim();
+    if key.is_empty() {
+        return Err(format!(
+            "invalid --header `{raw}` (header name cannot be empty)"
+        ));
+    }
+    Ok((key.to_string(), value.trim().to_string()))
+}
+
+/// Parse a slice of `Key: Value` header strings into a deterministic map.
+pub fn parse_headers(raw: &[String]) -> Result<BTreeMap<String, String>, String> {
+    let mut headers = BTreeMap::new();
+    for entry in raw {
+        let (key, value) = parse_header(entry)?;
+        headers.insert(key, value);
+    }
+    Ok(headers)
+}
+
+/// Write raw bytes to `path`, creating parent directories as needed.
+pub fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|err| format!("{}: {err}", parent.display()))?;
+    }
+    std::fs::write(path, bytes).map_err(|err| format!("{}: {err}", path.display()))
+}
+
+/// Write UTF-8 text to `path`, creating parent directories as needed.
+pub fn write_text(path: &Path, text: &str) -> Result<(), String> {
+    write_file(path, text.as_bytes())
+}
+
+/// Write pretty-printed JSON Schema files under `out_dir` with trailing newlines.
+pub fn write_schemas(
+    out_dir: &Path,
+    schemas: &BTreeMap<String, serde_json::Value>,
+) -> Result<(), String> {
+    for (rel_path, schema) in schemas {
+        let text = serde_json::to_string_pretty(schema).map_err(|err| err.to_string())?;
+        write_text(&out_dir.join(rel_path), &format!("{text}\n"))?;
+    }
+    Ok(())
+}
+
+/// Files produced by a spec extractor ready to be written into an `--out` directory.
+#[derive(Debug, Clone)]
+pub struct OutputBundle<'a> {
+    /// Resolved spec name used as filename stem (`<name>.usage.kdl`, `<name>.<sidecar>.kdl`).
+    pub name: &'a str,
+    /// Canonical `.usage.kdl` document.
+    pub spec: &'a str,
+    /// Sidecar kind without dots (e.g. `"http"`, `"graphql"`, `"rpc"`, `"mcp"`, `"grpc"`).
+    pub sidecar_ext: &'a str,
+    /// Companion protocol mapping KDL document.
+    pub sidecar: &'a str,
+    /// Optional capability/effect overlay (`<name>.overlay.kdl`).
+    pub overlay: Option<&'a str>,
+    /// Optional typed-error overlay (`<name>.errors.overlay.kdl`).
+    pub errors_overlay: Option<&'a str>,
+    /// Bundled Draft 2020-12 JSON Schemas keyed by relative path (`schemas/...`).
+    pub schemas: &'a BTreeMap<String, serde_json::Value>,
+    /// Additional binary or text files relative to `--out` (e.g. `descriptors.binpb`).
+    pub extra_files: Vec<(&'a str, &'a [u8])>,
+}
+
+impl OutputBundle<'_> {
+    /// Write the entire extracted bundle into `out_dir`.
+    pub fn write_to(&self, out_dir: &Path) -> Result<(), String> {
+        let stem = self.name;
+        write_text(&out_dir.join(format!("{stem}.usage.kdl")), self.spec)?;
+        write_text(
+            &out_dir.join(format!("{stem}.{}.kdl", self.sidecar_ext)),
+            self.sidecar,
+        )?;
+        if let Some(overlay) = self.overlay {
+            write_text(&out_dir.join(format!("{stem}.overlay.kdl")), overlay)?;
+        }
+        if let Some(errors) = self.errors_overlay {
+            write_text(&out_dir.join(format!("{stem}.errors.overlay.kdl")), errors)?;
+        }
+        for (rel, bytes) in &self.extra_files {
+            write_file(&out_dir.join(rel), bytes)?;
+        }
+        write_schemas(out_dir, self.schemas)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn renders_typed_nodes_in_either_builder_order() {
+        let before = Node::new("flag")
+            .ty("int")
+            .arg("--limit <limit>")
+            .prop("help", "Max items")
+            .prop_bool("required", true);
+        let after = Node::new("flag")
+            .arg("--limit <limit>")
+            .ty("int")
+            .prop("help", "Max items")
+            .flag("required");
+        let explicit = Node::new("flag")
+            .typed_arg(Some("int"), "--limit <limit>")
+            .prop("help", "Max items")
+            .flag("required");
+
+        let rendered = render_nodes(&[before]);
+        assert_eq!(
+            rendered,
+            "flag (int)\"--limit <limit>\" help=\"Max items\" required=#true\n"
+        );
+        assert_eq!(render_nodes(&[after]), rendered);
+        assert_eq!(render_nodes(&[explicit]), rendered);
+    }
+
+    #[test]
+    fn renders_nested_children_ints_bools_and_escapes() {
+        let mut cmd = Node::new("cmd")
+            .arg("list-items")
+            .prop("help", "Line 1\n\"quoted\"\\t");
+        cmd.push(
+            Node::new("nusage-error")
+                .arg("NotFound")
+                .prop_int("status", 404),
+        );
+        cmd.push(Node::new("omit_jsonrpc").arg_bool(true));
+        let text = render_nodes(&[cmd]);
+        assert_eq!(
+            text,
+            concat!(
+                "cmd \"list-items\" help=\"Line 1\\n\\\"quoted\\\"\\\\t\" {\n",
+                "    nusage-error \"NotFound\" status=404\n",
+                "    omit_jsonrpc #true\n",
+                "}\n",
+            )
+        );
+    }
+
+    #[test]
+    fn converts_kebab_case_and_unique_names() {
+        assert_eq!(kebab_case("listPets"), "list-pets");
+        assert_eq!(kebab_case("repos/get-content"), "repos-get-content");
+        assert_eq!(kebab_case("Swagger Petstore"), "swagger-petstore");
+        assert_eq!(kebab_case("per_page"), "per-page");
+        assert_eq!(kebab_case("X-GitHub-Api-Version"), "x-git-hub-api-version");
+        assert_eq!(kebab_case("v2Beta"), "v2-beta");
+        assert_eq!(kebab_case("__leading__"), "leading");
+
+        let mut used = BTreeSet::new();
+        assert_eq!(unique_name("item".into(), &mut used), "item");
+        assert_eq!(unique_name("item".into(), &mut used), "item-2");
+        assert_eq!(unique_name("item".into(), &mut used), "item-3");
+    }
+
+    #[test]
+    fn collapses_one_line_and_first_paragraph() {
+        assert_eq!(one_line("  hello\n\n  world  \n"), "hello world");
+        assert_eq!(
+            first_paragraph_line("  List all\n  pets.\n\nThe long story."),
+            "List all pets."
+        );
+    }
+
+    #[test]
+    fn parses_headers_strictly() {
+        let parsed = parse_headers(&[
+            "Authorization: Bearer tok:123".into(),
+            " X-Tenant : acme ".into(),
+        ])
+        .unwrap();
+        assert_eq!(parsed["Authorization"], "Bearer tok:123");
+        assert_eq!(parsed["X-Tenant"], "acme");
+        assert!(parse_header("no-colon").is_err());
+        assert!(parse_header(": value").is_err());
+    }
+
+    #[test]
+    fn writes_complete_output_bundle() {
+        let dir = std::env::temp_dir().join(format!("nusage-emit-bundle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut schemas = BTreeMap::new();
+        schemas.insert(
+            "schemas/demo.schema.json".into(),
+            json!({ "type": "object" }),
+        );
+        let bundle = OutputBundle {
+            name: "demo",
+            spec: "name \"demo\"\n",
+            sidecar_ext: "grpc",
+            sidecar: "descriptor \"descriptors.binpb\"\n",
+            overlay: Some("cmd \"ping\"\n"),
+            errors_overlay: Some("cmd \"ping\" {\n    nusage-error \"Fail\" status=500\n}\n"),
+            schemas: &schemas,
+            extra_files: vec![("descriptors.binpb", b"\x0a\x00")],
+        };
+        bundle.write_to(&dir).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(dir.join("demo.usage.kdl")).unwrap(),
+            "name \"demo\"\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("demo.grpc.kdl")).unwrap(),
+            "descriptor \"descriptors.binpb\"\n"
+        );
+        assert!(dir.join("demo.overlay.kdl").is_file());
+        assert!(dir.join("demo.errors.overlay.kdl").is_file());
+        assert_eq!(
+            std::fs::read(dir.join("descriptors.binpb")).unwrap(),
+            b"\x0a\x00"
+        );
+        assert!(dir.join("schemas/demo.schema.json").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

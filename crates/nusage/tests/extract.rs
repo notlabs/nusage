@@ -1,0 +1,468 @@
+//! End-to-end tests for unified `nus extract {openapi, graphql, openrpc, mcp, proto}` and `nus plugin register` CLI subcommands.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use prost::Message;
+use prost_types::{
+    DescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet,
+    MethodDescriptorProto, ServiceDescriptorProto,
+    field_descriptor_proto::{Label, Type},
+};
+use serde_json::json;
+
+fn nus() -> &'static str {
+    env!("CARGO_BIN_EXE_nus")
+}
+
+fn temp_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("nusage-extract-{label}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn petstore_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../openapi-usage/tests/petstore.json")
+}
+
+#[test]
+fn nus_extract_openapi_writes_bundle_and_generates_module() {
+    let dir = temp_dir("openapi");
+    let out_dir = dir.join("out");
+
+    let output = Command::new(nus())
+        .args([
+            "extract",
+            "openapi",
+            petstore_path().to_str().unwrap(),
+            "--typed-errors",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let spec = out_dir.join("swagger-petstore.usage.kdl");
+    let http = out_dir.join("swagger-petstore.http.kdl");
+    let overlay = out_dir.join("swagger-petstore.overlay.kdl");
+    let errors = out_dir.join("swagger-petstore.errors.overlay.kdl");
+    assert!(spec.is_file(), "missing {}", spec.display());
+    assert!(http.is_file(), "missing {}", http.display());
+    assert!(overlay.is_file(), "missing {}", overlay.display());
+    assert!(errors.is_file(), "missing {}", errors.display());
+    assert!(out_dir.join("schemas/list-pets.schema.json").is_file());
+
+    // Stdout mode (without --out) matches the written .usage.kdl byte-for-byte.
+    let stdout_run = Command::new(nus())
+        .args(["extract", "openapi", petstore_path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(stdout_run.status.success());
+    assert_eq!(
+        String::from_utf8(stdout_run.stdout).unwrap(),
+        std::fs::read_to_string(&spec).unwrap()
+    );
+
+    // Extracted spec + HTTP sidecar + overlays generate a valid Nushell module.
+    let module = nusage::generate_with(&spec, None, &[overlay, errors], Some(&http)).unwrap();
+    assert!(module.contains(r#"export def "swagger-petstore list-pets""#));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nus_extract_graphql_writes_bundle_and_generates_module() {
+    let dir = temp_dir("graphql");
+    let sdl = dir.join("api.graphql");
+    let out_dir = dir.join("out");
+    std::fs::write(
+        &sdl,
+        r#"
+        type Item {
+            id: ID!
+            title: String!
+        }
+
+        type Query {
+            items(limit: Int): [Item!]!
+        }
+        "#,
+    )
+    .unwrap();
+
+    let output = Command::new(nus())
+        .args([
+            "extract",
+            "graphql",
+            sdl.to_str().unwrap(),
+            "--name",
+            "catalog",
+            "--endpoint",
+            "http://127.0.0.1:4000/graphql",
+            "--auth",
+            "bearer",
+            "-o",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let spec = out_dir.join("catalog.usage.kdl");
+    let sidecar = out_dir.join("catalog.graphql.kdl");
+    let overlay = out_dir.join("catalog.overlay.kdl");
+    assert!(spec.is_file());
+    assert!(sidecar.is_file());
+    assert!(overlay.is_file());
+    assert!(out_dir.join("schemas/items.schema.json").is_file());
+
+    let module = nusage::generate_with(&spec, None, &[overlay], Some(&sidecar)).unwrap();
+    assert!(module.contains(r#"export def "catalog items""#));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nus_extract_openrpc_writes_bundle_and_generates_module() {
+    let dir = temp_dir("openrpc");
+    let doc_path = dir.join("rpc.json");
+    let out_dir = dir.join("out");
+    let doc = json!({
+        "openrpc": "1.3.2",
+        "info": { "title": "Tasks RPC", "version": "1.0.0" },
+        "methods": [
+            {
+                "name": "tasks/get",
+                "summary": "Fetch a task by ID",
+                "params": [
+                    { "name": "id", "required": true, "schema": { "type": "string" } }
+                ],
+                "result": {
+                    "name": "task",
+                    "schema": {
+                        "type": "object",
+                        "required": ["id"],
+                        "properties": { "id": { "type": "string" } }
+                    }
+                },
+                "errors": [
+                    { "code": -32004, "message": "Not found" }
+                ]
+            }
+        ]
+    });
+    std::fs::write(&doc_path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+    let output = Command::new(nus())
+        .args([
+            "extract",
+            "openrpc",
+            doc_path.to_str().unwrap(),
+            "--name",
+            "tasks",
+            "--transport",
+            "stdio",
+            "--command",
+            "tasks-srv",
+            "--arg",
+            "--stdio",
+            "-o",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let spec = out_dir.join("tasks.usage.kdl");
+    let sidecar = out_dir.join("tasks.rpc.kdl");
+    let overlay = out_dir.join("tasks.overlay.kdl");
+    let errors = out_dir.join("tasks.errors.overlay.kdl");
+    assert!(spec.is_file());
+    assert!(sidecar.is_file());
+    assert!(overlay.is_file());
+    assert!(errors.is_file());
+    assert!(out_dir.join("schemas/tasks-get.schema.json").is_file());
+
+    let module = nusage::generate_with(&spec, None, &[overlay, errors], Some(&sidecar)).unwrap();
+    assert!(module.contains(r#"export def "tasks tasks get""#));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nus_extract_mcp_supports_positional_and_from_json_and_mount() {
+    let dir = temp_dir("mcp");
+    let snapshot = dir.join("catalog.json");
+    let out_pos = dir.join("out-pos");
+    let out_flag = dir.join("out-flag");
+    let cat = json!({
+        "tools": [
+            {
+                "name": "search_docs",
+                "description": "Search workspace documentation",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["query"],
+                    "properties": {
+                        "query": { "type": "string", "description": "Search phrase" }
+                    }
+                }
+            }
+        ]
+    });
+    std::fs::write(&snapshot, serde_json::to_string_pretty(&cat).unwrap()).unwrap();
+
+    let run_flag = Command::new(nus())
+        .args([
+            "extract",
+            "mcp",
+            "--from-json",
+            snapshot.to_str().unwrap(),
+            "--name",
+            "kb",
+            "--command",
+            "kb-mcp",
+            "-o",
+            out_flag.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_flag.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_flag.stderr)
+    );
+
+    let run_pos = Command::new(nus())
+        .args([
+            "extract",
+            "mcp",
+            snapshot.to_str().unwrap(),
+            "--name",
+            "kb",
+            "--command",
+            "kb-mcp",
+            "-o",
+            out_pos.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_pos.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_pos.stderr)
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(out_flag.join("kb.usage.kdl")).unwrap(),
+        std::fs::read_to_string(out_pos.join("kb.usage.kdl")).unwrap()
+    );
+    assert_eq!(
+        std::fs::read_to_string(out_flag.join("kb.mcp.kdl")).unwrap(),
+        std::fs::read_to_string(out_pos.join("kb.mcp.kdl")).unwrap()
+    );
+
+    let module = nusage::generate_with(
+        &out_flag.join("kb.usage.kdl"),
+        None,
+        &[out_flag.join("kb.overlay.kdl")],
+        Some(&out_flag.join("kb.mcp.kdl")),
+    )
+    .unwrap();
+    assert!(module.contains(r#"export def "kb search-docs""#));
+
+    // `--mount` emits a self-contained Usage KDL fragment without top-level `name`/`bin`.
+    let mount_out = Command::new(nus())
+        .args(["extract", "mcp", snapshot.to_str().unwrap(), "--mount"])
+        .output()
+        .unwrap();
+    assert!(mount_out.status.success());
+    let mount_kdl = String::from_utf8(mount_out.stdout).unwrap();
+    assert!(mount_kdl.contains(r#"cmd "search-docs""#), "{mount_kdl}");
+    assert!(!mount_kdl.contains("name \""), "{mount_kdl}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nus_extract_proto_writes_bundle_with_descriptors_and_generates_module() {
+    let dir = temp_dir("proto");
+    let desc_path = dir.join("echo.binpb");
+    let out_dir = dir.join("out");
+
+    let req = DescriptorProto {
+        name: Some("EchoRequest".into()),
+        field: vec![FieldDescriptorProto {
+            name: Some("message".into()),
+            number: Some(1),
+            label: Some(Label::Optional as i32),
+            r#type: Some(Type::String as i32),
+            json_name: Some("message".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let resp = DescriptorProto {
+        name: Some("EchoReply".into()),
+        field: vec![FieldDescriptorProto {
+            name: Some("reply".into()),
+            number: Some(1),
+            label: Some(Label::Optional as i32),
+            r#type: Some(Type::String as i32),
+            json_name: Some("reply".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let svc = ServiceDescriptorProto {
+        name: Some("EchoService".into()),
+        method: vec![MethodDescriptorProto {
+            name: Some("Say".into()),
+            input_type: Some(".demo.EchoRequest".into()),
+            output_type: Some(".demo.EchoReply".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let fds = FileDescriptorSet {
+        file: vec![FileDescriptorProto {
+            name: Some("echo.proto".into()),
+            package: Some("demo".into()),
+            syntax: Some("proto3".into()),
+            message_type: vec![req, resp],
+            service: vec![svc],
+            ..Default::default()
+        }],
+    };
+    let bytes = fds.encode_to_vec();
+    std::fs::write(&desc_path, &bytes).unwrap();
+
+    let output = Command::new(nus())
+        .args([
+            "extract",
+            "proto",
+            desc_path.to_str().unwrap(),
+            "--name",
+            "echo",
+            "--endpoint",
+            "http://127.0.0.1:50051",
+            "-o",
+            out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let spec = out_dir.join("echo.usage.kdl");
+    let sidecar = out_dir.join("echo.grpc.kdl");
+    let overlay = out_dir.join("echo.overlay.kdl");
+    let saved_desc = out_dir.join("descriptors.binpb");
+    assert!(spec.is_file());
+    assert!(sidecar.is_file());
+    assert!(overlay.is_file());
+    assert_eq!(std::fs::read(&saved_desc).unwrap(), bytes);
+    assert!(
+        out_dir
+            .join("schemas/echo-service-say.schema.json")
+            .is_file()
+    );
+
+    let module = nusage::generate_with(&spec, None, &[overlay], Some(&sidecar)).unwrap();
+    assert!(module.contains(r#"export def "echo echo-service say""#));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nus_plugin_register_print_and_dry_run_do_not_mutate_registry() {
+    let dir = temp_dir("plugin-register");
+    let fake_plugin = dir.join(nusage::plugin_cmd::plugin_filename());
+    std::fs::write(&fake_plugin, b"").unwrap();
+    let cfg = dir.join("plugin.msgpackz");
+
+    for flag in ["--print", "--dry-run"] {
+        let output = Command::new(nus())
+            .args([
+                "plugin",
+                "register",
+                "--path",
+                fake_plugin.to_str().unwrap(),
+                "--plugin-config",
+                cfg.to_str().unwrap(),
+                flag,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "flag {flag} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("--no-config-file"), "{stdout}");
+        assert!(stdout.contains("--plugin-config"), "{stdout}");
+        assert!(stdout.contains("plugin add"), "{stdout}");
+        assert!(
+            stdout.contains(
+                &std::fs::canonicalize(&fake_plugin)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            ),
+            "{stdout}"
+        );
+        assert!(
+            !cfg.exists(),
+            "{flag} must not create or mutate plugin config"
+        );
+    }
+
+    // Missing explicit path fails with non-zero exit status.
+    let missing = Command::new(nus())
+        .args([
+            "plugin",
+            "register",
+            "--path",
+            dir.join("does-not-exist").to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nus_cli_spec_exposes_extract_and_plugin_and_loads_in_plugin_model() {
+    let kdl = nusage::cli::Nusage::to_kdl();
+    assert!(kdl.contains("cmd extract"), "{kdl}");
+    assert!(kdl.contains("cmd openapi"), "{kdl}");
+    assert!(kdl.contains("cmd graphql"), "{kdl}");
+    assert!(kdl.contains("cmd openrpc"), "{kdl}");
+    assert!(kdl.contains("cmd mcp"), "{kdl}");
+    assert!(kdl.contains("cmd proto"), "{kdl}");
+    assert!(kdl.contains("cmd plugin"), "{kdl}");
+    assert!(kdl.contains("cmd register"), "{kdl}");
+
+    // Ensure `nu_plugin_nus`'s startup command model parses `Nusage::to_kdl()` cleanly.
+    nusage::commands::Commands::new().expect("plugin commands parse Nusage CLI spec");
+}

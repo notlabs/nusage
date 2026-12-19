@@ -247,6 +247,32 @@ Providers run in the current directory, so a mounted command such as `mise run` 
 Enter repeatable flags as Nu lists, for example `jj log -r [main @]`.
 To pass flags through to a child command, spread its arguments, as in `mise run build ...[--release]`.
 
+## Spec extractors
+
+`nus extract` converts API schemas and live endpoints into canonical Usage specs, protocol sidecars, overlays and Draft 2020-12 JSON Schemas:
+
+- `nus extract openapi <file|--url ...> -o <dir>` writes `.usage.kdl`, `.http.kdl`, overlays and schemas (pass `--typed-errors` for non-2xx error contracts).
+- `nus extract graphql <file|--url ...> -o <dir>` writes `.usage.kdl`, `.graphql.kdl`, overlay and schemas from SDL, introspection JSON or a live endpoint.
+- `nus extract openrpc <file|--url ...> -o <dir>` writes `.usage.kdl`, `.rpc.kdl`, overlays and schemas from OpenRPC 1.x or Chrome DevTools Protocol descriptors.
+- `nus extract mcp <snapshot|--from-json ...|--command ...|--url ...|--webmcp ...> -o <dir>` writes `.usage.kdl`, `.mcp.kdl`, overlay and schemas.
+- `nus extract proto <descriptor.binpb|--url ...> -o <dir>` writes `.usage.kdl`, `.grpc.kdl`, `descriptors.binpb`, overlay and schemas from a `FileDescriptorSet` or live gRPC Server Reflection.
+
+Pass the extracted `.usage.kdl` and sidecar to `nus generate <name>.usage.kdl --protocol <name>.<ext>.kdl --out <name>.nu` to build the typed Nushell wrapper module.
+Standalone `openapi-usage`, `graphql-usage`, `openrpc-usage`, `mcp-usage` and `proto-usage` binaries remain available as thin wrappers over the same library entrypoints.
+
+## Nushell plugin
+
+Release archives ship `nus` and `nu_plugin_nus` together for Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`) and Windows (`x86_64`).
+Register the companion plugin with Nushell after installation:
+
+```sh
+nus plugin register
+```
+
+`nus plugin register` locates `nu_plugin_nus` beside `nus` (or on `PATH`) and runs `nu --no-config-file -c 'plugin add ...'`.
+Pass `--dry-run` (or `--print`) to inspect the command without modifying a registry, `--plugin-config <file>` to target a specific Nushell plugin registry file, or `--path <file>` to point at an explicit plugin binary.
+Activate the registered plugin in a Nushell session with `plugin use nus`.
+
 ## Merging Usage specs
 
 `nus merge-kdl previous.kdl regenerated.kdl edited.kdl --out merged.kdl` merges two edits of the same spec.

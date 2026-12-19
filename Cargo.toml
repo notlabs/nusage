@@ -17,7 +17,11 @@ repository = "https://github.com/notlabs/nusage"
 [workspace.dependencies]
 nusage = { path = "crates/nusage" }
 nusage-client = { path = "crates/nusage-client" }
+openapi-usage = { path = "crates/openapi-usage" }
+graphql-usage = { path = "crates/graphql-usage" }
+openrpc-usage = { path = "crates/openrpc-usage" }
 mcp-usage = { path = "crates/mcp-usage" }
+proto-usage = { path = "crates/proto-usage" }
 nusage-spec = { path = "crates/nusage-spec" }
 nusage-plugin = { path = "crates/nusage-plugin" }
 nusage-model = { path = "crates/nusage-model" }

@@ -10,8 +10,127 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use nusage_spec::emit::{
+    Node, OutputBundle, first_paragraph_line as line, kebab_case as word, parse_header,
+    render_nodes as document_text,
+};
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use usage_rs::{Args, Run};
+
+/// CLI arguments shared by `openapi-usage` and `nus extract openapi`.
+///
+/// Write an OpenAPI document as a usage spec, with the HTTP mapping beside it.
+/// Each operation is a command: path parameters become positionals, query/header parameters become flags, and JSON/binary responses become typed outputs.
+/// The HTTP mapping goes into `<name>.http.kdl`, capability/effect metadata into `<name>.overlay.kdl`, and schemas into `schemas/` inside `--out`.
+/// Accepts local JSON/YAML files or a live `--url`.
+#[derive(Debug, Clone, Default, Args)]
+pub struct CliArgs {
+    /// Path to the OpenAPI document, as JSON or YAML (omit when using `--url`)
+    #[usage(value_hint = usage_rs::ValueHint::FilePath)]
+    pub document: Option<PathBuf>,
+    /// Fetch the OpenAPI JSON or YAML document directly from a live URL
+    #[usage(long)]
+    pub url: Option<String>,
+    /// Extra HTTP headers (`Key: Value`, repeatable) sent when fetching `--url`
+    #[usage(long)]
+    pub header: Vec<String>,
+    /// The directory to write the spec, the mapping, overlays, and schemas into
+    #[usage(long, short = 'o', value_hint = usage_rs::ValueHint::DirPath)]
+    pub out: Option<PathBuf>,
+    /// The spec's `name`: the document's title as a word when absent
+    #[usage(long)]
+    pub name: Option<String>,
+    /// The spec's `bin`: the name when absent
+    #[usage(long)]
+    pub bin: Option<String>,
+    /// Extract non-2xx, 4XX/5XX, and default responses into `<name>.errors.overlay.kdl`
+    #[usage(long)]
+    pub typed_errors: bool,
+}
+
+impl CliArgs {
+    /// Load the OpenAPI source, transform it, and either write `--out` or print the spec.
+    pub fn execute(&self) -> Result<(), String> {
+        let transformed = extract_from_args(self)?;
+        match &self.out {
+            Some(out) => transformed.write_to(out),
+            None => {
+                print!("{}", transformed.spec);
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Run for CliArgs {
+    type Output = Result<(), String>;
+
+    fn run(self) -> Self::Output {
+        self.execute()
+    }
+}
+
+/// Load an OpenAPI document from local file or live URL and transform it according to `args`.
+pub fn extract_from_args(args: &CliArgs) -> Result<Transformed, String> {
+    let (document, base_dir): (Value, Option<PathBuf>) = if let Some(url) = &args.url {
+        let client = reqwest::blocking::Client::new();
+        let mut req = client.get(url);
+        for raw in &args.header {
+            let (k, v) = parse_header(raw)?;
+            req = req.header(k, v);
+        }
+        let resp = req.send().map_err(|err| format!("fetch {url}: {err}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().unwrap_or_default();
+            return Err(format!("fetch {url}: HTTP {status}\n{body}"));
+        }
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let text = resp
+            .text()
+            .map_err(|err| format!("read {url} body: {err}"))?;
+        let is_yaml = content_type.contains("yaml")
+            || url.ends_with(".yaml")
+            || url.ends_with(".yml")
+            || !text.trim_start().starts_with('{');
+        let val = if is_yaml {
+            serde_saphyr::from_str(&text)
+                .or_else(|_| serde_json::from_str(&text))
+                .map_err(|err| format!("{url}: {err}"))?
+        } else {
+            serde_json::from_str(&text).map_err(|err| format!("{url}: {err}"))?
+        };
+        (val, None)
+    } else if let Some(path) = &args.document {
+        let text =
+            std::fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
+        let yaml = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"));
+        let val: Value = if yaml {
+            serde_saphyr::from_str(&text).map_err(|err| format!("{}: {err}", path.display()))?
+        } else {
+            serde_json::from_str(&text).map_err(|err| format!("{}: {err}", path.display()))?
+        };
+        (val, path.parent().map(PathBuf::from))
+    } else {
+        return Err("provide an OpenAPI file path or `--url <http://...>`".into());
+    };
+
+    let options = Options {
+        name: args.name.clone(),
+        bin: args.bin.clone(),
+        typed_errors: args.typed_errors,
+    };
+    transform_with_base(&document, base_dir.as_deref(), &options).map_err(|err| err.to_string())
+}
 
 /// Options controlling the generated spec, HTTP mapping, and overlays.
 #[derive(Debug, Clone, Default)]
@@ -27,6 +146,8 @@ pub struct Options {
 /// The spec, HTTP mapping, overlays, and bundled JSON Schemas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transformed {
+    /// Resolved spec `name` used as filename stem when writing to disk.
+    pub name: String,
     /// The canonical usage spec, as KDL.
     pub spec: String,
     /// The HTTP mapping, as KDL: `base`, `auth`, and per-command wire bindings.
@@ -37,6 +158,28 @@ pub struct Transformed {
     pub errors_overlay: Option<String>,
     /// Bundled Draft 2020-12 JSON Schemas keyed by relative path (`schemas/...`).
     pub schemas: BTreeMap<String, Value>,
+}
+
+impl Transformed {
+    /// Write the spec, HTTP mapping, optional overlays, and JSON Schemas into `out_dir`.
+    pub fn write_to(&self, out_dir: &Path) -> Result<(), String> {
+        let stem = if self.name.is_empty() {
+            "api"
+        } else {
+            self.name.as_str()
+        };
+        OutputBundle {
+            name: stem,
+            spec: &self.spec,
+            sidecar_ext: "http",
+            sidecar: &self.http,
+            overlay: self.overlay.as_deref(),
+            errors_overlay: self.errors_overlay.as_deref(),
+            schemas: &self.schemas,
+            extra_files: Vec::new(),
+        }
+        .write_to(out_dir)
+    }
 }
 
 /// Why an OpenAPI document cannot be transformed.
@@ -180,6 +323,7 @@ pub fn transform_with_base(
     }
 
     Ok(Transformed {
+        name,
         spec: document_text(&spec),
         http: document_text(&http),
         overlay: (!overlay_nodes.is_empty()).then(|| document_text(&overlay_nodes)),
@@ -601,7 +745,7 @@ impl Command {
                 other => annotation(other),
             };
             let value = format!("<{}>", param.spec.to_uppercase().replace('-', "_"));
-            let mut arg = Node::new("arg").typed(ty, value);
+            let mut arg = Node::new("arg").typed_arg(ty, value);
             if let Some(choices) = choices {
                 arg = arg.child(Node::new("choices").args(choices));
             }
@@ -609,7 +753,7 @@ impl Command {
         }
         for param in &self.positionals {
             let (ty, choices) = annotation(&param.ty);
-            let mut arg = Node::new("arg").typed(ty, format!("<{}>", param.spec));
+            let mut arg = Node::new("arg").typed_arg(ty, format!("<{}>", param.spec));
             if let Some(help) = &param.help {
                 arg = arg.prop("help", help);
             }
@@ -1457,142 +1601,6 @@ fn command_name(operation: &Operation, method: &str, path: &str) -> String {
     word(&format!("{method} {}", words.join(" ")))
 }
 
-fn word(text: &str) -> String {
-    let mut out = String::new();
-    let mut previous_lower = false;
-    for c in text.chars() {
-        if c.is_ascii_alphanumeric() {
-            if c.is_ascii_uppercase() && previous_lower {
-                out.push('-');
-            }
-            out.push(c.to_ascii_lowercase());
-            previous_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
-        } else {
-            if !out.ends_with('-') && !out.is_empty() {
-                out.push('-');
-            }
-            previous_lower = false;
-        }
-    }
-    out.trim_end_matches('-').to_string()
-}
-
-fn line(text: &str) -> String {
-    text.trim()
-        .split("\n\n")
-        .next()
-        .unwrap_or_default()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-struct Node {
-    name: String,
-    args: Vec<Entry>,
-    props: Vec<(String, Entry)>,
-    children: Vec<Node>,
-}
-
-enum Entry {
-    Str(String),
-    Typed(&'static str, String),
-    Bool(bool),
-    Int(i64),
-}
-
-impl Node {
-    fn new(name: &str) -> Node {
-        Node {
-            name: name.to_string(),
-            args: Vec::new(),
-            props: Vec::new(),
-            children: Vec::new(),
-        }
-    }
-
-    fn arg(mut self, text: impl Into<String>) -> Node {
-        self.args.push(Entry::Str(text.into()));
-        self
-    }
-
-    fn args<T: Into<String>>(mut self, texts: impl IntoIterator<Item = T>) -> Node {
-        for text in texts {
-            self = self.arg(text);
-        }
-        self
-    }
-
-    fn typed(mut self, ty: Option<&'static str>, text: impl Into<String>) -> Node {
-        self.args.push(match ty {
-            Some(ty) => Entry::Typed(ty, text.into()),
-            None => Entry::Str(text.into()),
-        });
-        self
-    }
-
-    fn prop(mut self, key: &str, text: impl Into<String>) -> Node {
-        self.props.push((key.to_string(), Entry::Str(text.into())));
-        self
-    }
-
-    fn flag(mut self, key: &str) -> Node {
-        self.props.push((key.to_string(), Entry::Bool(true)));
-        self
-    }
-
-    fn prop_int(mut self, key: &str, value: i64) -> Node {
-        self.props.push((key.to_string(), Entry::Int(value)));
-        self
-    }
-
-    fn child(mut self, node: Node) -> Node {
-        self.children.push(node);
-        self
-    }
-
-    fn write(&self, out: &mut String, depth: usize) {
-        out.push_str(&"    ".repeat(depth));
-        out.push_str(&self.name);
-        for arg in &self.args {
-            out.push(' ');
-            arg.write(out);
-        }
-        for (key, value) in &self.props {
-            out.push(' ');
-            out.push_str(key);
-            out.push('=');
-            value.write(out);
-        }
-        if !self.children.is_empty() {
-            out.push_str(" {\n");
-            for child in &self.children {
-                child.write(out, depth + 1);
-            }
-            out.push_str(&"    ".repeat(depth));
-            out.push('}');
-        }
-        out.push('\n');
-    }
-}
-
-impl Entry {
-    fn write(&self, out: &mut String) {
-        match self {
-            Entry::Str(text) => out.push_str(&quote(text)),
-            Entry::Typed(ty, text) => {
-                out.push('(');
-                out.push_str(ty);
-                out.push(')');
-                out.push_str(&quote(text));
-            }
-            Entry::Bool(true) => out.push_str("#true"),
-            Entry::Bool(false) => out.push_str("#false"),
-            Entry::Int(n) => out.push_str(&n.to_string()),
-        }
-    }
-}
-
 fn http_status_tag(status: u16) -> String {
     match status {
         400 => "BadRequest".into(),
@@ -1626,31 +1634,6 @@ fn http_class_tag(class: u8) -> String {
         5 => "ServerError".into(),
         other => format!("Http{other}xx"),
     }
-}
-
-fn quote(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('"');
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            other => out.push(other),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn document_text(nodes: &[Node]) -> String {
-    let mut out = String::new();
-    for node in nodes {
-        node.write(&mut out, 0);
-    }
-    out
 }
 
 #[cfg(test)]

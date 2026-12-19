@@ -479,7 +479,8 @@ fn bind_mounted_tool_args(
     let (ordered, _) = mcp_usage::collect_tool_properties(&root_schema, &root_schema);
     let mut used_flags = BTreeSet::new();
     for (prop_name, prop_schema) in ordered {
-        let flag_name = unique_flag_name(mcp_usage::kebab_case(prop_name), &mut used_flags);
+        let flag_name =
+            nusage_spec::emit::unique_name(mcp_usage::kebab_case(prop_name), &mut used_flags);
         if let Some(val) = find_parsed_flag(&parsed, &flag_name) {
             args_obj.insert(
                 prop_name.to_string(),
@@ -488,20 +489,6 @@ fn bind_mounted_tool_args(
         }
     }
     Ok(args_obj)
-}
-
-fn unique_flag_name(base: String, used: &mut BTreeSet<String>) -> String {
-    if used.insert(base.clone()) {
-        return base;
-    }
-    let mut i = 2usize;
-    loop {
-        let candidate = format!("{base}-{i}");
-        if used.insert(candidate.clone()) {
-            return candidate;
-        }
-        i += 1;
-    }
 }
 
 fn parse_mounted_argv(mount_kdl: &str, argv: &[String]) -> Result<ParseOutput, String> {
