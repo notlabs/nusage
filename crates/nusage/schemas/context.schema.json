@@ -1,0 +1,252 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://notlabs.dev/domains/nusage/context.schema.json",
+  "title": "Nusage Host Context",
+  "description": "Host-supplied context JSON accepted by `--context` and `--context-json` on `nus plan`, `nus explain`, `nus observe`, `nus model`, `nus check`, `nus inspect`, `nus parse`, `nus prelude`, and `nus search`. Accepts one of three non-empty shapes: native `mise tasks info --json` task info, native Mise Tera template context, or explicit nusage `MiseContext`.",
+  "anyOf": [
+    { "$ref": "#/$defs/task_info" },
+    { "$ref": "#/$defs/template_context" },
+    { "$ref": "#/$defs/explicit_context" }
+  ],
+  "$defs": {
+    "run_entry": {
+      "oneOf": [
+        { "type": "string" },
+        {
+          "type": "object",
+          "required": ["task"],
+          "additionalProperties": false,
+          "properties": {
+            "task": { "type": "string" },
+            "args": { "type": "array", "items": { "type": "string" } },
+            "env": { "type": "object", "additionalProperties": { "type": "string" } }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["tasks"],
+          "additionalProperties": false,
+          "properties": {
+            "tasks": { "type": "array", "items": { "type": "string" } }
+          }
+        }
+      ]
+    },
+    "task_dep": {
+      "oneOf": [
+        { "type": "string" },
+        { "type": "array", "items": { "type": "string" } },
+        {
+          "type": "object",
+          "required": ["task"],
+          "properties": {
+            "task": { "type": "string" },
+            "args": { "type": "array", "items": { "type": "string" } }
+          }
+        }
+      ]
+    },
+    "task_outputs": {
+      "oneOf": [
+        { "type": "array", "items": { "type": "string" } },
+        {
+          "type": "object",
+          "required": ["auto"],
+          "additionalProperties": false,
+          "properties": {
+            "auto": { "type": "boolean" }
+          }
+        }
+      ]
+    },
+    "task_info": {
+      "description": "Native `mise tasks info --json <task>` snapshot.",
+      "type": "object",
+      "required": ["name"],
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "aliases": { "type": "array", "items": { "type": "string" } },
+        "tags": { "type": "array", "items": { "type": "string" } },
+        "description": { "type": ["string", "null"] },
+        "source": { "type": ["string", "null"] },
+        "config_sources": { "type": "array", "items": { "type": "string" } },
+        "depends": { "type": "array", "items": { "$ref": "#/$defs/task_dep" } },
+        "depends_post": { "type": "array", "items": { "$ref": "#/$defs/task_dep" } },
+        "daemons": { "type": ["array", "null"] },
+        "secrets": { "type": ["array", "null"] },
+        "wait_for": { "type": "array", "items": { "$ref": "#/$defs/task_dep" } },
+        "env": { "type": ["array", "null"] },
+        "dir": { "type": ["string", "null"] },
+        "hide": { "type": ["boolean", "null"] },
+        "global": { "type": ["boolean", "null"] },
+        "raw": { "type": ["boolean", "null"] },
+        "interactive": { "type": ["boolean", "null"] },
+        "sources": { "type": "array", "items": { "type": "string" } },
+        "outputs": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/task_outputs" }
+          ]
+        },
+        "cache": { "type": ["boolean", "string", "object", "null"] },
+        "shell": { "type": ["string", "null"] },
+        "skip_if": { "type": ["string", "null"] },
+        "lock": { "type": ["boolean", "string", "null"] },
+        "retry": { "type": ["integer", "null"] },
+        "quiet": { "type": ["boolean", "null"] },
+        "silent": { "type": ["boolean", "null"] },
+        "tools": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": { "type": "string", "minLength": 1 }
+            }
+          ]
+        },
+        "usage": { "type": ["string", "null"] },
+        "timeout": { "type": ["string", "null"] },
+        "run": { "type": "array", "items": { "$ref": "#/$defs/run_entry" } },
+        "args": { "type": ["array", "string", "null"] },
+        "file": { "type": ["string", "null"] },
+        "usage_spec": { "type": ["object", "null"] },
+        "history": { "type": ["array", "object", "null"] },
+        "template": { "type": ["string", "null"] }
+      }
+    },
+    "selected_tool": {
+      "type": "object",
+      "required": ["version"],
+      "additionalProperties": false,
+      "properties": {
+        "version": { "type": "string", "minLength": 1 },
+        "path": { "type": "string", "minLength": 1 }
+      }
+    },
+    "task_execution_env": {
+      "description": "Native Mise task execution environment fields (MISE_* execution variables only).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "MISE_ORIGINAL_CWD": { "type": "string" },
+        "MISE_PROJECT_ROOT": { "type": "string" },
+        "MISE_MONOREPO_ROOT": { "type": "string" },
+        "MISE_CONFIG_ROOT": { "type": "string" },
+        "MISE_TASK_NAME": { "type": "string" },
+        "MISE_TASK_FILE": { "type": "string" },
+        "MISE_TASK_DIR": { "type": "string" },
+        "MISE_TASK_COLOR": { "type": "string" },
+        "MISE_TASK_TIMINGS": { "type": "string" },
+        "MISE_AFFECTED": { "type": "string" },
+        "MISE_AFFECTED_BASE": { "type": "string" },
+        "MISE_AFFECTED_HEAD": { "type": "string" },
+        "MISE_ENV": { "type": "string" },
+        "MISE_ENV_FILE": { "type": "string" }
+      }
+    },
+    "template_context": {
+      "description": "Selected native Mise Tera template context fields plus optional MISE_* task execution env.",
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "mise_env": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "array", "items": { "type": "string", "minLength": 1 } }
+          ]
+        },
+        "tools": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/selected_tool" }
+        },
+        "config_root": { "type": "string", "minLength": 1 },
+        "cwd": { "type": "string", "minLength": 1 },
+        "vars": { "type": "object" },
+        "env": { "$ref": "#/$defs/task_execution_env" },
+        "mise_bin": { "type": "string" },
+        "mise_pid": { "type": "integer" },
+        "mise_config_dir": { "type": "string" },
+        "xdg_cache_home": { "type": "string" },
+        "xdg_config_home": { "type": "string" },
+        "xdg_state_home": { "type": "string" },
+        "xdg_data_home": { "type": "string" },
+        "system_brew_prefix": { "type": ["string", "null"] }
+      }
+    },
+    "supplied_template": {
+      "type": "object",
+      "required": ["usage"],
+      "additionalProperties": false,
+      "properties": {
+        "usage": { "type": "string" },
+        "source_dir": { "type": ["string", "null"] }
+      }
+    },
+    "supplied_task_type": {
+      "type": "object",
+      "required": ["module"],
+      "additionalProperties": false,
+      "properties": {
+        "module": { "type": "string", "minLength": 1 },
+        "return_type": { "type": ["string", "null"] },
+        "kind_arg": { "type": ["string", "null"] }
+      }
+    },
+    "explicit_context": {
+      "description": "Explicit nusage host context (`MiseContext` / `SpecContext`).",
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": ["string", "null"],
+          "enum": ["task_info", "template_context", "explicit", null]
+        },
+        "task": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/task_info" }
+          ]
+        },
+        "active_profiles": { "type": "array", "items": { "type": "string" } },
+        "active_fragments": { "type": "array", "items": { "type": "string" } },
+        "selected_tools": {
+          "type": "object",
+          "additionalProperties": {
+            "oneOf": [
+              { "type": "string", "minLength": 1 },
+              { "$ref": "#/$defs/selected_tool" }
+            ]
+          }
+        },
+        "vars": { "type": "object" },
+        "capabilities": { "type": "array", "items": { "type": "string" } },
+        "workspace_root": { "type": ["string", "null"] },
+        "cwd": { "type": ["string", "null"] },
+        "nu_lib_dirs": { "type": "array", "items": { "type": "string" } },
+        "usage_specs": { "type": "array", "items": { "type": "string" } },
+        "templates": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/supplied_template" }
+        },
+        "task_types": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/supplied_task_type" }
+        },
+        "usage_env": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "object", "additionalProperties": { "type": "string" } }
+          ]
+        },
+        "mount_outputs": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    }
+  }
+}

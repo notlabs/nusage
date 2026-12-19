@@ -5,8 +5,9 @@ use nusage_spec::Diagnostic;
 use std::path::{Path, PathBuf};
 use usage::parse::ParseOutput;
 use usage::{
-    Spec, SpecArg, SpecChoices, SpecClause, SpecCommand, SpecDefaultIf, SpecDoubleDashChoices,
-    SpecFlag, SpecGroup, SpecOutput, SpecRequiredIfEq, SpecRequiresIf, UnknownFlags,
+    Spec, SpecArg, SpecChoices, SpecClause, SpecCommand, SpecCommandEffect, SpecComplete,
+    SpecDefaultIf, SpecDoubleDashChoices, SpecEnv, SpecExitCode, SpecFlag, SpecFlagAction,
+    SpecGroup, SpecOutput, SpecRequiredIfEq, SpecRequiresIf, SpecUnknownEnv, UnknownFlags,
 };
 
 /// Mise can expand a pattern into several task roots even without `:::`.
@@ -103,6 +104,14 @@ pub(crate) fn query(
     dir: &Path,
     context: &[&str],
 ) -> Result<MiseTaskContext, Diagnostic> {
+    query_with_usage(target, dir, context).map(|(task, _)| task)
+}
+
+pub(crate) fn query_with_usage(
+    target: &Path,
+    dir: &Path,
+    context: &[&str],
+) -> Result<(MiseTaskContext, Option<String>), Diagnostic> {
     let name = task_name(target)?;
     let output = std::process::Command::new("mise")
         .args(context).args(["tasks","info","--json","--",name]).current_dir(dir).output()
@@ -116,12 +125,24 @@ pub(crate) fn query(
             ),
         ));
     }
-    serde_json::from_slice(&output.stdout).map_err(|e| {
+    let raw: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|e| {
         Diagnostic::new(
             target,
             format!("invalid `mise tasks info --json` output: {e}"),
         )
-    })
+    })?;
+    let usage = raw
+        .get("usage")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    let task: MiseTaskContext = serde_json::from_value(raw).map_err(|e| {
+        Diagnostic::new(
+            target,
+            format!("invalid `mise tasks info --json` output: {e}"),
+        )
+    })?;
+    Ok((task, usage))
 }
 
 pub(crate) fn activate(context: &mut MiseContext, task: MiseTaskContext) {
@@ -136,26 +157,37 @@ pub(crate) fn activate(context: &mut MiseContext, task: MiseTaskContext) {
 }
 
 // Native tasks info supplies source and execution dir, but omits config_root.
-// Match Mise's project config layouts without searching for or reading TOML.
+// Match Mise's project config and file-task layouts without searching for or reading TOML.
 pub(crate) fn config_root(source: &Path) -> Option<&Path> {
     let parent = source.parent()?;
     let file = source.file_name()?.to_str()?;
-    if file.ends_with(".toml") {
+    let is_toml = file.ends_with(".toml");
+    for ancestor in parent.ancestors() {
         for suffix in [
-            ".config/mise/conf.d",
             ".config/mise/tasks",
-            ".mise/conf.d",
             ".mise/tasks",
-            "mise/conf.d",
             "mise/tasks",
+            ".mise-tasks",
+            "mise-tasks",
         ] {
-            if parent.ends_with(suffix) {
-                return parent
+            if ancestor.ends_with(suffix) {
+                return ancestor
                     .ancestors()
                     .nth(Path::new(suffix).components().count());
             }
         }
-        if file.starts_with("config.") {
+        if is_toml {
+            for suffix in [".config/mise/conf.d", ".mise/conf.d", "mise/conf.d"] {
+                if ancestor.ends_with(suffix) {
+                    return ancestor
+                        .ancestors()
+                        .nth(Path::new(suffix).components().count());
+                }
+            }
+        }
+    }
+    if is_toml {
+        if file.starts_with("config.") || file.starts_with("mise.") {
             for suffix in [".config/mise", ".mise", "mise"] {
                 if parent.ends_with(suffix) {
                     return parent
@@ -164,10 +196,7 @@ pub(crate) fn config_root(source: &Path) -> Option<&Path> {
                 }
             }
         }
-        if parent.ends_with(".config")
-            || parent.ends_with(".mise-tasks")
-            || parent.ends_with("mise-tasks")
-        {
+        if parent.ends_with(".config") {
             return parent.parent();
         }
         return Some(parent);
@@ -177,14 +206,45 @@ pub(crate) fn config_root(source: &Path) -> Option<&Path> {
 
 pub(crate) fn backing(task: &MiseTaskContext, base: &Path) -> Option<PathBuf> {
     let file = task.file.as_ref()?;
+    if file.is_absolute() {
+        return Some(std::path::absolute(file).unwrap_or_else(|_| file.clone()));
+    }
+    let source_direct = task.source.as_deref().and_then(|source| {
+        let source_path = Path::new(source);
+        if !source.ends_with(".toml") && source_path.ends_with(file) {
+            let resolved = if source_path.is_absolute() {
+                source_path.to_path_buf()
+            } else {
+                base.join(source_path)
+            };
+            Some(std::path::absolute(&resolved).unwrap_or(resolved))
+        } else {
+            None
+        }
+    });
+    if let Some(ref direct) = source_direct
+        && direct.exists()
+    {
+        return Some(direct.clone());
+    }
     let root = task
         .source
         .as_deref()
         .and_then(|s| config_root(Path::new(s)))
+        .or_else(|| {
+            task.config_sources
+                .iter()
+                .find_map(|s| config_root(Path::new(s)))
+        })
         .or(task.dir.as_deref())
         .unwrap_or(base);
     let joined = root.join(file);
-    Some(std::path::absolute(&joined).unwrap_or(joined))
+    let resolved = std::path::absolute(&joined).unwrap_or(joined);
+    if resolved.exists() || source_direct.is_none() {
+        Some(resolved)
+    } else {
+        source_direct
+    }
 }
 
 /// A task snapshot can supply an inherited template without asking Mise again.
@@ -233,6 +293,10 @@ impl TaskUsage {
     pub fn parser(&self, facts: &nusage_spec::SpecContext) -> usage::parse::Parser<'_> {
         facts.offline_parser(&self.spec)
     }
+
+    pub fn live_parser(&self) -> usage::parse::Parser<'_> {
+        usage::parse::Parser::new(&self.spec)
+    }
     /// Bind fileless tasks like scripts.
     /// Use the canonical command path after resolving aliases and defaults.
     pub fn command(
@@ -267,24 +331,46 @@ impl TaskUsage {
     }
 }
 
-/// Hydrate a native [`usage::Spec`] from Mise's serialized `usage_spec` JSON so argument parsing uses `usage::parse::Parser` directly with zero hand-rolled parser logic.
+/// Hydrate a native [`usage::Spec`] from Mise's serialized `usage_spec` JSON so argument parsing uses `usage::parse::Parser` directly.
 pub(crate) fn spec_from_usage_json(val: &JVal, fallback_name: &str) -> Result<Spec, String> {
     let obj = val
         .as_object()
         .ok_or_else(|| "task `usage_spec` must be a JSON object".to_string())?;
     let mut spec = Spec::default();
-    spec.name = str_field(obj, "name").unwrap_or_else(|| fallback_name.to_string());
-    spec.bin = str_field(obj, "bin").unwrap_or_else(|| spec.name.clone());
-    spec.about = str_field(obj, "about");
-    spec.select = str_field(obj, "select");
+    spec.name = opt_str_field(obj, "name")?.unwrap_or_else(|| fallback_name.to_string());
+    spec.bin = opt_str_field(obj, "bin")?.unwrap_or_else(|| spec.name.clone());
+    spec.version = opt_str_field(obj, "version")?;
+    spec.long_version = opt_str_field(obj, "long_version")?;
+    spec.usage = opt_str_field(obj, "usage")?.unwrap_or_default();
+    spec.about = opt_str_field(obj, "about")?;
+    spec.about_long = opt_str_field(obj, "about_long")?;
+    spec.about_md = opt_str_field(obj, "about_md")?;
+    spec.author = opt_str_field(obj, "author")?;
+    spec.license = opt_str_field(obj, "license")?;
+    spec.repository = opt_str_field(obj, "repository")?;
+    spec.source_code_link_template = opt_str_field(obj, "source_code_link_template")?;
+    spec.before_help = opt_str_field(obj, "before_help")?;
+    spec.after_help = opt_str_field(obj, "after_help")?;
+    spec.before_help_long = opt_str_field(obj, "before_help_long")?;
+    spec.after_help_long = opt_str_field(obj, "after_help_long")?;
+    spec.help_template = opt_str_field(obj, "help_template")?;
+    spec.disable_help = opt_bool_field(obj, "disable_help")?;
+    spec.min_usage_version = opt_str_field(obj, "min_usage_version")?;
+    spec.select = opt_str_field(obj, "select")?;
     spec.outputs = usage_outputs(obj.get("outputs"))?;
-    spec.default_subcommand = str_field(obj, "default_subcommand");
-    spec.default_subcommand_flags = bool_field(obj, "default_subcommand_flags").unwrap_or(false);
+    spec.exit_codes = exit_codes_from_json(obj.get("exit_codes"))?;
+    spec.complete
+        .extend(complete_entries_from_json(obj.get("complete"))?);
+    spec.default_subcommand = opt_str_field(obj, "default_subcommand")?;
+    spec.default_subcommand_flags =
+        opt_bool_field(obj, "default_subcommand_flags")?.unwrap_or(false);
     spec.default_subcommand_on_empty =
-        bool_field(obj, "default_subcommand_on_empty").unwrap_or(false);
-    spec.default_subcommand_help = bool_field(obj, "default_subcommand_help").unwrap_or(false);
+        opt_bool_field(obj, "default_subcommand_on_empty")?.unwrap_or(false);
+    spec.default_subcommand_help = opt_bool_field(obj, "default_subcommand_help")?.unwrap_or(false);
+    spec.multicall = opt_bool_field(obj, "multicall")?.unwrap_or(false);
     spec.unknown_flags = parse_unknown_flags(obj.get("unknown_flags"))?;
-    if let Some(cmd_val) = obj.get("cmd") {
+    spec.unknown_env = parse_unknown_env(obj.get("unknown_env"))?;
+    if let Some(cmd_val) = obj.get("cmd").filter(|v| !v.is_null()) {
         spec.cmd = command_from_usage_json(cmd_val, &spec.name)?;
     } else {
         spec.cmd.name = spec.name.clone();
@@ -306,14 +392,14 @@ fn usage_outputs(value: Option<&JVal>) -> Result<Vec<SpecOutput>, String> {
         .map(|value| {
             let obj = value.as_object().ok_or("expected a Usage output object")?;
             let mut output =
-                SpecOutput::new(str_field(obj, "name").ok_or("missing Usage output name")?);
-            output.media_type = str_field(obj, "media_type");
-            output.schema = str_field(obj, "schema");
-            output.help = str_field(obj, "help");
-            output.default = bool_field(obj, "default").unwrap_or(false);
-            output.hide = bool_field(obj, "hide").unwrap_or(false);
-            output.select = str_field(obj, "select");
-            if let Some(framing) = str_field(obj, "framing") {
+                SpecOutput::new(opt_str_field(obj, "name")?.ok_or("missing Usage output name")?);
+            output.media_type = opt_str_field(obj, "media_type")?;
+            output.schema = opt_str_field(obj, "schema")?;
+            output.help = opt_str_field(obj, "help")?;
+            output.default = opt_bool_field(obj, "default")?.unwrap_or(false);
+            output.hide = opt_bool_field(obj, "hide")?.unwrap_or(false);
+            output.select = opt_str_field(obj, "select")?;
+            if let Some(framing) = opt_str_field(obj, "framing")? {
                 output.framing = framing
                     .parse()
                     .map_err(|_| format!("unknown output framing {framing:?}"))?;
@@ -391,90 +477,127 @@ fn command_from_usage_json(val: &JVal, fallback_name: &str) -> Result<SpecComman
         .as_object()
         .ok_or_else(|| "usage_spec `cmd` must be a JSON object".to_string())?;
     let mut cmd = SpecCommand::default();
-    cmd.name = str_field(obj, "name").unwrap_or_else(|| fallback_name.to_string());
-    cmd.select = str_field(obj, "select");
+    cmd.name = opt_str_field(obj, "name")?.unwrap_or_else(|| fallback_name.to_string());
+    cmd.select = opt_str_field(obj, "select")?;
     cmd.outputs = usage_outputs(obj.get("outputs"))?;
-    cmd.full_cmd = string_vec(obj.get("full_cmd"));
-    cmd.usage = str_field(obj, "usage").unwrap_or_default();
-    cmd.aliases = string_vec(obj.get("aliases"));
-    cmd.hidden_aliases = string_vec(obj.get("hidden_aliases"));
-    cmd.help = str_field(obj, "help");
-    cmd.hide = bool_field(obj, "hide").unwrap_or(false);
+    cmd.exit_codes = exit_codes_from_json(obj.get("exit_codes"))?;
+    cmd.envs = envs_from_json(obj.get("envs"))?;
+    cmd.complete
+        .extend(complete_entries_from_json(obj.get("complete"))?);
+    cmd.full_cmd = string_vec(obj.get("full_cmd"), "full_cmd")?;
+    cmd.usage = opt_str_field(obj, "usage")?.unwrap_or_default();
+    cmd.aliases = string_vec(obj.get("aliases"), "aliases")?;
+    cmd.hidden_aliases = string_vec(obj.get("hidden_aliases"), "hidden_aliases")?;
+    cmd.help = opt_str_field(obj, "help")?;
+    cmd.help_long = opt_str_field(obj, "help_long")?;
+    cmd.help_md = opt_str_field(obj, "help_md")?;
+    cmd.before_help = opt_str_field(obj, "before_help")?;
+    cmd.after_help = opt_str_field(obj, "after_help")?;
+    cmd.help_heading = opt_str_field(obj, "help_heading")?;
+    cmd.surface = opt_str_field(obj, "surface")?;
+    cmd.available_if = string_vec(obj.get("available_if"), "available_if")?;
+    cmd.display_order = opt_usize_field(obj, "display_order")?;
+    cmd.deprecated = opt_str_field(obj, "deprecated")?;
+    cmd.deprecated_warn_at = opt_str_field(obj, "deprecated_warn_at")?;
+    cmd.deprecated_remove_at = opt_str_field(obj, "deprecated_remove_at")?;
+    cmd.effect = parse_effect(obj.get("effect"))?;
+    cmd.hide = opt_bool_field(obj, "hide")?.unwrap_or(false);
     cmd.unknown_flags = parse_unknown_flags(obj.get("unknown_flags"))?;
-    cmd.subcommand_required = bool_field(obj, "subcommand_required").unwrap_or(false);
-    cmd.external_subcommand = bool_field(obj, "external_subcommand").unwrap_or(false);
-    cmd.arg_required_else_help = bool_field(obj, "arg_required_else_help").unwrap_or(false);
-    cmd.disable_help_flag = bool_field(obj, "disable_help_flag").unwrap_or(false);
-    cmd.disable_help_subcommand = bool_field(obj, "disable_help_subcommand").unwrap_or(false);
-    cmd.disable_version_flag = bool_field(obj, "disable_version_flag").unwrap_or(false);
+    cmd.subcommand_required = opt_bool_field(obj, "subcommand_required")?.unwrap_or(false);
+    cmd.external_subcommand = opt_bool_field(obj, "external_subcommand")?.unwrap_or(false);
+    cmd.arg_required_else_help = opt_bool_field(obj, "arg_required_else_help")?.unwrap_or(false);
+    cmd.disable_help_flag = opt_bool_field(obj, "disable_help_flag")?.unwrap_or(false);
+    cmd.disable_help_subcommand = opt_bool_field(obj, "disable_help_subcommand")?.unwrap_or(false);
+    cmd.disable_version_flag = opt_bool_field(obj, "disable_version_flag")?.unwrap_or(false);
     cmd.dont_delimit_trailing_values =
-        bool_field(obj, "dont_delimit_trailing_values").unwrap_or(false);
-    cmd.args_override_self = bool_field(obj, "args_override_self").unwrap_or(true);
-    cmd.subcommand_negates_reqs = bool_field(obj, "subcommand_negates_reqs").unwrap_or(false);
+        opt_bool_field(obj, "dont_delimit_trailing_values")?.unwrap_or(false);
+    cmd.args_override_self = opt_bool_field(obj, "args_override_self")?.unwrap_or(true);
+    cmd.subcommand_negates_reqs = opt_bool_field(obj, "subcommand_negates_reqs")?.unwrap_or(false);
     cmd.args_conflicts_with_subcommands =
-        bool_field(obj, "args_conflicts_with_subcommands").unwrap_or(false);
+        opt_bool_field(obj, "args_conflicts_with_subcommands")?.unwrap_or(false);
     cmd.subcommand_precedence_over_arg =
-        bool_field(obj, "subcommand_precedence_over_arg").unwrap_or(false);
-    cmd.allow_missing_positional = bool_field(obj, "allow_missing_positional").unwrap_or(false);
-    cmd.restart_token = str_field(obj, "restart_token");
+        opt_bool_field(obj, "subcommand_precedence_over_arg")?.unwrap_or(false);
+    cmd.allow_missing_positional =
+        opt_bool_field(obj, "allow_missing_positional")?.unwrap_or(false);
+    cmd.restart_token = opt_str_field(obj, "restart_token")?;
     if let Some(mounts) = obj.get("mounts").filter(|v| !v.is_null()) {
         for value in mounts
             .as_array()
             .ok_or("expected an array of Usage mounts")?
         {
             let fields = value.as_object().ok_or("expected a Usage mount object")?;
-            let run = str_field(fields, "run")
+            let run = opt_str_field(fields, "run")?
                 .filter(|s| !s.is_empty())
                 .ok_or("missing Usage mount run")?;
             let mut mount = usage::SpecMount::new(run);
-            mount.synopsis = str_field(fields, "synopsis");
-            mount.overrides_default = bool_field(fields, "overrides_default").unwrap_or(false);
+            mount.synopsis = opt_str_field(fields, "synopsis")?;
+            mount.overrides_default = opt_bool_field(fields, "overrides_default")?.unwrap_or(false);
             cmd.mounts.push(mount);
         }
     }
-    if let Some(arr) = obj.get("args").and_then(|v| v.as_array()) {
+    if let Some(val) = obj.get("args").filter(|v| !v.is_null()) {
+        let arr = val
+            .as_array()
+            .ok_or_else(|| "usage_spec `args` must be a JSON array".to_string())?;
         for a in arr {
             cmd.args.push(arg_from_usage_json(a)?);
         }
     }
-    if let Some(arr) = obj.get("flags").and_then(|v| v.as_array()) {
+    if let Some(val) = obj.get("flags").filter(|v| !v.is_null()) {
+        let arr = val
+            .as_array()
+            .ok_or_else(|| "usage_spec `flags` must be a JSON array".to_string())?;
         for f in arr {
             cmd.flags.push(flag_from_usage_json(f)?);
         }
     }
-    if let Some(arr) = obj.get("groups").and_then(|v| v.as_array()) {
+    if let Some(val) = obj.get("groups").filter(|v| !v.is_null()) {
+        let arr = val
+            .as_array()
+            .ok_or_else(|| "usage_spec `groups` must be a JSON array".to_string())?;
         for g in arr {
-            if let Some(gobj) = g.as_object() {
-                let mut group = SpecGroup::new(
-                    str_field(gobj, "name").unwrap_or_default(),
-                    string_vec(gobj.get("members")),
-                );
-                group.required = bool_field(gobj, "required").unwrap_or(false);
-                group.multiple = bool_field(gobj, "multiple").unwrap_or(false);
-                cmd.groups.push(group);
-            }
+            let gobj = g
+                .as_object()
+                .ok_or_else(|| "usage_spec group must be a JSON object".to_string())?;
+            let name = opt_str_field(gobj, "name")?
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "usage_spec group requires a non-empty `name`".to_string())?;
+            let mut group = SpecGroup::new(name, string_vec(gobj.get("members"), "group.members")?);
+            group.required = opt_bool_field(gobj, "required")?.unwrap_or(false);
+            group.multiple = opt_bool_field(gobj, "multiple")?.unwrap_or(false);
+            cmd.groups.push(group);
         }
     }
-    if let Some(clause_val) = obj.get("clause").filter(|v| !v.is_null())
-        && let Some(cobj) = clause_val.as_object()
-    {
+    if let Some(clause_val) = obj.get("clause").filter(|v| !v.is_null()) {
+        let cobj = clause_val
+            .as_object()
+            .ok_or_else(|| "usage_spec `clause` must be a JSON object".to_string())?;
         let mut clause = SpecClause::default();
-        clause.name = str_field(cobj, "name").unwrap_or_default();
-        clause.separator = str_field(cobj, "separator");
-        clause.usage = str_field(cobj, "usage").unwrap_or_default();
-        if let Some(arr) = cobj.get("args").and_then(|v| v.as_array()) {
+        clause.name = opt_str_field(cobj, "name")?.unwrap_or_default();
+        clause.separator = opt_str_field(cobj, "separator")?;
+        clause.usage = opt_str_field(cobj, "usage")?.unwrap_or_default();
+        if let Some(val) = cobj.get("args").filter(|v| !v.is_null()) {
+            let arr = val
+                .as_array()
+                .ok_or_else(|| "usage_spec clause `args` must be a JSON array".to_string())?;
             for a in arr {
                 clause.args.push(arg_from_usage_json(a)?);
             }
         }
-        if let Some(arr) = cobj.get("flags").and_then(|v| v.as_array()) {
+        if let Some(val) = cobj.get("flags").filter(|v| !v.is_null()) {
+            let arr = val
+                .as_array()
+                .ok_or_else(|| "usage_spec clause `flags` must be a JSON array".to_string())?;
             for f in arr {
                 clause.flags.push(flag_from_usage_json(f)?);
             }
         }
         cmd.clause = Some(clause);
     }
-    if let Some(subs) = obj.get("subcommands").and_then(|v| v.as_object()) {
+    if let Some(val) = obj.get("subcommands").filter(|v| !v.is_null()) {
+        let subs = val
+            .as_object()
+            .ok_or_else(|| "usage_spec `subcommands` must be a JSON object".to_string())?;
         for (name, sub_val) in subs {
             cmd.subcommands
                 .insert(name.clone(), command_from_usage_json(sub_val, name)?);
@@ -488,39 +611,81 @@ fn arg_from_usage_json(val: &JVal) -> Result<SpecArg, String> {
         .as_object()
         .ok_or_else(|| "usage_spec arg must be a JSON object".to_string())?;
     let mut arg = SpecArg::default();
-    arg.name = str_field(obj, "name").unwrap_or_default();
-    arg.sigil = str_field(obj, "sigil");
-    arg.value_names = string_vec(obj.get("value_names"));
-    arg.usage = str_field(obj, "usage").unwrap_or_else(|| {
-        if bool_field(obj, "required").unwrap_or(false) {
+    arg.name = opt_str_field(obj, "name")?.unwrap_or_default();
+    arg.sigil = opt_str_field(obj, "sigil")?;
+    arg.value_names = string_vec(obj.get("value_names"), "value_names")?;
+    arg.required = opt_bool_field(obj, "required")?.unwrap_or(false);
+    arg.usage = opt_str_field(obj, "usage")?.unwrap_or_else(|| {
+        if arg.required {
             format!("<{}>", arg.name)
         } else {
             format!("[{}]", arg.name)
         }
     });
-    arg.help = str_field(obj, "help");
-    arg.required = bool_field(obj, "required").unwrap_or(false);
-    arg.double_dash = match obj.get("double_dash").and_then(|v| v.as_str()) {
-        Some(s) if s.eq_ignore_ascii_case("automatic") => SpecDoubleDashChoices::Automatic,
-        Some(s) if s.eq_ignore_ascii_case("required") => SpecDoubleDashChoices::Required,
-        Some(s) if s.eq_ignore_ascii_case("preserve") => SpecDoubleDashChoices::Preserve,
-        _ => SpecDoubleDashChoices::Optional,
+    arg.help = opt_str_field(obj, "help")?;
+    arg.help_long = opt_str_field(obj, "help_long")?;
+    arg.help_md = opt_str_field(obj, "help_md")?;
+    arg.help_heading = opt_str_field(obj, "help_heading")?;
+    arg.surface = opt_str_field(obj, "surface")?;
+    arg.available_if = string_vec(obj.get("available_if"), "available_if")?;
+    arg.display_order = opt_usize_field(obj, "display_order")?;
+    arg.double_dash = match obj.get("double_dash").filter(|v| !v.is_null()) {
+        None => SpecDoubleDashChoices::Optional,
+        Some(JVal::String(s)) if s.eq_ignore_ascii_case("optional") => {
+            SpecDoubleDashChoices::Optional
+        }
+        Some(JVal::String(s)) if s.eq_ignore_ascii_case("automatic") => {
+            SpecDoubleDashChoices::Automatic
+        }
+        Some(JVal::String(s)) if s.eq_ignore_ascii_case("required") => {
+            SpecDoubleDashChoices::Required
+        }
+        Some(JVal::String(s)) if s.eq_ignore_ascii_case("preserve") => {
+            SpecDoubleDashChoices::Preserve
+        }
+        Some(other) => {
+            return Err(format!(
+                "invalid `double_dash` in usage_spec arg `{}`: {other}",
+                arg.name
+            ));
+        }
     };
-    arg.var = bool_field(obj, "var").unwrap_or(false);
-    arg.var_min = usize_field(obj, "var_min");
-    arg.var_max = usize_field(obj, "var_max");
-    arg.delimiter = str_field(obj, "delimiter").and_then(|s| s.chars().next());
-    arg.allow_negative_numbers = bool_field(obj, "allow_negative_numbers").unwrap_or(false);
-    arg.value_terminator = str_field(obj, "value_terminator");
-    arg.hide = bool_field(obj, "hide").unwrap_or(false);
-    arg.conflicts = string_vec(obj.get("conflicts"));
-    arg.requires = string_vec(obj.get("requires"));
-    arg.required_if = string_vec(obj.get("required_if"));
-    arg.required_if_eq = required_if_eq_vec(obj.get("required_if_eq"));
-    arg.required_if_eq_all = required_if_eq_vec(obj.get("required_if_eq_all"));
-    arg.required_unless = string_vec(obj.get("required_unless"));
-    arg.required_unless_all = string_vec(obj.get("required_unless_all"));
-    arg.default = string_vec(obj.get("default"));
+    arg.var = opt_bool_field(obj, "var")?.unwrap_or(false);
+    arg.var_min = opt_usize_field(obj, "var_min")?;
+    arg.var_max = opt_usize_field(obj, "var_max")?;
+    arg.delimiter = match opt_str_field(obj, "delimiter")? {
+        None => None,
+        Some(s) => {
+            let mut chars = s.chars();
+            match (chars.next(), chars.next()) {
+                (Some(ch), None) => Some(ch),
+                _ => {
+                    return Err(format!(
+                        "invalid `delimiter` in usage_spec arg `{}`: expected a single character",
+                        arg.name
+                    ));
+                }
+            }
+        }
+    };
+    arg.allow_negative_numbers = opt_bool_field(obj, "allow_negative_numbers")?.unwrap_or(false);
+    arg.value_terminator = opt_str_field(obj, "value_terminator")?;
+    arg.hide = opt_bool_field(obj, "hide")?.unwrap_or(false);
+    arg.hide_default_value = opt_bool_field(obj, "hide_default_value")?.unwrap_or(false);
+    arg.hide_env = opt_bool_field(obj, "hide_env")?.unwrap_or(false);
+    arg.hide_env_values = opt_bool_field(obj, "hide_env_values")?.unwrap_or(false);
+    arg.hide_possible_values = opt_bool_field(obj, "hide_possible_values")?.unwrap_or(false);
+    arg.hide_short_help = opt_bool_field(obj, "hide_short_help")?.unwrap_or(false);
+    arg.hide_long_help = opt_bool_field(obj, "hide_long_help")?.unwrap_or(false);
+    arg.conflicts = string_vec(obj.get("conflicts"), "conflicts")?;
+    arg.requires = string_vec(obj.get("requires"), "requires")?;
+    arg.required_if = string_vec(obj.get("required_if"), "required_if")?;
+    arg.required_if_eq = required_if_eq_vec(obj.get("required_if_eq"), "required_if_eq")?;
+    arg.required_if_eq_all =
+        required_if_eq_vec(obj.get("required_if_eq_all"), "required_if_eq_all")?;
+    arg.required_unless = string_vec(obj.get("required_unless"), "required_unless")?;
+    arg.required_unless_all = string_vec(obj.get("required_unless_all"), "required_unless_all")?;
+    arg.default = string_vec(obj.get("default"), "default")?;
     if let Some(choices_val) = obj.get("choices").filter(|v| !v.is_null()) {
         arg.choices = Some(
             serde_json::from_value::<SpecChoices>(choices_val.clone()).map_err(|err| {
@@ -528,11 +693,18 @@ fn arg_from_usage_json(val: &JVal) -> Result<SpecArg, String> {
             })?,
         );
     }
-    arg.validate = str_field(obj, "validate");
-    arg.validate_error = str_field(obj, "validate_error");
-    arg.env = str_field(obj, "env");
-    arg.env_fallback = string_vec(obj.get("env_fallback"));
-    arg.deprecated_env = string_vec(obj.get("deprecated_env"));
+    arg.validate = opt_str_field(obj, "validate")?;
+    arg.validate_error = opt_str_field(obj, "validate_error")?;
+    arg.effect = parse_effect(obj.get("effect"))?;
+    arg.env = opt_str_field(obj, "env")?;
+    arg.env_fallback = string_vec(obj.get("env_fallback"), "env_fallback")?;
+    arg.deprecated_env = string_vec(obj.get("deprecated_env"), "deprecated_env")?;
+    if let Some(complete_val) = obj.get("complete").filter(|v| !v.is_null()) {
+        arg.complete = Some(complete_from_json(
+            complete_val,
+            Some(&arg.name.to_lowercase()),
+        )?);
+    }
     Ok(arg)
 }
 
@@ -541,43 +713,62 @@ fn flag_from_usage_json(val: &JVal) -> Result<SpecFlag, String> {
         .as_object()
         .ok_or_else(|| "usage_spec flag must be a JSON object".to_string())?;
     let mut flag = SpecFlag::default();
-    flag.name = str_field(obj, "name").unwrap_or_default();
-    flag.usage = str_field(obj, "usage").unwrap_or_default();
-    flag.help = str_field(obj, "help");
-    flag.short = char_vec(obj.get("short"));
-    flag.hidden_short_aliases = char_vec(obj.get("hidden_short_aliases"));
-    flag.long = string_vec(obj.get("long"));
-    flag.hidden_aliases = string_vec(obj.get("hidden_aliases"));
-    flag.required = bool_field(obj, "required").unwrap_or(false);
-    flag.required_if = string_vec(obj.get("required_if"));
-    flag.required_if_eq = required_if_eq_vec(obj.get("required_if_eq"));
-    flag.required_if_eq_all = required_if_eq_vec(obj.get("required_if_eq_all"));
-    flag.required_unless = string_vec(obj.get("required_unless"));
-    flag.required_unless_all = string_vec(obj.get("required_unless_all"));
-    flag.var = bool_field(obj, "var").unwrap_or(false);
-    flag.var_min = usize_field(obj, "var_min");
-    flag.var_max = usize_field(obj, "var_max");
-    flag.hide = bool_field(obj, "hide").unwrap_or(false);
-    flag.global = bool_field(obj, "global").unwrap_or(false);
-    flag.count = bool_field(obj, "count").unwrap_or(false);
+    flag.name = opt_str_field(obj, "name")?.unwrap_or_default();
+    flag.usage = opt_str_field(obj, "usage")?.unwrap_or_default();
+    flag.help = opt_str_field(obj, "help")?;
+    flag.help_long = opt_str_field(obj, "help_long")?;
+    flag.help_md = opt_str_field(obj, "help_md")?;
+    flag.help_heading = opt_str_field(obj, "help_heading")?;
+    flag.surface = opt_str_field(obj, "surface")?;
+    flag.available_if = string_vec(obj.get("available_if"), "available_if")?;
+    flag.display_order = opt_usize_field(obj, "display_order")?;
+    flag.deprecated = opt_str_field(obj, "deprecated")?;
+    flag.deprecated_warn_at = opt_str_field(obj, "deprecated_warn_at")?;
+    flag.deprecated_remove_at = opt_str_field(obj, "deprecated_remove_at")?;
+    flag.short = char_vec(obj.get("short"), "short")?;
+    flag.hidden_short_aliases = char_vec(obj.get("hidden_short_aliases"), "hidden_short_aliases")?;
+    flag.long = string_vec(obj.get("long"), "long")?;
+    flag.hidden_aliases = string_vec(obj.get("hidden_aliases"), "hidden_aliases")?;
+    flag.required = opt_bool_field(obj, "required")?.unwrap_or(false);
+    flag.required_if = string_vec(obj.get("required_if"), "required_if")?;
+    flag.required_if_eq = required_if_eq_vec(obj.get("required_if_eq"), "required_if_eq")?;
+    flag.required_if_eq_all =
+        required_if_eq_vec(obj.get("required_if_eq_all"), "required_if_eq_all")?;
+    flag.required_unless = string_vec(obj.get("required_unless"), "required_unless")?;
+    flag.required_unless_all = string_vec(obj.get("required_unless_all"), "required_unless_all")?;
+    flag.var = opt_bool_field(obj, "var")?.unwrap_or(false);
+    flag.var_min = opt_usize_field(obj, "var_min")?;
+    flag.var_max = opt_usize_field(obj, "var_max")?;
+    flag.hide = opt_bool_field(obj, "hide")?.unwrap_or(false);
+    flag.hide_default_value = opt_bool_field(obj, "hide_default_value")?.unwrap_or(false);
+    flag.hide_env = opt_bool_field(obj, "hide_env")?.unwrap_or(false);
+    flag.hide_env_values = opt_bool_field(obj, "hide_env_values")?.unwrap_or(false);
+    flag.hide_possible_values = opt_bool_field(obj, "hide_possible_values")?.unwrap_or(false);
+    flag.hide_short_help = opt_bool_field(obj, "hide_short_help")?.unwrap_or(false);
+    flag.hide_long_help = opt_bool_field(obj, "hide_long_help")?.unwrap_or(false);
+    flag.global = opt_bool_field(obj, "global")?.unwrap_or(false);
+    flag.count = opt_bool_field(obj, "count")?.unwrap_or(false);
     if let Some(arg_val) = obj.get("arg").filter(|v| !v.is_null()) {
         flag.arg = Some(arg_from_usage_json(arg_val)?);
     }
-    flag.default = string_vec(obj.get("default"));
-    flag.negate = str_field(obj, "negate");
-    flag.overrides = string_vec(obj.get("overrides"));
-    flag.conflicts = string_vec(obj.get("conflicts"));
-    flag.requires = string_vec(obj.get("requires"));
-    flag.requires_if = requires_if_vec(obj.get("requires_if"));
-    flag.default_if = default_if_vec(obj.get("default_if"));
-    flag.exclusive = bool_field(obj, "exclusive").unwrap_or(false);
-    flag.require_equals = bool_field(obj, "require_equals").unwrap_or(false);
-    flag.value_optional = bool_field(obj, "value_optional").unwrap_or(false);
-    flag.bool_value = bool_field(obj, "bool_value").unwrap_or(false);
-    flag.default_missing = str_field(obj, "default_missing");
-    flag.env = str_field(obj, "env");
-    flag.env_fallback = string_vec(obj.get("env_fallback"));
-    flag.deprecated_env = string_vec(obj.get("deprecated_env"));
+    flag.default = string_vec(obj.get("default"), "default")?;
+    flag.negate = opt_str_field(obj, "negate")?;
+    flag.overrides = string_vec(obj.get("overrides"), "overrides")?;
+    flag.conflicts = string_vec(obj.get("conflicts"), "conflicts")?;
+    flag.requires = string_vec(obj.get("requires"), "requires")?;
+    flag.requires_if = requires_if_vec(obj.get("requires_if"), "requires_if")?;
+    flag.default_if = default_if_vec(obj.get("default_if"), "default_if")?;
+    flag.exclusive = opt_bool_field(obj, "exclusive")?.unwrap_or(false);
+    flag.require_equals = opt_bool_field(obj, "require_equals")?.unwrap_or(false);
+    flag.value_optional = opt_bool_field(obj, "value_optional")?.unwrap_or(false);
+    flag.bool_value = opt_bool_field(obj, "bool_value")?.unwrap_or(false);
+    flag.default_missing = opt_str_field(obj, "default_missing")?;
+    flag.effect = parse_effect(obj.get("effect"))?;
+    flag.env = opt_str_field(obj, "env")?;
+    flag.env_fallback = string_vec(obj.get("env_fallback"), "env_fallback")?;
+    flag.deprecated_env = string_vec(obj.get("deprecated_env"), "deprecated_env")?;
+    flag.action = parse_flag_action(obj.get("action"))?;
+    flag.builtin = opt_bool_field(obj, "builtin")?.unwrap_or(false);
     Ok(flag)
 }
 
@@ -590,85 +781,286 @@ fn parse_unknown_flags(val: Option<&JVal>) -> Result<Option<UnknownFlags>, Strin
     }
 }
 
-fn str_field(obj: &serde_json::Map<String, JVal>, key: &str) -> Option<String> {
-    obj.get(key).and_then(|v| v.as_str()).map(str::to_string)
+fn parse_unknown_env(val: Option<&JVal>) -> Result<Option<SpecUnknownEnv>, String> {
+    let Some(val) = val.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "usage_spec `unknown_env` must be a JSON object".to_string())?;
+    let prefix = opt_str_field(obj, "prefix")?
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "usage_spec `unknown_env.prefix` must be a non-empty string".to_string())?;
+    let mut env = SpecUnknownEnv::new(prefix);
+    for allowed in string_vec(obj.get("allow"), "unknown_env.allow")? {
+        env = env.allow(allowed);
+    }
+    Ok(Some(env))
 }
 
-fn bool_field(obj: &serde_json::Map<String, JVal>, key: &str) -> Option<bool> {
-    obj.get(key).and_then(|v| v.as_bool())
+fn parse_effect(val: Option<&JVal>) -> Result<Option<SpecCommandEffect>, String> {
+    match val {
+        None | Some(JVal::Null) => Ok(None),
+        Some(JVal::String(s)) => s
+            .parse::<SpecCommandEffect>()
+            .map(Some)
+            .map_err(|_| format!("invalid `effect` in usage_spec: {s:?}")),
+        Some(other) => Err(format!("invalid `effect` in usage_spec: {other}")),
+    }
 }
 
-fn usize_field(obj: &serde_json::Map<String, JVal>, key: &str) -> Option<usize> {
-    obj.get(key)
-        .and_then(|v| v.as_u64())
-        .and_then(|n| usize::try_from(n).ok())
+fn parse_flag_action(val: Option<&JVal>) -> Result<SpecFlagAction, String> {
+    match val {
+        None | Some(JVal::Null) => Ok(SpecFlagAction::Set),
+        Some(JVal::String(s)) => match s.as_str() {
+            "set" => Ok(SpecFlagAction::Set),
+            "help" => Ok(SpecFlagAction::Help),
+            "help_short" => Ok(SpecFlagAction::HelpShort),
+            "help_long" => Ok(SpecFlagAction::HelpLong),
+            "help_all" => Ok(SpecFlagAction::HelpAll),
+            "version" => Ok(SpecFlagAction::Version),
+            _ => Err(format!("invalid `action` in usage_spec flag: {s:?}")),
+        },
+        Some(other) => Err(format!("invalid `action` in usage_spec flag: {other}")),
+    }
 }
 
-fn string_vec(val: Option<&JVal>) -> Vec<String> {
-    val.and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
+fn exit_codes_from_json(val: Option<&JVal>) -> Result<Vec<SpecExitCode>, String> {
+    let Some(val) = val.filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "usage_spec `exit_codes` must be a JSON array".to_string())?;
+    arr.iter()
+        .map(|item| {
+            let obj = item
+                .as_object()
+                .ok_or_else(|| "usage_spec exit code must be a JSON object".to_string())?;
+            let code = obj
+                .get("code")
+                .and_then(JVal::as_i64)
+                .filter(|c| (0..=255).contains(c))
+                .ok_or_else(|| {
+                    "usage_spec exit code `code` must be an integer in 0..=255".to_string()
+                })?;
+            let help = opt_str_field(obj, "help")?
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "usage_spec exit code `help` must be a non-empty string".to_string()
+                })?;
+            Ok(SpecExitCode::new(code, help))
         })
-        .unwrap_or_default()
+        .collect()
 }
 
-fn char_vec(val: Option<&JVal>) -> Vec<char> {
-    val.and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().and_then(|s| s.chars().next()))
-                .collect()
+fn envs_from_json(val: Option<&JVal>) -> Result<Vec<SpecEnv>, String> {
+    let Some(val) = val.filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "usage_spec `envs` must be a JSON array".to_string())?;
+    arr.iter()
+        .map(|item| {
+            let obj = item
+                .as_object()
+                .ok_or_else(|| "usage_spec env entry must be a JSON object".to_string())?;
+            let name = opt_str_field(obj, "name")?
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "usage_spec env `name` must be a non-empty string".to_string())?;
+            let mut env = SpecEnv::new(name);
+            if let Some(help) = opt_str_field(obj, "help")? {
+                env = env.help(help);
+            }
+            if let Some(help_long) = opt_str_field(obj, "help_long")? {
+                env = env.help_long(help_long);
+            }
+            if let Some(default_note) = opt_str_field(obj, "default_note")? {
+                env = env.default_note(default_note);
+            }
+            if let Some(deprecated) = opt_str_field(obj, "deprecated")? {
+                env = env.deprecated(deprecated);
+            }
+            if let Some(hide) = opt_bool_field(obj, "hide")? {
+                env = env.hide(hide);
+            }
+            Ok(env)
         })
-        .unwrap_or_default()
+        .collect()
 }
 
-fn required_if_eq_vec(val: Option<&JVal>) -> Vec<SpecRequiredIfEq> {
-    val.and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| {
-                    let o = item.as_object()?;
-                    Some(SpecRequiredIfEq {
-                        selector: str_field(o, "selector")?,
-                        value: str_field(o, "value")?,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+fn complete_from_json(val: &JVal, fallback_name: Option<&str>) -> Result<SpecComplete, String> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "usage_spec `complete` entry must be a JSON object".to_string())?;
+    let name = opt_str_field(obj, "name")?
+        .or_else(|| fallback_name.map(str::to_string))
+        .unwrap_or_default();
+    let mut complete = SpecComplete::new(name);
+    if let Some(run) = opt_str_field(obj, "run")? {
+        complete = complete.run(run);
+    }
+    if let Some(delegate) = opt_str_field(obj, "delegate")? {
+        complete = complete.delegate(delegate);
+    }
+    if let Some(descriptions) = opt_bool_field(obj, "descriptions")? {
+        complete = complete.descriptions(descriptions);
+    }
+    complete.type_ = match opt_str_field(obj, "type_")? {
+        Some(ty) => Some(ty),
+        None => opt_str_field(obj, "type")?,
+    };
+    Ok(complete)
 }
 
-fn requires_if_vec(val: Option<&JVal>) -> Vec<SpecRequiresIf> {
-    val.and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| {
-                    let o = item.as_object()?;
-                    Some(SpecRequiresIf {
-                        value: str_field(o, "value")?,
-                        requires: str_field(o, "requires")?,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+fn complete_entries_from_json(val: Option<&JVal>) -> Result<Vec<(String, SpecComplete)>, String> {
+    let Some(val) = val.filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "usage_spec `complete` must be a JSON object".to_string())?;
+    let mut out = Vec::with_capacity(obj.len());
+    for (key, item) in obj {
+        out.push((key.clone(), complete_from_json(item, Some(key))?));
+    }
+    Ok(out)
 }
 
-fn default_if_vec(val: Option<&JVal>) -> Vec<SpecDefaultIf> {
-    val.and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| {
-                    let o = item.as_object()?;
-                    Some(SpecDefaultIf {
-                        selector: str_field(o, "selector")?,
-                        when: str_field(o, "when"),
-                        value: str_field(o, "value")?,
-                    })
-                })
-                .collect()
+fn opt_str_field(obj: &serde_json::Map<String, JVal>, key: &str) -> Result<Option<String>, String> {
+    match obj.get(key) {
+        None | Some(JVal::Null) => Ok(None),
+        Some(JVal::String(s)) => Ok(Some(s.clone())),
+        Some(other) => Err(format!("usage_spec `{key}` must be a string, got {other}")),
+    }
+}
+
+fn opt_bool_field(obj: &serde_json::Map<String, JVal>, key: &str) -> Result<Option<bool>, String> {
+    match obj.get(key) {
+        None | Some(JVal::Null) => Ok(None),
+        Some(JVal::Bool(b)) => Ok(Some(*b)),
+        Some(other) => Err(format!("usage_spec `{key}` must be a boolean, got {other}")),
+    }
+}
+
+fn opt_usize_field(
+    obj: &serde_json::Map<String, JVal>,
+    key: &str,
+) -> Result<Option<usize>, String> {
+    match obj.get(key) {
+        None | Some(JVal::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| format!("usage_spec `{key}` must be a non-negative integer, got {v}")),
+    }
+}
+
+fn string_vec(val: Option<&JVal>, field: &str) -> Result<Vec<String>, String> {
+    let Some(val) = val.filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("usage_spec `{field}` must be a JSON array"))?;
+    arr.iter()
+        .map(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .ok_or_else(|| format!("usage_spec `{field}` elements must be strings, got {v}"))
         })
-        .unwrap_or_default()
+        .collect()
+}
+
+fn char_vec(val: Option<&JVal>, field: &str) -> Result<Vec<char>, String> {
+    let Some(val) = val.filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("usage_spec `{field}` must be a JSON array"))?;
+    arr.iter()
+        .map(|v| {
+            let s = v.as_str().ok_or_else(|| {
+                format!("usage_spec `{field}` elements must be single-character strings, got {v}")
+            })?;
+            let mut chars = s.chars();
+            match (chars.next(), chars.next()) {
+                (Some(ch), None) => Ok(ch),
+                _ => Err(format!(
+                    "usage_spec `{field}` elements must be single characters, got {s:?}"
+                )),
+            }
+        })
+        .collect()
+}
+
+fn required_if_eq_vec(val: Option<&JVal>, field: &str) -> Result<Vec<SpecRequiredIfEq>, String> {
+    let Some(val) = val.filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("usage_spec `{field}` must be a JSON array"))?;
+    arr.iter()
+        .map(|item| {
+            let o = item
+                .as_object()
+                .ok_or_else(|| format!("usage_spec `{field}` elements must be JSON objects"))?;
+            let selector = opt_str_field(o, "selector")?
+                .ok_or_else(|| format!("usage_spec `{field}` element missing `selector`"))?;
+            let value = opt_str_field(o, "value")?
+                .ok_or_else(|| format!("usage_spec `{field}` element missing `value`"))?;
+            Ok(SpecRequiredIfEq { selector, value })
+        })
+        .collect()
+}
+
+fn requires_if_vec(val: Option<&JVal>, field: &str) -> Result<Vec<SpecRequiresIf>, String> {
+    let Some(val) = val.filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("usage_spec `{field}` must be a JSON array"))?;
+    arr.iter()
+        .map(|item| {
+            let o = item
+                .as_object()
+                .ok_or_else(|| format!("usage_spec `{field}` elements must be JSON objects"))?;
+            let value = opt_str_field(o, "value")?
+                .ok_or_else(|| format!("usage_spec `{field}` element missing `value`"))?;
+            let requires = opt_str_field(o, "requires")?
+                .ok_or_else(|| format!("usage_spec `{field}` element missing `requires`"))?;
+            Ok(SpecRequiresIf { value, requires })
+        })
+        .collect()
+}
+
+fn default_if_vec(val: Option<&JVal>, field: &str) -> Result<Vec<SpecDefaultIf>, String> {
+    let Some(val) = val.filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("usage_spec `{field}` must be a JSON array"))?;
+    arr.iter()
+        .map(|item| {
+            let o = item
+                .as_object()
+                .ok_or_else(|| format!("usage_spec `{field}` elements must be JSON objects"))?;
+            let selector = opt_str_field(o, "selector")?
+                .ok_or_else(|| format!("usage_spec `{field}` element missing `selector`"))?;
+            let when = opt_str_field(o, "when")?;
+            let value = opt_str_field(o, "value")?
+                .ok_or_else(|| format!("usage_spec `{field}` element missing `value`"))?;
+            Ok(SpecDefaultIf {
+                selector,
+                when,
+                value,
+            })
+        })
+        .collect()
 }

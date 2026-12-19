@@ -5,6 +5,30 @@ use std::path::PathBuf;
 
 use usage_rs::{Args, Cli, Run, Subcommands};
 
+fn explain_report_schema() -> String {
+    include_str!("../schemas/explain-report.schema.json").to_owned()
+}
+
+fn inspection_schema() -> String {
+    include_str!("../schemas/inspection.schema.json").to_owned()
+}
+
+fn plan_report_schema() -> String {
+    include_str!("../schemas/plan-report.schema.json").to_owned()
+}
+
+fn observe_event_schema() -> String {
+    include_str!("../schemas/observe-event.schema.json").to_owned()
+}
+
+fn model_schema() -> String {
+    include_str!("../schemas/model.schema.json").to_owned()
+}
+
+fn mise_output_schema() -> String {
+    include_str!("../schemas/mise-output.schema.json").to_owned()
+}
+
 /// Typed Nushell commands from usage-annotated scripts
 ///
 /// As an interpreter, `nus <script> [args...]` runs a script whose first line is `#!/usr/bin/env nus`: the arguments are parsed against its `#USAGE` header and the script runs in Nushell with its `$usage` record, as the generated module would run it.
@@ -61,6 +85,7 @@ pub enum Commands {
 /// A script that captures `$mise` also needs `nus` on PATH and the Mise task exports when called.
 /// A `.kdl` spec file describes a binary on PATH: the module defines a command per command of the binary that runs it and decodes its output; write it as `<bin>.nu` and `use <bin>.nu *`.
 #[derive(Args)]
+#[usage(output("text", framing = "text", media_type = "text/plain", default))]
 pub struct Generate {
     /// The script, the directory of scripts, or the `.kdl` spec file
     #[usage(value_hint = usage_rs::ValueHint::AnyPath)]
@@ -128,6 +153,7 @@ impl Run for Generate {
 ///
 /// The tree's per-file headers merged into one spec, which every usage tool can read.
 #[derive(Args)]
+#[usage(output("text", framing = "text", media_type = "text/plain", default))]
 pub struct Spec {
     /// The script, the directory of scripts, or the `.kdl` spec file
     #[usage(value_hint = usage_rs::ValueHint::AnyPath)]
@@ -147,7 +173,7 @@ impl Run for Spec {
     }
 }
 
-/// Print the command model of a script, tree, spec or public Mise task as NUON
+/// Print the command model of a script, tree, spec or public Mise task as NUON or JSON
 ///
 /// Each parameter carries its effective Usage declaration in `usage`.
 /// A flag's `usage.required` governs presence and `usage.arg.required` governs its value.
@@ -155,7 +181,18 @@ impl Run for Spec {
 /// The `usage.ancestors` entries group parent-only parameters by declaring command.
 /// Use `spec` to see the assembled input and `generate` to produce the module.
 #[derive(Args)]
+#[usage(output("nuon", media_type = "application/nuon", default))]
+#[usage(output(
+    "json",
+    framing = "json",
+    media_type = "application/json",
+    select = "--json",
+    schema_fn = model_schema
+))]
 pub struct Model {
+    /// Emit JSON instead of NUON
+    #[usage(long)]
+    json: bool,
     /// JSON file with authoritative task info or host facts, as for plan
     #[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("json"))]
     context: Option<PathBuf>,
@@ -189,7 +226,14 @@ impl Run for Model {
             if !self.overlay.is_empty() || mapping.is_some() {
                 return Err("overlays and protocol mappings require a spec file".into());
             }
-            task.model()
+            task.model(self.json)
+        } else if self.json {
+            crate::model_json_with_context(
+                &self.source,
+                &self.overlay,
+                mapping,
+                &context.unwrap_or_default().spec_context(),
+            )
         } else {
             crate::model_with_context(
                 &self.source,
@@ -258,6 +302,7 @@ impl Run for Check {
 /// Save it and pass it to `generate --overlay`; a second overlay adds the types.
 /// A command already declaring such an output is left alone.
 #[derive(Args)]
+#[usage(output("text", framing = "text", media_type = "text/plain", default))]
 pub struct Overlay {
     /// The `.kdl` spec file
     #[usage(value_hint = usage_rs::ValueHint::AnyPath)]
@@ -290,6 +335,7 @@ impl Run for Overlay {
 /// Print the result or write it to --out.
 /// Conflicting edits and invalid documents fail before writing anything, so jj can leave the file unresolved.
 #[derive(Args)]
+#[usage(output("text", framing = "text", media_type = "text/plain", default))]
 pub struct MergeKdl {
     /// Common ancestor
     #[usage(value_hint = usage_rs::ValueHint::FilePath, extensions("kdl"))]
@@ -430,6 +476,7 @@ impl Run for SchemaValue {
 /// What `nus <script> [args...]` hands the script, without running it: the arguments parsed by usage against the `#USAGE` header.
 /// Put the script's arguments after `--`.
 #[derive(Args)]
+#[usage(output("nuon", media_type = "application/nuon", default))]
 pub struct Parse {
     /// Supply template, task type and mount facts as JSON
     #[usage(long)]
@@ -503,6 +550,13 @@ impl InvocationInput {
 /// A null `valid` means live checks remain in `pending`.
 /// Arguments and effective environment values can be sensitive.
 #[derive(Args)]
+#[usage(output(
+    "json",
+    framing = "json",
+    media_type = "application/json",
+    default,
+    schema_fn = explain_report_schema
+))]
 pub struct Explain {
     #[usage(flatten)]
     input: InvocationInput,
@@ -584,6 +638,13 @@ impl Run for Explain {
 /// On Unix, keyboard Ctrl-C goes to the foreground child group.
 /// For supervised cancellation, signal the observer directly or use `--timeout-ms`.
 #[derive(Args)]
+#[usage(output(
+    "jsonl",
+    framing = "jsonl",
+    media_type = "application/jsonl",
+    default,
+    schema_fn = observe_event_schema
+))]
 pub struct Observe {
     #[usage(flatten)]
     input: InvocationInput,
@@ -682,14 +743,17 @@ impl Observe {
                 explain(&self.args).map_err(|e| e.to_string())?
             };
             if draft.is_some()
-                && (report["valid"] == false
-                    || report["fallbacks_applied"] != true
-                    || !report["builtin"].is_null())
+                && (report.valid == Some(false)
+                    || !report.fallbacks_applied
+                    || report.builtin.is_some())
             {
-                return Err(format!("invalid draft: {}", report["diagnostics"]));
+                let diagnostics =
+                    serde_json::to_string(&report.diagnostics).unwrap_or_else(|_| "[]".to_owned());
+                return Err(format!("invalid draft: {diagnostics}"));
             }
-            let argv: Vec<String> = serde_json::from_value(report["argv"].clone())
-                .map_err(|why| format!("missing wrapper argv: {why}"))?;
+            let argv = report
+                .argv
+                .ok_or_else(|| "missing wrapper argv".to_string())?;
             let Some((bin, args)) = argv.split_first() else {
                 return Err("wrapper spec resolved no command".into());
             };
@@ -697,14 +761,13 @@ impl Observe {
                 return Err("wrapper spec declares no executable `bin`".into());
             }
             if let Some(mapping) = mapping {
-                if report["valid"] == false
-                    || report["fallbacks_applied"] != true
-                    || !report["builtin"].is_null()
+                if report.valid == Some(false)
+                    || !report.fallbacks_applied
+                    || report.builtin.is_some()
                 {
-                    return Err(format!(
-                        "invalid wrapper arguments: {}",
-                        report["diagnostics"]
-                    ));
+                    let diagnostics = serde_json::to_string(&report.diagnostics)
+                        .unwrap_or_else(|_| "[]".to_owned());
+                    return Err(format!("invalid wrapper arguments: {diagnostics}"));
                 }
                 return crate::observe::prepare_protocol_wrapper(
                     &self.target,
@@ -760,6 +823,13 @@ impl Run for Observe {
 /// Calls are resolved command shadows, not a complete dependency graph; paths are absolute and finding spans are UTF-8 byte offsets.
 /// Header and call findings remain structured data in the result.
 #[derive(Args)]
+#[usage(output(
+    "json",
+    framing = "json",
+    media_type = "application/json",
+    default,
+    schema_fn = inspection_schema
+))]
 pub struct Inspect {
     /// Supply template, task type and mount facts as JSON
     #[usage(long)]
@@ -789,6 +859,19 @@ impl Run for Inspect {
 /// Combines Phase A (AST-based effect/requirement/authority/tool-graph audit using `.usage.kdl` `nusage-effect`, `nusage-require`, `nusage-input`, and `nusage-error` metadata) with Phase B (invocation-time partial evaluation folding concrete arguments and stripping dead branches).
 /// Put the script's concrete CLI arguments after `--`, supply structured bindings with `--args-json`, supply an explicit pipeline value (including `null`) with `--input-json`, or supply an authoritative host `MiseContext` via `--context` / `--context-json`.
 #[derive(Args)]
+#[usage(output(
+    "json",
+    framing = "json",
+    media_type = "application/json",
+    default,
+    schema_fn = plan_report_schema
+))]
+#[usage(output(
+    "text",
+    framing = "text",
+    media_type = "text/plain",
+    select = "--residual"
+))]
 pub struct Plan {
     #[usage(flatten)]
     input: InvocationInput,
@@ -901,6 +984,7 @@ impl Run for Plan {
 /// Every other line stays where it was.
 /// What the calls get wrong goes to standard error, a line each, `<script>:<line>:<column>: <what>`.
 #[derive(Args)]
+#[usage(output("text", framing = "text", media_type = "text/plain", default))]
 pub struct Prelude {
     /// Supply template, task type and mount facts as JSON
     #[usage(long)]
@@ -959,6 +1043,7 @@ fn facts(json: Option<&str>) -> Result<crate::SpecContext, String> {
 
 /// Search a trusted task type's suggestions as NUON. This explicitly runs its Nu search export.
 #[derive(Args)]
+#[usage(output("nuon", media_type = "application/nuon", default))]
 pub struct Search {
     /// An authoritative set of task_types, as for check. Omit to use active, trusted Mise tasks.
     #[usage(long)]
@@ -1038,6 +1123,7 @@ impl Run for Nu {
 /// What is set at the prompt lands in the overlay `prompt` above them, and stays; it has `mise shell`.
 /// Only an interactive shell is activated.
 #[derive(Args)]
+#[usage(output("text", framing = "text", media_type = "text/plain", default))]
 pub struct Activate {
     /// The shell: `nu`
     #[usage(value_enum)]
@@ -1055,6 +1141,20 @@ impl Run for Activate {
 
 /// Select a task's structured reader for the Nu activation
 #[derive(Args)]
+#[usage(output(
+    "json",
+    framing = "json",
+    media_type = "application/json",
+    default,
+    schema_fn = mise_output_schema
+))]
+#[usage(output("nuon", media_type = "application/nuon", select = "--decode"))]
+#[usage(output(
+    "text",
+    framing = "text",
+    media_type = "text/plain",
+    select = "--module"
+))]
 pub struct MiseOutput {
     /// Emit the Nu command for the interactive prompt overlay
     #[usage(long)]
@@ -1084,6 +1184,7 @@ impl Run for MiseOutput {
 ///
 /// Reads the task exports at invocation time. Project variables may contain sensitive values.
 #[derive(Args)]
+#[usage(output("json", framing = "json", media_type = "application/json", default))]
 pub struct MiseContext;
 
 impl Run for MiseContext {
@@ -1102,6 +1203,7 @@ impl Run for MiseContext {
 ///
 /// A package that cannot be used, such as one whose tool `NUS_TOOLS` gives at another version than the package was generated from, is left out, and why is said on standard error.
 #[derive(Args)]
+#[usage(output("text", framing = "text", media_type = "text/plain", default))]
 pub struct Modules;
 
 impl Run for Modules {
