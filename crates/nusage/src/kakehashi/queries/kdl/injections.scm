@@ -8,7 +8,7 @@
     (string
       (string_fragment) @injection.content)))
   (#eq? @_key "run")
-  (#match? @injection.content "^((nusage|nu) +[^ ]+|\\.{1,2}/[^ ]*|/[^ ]*)\\.nu( |$)")
+  (#match? @injection.content "^((nus|nu) +[^ ]+|\\.{1,2}/[^ ]*|/[^ ]*)\\.nu( |$)")
   (#set! injection.language "nu"))
 
 ((prop
@@ -17,5 +17,5 @@
     (string
       (string_fragment) @injection.content)))
   (#eq? @_key "run")
-  (#not-match? @injection.content "^((nusage|nu) +[^ ]+|\\.{1,2}/[^ ]*|/[^ ]*)\\.nu( |$)")
+  (#not-match? @injection.content "^((nus|nu) +[^ ]+|\\.{1,2}/[^ ]*|/[^ ]*)\\.nu( |$)")
   (#set! injection.language "sh"))

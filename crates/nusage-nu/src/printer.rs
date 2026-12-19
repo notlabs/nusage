@@ -42,26 +42,7 @@ pub fn print_line(def: &Def) -> String {
         Some((input, output)) => format!(": {} -> {}", input.as_str(), output.as_str()),
         None => String::new(),
     };
-    let body: Vec<String> = def
-        .body
-        .iter()
-        .map(|stmt| {
-            // A definition inside is written the same way: its parameters' comments would
-            // otherwise run to the end of the line.
-            if let Stmt::Def(inner) = stmt {
-                return print_line(inner);
-            }
-            let tokens: Tokens = quote!($(stmt_tokens(stmt)));
-            let text = tokens
-                .to_file_string()
-                .expect("formatting into a String cannot fail");
-            text.lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .collect();
+    let body: Vec<String> = def.body.iter().map(stmt_line).collect();
     format!(
         "{}def {} [{}]{io} {{ {} }}",
         if def.export { "export " } else { "" },
@@ -69,6 +50,529 @@ pub fn print_line(def: &Def) -> String {
         params.join(", "),
         body.join("; ")
     )
+}
+
+fn stmt_line(stmt: &Stmt) -> String {
+    match stmt {
+        Stmt::Use { path, member } => {
+            let import = member
+                .as_ref()
+                .map(CommandName::printed)
+                .unwrap_or_else(|| "*".into());
+            format!("use {} {import}", crate::word(path))
+        }
+        Stmt::Alias { name, target } => {
+            format!("alias {} = {}", name.printed(), target.printed())
+        }
+        Stmt::Let { name, value } => {
+            format!("let {} = {}", name.as_str(), expr_line(value, true))
+        }
+        Stmt::Const { name, value } => {
+            format!("const {} = {}", name.as_str(), expr_line(value, true))
+        }
+        // A definition inside is written the same way: its parameters' comments would
+        // otherwise run to the end of the line.
+        Stmt::Def(inner) => print_line(inner),
+        Stmt::Pipeline(stages) => stages
+            .iter()
+            .map(|stage| expr_line(stage, false))
+            .collect::<Vec<_>>()
+            .join(" | "),
+    }
+}
+
+fn expr_line(expr: &Expr, statement_value: bool) -> String {
+    match expr {
+        Expr::Var(name) => format!("${}", name.as_str()),
+        Expr::Cell { var, path } => {
+            let mut text = format!("${}", var.as_str());
+            for part in path {
+                text.push('.');
+                text.push_str(&word(part));
+            }
+            text
+        }
+        Expr::Literal(value) => nuon(value),
+        Expr::Raw(text) => flatten_raw(text),
+        Expr::Str(text) => word(text),
+        Expr::List(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(|item| expr_line(item, false))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+        Expr::Record(fields)
+            if statement_value
+                || fields.len() > 3
+                || fields.iter().any(|(_, v)| matches!(v, Expr::Closure(_))) =>
+        {
+            if fields.is_empty() {
+                "{}".to_string()
+            } else {
+                let inner = fields
+                    .iter()
+                    .map(|(k, v)| format!("{}: {}", word(k), expr_line(v, false)))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!("{{ {inner} }}")
+            }
+        }
+        Expr::Record(fields) => {
+            let inner = fields
+                .iter()
+                .map(|(k, v)| format!("{}: {}", word(k), expr_line(v, false)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{{{inner}}}")
+        }
+        Expr::Call { name, args } => {
+            let mut out = name.as_str().to_string();
+            for arg in args {
+                out.push(' ');
+                out.push_str(&expr_line(arg, false));
+            }
+            out
+        }
+        Expr::External { name, args } => {
+            let mut out = format!("^{}", word(name));
+            for arg in args {
+                out.push(' ');
+                out.push_str(&expr_line(arg, false));
+            }
+            out
+        }
+        Expr::Group(inner) => format!("({})", expr_line(inner, false)),
+        Expr::Infix { lhs, op, rhs } => {
+            format!(
+                "{} {} {}",
+                expr_line(lhs, false),
+                op.as_str(),
+                expr_line(rhs, false)
+            )
+        }
+        Expr::Pipeline(stages) => stages
+            .iter()
+            .map(|stage| expr_line(stage, false))
+            .collect::<Vec<_>>()
+            .join(" | "),
+        Expr::If {
+            cond,
+            then,
+            otherwise,
+        } => format!(
+            "if {} {{ {} }} else {{ {} }}",
+            expr_line(cond, false),
+            block_body_line(then),
+            block_body_line(otherwise)
+        ),
+        Expr::Match { scrutinee, arms } => {
+            let rendered_arms: Vec<String> = arms
+                .iter()
+                .map(|(pat, body)| {
+                    format!("{} => {{ {} }}", flatten_raw(pat), block_body_line(body))
+                })
+                .collect();
+            format!(
+                "match {} {{ {} }}",
+                expr_line(scrutinee, false),
+                rendered_arms.join(", ")
+            )
+        }
+        Expr::Block(stmts) => {
+            if stmts.is_empty() {
+                "{}".to_string()
+            } else {
+                let inner = stmts.iter().map(stmt_line).collect::<Vec<_>>().join("; ");
+                format!("{{ {inner} }}")
+            }
+        }
+        Expr::Closure(body) => format!("{{ {} }}", expr_line(body, false)),
+        Expr::ClosureWith { param, body } => {
+            format!("{{|{}| {} }}", param.as_str(), expr_line(body, false))
+        }
+        Expr::Spread(inner) => match inner.as_ref() {
+            Expr::Var(_) => format!("...{}", expr_line(inner, false)),
+            _ => format!("...({})", expr_line(inner, false)),
+        },
+    }
+}
+
+fn block_body_line(expr: &Expr) -> String {
+    match expr {
+        Expr::Block(stmts) => stmts.iter().map(stmt_line).collect::<Vec<_>>().join("; "),
+        other => expr_line(other, false),
+    }
+}
+
+/// Flatten arbitrary raw Nushell source onto one safe line for [`print_line`]:
+/// strips `#` line comments outside strings (so they cannot swallow the rest of the single-line `def`),
+/// joins statement-separating newlines with `; `, and escapes literal newlines inside string literals.
+fn flatten_raw(text: &str) -> String {
+    flatten_nu_source(text, true)
+}
+
+fn flatten_nu_source(text: &str, eol_as_semicolon: bool) -> String {
+    if !text.contains(['\n', '\r', '#']) {
+        return text.trim().to_string();
+    }
+    let (tokens, err) = nu_parser::lex(text.as_bytes(), 0, &[], &[], false);
+    if err.is_some() {
+        return fallback_flatten_raw(text);
+    }
+
+    let mut out = String::new();
+    let mut prev_kind: Option<nu_parser::TokenContents> = None;
+    let mut prev_text = String::new();
+    let mut pending_eol = false;
+
+    for tok in tokens {
+        if tok.contents == nu_parser::TokenContents::Comment {
+            continue;
+        }
+        if tok.contents == nu_parser::TokenContents::Eol {
+            if prev_kind.is_some() {
+                pending_eol = true;
+            }
+            continue;
+        }
+        let raw = &text[tok.span.start..tok.span.end];
+        let piece = flatten_token(raw);
+        if let Some(prev) = prev_kind {
+            if pending_eol {
+                let needs_semi = eol_as_semicolon
+                    && !is_continuation_prev(prev, &prev_text)
+                    && !is_continuation_next(tok.contents, &piece);
+                if needs_semi {
+                    out.push_str("; ");
+                } else {
+                    out.push(' ');
+                }
+            } else if tok.contents != nu_parser::TokenContents::Semicolon {
+                out.push(' ');
+            }
+        }
+        out.push_str(&piece);
+        prev_kind = Some(tok.contents);
+        prev_text = piece;
+        pending_eol = false;
+    }
+    out
+}
+
+fn is_continuation_prev(kind: nu_parser::TokenContents, text: &str) -> bool {
+    use nu_parser::TokenContents;
+    matches!(
+        kind,
+        TokenContents::Pipe
+            | TokenContents::PipePipe
+            | TokenContents::ErrGreaterPipe
+            | TokenContents::OutErrGreaterPipe
+            | TokenContents::Semicolon
+            | TokenContents::AssignmentOperator
+    ) || matches!(
+        text,
+        "+" | "-"
+            | "*"
+            | "/"
+            | "//"
+            | "mod"
+            | "**"
+            | "++"
+            | "=="
+            | "!="
+            | "<"
+            | "<="
+            | ">"
+            | ">="
+            | "and"
+            | "or"
+            | "xor"
+            | "in"
+            | "not-in"
+            | "has"
+            | "not-has"
+            | "=~"
+            | "!~"
+            | "starts-with"
+            | "ends-with"
+            | "="
+            | "=>"
+    )
+}
+
+fn is_continuation_next(kind: nu_parser::TokenContents, text: &str) -> bool {
+    use nu_parser::TokenContents;
+    matches!(
+        kind,
+        TokenContents::Pipe
+            | TokenContents::PipePipe
+            | TokenContents::ErrGreaterPipe
+            | TokenContents::OutErrGreaterPipe
+            | TokenContents::Semicolon
+    ) || matches!(
+        text,
+        "and" | "or" | "xor" | "++" | "==" | "!=" | "=~" | "!~"
+    )
+}
+
+fn escape_single_line_double_quoted(inner: &str) -> String {
+    let mut out = String::with_capacity(inner.len() + 2);
+    out.push('"');
+    for ch in inner.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn flatten_token(raw: &str) -> String {
+    if !raw.contains(['\n', '\r', '#']) {
+        return raw.to_string();
+    }
+    if let Some(inner) = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return if inner.contains(['\n', '\r']) {
+            escape_single_line_double_quoted(inner)
+        } else {
+            raw.to_string()
+        };
+    }
+    if let Some(inner) = strip_raw_string(raw) {
+        return if inner.contains(['\n', '\r']) {
+            escape_single_line_double_quoted(inner)
+        } else {
+            raw.to_string()
+        };
+    }
+    if raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2 {
+        return if raw.contains(['\n', '\r']) {
+            raw.replace("\r\n", "\\n")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r")
+        } else {
+            raw.to_string()
+        };
+    }
+    if let Some(inner) = raw.strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
+        return if inner.contains(['\n', '\r']) {
+            escape_single_line_double_quoted(inner)
+        } else {
+            raw.to_string()
+        };
+    }
+    if let Some(inner) = raw.strip_prefix("$\"").and_then(|s| s.strip_suffix('"')) {
+        return format!("$\"{}\"", flatten_interpolated(inner, true));
+    }
+    if let Some(inner) = raw.strip_prefix("$'").and_then(|s| s.strip_suffix('\'')) {
+        return if raw.contains(['\n', '\r']) {
+            format!("$\"{}\"", flatten_interpolated(inner, false))
+        } else {
+            raw.to_string()
+        };
+    }
+    if let Some((open, inner, suffix)) = split_delimited_token(raw) {
+        let flattened = match open {
+            '{' => {
+                let braced = format!("{{{inner}}}");
+                if let Some((params, rest)) = split_closure_params(inner) {
+                    let body = flatten_nu_source(rest, true);
+                    if body.is_empty() {
+                        format!("{{|{params}|}}")
+                    } else {
+                        format!("{{|{params}| {body} }}")
+                    }
+                } else {
+                    let is_rec = is_record_literal(&braced);
+                    let body = flatten_nu_source(inner, !is_rec);
+                    if body.is_empty() {
+                        "{}".to_string()
+                    } else {
+                        format!("{{ {body} }}")
+                    }
+                }
+            }
+            '(' => format!("({})", flatten_nu_source(inner, true)),
+            '[' => format!("[{}]", flatten_nu_source(inner, false)),
+            _ => unreachable!(),
+        };
+        let suffix_flat = if suffix.contains(['\n', '\r', '#']) {
+            flatten_nu_source(suffix, false)
+        } else {
+            suffix.to_string()
+        };
+        return format!("{flattened}{suffix_flat}");
+    }
+    fallback_flatten_raw(raw)
+}
+
+fn strip_raw_string(raw: &str) -> Option<&str> {
+    let rest = raw.strip_prefix('r')?;
+    let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+    if hashes == 0 {
+        return None;
+    }
+    let after_open = rest[hashes..].strip_prefix('\'')?;
+    let suffix = format!("'{}", "#".repeat(hashes));
+    after_open.strip_suffix(&suffix)
+}
+
+fn split_closure_params(inner: &str) -> Option<(&str, &str)> {
+    let trimmed = inner.trim_start();
+    let after_first = trimmed.strip_prefix('|')?;
+    let close = after_first.find('|')?;
+    let params = &after_first[..close];
+    if params.contains('\n') {
+        return None;
+    }
+    Some((params, &after_first[close + 1..]))
+}
+
+fn is_record_literal(braced: &str) -> bool {
+    let mut ws = nu_protocol::engine::StateWorkingSet::new(&crate::check::ENGINE);
+    let block = nu_parser::parse(&mut ws, None, braced.as_bytes(), false);
+    block
+        .pipelines
+        .first()
+        .and_then(|p| p.elements.first())
+        .is_some_and(|e| matches!(e.expr.expr, nu_protocol::ast::Expr::Record(_)))
+}
+
+/// Split a delimited token (`{...}`, `(...)`, `[...]`) plus any trailing cell-path suffix (e.g. `({...}).a`).
+fn split_delimited_token(raw: &str) -> Option<(char, &str, &str)> {
+    let open = raw.chars().next()?;
+    let close = match open {
+        '{' => '}',
+        '(' => ')',
+        '[' => ']',
+        _ => return None,
+    };
+    let bytes = raw.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else {
+            match b {
+                b'#' => {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                }
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                _ if b == open as u8 => depth += 1,
+                _ if b == close as u8 => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some((open, &raw[1..i], &raw[i + 1..]));
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn flatten_interpolated(inner: &str, was_double_quoted: bool) -> String {
+    let mut out = String::new();
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if was_double_quoted && bytes[i] == b'\\' && i + 1 < bytes.len() {
+            out.push('\\');
+            out.push(bytes[i + 1] as char);
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'('
+            && let Some((_, expr_inner, _)) = split_delimited_token(&inner[i..])
+        {
+            out.push('(');
+            out.push_str(&flatten_nu_source(expr_inner, true));
+            out.push(')');
+            i += expr_inner.len() + 2;
+            continue;
+        }
+        let ch = inner[i..].chars().next().unwrap();
+        match ch {
+            '\r' => {
+                if bytes.get(i + 1) == Some(&b'\n') {
+                    i += 1;
+                }
+                out.push_str("\\n");
+            }
+            '\n' => out.push_str("\\n"),
+            '\\' if !was_double_quoted => out.push_str("\\\\"),
+            '"' if !was_double_quoted => out.push_str("\\\""),
+            c => out.push(c),
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn fallback_flatten_raw(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            let mut in_single = false;
+            let mut in_double = false;
+            let mut escaped = false;
+            let mut cut = line.len();
+            for (idx, ch) in line.char_indices() {
+                if in_double {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        in_double = false;
+                    }
+                } else if in_single {
+                    if ch == '\'' {
+                        in_single = false;
+                    }
+                } else {
+                    match ch {
+                        '"' => in_double = true,
+                        '\'' => in_single = true,
+                        '#' => {
+                            cut = idx;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            line[..cut].trim()
+        })
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The comment paragraphs and attribute lines above a definition.
@@ -288,7 +792,7 @@ fn expr_tokens(expr: &Expr, statement_value: bool) -> Tokens {
             quote!($(name.as_str())$(for arg in args => $[' ']$(expr_tokens(arg, false))))
         }
         Expr::External { name, args } => {
-            quote!(^$(name.as_str())$(for arg in args => $[' ']$(expr_tokens(arg, false))))
+            quote!(^$(word(name))$(for arg in args => $[' ']$(expr_tokens(arg, false))))
         }
         Expr::Group(inner) => quote!(($(expr_tokens(inner, false)))),
         Expr::Infix { lhs, op, rhs } => {
@@ -602,5 +1106,83 @@ export def "demo status" [
             doc: None,
         };
         assert!(Params::new(vec![flag, positional]).is_err());
+    }
+
+    #[test]
+    fn print_line_handles_blocks_comments_multiline_strings_and_external_quoting() {
+        let def = Def {
+            export: true,
+            doc: vec![],
+            attrs: vec![],
+            name: CommandName::new("sample").unwrap(),
+            params: Params::new(vec![Param::Positional {
+                name: ident("flag"),
+                ty: Type::new("bool").unwrap(),
+                optional: false,
+                default: None,
+                completer: None,
+                doc: None,
+            }])
+            .unwrap(),
+            io: None,
+            body: vec![
+                Stmt::Let {
+                    name: ident("res"),
+                    value: Expr::If {
+                        cond: Box::new(Expr::Var(ident("flag"))),
+                        then: Box::new(Expr::Block(vec![
+                            Stmt::Let {
+                                name: ident("a"),
+                                value: Expr::Literal(Value::test_int(1)),
+                            },
+                            Stmt::Let {
+                                name: ident("b"),
+                                value: Expr::Literal(Value::test_int(2)),
+                            },
+                            Stmt::Pipeline(vec![Expr::Infix {
+                                lhs: Box::new(Expr::Var(ident("a"))),
+                                op: Infix::Add,
+                                rhs: Box::new(Expr::Var(ident("b"))),
+                            }]),
+                        ])),
+                        otherwise: Box::new(Expr::Raw(
+                            "# branch comment\nlet s = 'hello\nworld'\nlet r = r#'raw\nline'#\n$s | str length".into(),
+                        )),
+                    },
+                },
+                Stmt::Pipeline(vec![Expr::External {
+                    name: "my tool".into(),
+                    args: vec![Expr::Var(ident("res"))],
+                }]),
+            ],
+        };
+
+        let one_line = print_line(&def);
+        assert!(
+            !one_line.contains('\n') && !one_line.contains('\r'),
+            "expected single line, got:\n{one_line}"
+        );
+        assert!(
+            one_line.contains(r#"^"my tool" $res"#),
+            "expected quoted external command name, got:\n{one_line}"
+        );
+        assert!(
+            one_line.contains("{ let a = 1; let b = 2; $a + $b }"),
+            "expected semicolon-separated block statements, got:\n{one_line}"
+        );
+        crate::check_module("sample_mod", &one_line, None)
+            .unwrap_or_else(|err| panic!("print_line output failed nu_parser:\n{one_line}\n{err}"));
+
+        // Multi-line `print` must also quote `Expr::External` with spaces.
+        let full = print(&Module {
+            preamble: vec![],
+            items: vec![Item::Def(def)],
+        });
+        assert!(
+            full.contains(r#"^"my tool" $res"#),
+            "expected quoted external in full print:\n{full}"
+        );
+        crate::check_module("sample_mod", &full, None)
+            .unwrap_or_else(|err| panic!("full print failed nu_parser:\n{full}\n{err}"));
     }
 }
