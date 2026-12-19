@@ -1339,11 +1339,12 @@ fn mcp_call_tool_does_not_retry_protocol_tool_or_auth_errors() {
             _request: Option<PaginatedRequestParams>,
             _context: RequestContext<RoleServer>,
         ) -> Result<ListToolsResult, ErrorData> {
-            let schema = serde_json::from_value(json!({
-                "type": "object",
-                "properties": { "mode": { "type": "string" } }
-            }))
-            .unwrap();
+            let schema: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_value(json!({
+                    "type": "object",
+                    "properties": { "mode": { "type": "string" } }
+                }))
+                .unwrap();
             Ok(ListToolsResult::with_all_items(vec![Tool::new(
                 "mutate",
                 "Non-idempotent mutation",
@@ -2310,4 +2311,397 @@ fn grpc_supports_binary_metadata_status_details_timeout_and_auth_scoped_single_s
                 .contains("cancelled"),
         "expected timeout/deadline error, got: {timeout_err:?}"
     );
+}
+
+#[test]
+fn mcp_client_handler_receives_progress_list_changed_resource_templates_and_oauth_refresh() {
+    use nusage_client::mcp::{McpEvent, OAuth2RefreshConfig};
+    use rmcp::handler::server::ServerHandler;
+    use rmcp::model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
+        Implementation, ListResourceTemplatesResult, ListToolsResult, PaginatedRequestParams,
+        ProgressNotificationParam, ResourceTemplate, ServerCapabilities, ServerConfig, Tool,
+    };
+    use rmcp::service::{RequestContext, RoleServer};
+    use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+    use rmcp::transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService,
+    };
+
+    #[derive(Clone)]
+    struct RichMcpServer {
+        list_calls: Arc<AtomicUsize>,
+        version: Arc<AtomicUsize>,
+    }
+
+    impl ServerHandler for RichMcpServer {
+        fn get_info(&self) -> ServerConfig {
+            let mut caps = ServerCapabilities::default();
+            let mut tools_cap = rmcp::model::ToolsCapability::default();
+            tools_cap.list_changed = Some(true);
+            caps.tools = Some(tools_cap);
+            caps.resources = Some(Default::default());
+            let mut info = ServerConfig::default();
+            info.capabilities = caps;
+            info.server_info = Implementation::new("rich-mcp", "0.1.0");
+            info
+        }
+
+        async fn list_tools(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, ErrorData> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            let ver = self.version.load(Ordering::SeqCst);
+            let schema: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_value(json!({
+                    "type": "object",
+                    "properties": { "mode": { "type": "string" } }
+                }))
+                .unwrap();
+            let mut tools = vec![Tool::new("ping", "Ping server", Arc::new(schema.clone()))];
+            if ver > 0 {
+                tools.push(Tool::new(
+                    "extra",
+                    "Added after list_changed",
+                    Arc::new(schema),
+                ));
+            }
+            Ok(ListToolsResult::with_all_items(tools))
+        }
+
+        async fn list_resource_templates(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListResourceTemplatesResult, ErrorData> {
+            let tmpl: ResourceTemplate = serde_json::from_value(json!({
+                "uriTemplate": "file:///{path}",
+                "name": "project-file"
+            }))
+            .unwrap();
+            Ok(ListResourceTemplatesResult::with_all_items(vec![tmpl]))
+        }
+
+        async fn call_tool(
+            &self,
+            request: CallToolRequestParams,
+            context: RequestContext<RoleServer>,
+        ) -> Result<CallToolResponse, ErrorData> {
+            let mode = request
+                .arguments
+                .as_ref()
+                .and_then(|m| m.get("mode"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("ok");
+            match mode {
+                "progress_and_bump" => {
+                    let progress_param: ProgressNotificationParam = serde_json::from_value(json!({
+                        "progressToken": "tok-1",
+                        "progress": 1.0,
+                        "total": 2.0,
+                        "message": "halfway"
+                    }))
+                    .unwrap();
+                    let _ = context.peer.notify_progress(progress_param).await;
+                    self.version.fetch_add(1, Ordering::SeqCst);
+                    let _ = context.peer.notify_tool_list_changed().await;
+                    Ok(CallToolResponse::from(CallToolResult::success(vec![
+                        ContentBlock::text(json!({ "bumped": true }).to_string()),
+                    ])))
+                }
+                "tool_err" => Ok(CallToolResponse::from(CallToolResult::error(vec![
+                    ContentBlock::text("tool boom"),
+                ]))),
+                "rpc_err" => Err(ErrorData::invalid_params("bad arg", None)),
+                _ => Ok(CallToolResponse::from(CallToolResult::success(vec![
+                    ContentBlock::text(json!({ "ok": true }).to_string()),
+                ]))),
+            }
+        }
+    }
+
+    let pool = ClientPool::new().unwrap();
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    let version = Arc::new(AtomicUsize::new(0));
+    let list_calls_srv = list_calls.clone();
+    let version_srv = version.clone();
+
+    let addr: SocketAddr = pool.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut cfg = StreamableHttpServerConfig::default();
+        cfg.legacy_session_mode = false;
+        cfg.json_response = false;
+        let svc = StreamableHttpService::new(
+            move || {
+                Ok(RichMcpServer {
+                    list_calls: list_calls_srv.clone(),
+                    version: version_srv.clone(),
+                })
+            },
+            Arc::new(LocalSessionManager::default()),
+            cfg,
+        );
+        let app = axum::Router::new().nest_service("/mcp", svc);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    });
+
+    let target = McpTarget::Http {
+        url: format!("http://{addr}/mcp"),
+        headers: BTreeMap::new(),
+    };
+
+    // 1. Introspection caches tools + resource_templates.
+    let intro1 = pool.block_on(pool.mcp.introspect(&target)).unwrap();
+    assert_eq!(intro1.tools.len(), 1);
+    assert_eq!(intro1.resource_templates.len(), 1);
+    assert_eq!(intro1.resource_templates[0].uri_template, "file:///{path}");
+    assert_eq!(list_calls.load(Ordering::SeqCst), 1);
+
+    let intro_cached = pool.block_on(pool.mcp.introspect(&target)).unwrap();
+    assert_eq!(intro_cached.tools.len(), 1);
+    assert_eq!(
+        list_calls.load(Ordering::SeqCst),
+        1,
+        "cached introspection must avoid re-listing tools until list_changed"
+    );
+
+    // 2. list_resource_templates returns structured JSON list.
+    let tmpl_json = pool
+        .block_on(pool.mcp.list_resource_templates(&target))
+        .unwrap();
+    assert_eq!(tmpl_json[0]["uriTemplate"], json!("file:///{path}"));
+
+    // 3. Tool call emitting progress + tools/list_changed records events & invalidates cache.
+    let res = pool
+        .block_on(
+            pool.mcp
+                .call_tool(&target, "ping", json!({ "mode": "progress_and_bump" })),
+        )
+        .unwrap();
+    assert_eq!(res["bumped"], json!(true));
+
+    let events = pool.block_on(pool.mcp.events(&target));
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            McpEvent::Progress {
+                message: Some(m),
+                ..
+            } if m == "halfway"
+        )),
+        "expected progress event, got: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, McpEvent::ListChanged { list } if list == "tools")),
+        "expected tools list_changed event, got: {events:?}"
+    );
+
+    let intro2 = pool.block_on(pool.mcp.introspect(&target)).unwrap();
+    assert_eq!(
+        intro2.tools.len(),
+        2,
+        "list_changed must invalidate cached catalog"
+    );
+    assert_eq!(list_calls.load(Ordering::SeqCst), 2);
+
+    // 4. Structured Error::McpTool and Error::Rpc distinguish tool errors from JSON-RPC errors.
+    let tool_err = pool
+        .block_on(
+            pool.mcp
+                .call_tool(&target, "ping", json!({ "mode": "tool_err" })),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(tool_err, nusage_client::Error::McpTool { ref message, .. } if message.contains("tool boom")),
+        "expected Error::McpTool, got: {tool_err:?}"
+    );
+
+    let rpc_err = pool
+        .block_on(
+            pool.mcp
+                .call_tool(&target, "ping", json!({ "mode": "rpc_err" })),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(rpc_err, nusage_client::Error::Rpc { code: -32602, ref message, .. } if message.contains("bad arg")),
+        "expected Error::Rpc(-32602), got: {rpc_err:?}"
+    );
+
+    let _ = pool.block_on(pool.mcp.close(None));
+
+    // 5. OAuth2 bearer token refresh on 401 reconnects with the refreshed access token.
+    let refresh_hits = Arc::new(AtomicUsize::new(0));
+    let refresh_hits_srv = refresh_hits.clone();
+    let oauth_addr: SocketAddr = pool.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut cfg = StreamableHttpServerConfig::default();
+        cfg.legacy_session_mode = false;
+        cfg.json_response = true;
+        let svc = StreamableHttpService::new(
+            move || {
+                Ok(RichMcpServer {
+                    list_calls: Arc::new(AtomicUsize::new(0)),
+                    version: Arc::new(AtomicUsize::new(0)),
+                })
+            },
+            Arc::new(LocalSessionManager::default()),
+            cfg,
+        );
+        let require_fresh = move |req: axum::extract::Request, next: axum::middleware::Next| async move {
+            let auth = req
+                .headers()
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth != "Bearer fresh-token" {
+                return axum::response::IntoResponse::into_response((
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    "expired token",
+                ));
+            }
+            next.run(req).await
+        };
+        let mcp_router = axum::Router::new()
+            .nest_service("/mcp", svc)
+            .layer(axum::middleware::from_fn(require_fresh));
+        let token_router = axum::Router::new().route(
+            "/oauth/token",
+            axum::routing::post(move |body: String| {
+                let hits = refresh_hits_srv.clone();
+                async move {
+                    assert!(body.contains("grant_type=refresh_token"), "{body}");
+                    assert!(body.contains("refresh_token=rt-1"), "{body}");
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({ "access_token": "fresh-token", "token_type": "Bearer" }))
+                }
+            }),
+        );
+        let app = mcp_router.merge(token_router);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    });
+
+    let oauth_pool = pool.mcp.with_oauth_refresh(OAuth2RefreshConfig {
+        token_url: format!("http://{oauth_addr}/oauth/token"),
+        client_id: "cli-client".into(),
+        client_secret: None,
+        refresh_token: "rt-1".into(),
+        scope: Some("read".into()),
+    });
+    let mut stale_headers = BTreeMap::new();
+    stale_headers.insert("Authorization".into(), "Bearer expired-token".into());
+    let oauth_target = McpTarget::Http {
+        url: format!("http://{oauth_addr}/mcp"),
+        headers: stale_headers,
+    };
+    let refreshed_ok = pool
+        .block_on(oauth_pool.call_tool(&oauth_target, "ping", json!({ "mode": "ok" })))
+        .unwrap();
+    assert_eq!(refreshed_ok["ok"], json!(true));
+    assert_eq!(refresh_hits.load(Ordering::SeqCst), 1);
+    let _ = pool.block_on(oauth_pool.close(None));
+}
+
+#[test]
+fn incremental_grpc_and_rpc_streaming_channels_yield_items_without_full_buffering() {
+    use nusage_client::grpc::GrpcCallStream;
+    use nusage_client::jsonrpc::RpcStreamItem;
+
+    // 1. Incremental gRPC server-streaming channel.
+    let bytes = echo_descriptor_bytes();
+    let dir = std::env::temp_dir().join(format!("nusage-grpc-inc-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let desc_path = dir.join("echo.binpb");
+    std::fs::write(&desc_path, &bytes).unwrap();
+
+    let desc_pool = DescriptorPool::decode(bytes.as_slice()).unwrap();
+    let req_desc = desc_pool.get_message_by_name("demo.EchoReq").unwrap();
+    let resp_desc = desc_pool.get_message_by_name("demo.EchoResp").unwrap();
+
+    let pool = ClientPool::new().unwrap();
+    let grpc_addr: SocketAddr = pool.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(DynamicEchoTower {
+                    req_desc,
+                    resp_desc,
+                })
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+        addr
+    });
+
+    let stream = pool
+        .block_on(pool.grpc.call_stream(
+            &format!("http://{grpc_addr}"),
+            Some(&desc_path),
+            "demo.EchoService",
+            "Stream",
+            json!({ "msg": "inc" }),
+            &BTreeMap::new(),
+        ))
+        .unwrap();
+    match stream {
+        GrpcCallStream::Stream(mut rx) => {
+            let mut got = Vec::new();
+            pool.block_on(async {
+                while let Some(item) = rx.recv().await {
+                    got.push(item.unwrap());
+                }
+            });
+            assert_eq!(
+                got,
+                vec![
+                    json!({ "reply": "inc#1" }),
+                    json!({ "reply": "inc#2" }),
+                    json!({ "reply": "inc#3" }),
+                ]
+            );
+        }
+        GrpcCallStream::Unary(v) => {
+            panic!("expected incremental GrpcCallStream::Stream, got Unary({v})")
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 2. Incremental JSON-RPC streaming channel yields notifications before final result.
+    let script = r#"awk '/"method"/ { id = 0; if (match($0, /"id":[0-9]+/)) { id = substr($0, RSTART + 5, RLENGTH - 5) + 0 } print "{\"jsonrpc\":\"2.0\",\"method\":\"chunk\",\"params\":{\"n\":1}}"; print "{\"jsonrpc\":\"2.0\",\"method\":\"chunk\",\"params\":{\"n\":2}}"; print "{\"jsonrpc\":\"2.0\",\"id\":" id ",\"result\":{\"done\":true}}"; fflush() }'"#;
+    let target = RpcTarget::Stdio {
+        command: "sh".into(),
+        args: vec!["-c".into(), script.into()],
+        framing: Framing::Ndjson,
+    };
+    let mut rx = pool
+        .block_on(
+            pool.rpc
+                .call_streaming_channel(&target, "demo/stream", json!({}), None),
+        )
+        .unwrap();
+    let mut items = Vec::new();
+    pool.block_on(async {
+        while let Some(item) = rx.recv().await {
+            items.push(item.unwrap());
+        }
+    });
+    assert_eq!(items.len(), 3, "{items:?}");
+    assert!(matches!(&items[0], RpcStreamItem::Event(e) if e.params["n"] == json!(1)));
+    assert!(matches!(&items[1], RpcStreamItem::Event(e) if e.params["n"] == json!(2)));
+    assert!(matches!(&items[2], RpcStreamItem::Result { result } if result["done"] == json!(true)));
+    let _ = pool.block_on(pool.rpc.close(None));
 }

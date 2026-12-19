@@ -110,7 +110,9 @@ fn render(
     let module = match &assembled.source {
         Source::Scripts { .. } => shim::module(&tree, &base),
         Source::Binary if tree.service.is_some() => http::module(&tree, completion_spec),
-        Source::Binary if tree.protocol.is_some() => protocol::module(&tree, completion_spec),
+        Source::Binary if tree.protocol.is_some() => {
+            protocol::module(&tree, completion_spec, &base)
+        }
         Source::Binary => binary::module(&tree, completion_spec),
     }
     .map_err(|err| Diagnostic::new(source, err.to_string()))?;

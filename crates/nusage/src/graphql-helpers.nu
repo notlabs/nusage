@@ -1,61 +1,7 @@
-# Where the GraphQL endpoint is: `$env.<SERVICE>_URL` when set, else the endpoint the
-# mapping names.
-def "nus gql-endpoint" [service: string, endpoint]: nothing -> string {
-    let prefix = $service | str uppercase | str replace --all "-" "_"
-    let resolved = $env | get --optional $"($prefix)_URL" | default $endpoint
-    if $resolved == null {
-        error make --unspanned {
-            msg: $"the GraphQL mapping names no endpoint for ($service); set $env.($prefix)_URL"
-        }
-    }
-    $resolved
-}
-
-# Build auth headers/query from environment credentials (`$env.<SERVICE>_TOKEN`, `_USER`, `_PASSWORD`).
-def "nus gql-auth" [service: string, auth: list]: nothing -> record {
-    let prefix = $service | str uppercase | str replace --all "-" "_"
-    let token = $env | get --optional $"($prefix)_TOKEN"
-    let user = $env | get --optional $"($prefix)_USER"
-    $auth | reduce --fold {headers: {}, query: {}} {|entry, carried|
-        match $entry.kind {
-            "bearer" if $token != null => {
-                $carried | update headers { insert Authorization $"Bearer ($token)" }
-            }
-            "header" if $token != null => {
-                $carried | update headers { insert $entry.name $token }
-            }
-            "query" if $token != null => {
-                $carried | update query { insert $entry.name $token }
-            }
-            "basic" if $user != null => {
-                let password = $env | get --optional $"($prefix)_PASSWORD" | default ""
-                let encoded = $"($user):($password)" | encode base64
-                $carried | update headers { insert Authorization $"Basic ($encoded)" }
-            }
-            _ => $carried
-        }
-    }
-}
-
-# Normalize a GraphQL variable value: datetimes become RFC3339 strings; nested lists recurse.
-def "nus gql-value" []: any -> any {
-    let value = $in
-    match ($value | describe --detailed | get type) {
-        "datetime" => ($value | format date "%+")
-        "list" => ($value | each { nus gql-value })
-        "record" => (
-            $value | transpose k v | where v != null | reduce --fold {} {|row, acc|
-                $acc | insert $row.k ($row.v | nus gql-value)
-            }
-        )
-        _ => $value
-    }
-}
-
-# Execute a GraphQL operation over HTTP POST and return the selected payload as compact JSON text.
-def "nus graphql" [req: record]: nothing -> string {
-    let base_url = nus gql-endpoint $req.service $req.endpoint
-    let creds = nus gql-auth $req.service $req.auth
+# Send a GraphQL HTTP POST request and return `{url, parsed}` (raising on HTTP >= 400).
+def "nus graphql-send" [req: record]: nothing -> record {
+    let base_url = nus protocol-endpoint $req.service $req.endpoint "GraphQL"
+    let creds = nus protocol-auth $req.service ($req.auth? | default [])
     let url = if ($creds.query | is-empty) {
         $base_url
     } else {
@@ -96,25 +42,31 @@ def "nus graphql" [req: record]: nothing -> string {
         } else if ($raw_vars | describe --detailed | get type) == "string" {
             $raw_vars | from json
         } else {
-            $raw_vars | nus gql-value
+            $raw_vars | nus protocol-value
         }
     } else {
         let base_vars = ($req.vars? | default {}) | transpose k v | where v != null | reduce --fold {} {|row, acc|
-            $acc | insert $row.k ($row.v | nus gql-value)
+            $acc | insert $row.k ($row.v | nus protocol-value)
         }
         let body = $req.body? | default null
         if $body == null {
             $base_vars
         } else if ($req.body_var? | default null) != null {
-            $base_vars | insert $req.body_var ($body | nus gql-value)
+            $base_vars | insert $req.body_var ($body | nus protocol-value)
         } else {
-            $base_vars | merge ($body | nus gql-value)
+            $base_vars | merge ($body | nus protocol-value)
         }
     }
-    let payload = if ($vars | is-empty) {
+    let base_payload = if ($vars | is-empty) {
         {query: $query}
     } else {
         {query: $query, variables: $vars}
+    }
+    let op_name = $req.operation_name? | default null
+    let payload = if $op_name != null {
+        $base_payload | insert operationName $op_name
+    } else {
+        $base_payload
     }
     let response = http post --full --allow-errors --raw --content-type "application/json" --headers $creds.headers $url ($payload | to json -r)
     if $response.status >= 400 {
@@ -122,12 +74,18 @@ def "nus graphql" [req: record]: nothing -> string {
             msg: $"GraphQL POST ($url) answered ($response.status)\n($response.body)"
         }
     }
-    let parsed = $response.body | from json
+    {url: $url, parsed: ($response.body | from json)}
+}
+
+# Execute a GraphQL operation over HTTP POST and return the selected payload as compact JSON text.
+def "nus graphql" [req: record]: nothing -> string {
+    let sent = nus graphql-send $req
+    let parsed = $sent.parsed
     let errors = $parsed | get --optional errors | default []
     if not ($errors | is-empty) {
         let messages = $errors | each {|e| $e | get --optional message | default ($e | to json -r) } | str join "\n"
         error make --unspanned {
-            msg: $"GraphQL error from ($url):\n($messages)"
+            msg: $"GraphQL error from ($sent.url):\n($messages)"
         }
     }
     let data = $parsed | get --optional data

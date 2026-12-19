@@ -11,6 +11,7 @@ use nusage_client::ClientPool;
 use nusage_client::bridge::{
     BridgeConfig, parse_idle_duration, start_mcp, start_rpc, start_webmcp, start_ws,
 };
+use nusage_client::grpc::GrpcCallStream;
 use nusage_client::ws::{WsFrame, WsKey};
 use serde_json::Value;
 use usage_rs::{Args, Run, Subcommands};
@@ -19,7 +20,7 @@ use crate::client_common::{
     build_mcp_target, build_mcp_target_with_headers, build_rpc_target,
     build_rpc_target_with_headers, build_ws_key, clamp_events_after, clamp_events_limit,
     clamp_wait_after, clamp_wait_timeout, clamp_ws_count, clamp_ws_timeout, format_cli_grpc_output,
-    format_cli_json, grpc_call_envelope, load_bridge_headers, mcp_exec_dispatch,
+    format_cli_json, grpc_call_envelope, load_bridge_headers, mcp_call_value, mcp_exec_dispatch,
     mcp_mount_renderer, parse_headers_json, rpc_call_value,
 };
 
@@ -300,6 +301,9 @@ pub struct RpcStream {
     /// Emit raw compact JSON text
     #[usage(long)]
     raw: bool,
+    /// Stream each observed notification and the final result incrementally as JSONL lines
+    #[usage(long)]
+    jsonl: bool,
 }
 
 impl Run for RpcStream {
@@ -315,6 +319,30 @@ impl Run for RpcStream {
         )?;
         let params = read_stdin_json()?;
         let pool = ClientPool::new().map_err(|e| e.to_string())?;
+        if self.jsonl {
+            let mut rx = pool
+                .block_on(pool.rpc_call_streaming_channel(
+                    &target,
+                    &self.method,
+                    params,
+                    self.session_id.as_deref(),
+                ))
+                .map_err(|e| e.to_string())?;
+            let mut stdout = std::io::stdout().lock();
+            pool.block_on(async {
+                while let Some(item) = rx.recv().await {
+                    let item = item.map_err(|e| e.to_string())?;
+                    let line = serde_json::to_string(&item).map_err(|e| e.to_string())?;
+                    writeln!(stdout, "{line}").map_err(|e| e.to_string())?;
+                    stdout.flush().map_err(|e| e.to_string())?;
+                }
+                Ok::<(), String>(())
+            })?;
+            if !pool.uses_pitchfork().unwrap_or(false) {
+                let _ = pool.block_on(pool.rpc.close(None));
+            }
+            return Ok(());
+        }
         let streamed = pool
             .block_on(pool.rpc_call_streaming(
                 &target,
@@ -489,6 +517,9 @@ pub struct RpcWaitEvent {
     /// Timeout in milliseconds (default: 30000)
     #[usage(long)]
     timeout_ms: Option<i64>,
+    /// Emit raw compact JSON text
+    #[usage(long)]
+    raw: bool,
 }
 
 impl Run for RpcWaitEvent {
@@ -740,6 +771,7 @@ pub enum McpCommands {
     Spec(McpSpecCmd),
     Exec(McpExecCmd),
     Resources(McpResourcesCmd),
+    ResourceTemplates(McpResourceTemplatesCmd),
     ReadResource(McpReadResourceCmd),
     Prompts(McpPromptsCmd),
     Prompt(McpPromptCmd),
@@ -779,6 +811,9 @@ pub struct McpCallCmd {
     /// Emit raw compact JSON text
     #[usage(long)]
     raw: bool,
+    /// Return a structured `{ok, result}` / `{ok, error}` envelope for MCP tool and JSON-RPC errors instead of failing
+    #[usage(long)]
+    envelope: bool,
 }
 
 impl Run for McpCallCmd {
@@ -793,12 +828,11 @@ impl Run for McpCallCmd {
         )?;
         let args = read_stdin_json()?;
         let pool = ClientPool::new().map_err(|e| e.to_string())?;
-        let res = pool
-            .block_on(pool.mcp_call_tool(&target, &self.tool, args))
-            .map_err(|e| e.to_string())?;
+        let outcome = pool.block_on(pool.mcp_call_tool(&target, &self.tool, args));
         if !pool.uses_pitchfork().unwrap_or(false) {
             let _ = pool.block_on(pool.mcp.close(None));
         }
+        let res = mcp_call_value(outcome, self.envelope)?;
         println!("{}", format_cli_json(&res, self.raw)?);
         Ok(())
     }
@@ -936,6 +970,51 @@ impl Run for McpResourcesCmd {
         let pool = ClientPool::new().map_err(|e| e.to_string())?;
         let res = pool
             .block_on(pool.mcp_list_resources(&target))
+            .map_err(|e| e.to_string())?;
+        if !pool.uses_pitchfork().unwrap_or(false) {
+            let _ = pool.block_on(pool.mcp.close(None));
+        }
+        println!("{}", format_cli_json(&res, self.raw)?);
+        Ok(())
+    }
+}
+
+/// List resource templates exposed by an MCP server
+#[derive(Args)]
+pub struct McpResourceTemplatesCmd {
+    /// Transport: `stdio`, `http`, or `webmcp`
+    #[usage(long)]
+    transport: String,
+    /// Stdio executable, Streamable HTTP URL, or CDP WebSocket URL (for `webmcp`)
+    #[usage(long)]
+    target: String,
+    /// JSON array of arguments passed to a `stdio` server
+    #[usage(long)]
+    args_json: Option<String>,
+    /// JSON object of extra HTTP headers
+    #[usage(long)]
+    headers_json: Option<String>,
+    /// Optional CDP flat-session `sessionId` (for `--transport webmcp`)
+    #[usage(long)]
+    session_id: Option<String>,
+    /// Emit raw compact JSON text
+    #[usage(long)]
+    raw: bool,
+}
+
+impl Run for McpResourceTemplatesCmd {
+    type Output = Result<(), String>;
+    fn run(self) -> Self::Output {
+        let target = build_mcp_target(
+            &self.transport,
+            &self.target,
+            self.args_json.as_deref(),
+            self.headers_json.as_deref(),
+            self.session_id.as_deref(),
+        )?;
+        let pool = ClientPool::new().map_err(|e| e.to_string())?;
+        let res = pool
+            .block_on(pool.mcp_list_resource_templates(&target))
             .map_err(|e| e.to_string())?;
         if !pool.uses_pitchfork().unwrap_or(false) {
             let _ = pool.block_on(pool.mcp.close(None));
@@ -1117,35 +1196,48 @@ pub struct McpCompleteCmd {
     /// Current prefix text
     #[usage(long)]
     prefix: Option<String>,
+    /// Exit 0 with no output if completion fails (for shell completers)
+    #[usage(long)]
+    quiet: bool,
 }
 
 impl Run for McpCompleteCmd {
     type Output = Result<(), String>;
     fn run(self) -> Self::Output {
-        let target = build_mcp_target(
-            &self.transport,
-            &self.target,
-            self.args_json.as_deref(),
-            self.headers_json.as_deref(),
-            self.session_id.as_deref(),
-        )?;
-        let pool = ClientPool::new().map_err(|e| e.to_string())?;
-        let vals = pool
-            .block_on(pool.mcp_complete(
-                &target,
-                &self.ref_kind,
-                &self.ref_name,
-                &self.arg_name,
-                self.prefix.as_deref().unwrap_or(""),
-            ))
-            .map_err(|e| e.to_string())?;
-        if !pool.uses_pitchfork().unwrap_or(false) {
-            let _ = pool.block_on(pool.mcp.close(None));
+        let quiet = self.quiet;
+        let run_inner = || -> Result<Vec<String>, String> {
+            let target = build_mcp_target(
+                &self.transport,
+                &self.target,
+                self.args_json.as_deref(),
+                self.headers_json.as_deref(),
+                self.session_id.as_deref(),
+            )?;
+            let pool = ClientPool::new().map_err(|e| e.to_string())?;
+            let vals = pool
+                .block_on(pool.mcp_complete(
+                    &target,
+                    &self.ref_kind,
+                    &self.ref_name,
+                    &self.arg_name,
+                    self.prefix.as_deref().unwrap_or(""),
+                ))
+                .map_err(|e| e.to_string())?;
+            if !pool.uses_pitchfork().unwrap_or(false) {
+                let _ = pool.block_on(pool.mcp.close(None));
+            }
+            Ok(vals)
+        };
+        match run_inner() {
+            Ok(vals) => {
+                for v in vals {
+                    println!("{v}");
+                }
+                Ok(())
+            }
+            Err(_) if quiet => Ok(()),
+            Err(err) => Err(err),
         }
-        for v in vals {
-            println!("{v}");
-        }
-        Ok(())
     }
 }
 
@@ -1332,6 +1424,36 @@ impl Run for GrpcCallCmd {
             self.descriptor.as_deref()
         };
         let pool = ClientPool::new().map_err(|e| e.to_string())?;
+        if !self.envelope && self.raw {
+            let stream = pool
+                .block_on(pool.grpc.call_stream(
+                    &self.endpoint,
+                    desc,
+                    &self.service,
+                    &self.method,
+                    payload,
+                    &headers,
+                ))
+                .map_err(|e| e.to_string())?;
+            match stream {
+                GrpcCallStream::Unary(v) => {
+                    println!("{}", serde_json::to_string(&v).map_err(|e| e.to_string())?);
+                }
+                GrpcCallStream::Stream(mut rx) => {
+                    let mut stdout = std::io::stdout().lock();
+                    pool.block_on(async {
+                        while let Some(item) = rx.recv().await {
+                            let val = item.map_err(|e| e.to_string())?;
+                            let line = serde_json::to_string(&val).map_err(|e| e.to_string())?;
+                            writeln!(stdout, "{line}").map_err(|e| e.to_string())?;
+                            stdout.flush().map_err(|e| e.to_string())?;
+                        }
+                        Ok::<(), String>(())
+                    })?;
+                }
+            }
+            return Ok(());
+        }
         let outcome = pool.block_on(pool.grpc.call(
             &self.endpoint,
             desc,
