@@ -23,6 +23,52 @@ pub struct Fill {
     /// Where on the way to the record `null` may stand instead, as the lengths of the prefixes of `path` that may be `null`, shortest first.
     /// A `null` is left as it is, with no field under it to fill.
     pub nullable: Vec<usize>,
+    /// Where on the way to the record a table stands, below the top, as the lengths of the prefixes of `path` that are tables, shortest first.
+    pub tables: Vec<usize>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// One navigation step along a [`Conversion`] path when it crosses a list, tuple element, dynamic map (`additionalProperties`), or discriminated union.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Step {
+    /// A named field of a record (or column of a table).
+    Field {
+        /// The field name.
+        name: String,
+        /// Whether the field may be absent from the record (not filled with `null`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        optional: bool,
+    },
+    /// Every element of a list (or every row of a table), starting at index `from`.
+    Each {
+        /// Zero-based index to begin converting from (`0` for all items; `prefixItems.len()` for tail `items`).
+        #[serde(default, skip_serializing_if = "is_zero")]
+        from: usize,
+    },
+    /// A single element of a tuple (`prefixItems`) by zero-based index.
+    Index {
+        /// The zero-based element index.
+        index: usize,
+    },
+    /// Every dynamic property value of an object (`additionalProperties`), skipping fixed `properties`.
+    Values {
+        /// Fixed property names excluded from `additionalProperties`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        exclude: Vec<String>,
+    },
+    /// Stop and leave `null` untouched when the current value is `null`.
+    IfNotNull,
+    /// Continue only when the current record's discriminator field equals one of `values`.
+    When {
+        /// The discriminator property name on the current record.
+        field: String,
+        /// The JSON literal value(s) that select this branch.
+        values: Vec<Json>,
+    },
 }
 
 /// A value JSON delivers as text or a number, converted to the declared type at a cell path (empty for the whole value).
@@ -30,16 +76,20 @@ pub struct Fill {
 pub struct Conversion {
     /// The cell path of the value.
     pub path: Vec<String>,
-    /// `datetime`, `duration` or `filesize`; `binary` for text taken as bytes, `base64` for text decoded.
+    /// `datetime`, `duration` or `filesize`; `iso-duration` for an ISO 8601 duration string; `binary` for text taken as bytes; `base64` or `base64url` for text decoded.
     pub ty: String,
     /// For a number: what it counts, as the schema's `x-nu` says, spelled as in a Nushell literal (`ms`, `sec`, `kB`).
-    /// `None` for text, such as an ISO 8601 datetime.
+    /// `None` for text, such as an ISO 8601 datetime or duration, or base64.
     pub unit: Option<String>,
     /// Where on the way to the value `null` may stand instead, as the lengths of the prefixes of `path` that may be `null`, shortest first: the whole path for the value itself.
     /// A `null` is left as it is, with nothing under it to convert.
     pub nullable: Vec<usize>,
     /// Where on the way to the value a table stands, below the top, as the lengths of the prefixes of `path` that are tables, shortest first: the rest of the path is a column of each row, which a cell path from above does not reach.
     pub tables: Vec<usize>,
+    /// Explicit navigation steps when the conversion crosses a list, tuple element, dynamic map, or discriminated union.
+    /// Empty when `path`, `nullable`, and `tables` describe the conversion directly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<Step>,
 }
 
 /// What a schema says about the value: its type, the optional properties to fill, and the conversions, in the order to run them.
@@ -115,6 +165,20 @@ pub enum Error {
         /// Where in the value.
         place: String,
         /// The keyword the branches set differently.
+        keyword: String,
+    },
+    /// An `enum` with no allowed values.
+    #[error("{place}: `enum` has no allowed values")]
+    EmptyEnum {
+        /// Where in the value.
+        place: String,
+    },
+    /// An `anyOf` or `oneOf` with no members.
+    #[error("{place}: `{keyword}` has no members")]
+    EmptyUnion {
+        /// Where in the value.
+        place: String,
+        /// The union keyword.
         keyword: String,
     },
     /// An `x-nu` the vocabulary does not allow.
@@ -193,13 +257,18 @@ struct Reader<'a> {
     /// The `$ref`s being followed, to stop at a cycle.
     refs: Vec<String>,
 }
-/// Where in the value a schema node sits: its cell path, whether a list or a union of several shapes stands between it and the top (where no cell path reaches, or not for every value), and the prefixes of its path that may be null, by length, itself or what it sits in.
+
+/// Where in the value a schema node sits: its cell path, whether a list or a union of several shapes stands between it and the top (where no fill reaches), whether an undiscriminated union stands above it (where conversions cannot run), the prefixes of its path that may be null or are tables, and the full navigation steps when crossing lists, tuples, dynamic maps, or discriminated unions.
+#[derive(Clone)]
 struct Place {
     path: Vec<String>,
     in_list: bool,
     in_union: bool,
+    in_undiscriminated_union: bool,
     nullable: Vec<usize>,
     tables: Vec<usize>,
+    steps: Vec<Step>,
+    needs_steps: bool,
 }
 
 impl Place {
@@ -208,65 +277,162 @@ impl Place {
             path: Vec::new(),
             in_list: false,
             in_union: false,
+            in_undiscriminated_union: false,
             nullable: Vec::new(),
             tables: Vec::new(),
+            steps: Vec::new(),
+            needs_steps: false,
         }
     }
 
-    /// Whether a cell path reaches this place in every value the schema describes.
+    /// Whether a cell path reaches this place in every value the schema describes (for `Fill`).
     fn reached(&self) -> bool {
         !self.in_list && !self.in_union
     }
 
-    fn field(&self, name: &str, nullable: bool) -> Self {
+    fn field(&self, name: &str, optional: bool, filled: bool) -> Self {
         let mut path = self.path.clone();
         path.push(name.to_string());
-        let mut place = Place {
+        let mut nullable = self.nullable.clone();
+        if optional && filled {
+            nullable.push(path.len());
+        }
+        let mut steps = self.steps.clone();
+        steps.push(Step::Field {
+            name: name.to_string(),
+            optional: optional && !filled,
+        });
+        if optional && filled {
+            steps.push(Step::IfNotNull);
+        }
+        Place {
             path,
             in_list: self.in_list,
             in_union: self.in_union,
-            nullable: self.nullable.clone(),
+            in_undiscriminated_union: self.in_undiscriminated_union,
+            nullable,
             tables: self.tables.clone(),
-        };
-        if nullable {
-            place.nullable.push(place.path.len());
+            steps,
+            needs_steps: self.needs_steps || (optional && !filled),
         }
-        place
     }
 
     /// The same place, where the value itself may be null.
     fn or_null(&self, nullable: bool) -> Self {
         let mut nulls = self.nullable.clone();
-        if nullable && nulls.last() != Some(&self.path.len()) {
-            nulls.push(self.path.len());
+        let mut steps = self.steps.clone();
+        if nullable {
+            if nulls.last() != Some(&self.path.len()) {
+                nulls.push(self.path.len());
+            }
+            if steps.last() != Some(&Step::IfNotNull) {
+                steps.push(Step::IfNotNull);
+            }
         }
         Place {
             path: self.path.clone(),
             in_list: self.in_list,
             in_union: self.in_union,
+            in_undiscriminated_union: self.in_undiscriminated_union,
             nullable: nulls,
             tables: self.tables.clone(),
+            steps,
+            needs_steps: self.needs_steps,
         }
     }
 
-    fn item(&self) -> Self {
+    fn list_item(&self, from: usize) -> Self {
+        let mut steps = self.steps.clone();
+        steps.push(Step::Each { from });
         Place {
             path: self.path.clone(),
             in_list: true,
             in_union: self.in_union,
-            nullable: Vec::new(),
-            tables: Vec::new(),
+            in_undiscriminated_union: self.in_undiscriminated_union,
+            nullable: self.nullable.clone(),
+            tables: self.tables.clone(),
+            steps,
+            needs_steps: true,
         }
     }
 
-    /// The same place, as one member of a union of several shapes sees it.
-    fn member(&self) -> Self {
+    fn tuple_item(&self, index: usize) -> Self {
+        let mut steps = self.steps.clone();
+        steps.push(Step::Index { index });
+        Place {
+            path: self.path.clone(),
+            in_list: true,
+            in_union: self.in_union,
+            in_undiscriminated_union: self.in_undiscriminated_union,
+            nullable: self.nullable.clone(),
+            tables: self.tables.clone(),
+            steps,
+            needs_steps: true,
+        }
+    }
+
+    fn map_values(&self, exclude: Vec<String>) -> Self {
+        let mut steps = self.steps.clone();
+        steps.push(Step::Values { exclude });
+        Place {
+            path: self.path.clone(),
+            in_list: true,
+            in_union: self.in_union,
+            in_undiscriminated_union: self.in_undiscriminated_union,
+            nullable: self.nullable.clone(),
+            tables: self.tables.clone(),
+            steps,
+            needs_steps: true,
+        }
+    }
+
+    /// The rows of a table: the same cell paths, nothing between them and the top but what may be null on the way to the table, and the table itself where it is below the top.
+    fn field_less(&self) -> Self {
+        let mut tables = self.tables.clone();
+        if !self.path.is_empty() && tables.last() != Some(&self.path.len()) {
+            tables.push(self.path.len());
+        }
+        let mut steps = self.steps.clone();
+        steps.push(Step::Each { from: 0 });
+        Place {
+            path: self.path.clone(),
+            in_list: self.in_list,
+            in_union: self.in_union,
+            in_undiscriminated_union: self.in_undiscriminated_union,
+            nullable: self.nullable.clone(),
+            tables,
+            steps,
+            needs_steps: self.needs_steps,
+        }
+    }
+
+    /// One branch of a discriminated union, selected when `field` equals one of `values`.
+    fn discriminated(&self, field: String, values: Vec<Json>) -> Self {
+        let mut steps = self.steps.clone();
+        steps.push(Step::When { field, values });
         Place {
             path: self.path.clone(),
             in_list: self.in_list,
             in_union: true,
+            in_undiscriminated_union: self.in_undiscriminated_union,
             nullable: self.nullable.clone(),
             tables: self.tables.clone(),
+            steps,
+            needs_steps: true,
+        }
+    }
+
+    /// The same place, as one member of an undiscriminated union of several shapes sees it.
+    fn undiscriminated_member(&self) -> Self {
+        Place {
+            path: self.path.clone(),
+            in_list: self.in_list,
+            in_union: true,
+            in_undiscriminated_union: true,
+            nullable: self.nullable.clone(),
+            tables: self.tables.clone(),
+            steps: self.steps.clone(),
+            needs_steps: self.needs_steps,
         }
     }
 
@@ -279,6 +445,28 @@ impl Place {
     }
 }
 
+fn is_constraining_keyword(key: &str) -> bool {
+    matches!(
+        key,
+        "allOf"
+            | "anyOf"
+            | "oneOf"
+            | "type"
+            | "properties"
+            | "required"
+            | "additionalProperties"
+            | "items"
+            | "prefixItems"
+            | "maxItems"
+            | "enum"
+            | "const"
+            | "x-nu"
+            | "format"
+            | "contentEncoding"
+            | "discriminator"
+    )
+}
+
 impl Reader<'_> {
     fn node(&mut self, schema: &Json, place: &Place) -> Result<String, Error> {
         let Some(object) = schema.as_object() else {
@@ -286,75 +474,317 @@ impl Reader<'_> {
             return Ok("any".to_string());
         };
         if object.contains_key("allOf") {
+            let direct_ref = object
+                .get("$ref")
+                .and_then(Json::as_str)
+                .map(str::to_string);
             let merged = self.merged(object, place)?;
-            return self.node(&merged, place);
+            return self.with_direct_ref(direct_ref, |this| this.node(&merged, place));
         }
         if let Some(reference) = object.get("$ref").and_then(Json::as_str) {
+            let has_siblings = object
+                .keys()
+                .any(|key| key != "$ref" && is_constraining_keyword(key));
+            if has_siblings {
+                let merged = self.merged(object, place)?;
+                return self.with_direct_ref(Some(reference.to_string()), |this| {
+                    this.node(&merged, place)
+                });
+            }
             return self.reference(reference, place);
         }
         for union in ["anyOf", "oneOf"] {
             if let Some(members) = object.get(union).and_then(Json::as_array) {
-                return self.union(members, place);
+                return self.union(union, members, object, place);
             }
         }
-        let types: Vec<&str> = match object.get("type") {
-            Some(Json::String(one)) => vec![one.as_str()],
-            Some(Json::Array(many)) => many.iter().filter_map(Json::as_str).collect(),
-            _ => Vec::new(),
-        };
+        let mut types: Vec<&str> = Vec::new();
+        match object.get("type") {
+            Some(Json::String(one)) => types.push(one.as_str()),
+            Some(Json::Array(many)) => {
+                for ty in many.iter().filter_map(Json::as_str) {
+                    if !types.contains(&ty) {
+                        types.push(ty);
+                    }
+                }
+            }
+            _ => {}
+        }
+        // In JSON Schema every integer is a number; drop redundant `integer` when `number` is present.
+        if types.contains(&"number") && types.contains(&"integer") {
+            types.retain(|ty| *ty != "integer");
+        }
         if types.len() > 1 {
-            let nullable = types.contains(&"null");
-            let place = place.or_null(nullable);
-            let place = if types.iter().filter(|ty| **ty != "null").count() > 1 {
-                place.member()
-            } else {
-                place
-            };
-            let before = self.conversions.len();
-            let mut members = Vec::new();
-            for ty in &types {
-                let mut one = object.clone();
-                one.insert("type".into(), Json::String(ty.to_string()));
-                members.push(self.node(&Json::Object(one), &place)?);
-            }
-            self.converted_in_union(&place, before)?;
-            return Ok(oneof(members));
-        }
-        if let Some(values) = object.get("enum").and_then(Json::as_array) {
-            return Ok(oneof(values.iter().map(literal_type).collect()));
-        }
-        if let Some(value) = object.get("const") {
-            return Ok(literal_type(value));
+            return self.multi_type(object, &types, place);
         }
         let ty = types.first().copied();
+        if let Some(values) = object.get("enum").and_then(Json::as_array) {
+            if values.is_empty() {
+                return Err(Error::EmptyEnum {
+                    place: place.describe(),
+                });
+            }
+            let matched: Vec<&Json> = match ty {
+                Some(t) => values
+                    .iter()
+                    .filter(|val| value_matches_json_type(val, t))
+                    .collect(),
+                None => values.iter().collect(),
+            };
+            if matched.is_empty() {
+                return Err(Error::EmptyEnum {
+                    place: place.describe(),
+                });
+            }
+            if let Some(nu) = object.get("x-nu") {
+                return self.counted(nu, ty, place);
+            }
+            if let Some(converted) =
+                self.string_conversion_for_literals(object, ty, &matched, place)?
+            {
+                return Ok(converted);
+            }
+            return Ok(oneof(matched.into_iter().map(literal_type).collect()));
+        }
+        if let Some(value) = object.get("const") {
+            if let Some(t) = ty
+                && !value_matches_json_type(value, t)
+            {
+                return Err(Error::Unsatisfiable {
+                    place: place.describe(),
+                    keyword: "const".to_string(),
+                });
+            }
+            if let Some(nu) = object.get("x-nu") {
+                return self.counted(nu, ty, place);
+            }
+            if let Some(converted) =
+                self.string_conversion_for_literals(object, ty, &[value], place)?
+            {
+                return Ok(converted);
+            }
+            return Ok(literal_type(value));
+        }
         if let Some(nu) = object.get("x-nu") {
             return self.counted(nu, ty, place);
         }
         match ty {
             Some("object") => self.object(object, place),
             Some("array") => self.array(object, place),
-            Some("string") => {
-                if object.get("format").and_then(Json::as_str) == Some("date-time") {
-                    self.convert(place, "datetime", None);
-                    Ok("datetime".to_string())
-                } else if object.get("contentEncoding").and_then(Json::as_str) == Some("base64") {
-                    self.convert(place, "base64", None);
-                    Ok("binary".to_string())
-                } else {
-                    Ok("string".to_string())
-                }
-            }
+            Some("string") => Ok(self.string_type(object, place)),
             Some("integer") => Ok("int".to_string()),
-            Some("number") => Ok("float".to_string()),
+            Some("number") => Ok("number".to_string()),
             Some("boolean") => Ok("bool".to_string()),
             Some("null") => Ok("nothing".to_string()),
             Some(other) => Err(Error::UnknownType {
                 place: place.describe(),
                 ty: other.to_string(),
             }),
-            None if object.contains_key("properties") => self.object(object, place),
-            None if object.contains_key("items") => self.array(object, place),
+            None if object.contains_key("properties")
+                || object.contains_key("additionalProperties") =>
+            {
+                self.object(object, place)
+            }
+            None if object.contains_key("items") || object.contains_key("prefixItems") => {
+                self.array(object, place)
+            }
             None => Ok("any".to_string()),
+        }
+    }
+
+    fn with_direct_ref<T>(
+        &mut self,
+        direct_ref: Option<String>,
+        f: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let pushed = match direct_ref {
+            Some(r) if !self.refs.iter().any(|seen| seen == &r) => {
+                self.refs.push(r);
+                true
+            }
+            _ => false,
+        };
+        let res = f(self);
+        if pushed {
+            self.refs.pop();
+        }
+        res
+    }
+
+    fn multi_type(
+        &mut self,
+        object: &serde_json::Map<String, Json>,
+        types: &[&str],
+        place: &Place,
+    ) -> Result<String, Error> {
+        if let Some(values) = object.get("enum").and_then(Json::as_array)
+            && values.is_empty()
+        {
+            return Err(Error::EmptyEnum {
+                place: place.describe(),
+            });
+        }
+        // Validate `x-nu` before splitting branches: every non-null type must be numeric.
+        if object.contains_key("x-nu") {
+            let mut has_numeric = false;
+            for &ty in types {
+                match ty {
+                    "null" => {}
+                    "integer" | "number" => has_numeric = true,
+                    other => {
+                        return Err(Error::Counted {
+                            place: place.describe(),
+                            why: CountedError::NotANumber(other.to_string()),
+                        });
+                    }
+                }
+            }
+            if !has_numeric {
+                return Err(Error::Counted {
+                    place: place.describe(),
+                    why: CountedError::NotANumber("null".to_string()),
+                });
+            }
+        }
+        // Filter branches when `enum` or `const` narrows the active JSON types.
+        let active_types: Vec<&str> =
+            if let Some(values) = object.get("enum").and_then(Json::as_array) {
+                let kept: Vec<&str> = types
+                    .iter()
+                    .copied()
+                    .filter(|t| values.iter().any(|v| value_matches_json_type(v, t)))
+                    .collect();
+                if kept.is_empty() {
+                    return Err(Error::EmptyEnum {
+                        place: place.describe(),
+                    });
+                }
+                kept
+            } else if let Some(val) = object.get("const") {
+                let kept: Vec<&str> = types
+                    .iter()
+                    .copied()
+                    .filter(|t| value_matches_json_type(val, t))
+                    .collect();
+                if kept.is_empty() {
+                    return Err(Error::Unsatisfiable {
+                        place: place.describe(),
+                        keyword: "const".to_string(),
+                    });
+                }
+                kept
+            } else {
+                types.to_vec()
+            };
+
+        let nullable = active_types.contains(&"null");
+        let place = place.or_null(nullable);
+        let non_null_count = active_types.iter().filter(|ty| **ty != "null").count();
+        let place = if non_null_count > 1 {
+            place.undiscriminated_member()
+        } else {
+            place
+        };
+        let before = self.conversions.len();
+        let mut members = Vec::new();
+        for &ty in &active_types {
+            if ty == "null" {
+                members.push("nothing".to_string());
+                continue;
+            }
+            let mut one = object.clone();
+            one.insert("type".into(), Json::String(ty.to_string()));
+            if let Some(Json::Array(values)) = one.get("enum").cloned() {
+                let filtered: Vec<Json> = values
+                    .into_iter()
+                    .filter(|v| value_matches_json_type(v, ty))
+                    .collect();
+                one.insert("enum".into(), Json::Array(filtered));
+            }
+            if ty != "string" {
+                one.remove("format");
+                one.remove("contentEncoding");
+            }
+            if ty != "object" {
+                one.remove("properties");
+                one.remove("required");
+                one.remove("additionalProperties");
+            }
+            if ty != "array" {
+                one.remove("items");
+                one.remove("prefixItems");
+                one.remove("maxItems");
+            }
+            members.push(self.node(&Json::Object(one), &place)?);
+        }
+        self.converted_in_union(&place, before)?;
+        Ok(oneof(members))
+    }
+
+    fn string_conversion_kind(
+        object: &serde_json::Map<String, Json>,
+    ) -> Option<(&'static str, &'static str)> {
+        if let Some(format) = object.get("format").and_then(Json::as_str) {
+            match format {
+                "date-time" => return Some(("datetime", "datetime")),
+                "duration" => return Some(("iso-duration", "duration")),
+                _ => {}
+            }
+        }
+        if let Some(encoding) = object.get("contentEncoding").and_then(Json::as_str) {
+            match encoding {
+                "base64" => return Some(("base64", "binary")),
+                "base64url" => return Some(("base64url", "binary")),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn string_type(&mut self, object: &serde_json::Map<String, Json>, place: &Place) -> String {
+        if let Some((conv_ty, nu_ty)) = Self::string_conversion_kind(object) {
+            self.convert(place, conv_ty, None);
+            nu_ty.to_string()
+        } else {
+            "string".to_string()
+        }
+    }
+
+    /// Apply string `format` / `contentEncoding` conversions to an `enum` or `const` schema when its allowed values include strings.
+    fn string_conversion_for_literals(
+        &mut self,
+        object: &serde_json::Map<String, Json>,
+        ty: Option<&str>,
+        values: &[&Json],
+        place: &Place,
+    ) -> Result<Option<String>, Error> {
+        let Some((conv_ty, nu_ty)) = Self::string_conversion_kind(object) else {
+            return Ok(None);
+        };
+        if let Some(t) = ty
+            && t != "string"
+        {
+            return Ok(None);
+        }
+        let has_string = values.iter().any(|v| v.is_string());
+        if !has_string {
+            return Ok(None);
+        }
+        let has_null = values.iter().any(|v| v.is_null());
+        let has_other = values.iter().any(|v| !v.is_string() && !v.is_null());
+        if has_other {
+            // Heterogeneous untyped enum with a string format/encoding cannot be converted safely.
+            return Err(Error::ConvertedInUnion {
+                place: place.describe(),
+                what: conv_ty.to_string(),
+            });
+        }
+        let target_place = place.or_null(has_null);
+        self.convert(&target_place, conv_ty, None);
+        if has_null {
+            Ok(Some(oneof(vec![nu_ty.to_string(), "nothing".to_string()])))
+        } else {
+            Ok(Some(nu_ty.to_string()))
         }
     }
 
@@ -383,12 +813,12 @@ impl Reader<'_> {
         ty
     }
 
-    /// The one schema an `allOf` and the keywords beside it describe together: every branch holds, so the properties are all of theirs, a property several describe is what they say together, the required names are all of theirs, and the type is what every branch that names one allows.
+    /// The one schema an `allOf` (or `$ref` with siblings) and the keywords beside it describe together: every branch holds, so the properties are all of theirs, a property several describe is what they say together, the required names are all of theirs, and the type is what every branch that names one allows.
     /// A keyword the reader reads that two branches set differently is an error: no value has two formats.
     /// What the reader does not read is left out, and a branch that refers to itself adds nothing on the second visit.
     fn merged(&self, object: &serde_json::Map<String, Json>, place: &Place) -> Result<Json, Error> {
         let mut merged = serde_json::Map::new();
-        let mut seen = Vec::new();
+        let mut seen = self.refs.clone();
         self.merge_into(&mut merged, &Json::Object(object.clone()), place, &mut seen)?;
         Ok(Json::Object(merged))
     }
@@ -477,22 +907,25 @@ impl Reader<'_> {
                     }
                 }
                 "type" => {
-                    let allowed: Vec<Json> = match value {
-                        Json::String(_) => vec![value.clone()],
-                        Json::Array(many) => many.clone(),
+                    let allowed: Vec<&str> = match value {
+                        Json::String(s) => vec![s.as_str()],
+                        Json::Array(many) => many.iter().filter_map(Json::as_str).collect(),
                         _ => continue,
                     };
                     let kept: Vec<Json> = match into.get("type") {
-                        None => allowed,
-                        Some(Json::String(one)) => allowed
+                        None => allowed
                             .into_iter()
-                            .filter(|ty| ty.as_str() == Some(one))
+                            .map(|s| Json::String(s.into()))
                             .collect(),
-                        Some(Json::Array(before)) => allowed
+                        Some(Json::String(one)) => intersect_types(&[one.as_str()], &allowed),
+                        Some(Json::Array(before)) => {
+                            let prev: Vec<&str> = before.iter().filter_map(Json::as_str).collect();
+                            intersect_types(&prev, &allowed)
+                        }
+                        Some(_) => allowed
                             .into_iter()
-                            .filter(|ty| before.contains(ty))
+                            .map(|s| Json::String(s.into()))
                             .collect(),
-                        Some(_) => allowed,
                     };
                     let ty = match kept.len() {
                         0 => return Err(unsatisfiable("type")),
@@ -501,43 +934,387 @@ impl Reader<'_> {
                     };
                     into.insert("type".into(), ty);
                 }
-                "anyOf" | "oneOf" | "enum" | "const" | "x-nu" | "items" | "format"
-                | "contentEncoding" => match into.get(keyword) {
+                "items" => match into.get("items") {
                     None => {
-                        into.insert(keyword.clone(), value.clone());
+                        into.insert("items".into(), value.clone());
                     }
                     Some(before) if before == value => {}
-                    Some(_) => return Err(unsatisfiable(keyword)),
+                    Some(Json::Bool(false)) => {}
+                    Some(_) if value == &Json::Bool(false) => {
+                        into.insert("items".into(), Json::Bool(false));
+                    }
+                    Some(Json::Bool(true)) => {
+                        into.insert("items".into(), value.clone());
+                    }
+                    Some(_) if value == &Json::Bool(true) => {}
+                    Some(before) => {
+                        let both = serde_json::json!({"allOf": [before, value]});
+                        into.insert("items".into(), both);
+                    }
                 },
-                // Not read: a description, a bound, what additional properties may be.
+                "prefixItems" => {
+                    let Some(incoming) = value.as_array() else {
+                        continue;
+                    };
+                    match into.get("prefixItems").and_then(Json::as_array) {
+                        None => {
+                            into.insert("prefixItems".into(), value.clone());
+                        }
+                        Some(before) => {
+                            let len = before.len().max(incoming.len());
+                            let mut combined = Vec::with_capacity(len);
+                            for idx in 0..len {
+                                match (before.get(idx), incoming.get(idx)) {
+                                    (Some(a), Some(b)) if a == b => combined.push(a.clone()),
+                                    (Some(a), Some(b)) => {
+                                        combined.push(serde_json::json!({"allOf": [a, b]}));
+                                    }
+                                    (Some(a), None) => combined.push(a.clone()),
+                                    (None, Some(b)) => combined.push(b.clone()),
+                                    (None, None) => {}
+                                }
+                            }
+                            into.insert("prefixItems".into(), Json::Array(combined));
+                        }
+                    }
+                }
+                "maxItems" => {
+                    if let Some(n) = value.as_u64() {
+                        let merged_max = match into.get("maxItems").and_then(Json::as_u64) {
+                            Some(prev) => prev.min(n),
+                            None => n,
+                        };
+                        into.insert("maxItems".into(), Json::from(merged_max));
+                    }
+                }
+                "additionalProperties" => match into.get("additionalProperties") {
+                    None => {
+                        into.insert("additionalProperties".into(), value.clone());
+                    }
+                    Some(before) if before == value => {}
+                    Some(Json::Bool(false)) => {}
+                    Some(_) if value == &Json::Bool(false) => {
+                        into.insert("additionalProperties".into(), Json::Bool(false));
+                    }
+                    Some(Json::Bool(true)) => {
+                        into.insert("additionalProperties".into(), value.clone());
+                    }
+                    Some(_) if value == &Json::Bool(true) => {}
+                    Some(before) => {
+                        let both = serde_json::json!({"allOf": [before, value]});
+                        into.insert("additionalProperties".into(), both);
+                    }
+                },
+                "enum" => {
+                    let Some(incoming) = value.as_array() else {
+                        continue;
+                    };
+                    if incoming.is_empty() {
+                        return Err(Error::EmptyEnum {
+                            place: place.describe(),
+                        });
+                    }
+                    if let Some(c) = into.get("const")
+                        && !incoming.iter().any(|v| json_values_equal(v, c))
+                    {
+                        return Err(unsatisfiable("enum"));
+                    }
+                    match into.get("enum").and_then(Json::as_array) {
+                        None => {
+                            into.insert("enum".into(), Json::Array(incoming.clone()));
+                        }
+                        Some(before) => {
+                            let kept: Vec<Json> = before
+                                .iter()
+                                .filter(|a| incoming.iter().any(|b| json_values_equal(a, b)))
+                                .cloned()
+                                .collect();
+                            if kept.is_empty() {
+                                return Err(unsatisfiable("enum"));
+                            }
+                            into.insert("enum".into(), Json::Array(kept));
+                        }
+                    }
+                }
+                "const" => {
+                    if let Some(en) = into.get("enum").and_then(Json::as_array)
+                        && !en.iter().any(|v| json_values_equal(v, value))
+                    {
+                        return Err(unsatisfiable("const"));
+                    }
+                    match into.get("const") {
+                        None => {
+                            into.insert("const".into(), value.clone());
+                        }
+                        Some(before) if json_values_equal(before, value) => {}
+                        Some(_) => return Err(unsatisfiable("const")),
+                    }
+                }
+                "anyOf" | "oneOf" | "x-nu" | "format" | "contentEncoding" | "discriminator" => {
+                    match into.get(keyword) {
+                        None => {
+                            into.insert(keyword.clone(), value.clone());
+                        }
+                        Some(before) if before == value => {}
+                        Some(_) => return Err(unsatisfiable(keyword)),
+                    }
+                }
+                // Not read: a description, a numeric bound, etc.
                 _ => {}
             }
         }
         Ok(())
     }
 
-    fn union(&mut self, members: &[Json], place: &Place) -> Result<String, Error> {
-        let is_null = |member: &Json| member.get("type").and_then(Json::as_str) == Some("null");
-        let nullable = members.iter().any(is_null);
-        let place = place.or_null(nullable);
-        // A value or null is one shape; several shapes are a union nothing reaches into.
-        let place = if members.iter().filter(|member| !is_null(member)).count() > 1 {
-            place.member()
+    fn union(
+        &mut self,
+        keyword: &str,
+        members: &[Json],
+        object: &serde_json::Map<String, Json>,
+        place: &Place,
+    ) -> Result<String, Error> {
+        if members.is_empty() {
+            return Err(Error::EmptyUnion {
+                place: place.describe(),
+                keyword: keyword.to_string(),
+            });
+        }
+        // If constraining sibling keywords sit beside `anyOf`/`oneOf` (e.g. shared `properties`/`required`/`type`), apply them to each branch.
+        let mut siblings = serde_json::Map::new();
+        for (k, v) in object {
+            if k != keyword && k != "discriminator" && is_constraining_keyword(k) {
+                siblings.insert(k.clone(), v.clone());
+            }
+        }
+        let effective: Vec<Json> = if siblings.is_empty() {
+            members.to_vec()
         } else {
-            place
+            let mut surviving = Vec::new();
+            for member in members {
+                let combined =
+                    serde_json::json!({"allOf": [Json::Object(siblings.clone()), member]});
+                match self.merged(combined.as_object().unwrap(), place) {
+                    Ok(merged) => surviving.push(merged),
+                    Err(Error::Unsatisfiable { .. }) => {}
+                    Err(other) => return Err(other),
+                }
+            }
+            if surviving.is_empty() {
+                return Err(Error::Unsatisfiable {
+                    place: place.describe(),
+                    keyword: keyword.to_string(),
+                });
+            }
+            if surviving.len() == 1 {
+                return self.node(&surviving[0], place);
+            }
+            surviving
         };
+
+        let nullable = effective.iter().any(|member| self.is_null_schema(member));
+        let non_null_indices: Vec<usize> = effective
+            .iter()
+            .enumerate()
+            .filter(|(_, member)| !self.is_null_schema(member))
+            .map(|(i, _)| i)
+            .collect();
+        let base_place = place.or_null(nullable);
+
+        // A value or null is one shape; several shapes need a discriminator for conversions.
+        if non_null_indices.len() <= 1 {
+            let mut types = Vec::new();
+            for member in &effective {
+                types.push(self.node(member, &base_place)?);
+            }
+            return Ok(oneof(types));
+        }
+
+        if let Some((disc_field, branch_tags)) =
+            self.detect_discriminator(object, &effective, &non_null_indices)
+        {
+            let mut types = Vec::new();
+            for (idx, member) in effective.iter().enumerate() {
+                if let Some(tags) = &branch_tags[idx] {
+                    let branch_place = base_place.discriminated(disc_field.clone(), tags.clone());
+                    types.push(self.node(member, &branch_place)?);
+                } else {
+                    types.push("nothing".to_string());
+                }
+            }
+            return Ok(oneof(types));
+        }
+
+        let member_place = base_place.undiscriminated_member();
         let before = self.conversions.len();
         let mut types = Vec::new();
-        for member in members {
-            types.push(self.node(member, &place)?);
+        for member in &effective {
+            types.push(self.node(member, &member_place)?);
         }
-        self.converted_in_union(&place, before)?;
+        self.converted_in_union(&member_place, before)?;
         Ok(oneof(types))
     }
 
-    /// A conversion inside a union of several shapes would run on every member.
+    /// Detect whether all non-null branches of a union are object schemas discriminated by a single property with pairwise-disjoint literal values (either via an explicit OpenAPI `discriminator` or via a common required property constrained by `const`/`enum`).
+    fn detect_discriminator(
+        &self,
+        object: &serde_json::Map<String, Json>,
+        members: &[Json],
+        non_null_indices: &[usize],
+    ) -> Option<(String, Vec<Option<Vec<Json>>>)> {
+        let mut resolved_branches: Vec<Option<serde_json::Map<String, Json>>> =
+            vec![None; members.len()];
+        for &idx in non_null_indices {
+            let branch = members[idx].as_object()?;
+            let merged = self.merged(branch, &Place::top()).ok()?;
+            let obj = merged.as_object()?.clone();
+            let is_obj = obj.get("type").and_then(Json::as_str) == Some("object")
+                || obj.contains_key("properties");
+            if !is_obj {
+                return None;
+            }
+            resolved_branches[idx] = Some(obj);
+        }
+
+        // 1. Explicit OpenAPI `discriminator: { propertyName, mapping? }`.
+        if let Some(disc) = object.get("discriminator").and_then(Json::as_object)
+            && let Some(prop_name) = disc.get("propertyName").and_then(Json::as_str)
+        {
+            let mapping = disc.get("mapping").and_then(Json::as_object);
+            let mut tags: Vec<Option<Vec<Json>>> = vec![None; members.len()];
+            let mut all_valid = true;
+            for &idx in non_null_indices {
+                let raw_ref = members[idx].get("$ref").and_then(Json::as_str);
+                let mut branch_vals: Vec<Json> = Vec::new();
+                if let Some(map) = mapping
+                    && let Some(reference) = raw_ref
+                {
+                    for (tag, target) in map {
+                        if target.as_str() == Some(reference) {
+                            branch_vals.push(Json::String(tag.clone()));
+                        }
+                    }
+                }
+                if branch_vals.is_empty()
+                    && let Some(obj) = &resolved_branches[idx]
+                    && let Some(prop) = obj
+                        .get("properties")
+                        .and_then(Json::as_object)
+                        .and_then(|props| props.get(prop_name))
+                    && let Some(lits) = self.extract_literal_values(prop)
+                {
+                    branch_vals = lits;
+                }
+                if branch_vals.is_empty()
+                    && let Some(reference) = raw_ref
+                    && let Some(name) = reference.rsplit('/').next()
+                    && !name.is_empty()
+                {
+                    branch_vals.push(Json::String(name.to_string()));
+                }
+                if branch_vals.is_empty() {
+                    all_valid = false;
+                    break;
+                }
+                tags[idx] = Some(branch_vals);
+            }
+            if all_valid && tag_sets_disjoint(&tags) {
+                return Some((prop_name.to_string(), tags));
+            }
+        }
+
+        // 2. Implicit discriminator: a property required by every non-null branch whose schema in each branch constrains it to pairwise-disjoint literal values via `const` or `enum`.
+        let first = resolved_branches[non_null_indices[0]].as_ref()?;
+        let first_req: Vec<&str> = first
+            .get("required")
+            .and_then(Json::as_array)?
+            .iter()
+            .filter_map(Json::as_str)
+            .collect();
+        for candidate in first_req {
+            let mut tags: Vec<Option<Vec<Json>>> = vec![None; members.len()];
+            let mut ok = true;
+            for &idx in non_null_indices {
+                let obj = resolved_branches[idx].as_ref()?;
+                let is_req = obj
+                    .get("required")
+                    .and_then(Json::as_array)
+                    .is_some_and(|arr| arr.iter().any(|r| r.as_str() == Some(candidate)));
+                if !is_req {
+                    ok = false;
+                    break;
+                }
+                let Some(prop) = obj
+                    .get("properties")
+                    .and_then(Json::as_object)
+                    .and_then(|props| props.get(candidate))
+                else {
+                    ok = false;
+                    break;
+                };
+                let Some(lits) = self.extract_literal_values(prop) else {
+                    ok = false;
+                    break;
+                };
+                tags[idx] = Some(lits);
+            }
+            if ok && tag_sets_disjoint(&tags) {
+                return Some((candidate.to_string(), tags));
+            }
+        }
+        None
+    }
+
+    fn extract_literal_values(&self, schema: &Json) -> Option<Vec<Json>> {
+        let obj = schema.as_object()?;
+        let merged = self.merged(obj, &Place::top()).ok()?;
+        let obj = merged.as_object()?;
+        if let Some(c) = obj.get("const") {
+            if is_primitive_json(c) {
+                return Some(vec![c.clone()]);
+            }
+            return None;
+        }
+        if let Some(arr) = obj.get("enum").and_then(Json::as_array)
+            && !arr.is_empty()
+            && arr.iter().all(is_primitive_json)
+        {
+            return Some(arr.clone());
+        }
+        None
+    }
+
+    fn is_null_schema(&self, schema: &Json) -> bool {
+        self.is_null_schema_within(schema, 0)
+    }
+
+    fn is_null_schema_within(&self, schema: &Json, depth: usize) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        let Some(obj) = schema.as_object() else {
+            return false;
+        };
+        if let Some(reference) = obj.get("$ref").and_then(Json::as_str)
+            && !obj
+                .keys()
+                .any(|k| k != "$ref" && is_constraining_keyword(k))
+        {
+            return reference
+                .strip_prefix('#')
+                .and_then(|pointer| self.root.pointer(pointer))
+                .is_some_and(|target| self.is_null_schema_within(target, depth + 1));
+        }
+        obj.get("type").and_then(Json::as_str) == Some("null")
+            || obj.get("const").is_some_and(Json::is_null)
+            || obj
+                .get("enum")
+                .and_then(Json::as_array)
+                .is_some_and(|arr| !arr.is_empty() && arr.iter().all(Json::is_null))
+    }
+
+    /// A conversion inside an undiscriminated union of several shapes would run on every member.
     fn converted_in_union(&self, place: &Place, before: usize) -> Result<(), Error> {
-        if place.in_union && self.conversions.len() > before {
+        if place.in_undiscriminated_union && self.conversions.len() > before {
             let what = self.conversions[before].ty.clone();
             return Err(Error::ConvertedInUnion {
                 place: place.describe(),
@@ -588,39 +1365,51 @@ impl Reader<'_> {
         object: &serde_json::Map<String, Json>,
         place: &Place,
     ) -> Result<String, Error> {
-        let Some(properties) = object.get("properties").and_then(Json::as_object) else {
-            return Ok("record".to_string());
-        };
-        let required: Vec<&str> = object
-            .get("required")
-            .and_then(Json::as_array)
-            .map(|names| names.iter().filter_map(Json::as_str).collect())
-            .unwrap_or_default();
         let mut columns = Vec::new();
-        for (name, property) in properties {
-            let optional = !required.contains(&name.as_str());
-            let field = place.field(name, optional);
-            let filled = optional && field.reached();
-            if filled {
-                // Before anything under it, so the field is there when its own are filled;
-                // and only where the record is one: a `null` on the way, the record itself
-                // included, has no field to fill.
-                self.fills.push(Fill {
-                    path: field.path.clone(),
-                    nullable: place.nullable.clone(),
-                });
+        let mut fixed_names = Vec::new();
+        if let Some(properties) = object.get("properties").and_then(Json::as_object) {
+            let required: Vec<&str> = object
+                .get("required")
+                .and_then(Json::as_array)
+                .map(|names| names.iter().filter_map(Json::as_str).collect())
+                .unwrap_or_default();
+            for (name, property) in properties {
+                fixed_names.push(name.clone());
+                let optional = !required.contains(&name.as_str());
+                let filled = optional && place.reached();
+                let field = place.field(name, optional, filled);
+                if filled {
+                    // Before anything under it, so the field is there when its own are filled;
+                    // and only where the record is one: a `null` on the way, the record itself
+                    // included, has no field to fill.
+                    self.fills.push(Fill {
+                        path: field.path.clone(),
+                        nullable: place.nullable.clone(),
+                        tables: place.tables.clone(),
+                    });
+                }
+                let ty = self.node(property, &field)?;
+                if !optional {
+                    columns.push(format!("{}: {ty}", column(name)));
+                } else if filled {
+                    let ty = oneof(vec![ty, "nothing".to_string()]);
+                    columns.push(format!("{}: {ty}", column(name)));
+                }
+                // An optional property no fill reaches is left out: a record may carry fields
+                // its type does not name, and must carry the ones it does.
             }
-            let ty = self.node(property, &field)?;
-            if !optional {
-                columns.push(format!("{}: {ty}", column(name)));
-            } else if filled {
-                let ty = oneof(vec![ty, "nothing".to_string()]);
-                columns.push(format!("{}: {ty}", column(name)));
-            }
-            // An optional property no fill reaches is left out: a record may carry fields
-            // its type does not name, and must carry the ones it does.
         }
-        Ok(format!("record<{}>", columns.join(", ")))
+        if let Some(addl) = object.get("additionalProperties")
+            && addl.is_object()
+        {
+            let map_place = place.map_values(fixed_names);
+            let _ = self.node(addl, &map_place)?;
+        }
+        if columns.is_empty() {
+            Ok("record".to_string())
+        } else {
+            Ok(format!("record<{}>", columns.join(", ")))
+        }
     }
 
     fn array(
@@ -628,58 +1417,90 @@ impl Reader<'_> {
         object: &serde_json::Map<String, Json>,
         place: &Place,
     ) -> Result<String, Error> {
+        if let Some(prefix) = object.get("prefixItems").and_then(Json::as_array) {
+            let max_items = object
+                .get("maxItems")
+                .and_then(Json::as_u64)
+                .map(|n| n as usize);
+            let limit = max_items.map_or(prefix.len(), |m| prefix.len().min(m));
+            let mut elem_types = Vec::new();
+            for (idx, item_schema) in prefix.iter().take(limit).enumerate() {
+                let elem_place = place.tuple_item(idx);
+                elem_types.push(self.node(item_schema, &elem_place)?);
+            }
+            let tail_forbidden = object.get("items") == Some(&Json::Bool(false))
+                || max_items.is_some_and(|m| m <= prefix.len());
+            if tail_forbidden {
+                return Ok(if elem_types.is_empty() {
+                    "list<any>".to_string()
+                } else {
+                    format!("list<{}>", oneof(elem_types))
+                });
+            }
+            if let Some(tail) = object.get("items")
+                && tail.is_object()
+            {
+                let tail_place = place.list_item(prefix.len());
+                elem_types.push(self.node(tail, &tail_place)?);
+                return Ok(format!("list<{}>", oneof(elem_types)));
+            }
+            return Ok("list<any>".to_string());
+        }
+
         let Some(items) = object.get("items") else {
             return Ok("list<any>".to_string());
         };
         // A column of a table is a cell path, as a record's field is, where the table is
-        // reached; the items of any other list are not.
-        let rows = self.is_object(items);
+        // reached; the items of any other list use explicit `Step::Each` navigation.
+        let rows = self.is_structured_object(items);
         let item_place = if rows {
             place.field_less()
         } else {
-            place.item()
+            place.list_item(0)
         };
-        let before = self.conversions.len();
         let ty = self.node(items, &item_place)?;
-        if !item_place.reached() && self.conversions.len() > before {
-            let what = self.conversions[before].ty.clone();
-            return Err(Error::ConvertedInList {
-                place: place.describe(),
-                what,
-            });
-        }
         Ok(if rows {
-            ty.replacen("record<", "table<", 1)
+            match ty.strip_prefix("record<") {
+                Some(rest) => format!("table<{rest}"),
+                None => format!("list<{ty}>"),
+            }
         } else {
             format!("list<{ty}>")
         })
     }
 
-    /// Whether the schema describes an object, following a local `$ref` and the branches of an `allOf`.
-    fn is_object(&self, schema: &Json) -> bool {
-        self.is_object_within(schema, 0)
+    /// Whether the schema describes a structured object with named `properties`, following local `$ref`, siblings, and `allOf`.
+    fn is_structured_object(&self, schema: &Json) -> bool {
+        self.is_structured_object_within(schema, 0)
     }
 
-    fn is_object_within(&self, schema: &Json, depth: usize) -> bool {
+    fn is_structured_object_within(&self, schema: &Json, depth: usize) -> bool {
         if depth > 32 {
             return false;
         }
-        if let Some(reference) = schema.get("$ref").and_then(Json::as_str) {
-            return reference
+        let Some(obj) = schema.as_object() else {
+            return false;
+        };
+        if let Some(props) = obj.get("properties").and_then(Json::as_object)
+            && !props.is_empty()
+        {
+            return true;
+        }
+        if let Some(reference) = obj.get("$ref").and_then(Json::as_str)
+            && reference
                 .strip_prefix('#')
                 .and_then(|pointer| self.root.pointer(pointer))
-                .is_some_and(|target| self.is_object_within(target, depth + 1));
+                .is_some_and(|target| self.is_structured_object_within(target, depth + 1))
+        {
+            return true;
         }
-        schema.get("type").and_then(Json::as_str) == Some("object")
-            || schema.get("properties").is_some()
-            || schema
-                .get("allOf")
-                .and_then(Json::as_array)
-                .is_some_and(|branches| {
-                    branches
-                        .iter()
-                        .any(|branch| self.is_object_within(branch, depth + 1))
-                })
+        obj.get("allOf")
+            .and_then(Json::as_array)
+            .is_some_and(|branches| {
+                branches
+                    .iter()
+                    .any(|branch| self.is_structured_object_within(branch, depth + 1))
+            })
     }
 
     fn convert(&mut self, place: &Place, ty: &str, unit: Option<&str>) {
@@ -689,24 +1510,111 @@ impl Reader<'_> {
             unit: unit.map(str::to_string),
             nullable: place.nullable.clone(),
             tables: place.tables.clone(),
+            steps: if place.needs_steps {
+                place.steps.clone()
+            } else {
+                Vec::new()
+            },
         });
     }
 }
 
-impl Place {
-    /// The rows of a table: the same cell paths, nothing between them and the top but what may be null on the way to the table, and the table itself where it is below the top.
-    fn field_less(&self) -> Self {
-        let mut tables = self.tables.clone();
-        if !self.path.is_empty() && tables.last() != Some(&self.path.len()) {
-            tables.push(self.path.len());
+/// JSON Schema type intersection: `integer` is a subtype of `number`, so `number` ∩ `integer` = `integer`.
+fn intersect_types(before: &[&str], allowed: &[&str]) -> Vec<Json> {
+    let allows = |set: &[&str], ty: &str| -> bool {
+        set.contains(&ty) || (ty == "integer" && set.contains(&"number"))
+    };
+    let mut kept: Vec<&str> = Vec::new();
+    for &ty in before {
+        if allows(allowed, ty) {
+            if !kept.contains(&ty) {
+                kept.push(ty);
+            }
+        } else if ty == "number" && allows(allowed, "integer") && !kept.contains(&"integer") {
+            kept.push("integer");
         }
-        Place {
-            path: self.path.clone(),
-            in_list: self.in_list,
-            in_union: self.in_union,
-            nullable: self.nullable.clone(),
-            tables,
+    }
+    for &ty in allowed {
+        if allows(before, ty) && !kept.contains(&ty) {
+            kept.push(ty);
         }
+    }
+    if kept.contains(&"number") && kept.contains(&"integer") {
+        kept.retain(|ty| *ty != "integer");
+    }
+    kept.into_iter().map(|s| Json::String(s.into())).collect()
+}
+
+/// JSON Schema value equality (numeric `1 == 1.0`, recursive for arrays and objects).
+fn json_values_equal(a: &Json, b: &Json) -> bool {
+    match (a, b) {
+        (Json::Null, Json::Null) => true,
+        (Json::Bool(x), Json::Bool(y)) => x == y,
+        (Json::String(x), Json::String(y)) => x == y,
+        (Json::Number(x), Json::Number(y)) => {
+            if x == y {
+                return true;
+            }
+            match (x.as_f64(), y.as_f64()) {
+                (Some(fx), Some(fy)) => fx == fy,
+                _ => false,
+            }
+        }
+        (Json::Array(xs), Json::Array(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys.iter())
+                    .all(|(x, y)| json_values_equal(x, y))
+        }
+        (Json::Object(xs), Json::Object(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .all(|(k, v)| ys.get(k).is_some_and(|w| json_values_equal(v, w)))
+        }
+        _ => false,
+    }
+}
+
+fn is_primitive_json(v: &Json) -> bool {
+    matches!(
+        v,
+        Json::Null | Json::Bool(_) | Json::Number(_) | Json::String(_)
+    )
+}
+
+fn tag_sets_disjoint(sets: &[Option<Vec<Json>>]) -> bool {
+    let mut seen: Vec<&Json> = Vec::new();
+    for values in sets.iter().flatten() {
+        for v in values {
+            if seen.iter().any(|prev| json_values_equal(prev, v)) {
+                return false;
+            }
+            seen.push(v);
+        }
+    }
+    true
+}
+
+fn value_matches_json_type(value: &Json, ty: &str) -> bool {
+    match ty {
+        "null" => value.is_null(),
+        "boolean" => value.is_boolean(),
+        "string" => value.is_string(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        "number" => value.is_number(),
+        "integer" => match value.as_number() {
+            Some(n) => {
+                n.is_i64()
+                    || n.is_u64()
+                    || n.as_f64()
+                        .is_some_and(|f| f.is_finite() && f.fract() == 0.0)
+            }
+            None => false,
+        },
+        _ => false,
     }
 }
 
@@ -728,10 +1636,16 @@ fn oneof(members: Vec<String>) -> String {
             }
         }
     }
-    if distinct.len() == 1 {
-        distinct.pop().unwrap()
-    } else {
-        format!("oneof<{}>", distinct.join(", "))
+    if distinct.iter().any(|part| part == "any") {
+        return "any".to_string();
+    }
+    if distinct.iter().any(|part| part == "number") {
+        distinct.retain(|part| part != "int" && part != "float");
+    }
+    match distinct.len() {
+        0 => "any".to_string(),
+        1 => distinct.pop().unwrap(),
+        _ => format!("oneof<{}>", distinct.join(", ")),
     }
 }
 
@@ -789,10 +1703,18 @@ mod tests {
         shape(schema).unwrap().ty.0
     }
 
+    fn fill(path: &[&str], nullable: &[usize], tables: &[usize]) -> Fill {
+        Fill {
+            path: path.iter().map(|part| part.to_string()).collect(),
+            nullable: nullable.to_vec(),
+            tables: tables.to_vec(),
+        }
+    }
+
     #[test]
     fn scalars_and_containers() {
         assert_eq!(ty(r#"{"type": "integer"}"#), "int");
-        assert_eq!(ty(r#"{"type": "number"}"#), "float");
+        assert_eq!(ty(r#"{"type": "number"}"#), "number");
         assert_eq!(
             ty(r#"{"type": "array", "items": {"type": "string"}}"#),
             "list<string>"
@@ -803,11 +1725,35 @@ mod tests {
     }
 
     #[test]
+    fn arrays_of_bare_or_map_objects_are_list_of_record() {
+        assert_eq!(
+            ty(r#"{"type": "array", "items": {"type": "object"}}"#),
+            "list<record>"
+        );
+        assert_eq!(
+            ty(
+                r#"{"type": "array", "items": {"type": "object", "additionalProperties": {"type": "string"}}}"#
+            ),
+            "list<record>"
+        );
+        assert_eq!(
+            ty(r#"{"type": "array", "items": {"type": "object", "properties": {}}}"#),
+            "list<record>"
+        );
+        assert_eq!(
+            ty(
+                r##"{"$defs": {"map": {"type": "object", "additionalProperties": {"type": "integer"}}}, "type": "array", "items": {"$ref": "#/$defs/map"}}"##
+            ),
+            "list<record>"
+        );
+    }
+
+    #[test]
     fn objects_are_records_and_rows_are_tables() {
         let schema = r#"{"type": "object", "properties": {"ok": {"type": "boolean"}, "name": {"type": "string"}}, "required": ["ok"]}"#;
         let shape = shape(schema).unwrap();
         assert_eq!(shape.ty.0, "record<ok: bool, name: oneof<string, nothing>>");
-        assert_eq!(shape.fills, vec![fill(&["name"], &[])]);
+        assert_eq!(shape.fills, vec![fill(&["name"], &[], &[])]);
         let rows = format!(r#"{{"type": "array", "items": {schema}}}"#);
         assert_eq!(ty(&rows), "table<ok: bool, name: oneof<string, nothing>>");
         let referenced = format!(
@@ -830,7 +1776,7 @@ mod tests {
         let listed = shape(schema).unwrap();
         assert_eq!(listed.ty.0, "list<oneof<string, record<task: string>>>");
         assert!(listed.fills.is_empty(), "{:?}", listed.fills);
-        // A table nested in a record is still filled, column by column.
+        // A table nested in a record is still filled, column by column, recording its table depth.
         let nested = r#"{"type": "object", "required": ["rows"], "properties": {"rows": {"type":
             "array", "items": {"type": "object", "required": ["id"], "properties": {"id": {"type":
             "integer"}, "note": {"type": "string"}}}}}}"#;
@@ -839,7 +1785,56 @@ mod tests {
             tabled.ty.0,
             "record<rows: table<id: int, note: oneof<string, nothing>>>"
         );
-        assert_eq!(tabled.fills, vec![fill(&["rows", "note"], &[])]);
+        assert_eq!(tabled.fills, vec![fill(&["rows", "note"], &[], &[1])]);
+    }
+
+    #[test]
+    fn nested_optional_fields_inside_tables_track_table_depths() {
+        let schema = r#"{
+            "type": "object",
+            "required": ["rows"],
+            "properties": {
+                "rows": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["id"],
+                        "properties": {
+                            "id": {"type": "integer"},
+                            "meta": {
+                                "type": "object",
+                                "required": ["tag"],
+                                "properties": {
+                                    "tag": {"type": "string"},
+                                    "opt": {"type": "integer"}
+                                }
+                            },
+                            "sub": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "required": ["k"],
+                                    "properties": {
+                                        "k": {"type": "string"},
+                                        "v": {"type": "string"}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }"#;
+        let s = shape(schema).unwrap();
+        assert_eq!(
+            s.fills,
+            vec![
+                fill(&["rows", "meta"], &[], &[1]),
+                fill(&["rows", "meta", "opt"], &[2], &[1]),
+                fill(&["rows", "sub"], &[], &[1]),
+                fill(&["rows", "sub", "v"], &[2], &[1, 2]),
+            ]
+        );
     }
 
     #[test]
@@ -853,7 +1848,7 @@ mod tests {
         let shape = shape(schema).unwrap();
         assert_eq!(shape.ty.0, "oneof<record, table<version: string>>");
         assert!(shape.fills.is_empty(), "{:?}", shape.fills);
-        // A conversion in there would run on the wrong shape too.
+        // A conversion in an undiscriminated union would run on the wrong shape too.
         let converted = r#"{"oneOf": [{"type": "string"}, {"type": "object", "required": ["at"],
             "properties": {"at": {"type": "string", "format": "date-time"}}}]}"#;
         assert!(super::shape(converted).is_err());
@@ -866,7 +1861,7 @@ mod tests {
             shape.ty.0,
             "oneof<nothing, record<id: int, note: oneof<string, nothing>>>"
         );
-        assert_eq!(shape.fills, vec![fill(&["note"], &[0])]);
+        assert_eq!(shape.fills, vec![fill(&["note"], &[0], &[])]);
     }
 
     #[test]
@@ -884,29 +1879,27 @@ mod tests {
         // The record's own field first: `peer` is there when `port` is filled under it.
         assert_eq!(
             shape.fills,
-            vec![fill(&["peer"], &[]), fill(&["peer", "port"], &[1])]
+            vec![
+                fill(&["peer"], &[], &[]),
+                fill(&["peer", "port"], &[1], &[])
+            ]
         );
-    }
-
-    fn fill(path: &[&str], nullable: &[usize]) -> Fill {
-        Fill {
-            path: path.iter().map(|part| part.to_string()).collect(),
-            nullable: nullable.to_vec(),
-        }
     }
 
     #[test]
     fn what_json_cannot_carry_is_converted() {
-        let schema = r#"{"type": "object", "required": ["took", "at", "size", "data"], "properties": {
+        let schema = r#"{"type": "object", "required": ["took", "at", "size", "data", "url_data", "ttl"], "properties": {
             "took": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}},
             "at": {"type": "string", "format": "date-time"},
             "size": {"type": "integer", "x-nu": {"type": "filesize", "unit": "kB"}},
             "data": {"type": "string", "contentEncoding": "base64"},
+            "url_data": {"type": "string", "contentEncoding": "base64url"},
+            "ttl": {"type": "string", "format": "duration"},
             "seen": {"type": "integer", "x-nu": {"type": "datetime", "unit": "sec"}}}}"#;
         let shape = shape(schema).unwrap();
         assert_eq!(
             shape.ty.0,
-            "record<took: duration, at: datetime, size: filesize, data: binary, seen: oneof<datetime, nothing>>"
+            "record<took: duration, at: datetime, size: filesize, data: binary, url_data: binary, ttl: duration, seen: oneof<datetime, nothing>>"
         );
         let conversions: Vec<(String, String, Option<String>, Vec<usize>)> = shape
             .conversions
@@ -927,6 +1920,8 @@ mod tests {
                 ("at".into(), "datetime".into(), None, vec![]),
                 ("size".into(), "filesize".into(), Some("kB".into()), vec![]),
                 ("data".into(), "base64".into(), None, vec![]),
+                ("url_data".into(), "base64url".into(), None, vec![]),
+                ("ttl".into(), "iso-duration".into(), None, vec![]),
                 (
                     "seen".into(),
                     "datetime".into(),
@@ -934,6 +1929,117 @@ mod tests {
                     vec![1]
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn nullable_x_nu_produces_nullable_conversion() {
+        let s =
+            shape(r#"{"type": ["integer", "null"], "x-nu": {"type": "duration", "unit": "ms"}}"#)
+                .unwrap();
+        assert_eq!(s.ty.0, "oneof<duration, nothing>");
+        assert_eq!(s.conversions.len(), 1);
+        assert_eq!(s.conversions[0].ty, "duration");
+        assert_eq!(s.conversions[0].unit.as_deref(), Some("ms"));
+        assert_eq!(s.conversions[0].nullable, vec![0]);
+
+        // Also via OpenAPI 3.0 `nullable: true`.
+        let mut oa = serde_json::json!({
+            "type": "integer",
+            "nullable": true,
+            "x-nu": {"type": "duration", "unit": "ms"}
+        });
+        crate::dialect::from_openapi_30(&mut oa);
+        let s2 = shape_of(&oa).unwrap();
+        assert_eq!(s2.ty.0, "oneof<duration, nothing>");
+        assert_eq!(s2.conversions.len(), 1);
+        assert_eq!(s2.conversions[0].nullable, vec![0]);
+
+        // Non-numeric nullable type with x-nu is still rejected.
+        assert!(
+            shape(r#"{"type": ["string", "null"], "x-nu": {"type": "duration", "unit": "ms"}}"#)
+                .is_err()
+        );
+        assert!(
+            shape(r#"{"type": ["integer", "string"], "x-nu": {"type": "duration", "unit": "ms"}}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn ref_siblings_are_merged() {
+        let schema = r##"{
+            "$defs": {
+                "Base": {
+                    "type": "object",
+                    "required": ["id"],
+                    "properties": {"id": {"type": "integer"}}
+                },
+                "Millis": {"type": "integer"}
+            },
+            "$ref": "#/$defs/Base",
+            "required": ["took"],
+            "properties": {
+                "took": {"$ref": "#/$defs/Millis", "x-nu": {"type": "duration", "unit": "ms"}},
+                "note": {"type": "string"}
+            }
+        }"##;
+        let s = shape(schema).unwrap();
+        assert_eq!(
+            s.ty.0,
+            "record<id: int, took: duration, note: oneof<string, nothing>>"
+        );
+        assert_eq!(s.fills, vec![fill(&["note"], &[], &[])]);
+        assert_eq!(s.conversions.len(), 1);
+        assert_eq!(s.conversions[0].path, ["took"]);
+        assert_eq!(s.conversions[0].ty, "duration");
+        assert_eq!(s.conversions[0].unit.as_deref(), Some("ms"));
+    }
+
+    #[test]
+    fn enum_and_const_respect_conversions_and_reject_empty_enum() {
+        let dt_enum =
+            shape(r#"{"type": "string", "format": "date-time", "enum": ["2026-01-01T00:00:00Z"]}"#)
+                .unwrap();
+        assert_eq!(dt_enum.ty.0, "datetime");
+        assert_eq!(dt_enum.conversions.len(), 1);
+
+        let dt_const =
+            shape(r#"{"type": "string", "format": "date-time", "const": "2026-01-01T00:00:00Z"}"#)
+                .unwrap();
+        assert_eq!(dt_const.ty.0, "datetime");
+        assert_eq!(dt_const.conversions.len(), 1);
+
+        let dur_enum = shape(
+            r#"{"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}, "enum": [100, 200]}"#,
+        )
+        .unwrap();
+        assert_eq!(dur_enum.ty.0, "duration");
+        assert_eq!(dur_enum.conversions.len(), 1);
+        assert_eq!(dur_enum.conversions[0].unit.as_deref(), Some("ms"));
+
+        let b64_const =
+            shape(r#"{"type": "string", "contentEncoding": "base64", "const": "AQID"}"#).unwrap();
+        assert_eq!(b64_const.ty.0, "binary");
+        assert_eq!(b64_const.conversions.len(), 1);
+
+        assert!(matches!(
+            shape(r#"{"enum": []}"#),
+            Err(Error::EmptyEnum { .. })
+        ));
+        assert!(matches!(
+            shape(r#"{"type": "string", "enum": []}"#),
+            Err(Error::EmptyEnum { .. })
+        ));
+        assert!(matches!(
+            shape(r#"{"type": "string", "enum": [1, 2]}"#),
+            Err(Error::EmptyEnum { .. })
+        ));
+        assert!(
+            shape(
+                r#"{"type": "string", "x-nu": {"type": "duration", "unit": "ms"}, "enum": ["a"]}"#
+            )
+            .is_err()
         );
     }
 
@@ -968,7 +2074,10 @@ mod tests {
             pet.ty.0,
             "record<name: string, tag: oneof<string, nothing>, born: oneof<datetime, nothing>, id: int>"
         );
-        assert_eq!(pet.fills, vec![fill(&["tag"], &[]), fill(&["born"], &[])]);
+        assert_eq!(
+            pet.fills,
+            vec![fill(&["tag"], &[], &[]), fill(&["born"], &[], &[])]
+        );
         assert_eq!(pet.conversions.len(), 1);
         assert_eq!(pet.conversions[0].path, ["born"]);
         // The rows of a table, and what the keywords beside `allOf` add.
@@ -989,6 +2098,35 @@ mod tests {
             "tag": {"type": ["string", "null"]}}}, {"required": ["id"], "properties":
             {"id": {"minimum": 1}, "tag": {"type": "string"}}}]}"#;
         assert_eq!(ty(together), "record<id: int, tag: oneof<string, nothing>>");
+        // `number` + `integer` intersection narrows cleanly to `int`.
+        assert_eq!(
+            ty(r#"{"allOf": [{"type": "number"}, {"type": "integer"}]}"#),
+            "int"
+        );
+        assert_eq!(
+            ty(r#"{"allOf": [{"type": "integer"}, {"type": "number"}]}"#),
+            "int"
+        );
+        assert_eq!(
+            ty(r#"{"allOf": [{"type": ["number", "null"]}, {"type": ["integer", "null"]}]}"#),
+            "oneof<int, nothing>"
+        );
+        // Multi-branch `items` and `enum` merge cleanly.
+        assert_eq!(
+            ty(r#"{"allOf": [
+                {"type": "array", "items": {"type": "object", "required": ["a"], "properties": {"a": {"type": "integer"}}}},
+                {"items": {"required": ["b"], "properties": {"b": {"type": "string"}}}}
+            ]}"#),
+            "table<a: int, b: string>"
+        );
+        assert_eq!(
+            ty(r#"{"allOf": [{"enum": ["a", "b"]}, {"enum": ["b", "c"]}]}"#),
+            "string"
+        );
+        assert!(matches!(
+            shape(r#"{"allOf": [{"enum": ["a"]}, {"enum": ["b"]}]}"#),
+            Err(Error::Unsatisfiable { .. })
+        ));
         // Branches that cannot all hold.
         for schema in [
             r#"{"allOf": [{"type": "string"}, {"type": "integer"}]}"#,
@@ -1007,11 +2145,82 @@ mod tests {
     }
 
     #[test]
-    fn what_cannot_be_read_is_an_error() {
-        assert!(
+    fn list_tuple_map_and_discriminated_union_conversions() {
+        // List of date-time.
+        let list_dt =
             shape(r#"{"type": "array", "items": {"type": "string", "format": "date-time"}}"#)
-                .is_err()
+                .unwrap();
+        assert_eq!(list_dt.ty.0, "list<datetime>");
+        assert_eq!(list_dt.conversions.len(), 1);
+        assert_eq!(list_dt.conversions[0].steps, vec![Step::Each { from: 0 }]);
+
+        // Closed prefixItems tuple with conversion.
+        let tuple = shape(
+            r#"{"type": "array", "prefixItems": [{"type": "string", "format": "date-time"}, {"type": "integer"}], "items": false}"#,
+        )
+        .unwrap();
+        assert_eq!(tuple.ty.0, "list<oneof<datetime, int>>");
+        assert_eq!(tuple.conversions.len(), 1);
+        assert_eq!(tuple.conversions[0].steps, vec![Step::Index { index: 0 }]);
+
+        // prefixItems with typed tail items.
+        let tuple_tail = shape(
+            r#"{"type": "array", "prefixItems": [{"type": "string"}], "items": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(tuple_tail.ty.0, "list<oneof<string, duration>>");
+        assert_eq!(tuple_tail.conversions.len(), 1);
+        assert_eq!(
+            tuple_tail.conversions[0].steps,
+            vec![Step::Each { from: 1 }]
         );
+
+        // Typed additionalProperties map with conversion.
+        let map = shape(
+            r#"{"type": "object", "properties": {"label": {"type": "string"}}, "required": ["label"], "additionalProperties": {"type": "string", "format": "date-time"}}"#,
+        )
+        .unwrap();
+        assert_eq!(map.ty.0, "record<label: string>");
+        assert_eq!(map.conversions.len(), 1);
+        assert_eq!(
+            map.conversions[0].steps,
+            vec![Step::Values {
+                exclude: vec!["label".into()]
+            }]
+        );
+
+        // Discriminated oneOf union with conversion on one arm.
+        let disc = shape(
+            r#"{
+                "oneOf": [
+                    {"type": "object", "required": ["kind", "at"], "properties": {"kind": {"const": "event"}, "at": {"type": "string", "format": "date-time"}}},
+                    {"type": "object", "required": ["kind", "n"], "properties": {"kind": {"const": "count"}, "n": {"type": "integer"}}}
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            disc.ty.0,
+            "oneof<record<kind: string, at: datetime>, record<kind: string, n: int>>"
+        );
+        assert_eq!(disc.conversions.len(), 1);
+        assert_eq!(
+            disc.conversions[0].steps,
+            vec![
+                Step::When {
+                    field: "kind".into(),
+                    values: vec![Json::String("event".into())],
+                },
+                Step::Field {
+                    name: "at".into(),
+                    optional: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn what_cannot_be_read_is_an_error() {
         assert!(
             shape(r#"{"type": "string", "x-nu": {"type": "duration", "unit": "ms"}}"#).is_err()
         );

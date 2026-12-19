@@ -17,7 +17,7 @@ pub const DIALECT_SCHEMA: &str = include_str!("dialect/dialect.schema.json");
 /// The vocabulary's meta-schema, as JSON text.
 pub const VOCABULARY_SCHEMA: &str = include_str!("dialect/vocab.schema.json");
 
-/// Rewrite an OpenAPI 3.0 schema object into draft 2020-12, in place, so the reader and the validator take it as the dialect: `nullable: true` becomes `null` among the types, a boolean `exclusiveMinimum` or `exclusiveMaximum` becomes the bound itself, and `example` becomes `examples`.
+/// Rewrite an OpenAPI 3.0 schema object into draft 2020-12, in place, so the reader and the validator take it as the dialect: `nullable: true` becomes `null` among the types (and in `enum` when present), a boolean `exclusiveMinimum` or `exclusiveMaximum` becomes the bound itself, `format: "byte"` becomes `contentEncoding: "base64"`, and `example` becomes `examples`.
 /// Subschemas are rewritten too.
 /// OpenAPI 3.1 schemas are draft 2020-12 already and come through unchanged.
 pub fn from_openapi_30(schema: &mut Value) {
@@ -26,6 +26,20 @@ pub fn from_openapi_30(schema: &mut Value) {
     };
     if object.remove("nullable") == Some(Value::Bool(true)) {
         make_nullable(object);
+    }
+    if object.get("format").and_then(Value::as_str) == Some("byte")
+        && !object.contains_key("contentEncoding")
+    {
+        let is_string = match object.get("type") {
+            None => true,
+            Some(Value::String(t)) => t == "string",
+            Some(Value::Array(arr)) => arr.iter().any(|t| t.as_str() == Some("string")),
+            _ => false,
+        };
+        if is_string {
+            object.remove("format");
+            object.insert("contentEncoding".into(), Value::String("base64".into()));
+        }
     }
     for (bound, exclusive) in [
         ("minimum", "exclusiveMinimum"),
@@ -74,15 +88,24 @@ pub fn from_openapi_30(schema: &mut Value) {
     }
 }
 
-/// `null` among the schema's types: added to `type`, or as a member beside a `$ref` or a union that stands for the type.
+/// `null` among the schema's types: added to `type` (and `enum` when present), or as a member beside a `$ref` or a union that stands for the type.
 fn make_nullable(object: &mut Map<String, Value>) {
+    let mut added_to_enum = false;
+    if let Some(Value::Array(values)) = object.get_mut("enum") {
+        if !values.iter().any(Value::is_null) {
+            values.push(Value::Null);
+        }
+        added_to_enum = true;
+    }
     match object.get_mut("type") {
         Some(Value::String(one)) => {
-            let one = std::mem::take(one);
-            object.insert(
-                "type".into(),
-                Value::Array(vec![Value::String(one), Value::String("null".into())]),
-            );
+            if one != "null" {
+                let one = std::mem::take(one);
+                object.insert(
+                    "type".into(),
+                    Value::Array(vec![Value::String(one), Value::String("null".into())]),
+                );
+            }
         }
         Some(Value::Array(many)) => {
             if !many.iter().any(|ty| ty == "null") {
@@ -90,10 +113,23 @@ fn make_nullable(object: &mut Map<String, Value>) {
             }
         }
         _ => {
+            if added_to_enum
+                && !object.contains_key("$ref")
+                && !object.contains_key("allOf")
+                && !object.contains_key("anyOf")
+                && !object.contains_key("oneOf")
+            {
+                return;
+            }
             let null = serde_json::json!({"type": "null"});
             for union in ["anyOf", "oneOf"] {
                 if let Some(Value::Array(members)) = object.get_mut(union) {
-                    members.push(null);
+                    if !members
+                        .iter()
+                        .any(|m| m.get("type").and_then(Value::as_str) == Some("null"))
+                    {
+                        members.push(null);
+                    }
                     return;
                 }
             }
@@ -143,6 +179,34 @@ mod tests {
                     "count": {"type": "integer", "exclusiveMinimum": 0},
                     "ratio": {"type": "number", "maximum": 1},
                     "tags": {"type": "array", "items": {"type": ["string", "null"]}}
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn openapi_30_rewrites_byte_format_and_nullable_enums() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "blob": {"type": "string", "format": "byte"},
+                "opt_blob": {"type": "string", "format": "byte", "nullable": true},
+                "status": {"type": "string", "enum": ["open", "closed"], "nullable": true},
+                "untyped_status": {"enum": ["a", "b"], "nullable": true},
+                "took": {"type": "integer", "nullable": true, "x-nu": {"type": "duration", "unit": "ms"}}
+            }
+        });
+        from_openapi_30(&mut schema);
+        assert_eq!(
+            schema,
+            json!({
+                "type": "object",
+                "properties": {
+                    "blob": {"type": "string", "contentEncoding": "base64"},
+                    "opt_blob": {"type": ["string", "null"], "contentEncoding": "base64"},
+                    "status": {"type": ["string", "null"], "enum": ["open", "closed", null]},
+                    "untyped_status": {"enum": ["a", "b", null]},
+                    "took": {"type": ["integer", "null"], "x-nu": {"type": "duration", "unit": "ms"}}
                 }
             })
         );
