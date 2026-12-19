@@ -123,15 +123,40 @@ impl EffectSpec {
             writes: Vec::new(),
         }
     }
+
+    /// Derive a static effect from Usage's native `effect="read" | "write" | "destructive"`.
+    pub fn from_usage_effect(effect: usage::SpecCommandEffect) -> Self {
+        let kind = match effect {
+            usage::SpecCommandEffect::Read => EffectKind::Read,
+            usage::SpecCommandEffect::Write => EffectKind::Write,
+            usage::SpecCommandEffect::Destructive => EffectKind::Mutate,
+        };
+        Self {
+            kind,
+            authority: "workspace".to_string(),
+            reads: Vec::new(),
+            writes: Vec::new(),
+        }
+    }
 }
 
 /// Declared `nusage-effect` nodes keyed by command path (empty path = spec root).
 pub type CommandEffects = BTreeMap<CommandPath, EffectSpec>;
 
 /// Lift every `nusage-effect` node out of `doc` (root and nested `cmd` blocks) before `usage` reads it.
-pub(crate) fn lift(doc: &mut KdlDocument, file: &Path) -> Result<CommandEffects, Diagnostic> {
+pub(crate) fn lift(
+    doc: &mut KdlDocument,
+    file: &Path,
+    line_of: &impl Fn(usize) -> usize,
+) -> Result<CommandEffects, Diagnostic> {
     let mut found = CommandEffects::new();
-    lift_nodes(doc.nodes_mut(), &CommandPath::root(), file, &mut found)?;
+    lift_nodes(
+        doc.nodes_mut(),
+        &CommandPath::root(),
+        file,
+        line_of,
+        &mut found,
+    )?;
     Ok(found)
 }
 
@@ -145,7 +170,8 @@ pub fn parse_catalog_kdl(kdl: &str, file: &Path) -> Result<CommandEffects, Diagn
             .then(|| first_arg(node))
             .flatten()
     });
-    let raw = lift(&mut doc, file)?;
+    let line_of = |offset: usize| kdl[..offset.min(kdl.len())].matches('\n').count() + 1;
+    let raw = lift(&mut doc, file, &line_of)?;
     if let Some(bin_name) = bin {
         let mut prefixed = CommandEffects::new();
         for (path, spec) in raw {
@@ -164,6 +190,7 @@ fn lift_nodes(
     nodes: &mut Vec<KdlNode>,
     path: &CommandPath,
     file: &Path,
+    line_of: &impl Fn(usize) -> usize,
     found: &mut CommandEffects,
 ) -> Result<(), Diagnostic> {
     let mut lifted: Vec<KdlNode> = Vec::new();
@@ -185,7 +212,7 @@ fn lift_nodes(
                 if let Some(name) = first_arg(&node) {
                     let child_path = path.child(&name);
                     if let Some(children) = node.children_mut() {
-                        lift_nodes(children.nodes_mut(), &child_path, file, found)?;
+                        lift_nodes(children.nodes_mut(), &child_path, file, line_of, found)?;
                         if children.nodes().is_empty() {
                             node.clear_children();
                         }
@@ -203,25 +230,30 @@ fn lift_nodes(
     }
     *nodes = kept;
 
-    let at = |what: &str| {
+    let at = |node: &KdlNode, what: &str| {
         let command = if path.is_root() {
             String::new()
         } else {
             format!("`{path}`: ")
         };
-        Diagnostic::new(file, format!("{command}`{NODE}`: {what}"))
+        let diag = Diagnostic::new(file, format!("{command}`{NODE}`: {what}"));
+        let line = line_of(node.span().offset());
+        if line > 0 { diag.at_line(line) } else { diag }
     };
 
     let [node] = lifted.as_slice() else {
         return if lifted.is_empty() {
             Ok(())
         } else {
-            Err(at("declared more than once on the same command"))
+            Err(at(
+                &lifted[1],
+                "declared more than once on the same command",
+            ))
         };
     };
 
     if node.children().is_some() {
-        return Err(at("takes a kind and properties, not children"));
+        return Err(at(node, "takes a kind and properties, not children"));
     }
 
     let mut kind: Option<EffectKind> = None;
@@ -233,28 +265,34 @@ fn lift_nodes(
         match entry.name() {
             None => {
                 if kind.is_some() {
-                    return Err(at("takes a single effect kind positional argument"));
+                    return Err(at(node, "takes a single effect kind positional argument"));
                 }
                 let Some(raw) = entry.value().as_string() else {
-                    return Err(at(&format!(
-                        "kind must be a string, got `{}`",
-                        entry.value()
-                    )));
+                    return Err(at(
+                        node,
+                        &format!("kind must be a string, got `{}`", entry.value()),
+                    ));
                 };
                 let Some(parsed) = EffectKind::parse(raw) else {
-                    return Err(at(&format!(
-                        "unknown effect kind `{raw}` (expected pure, read, write, observe, mutate, delegate, or unknown)"
-                    )));
+                    return Err(at(
+                        node,
+                        &format!(
+                            "unknown effect kind `{raw}` (expected pure, read, write, observe, mutate, delegate, or unknown)"
+                        ),
+                    ));
                 };
                 kind = Some(parsed);
             }
             Some(prop) => {
                 let Some(val) = entry.value().as_string() else {
-                    return Err(at(&format!(
-                        "property `{}` must be a string, got `{}`",
-                        prop.value(),
-                        entry.value()
-                    )));
+                    return Err(at(
+                        node,
+                        &format!(
+                            "property `{}` must be a string, got `{}`",
+                            prop.value(),
+                            entry.value()
+                        ),
+                    ));
                 };
                 match prop.value() {
                     "authority" => authority = val.to_string(),
@@ -275,9 +313,12 @@ fn lift_nodes(
                             .collect();
                     }
                     other => {
-                        return Err(at(&format!(
-                            "unknown property `{other}` (expected authority, reads, or writes)"
-                        )));
+                        return Err(at(
+                            node,
+                            &format!(
+                                "unknown property `{other}` (expected authority, reads, or writes)"
+                            ),
+                        ));
                     }
                 }
             }
@@ -285,7 +326,7 @@ fn lift_nodes(
     }
 
     let Some(kind) = kind else {
-        return Err(at("missing effect kind"));
+        return Err(at(node, "missing effect kind"));
     };
 
     found.insert(
@@ -327,8 +368,11 @@ cmd "merge" {
     flag "-o --output <file>"
 }
 "#;
+        fn line_of(text: &str) -> impl Fn(usize) -> usize + '_ {
+            move |offset: usize| text[..offset.min(text.len())].matches('\n').count() + 1
+        }
         let mut doc: KdlDocument = src.parse().unwrap();
-        let found = lift(&mut doc, Path::new("jj.usage.kdl")).unwrap();
+        let found = lift(&mut doc, Path::new("jj.usage.kdl"), &line_of(src)).unwrap();
         let rest = doc.to_string();
         assert!(!rest.contains(NODE), "{rest}");
         assert_eq!(found[&CommandPath::root()].kind, EffectKind::Read);
@@ -353,6 +397,9 @@ cmd "merge" {
 
     #[test]
     fn rejects_invalid_effect_nodes() {
+        fn line_of(text: &str) -> impl Fn(usize) -> usize + '_ {
+            move |offset: usize| text[..offset.min(text.len())].matches('\n').count() + 1
+        }
         for (src, expected) in [
             (r#"nusage-effect "bogus""#, "unknown effect kind"),
             (r#"nusage-effect"#, "missing effect kind"),
@@ -363,8 +410,13 @@ cmd "merge" {
             ),
         ] {
             let mut doc: KdlDocument = src.parse().unwrap();
-            let err = lift(&mut doc, Path::new("spec.kdl")).unwrap_err();
+            let err = lift(&mut doc, Path::new("spec.kdl"), &line_of(src)).unwrap_err();
             assert!(err.to_string().contains(expected), "{src}: {err}");
+            assert_eq!(err.line, Some(1), "{src}: {err:?}");
         }
+        let multiline = "name \"x\"\n\nnusage-effect \"bogus\"\n";
+        let mut doc: KdlDocument = multiline.parse().unwrap();
+        let err = lift(&mut doc, Path::new("spec.kdl"), &line_of(multiline)).unwrap_err();
+        assert_eq!(err.line, Some(3), "{err:?}");
     }
 }

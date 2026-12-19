@@ -536,6 +536,8 @@ fn parse_rpc_cmd(
 pub enum McpTransport {
     Stdio,
     Http,
+    #[serde(rename = "webmcp")]
+    WebMcp,
 }
 
 /// Kind of MCP operation bound to a command.
@@ -591,9 +593,10 @@ fn parse_mcp(doc: &KdlDocument, text: &str, file: &Path) -> Result<Mcp, Diagnost
                 mcp.transport = match val.as_str() {
                     "stdio" => McpTransport::Stdio,
                     "http" | "streamable-http" => McpTransport::Http,
+                    "webmcp" | "cdp" => McpTransport::WebMcp,
                     other => {
                         return Err(at(format!(
-                            "unsupported MCP transport `{other}` (expected stdio or http)"
+                            "unsupported MCP transport `{other}` (expected stdio, http, or webmcp)"
                         )));
                     }
                 };
@@ -888,5 +891,26 @@ fn parse_param_binding(
             "`{path}`: `{} \"{wire}\"` requires `flag=` or `arg=`",
             child.name().value()
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_webmcp_transport() {
+        for transport in ["webmcp", "cdp"] {
+            let kdl = format!(
+                "transport \"{transport}\"\nendpoint \"ws://127.0.0.1:9222/devtools/browser\"\ncmd \"click\" kind=\"tool\" target=\"click\"\n"
+            );
+            let doc: KdlDocument = kdl.parse().unwrap();
+            let mcp = parse_mcp(&doc, &kdl, Path::new("browser.mcp.kdl")).unwrap();
+            assert_eq!(mcp.transport, McpTransport::WebMcp);
+            assert_eq!(
+                toml::Value::try_from(mcp.transport).unwrap(),
+                toml::Value::String("webmcp".into())
+            );
+        }
     }
 }

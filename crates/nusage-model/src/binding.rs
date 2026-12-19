@@ -101,9 +101,32 @@ impl Param {
     pub fn env_names(&self) -> Vec<&str> {
         match &self.usage {
             Some(ParamUsage::Arg(arg)) if !self.clause => arg.env_names().collect(),
-            Some(ParamUsage::Flag(flag)) if !self.clause => flag.env_names().collect(),
+            Some(ParamUsage::Flag(flag)) => flag.env_names().collect(),
             _ => Vec::new(),
         }
+    }
+
+    /// Whether a CLI flag spelling (`--json`, `-j`, or a bare long/short/hidden alias) names this flag parameter.
+    pub fn matches_flag_name(&self, selector: &str) -> bool {
+        let bare = selector.trim_start_matches('-');
+        let single = (bare.chars().count() == 1).then(|| bare.chars().next().unwrap());
+        if self.long.as_deref() == Some(bare) || single.is_some_and(|c| self.short == Some(c)) {
+            return true;
+        }
+        if let Some(ParamUsage::Flag(flag)) = &self.usage {
+            return flag
+                .long
+                .iter()
+                .chain(&flag.hidden_aliases)
+                .any(|long| long == bare)
+                || single.is_some_and(|c| {
+                    flag.short
+                        .iter()
+                        .chain(&flag.hidden_short_aliases)
+                        .any(|&short| short == c)
+                });
+        }
+        false
     }
 
     /// Bounds that survive flattening to a single list.
@@ -111,7 +134,28 @@ impl Param {
         if let Some(ParamUsage::Flag(flag)) = &self.usage
             && flag.var
         {
-            return (flag.var_min, flag.var_max);
+            return match flag.arg.as_ref().filter(|arg| arg.var) {
+                Some(arg) => {
+                    let min = match (flag.var_min, arg.var_min) {
+                        (Some(f), Some(a)) => Some(f.saturating_mul(a)),
+                        (Some(f), None) => Some(f),
+                        (None, Some(a)) => Some(a),
+                        (None, None) => None,
+                    };
+                    let max = match (flag.var_max, arg.var_max) {
+                        (Some(f), Some(a)) => Some(f.saturating_mul(a)),
+                        _ => None,
+                    };
+                    (min, max)
+                }
+                None => {
+                    let arg = flag.arg.as_ref();
+                    (
+                        flag.var_min.or_else(|| arg.and_then(|a| a.var_min)),
+                        flag.var_max.or_else(|| arg.and_then(|a| a.var_max)),
+                    )
+                }
+            };
         }
         self.argument()
             .filter(|arg| arg.var)

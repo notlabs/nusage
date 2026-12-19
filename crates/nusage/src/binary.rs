@@ -173,7 +173,7 @@ fn wrapper(tree: &CommandTree, command: &Command) -> Result<Def, SyntaxError> {
         .collect();
 
     let (prelude_stmts, run_expr, run_with_complete) = if let Some(input) = &command.input {
-        build_input_invocation(&tree.bin, &prefix_args, argv, input)?
+        build_input_invocation(&tree.bin, command, &prefix_args, argv, input)?
     } else {
         let mut args = prefix_args;
         args.push(Expr::Spread(Box::new(argv)));
@@ -298,6 +298,7 @@ fn wrapper(tree: &CommandTree, command: &Command) -> Result<Def, SyntaxError> {
 /// Build prelude statements and execution expressions (`run_expr`, `run_with_complete`) for a binary command declaring `nusage-input`: captures `$in`, enforces `replaces` mutual exclusion, appends `via` words when stdin is supplied, encodes/validates stdin, and pipes it to `^bin`.
 fn build_input_invocation(
     bin: &str,
+    command: &Command,
     prefix_args: &[Expr],
     argv_expr: Expr,
     input: &StructuredInput,
@@ -319,14 +320,34 @@ fn build_input_invocation(
 
     if let Some(rep) = &input.replaces {
         let rep_var = Ident::new(&rep.var)?;
-        let both_present = Expr::Group(Box::new(Expr::Infix {
-            lhs: Box::new(has_in.clone()),
-            op: Infix::And,
-            rhs: Box::new(Expr::Infix {
+        let replaced = command
+            .positionals
+            .iter()
+            .chain(&command.flags)
+            .find(|p| !p.clause && p.var == rep.var);
+        let rep_present = match replaced.map(|p| p.kind) {
+            Some(ParamKind::Rest) => Expr::Group(Box::new(Expr::Pipeline(vec![
+                Expr::Var(rep_var),
+                call("is-not-empty", vec![])?,
+            ]))),
+            Some(ParamKind::Switch) => match replaced.and_then(|p| p.negate.as_deref()) {
+                Some(negate) => Expr::Group(Box::new(Expr::Infix {
+                    lhs: Box::new(Expr::Var(rep_var)),
+                    op: Infix::Or,
+                    rhs: Box::new(Expr::Var(Ident::new(negate.replace('-', "_"))?)),
+                })),
+                None => Expr::Var(rep_var),
+            },
+            _ => Expr::Infix {
                 lhs: Box::new(Expr::Var(rep_var)),
                 op: Infix::Ne,
                 rhs: Box::new(nothing()),
-            }),
+            },
+        };
+        let both_present = Expr::Group(Box::new(Expr::Infix {
+            lhs: Box::new(has_in.clone()),
+            op: Infix::And,
+            rhs: Box::new(rep_present),
         }));
         let msg = serde_json::to_string(&format!(
             "cannot supply both pipeline input and `{}`",

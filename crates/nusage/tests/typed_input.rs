@@ -1313,3 +1313,87 @@ $payload | ./event.nu | to nuon
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn binary_replaces_handles_rest_and_switch_params_without_false_positives() {
+    let dir = temp_dir("replaces-rest-switch");
+    let bin_path = dir.join("echoer");
+    std::fs::write(&bin_path, "#!/bin/sh\ncat\n").unwrap();
+    std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let spec_path = dir.join("echoer.usage.kdl");
+    std::fs::write(
+        &spec_path,
+        r#"
+name "echoer"
+bin "echoer"
+cmd "files" {
+    arg "[files]..."
+    nusage-input "body" framing="text" replaces="arg:files"
+}
+cmd "inline" {
+    flag "--inline"
+    nusage-input "body" framing="text" replaces="flag:--inline"
+}
+"#,
+    )
+    .unwrap();
+    let mod_path = dir.join("echoer.nu");
+    let generated = nusage::generate(&spec_path, Some(&mod_path)).unwrap();
+    std::fs::write(&mod_path, &generated).unwrap();
+
+    // `Rest` parameter must use `is-not-empty`, not `!= null`.
+    assert!(generated.contains("is-not-empty"), "{generated}");
+    // `Switch` parameter must use `$inline`, not `$inline != null`.
+    assert!(!generated.contains("$inline != null"), "{generated}");
+    assert!(!generated.contains("$files != null"), "{generated}");
+
+    let extra = [dir.as_path()];
+    // Pipeline input with empty rest args succeeds.
+    let ok_rest = run_nu(
+        &format!(
+            "use {} *; \"hello\" | echoer files",
+            nusage_nu::word(&mod_path.to_string_lossy())
+        ),
+        &extra,
+    );
+    assert!(ok_rest.status.success(), "{ok_rest:?}");
+    // Pipeline input WITH rest args fails.
+    let bad_rest = run_nu(
+        &format!(
+            "use {} *; \"hello\" | echoer files a.txt",
+            nusage_nu::word(&mod_path.to_string_lossy())
+        ),
+        &extra,
+    );
+    assert!(!bad_rest.status.success(), "{bad_rest:?}");
+    assert!(
+        String::from_utf8_lossy(&bad_rest.stderr).contains("cannot supply both pipeline input"),
+        "{bad_rest:?}"
+    );
+
+    // Pipeline input without `--inline` switch succeeds.
+    let ok_switch = run_nu(
+        &format!(
+            "use {} *; \"hello\" | echoer inline",
+            nusage_nu::word(&mod_path.to_string_lossy())
+        ),
+        &extra,
+    );
+    assert!(ok_switch.status.success(), "{ok_switch:?}");
+    // Pipeline input WITH `--inline` switch fails.
+    let bad_switch = run_nu(
+        &format!(
+            "use {} *; \"hello\" | echoer inline --inline",
+            nusage_nu::word(&mod_path.to_string_lossy())
+        ),
+        &extra,
+    );
+    assert!(!bad_switch.status.success(), "{bad_switch:?}");
+    assert!(
+        String::from_utf8_lossy(&bad_switch.stderr).contains("cannot supply both pipeline input"),
+        "{bad_switch:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

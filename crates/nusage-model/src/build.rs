@@ -86,6 +86,7 @@ fn build(
         providers,
         completers,
         spec_context,
+        texts,
     };
     let mut commands = Vec::new();
     ctx.visit(&assembled.spec.cmd, CommandPath::root(), &[], &mut commands)?;
@@ -137,6 +138,7 @@ struct Context<'a> {
     providers: BTreeSet<&'a CommandPath>,
     completers: BTreeMap<(&'a CommandPath, ProviderKind, &'a str), &'a CommandPath>,
     spec_context: Option<&'a SpecContext>,
+    texts: &'a nusage_spec::Texts,
 }
 
 /// A command with its path and declaration; a chain of them runs from the root down.
@@ -359,11 +361,15 @@ impl Context<'_> {
                     }
                     // A local redeclaration can add aliases to a global while
                     // Usage keeps the inherited argument and its provider.
-                    let owner = chain
-                        .iter()
-                        .rev()
-                        .find(|level| declares(level, &flag))
-                        .unwrap_or(level);
+                    let owner = if clause {
+                        level
+                    } else {
+                        chain
+                            .iter()
+                            .rev()
+                            .find(|level| declares(level, &flag))
+                            .unwrap_or(level)
+                    };
                     if owner.path != &path && owner.cmd.subcommand_negates_reqs {
                         waive_requirements(Arc::make_mut(&mut flag));
                     }
@@ -371,9 +377,8 @@ impl Context<'_> {
                         usage.hidden_flags.push(Arc::unwrap_or_clone(flag));
                         continue;
                     }
-                    let mut param = self.flag_param(&flag, *owner)?;
+                    let mut param = self.flag_param(&flag, *owner, clause)?;
                     param.inherited = owner.path != &path;
-                    param.clause = clause;
                     flags.push(param);
                 }
             }
@@ -382,7 +387,7 @@ impl Context<'_> {
                 if flag.hide && !flag.builtin {
                     usage.hidden_flags.push(Arc::unwrap_or_clone(flag));
                 } else if !flag.builtin {
-                    flags.push(self.flag_param(&flag, here)?);
+                    flags.push(self.flag_param(&flag, here, false)?);
                 }
             }
             flags
@@ -625,7 +630,7 @@ impl Context<'_> {
         level: Level<'_>,
         clause: bool,
     ) -> Result<Param, Diagnostic> {
-        let node = arg_node(level.header, arg);
+        let node = arg_node(level.header, arg, clause);
         let found = self.completer_for(arg, level, ProviderKind::Arg, &arg.name)?;
         let (ty, task_types) = resolve_param_type(
             self.declared_type(level, node),
@@ -634,6 +639,7 @@ impl Context<'_> {
             level.header,
             node,
             self.spec_context,
+            self.texts,
         )?;
         let kind = if arg.var {
             ParamKind::Rest
@@ -642,11 +648,10 @@ impl Context<'_> {
         } else {
             ParamKind::Optional
         };
-        let script = matches!(self.assembled.source, Source::Scripts { .. });
         let default = match kind {
             // Usage only fills positional defaults outside clause instances.
-            _ if script && clause => None,
-            ParamKind::Rest if script && !arg.default.is_empty() => Some(list_default(
+            _ if clause => None,
+            ParamKind::Rest if !arg.default.is_empty() => Some(list_default(
                 &arg.default,
                 arg.delimiter,
                 &ty,
@@ -696,7 +701,7 @@ impl Context<'_> {
         for wire in &mapped.params {
             let among = match wire.location {
                 crate::Location::Path => positionals,
-                crate::Location::Query | crate::Location::Header => flags,
+                crate::Location::Query | crate::Location::Header | crate::Location::Cookie => flags,
             };
             let param = among
                 .iter()
@@ -909,11 +914,15 @@ impl Context<'_> {
     }
 
     /// A flag as declared at `level`, the command that declares it.
-    fn flag_param(&self, flag: &Arc<SpecFlag>, level: Level<'_>) -> Result<Param, Diagnostic> {
-        let node = flag_node(level.header, flag);
+    fn flag_param(
+        &self,
+        flag: &Arc<SpecFlag>,
+        level: Level<'_>,
+        clause: bool,
+    ) -> Result<Param, Diagnostic> {
+        let node = flag_node(level.header, flag, clause);
         let long = flag.long.first().cloned();
         let short = flag.short.first().copied();
-        let script = matches!(self.assembled.source, Source::Scripts { .. });
         // Usage parses a valueless flag's fallback as a boolean, including for counts.
         let switch = flag
             .default
@@ -921,9 +930,7 @@ impl Context<'_> {
             .map(|s| Param::TRUE_FALLBACKS.contains(&s.as_str()));
         let (kind, ty, task_types, default, completer) = match (&flag.arg, flag.count, flag.var) {
             (None, true, _) => {
-                let count = if !script {
-                    0
-                } else if flag.var {
+                let count = if flag.var {
                     flag.default.len() as i64
                 } else {
                     i64::from(switch.unwrap_or_default())
@@ -938,14 +945,7 @@ impl Context<'_> {
             }
             (None, false, _) => {
                 let ty = NuType("bool".into());
-                let default = if script {
-                    switch.map(|on| Value::bool(on, Span::unknown()))
-                } else {
-                    flag.default
-                        .first()
-                        .map(|text| typed_default(text, &ty, level.header, node))
-                        .transpose()?
-                };
+                let default = switch.map(|on| Value::bool(on, Span::unknown()));
                 (ParamKind::Switch, ty, Vec::new(), default, None)
             }
             (Some(arg), _, repeated) => {
@@ -957,9 +957,10 @@ impl Context<'_> {
                     level.header,
                     node,
                     self.spec_context,
+                    self.texts,
                 )?;
                 let completer = found.map(|(completer, _)| completer);
-                let defaults = if script && flag.default.is_empty() {
+                let defaults = if flag.default.is_empty() {
                     &arg.default
                 } else {
                     &flag.default
@@ -974,7 +975,7 @@ impl Context<'_> {
                     };
                     let default = list_default(
                         defaults,
-                        if script { arg.delimiter } else { None },
+                        arg.delimiter,
                         &ty,
                         !task_types.is_empty(),
                         level.header,
@@ -1020,7 +1021,7 @@ impl Context<'_> {
                 .map(|negate| negate.trim_start_matches('-').to_string()),
             doc: flag.help.clone(),
             inherited: false,
-            clause: false,
+            clause,
         })
     }
 
@@ -1218,12 +1219,13 @@ fn resolve_param_type(
     header: &Header,
     node: Option<&HeaderNode>,
     spec_context: Option<&SpecContext>,
+    texts: &nusage_spec::Texts,
 ) -> Result<(NuType, Vec<TaskType>), Diagnostic> {
     let Some(raw) = raw_ty.map(str::trim) else {
         return Ok((NuType(conventional_type(arg, found)), Vec::new()));
     };
     if nusage_spec::is_task_type_name(raw) {
-        let (tt, nu_ty) = resolve_task_type(raw, header, node, spec_context)?;
+        let (tt, nu_ty) = resolve_task_type(raw, header, node, spec_context, texts)?;
         return Ok((NuType(nu_ty), vec![tt]));
     }
     if let Some(inner) = raw.strip_prefix("oneof<").and_then(|s| s.strip_suffix('>')) {
@@ -1233,7 +1235,7 @@ fn resolve_param_type(
             let mut nu_members = Vec::new();
             for m in members {
                 if nusage_spec::is_task_type_name(m) {
-                    let (tt, nu_ty) = resolve_task_type(m, header, node, spec_context)?;
+                    let (tt, nu_ty) = resolve_task_type(m, header, node, spec_context, texts)?;
                     task_types.push(tt);
                     if !nu_members.contains(&nu_ty) {
                         nu_members.push(nu_ty);
@@ -1261,6 +1263,7 @@ fn resolve_task_type(
     header: &Header,
     node: Option<&HeaderNode>,
     spec_context: Option<&SpecContext>,
+    texts: &nusage_spec::Texts,
 ) -> Result<(TaskType, String), Diagnostic> {
     let at = |msg: String| {
         let d = Diagnostic::new(&header.path, msg);
@@ -1279,7 +1282,7 @@ fn resolve_task_type(
             "task type `{task_name}` was not found in the supplied Mise task context"
         ))
     })?;
-    let provider = TaskType::from_module(task_name, supplied).map_err(at)?;
+    let provider = TaskType::from_module_in(task_name, supplied, texts).map_err(at)?;
     let ty = provider.output.clone();
     Ok((provider, ty))
 }
@@ -1291,13 +1294,25 @@ impl TaskType {
         task: &str,
         supplied: &nusage_spec::SuppliedTaskType,
     ) -> Result<Self, String> {
+        Self::from_module_in(task, supplied, &nusage_spec::Texts::new())
+    }
+
+    /// [`Self::from_module`], honoring editor `texts` (and sidecars/includes via [`nusage_spec::own_output_type_in`]).
+    pub fn from_module_in(
+        task: &str,
+        supplied: &nusage_spec::SuppliedTaskType,
+        texts: &nusage_spec::Texts,
+    ) -> Result<Self, String> {
         let module = std::path::absolute(&supplied.module).map_err(|why| why.to_string())?;
-        let source = std::fs::read_to_string(&module).map_err(|why| {
-            format!(
-                "task type {task} module {} cannot be read: {why}",
-                module.display()
-            )
-        })?;
+        let source = match texts.get(&module).or_else(|| texts.get(&supplied.module)) {
+            Some(text) => text.clone(),
+            None => std::fs::read_to_string(&module).map_err(|why| {
+                format!(
+                    "task type {task} module {} cannot be read: {why}",
+                    module.display()
+                )
+            })?,
+        };
         let exports = nusage_nu::task_exports(&module, &source)
             .map_err(|why| format!("task type {task} module {}: {why}", module.display()))?;
         if supplied.kind_arg.is_some() && !exports.shared {
@@ -1313,7 +1328,7 @@ impl TaskType {
         // legacy parse converters, but never override a contradictory signature.
         let declared = supplied.return_type.clone().or_else(|| {
             (exports.lookup == "parse")
-                .then(|| nusage_spec::own_output_type(&module))
+                .then(|| nusage_spec::own_output_type_in(&module, texts))
                 .flatten()
         });
         if let Some(ty) = declared {
@@ -1369,14 +1384,20 @@ fn list_default(
     Ok(Value::list(items, Span::unknown()))
 }
 
-fn arg_node<'a>(header: &'a Header, arg: &SpecArg) -> Option<&'a HeaderNode> {
-    header.all_nodes().find(|node| {
+fn arg_node<'a>(header: &'a Header, arg: &SpecArg, clause: bool) -> Option<&'a HeaderNode> {
+    let mut nodes: Box<dyn Iterator<Item = &'a HeaderNode> + 'a> = if clause {
+        Box::new(header.clause_nodes())
+    } else {
+        Box::new(header.command_nodes())
+    };
+    nodes.find(|node| {
         node.name == "arg"
-            && node
-                .first
-                .as_deref()
-                .map(|first| placeholder_name(first) == arg.name)
-                .unwrap_or(false)
+            && node.first.as_deref().is_some_and(|first| {
+                first
+                    .parse::<SpecArg>()
+                    .map(|parsed| parsed.name == arg.name)
+                    .unwrap_or_else(|_| placeholder_name(first) == arg.name)
+            })
     })
 }
 
@@ -1391,14 +1412,25 @@ fn placeholder_name(first: &str) -> String {
         .to_string()
 }
 
-fn flag_node<'a>(header: &'a Header, flag: &SpecFlag) -> Option<&'a HeaderNode> {
-    header.all_nodes().find(|node| {
+fn flag_node<'a>(header: &'a Header, flag: &SpecFlag, clause: bool) -> Option<&'a HeaderNode> {
+    let mut nodes: Box<dyn Iterator<Item = &'a HeaderNode> + 'a> = if clause {
+        Box::new(header.clause_nodes())
+    } else {
+        Box::new(header.command_nodes())
+    };
+    nodes.find(|node| {
         node.name == "flag"
             && node.first.as_deref().is_some_and(|first| {
-                first.split_whitespace().any(|word| {
-                    flag.long.iter().any(|long| word == format!("--{long}"))
-                        || flag.short.iter().any(|short| word == format!("-{short}"))
-                })
+                if let Ok(parsed) = first.parse::<SpecFlag>() {
+                    parsed.name == flag.name
+                        || parsed.long.iter().any(|l| flag.long.contains(l))
+                        || parsed.short.iter().any(|s| flag.short.contains(s))
+                } else {
+                    first.split_whitespace().any(|word| {
+                        flag.long.iter().any(|long| word == format!("--{long}"))
+                            || flag.short.iter().any(|short| word == format!("-{short}"))
+                    })
+                }
             })
     })
 }
@@ -1420,7 +1452,7 @@ fn output_node<'a>(chain: &[Level<'a>], name: &str) -> Option<&'a HeaderNode> {
         .or_else(|| chain.first())?;
     declaring
         .header
-        .all_nodes()
+        .command_nodes()
         .find(|node| node.name == "output" && node.first.as_deref() == Some(name))
 }
 
@@ -1488,11 +1520,9 @@ fn effective_framing(output: &SpecOutput, decoder: Option<&Decoder>) -> Framing 
     }
 }
 
-/// Whether a selector word, `--json` or `-j`, names the flag.
+/// Whether a selector word, `--json`, `-j`, or any alias on the flag, names the flag.
 fn flag_named(flag: &Param, selector: &str) -> bool {
-    let name = selector.trim_start_matches('-');
-    flag.long.as_deref() == Some(name)
-        || (name.chars().count() == 1 && flag.short == name.chars().next())
+    flag.matches_flag_name(selector)
 }
 
 /// The output contract of a script: either derived from its default `output` schema/annotation, or carrying a secondary selectable schema-backed output (e.g. `select="--json"`) without altering the script's default return type or stripping its selector flags.
@@ -1877,7 +1907,12 @@ impl Command {
             (None, Some(ty)) => {
                 let conversions = match &decoder {
                     None => Vec::new(),
-                    Some(Decoder::From { format, .. }) if format == "nuon" => Vec::new(),
+                    Some(Decoder::From { format, .. }) if format == "nuon" => {
+                        parse_type(&ty).map_err(|err| {
+                            format!("`{}` is not a Nushell type: {err}", ty.as_str())
+                        })?;
+                        Vec::new()
+                    }
                     Some(_) if self.execution.script().is_some() => {
                         conversions_for(&ty).unwrap_or_default()
                     }
@@ -1930,8 +1965,13 @@ impl Command {
                 || flag
                     .long
                     .iter()
-                    .any(|l| p.long.as_deref() == Some(l.as_str()))
-                || flag.short.iter().any(|s| p.short == Some(*s))
+                    .chain(&flag.hidden_aliases)
+                    .any(|l| p.matches_flag_name(l))
+                || flag
+                    .short
+                    .iter()
+                    .chain(&flag.hidden_short_aliases)
+                    .any(|s| p.matches_flag_name(&s.to_string()))
         });
         let flag_key = param
             .map(|p| p.key.clone())
@@ -1988,11 +2028,7 @@ impl Command {
     /// Resolve a CLI flag selector word (such as `--json` or `-f`) to its `$usage.flags` key and bound default value.
     pub fn selector_flag_info(&self, selector: &str) -> Option<(String, Value)> {
         let span = Span::unknown();
-        let name = selector.trim_start_matches('-');
-        let param = self.flags.iter().find(|f| {
-            f.long.as_deref() == Some(name)
-                || (name.chars().count() == 1 && f.short == name.chars().next())
-        })?;
+        let param = self.flags.iter().find(|f| f.matches_flag_name(selector))?;
         let default_val = match &param.default {
             Some(v) => v.clone(),
             None => match param.kind {
@@ -2233,7 +2269,11 @@ fn structured_output(
         }
         (None, Some(ty)) => {
             let conversions = match &decoder {
-                Decoder::From { format, .. } if format == "nuon" => Vec::new(),
+                Decoder::From { format, .. } if format == "nuon" => {
+                    parse_type(&ty)
+                        .map_err(|err| format!("`{}` is not a Nushell type: {err}", ty.as_str()))?;
+                    Vec::new()
+                }
                 _ => conversions_for(&ty)?,
             };
             (Some(ty), Vec::new(), conversions)
@@ -2278,11 +2318,19 @@ fn lower_input(
         }
     };
 
+    let mt_jsonl = spec
+        .media_type
+        .as_deref()
+        .is_some_and(crate::is_jsonl_media_type);
     let framing = match spec.framing.as_deref() {
         Some("json") => Framing::Json,
         Some("jsonl") => Framing::Jsonl,
         Some("text") => Framing::Text,
+        None if mt_jsonl => Framing::Jsonl,
         None if spec.schema.is_some() => Framing::Json,
+        None if spec.media_type.as_deref().and_then(crate::reader_for) == Some("json") => {
+            Framing::Json
+        }
         None => Framing::Text,
         Some(other) => return Err(at(format!("unknown framing `{other}`"))),
     };
@@ -2354,11 +2402,10 @@ fn lower_input(
             } else if let Some(name) = raw.strip_prefix("flag:") {
                 let clean = name.trim_start_matches('-');
                 flags.iter().find(|f| {
-                    f.long.as_deref() == Some(clean)
+                    f.matches_flag_name(name)
                         || f.usage_name == clean
                         || f.key == clean
                         || f.var == clean
-                        || (clean.chars().count() == 1 && f.short == clean.chars().next())
                 })
             } else {
                 None
@@ -2487,11 +2534,19 @@ fn lower_errors(
             continue;
         }
 
+        let mt_jsonl = spec
+            .media_type
+            .as_deref()
+            .is_some_and(crate::is_jsonl_media_type);
         let framing = match spec.framing.as_deref() {
             Some("json") => Framing::Json,
             Some("jsonl") => Framing::Jsonl,
             Some("text") => Framing::Text,
+            None if mt_jsonl => Framing::Jsonl,
             None if spec.schema.is_some() => Framing::Json,
+            None if spec.media_type.as_deref().and_then(crate::reader_for) == Some("json") => {
+                Framing::Json
+            }
             None => Framing::Text,
             Some(other) => {
                 return Err(at(spec, format!("unknown framing `{other}`")));
@@ -2501,7 +2556,7 @@ fn lower_errors(
         let decoder = if let Some(pipeline) = &spec.decode {
             Some(Decoder::Pipeline(pipeline.clone()))
         } else {
-            let objects = framing == Framing::Jsonl;
+            let objects = framing == Framing::Jsonl || mt_jsonl;
             match spec.media_type.as_deref().and_then(crate::reader_for) {
                 Some(reader) => Some(Decoder::From {
                     format: reader.to_string(),
@@ -2559,7 +2614,15 @@ fn lower_errors(
             let (ty, conversions) = match &spec.ty {
                 Some(raw_ty) => {
                     let nu_ty = NuType(raw_ty.clone());
-                    let conv = conversions_for(&nu_ty).map_err(|why| at(spec, why))?;
+                    let conv = match &dec {
+                        Decoder::From { format, .. } if format == "nuon" => {
+                            parse_type(&nu_ty).map_err(|err| {
+                                at(spec, format!("`{raw_ty}` is not a Nushell type: {err}"))
+                            })?;
+                            Vec::new()
+                        }
+                        _ => conversions_for(&nu_ty).map_err(|why| at(spec, why))?,
+                    };
                     (nu_ty, conv)
                 }
                 None => (NuType("any".into()), Vec::new()),
@@ -2612,7 +2675,7 @@ fn conversions_for(ty: &NuType) -> Result<Vec<Conversion>, String> {
     let parsed =
         parse_type(ty).map_err(|err| format!("`{}` is not a Nushell type: {err}", ty.as_str()))?;
     let mut out = Vec::new();
-    collect_conversions(&parsed, Vec::new(), Vec::new(), &mut out, ty)?;
+    collect_conversions(&parsed, Vec::new(), Vec::new(), Vec::new(), &mut out, ty)?;
     Ok(out)
 }
 
@@ -2627,10 +2690,11 @@ pub fn nu_conversion(ty: &Type) -> Option<&'static str> {
     }
 }
 
-/// `tables` is where the path so far crosses a table below the top, by prefix length.
+/// `nullable` and `tables` record prefix lengths along `path` where a nullable union or nested table is crossed.
 fn collect_conversions(
     ty: &Type,
     path: Vec<String>,
+    nullable: Vec<usize>,
     tables: Vec<usize>,
     out: &mut Vec<Conversion>,
     declared: &NuType,
@@ -2640,7 +2704,7 @@ fn collect_conversions(
             path,
             ty: into.to_string(),
             unit: None,
-            nullable: Vec::new(),
+            nullable,
             tables,
             steps: Vec::new(),
         });
@@ -2655,7 +2719,31 @@ fn collect_conversions(
             for (column, column_ty) in columns.iter() {
                 let mut path = path.clone();
                 path.push(column.clone());
-                collect_conversions(column_ty, path, tables.clone(), out, declared)?;
+                collect_conversions(
+                    column_ty,
+                    path,
+                    nullable.clone(),
+                    tables.clone(),
+                    out,
+                    declared,
+                )?;
+            }
+        }
+        Type::OneOf(members) => {
+            let has_nothing = members.iter().any(|m| *m == Type::Nothing);
+            let non_null: Vec<&Type> = members.iter().filter(|m| **m != Type::Nothing).collect();
+            if non_null.len() == 1 {
+                let mut nullable = nullable;
+                if has_nothing && !nullable.contains(&path.len()) {
+                    nullable.push(path.len());
+                }
+                collect_conversions(non_null[0], path, nullable, tables, out, declared)?;
+            } else if non_null.iter().any(|m| needs_conversion(m)) {
+                return Err(format!(
+                    "`{}` declares a union `{ty}` containing a type that cannot be converted \
+                     unambiguously after JSON decoding",
+                    declared.as_str()
+                ));
             }
         }
         Type::List(inner) if needs_conversion(inner) => {
@@ -2676,6 +2764,7 @@ fn needs_conversion(ty: &Type) -> bool {
         Type::Record(columns) | Type::Table(columns) => {
             columns.iter().any(|(_, ty)| needs_conversion(ty))
         }
+        Type::OneOf(members) => members.iter().any(needs_conversion),
         Type::List(inner) => needs_conversion(inner),
         _ => false,
     }
@@ -2735,26 +2824,43 @@ pub fn value_from_text(text: &str, ty: &NuType) -> Result<Value, String> {
     Ok(value)
 }
 
-/// The type with the optional columns of its record, or of its table's rows, left out: what a schema requires of an input.
+/// The type with the optional columns of its record, or of its table's rows (recursively across nested records, tables, lists, and unions), left out: what a schema requires of an input.
 /// Nushell holds a record to every field its type names and lets it carry more, so a caller passes the optional properties it has and none it does not; the fields a schema does not require are `oneof<T, nothing>` in the shape.
 fn required_columns(ty: &NuType) -> Result<NuType, String> {
+    fn is_optional(column: &Type) -> bool {
+        matches!(
+            column,
+            Type::OneOf(members) if members.iter().any(|member| *member == Type::Nothing)
+        )
+    }
+
+    fn narrow(ty: &Type) -> Type {
+        match ty {
+            Type::Record(columns) => Type::Record(
+                columns
+                    .iter()
+                    .filter(|(_, column)| !is_optional(column))
+                    .map(|(name, column)| (name.clone(), narrow(column)))
+                    .collect(),
+            ),
+            Type::Table(columns) => Type::Table(
+                columns
+                    .iter()
+                    .filter(|(_, column)| !is_optional(column))
+                    .map(|(name, column)| (name.clone(), narrow(column)))
+                    .collect(),
+            ),
+            Type::List(inner) => Type::List(Box::new(narrow(inner))),
+            Type::OneOf(members) => Type::OneOf(members.iter().map(narrow).collect()),
+            other => other.clone(),
+        }
+    }
+
     let parsed = parse_type(ty)?;
-    let optional = |column: &Type| match column {
-        Type::OneOf(members) => members.iter().any(|member| *member == Type::Nothing),
-        _ => false,
-    };
-    let kept = |columns: &nu_protocol::CollectionColumns<Type>| {
-        columns
-            .iter()
-            .filter(|(_, column)| !optional(column))
-            .cloned()
-            .collect::<nu_protocol::CollectionColumns<Type>>()
-    };
-    let narrowed = match &parsed {
-        Type::Record(columns) => Type::Record(kept(columns)),
-        Type::Table(columns) => Type::Table(kept(columns)),
-        _ => return Ok(ty.clone()),
-    };
+    let narrowed = narrow(&parsed);
+    if narrowed == parsed {
+        return Ok(ty.clone());
+    }
     Ok(NuType(narrowed.to_string()))
 }
 
@@ -3479,5 +3585,207 @@ cmd "get" {
         assert_eq!(plain_tree.commands[0].flags[0].ty.as_str(), "path");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flag_node_uses_spec_flag_and_isolates_clause_scope() {
+        let spec = concat!(
+            "name \"demo\"\n",
+            "bin \"demo\"\n",
+            "flag (int)\"--limit=<n>\"\n",
+            "flag (int)\"--opt[=<n>]\"\n",
+            "flag (int)\"--tags...=<t>\"\n",
+            "clause \"step\" separator=\":::\" {\n",
+            "    arg (int)\"<target>\"\n",
+            "    flag (float)\"--scale <n>\" env=\"STEP_SCALE\"\n",
+            "}\n",
+        );
+        let tree = model(&nusage_spec::assemble_text("demo", spec).unwrap()).unwrap();
+        let cmd = &tree.commands[0];
+        let cmd_limit = cmd
+            .flags
+            .iter()
+            .find(|f| !f.clause && f.usage_name == "limit")
+            .unwrap();
+        assert_eq!(cmd_limit.ty.as_str(), "int");
+        assert!(cmd_limit.require_equals);
+
+        let cmd_opt = cmd
+            .flags
+            .iter()
+            .find(|f| !f.clause && f.usage_name == "opt")
+            .unwrap();
+        assert_eq!(cmd_opt.ty.as_str(), "int");
+
+        let cmd_tags = cmd
+            .flags
+            .iter()
+            .find(|f| !f.clause && f.usage_name == "tags")
+            .unwrap();
+        assert_eq!(cmd_tags.ty.as_str(), "int");
+
+        let clause_scale = cmd
+            .flags
+            .iter()
+            .find(|f| f.clause && f.usage_name == "scale")
+            .unwrap();
+        assert_eq!(clause_scale.ty.as_str(), "float");
+        assert_eq!(clause_scale.env_names(), vec!["STEP_SCALE"]);
+
+        // Scope isolation: clause_nodes() and command_nodes() never conflate identically named nodes.
+        let mut hdr = header();
+        hdr.nodes.push(HeaderNode {
+            members: vec![HeaderNode {
+                members: Vec::new(),
+                name: "flag".into(),
+                text: "flag (float)\"--limit <n>\"".into(),
+                first: Some("--limit <n>".into()),
+                ty: Some("float".into()),
+                nested_arg_ty: None,
+                decode: None,
+                line: 2,
+            }],
+            name: "clause".into(),
+            text: "clause \"step\"".into(),
+            first: Some("step".into()),
+            ty: None,
+            nested_arg_ty: None,
+            decode: None,
+            line: 1,
+        });
+        hdr.nodes.push(HeaderNode {
+            members: Vec::new(),
+            name: "flag".into(),
+            text: "flag (int)\"--limit=<n>\"".into(),
+            first: Some("--limit=<n>".into()),
+            ty: Some("int".into()),
+            nested_arg_ty: None,
+            decode: None,
+            line: 4,
+        });
+        let parsed_flag: SpecFlag = "--limit=<n>".parse().unwrap();
+        assert_eq!(
+            flag_node(&hdr, &parsed_flag, false).and_then(|n| n.value_type()),
+            Some("int")
+        );
+        assert_eq!(
+            flag_node(&hdr, &parsed_flag, true).and_then(|n| n.value_type()),
+            Some("float")
+        );
+    }
+
+    #[test]
+    fn required_columns_narrows_nested_records_tables_lists_and_unions() {
+        let input = NuType(
+            "record<id: int, opt: oneof<string, nothing>, meta: record<req: string, skip: oneof<int, nothing>>, items: list<record<k: string, v: oneof<bool, nothing>>>, rows: table<a: int, b: oneof<string, nothing>>, choice: oneof<record<x: int, y: oneof<int, nothing>>, string>>".into(),
+        );
+        let narrowed = required_columns(&input).unwrap();
+        assert_eq!(
+            narrowed.as_str(),
+            "record<id: int, meta: record<req: string>, items: list<record<k: string>>, rows: table<a: int>, choice: oneof<record<x: int>, string>>"
+        );
+    }
+
+    #[test]
+    fn conversions_handle_nullable_oneof_and_skip_binary_nuon() {
+        let direct = conversions_for(&NuType("oneof<datetime, nothing>".into())).unwrap();
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].ty, "datetime");
+        assert_eq!(direct[0].nullable, vec![0]);
+
+        let nested = conversions_for(&NuType(
+            "record<meta: oneof<record<at: oneof<datetime, nothing>>, nothing>>".into(),
+        ))
+        .unwrap();
+        assert_eq!(nested.len(), 1);
+        assert_eq!(nested[0].path, vec!["meta", "at"]);
+        assert_eq!(nested[0].nullable, vec![1, 2]);
+
+        assert!(conversions_for(&NuType("oneof<datetime, int>".into())).is_err());
+        assert!(conversions_for(&NuType("list<oneof<datetime, nothing>>".into())).is_err());
+        assert!(
+            conversions_for(&NuType("oneof<string, int>".into()))
+                .unwrap()
+                .is_empty()
+        );
+
+        // Binary nuon outputs and nuon errors skip JSON conversions cleanly.
+        let spec = concat!(
+            "name \"demo\"\n",
+            "bin \"demo\"\n",
+            "output (\"list<datetime>\")\"nuon\" default=#true\n",
+            "nusage-error \"Failed\" code=2 media_type=\"application/x-nuon\" {\n",
+            "}\n",
+        );
+        let tree = model(&nusage_spec::assemble_text("demo", spec).unwrap()).unwrap();
+        let cmd = &tree.commands[0];
+        assert!(cmd.structured.as_ref().unwrap().conversions.is_empty());
+        let contract = cmd.default_output_contract().unwrap().unwrap();
+        assert!(contract.conversions.is_empty());
+    }
+
+    #[test]
+    fn binary_defaults_aliases_list_bounds_and_jsonl_media_type() {
+        let spec = concat!(
+            "name \"demo\"\n",
+            "bin \"demo\"\n",
+            "arg (int)\"[ids]...\" default=\"1,2\" delimiter=\",\"\n",
+            "flag \"--size\" { arg (int)\"<n>\" default=\"3\" }\n",
+            "flag \"--tags\" var=#true delimiter=\",\" { arg \"<tag>\" default=\"a,b\" }\n",
+            "flag \"--enabled\" default=\"TRUE\"\n",
+            "flag \"--verbose\" count=#true default=#true\n",
+            "flag \"--pair <k> <v>\" var=#true\n",
+            "flag \"-j -J --json --machine\"\n",
+            "output \"json\" framing=\"json\" select=\"--machine\"\n",
+            "nusage-input \"events\" media_type=\"application/x-ndjson\"\n",
+            "nusage-error \"StreamErr\" code=3 media_type=\"application/jsonl\"\n",
+        );
+        let tree = model(&nusage_spec::assemble_text("demo", spec).unwrap()).unwrap();
+        let cmd = &tree.commands[0];
+        assert_eq!(
+            cmd.positionals[0].default,
+            Some(Value::test_list(vec![
+                Value::test_int(1),
+                Value::test_int(2)
+            ]))
+        );
+        let flag = |name: &str| cmd.flags.iter().find(|f| f.usage_name == name).unwrap();
+        assert_eq!(flag("size").default, Some(Value::test_int(3)));
+        assert_eq!(
+            flag("tags").default,
+            Some(Value::test_list(vec![
+                Value::test_string("a"),
+                Value::test_string("b"),
+            ]))
+        );
+        assert_eq!(flag("enabled").default, Some(Value::test_bool(true)));
+        assert_eq!(flag("verbose").default, Some(Value::test_int(1)));
+        assert_eq!(flag("pair").list_bounds(), (Some(2), None));
+        // Secondary alias `--machine` is recognized as an output selector and stripped from binary wrapper flags.
+        assert!(
+            !cmd.flags.iter().any(|f| f.usage_name == "json"),
+            "secondary alias selector should be stripped: {:?}",
+            cmd.flags.iter().map(|f| &f.usage_name).collect::<Vec<_>>()
+        );
+        // JSONL media type inferred in both lower_input and lower_errors when framing is omitted.
+        let input = cmd.input.as_ref().unwrap();
+        assert_eq!(input.framing, Framing::Jsonl);
+        assert_eq!(
+            input.encoder,
+            Encoder::To {
+                format: "json".into(),
+                lines: true
+            }
+        );
+        let err = &cmd.errors[0];
+        let err_struct = err.structured.as_ref().unwrap();
+        assert_eq!(err_struct.framing, Framing::Jsonl);
+        assert_eq!(
+            err_struct.decoder,
+            Decoder::From {
+                format: "json".into(),
+                objects: true
+            }
+        );
     }
 }

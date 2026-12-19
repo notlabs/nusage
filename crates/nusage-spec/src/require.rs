@@ -91,9 +91,19 @@ pub fn effective_requirements(
 }
 
 /// Lift every `nusage-require` node out of `doc` (root and nested `cmd` blocks) before `usage` reads it.
-pub(crate) fn lift(doc: &mut KdlDocument, file: &Path) -> Result<CommandRequirements, Diagnostic> {
+pub(crate) fn lift(
+    doc: &mut KdlDocument,
+    file: &Path,
+    line_of: &impl Fn(usize) -> usize,
+) -> Result<CommandRequirements, Diagnostic> {
     let mut found = CommandRequirements::new();
-    lift_nodes(doc.nodes_mut(), &CommandPath::root(), file, &mut found)?;
+    lift_nodes(
+        doc.nodes_mut(),
+        &CommandPath::root(),
+        file,
+        line_of,
+        &mut found,
+    )?;
     Ok(found)
 }
 
@@ -107,7 +117,8 @@ pub fn parse_catalog_kdl(kdl: &str, file: &Path) -> Result<CommandRequirements, 
             .then(|| first_arg(node))
             .flatten()
     });
-    let raw = lift(&mut doc, file)?;
+    let line_of = |offset: usize| kdl[..offset.min(kdl.len())].matches('\n').count() + 1;
+    let raw = lift(&mut doc, file, &line_of)?;
     if let Some(bin_name) = bin {
         let mut prefixed = CommandRequirements::new();
         for (path, specs) in raw {
@@ -131,15 +142,27 @@ pub fn parse_script_header_requirements(
     if lines.is_empty() {
         return Ok(Vec::new());
     }
+    let mut offsets = Vec::with_capacity(lines.len());
     let mut kdl = String::new();
-    for (_, text) in &lines {
+    for (line, text) in &lines {
+        offsets.push((kdl.len(), *line));
         kdl.push_str(text);
         kdl.push('\n');
     }
+    let first_line = lines.first().map(|(l, _)| *l).unwrap_or(1);
     let mut doc: KdlDocument = kdl.parse().map_err(|err| {
         Diagnostic::new(file, format!("`#NUSAGE` header is not valid KDL: {err}"))
+            .at_line(first_line)
     })?;
-    let found = lift(&mut doc, file)?;
+    let line_of = |offset: usize| {
+        offsets
+            .iter()
+            .take_while(|(start, _)| *start <= offset)
+            .last()
+            .map(|(_, line)| *line)
+            .unwrap_or(first_line)
+    };
+    let found = lift(&mut doc, file, &line_of)?;
     Ok(effective_requirements(&found, &CommandPath::root()))
 }
 
@@ -147,6 +170,7 @@ fn lift_nodes(
     nodes: &mut Vec<KdlNode>,
     path: &CommandPath,
     file: &Path,
+    line_of: &impl Fn(usize) -> usize,
     found: &mut CommandRequirements,
 ) -> Result<(), Diagnostic> {
     let mut lifted: Vec<KdlNode> = Vec::new();
@@ -168,7 +192,7 @@ fn lift_nodes(
                 if let Some(name) = first_arg(&node) {
                     let child_path = path.child(&name);
                     if let Some(children) = node.children_mut() {
-                        lift_nodes(children.nodes_mut(), &child_path, file, found)?;
+                        lift_nodes(children.nodes_mut(), &child_path, file, line_of, found)?;
                         if children.nodes().is_empty() {
                             node.clear_children();
                         }
@@ -193,11 +217,13 @@ fn lift_nodes(
     let mut specs = Vec::with_capacity(lifted.len());
     let mut seen = BTreeSet::new();
     for node in &lifted {
-        let spec = parse_require_node(node, path, file)?;
+        let line = line_of(node.span().offset());
+        let spec = parse_require_node(node, path, file, line)?;
         if !seen.insert(spec.capability.clone()) {
             return Err(at(
                 path,
                 file,
+                line,
                 &format!(
                     "capability `{}` declared more than once on the same command",
                     spec.capability
@@ -214,11 +240,13 @@ fn parse_require_node(
     node: &KdlNode,
     path: &CommandPath,
     file: &Path,
+    line: usize,
 ) -> Result<RequirementSpec, Diagnostic> {
     if node.children().is_some() {
         return Err(at(
             path,
             file,
+            line,
             "takes a capability string and properties, not children",
         ));
     }
@@ -234,6 +262,7 @@ fn parse_require_node(
                     return Err(at(
                         path,
                         file,
+                        line,
                         "takes a single capability positional argument",
                     ));
                 }
@@ -241,6 +270,7 @@ fn parse_require_node(
                     return Err(at(
                         path,
                         file,
+                        line,
                         &format!("capability must be a string, got `{}`", entry.value()),
                     ));
                 };
@@ -248,6 +278,7 @@ fn parse_require_node(
                     return Err(at(
                         path,
                         file,
+                        line,
                         &format!(
                             "capability `{raw}` must be a non-empty identifier without whitespace"
                         ),
@@ -261,11 +292,12 @@ fn parse_require_node(
                         return Err(at(
                             path,
                             file,
+                            line,
                             &format!("property `env` must be a string, got `{}`", entry.value()),
                         ));
                     };
                     if val.trim().is_empty() {
-                        return Err(at(path, file, "property `env` must be non-empty"));
+                        return Err(at(path, file, line, "property `env` must be non-empty"));
                     }
                     env = Some(val.to_string());
                 }
@@ -274,6 +306,7 @@ fn parse_require_node(
                         return Err(at(
                             path,
                             file,
+                            line,
                             &format!("property `help` must be a string, got `{}`", entry.value()),
                         ));
                     };
@@ -284,6 +317,7 @@ fn parse_require_node(
                         return Err(at(
                             path,
                             file,
+                            line,
                             &format!("property `hide` must be a boolean, got `{}`", entry.value()),
                         ));
                     };
@@ -293,6 +327,7 @@ fn parse_require_node(
                     return Err(at(
                         path,
                         file,
+                        line,
                         &format!("unknown property `{other}` (expected env, help, or hide)"),
                     ));
                 }
@@ -301,7 +336,7 @@ fn parse_require_node(
     }
 
     let Some(capability) = capability else {
-        return Err(at(path, file, "missing capability name"));
+        return Err(at(path, file, line, "missing capability name"));
     };
 
     Ok(RequirementSpec {
@@ -309,17 +344,18 @@ fn parse_require_node(
         env,
         help,
         hide,
-        line: 0,
+        line,
     })
 }
 
-fn at(path: &CommandPath, file: &Path, what: &str) -> Diagnostic {
+fn at(path: &CommandPath, file: &Path, line: usize, what: &str) -> Diagnostic {
     let command = if path.is_root() {
         String::new()
     } else {
         format!("`{path}`: ")
     };
-    Diagnostic::new(file, format!("{command}`{NODE}`: {what}"))
+    let diag = Diagnostic::new(file, format!("{command}`{NODE}`: {what}"));
+    if line > 0 { diag.at_line(line) } else { diag }
 }
 
 fn first_arg(node: &KdlNode) -> Option<String> {
@@ -349,8 +385,11 @@ cmd "pr" {
     }
 }
 "#;
+        fn line_of(text: &str) -> impl Fn(usize) -> usize + '_ {
+            move |offset: usize| text[..offset.min(text.len())].matches('\n').count() + 1
+        }
         let mut doc: KdlDocument = src.parse().unwrap();
-        let found = lift(&mut doc, Path::new("gh.usage.kdl")).unwrap();
+        let found = lift(&mut doc, Path::new("gh.usage.kdl"), &line_of(src)).unwrap();
         let rest = doc.to_string();
         assert!(!rest.contains(NODE), "{rest}");
 
@@ -359,14 +398,24 @@ cmd "pr" {
         let caps: Vec<&str> = list_reqs.iter().map(|r| r.capability.as_str()).collect();
         assert_eq!(caps, ["credential:github", "network"]);
         assert_eq!(list_reqs[0].env.as_deref(), Some("GH_TOKEN"));
+        assert_eq!(list_reqs[0].line, 3);
+        assert_eq!(list_reqs[1].line, 5);
 
         let local_reqs =
             effective_requirements(&found, &CommandPath::root().child("pr").child("help-local"));
         assert!(local_reqs.is_empty());
+
+        let script = "#!/usr/bin/env nus\n# comment\n#NUSAGE nusage-require \"net\"\n";
+        let script_reqs = parse_script_header_requirements(script, Path::new("s.nu")).unwrap();
+        assert_eq!(script_reqs.len(), 1);
+        assert_eq!(script_reqs[0].line, 3);
     }
 
     #[test]
     fn rejects_invalid_require_nodes() {
+        fn line_of(text: &str) -> impl Fn(usize) -> usize + '_ {
+            move |offset: usize| text[..offset.min(text.len())].matches('\n').count() + 1
+        }
         for (src, expected) in [
             (r#"nusage-require"#, "missing capability"),
             (r#"nusage-require "has space""#, "without whitespace"),
@@ -377,8 +426,9 @@ cmd "pr" {
             ),
         ] {
             let mut doc: KdlDocument = src.parse().unwrap();
-            let err = lift(&mut doc, Path::new("spec.kdl")).unwrap_err();
+            let err = lift(&mut doc, Path::new("spec.kdl"), &line_of(src)).unwrap_err();
             assert!(err.to_string().contains(expected), "{src}: {err}");
+            assert_eq!(err.line, Some(1), "{src}: {err:?}");
         }
     }
 }
