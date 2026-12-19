@@ -74,9 +74,23 @@ fn route_with(
     run_choices: bool,
     context: Option<&SpecContext>,
 ) -> Result<(Parsed, PathBuf, Option<Selected>), Diagnostic> {
+    let texts = Texts::new();
+    let mut host = crate::mise_host::Resolver::default();
+    route_with_host(script, args, run_choices, context, &texts, &mut host)
+}
+
+fn route_with_host(
+    script: &Path,
+    args: &[String],
+    run_choices: bool,
+    context: Option<&SpecContext>,
+    texts: &Texts,
+    host: &mut crate::mise_host::Resolver,
+) -> Result<(Parsed, PathBuf, Option<Selected>), Diagnostic> {
     let (root, path) = crate::calls::place_in_tree(script)?;
-    let mut route = crate::route::select(&root, &path, args, &Texts::new(), context, run_choices)?
-        .for_binding();
+    let mut route =
+        crate::route::select_with_host(&root, &path, args, texts, context, run_choices, host)?
+            .for_binding();
     nusage_spec::command_at(&route.assembled.spec.cmd, &path).ok_or_else(|| {
         Diagnostic::new(
             script,
@@ -157,7 +171,15 @@ fn route_with(
 
 /// Run the script with the arguments; the exit code is the script's, or 0 after printing help, or 2 when usage rejects the arguments.
 pub fn interpret(script: &Path, args: &[String]) -> Result<i32, Diagnostic> {
-    let (parsed, run, selected) = route_with(script, args, true, None)?;
+    let mut texts = Texts::new();
+    if let Ok(abs) = std::path::absolute(script)
+        && abs.is_file()
+        && let Ok(src) = std::fs::read_to_string(&abs)
+    {
+        texts.insert(abs, src);
+    }
+    let mut host = crate::mise_host::Resolver::default();
+    let (parsed, run, selected) = route_with_host(script, args, true, None, &texts, &mut host)?;
     let (command, output_contract) = match selected {
         Some(sel) => (Some(sel.command), sel.output),
         None => (None, None),
@@ -186,6 +208,15 @@ pub fn interpret(script: &Path, args: &[String]) -> Result<i32, Diagnostic> {
     }
     let path = std::path::absolute(&run)
         .map_err(|err| Diagnostic::new(script, format!("cannot resolve: {err}")))?;
+    let source = match texts.get(&path) {
+        Some(src) => src.clone(),
+        None => {
+            let src = std::fs::read_to_string(&path)
+                .map_err(|err| Diagnostic::new(&path, err.to_string()))?;
+            texts.insert(path.clone(), src.clone());
+            src
+        }
+    };
     let mut nu = Process::new(crate::nu::real_nu());
     let mise = crate::mise_host::task_binding().map_err(|msg| Diagnostic::new(script, msg))?;
     let mut code = String::new();
@@ -197,6 +228,9 @@ pub fn interpret(script: &Path, args: &[String]) -> Result<i32, Diagnostic> {
     }
     code.push_str(&program(
         &path,
+        &source,
+        &texts,
+        &mut host,
         &record,
         command.as_ref(),
         output_contract.as_ref(),
@@ -230,6 +264,13 @@ fn task_call(tt: &TaskType, export: &str, value: &str) -> String {
 /// Search may return a partial page of suggestions.
 /// The exact resolver determines membership for every ID.
 pub(crate) fn search(tt: &TaskType, prefix: &str) -> Result<(), String> {
+    let value = search_value(tt, prefix)?;
+    println!("{}", nusage_nu::nuon(&value));
+    Ok(())
+}
+
+/// [`search`], returning the parsed native Nushell value directly (used by `nu_plugin_nus`).
+pub(crate) fn search_value(tt: &TaskType, prefix: &str) -> Result<Value, String> {
     let output = tt
         .search
         .as_ref()
@@ -243,16 +284,23 @@ if ($rows | each {{|row| $row.id }} | uniq | length) != ($rows | length) {{
 }}
 $rows | to nuon"#
     );
-    let status = Process::new(crate::nu::real_nu())
+    let out = Process::new(crate::nu::real_nu())
         .args(["-n", "-c", &code])
         .env("NUS_SEARCH_PREFIX", prefix)
-        .status()
+        .output()
         .map_err(|why| why.to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("search failed for {} ({status})", tt.task))
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("search failed for {} ({})", tt.task, out.status)
+        } else {
+            format!("search failed for {}: {stderr}", tt.task)
+        });
     }
+    let stdout = String::from_utf8(out.stdout)
+        .map_err(|err| format!("search output for {} was not UTF-8: {err}", tt.task))?;
+    nuon::from_nuon(stdout.trim(), None)
+        .map_err(|err| format!("search output for {} was not valid NUON: {err}", tt.task))
 }
 
 /// Resolve each ID once per provider across ordinary fields and clause rows.
@@ -348,19 +396,26 @@ pub(crate) fn task_resolutions(command: &Command) -> Vec<String> {
 }
 
 /// What the interpreter hands `nu` for the script at `script` with `record` as its `$usage`: the modules its calls get ([`crate::modules`]), the definitions of the scripts it calls, `source`d from a file named by its contents, then the record (with task-backed KDL types resolved in-process) and the script `run` with the input.
+#[allow(clippy::too_many_arguments)]
 fn program(
     script: &Path,
+    source: &str,
+    texts: &Texts,
+    host: &mut crate::mise_host::Resolver,
     record: &Value,
     command: Option<&Command>,
     output_contract: Option<&OutputContract>,
     has_stdin: bool,
 ) -> Result<String, Diagnostic> {
     let mut code = String::new();
-    let exe = std::env::current_exe().map_err(|why| Diagnostic::new(script, why.to_string()))?;
-    code.push_str(&crate::mise_output::module(&exe));
-    let definitions = crate::prelude::runtime(script)?;
-    if !definitions.is_empty() {
-        let file = written(&definitions).map_err(|err| {
+    let prepared = crate::prelude::runtime_with(script, source, texts, host)?;
+    if prepared.needs_mise_output {
+        let exe =
+            std::env::current_exe().map_err(|why| Diagnostic::new(script, why.to_string()))?;
+        code.push_str(&crate::mise_output::module(&exe));
+    }
+    if !prepared.definitions.is_empty() {
+        let file = written(&prepared.definitions).map_err(|err| {
             Diagnostic::new(script, format!("cannot keep its definitions: {err}"))
         })?;
         code.push_str(&format!(
@@ -383,14 +438,23 @@ fn program(
         emit_input_boundary(&mut code, script, cmd, input)?;
         stdin_var = Some("__nusage_in");
     }
-    let source =
-        std::fs::read_to_string(script).map_err(|err| Diagnostic::new(script, err.to_string()))?;
-    let takes_arg = nusage_nu::script_bindings_at(script, &source)
-        .map_err(|err| Diagnostic::new(script, err.to_string()))?
-        .main_takes_arg;
+    let handler = command.and_then(|cmd| cmd.execution.handler());
+    let takes_arg = if handler.is_some()
+        || (!source.contains("main")
+            && !source.contains("source")
+            && !source.contains("use")
+            && !source.contains("run")
+            && !source.contains("overlay"))
+    {
+        false
+    } else {
+        nusage_nu::script_bindings_at(script, source)
+            .map_err(|err| Diagnostic::new(script, err.to_string()))?
+            .main_takes_arg
+    };
     let (mut stmts, run_expr) = crate::calls::invocation_parts(
         script.to_string_lossy().into_owned(),
-        command.and_then(|cmd| cmd.execution.handler()),
+        handler,
         takes_arg,
         stdin_var,
     )
@@ -607,36 +671,109 @@ fn emit_input_boundary(
     Ok(())
 }
 
+/// Maximum number of content-addressed entries retained per cache subdirectory.
+const MAX_CACHE_ENTRIES: usize = 256;
+/// Maximum age of cached entries before pruning on a cache miss (30 days).
+const MAX_CACHE_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 60 * 60);
+/// Stale orphan temporary files older than this are pruned on a cache miss.
+const ORPHAN_TMP_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
 /// Write a script's output JSON Schema into the content-addressed cache for runtime validation.
 pub(crate) fn written_schema(text: &str) -> std::io::Result<PathBuf> {
     let dir = crate::common::cache_dir().join("nusage").join("schemas");
-    let name = crate::common::fnv1a(text.bytes());
-    let file = dir.join(format!("{name}.schema.json"));
-    if std::fs::read_to_string(&file).ok().as_deref() == Some(text) {
-        return Ok(file);
-    }
-    std::fs::create_dir_all(&dir)?;
-    let partial = dir.join(format!(".{name}.{}", std::process::id()));
-    std::fs::write(&partial, text)?;
-    std::fs::rename(&partial, &file)?;
-    Ok(file)
+    written_cached(&dir, ".schema.json", text, MAX_CACHE_ENTRIES, MAX_CACHE_AGE)
 }
 
-/// `text` in the user's cache, in a file named by what it holds: written when no file holds it yet, beside it first and then moved, so a run reading it never sees half of it.
+/// `text` in the user's cache, in a file named by its BLAKE3 digest: written atomically when no matching file exists yet, without re-reading the file on cache hits, with bounded retention pruned on misses.
 fn written(text: &str) -> std::io::Result<PathBuf> {
     let dir = crate::common::cache_dir()
         .join("nusage")
         .join("definitions");
-    let name = crate::common::fnv1a(text.bytes());
-    let file = dir.join(format!("{name}.nu"));
-    if std::fs::read_to_string(&file).ok().as_deref() == Some(text) {
+    written_cached(&dir, ".nu", text, MAX_CACHE_ENTRIES, MAX_CACHE_AGE)
+}
+
+fn written_cached(
+    dir: &Path,
+    suffix: &str,
+    text: &str,
+    max_entries: usize,
+    max_age: std::time::Duration,
+) -> std::io::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let hash = blake3::hash(text.as_bytes()).to_hex();
+    let file = dir.join(format!("{hash}{suffix}"));
+    // With 256-bit BLAKE3 addressing, checking file existence and exact byte length avoids
+    // reading back the entire cached file on every cache hit.
+    if let Ok(meta) = std::fs::metadata(&file)
+        && meta.is_file()
+        && meta.len() == text.len() as u64
+    {
         return Ok(file);
     }
-    std::fs::create_dir_all(&dir)?;
-    let partial = dir.join(format!(".{name}.{}", std::process::id()));
+    std::fs::create_dir_all(dir)?;
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let partial = dir.join(format!(".{hash}.{}.{seq}", std::process::id()));
     std::fs::write(&partial, text)?;
     std::fs::rename(&partial, &file)?;
+    prune_cache_dir(dir, suffix, &file, max_entries, max_age);
     Ok(file)
+}
+
+/// Prune expired and excess entries (plus old orphan temp files) from a cache directory, never removing `keep`.
+fn prune_cache_dir(
+    dir: &Path,
+    suffix: &str,
+    keep: &Path,
+    max_entries: usize,
+    max_age: std::time::Duration,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    let mut retained: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == keep {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let age = now.duration_since(modified).unwrap_or_default();
+        if name_str.starts_with('.') {
+            if age > ORPHAN_TMP_AGE {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
+        if !name_str.ends_with(suffix) {
+            continue;
+        }
+        if age > max_age {
+            let _ = std::fs::remove_file(&path);
+        } else {
+            retained.push((path, modified));
+        }
+    }
+    let limit = max_entries.saturating_sub(1);
+    if retained.len() > limit {
+        retained.sort_by_key(|(_, modified)| *modified);
+        let remove_count = retained.len() - limit;
+        for (path, _) in retained.into_iter().take(remove_count) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// Whether a `Framing::Text` input expects raw binary bytes rather than UTF-8 text.
@@ -999,4 +1136,69 @@ fn flag_value(param: &Param, found: Option<&ParseValue>) -> Result<Value, String
         }
         (kind, _) => return Err(format!("`{}` is a {kind:?}, not a flag", param.usage_name)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blake3_cache_hits_and_prunes_to_bounded_retention() {
+        let dir = std::env::temp_dir().join(format!("nusage-cache-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let first = written_cached(
+            &dir,
+            ".schema.json",
+            r#"{"type":"string"}"#,
+            3,
+            MAX_CACHE_AGE,
+        )
+        .unwrap();
+        let stem = first
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .strip_suffix(".schema.json")
+            .unwrap();
+        assert_eq!(stem.len(), 64, "expected 64-hex-char BLAKE3 digest: {stem}");
+        assert_eq!(
+            stem,
+            blake3::hash(br#"{"type":"string"}"#).to_hex().as_str()
+        );
+
+        // Cache hit returns the exact same path without error.
+        let hit = written_cached(
+            &dir,
+            ".schema.json",
+            r#"{"type":"string"}"#,
+            3,
+            MAX_CACHE_AGE,
+        )
+        .unwrap();
+        assert_eq!(hit, first);
+
+        // Write 5 distinct entries with `max_entries = 3`: oldest entries are pruned cleanly.
+        let mut last = hit;
+        for i in 0..5 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let doc = format!(r#"{{"const":{i}}}"#);
+            last = written_cached(&dir, ".schema.json", &doc, 3, MAX_CACHE_AGE).unwrap();
+        }
+        assert!(last.is_file());
+        let remaining: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".schema.json"))
+            .collect();
+        assert!(
+            remaining.len() <= 3,
+            "expected bounded cache <= 3 entries, found {}",
+            remaining.len()
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

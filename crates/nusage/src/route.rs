@@ -164,10 +164,23 @@ pub(crate) fn select(
     explicit: Option<&SpecContext>,
     live: bool,
 ) -> Result<Route, Diagnostic> {
+    let mut host = crate::mise_host::Resolver::default();
+    select_with_host(root, path, args, texts, explicit, live, &mut host)
+}
+
+/// [`select`], reusing a shared [`crate::mise_host::Resolver`] across route and nested call resolution.
+pub(crate) fn select_with_host(
+    root: &Path,
+    path: &CommandPath,
+    args: &[String],
+    texts: &Texts,
+    explicit: Option<&SpecContext>,
+    live: bool,
+    host: &mut crate::mise_host::Resolver,
+) -> Result<Route, Diagnostic> {
     let live = live && explicit.is_none();
     let mut facts = explicit.cloned().unwrap_or_default();
     let mounts = std::mem::take(&mut facts.mount_outputs);
-    let mut host = crate::mise_host::Resolver::default();
     let mut selected = path.clone();
     loop {
         let assembled = declare_in(root, texts, &facts)?;
@@ -181,11 +194,11 @@ pub(crate) fn select(
         {
             // A direct path and its ancestors are already known. Resolve them
             // first, since their flags can change which words select commands.
-            if supply(root, &assembled, &selected, &mut facts, live, &mut host)? {
+            if supply(root, &assembled, &selected, &mut facts, live, host)? {
                 continue;
             }
             selected = probe(&assembled.spec, &argv, &facts);
-            if supply(root, &assembled, &selected, &mut facts, live, &mut host)? {
+            if supply(root, &assembled, &selected, &mut facts, live, host)? {
                 continue;
             }
         }

@@ -134,21 +134,37 @@ impl Run for Validate {
         input: PipelineData,
     ) -> Result<PipelineData, LabeledError> {
         let span = args.head;
-        let schema: Spanned<String> = args.req(0)?;
-        let documents: Vec<Spanned<String>> = args.rest(1)?;
+        let schema_json_flag = args.get_flag::<String>("schema-json")?;
         let lines = args.has_flag("lines");
         let cwd = std::path::PathBuf::from(cx.cwd()?);
-        let schema_path = cwd.join(&schema.item);
-        let (text, spec_lines) = crate::validate::resolve_schema(&schema_path)
-            .map_err(|err| LabeledError::new(err).with_label("the schema", schema.span))?;
+        let (schema_label, schema_span, text, spec_lines, documents) =
+            if let Some(inline) = schema_json_flag {
+                let docs: Vec<Spanned<String>> = args.rest(0)?;
+                ("--schema-json".to_string(), span, inline, false, docs)
+            } else {
+                let schema: Spanned<String> = args.opt(0)?.ok_or_else(|| {
+                    LabeledError::new("missing schema: supply a schema path or --schema-json")
+                        .with_label("this call", span)
+                })?;
+                let docs: Vec<Spanned<String>> = args.rest(1)?;
+                let schema_path = cwd.join(&schema.item);
+                let (text, spec_lines) = crate::validate::resolve_schema(&schema_path)
+                    .map_err(|err| LabeledError::new(err).with_label("the schema", schema.span))?;
+                (
+                    schema_path.display().to_string(),
+                    schema.span,
+                    text,
+                    spec_lines,
+                    docs,
+                )
+            };
         let lines = lines || spec_lines;
         let schema_json: serde_json::Value = serde_json::from_str(&text).map_err(|err| {
-            LabeledError::new(format!("{}: {err}", schema_path.display()))
-                .with_label("not JSON", schema.span)
+            LabeledError::new(format!("{schema_label}: {err}")).with_label("not JSON", schema_span)
         })?;
         let schema = Schema::new(&schema_json).map_err(|err| {
-            LabeledError::new(format!("{}: {err}", schema_path.display()))
-                .with_label("not a schema in the dialect", schema.span)
+            LabeledError::new(format!("{schema_label}: {err}"))
+                .with_label("not a schema in the dialect", schema_span)
         })?;
         let shape = nushell_schema::shape_of(&schema_json).ok();
         let mut held = Held {

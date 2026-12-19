@@ -4,15 +4,21 @@ use nusage_plugin::nu_plugin::{Plugin, PluginCommand};
 use nusage_plugin::{Adapter, CommandTree};
 
 mod clients;
+mod hotpaths;
+mod inspect;
 mod validate;
 
 pub use clients::ClientCommands;
+pub use hotpaths::{HotPathCommands, MiseContext, MiseOutput, SchemaValue};
+pub use inspect::{Explain, Inspect, InspectionCommands, Model, Parse, Plan, Search};
 pub use validate::Validate;
 
 /// The commands, built from the CLI's spec.
 #[derive(Clone)]
 pub struct Commands {
     pub validate: Validate,
+    pub hotpaths: HotPathCommands,
+    pub inspection: InspectionCommands,
     pub clients: ClientCommands,
 }
 
@@ -22,6 +28,8 @@ impl Commands {
         let tree = tree()?;
         Ok(Commands {
             validate: Validate::new(&tree)?,
+            hotpaths: HotPathCommands::new(&tree)?,
+            inspection: InspectionCommands::new(&tree)?,
             clients: ClientCommands::new(&tree)?,
         })
     }
@@ -31,6 +39,8 @@ impl Commands {
         let tree = tree()?;
         Ok(Commands {
             validate: Validate::new(&tree)?,
+            hotpaths: HotPathCommands::new(&tree)?,
+            inspection: InspectionCommands::new(&tree)?,
             clients: ClientCommands::with_pool(&tree, pool)?,
         })
     }
@@ -39,6 +49,8 @@ impl Commands {
     pub fn adapters<P: Plugin + 'static>(&self) -> Vec<Box<dyn PluginCommand<Plugin = P>>> {
         let mut out: Vec<Box<dyn PluginCommand<Plugin = P>>> =
             vec![Box::new(Adapter::new(self.validate.clone()))];
+        out.extend(self.hotpaths.adapters());
+        out.extend(self.inspection.adapters());
         out.extend(self.clients.adapters());
         out
     }
