@@ -4,9 +4,103 @@
 #![warn(missing_docs)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
+use nusage_client::ClientPool;
+use nusage_spec::emit::{
+    Node, OutputBundle, kebab_case, one_line, parse_headers, render_nodes, unique_name,
+};
+use prost::Message;
 use prost_reflect::{DescriptorPool, FieldDescriptor, FileDescriptor, Kind, MessageDescriptor};
 use serde_json::{Map, Value, json};
+use usage_rs::{Args, Run};
+
+/// CLI arguments shared by `proto-usage` and `nus extract proto`.
+///
+/// Convert a Protobuf `FileDescriptorSet` (`.binpb` / `.pb`) or a live gRPC Server Reflection endpoint (`--reflect` / `--url`) into a canonical Usage spec, `.grpc.kdl` mapping, overlay, and JSON Schemas.
+#[derive(Debug, Clone, Default, Args)]
+pub struct CliArgs {
+    /// Path to a compiled Protobuf `FileDescriptorSet` (`.binpb` / `.pb`)
+    #[usage(value_hint = usage_rs::ValueHint::FilePath)]
+    pub descriptor: Option<PathBuf>,
+    /// Live gRPC endpoint URL to introspect via gRPC Server Reflection (`v1` or `v1alpha`)
+    #[usage(long, visible_alias = "url")]
+    pub reflect: Option<String>,
+    /// Directory to write `<name>.usage.kdl`, `<name>.grpc.kdl`, `descriptors.binpb`, and `schemas/`
+    #[usage(long, short = 'o', value_hint = usage_rs::ValueHint::DirPath)]
+    pub out: Option<PathBuf>,
+    /// Spec `name`
+    #[usage(long)]
+    pub name: Option<String>,
+    /// Spec `bin` (defaults to `name`)
+    #[usage(long)]
+    pub bin: Option<String>,
+    /// Default gRPC endpoint URL recorded in `.grpc.kdl` (defaults to `--reflect` URL)
+    #[usage(long)]
+    pub endpoint: Option<String>,
+    /// Extra gRPC metadata headers (`key: value`, repeatable) for reflection
+    #[usage(long)]
+    pub header: Vec<String>,
+    /// Auth scheme(s) recorded in `.grpc.kdl` (`bearer`, `header:<Name>`)
+    #[usage(long)]
+    pub auth: Vec<String>,
+    /// Restrict generated commands to services matching these full-name prefixes (repeatable)
+    #[usage(long)]
+    pub service: Vec<String>,
+}
+
+impl CliArgs {
+    /// Load or reflect the descriptor set, transform it, and write `--out` or print the spec.
+    pub fn execute(&self) -> Result<(), String> {
+        let (transformed, bytes) = extract_from_args(self)?;
+        match &self.out {
+            Some(out) => transformed.write_to(out, Some(&bytes)),
+            None => {
+                print!("{}", transformed.spec);
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Run for CliArgs {
+    type Output = Result<(), String>;
+
+    fn run(self) -> Self::Output {
+        self.execute()
+    }
+}
+
+/// Load a Protobuf `FileDescriptorSet` from disk or live gRPC reflection and transform it.
+pub fn extract_from_args(args: &CliArgs) -> Result<(Transformed, Vec<u8>), String> {
+    let bytes = if let Some(url) = &args.reflect {
+        let headers = parse_headers(&args.header)?;
+        let pool = ClientPool::new().map_err(|e| e.to_string())?;
+        let fds = pool
+            .block_on(pool.grpc.reflect_descriptor_set(url, &headers))
+            .map_err(|e| e.to_string())?;
+        fds.encode_to_vec()
+    } else if let Some(path) = &args.descriptor {
+        std::fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?
+    } else {
+        return Err(
+            "provide a `FileDescriptorSet` path or `--reflect <url>` / `--url <url>`".into(),
+        );
+    };
+
+    let endpoint = args.endpoint.clone().or_else(|| args.reflect.clone());
+    let options = Options {
+        name: args.name.clone(),
+        bin: args.bin.clone(),
+        endpoint,
+        descriptor_file: Some("descriptors.binpb".into()),
+        reflection: false,
+        auths: args.auth.clone(),
+        service_filter: args.service.clone(),
+    };
+    let transformed = transform_bytes(&bytes, &options).map_err(|e| e.to_string())?;
+    Ok((transformed, bytes))
+}
 
 /// Options controlling the generated gRPC / Protobuf Usage spec and `.grpc.kdl` mapping.
 #[derive(Debug, Clone, Default)]
@@ -30,6 +124,8 @@ pub struct Options {
 /// Generated canonical `.usage.kdl`, `.grpc.kdl` wire mapping, overlay, and JSON Schemas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transformed {
+    /// Resolved spec `name` used as filename stem when writing to disk.
+    pub name: String,
     /// Canonical `.usage.kdl` spec.
     pub spec: String,
     /// Companion `.grpc.kdl` mapping.
@@ -38,6 +134,31 @@ pub struct Transformed {
     pub overlay: Option<String>,
     /// Bundled Draft 2020-12 JSON Schemas (`schemas/...`).
     pub schemas: BTreeMap<String, Value>,
+}
+
+impl Transformed {
+    /// Write the spec, `.grpc.kdl` mapping, optional overlay, descriptor bytes, and schemas into `out_dir`.
+    pub fn write_to(&self, out_dir: &Path, descriptor_bytes: Option<&[u8]>) -> Result<(), String> {
+        let stem = if self.name.is_empty() {
+            "grpc"
+        } else {
+            self.name.as_str()
+        };
+        let extra_files = descriptor_bytes
+            .map(|bytes| vec![("descriptors.binpb", bytes)])
+            .unwrap_or_default();
+        OutputBundle {
+            name: stem,
+            spec: &self.spec,
+            sidecar_ext: "grpc",
+            sidecar: &self.grpc,
+            overlay: self.overlay.as_deref(),
+            errors_overlay: None,
+            schemas: &self.schemas,
+            extra_files,
+        }
+        .write_to(out_dir)
+    }
 }
 
 /// Errors produced while transforming a Protobuf descriptor set.
@@ -263,6 +384,7 @@ pub fn transform_pool(pool: &DescriptorPool, options: &Options) -> Result<Transf
     }
 
     Ok(Transformed {
+        name,
         spec: render_nodes(&spec_nodes),
         grpc: render_nodes(&grpc_nodes),
         overlay: (!overlay_nodes.is_empty()).then(|| render_nodes(&overlay_nodes)),
@@ -344,13 +466,7 @@ fn source_comment(file: &FileDescriptor, path: &[i32]) -> Option<String> {
 }
 
 fn source_comment_line(file: &FileDescriptor, path: &[i32]) -> Option<String> {
-    source_comment(file, path).map(|s| {
-        s.lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ")
-    })
+    source_comment(file, path).map(|s| one_line(&s))
 }
 
 fn is_scalar_or_enum_field(field: &FieldDescriptor) -> bool {
@@ -605,172 +721,6 @@ fn build_oneof_clauses(msg: &MessageDescriptor) -> Vec<Vec<Value>> {
         clauses.push(branches);
     }
     clauses
-}
-
-fn unique_name(base: String, used: &mut BTreeSet<String>) -> String {
-    if used.insert(base.clone()) {
-        return base;
-    }
-    let mut i = 2usize;
-    loop {
-        let c = format!("{base}-{i}");
-        if used.insert(c.clone()) {
-            return c;
-        }
-        i += 1;
-    }
-}
-
-fn kebab_case(s: &str) -> String {
-    let mut out = String::new();
-    let mut prev_lower = false;
-    for ch in s.chars() {
-        if !ch.is_ascii_alphanumeric() {
-            if !out.ends_with('-') && !out.is_empty() {
-                out.push('-');
-            }
-            prev_lower = false;
-        } else if ch.is_ascii_uppercase() {
-            if prev_lower && !out.ends_with('-') {
-                out.push('-');
-            }
-            out.push(ch.to_ascii_lowercase());
-            prev_lower = false;
-        } else {
-            out.push(ch);
-            prev_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
-        }
-    }
-    out.trim_matches('-').to_string()
-}
-
-#[derive(Clone)]
-struct Node {
-    name: String,
-    ty: Option<String>,
-    args: Vec<ArgVal>,
-    props: Vec<(String, PropVal)>,
-    children: Vec<Node>,
-}
-
-#[derive(Clone)]
-enum ArgVal {
-    Str(String),
-    Bool(bool),
-}
-
-#[derive(Clone)]
-enum PropVal {
-    Str(String),
-    Bool(bool),
-}
-
-impl Node {
-    fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            ty: None,
-            args: Vec::new(),
-            props: Vec::new(),
-            children: Vec::new(),
-        }
-    }
-
-    fn ty(mut self, ty: impl Into<String>) -> Self {
-        self.ty = Some(ty.into());
-        self
-    }
-
-    fn arg(mut self, v: impl Into<String>) -> Self {
-        self.args.push(ArgVal::Str(v.into()));
-        self
-    }
-
-    fn arg_bool(mut self, v: bool) -> Self {
-        self.args.push(ArgVal::Bool(v));
-        self
-    }
-
-    fn prop(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
-        self.props.push((k.into(), PropVal::Str(v.into())));
-        self
-    }
-
-    fn prop_bool(mut self, k: impl Into<String>, v: bool) -> Self {
-        self.props.push((k.into(), PropVal::Bool(v)));
-        self
-    }
-
-    fn push(&mut self, child: Node) {
-        self.children.push(child);
-    }
-
-    fn write(&self, indent: usize, out: &mut String) {
-        for _ in 0..indent {
-            out.push_str("    ");
-        }
-        out.push_str(&self.name);
-        if let Some(ty) = &self.ty {
-            out.push(' ');
-            out.push('(');
-            out.push_str(ty);
-            out.push(')');
-        }
-        for (i, arg) in self.args.iter().enumerate() {
-            if !(i == 0 && self.ty.is_some()) {
-                out.push(' ');
-            }
-            match arg {
-                ArgVal::Str(s) => out.push_str(&kdl_str(s)),
-                ArgVal::Bool(b) => out.push_str(if *b { "#true" } else { "#false" }),
-            }
-        }
-        for (k, v) in &self.props {
-            out.push(' ');
-            out.push_str(k);
-            out.push('=');
-            match v {
-                PropVal::Str(s) => out.push_str(&kdl_str(s)),
-                PropVal::Bool(b) => out.push_str(if *b { "#true" } else { "#false" }),
-            }
-        }
-        if !self.children.is_empty() {
-            out.push_str(" {\n");
-            for child in &self.children {
-                child.write(indent + 1, out);
-            }
-            for _ in 0..indent {
-                out.push_str("    ");
-            }
-            out.push('}');
-        }
-        out.push('\n');
-    }
-}
-
-fn render_nodes(nodes: &[Node]) -> String {
-    let mut out = String::new();
-    for node in nodes {
-        node.write(0, &mut out);
-    }
-    out
-}
-
-fn kdl_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 #[cfg(test)]

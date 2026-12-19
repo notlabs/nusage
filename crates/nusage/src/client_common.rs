@@ -449,7 +449,8 @@ pub(crate) fn mcp_exec_dispatch(
         let ordered: BTreeMap<&str, &Value> = props.iter().map(|(k, v)| (k.as_str(), v)).collect();
         let mut used_flags = BTreeSet::new();
         for (prop_name, prop_schema) in ordered {
-            let flag_name = unique_flag_name(mcp_usage::kebab_case(prop_name), &mut used_flags);
+            let flag_name =
+                nusage_spec::emit::unique_name(mcp_usage::kebab_case(prop_name), &mut used_flags);
             if let Some(val) = find_parsed_flag(&parsed, &flag_name) {
                 args_obj.insert(
                     prop_name.to_string(),
@@ -461,20 +462,6 @@ pub(crate) fn mcp_exec_dispatch(
 
     pool.block_on(pool.mcp_call_tool(target, tool.name.as_ref(), Value::Object(args_obj)))
         .map_err(|e| e.to_string())
-}
-
-fn unique_flag_name(base: String, used: &mut BTreeSet<String>) -> String {
-    if used.insert(base.clone()) {
-        return base;
-    }
-    let mut i = 2usize;
-    loop {
-        let candidate = format!("{base}-{i}");
-        if used.insert(candidate.clone()) {
-            return candidate;
-        }
-        i += 1;
-    }
 }
 
 fn parse_mounted_argv(mount_kdl: &str, argv: &[String]) -> Result<ParseOutput, String> {

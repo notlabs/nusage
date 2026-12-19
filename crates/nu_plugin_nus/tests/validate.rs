@@ -255,3 +255,51 @@ fn the_binary_serves_nushell() {
     assert!(stdout.contains("[input, null, /ok,"), "{stdout}");
     std::fs::remove_dir_all(schema.parent().unwrap()).unwrap();
 }
+
+/// Register the built `nu_plugin_nus` binary into an isolated temporary plugin config via `nus plugin register`'s helper and confirm Nushell lists it.
+#[test]
+fn plugin_register_writes_isolated_plugin_config() {
+    if std::process::Command::new("nu")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        assert!(
+            std::env::var("CI").as_deref() != Ok("true"),
+            "nu is not on PATH"
+        );
+        eprintln!("skipped: nu is not on PATH");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("nu-plugin-register-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = dir.join("plugin.msgpackz");
+
+    let cmd = nusage::plugin_cmd::PluginRegister {
+        path: Some(std::path::PathBuf::from(env!(
+            "CARGO_BIN_EXE_nu_plugin_nus"
+        ))),
+        plugin_config: Some(cfg.clone()),
+        print: false,
+    };
+    cmd.execute().expect("plugin register succeeds");
+    assert!(cfg.is_file(), "plugin config file should be written");
+
+    let check_script = format!(
+        "plugin use --plugin-config {} nus; plugin list | where name == nus | length",
+        nusage::plugin_cmd::nu_quote_string(&cfg.to_string_lossy())
+    );
+    let check = std::process::Command::new("nu")
+        .args(["--no-config-file", "-c", &check_script])
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "1");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

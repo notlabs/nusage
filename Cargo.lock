@@ -1895,6 +1895,7 @@ name = "graphql-usage"
 version = "0.2.0"
 dependencies = [
  "graphql-parser",
+ "nusage-spec",
  "nushell-schema",
  "reqwest",
  "serde",
@@ -3031,6 +3032,7 @@ name = "mcp-usage"
 version = "0.2.0"
 dependencies = [
  "nusage-client",
+ "nusage-spec",
  "rmcp",
  "serde",
  "serde_json",
@@ -3986,6 +3988,7 @@ version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
+ "graphql-usage",
  "mcp-usage",
  "nix 0.32.0",
  "nu-cmd-lang",
@@ -3999,7 +4002,12 @@ dependencies = [
  "nusage-plugin",
  "nusage-spec",
  "nushell-schema",
+ "openapi-usage",
+ "openrpc-usage",
  "process-wrap",
+ "prost",
+ "prost-types",
+ "proto-usage",
  "serde",
  "serde_json",
  "tempfile",
@@ -4088,6 +4096,7 @@ version = "0.2.0"
 dependencies = [
  "indexmap",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "toml",
  "usage-lib",
@@ -4250,6 +4259,7 @@ name = "openapi-usage"
 version = "0.2.0"
 dependencies = [
  "insta",
+ "nusage-spec",
  "nushell-schema",
  "reqwest",
  "serde",
@@ -4264,6 +4274,7 @@ dependencies = [
 name = "openrpc-usage"
 version = "0.2.0"
 dependencies = [
+ "nusage-spec",
  "nushell-schema",
  "reqwest",
  "serde",
@@ -4807,6 +4818,7 @@ name = "proto-usage"
 version = "0.2.0"
 dependencies = [
  "nusage-client",
+ "nusage-spec",
  "prost",
  "prost-reflect",
  "prost-types",

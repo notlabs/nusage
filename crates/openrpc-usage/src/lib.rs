@@ -8,9 +8,126 @@
 pub mod cdp;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
+use nusage_spec::emit::{
+    Node, OutputBundle, kebab_case, one_line, parse_header, render_nodes,
+    unique_name as unique_flag_name,
+};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use usage_rs::{Args, Run};
+
+/// CLI arguments shared by `openrpc-usage` and `nus extract openrpc`.
+///
+/// Convert an OpenRPC 1.x or Chrome DevTools Protocol (`/json/protocol`) JSON document into a canonical Usage spec (`<name>.usage.kdl`), `.rpc.kdl` mapping, overlays, and JSON Schemas.
+#[derive(Debug, Clone, Default, Args)]
+pub struct CliArgs {
+    /// Path to the OpenRPC or CDP `/json/protocol` JSON document (omit when using `--url`)
+    #[usage(value_hint = usage_rs::ValueHint::FilePath)]
+    pub document: Option<PathBuf>,
+    /// Fetch the OpenRPC or CDP `/json/protocol` JSON document directly from a live URL
+    #[usage(long)]
+    pub url: Option<String>,
+    /// Extra HTTP headers (`Key: Value`, repeatable) sent when fetching `--url`
+    #[usage(long)]
+    pub header: Vec<String>,
+    /// Directory to write `<name>.usage.kdl`, `<name>.rpc.kdl`, overlays, and `schemas/` into
+    #[usage(long, short = 'o', value_hint = usage_rs::ValueHint::DirPath)]
+    pub out: Option<PathBuf>,
+    /// The spec's `name` (defaults to kebab-cased `info.title`, or `cdp` for CDP schemas)
+    #[usage(long)]
+    pub name: Option<String>,
+    /// The spec's `bin` (defaults to `name`)
+    #[usage(long)]
+    pub bin: Option<String>,
+    /// Transport: `http`, `stdio`, or `ws`
+    #[usage(long)]
+    pub transport: Option<String>,
+    /// Endpoint URL for `http` or `ws` transport
+    #[usage(long)]
+    pub endpoint: Option<String>,
+    /// Executable command for `stdio` transport (e.g. `agy`)
+    #[usage(long)]
+    pub command: Option<String>,
+    /// Arguments passed to the `stdio` executable (repeatable)
+    #[usage(long, allow_hyphen_values)]
+    pub arg: Vec<String>,
+    /// Stdio framing: `ndjson` or `content-length`
+    #[usage(long)]
+    pub framing: Option<String>,
+    /// Authentication scheme(s) (`bearer`, `basic`, `header:<Name>`, `query:<Name>`)
+    #[usage(long)]
+    pub auth: Vec<String>,
+    /// Keep all methods flat at the top level instead of nesting on `/`, `:`, or `.`
+    #[usage(long)]
+    pub flat: bool,
+    /// Restrict Chrome DevTools Protocol output to specific domain(s) (repeatable, e.g. `Page`)
+    #[usage(long)]
+    pub domain: Vec<String>,
+}
+
+impl CliArgs {
+    /// Load the OpenRPC or CDP document, transform it, and write `--out` or print the spec.
+    pub fn execute(&self) -> Result<(), String> {
+        let transformed = extract_from_args(self)?;
+        match &self.out {
+            Some(out) => transformed.write_to(out),
+            None => {
+                print!("{}", transformed.spec);
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Run for CliArgs {
+    type Output = Result<(), String>;
+
+    fn run(self) -> Self::Output {
+        self.execute()
+    }
+}
+
+/// Load an OpenRPC or CDP JSON document from file or live URL and transform it according to `args`.
+pub fn extract_from_args(args: &CliArgs) -> Result<Transformed, String> {
+    let document: Value = if let Some(url) = &args.url {
+        let client = reqwest::blocking::Client::new();
+        let mut req = client.get(url);
+        for raw in &args.header {
+            let (k, v) = parse_header(raw)?;
+            req = req.header(k, v);
+        }
+        let resp = req.send().map_err(|err| format!("fetch {url}: {err}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().unwrap_or_default();
+            return Err(format!("fetch {url}: HTTP {status}\n{body}"));
+        }
+        resp.json()
+            .map_err(|err| format!("fetch {url}: invalid JSON: {err}"))?
+    } else if let Some(path) = &args.document {
+        let text =
+            std::fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
+        serde_json::from_str(&text).map_err(|err| format!("{}: {err}", path.display()))?
+    } else {
+        return Err("provide an OpenRPC/CDP JSON file path or `--url <http://...>`".into());
+    };
+
+    let options = Options {
+        name: args.name.clone(),
+        bin: args.bin.clone(),
+        transport: args.transport.clone(),
+        endpoint: args.endpoint.clone(),
+        command: args.command.clone(),
+        args: args.arg.clone(),
+        framing: args.framing.clone(),
+        auths: args.auth.clone(),
+        flat: args.flat,
+        domains: args.domain.clone(),
+    };
+    transform(&document, &options).map_err(|e| e.to_string())
+}
 
 /// Options controlling the generated spec, `.rpc.kdl` mapping, and overlays.
 #[derive(Debug, Clone, Default)]
@@ -40,6 +157,8 @@ pub struct Options {
 /// Generated canonical `.usage.kdl`, `.rpc.kdl`, overlays, and bundled JSON Schemas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transformed {
+    /// Resolved spec `name` used as filename stem when writing to disk.
+    pub name: String,
     /// Canonical `.usage.kdl` spec.
     pub spec: String,
     /// Companion `.rpc.kdl` wire mapping.
@@ -50,6 +169,28 @@ pub struct Transformed {
     pub errors_overlay: Option<String>,
     /// Bundled Draft 2020-12 JSON Schemas keyed by relative path (`schemas/...`).
     pub schemas: BTreeMap<String, Value>,
+}
+
+impl Transformed {
+    /// Write the spec, `.rpc.kdl` mapping, optional overlays, and JSON Schemas into `out_dir`.
+    pub fn write_to(&self, out_dir: &Path) -> Result<(), String> {
+        let stem = if self.name.is_empty() {
+            "rpc"
+        } else {
+            self.name.as_str()
+        };
+        OutputBundle {
+            name: stem,
+            spec: &self.spec,
+            sidecar_ext: "rpc",
+            sidecar: &self.rpc,
+            overlay: self.overlay.as_deref(),
+            errors_overlay: self.errors_overlay.as_deref(),
+            schemas: &self.schemas,
+            extra_files: Vec::new(),
+        }
+        .write_to(out_dir)
+    }
 }
 
 /// Errors returned while reading or transforming an OpenRPC document.
@@ -264,6 +405,7 @@ pub fn transform(document: &Value, options: &Options) -> Result<Transformed, Err
     let errors_overlay = has_errors.then(|| render_nodes(&err_tree.into_nodes()));
 
     Ok(Transformed {
+        name,
         spec: render_nodes(&spec_nodes),
         rpc: render_nodes(&rpc_nodes),
         overlay,
@@ -1001,182 +1143,6 @@ fn method_path(method: &str, flat: bool) -> Vec<String> {
 fn word(s: &str) -> String {
     let w = kebab_case(s);
     if w.is_empty() { "rpc".to_string() } else { w }
-}
-
-fn unique_flag_name(base: String, used: &mut BTreeSet<String>) -> String {
-    if used.insert(base.clone()) {
-        return base;
-    }
-    let mut idx = 2usize;
-    loop {
-        let c = format!("{base}-{idx}");
-        if used.insert(c.clone()) {
-            return c;
-        }
-        idx += 1;
-    }
-}
-
-fn kebab_case(s: &str) -> String {
-    let mut out = String::new();
-    let mut prev_lower = false;
-    for ch in s.chars() {
-        if !ch.is_ascii_alphanumeric() {
-            if !out.ends_with('-') && !out.is_empty() {
-                out.push('-');
-            }
-            prev_lower = false;
-        } else if ch.is_ascii_uppercase() {
-            if prev_lower && !out.ends_with('-') {
-                out.push('-');
-            }
-            out.push(ch.to_ascii_lowercase());
-            prev_lower = false;
-        } else {
-            out.push(ch);
-            prev_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
-        }
-    }
-    out.trim_matches('-').to_string()
-}
-
-fn one_line(s: &str) -> String {
-    s.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-#[derive(Clone)]
-struct Node {
-    name: String,
-    ty: Option<String>,
-    args: Vec<PropVal>,
-    props: Vec<(String, PropVal)>,
-    children: Vec<Node>,
-}
-
-#[derive(Clone)]
-enum PropVal {
-    Str(String),
-    Bool(bool),
-    Int(i64),
-}
-
-impl Node {
-    fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            ty: None,
-            args: Vec::new(),
-            props: Vec::new(),
-            children: Vec::new(),
-        }
-    }
-
-    fn ty(mut self, ty: impl Into<String>) -> Self {
-        self.ty = Some(ty.into());
-        self
-    }
-
-    fn arg(mut self, v: impl Into<String>) -> Self {
-        self.args.push(PropVal::Str(v.into()));
-        self
-    }
-
-    fn arg_bool(mut self, v: bool) -> Self {
-        self.args.push(PropVal::Bool(v));
-        self
-    }
-
-    fn prop(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
-        self.props.push((k.into(), PropVal::Str(v.into())));
-        self
-    }
-
-    fn prop_bool(mut self, k: impl Into<String>, v: bool) -> Self {
-        self.props.push((k.into(), PropVal::Bool(v)));
-        self
-    }
-
-    fn prop_int(mut self, k: impl Into<String>, v: i64) -> Self {
-        self.props.push((k.into(), PropVal::Int(v)));
-        self
-    }
-
-    fn push(&mut self, child: Node) {
-        self.children.push(child);
-    }
-
-    fn write(&self, indent: usize, out: &mut String) {
-        for _ in 0..indent {
-            out.push_str("    ");
-        }
-        out.push_str(&self.name);
-        if let Some(ty) = &self.ty {
-            out.push(' ');
-            out.push('(');
-            out.push_str(ty);
-            out.push(')');
-        }
-        for (i, arg) in self.args.iter().enumerate() {
-            if !(i == 0 && self.ty.is_some()) {
-                out.push(' ');
-            }
-            match arg {
-                PropVal::Str(s) => out.push_str(&kdl_str(s)),
-                PropVal::Bool(b) => out.push_str(if *b { "#true" } else { "#false" }),
-                PropVal::Int(n) => out.push_str(&n.to_string()),
-            }
-        }
-        for (k, v) in &self.props {
-            out.push(' ');
-            out.push_str(k);
-            out.push('=');
-            match v {
-                PropVal::Str(s) => out.push_str(&kdl_str(s)),
-                PropVal::Bool(b) => out.push_str(if *b { "#true" } else { "#false" }),
-                PropVal::Int(n) => out.push_str(&n.to_string()),
-            }
-        }
-        if !self.children.is_empty() {
-            out.push_str(" {\n");
-            for child in &self.children {
-                child.write(indent + 1, out);
-            }
-            for _ in 0..indent {
-                out.push_str("    ");
-            }
-            out.push('}');
-        }
-        out.push('\n');
-    }
-}
-
-fn render_nodes(nodes: &[Node]) -> String {
-    let mut out = String::new();
-    for node in nodes {
-        node.write(0, &mut out);
-    }
-    out
-}
-
-fn kdl_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 #[cfg(test)]

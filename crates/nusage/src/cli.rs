@@ -44,6 +44,8 @@ pub enum Commands {
     Plan(Plan),
     Validate(Validate),
     SchemaValue(SchemaValue),
+    Extract(crate::extract::Extract),
+    Plugin(crate::plugin_cmd::Plugin),
     Bridge(crate::cli_clients::Bridge),
     Rpc(crate::cli_clients::Rpc),
     Ws(crate::cli_clients::Ws),

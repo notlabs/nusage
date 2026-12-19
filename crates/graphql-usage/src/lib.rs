@@ -8,11 +8,131 @@
 #![warn(missing_docs)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use graphql_parser::query as gql_query;
 use graphql_parser::schema as gql_schema;
+use nusage_spec::emit::{
+    Node, OutputBundle, kebab_case, one_line, parse_header, render_nodes,
+    unique_name as unique_flag_name,
+};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use usage_rs::{Args, Run};
+
+/// CLI arguments shared by `graphql-usage` and `nus extract graphql`.
+///
+/// Convert a GraphQL schema (introspection JSON, SDL, or live `--introspect` / `--url` endpoint) into a canonical Usage spec (`<name>.usage.kdl`), `.graphql.kdl` wire mapping, overlay, and schemas.
+#[derive(Debug, Clone, Default, Args)]
+pub struct CliArgs {
+    /// Path to GraphQL introspection JSON or SDL file (omit when using `--introspect` / `--url`)
+    #[usage(value_hint = usage_rs::ValueHint::FilePath)]
+    pub schema: Option<PathBuf>,
+    /// Live GraphQL endpoint URL to introspect directly via POST
+    #[usage(long, visible_alias = "url")]
+    pub introspect: Option<String>,
+    /// Directory to write `<name>.usage.kdl`, `<name>.graphql.kdl`, overlay, and `schemas/` into
+    #[usage(long, short = 'o', value_hint = usage_rs::ValueHint::DirPath)]
+    pub out: Option<PathBuf>,
+    /// The spec's `name`
+    #[usage(long)]
+    pub name: Option<String>,
+    /// The spec's `bin` (defaults to `name`)
+    #[usage(long)]
+    pub bin: Option<String>,
+    /// GraphQL HTTP endpoint URL recorded in `.graphql.kdl` (defaults to `--introspect` URL)
+    #[usage(long)]
+    pub endpoint: Option<String>,
+    /// Authentication scheme(s) recorded in `.graphql.kdl` (`bearer`, `basic`, `header:<Name>`)
+    #[usage(long)]
+    pub auth: Vec<String>,
+    /// Bearer token used only during `--introspect`
+    #[usage(long)]
+    pub token: Option<String>,
+    /// Extra HTTP headers (`Key: Value`, repeatable) sent during `--introspect`
+    #[usage(long)]
+    pub header: Vec<String>,
+    /// Optional custom `.graphql` operation files to include as additional commands
+    #[usage(long, value_hint = usage_rs::ValueHint::FilePath)]
+    pub operation: Vec<PathBuf>,
+    /// Emit only commands from `--operation` (plus raw `query`), skipping auto-generated roots
+    #[usage(long)]
+    pub only_operations: bool,
+}
+
+impl CliArgs {
+    /// Load or introspect the GraphQL schema, transform it, and write `--out` or print the spec.
+    pub fn execute(&self) -> Result<(), String> {
+        let transformed = extract_from_args(self)?;
+        match &self.out {
+            Some(out) => transformed.write_to(out),
+            None => {
+                print!("{}", transformed.spec);
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Run for CliArgs {
+    type Output = Result<(), String>;
+
+    fn run(self) -> Self::Output {
+        self.execute()
+    }
+}
+
+/// Load a GraphQL schema from file or live endpoint and transform it according to `args`.
+pub fn extract_from_args(args: &CliArgs) -> Result<Transformed, String> {
+    let mut operations = Vec::new();
+    for path in &args.operation {
+        let text =
+            std::fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
+        operations.push(text);
+    }
+
+    let endpoint = args.endpoint.clone().or_else(|| args.introspect.clone());
+    let options = Options {
+        name: args.name.clone(),
+        bin: args.bin.clone(),
+        endpoint,
+        auths: args.auth.clone(),
+        operations,
+        only_operations: args.only_operations,
+    };
+
+    if let Some(url) = &args.introspect {
+        let client = reqwest::blocking::Client::new();
+        let mut req = client
+            .post(url)
+            .json(&json!({ "query": INTROSPECTION_QUERY }));
+        if let Some(token) = &args.token {
+            req = req.bearer_auth(token);
+        }
+        for raw in &args.header {
+            let (k, v) = parse_header(raw)?;
+            req = req.header(k, v);
+        }
+        let resp = req
+            .send()
+            .map_err(|err| format!("introspect {url}: {err}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().unwrap_or_default();
+            return Err(format!("introspect {url}: HTTP {status}\n{body}"));
+        }
+        let json_doc: Value = resp
+            .json()
+            .map_err(|err| format!("introspect {url}: invalid JSON: {err}"))?;
+        transform_introspection(&json_doc, &options).map_err(|e| e.to_string())
+    } else if let Some(path) = &args.schema {
+        let text =
+            std::fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
+        transform_text(&text, &options).map_err(|e| e.to_string())
+    } else {
+        Err("provide a schema file path or `--introspect <url>` / `--url <url>`".into())
+    }
+}
 
 /// Options controlling the generated spec, `.graphql.kdl` mapping, and overlay.
 #[derive(Debug, Clone, Default)]
@@ -34,6 +154,8 @@ pub struct Options {
 /// Generated spec, `.graphql.kdl` wire mapping, overlay, and bundled JSON Schemas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transformed {
+    /// Resolved spec `name` used as filename stem when writing to disk.
+    pub name: String,
     /// Canonical `.usage.kdl` spec.
     pub spec: String,
     /// Companion `.graphql.kdl` mapping.
@@ -42,6 +164,28 @@ pub struct Transformed {
     pub overlay: Option<String>,
     /// Bundled Draft 2020-12 JSON Schemas keyed by relative path (`schemas/...`).
     pub schemas: BTreeMap<String, Value>,
+}
+
+impl Transformed {
+    /// Write the spec, `.graphql.kdl` mapping, optional overlay, and JSON Schemas into `out_dir`.
+    pub fn write_to(&self, out_dir: &Path) -> Result<(), String> {
+        let stem = if self.name.is_empty() {
+            "graphql"
+        } else {
+            self.name.as_str()
+        };
+        OutputBundle {
+            name: stem,
+            spec: &self.spec,
+            sidecar_ext: "graphql",
+            sidecar: &self.graphql,
+            overlay: self.overlay.as_deref(),
+            errors_overlay: None,
+            schemas: &self.schemas,
+            extra_files: Vec::new(),
+        }
+        .write_to(out_dir)
+    }
 }
 
 /// Errors produced while reading a GraphQL schema or operation document.
@@ -858,6 +1002,7 @@ fn transform_schema(schema: &Schema, options: &Options) -> Result<Transformed, E
     gql_nodes.push(raw_gql);
 
     Ok(Transformed {
+        name,
         spec: render_nodes(&spec_nodes),
         graphql: render_nodes(&gql_nodes),
         overlay: (!overlay_nodes.is_empty()).then(|| render_nodes(&overlay_nodes)),
@@ -1321,20 +1466,6 @@ fn query_type_to_ref(ty: &gql_query::Type<'_, String>) -> TypeRef {
         gql_query::Type::NamedType(n) => TypeRef::Named(n.clone()),
         gql_query::Type::ListType(i) => TypeRef::List(Box::new(query_type_to_ref(i))),
         gql_query::Type::NonNullType(i) => TypeRef::NonNull(Box::new(query_type_to_ref(i))),
-    }
-}
-
-fn unique_flag_name(base: String, used: &mut BTreeSet<String>) -> String {
-    if used.insert(base.clone()) {
-        return base;
-    }
-    let mut idx = 2usize;
-    loop {
-        let candidate = format!("{base}-{idx}");
-        if used.insert(candidate.clone()) {
-            return candidate;
-        }
-        idx += 1;
     }
 }
 
@@ -1834,33 +1965,6 @@ fn input_type_json_schema(schema: &Schema, ty: &TypeRef, visiting: &mut BTreeSet
     wrapped
 }
 
-// ============================================================================
-// Formatting & Minimal KDL Emitter
-// ============================================================================
-
-fn kebab_case(s: &str) -> String {
-    let mut out = String::new();
-    let mut prev_lower = false;
-    for ch in s.chars() {
-        if ch == '_' || ch == ' ' || ch == '/' || ch == '.' {
-            if !out.ends_with('-') && !out.is_empty() {
-                out.push('-');
-            }
-            prev_lower = false;
-        } else if ch.is_ascii_uppercase() {
-            if prev_lower && !out.ends_with('-') {
-                out.push('-');
-            }
-            out.push(ch.to_ascii_lowercase());
-            prev_lower = false;
-        } else {
-            out.push(ch);
-            prev_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
-        }
-    }
-    out.trim_matches('-').to_string()
-}
-
 fn pascal_case(s: &str) -> String {
     let mut out = String::new();
     let mut cap = true;
@@ -1874,129 +1978,6 @@ fn pascal_case(s: &str) -> String {
             out.push(ch);
         }
     }
-    out
-}
-
-fn one_line(s: &str) -> String {
-    s.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-#[derive(Clone)]
-struct Node {
-    name: String,
-    ty: Option<String>,
-    args: Vec<String>,
-    props: Vec<(String, PropVal)>,
-    children: Vec<Node>,
-}
-
-#[derive(Clone)]
-enum PropVal {
-    Str(String),
-    Bool(bool),
-}
-
-impl Node {
-    fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            ty: None,
-            args: Vec::new(),
-            props: Vec::new(),
-            children: Vec::new(),
-        }
-    }
-
-    fn ty(mut self, ty: impl Into<String>) -> Self {
-        self.ty = Some(ty.into());
-        self
-    }
-
-    fn arg(mut self, v: impl Into<String>) -> Self {
-        self.args.push(v.into());
-        self
-    }
-
-    fn prop(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
-        self.props.push((k.into(), PropVal::Str(v.into())));
-        self
-    }
-
-    fn prop_bool(mut self, k: impl Into<String>, v: bool) -> Self {
-        self.props.push((k.into(), PropVal::Bool(v)));
-        self
-    }
-
-    fn push(&mut self, child: Node) {
-        self.children.push(child);
-    }
-
-    fn write(&self, indent: usize, out: &mut String) {
-        for _ in 0..indent {
-            out.push_str("    ");
-        }
-        out.push_str(&self.name);
-        if let Some(ty) = &self.ty {
-            out.push(' ');
-            out.push('(');
-            out.push_str(ty);
-            out.push(')');
-        }
-        for (i, arg) in self.args.iter().enumerate() {
-            if !(i == 0 && self.ty.is_some()) {
-                out.push(' ');
-            }
-            out.push_str(&kdl_str(arg));
-        }
-        for (k, v) in &self.props {
-            out.push(' ');
-            out.push_str(k);
-            out.push('=');
-            match v {
-                PropVal::Str(s) => out.push_str(&kdl_str(s)),
-                PropVal::Bool(b) => out.push_str(if *b { "#true" } else { "#false" }),
-            }
-        }
-        if !self.children.is_empty() {
-            out.push_str(" {\n");
-            for child in &self.children {
-                child.write(indent + 1, out);
-            }
-            for _ in 0..indent {
-                out.push_str("    ");
-            }
-            out.push('}');
-        }
-        out.push('\n');
-    }
-}
-
-fn render_nodes(nodes: &[Node]) -> String {
-    let mut out = String::new();
-    for node in nodes {
-        node.write(0, &mut out);
-    }
-    out
-}
-
-fn kdl_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
     out
 }
 
