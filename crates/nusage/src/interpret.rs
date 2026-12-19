@@ -83,14 +83,38 @@ fn route_with(
             format!("the tree at {} has no command `{path}`", root.display()),
         )
     })?;
-    let parsed = match route.parser().parse(&route.argv) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            if let Some(usage::error::UsageErr::MissingMountOutput(run)) = err.downcast_ref() {
-                return Err(route.missing_mount(run));
-            }
-            if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+    let parsed = match route.parser().explain(&route.argv) {
+        Ok(parsed) => {
+            if let Some(err) = parsed.errors.iter().find(|err| {
+                matches!(
+                    err,
+                    usage::error::UsageErr::Help(_) | usage::error::UsageErr::Version(_)
+                )
+            }) {
                 return Ok((Parsed::Help(err.to_string()), script.to_path_buf(), None));
+            }
+            if !parsed.errors.is_empty() {
+                let message = parsed
+                    .errors
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return Ok((Parsed::Rejected(message), script.to_path_buf(), None));
+            }
+            parsed
+        }
+        Err(err) => {
+            if let Some(usage_err) = err.downcast_ref::<usage::error::UsageErr>() {
+                match usage_err {
+                    usage::error::UsageErr::MissingMountOutput(run) => {
+                        return Err(route.missing_mount(run));
+                    }
+                    usage::error::UsageErr::Help(_) | usage::error::UsageErr::Version(_) => {
+                        return Ok((Parsed::Help(err.to_string()), script.to_path_buf(), None));
+                    }
+                    _ => {}
+                }
             }
             return Ok((
                 Parsed::Rejected(err.to_string()),
@@ -107,8 +131,13 @@ fn route_with(
         .iter()
         .find(|candidate| candidate.path == selected)
         .ok_or_else(|| Diagnostic::new(script, format!("no command for `{selected}`")))?;
-    let record =
-        usage_record(command, &parsed).map_err(|message| Diagnostic::new(script, message))?;
+    let record = usage_record_in(
+        command,
+        &parsed,
+        Some(&tree),
+        Some(&route.assembled.headers),
+    )
+    .map_err(|message| Diagnostic::new(script, message))?;
     let run = command
         .execution
         .script()
@@ -173,8 +202,9 @@ pub fn interpret(script: &Path, args: &[String]) -> Result<i32, Diagnostic> {
         output_contract.as_ref(),
         has_stdin,
     )?);
-    // The script's `$in` is standard input when something is piped in, read only if the
-    // script reads it. A terminal, a socket or a closed descriptor gives the script no input.
+    // The script's `$in` is standard input when something is piped in (a pipe, regular file,
+    // or Unix socket), read only if the script reads it. A terminal, character device (such
+    // as `/dev/null`), or closed descriptor gives the script no input.
     if has_stdin {
         nu.arg("--stdin");
     }
@@ -408,7 +438,12 @@ fn emit_input_boundary(
 
     let name_lit = serde_json::to_string(&input.name).unwrap_or_else(|_| "\"stdin\"".into());
     let ty_lit = serde_json::to_string(ty_str).unwrap_or_else(|_| "\"any\"".into());
-    code.push_str("let __nusage_in_raw = ($in | into string)\n");
+    let raw_binary = is_binary_text_input(input);
+    if raw_binary {
+        code.push_str("let __nusage_in_raw = ($in | into binary)\n");
+    } else {
+        code.push_str("let __nusage_in_raw = ($in | into string)\n");
+    }
 
     let (empty_expr, format_label, decode_expr, validate_lines, validate_from_decoded) = match (
         input.framing,
@@ -449,29 +484,22 @@ fn emit_input_boundary(
         ),
         (Framing::Text, _) => {
             let (empty, label, decode, from_decoded) = match input.ty.as_str() {
-                "int" => (
-                    "($__nusage_in_raw | str trim | is-empty)",
-                    "int".to_string(),
-                    format!(
-                        "try {{ $__nusage_in_raw | str trim | into int }} catch {{|__e| print --stderr (\"malformed int on stdin for input \" + {name_lit} + \": \" + $__e.msg); exit 2 }}"
-                    ),
-                    true,
-                ),
-                "float" => (
-                    "($__nusage_in_raw | str trim | is-empty)",
-                    "float".to_string(),
-                    format!(
-                        "try {{ $__nusage_in_raw | str trim | into float }} catch {{|__e| print --stderr (\"malformed float on stdin for input \" + {name_lit} + \": \" + $__e.msg); exit 2 }}"
-                    ),
-                    true,
-                ),
-                "bool" => (
-                    "($__nusage_in_raw | str trim | is-empty)",
-                    "bool".to_string(),
-                    format!(
-                        "try {{ $__nusage_in_raw | str trim | into bool }} catch {{|__e| print --stderr (\"malformed bool on stdin for input \" + {name_lit} + \": \" + $__e.msg); exit 2 }}"
-                    ),
-                    true,
+                "int" | "float" | "bool" | "datetime" | "duration" | "filesize" => {
+                    let ty = input.ty.as_str();
+                    (
+                        "($__nusage_in_raw | str trim | is-empty)",
+                        ty.to_string(),
+                        format!(
+                            "try {{ $__nusage_in_raw | str trim | into {ty} }} catch {{|__e| print --stderr (\"malformed {ty} on stdin for input \" + {name_lit} + \": \" + $__e.msg); exit 2 }}"
+                        ),
+                        true,
+                    )
+                }
+                _ if raw_binary => (
+                    "($__nusage_in_raw | is-empty)",
+                    "binary".to_string(),
+                    "$__nusage_in_raw".to_string(),
+                    false,
                 ),
                 _ => (
                     "($__nusage_in_raw | is-empty)",
@@ -611,17 +639,37 @@ fn written(text: &str) -> std::io::Result<PathBuf> {
     Ok(file)
 }
 
-/// Whether standard input is a pipe or a regular file: what `/dev/stdin` opens as a stream.
+/// Whether a `Framing::Text` input expects raw binary bytes rather than UTF-8 text.
+fn is_binary_text_input(input: &StructuredInput) -> bool {
+    if input.framing != Framing::Text || matches!(input.encoder, Encoder::To { lines: false, .. }) {
+        return false;
+    }
+    match nusage_model::nu_type(&input.ty) {
+        Ok(nu_protocol::Type::Binary) => true,
+        Ok(nu_protocol::Type::OneOf(arms)) => {
+            arms.iter().any(|t| matches!(t, nu_protocol::Type::Binary))
+                && !arms
+                    .iter()
+                    .any(|t| matches!(t, nu_protocol::Type::String | nu_protocol::Type::Any))
+        }
+        _ => input.ty.as_str().trim() == "binary",
+    }
+}
+
+/// Whether standard input is a pipe, regular file, or Unix socket: what `/dev/stdin` exposes as a readable stream.
 #[cfg(unix)]
-fn stdin_is_stream() -> bool {
+pub(crate) fn stdin_is_stream() -> bool {
     use std::os::unix::fs::FileTypeExt;
     std::fs::metadata("/dev/stdin")
-        .map(|meta| meta.file_type().is_fifo() || meta.file_type().is_file())
+        .map(|meta| {
+            let ft = meta.file_type();
+            ft.is_fifo() || ft.is_file() || ft.is_socket()
+        })
         .unwrap_or(false)
 }
 
 #[cfg(not(unix))]
-fn stdin_is_stream() -> bool {
+pub(crate) fn stdin_is_stream() -> bool {
     false
 }
 
@@ -629,6 +677,15 @@ fn stdin_is_stream() -> bool {
 pub(crate) fn usage_record(
     command: &nusage_model::Command,
     parsed: &ParseOutput,
+) -> Result<Value, String> {
+    usage_record_in(command, parsed, None, None)
+}
+
+fn usage_record_in(
+    command: &nusage_model::Command,
+    parsed: &ParseOutput,
+    tree: Option<&nusage_model::CommandTree>,
+    headers: Option<&std::collections::BTreeMap<nusage_spec::CommandPath, nusage_spec::Header>>,
 ) -> Result<Value, String> {
     use crate::binding::Usage;
     let mut record = Usage::bind(
@@ -661,23 +718,213 @@ pub(crate) fn usage_record(
         }
         record.clause = Some((key, Value::list(rows, Span::unknown())));
     }
-    // Whatever else the call bound on the way to the command, as usage reports it: an
-    // ancestor's own flag before a default subcommand's word, a sigil argument. A declared
-    // parameter is typed and defaulted above; these are as bound.
+    // Whatever else the call bound on the way to the command: non-global ancestor
+    // parameters, hidden flags, or sigil arguments. Apply any declared KDL type
+    // annotation from the declaring command before falling back to untyped values.
+    let chain = path_chain(&command.path);
     for (arg, value) in &parsed.args {
         let name = nusage_model::identifier(&arg.name).key;
         if !record.args.iter().any(|(key, _)| *key == name) {
-            record.args.push((name, as_bound(value)));
+            let bound = bind_extra_arg(command, arg, value, &chain, tree, headers)?;
+            record.args.push((name, bound));
         }
     }
     for (flag, value) in &parsed.flags {
         let name = nusage_model::identifier(&flag.name).key;
         if !record.flags.iter().any(|(key, _)| *key == name) {
-            record.flags.push((name, as_bound(value)));
+            let bound = bind_extra_flag(command, flag, value, &chain, tree, headers)?;
+            record.flags.push((name, bound));
         }
     }
     record.external.clone_from(&parsed.external);
     Ok(record.value())
+}
+
+/// Command paths from `selected` up to the root, innermost first.
+fn path_chain(selected: &nusage_spec::CommandPath) -> Vec<nusage_spec::CommandPath> {
+    let words = selected.words();
+    (0..=words.len())
+        .rev()
+        .map(|len| nusage_spec::CommandPath(words[..len].to_vec()))
+        .collect()
+}
+
+fn bind_extra_arg(
+    selected: &nusage_model::Command,
+    arg: &usage::SpecArg,
+    value: &ParseValue,
+    chain: &[nusage_spec::CommandPath],
+    tree: Option<&nusage_model::CommandTree>,
+    headers: Option<&std::collections::BTreeMap<nusage_spec::CommandPath, nusage_spec::Header>>,
+) -> Result<Value, String> {
+    for path in chain {
+        if *path != selected.path
+            && let Some(param) = tree
+                .and_then(|t| t.commands.iter().find(|c| &c.path == path))
+                .and_then(|c| c.positionals.iter().find(|p| p.usage_name == arg.name))
+        {
+            return positional_value(param, Some(value));
+        }
+        if let Some(node) = headers
+            .and_then(|h| h.get(path))
+            .and_then(|header| arg_header_node(header, arg))
+        {
+            let ty = declared_nu_type(node);
+            return as_bound_arg(arg, value, ty.as_ref());
+        }
+    }
+    as_bound_arg(arg, value, None)
+}
+
+fn bind_extra_flag(
+    selected: &nusage_model::Command,
+    flag: &usage::SpecFlag,
+    value: &ParseValue,
+    chain: &[nusage_spec::CommandPath],
+    tree: Option<&nusage_model::CommandTree>,
+    headers: Option<&std::collections::BTreeMap<nusage_spec::CommandPath, nusage_spec::Header>>,
+) -> Result<Value, String> {
+    for path in chain {
+        if *path != selected.path
+            && let Some(param) = tree
+                .and_then(|t| t.commands.iter().find(|c| &c.path == path))
+                .and_then(|c| c.flags.iter().find(|p| p.usage_name == flag.name))
+        {
+            return flag_value(param, Some(value));
+        }
+        if let Some(node) = headers
+            .and_then(|h| h.get(path))
+            .and_then(|header| flag_header_node(header, flag))
+        {
+            let ty = declared_nu_type(node);
+            return as_bound_flag(flag, value, ty.as_ref());
+        }
+    }
+    as_bound_flag(flag, value, None)
+}
+
+fn declared_nu_type(node: &nusage_spec::HeaderNode) -> Option<nusage_model::NuType> {
+    let raw = node.value_type()?.trim();
+    if raw.is_empty() || is_task_type_annotation(raw) {
+        return None;
+    }
+    Some(nusage_model::NuType(raw.to_string()))
+}
+
+fn is_task_type_annotation(raw: &str) -> bool {
+    if nusage_spec::is_task_type_name(raw) {
+        return true;
+    }
+    let Some(inner) = raw.strip_prefix("oneof<").and_then(|s| s.strip_suffix('>')) else {
+        return false;
+    };
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                if nusage_spec::is_task_type_name(inner[start..i].trim()) {
+                    return true;
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    nusage_spec::is_task_type_name(inner[start..].trim())
+}
+
+fn arg_header_node<'a>(
+    header: &'a nusage_spec::Header,
+    arg: &usage::SpecArg,
+) -> Option<&'a nusage_spec::HeaderNode> {
+    header.all_nodes().find(|node| {
+        node.name == "arg"
+            && node.first.as_deref().is_some_and(|first| {
+                first
+                    .trim()
+                    .trim_end_matches("...")
+                    .trim_matches(|c| matches!(c, '<' | '>' | '[' | ']'))
+                    .trim_start_matches("-- ")
+                    .trim()
+                    == arg.name
+            })
+    })
+}
+
+fn flag_header_node<'a>(
+    header: &'a nusage_spec::Header,
+    flag: &usage::SpecFlag,
+) -> Option<&'a nusage_spec::HeaderNode> {
+    header.all_nodes().find(|node| {
+        node.name == "flag"
+            && node.first.as_deref().is_some_and(|first| {
+                first.split_whitespace().any(|word| {
+                    let word = word.split('=').next().unwrap_or(word);
+                    flag.long.iter().any(|long| word == format!("--{long}"))
+                        || flag.short.iter().any(|short| word == format!("-{short}"))
+                })
+            })
+    })
+}
+
+fn as_bound_arg(
+    arg: &usage::SpecArg,
+    value: &ParseValue,
+    ty: Option<&nusage_model::NuType>,
+) -> Result<Value, String> {
+    let span = Span::unknown();
+    let convert = |text: &str| match ty {
+        Some(ty) => value_from_text(text, ty),
+        None => Ok(Value::string(text, span)),
+    };
+    Ok(match value {
+        ParseValue::String(text) if arg.var => Value::list(vec![convert(text)?], span),
+        ParseValue::String(text) => convert(text)?,
+        ParseValue::MultiString(items) => Value::list(
+            items
+                .iter()
+                .map(|item| convert(item))
+                .collect::<Result<_, _>>()?,
+            span,
+        ),
+        ParseValue::Bool(flag) => Value::bool(*flag, span),
+        ParseValue::MultiBool(flags) => {
+            Value::int(flags.iter().filter(|on| **on).count() as i64, span)
+        }
+    })
+}
+
+fn as_bound_flag(
+    flag: &usage::SpecFlag,
+    value: &ParseValue,
+    ty: Option<&nusage_model::NuType>,
+) -> Result<Value, String> {
+    let span = Span::unknown();
+    let convert = |text: &str| match ty {
+        Some(ty) => value_from_text(text, ty),
+        None => Ok(Value::string(text, span)),
+    };
+    let repeated = flag.var || flag.arg.as_ref().is_some_and(|a| a.var);
+    Ok(match value {
+        ParseValue::String(text) if repeated => Value::list(vec![convert(text)?], span),
+        ParseValue::String(text) => convert(text)?,
+        ParseValue::MultiString(items) => Value::list(
+            items
+                .iter()
+                .map(|item| convert(item))
+                .collect::<Result<_, _>>()?,
+            span,
+        ),
+        ParseValue::Bool(on) if flag.count => Value::int(i64::from(*on), span),
+        ParseValue::Bool(on) => Value::bool(*on, span),
+        ParseValue::MultiBool(flags) if flag.count => Value::int(flags.len() as i64, span),
+        ParseValue::MultiBool(flags) => {
+            Value::int(flags.iter().filter(|on| **on).count() as i64, span)
+        }
+    })
 }
 
 fn positional_value(param: &Param, found: Option<&ParseValue>) -> Result<Value, String> {
@@ -712,22 +959,6 @@ fn positional_value(param: &Param, found: Option<&ParseValue>) -> Result<Value, 
             ));
         }
     })
-}
-
-/// A value as usage bound it, untyped: text, a list of text, a switch, a count.
-fn as_bound(value: &ParseValue) -> Value {
-    let span = Span::unknown();
-    match value {
-        ParseValue::String(text) => Value::string(text, span),
-        ParseValue::MultiString(items) => Value::list(
-            items.iter().map(|item| Value::string(item, span)).collect(),
-            span,
-        ),
-        ParseValue::Bool(flag) => Value::bool(*flag, span),
-        ParseValue::MultiBool(flags) => {
-            Value::int(flags.iter().filter(|on| **on).count() as i64, span)
-        }
-    }
 }
 
 fn flag_value(param: &Param, found: Option<&ParseValue>) -> Result<Value, String> {
