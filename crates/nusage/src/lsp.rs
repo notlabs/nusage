@@ -482,9 +482,16 @@ impl Document {
     /// The line of the header's first node, from 0.
     fn header_line(&self) -> Option<usize> {
         self.text.split('\n').position(|line| {
-            ["#USAGE", "#[USAGE]", "# [USAGE]"]
-                .iter()
-                .any(|prefix| line.starts_with(prefix))
+            [
+                "#USAGE",
+                "#[USAGE]",
+                "# [USAGE]",
+                "#NUSAGE",
+                "#[NUSAGE]",
+                "# [NUSAGE]",
+            ]
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
         })
     }
 
@@ -819,5 +826,54 @@ mod tests {
         let mut stream = io::Cursor::new(format!("{whole}Content-Length: 40\r\n\r\n{{\"id\""));
         assert_eq!(read_message(&mut stream).unwrap(), Some(json!({})));
         assert_eq!(read_message(&mut stream).unwrap(), None);
+    }
+
+    #[test]
+    fn header_line_recognizes_usage_and_nusage_prefixes() {
+        for prefix in [
+            "#USAGE",
+            "#[USAGE]",
+            "# [USAGE]",
+            "#NUSAGE",
+            "#[NUSAGE]",
+            "# [NUSAGE]",
+        ] {
+            let doc = Document {
+                path: PathBuf::from("/x.nu"),
+                text: format!("#!/usr/bin/env nus\n# ordinary comment\n{prefix} arg \"<id>\"\n"),
+                analysis: None,
+            };
+            assert_eq!(doc.header_line(), Some(2), "prefix {prefix}");
+        }
+        let no_header = Document {
+            path: PathBuf::from("/x.nu"),
+            text: "#!/usr/bin/env nus\n# just a comment\n1\n".into(),
+            analysis: None,
+        };
+        assert_eq!(no_header.header_line(), None);
+    }
+
+    #[test]
+    fn kakehashi_queries_cover_nusage_and_nus_run() {
+        let nu_q = include_str!("kakehashi/queries/nu/injections.scm");
+        assert!(nu_q.contains("^#NUSAGE"), "{nu_q}");
+        assert!(
+            nu_q.contains("(#offset! @injection.content 0 7 0 1)"),
+            "{nu_q}"
+        );
+        assert!(nu_q.contains("^#\\\\[NUSAGE\\\\]"), "{nu_q}");
+        assert!(
+            nu_q.contains("(#offset! @injection.content 0 9 0 1)"),
+            "{nu_q}"
+        );
+        assert!(nu_q.contains("^# \\\\[NUSAGE\\\\]"), "{nu_q}");
+        assert!(
+            nu_q.contains("(#offset! @injection.content 0 10 0 1)"),
+            "{nu_q}"
+        );
+
+        let kdl_q = include_str!("kakehashi/queries/kdl/injections.scm");
+        assert!(kdl_q.contains("(nus|nu)"), "{kdl_q}");
+        assert!(!kdl_q.contains("(nusage|nu)"), "{kdl_q}");
     }
 }

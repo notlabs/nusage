@@ -1,0 +1,253 @@
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn temp_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("nusage-check-reg-{label}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn nus_check_rejects_broken_nu_syntax_type_errors_and_usage_arg_typos() {
+    let dir = temp_dir("syntax-and-usage");
+    let nus = env!("CARGO_BIN_EXE_nus");
+
+    // 1. Broken Nu syntax in a `#!/usr/bin/env nus` script must fail `nus check`.
+    let broken_syntax = dir.join("broken_syntax.nu");
+    fs::write(
+        &broken_syntax,
+        "#!/usr/bin/env nus\n#USAGE arg \"<name>\"\nlet x = (\n",
+    )
+    .unwrap();
+    let out = Command::new(nus)
+        .args(["check"])
+        .arg(&broken_syntax)
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "nus check must fail on broken Nu syntax: {out:?}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("nu_parse_error"), "{stderr}");
+
+    // 2. Nu type mismatch must fail `nus check`.
+    let type_err = dir.join("type_err.nu");
+    fs::write(
+        &type_err,
+        "#!/usr/bin/env nus\n#USAGE arg \"<name>\"\nlet x: int = \"not_an_int\"\n$x\n",
+    )
+    .unwrap();
+    let out = Command::new(nus)
+        .args(["check"])
+        .arg(&type_err)
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "nus check must fail on Nu type mismatch: {out:?}"
+    );
+
+    // 3. `$usage.args.typo` must fail `nus check` instead of silently exiting 0.
+    let typo = dir.join("usage_typo.nu");
+    fs::write(
+        &typo,
+        "#!/usr/bin/env nus\n#USAGE arg \"<name>\"\n$usage.args.typo\n",
+    )
+    .unwrap();
+    let out = Command::new(nus)
+        .args(["check"])
+        .arg(&typo)
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "nus check must fail on $usage.args.typo: {out:?}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("$usage.args.typo"), "{stderr}");
+
+    // 4. Aliased `$usage.args` typo (`let a = $usage.args; $a.missing`) must also fail.
+    let alias_typo = dir.join("alias_typo.nu");
+    fs::write(
+        &alias_typo,
+        "#!/usr/bin/env nus\n#USAGE arg \"<name>\"\nlet a = $usage.args\n$a.missing\n",
+    )
+    .unwrap();
+    let out = Command::new(nus)
+        .args(["check"])
+        .arg(&alias_typo)
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "nus check must fail on aliased $usage.args.missing: {out:?}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("$usage.args.missing"), "{stderr}");
+
+    // 5. Plain `.nu` script with broken syntax must also fail `nus check`.
+    let plain_broken = dir.join("plain_broken.nu");
+    fs::write(&plain_broken, "def f [] {\n  let y = [\n}\n").unwrap();
+    let out = Command::new(nus)
+        .args(["check"])
+        .arg(&plain_broken)
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "nus check must fail on broken plain .nu syntax: {out:?}"
+    );
+
+    // 6. Valid control passes cleanly.
+    let valid = dir.join("valid.nu");
+    fs::write(
+        &valid,
+        "#!/usr/bin/env nus\n#USAGE arg \"<name>\"\n$usage.args.name\n",
+    )
+    .unwrap();
+    let out = Command::new(nus)
+        .args(["check"])
+        .arg(&valid)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "expected valid script to pass nus check: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nus_check_directory_traverses_mod_nu_and_child_subcommands() {
+    let dir = temp_dir("dir-tree");
+    let tree = dir.join("cli");
+    fs::create_dir_all(tree.join("sub")).unwrap();
+    fs::write(
+        tree.join("mod.nu"),
+        "#!/usr/bin/env nus\n#USAGE subcommand_required #true\n",
+    )
+    .unwrap();
+    fs::write(
+        tree.join("good.nu"),
+        "#!/usr/bin/env nus\n#USAGE arg \"<id>\"\n$usage.args.id\n",
+    )
+    .unwrap();
+    fs::write(
+        tree.join("bad_syntax.nu"),
+        "#!/usr/bin/env nus\n#USAGE arg \"<id>\"\nlet x = (\n",
+    )
+    .unwrap();
+    fs::write(
+        tree.join("sub/mod.nu"),
+        "#!/usr/bin/env nus\n#USAGE subcommand_required #true\n",
+    )
+    .unwrap();
+    fs::write(
+        tree.join("sub/typo.nu"),
+        "#!/usr/bin/env nus\n#USAGE arg \"<target>\"\n$usage.args.nonexistent\n",
+    )
+    .unwrap();
+
+    let nus = env!("CARGO_BIN_EXE_nus");
+    let out = Command::new(nus)
+        .args(["check"])
+        .arg(&tree)
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "nus check <dir> must fail when child subcommands are broken: {out:?}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("bad_syntax.nu"),
+        "expected bad_syntax.nu in stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("typo.nu") && stderr.contains("$usage.args.nonexistent"),
+        "expected sub/typo.nu in stderr:\n{stderr}"
+    );
+
+    // Fix both broken children; now `nus check <dir>` must pass cleanly.
+    fs::write(
+        tree.join("bad_syntax.nu"),
+        "#!/usr/bin/env nus\n#USAGE arg \"<id>\"\n$usage.args.id\n",
+    )
+    .unwrap();
+    fs::write(
+        tree.join("sub/typo.nu"),
+        "#!/usr/bin/env nus\n#USAGE arg \"<target>\"\n$usage.args.target\n",
+    )
+    .unwrap();
+    let ok = Command::new(nus)
+        .args(["check"])
+        .arg(&tree)
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "expected fixed command tree to pass nus check:\n{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nus_check_emits_warn_diagnostics_to_stderr() {
+    let dir = temp_dir("warn-stderr");
+    let spec = dir.join("gate.usage.kdl");
+    fs::write(
+        &spec,
+        r#"name "gate"
+bin "gate"
+cmd "verify" {
+    nusage-error "Drift" code=2 channel="none"
+}
+"#,
+    )
+    .unwrap();
+
+    // Generate the wrapper module so `gate verify` resolves in `nu_parser` cleanly.
+    let mod_path = dir.join("gate.nu");
+    let generated = nusage::generate(&spec, Some(&mod_path)).unwrap();
+    fs::write(&mod_path, generated).unwrap();
+
+    // Script handles `Ok` and `Drift` exhaustively, plus an extra `Ghost` arm that triggers `unknown_error_variant` (level == "warn").
+    let script = dir.join("check_warn.nu");
+    fs::write(
+        &script,
+        format!(
+            "#!/usr/bin/env nus\nuse {:?} *\nmatch (gate verify) {{\n    {{ _tag: \"Ok\", value: $v }} => $v\n    {{ _tag: \"Err\", error: {{ _tag: \"Drift\", data: $_ }} }} => \"drift\"\n    {{ _tag: \"Err\", error: {{ _tag: \"Ghost\", data: $_ }} }} => \"ghost\"\n}}\n",
+            mod_path.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let nus = env!("CARGO_BIN_EXE_nus");
+    let out = Command::new(nus)
+        .args(["check", "--spec"])
+        .arg(&spec)
+        .arg(&script)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "warning-only check should still exit 0:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("warning:")
+            && stderr.contains("unknown_error_variant")
+            && stderr.contains("Ghost"),
+        "expected unknown_error_variant warning on stderr, got:\n{stderr}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

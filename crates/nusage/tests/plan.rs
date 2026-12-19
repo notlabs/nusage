@@ -68,7 +68,7 @@ if $usage.flags.live {
         ..Default::default()
     };
 
-    // 1. Offline mode (--live omitted -> false): prunes `demo export` and classifies as pure!
+    // 1. Offline mode (--live omitted -> false): prunes `demo export` and refines observe -> workspace (writes merged.kdl)!
     let report_offline = plan(
         &script,
         &PlanOptions {
@@ -84,13 +84,13 @@ if $usage.flags.live {
     );
     assert_eq!(report_offline.schema_version, 3);
     assert_eq!(report_offline.static_audit.verdict, "observe");
-    assert_eq!(report_offline.partial_eval.verdict, "pure");
+    assert_eq!(report_offline.partial_eval.verdict, "workspace");
     assert_eq!(report_offline.analysis.kind, AnalysisKind::Closed);
     assert_eq!(
         report_offline.analysis.effect_status,
-        EffectStatus::EffectFree
+        EffectStatus::Effectful
     );
-    assert!(report_offline.analysis.pure);
+    assert!(!report_offline.analysis.pure);
     assert_eq!(report_offline.partial_eval.pruned_branches, 1);
     assert_eq!(
         report_offline.partial_eval.concrete_reads,
@@ -547,8 +547,9 @@ mergiraf merge a.toml b.toml c.toml -o out.toml
         Some(helper.to_string_lossy().as_ref())
     );
     assert_eq!(rep_file.analysis.kind, AnalysisKind::Closed);
-    assert_eq!(rep_file.analysis.effect_status, EffectStatus::EffectFree);
-    assert!(rep_file.analysis.pure);
+    assert_eq!(rep_file.analysis.effect_status, EffectStatus::Effectful);
+    assert!(!rep_file.analysis.pure);
+    assert_eq!(rep_file.partial_eval.verdict, "workspace");
     assert_matches_plan_schema(&rep_file, &dir, "mise-context-file-task");
 
     // Passing the matching file path with its own file-backed task context succeeds too.

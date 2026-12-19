@@ -9,33 +9,41 @@ use crate::{SyntaxError, Type};
 static ENGINE: LazyLock<EngineState> = LazyLock::new(nu_cmd_lang::create_default_context);
 
 /// A value as NUON, on one line, written by Nushell's own `nuon` crate.
-pub fn nuon(value: &Value) -> String {
+/// Returns an error when the value has no NUON representation (for example closures, custom values, or errors).
+pub fn try_nuon(value: &Value) -> Result<String, SyntaxError> {
     nuon::to_nuon(&ENGINE, value, nuon::ToNuonConfig::default())
-        .expect("a signature default has no closures or custom values")
+        .map_err(|err| SyntaxError(err.to_string()))
+}
+
+/// A value as NUON, on one line, written by Nushell's own `nuon` crate.
+pub fn nuon(value: &Value) -> String {
+    try_nuon(value).expect("a signature default has no closures or custom values")
+}
+
+/// Fallible [`default_text`]: a value as a signature's default or Nu expression, parenthesizing datetimes.
+pub fn try_default_text(value: &Value) -> Result<String, SyntaxError> {
+    let text = try_nuon(value)?;
+    Ok(match value {
+        Value::Date { .. } => format!("({text})"),
+        _ => text,
+    })
 }
 
 /// A value as a signature's default: its NUON, in parentheses for a datetime, which a signature reads bare as something else.
 pub fn default_text(value: &Value) -> String {
-    match value {
-        Value::Date { .. } => format!("({})", nuon(value)),
-        _ => nuon(value),
-    }
+    try_default_text(value).expect("a signature default has no closures or custom values")
 }
 
 /// Whether Nushell's parser accepts the value as a default for a parameter of the type: the signature `[p: <ty> = <default>]` is parsed, and its error, if any, is the answer.
 /// This is the parser's own compatibility rule, coercions included, not a second one.
 pub fn check_default(ty: &Type, value: &Value) -> Result<(), SyntaxError> {
-    let source = format!(
-        "def __nusage_probe [p: {} = {}] {{}}",
-        ty.as_str(),
-        default_text(value)
-    );
+    let default = try_default_text(value)?;
+    let source = format!("def __nusage_probe [p: {} = {default}] {{}}", ty.as_str());
     let mut working_set = StateWorkingSet::new(&ENGINE);
     nu_parser::parse(&mut working_set, None, source.as_bytes(), false);
     match working_set.parse_errors.first() {
         Some(err) => Err(SyntaxError(format!(
-            "`{}` is not a default Nushell accepts for a `{}`: {err}",
-            default_text(value),
+            "`{default}` is not a default Nushell accepts for a `{}`: {err}",
             ty.as_str()
         ))),
         None => Ok(()),
@@ -82,5 +90,24 @@ mod tests {
         assert!(check_default(&ty("datetime"), &Value::test_date(Default::default())).is_ok());
         assert!(check_default(&ty("int"), &Value::test_float(1.5)).is_err());
         assert!(check_default(&ty("datetime"), &Value::test_string("latest")).is_err());
+    }
+
+    #[test]
+    fn try_nuon_is_fallible_on_non_nuon_values() {
+        assert_eq!(try_nuon(&Value::test_string("ok")).unwrap(), "\"ok\"");
+        assert!(
+            try_default_text(&Value::test_date(Default::default()))
+                .unwrap()
+                .starts_with('(')
+        );
+        let closure = Value::closure(
+            nu_protocol::engine::Closure {
+                block_id: nu_protocol::BlockId::new(0),
+                captures: Vec::new(),
+            },
+            nu_protocol::Span::test_data(),
+        );
+        assert!(try_nuon(&closure).is_err());
+        assert!(try_default_text(&closure).is_err());
     }
 }
