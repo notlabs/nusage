@@ -1,16 +1,22 @@
-//! Persistent `rmcp` MCP client pool supporting both stateful stdio child processes and Streamable HTTP servers, plus full server introspection (`tools`, `resources`, `prompts`) and `completion/complete`.
+//! Persistent `rmcp` MCP client pool supporting stateful stdio child processes and Streamable HTTP servers, full server introspection (`tools`, `resources`, `resource_templates`, `prompts`), `completion/complete`, server notifications (`progress`, `logging`, `list_changed`, `resource_updated`), elicitation handling, and OAuth2 bearer refresh.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
+use rmcp::handler::client::ClientHandler;
+#[allow(deprecated)]
+use rmcp::model::LoggingMessageNotificationParam;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, GetPromptRequestParams, JsonObject, Prompt,
-    ReadResourceRequestParams, Resource, Tool,
+    CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, ElicitRequestParams,
+    ElicitResult, ElicitationAction, ElicitationCapability, ErrorData as McpErrorData,
+    FormElicitationCapability, GetPromptRequestParams, Implementation, JsonObject,
+    ProgressNotificationParam, Prompt, ReadResourceRequestParams, Resource, ResourceTemplate,
+    ResourceUpdatedNotificationParam, Tool, UrlElicitationCapability,
 };
-use rmcp::service::{RoleClient, RunningService, ServiceExt};
+use rmcp::service::{NotificationContext, RequestContext, RoleClient, RunningService, ServiceExt};
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransportConfig, StreamableHttpError,
 };
@@ -18,10 +24,12 @@ use rmcp::transport::{DynamicTransportError, StreamableHttpClientTransport, Toki
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::process::Command;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, RwLock, broadcast};
 use tokio_util::sync::CancellationToken;
 
-use crate::Error;
+use crate::{Error, bridge_http_client};
+
+const MAX_BUFFERED_MCP_EVENTS: usize = 512;
 
 /// Identifies a pooled MCP client session.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -63,19 +71,209 @@ impl McpTarget {
 pub struct Introspected {
     pub tools: Vec<Tool>,
     pub resources: Vec<Resource>,
+    #[serde(default)]
+    pub resource_templates: Vec<ResourceTemplate>,
     pub prompts: Vec<Prompt>,
+}
+
+/// Server-pushed MCP notifications captured by [`McpClientHandler`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum McpEvent {
+    Progress {
+        progress_token: Value,
+        progress: f64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        total: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+    Log {
+        level: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        logger: Option<String>,
+        data: Value,
+    },
+    ListChanged {
+        list: String,
+    },
+    ResourceUpdated {
+        uri: String,
+    },
+}
+
+/// Callback invoked when an MCP server issues an `elicitation/create` request.
+pub type ElicitationHandler =
+    Arc<dyn Fn(ElicitRequestParams) -> Result<ElicitResult, McpErrorData> + Send + Sync>;
+
+/// OAuth2 `refresh_token` configuration for refreshing HTTP MCP bearer tokens on 401 responses.
+#[derive(Debug, Clone)]
+pub struct OAuth2RefreshConfig {
+    pub token_url: String,
+    pub refresh_token: String,
+    pub client_id: String,
+    pub client_secret: Option<String>,
+    pub scope: Option<String>,
+}
+
+#[derive(Default)]
+struct HandlerState {
+    cached_catalog: RwLock<Option<Introspected>>,
+    events: AsyncMutex<VecDeque<McpEvent>>,
+}
+
+/// [`ClientHandler`] for pooled `rmcp` sessions: captures progress, log, and list-change notifications, invalidates cached server catalogs on `list_changed`, and dispatches elicitation requests to an optional host callback.
+#[derive(Clone)]
+pub struct McpClientHandler {
+    state: Arc<HandlerState>,
+    event_tx: broadcast::Sender<McpEvent>,
+    elicitation: Option<ElicitationHandler>,
+}
+
+impl McpClientHandler {
+    fn new(elicitation: Option<ElicitationHandler>) -> Self {
+        let (event_tx, _) = broadcast::channel(256);
+        Self {
+            state: Arc::new(HandlerState::default()),
+            event_tx,
+            elicitation,
+        }
+    }
+
+    async fn push_event(&self, event: McpEvent) {
+        {
+            let mut guard = self.state.events.lock().await;
+            if guard.len() >= MAX_BUFFERED_MCP_EVENTS {
+                guard.pop_front();
+            }
+            guard.push_back(event.clone());
+        }
+        let _ = self.event_tx.send(event);
+    }
+
+    async fn invalidate_catalog(&self, list: &str) {
+        *self.state.cached_catalog.write().await = None;
+        self.push_event(McpEvent::ListChanged {
+            list: list.to_string(),
+        })
+        .await;
+    }
+
+    async fn cached_catalog(&self) -> Option<Introspected> {
+        self.state.cached_catalog.read().await.clone()
+    }
+
+    async fn store_catalog(&self, catalog: Introspected) {
+        *self.state.cached_catalog.write().await = Some(catalog);
+    }
+
+    async fn events(&self) -> Vec<McpEvent> {
+        self.state.events.lock().await.iter().cloned().collect()
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<McpEvent> {
+        self.event_tx.subscribe()
+    }
+}
+
+impl ClientHandler for McpClientHandler {
+    fn get_info(&self) -> ClientConfig {
+        let mut info = ClientConfig::default();
+        info.client_info = Implementation::new("nusage-client", env!("CARGO_PKG_VERSION"));
+        if self.elicitation.is_some() {
+            let mut caps = ClientCapabilities::default();
+            caps.elicitation = Some(
+                ElicitationCapability::new()
+                    .with_form(FormElicitationCapability::default())
+                    .with_url(UrlElicitationCapability::default()),
+            );
+            info.capabilities = caps;
+        }
+        info
+    }
+
+    async fn on_progress(
+        &self,
+        params: ProgressNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        let token = serde_json::to_value(&params.progress_token).unwrap_or(Value::Null);
+        self.push_event(McpEvent::Progress {
+            progress_token: token,
+            progress: params.progress,
+            total: params.total,
+            message: params.message,
+        })
+        .await;
+    }
+
+    #[allow(deprecated)]
+    async fn on_logging_message(
+        &self,
+        params: LoggingMessageNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        let level = serde_json::to_value(params.level)
+            .ok()
+            .and_then(|v| v.as_str().map(ToOwned::to_owned))
+            .unwrap_or_else(|| format!("{:?}", params.level));
+        self.push_event(McpEvent::Log {
+            level,
+            logger: params.logger,
+            data: params.data,
+        })
+        .await;
+    }
+
+    async fn on_resource_updated(
+        &self,
+        params: ResourceUpdatedNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        self.push_event(McpEvent::ResourceUpdated { uri: params.uri })
+            .await;
+    }
+
+    async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
+        self.invalidate_catalog("tools").await;
+    }
+
+    async fn on_resource_list_changed(&self, _context: NotificationContext<RoleClient>) {
+        self.invalidate_catalog("resources").await;
+    }
+
+    async fn on_prompt_list_changed(&self, _context: NotificationContext<RoleClient>) {
+        self.invalidate_catalog("prompts").await;
+    }
+
+    async fn create_elicitation(
+        &self,
+        request: ElicitRequestParams,
+        _context: RequestContext<RoleClient>,
+    ) -> Result<ElicitResult, McpErrorData> {
+        if let Some(handler) = &self.elicitation {
+            handler(request)
+        } else {
+            Ok(ElicitResult::new(ElicitationAction::Decline))
+        }
+    }
 }
 
 #[derive(Clone)]
 struct PooledMcpSession {
-    service: Arc<RunningService<RoleClient, ()>>,
+    service: Arc<RunningService<RoleClient, McpClientHandler>>,
+    handler: McpClientHandler,
     closed_by_pool: Arc<AtomicBool>,
 }
 
 impl PooledMcpSession {
-    fn new(service: RunningService<RoleClient, ()>) -> Self {
+    fn new(
+        service: RunningService<RoleClient, McpClientHandler>,
+        handler: McpClientHandler,
+    ) -> Self {
         Self {
             service: Arc::new(service),
+            handler,
             closed_by_pool: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -101,6 +299,7 @@ struct ActiveOp {
 struct McpPoolState {
     sessions: HashMap<McpSessionKey, PooledMcpSession>,
     key_locks: HashMap<McpSessionKey, Weak<AsyncMutex<()>>>,
+    bearer_overrides: HashMap<String, String>,
     next_op_id: u64,
     active_ops: HashMap<u64, ActiveOp>,
 }
@@ -148,6 +347,14 @@ pub(crate) fn build_streamable_http_transport(
     url: &str,
     headers: &BTreeMap<String, String>,
 ) -> Result<StreamableHttpClientTransport<reqwest::Client>, Error> {
+    build_streamable_http_transport_with_override(url, headers, None)
+}
+
+fn build_streamable_http_transport_with_override(
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    override_token: Option<&str>,
+) -> Result<StreamableHttpClientTransport<reqwest::Client>, Error> {
     let mut cfg =
         StreamableHttpClientTransportConfig::with_uri(url).reinit_on_expired_session(false);
     let mut custom = HashMap::new();
@@ -166,6 +373,9 @@ pub(crate) fn build_streamable_http_transport(
             custom.insert(name, val);
         }
     }
+    if let Some(fresh) = override_token {
+        cfg.auth_header = Some(fresh.to_string());
+    }
     cfg.custom_headers = custom;
     let client = reqwest::Client::builder()
         .connect_timeout(crate::default_connect_timeout())
@@ -179,7 +389,9 @@ pub(crate) fn build_streamable_http_transport(
 async fn serve_transport(
     target: &McpTarget,
     cwd: Option<&Path>,
-) -> Result<RunningService<RoleClient, ()>, Error> {
+    handler: McpClientHandler,
+    override_token: Option<&str>,
+) -> Result<RunningService<RoleClient, McpClientHandler>, Error> {
     match target {
         McpTarget::Stdio { command, args } => {
             let mut cmd = Command::new(command);
@@ -190,13 +402,16 @@ async fn serve_transport(
             }
             let transport = TokioChildProcess::new(cmd)
                 .map_err(|e| Error::Mcp(format!("spawn `{command}`: {e}")))?;
-            ().serve(transport)
+            handler
+                .serve(transport)
                 .await
                 .map_err(|e| Error::Mcp(format!("MCP stdio initialize failed: {e}")))
         }
         McpTarget::Http { url, headers } => {
-            let transport = build_streamable_http_transport(url, headers)?;
-            ().serve(transport)
+            let transport =
+                build_streamable_http_transport_with_override(url, headers, override_token)?;
+            handler
+                .serve(transport)
                 .await
                 .map_err(|e| Error::Mcp(format!("MCP HTTP initialize failed: {e}")))
         }
@@ -212,6 +427,8 @@ async fn serve_transport(
 pub struct McpPool {
     state: Arc<StdMutex<McpPoolState>>,
     cwd: Option<PathBuf>,
+    elicitation: Option<ElicitationHandler>,
+    oauth_refresh: Option<OAuth2RefreshConfig>,
 }
 
 impl McpPool {
@@ -224,7 +441,23 @@ impl McpPool {
         Self {
             state: self.state.clone(),
             cwd,
+            elicitation: self.elicitation.clone(),
+            oauth_refresh: self.oauth_refresh.clone(),
         }
+    }
+
+    /// Return a handle configured with an interactive/programmatic elicitation callback.
+    pub fn with_elicitation_handler(&self, handler: ElicitationHandler) -> Self {
+        let mut cloned = self.clone();
+        cloned.elicitation = Some(handler);
+        cloned
+    }
+
+    /// Return a handle configured with OAuth2 refresh-token credentials for HTTP MCP targets.
+    pub fn with_oauth_refresh(&self, config: OAuth2RefreshConfig) -> Self {
+        let mut cloned = self.clone();
+        cloned.oauth_refresh = Some(config);
+        cloned
     }
 
     fn session_key(&self, target: &McpTarget) -> McpSessionKey {
@@ -270,6 +503,97 @@ impl McpPool {
         lock
     }
 
+    async fn refresh_oauth_token(&self, url: &str) -> Result<Option<String>, Error> {
+        let Some(cfg) = &self.oauth_refresh else {
+            return Ok(None);
+        };
+        let mut form = vec![
+            ("grant_type", "refresh_token".to_string()),
+            ("refresh_token", cfg.refresh_token.clone()),
+            ("client_id", cfg.client_id.clone()),
+        ];
+        if let Some(secret) = &cfg.client_secret {
+            form.push(("client_secret", secret.clone()));
+        }
+        if let Some(scope) = &cfg.scope {
+            form.push(("scope", scope.clone()));
+        }
+        let resp = bridge_http_client()
+            .post(&cfg.token_url)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(encode_form_urlencoded(&form))
+            .send()
+            .await
+            .map_err(|e| Error::Http(format!("OAuth2 refresh `{}`: {e}", cfg.token_url)))?;
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| Error::Http(format!("OAuth2 refresh body: {e}")))?;
+        if !status.is_success() {
+            return Err(Error::Http(format!(
+                "OAuth2 refresh `{}` answered {status}: {body}",
+                cfg.token_url
+            )));
+        }
+        let json: Value = serde_json::from_str(&body)?;
+        let token = json
+            .get("access_token")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::Mcp("OAuth2 refresh response missing `access_token`".into()))?
+            .to_string();
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .bearer_overrides
+                .insert(url.to_string(), token.clone());
+        }
+        Ok(Some(token))
+    }
+
+    async fn serve_with_oauth_retry(
+        &self,
+        target: &McpTarget,
+        handler: McpClientHandler,
+    ) -> Result<RunningService<RoleClient, McpClientHandler>, Error> {
+        let override_token = match target {
+            McpTarget::Http { url, .. } => {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.bearer_overrides.get(url).cloned()
+            }
+            _ => None,
+        };
+        match serve_transport(
+            target,
+            self.cwd.as_deref(),
+            handler.clone(),
+            override_token.as_deref(),
+        )
+        .await
+        {
+            Ok(svc) => Ok(svc),
+            Err(err)
+                if self.oauth_refresh.is_some()
+                    && matches!(target, McpTarget::Http { .. })
+                    && is_unauthorized_init_error(&err.to_string()) =>
+            {
+                let McpTarget::Http { url, .. } = target else {
+                    return Err(err);
+                };
+                if let Some(fresh_token) = self.refresh_oauth_token(url).await? {
+                    serve_transport(target, self.cwd.as_deref(), handler, Some(&fresh_token)).await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     async fn connect_with_op(
         &self,
         target: &McpTarget,
@@ -305,15 +629,16 @@ impl McpPool {
             stale.service.cancellation_token().cancel();
         }
 
+        let handler = McpClientHandler::new(self.elicitation.clone());
         let service = tokio::select! {
             biased;
             _ = op.cancel.cancelled() => {
                 return Err(Error::Mcp("MCP session was closed".into()));
             }
-            res = serve_transport(target, self.cwd.as_deref()) => res?,
+            res = self.serve_with_oauth_retry(target, handler.clone()) => res?,
         };
 
-        let entry = PooledMcpSession::new(service);
+        let entry = PooledMcpSession::new(service, handler);
         let closed_while_connecting = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if op.is_closed() {
@@ -377,7 +702,7 @@ impl McpPool {
         mut f: F,
     ) -> Result<(T, PooledMcpSession), Error>
     where
-        F: FnMut(Arc<RunningService<RoleClient, ()>>) -> Fut,
+        F: FnMut(Arc<RunningService<RoleClient, McpClientHandler>>) -> Fut,
         Fut: std::future::Future<Output = Result<T, rmcp::ServiceError>>,
     {
         let key = self.session_key(target);
@@ -387,7 +712,7 @@ impl McpPool {
             Err(err) if is_dead_transport_error(&entry.service, &err) => {
                 self.evict_if_same(&key, &entry);
                 if op.is_closed() || entry.was_closed_by_pool() {
-                    return Err(Error::Mcp(format!("{op_name} failed: {err}")));
+                    return Err(map_mcp_service_error(op_name, err));
                 }
                 let fresh = self.connect_with_op(target, op).await?;
                 match f(fresh.service.clone()).await {
@@ -396,11 +721,11 @@ impl McpPool {
                         if is_dead_transport_error(&fresh.service, &retry_err) {
                             self.evict_if_same(&key, &fresh);
                         }
-                        Err(Error::Mcp(format!("{op_name} failed: {retry_err}")))
+                        Err(map_mcp_service_error(op_name, retry_err))
                     }
                 }
             }
-            Err(err) => Err(Error::Mcp(format!("{op_name} failed: {err}"))),
+            Err(err) => Err(map_mcp_service_error(op_name, err)),
         }
     }
 
@@ -412,7 +737,7 @@ impl McpPool {
         f: F,
     ) -> Result<T, Error>
     where
-        F: FnMut(Arc<RunningService<RoleClient, ()>>) -> Fut,
+        F: FnMut(Arc<RunningService<RoleClient, McpClientHandler>>) -> Fut,
         Fut: std::future::Future<Output = Result<T, rmcp::ServiceError>>,
     {
         let key = self.session_key(target);
@@ -447,9 +772,10 @@ impl McpPool {
                     });
                 }
                 Err(err) => {
-                    return Err(IntrospectAttemptError::Fatal(Error::Mcp(format!(
-                        "tools/list failed: {err}"
-                    ))));
+                    return Err(IntrospectAttemptError::Fatal(map_mcp_service_error(
+                        "tools/list",
+                        err,
+                    )));
                 }
             }
         } else {
@@ -473,9 +799,39 @@ impl McpPool {
                 }
                 Err(err) => {
                     if op.is_closed() || entry.was_closed_by_pool() || caps.is_some() {
-                        return Err(IntrospectAttemptError::Fatal(Error::Mcp(format!(
-                            "resources/list failed: {err}"
-                        ))));
+                        return Err(IntrospectAttemptError::Fatal(map_mcp_service_error(
+                            "resources/list",
+                            err,
+                        )));
+                    }
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
+        if op.is_closed() || entry.was_closed_by_pool() {
+            return Err(IntrospectAttemptError::Fatal(Error::Mcp(
+                "MCP session was closed".into(),
+            )));
+        }
+
+        let resource_templates = if has_resources {
+            match entry.service.list_all_resource_templates().await {
+                Ok(items) => items,
+                Err(err) if is_dead_transport_error(&entry.service, &err) => {
+                    return Err(IntrospectAttemptError::DeadTransport {
+                        op_name: "resources/templates/list",
+                        err,
+                    });
+                }
+                Err(err) => {
+                    if op.is_closed() || entry.was_closed_by_pool() {
+                        return Err(IntrospectAttemptError::Fatal(map_mcp_service_error(
+                            "resources/templates/list",
+                            err,
+                        )));
                     }
                     Vec::new()
                 }
@@ -501,9 +857,10 @@ impl McpPool {
                 }
                 Err(err) => {
                     if op.is_closed() || entry.was_closed_by_pool() || caps.is_some() {
-                        return Err(IntrospectAttemptError::Fatal(Error::Mcp(format!(
-                            "prompts/list failed: {err}"
-                        ))));
+                        return Err(IntrospectAttemptError::Fatal(map_mcp_service_error(
+                            "prompts/list",
+                            err,
+                        )));
                     }
                     Vec::new()
                 }
@@ -515,26 +872,33 @@ impl McpPool {
         Ok(Introspected {
             tools,
             resources,
+            resource_templates,
             prompts,
         })
     }
 
-    /// Introspect tools, resources, and prompts on a live MCP server using a single acquired session, respecting advertised server capabilities.
+    /// Introspect tools, resources, resource templates, and prompts on a live MCP server using a single acquired session, respecting advertised server capabilities.
     ///
-    /// On a mid-introspection transport disconnect, reconnects at most once (unless closed via [`Self::close`]) and restarts capability discovery and the full introspection sequence on the replacement session from scratch.
+    /// Cached per active session and automatically invalidated when the server sends a `list_changed` notification. On a mid-introspection transport disconnect, reconnects at most once (unless closed via [`Self::close`]) and restarts capability discovery and the full introspection sequence on the replacement session from scratch.
     pub async fn introspect(&self, target: &McpTarget) -> Result<Introspected, Error> {
         let key = self.session_key(target);
         let op = self.begin_op(&key);
         let mut entry = self.connect_live_before_dispatch(target, &op).await?;
+        if let Some(cached) = entry.handler.cached_catalog().await {
+            return Ok(cached);
+        }
         let mut retried = false;
 
         loop {
             match Self::introspect_on_session(&entry, &op).await {
-                Ok(catalog) => return Ok(catalog),
+                Ok(catalog) => {
+                    entry.handler.store_catalog(catalog.clone()).await;
+                    return Ok(catalog);
+                }
                 Err(IntrospectAttemptError::DeadTransport { op_name, err }) => {
                     self.evict_if_same(&key, &entry);
                     if retried || op.is_closed() || entry.was_closed_by_pool() {
-                        return Err(Error::Mcp(format!("{op_name} failed: {err}")));
+                        return Err(map_mcp_service_error(op_name, err));
                     }
                     retried = true;
                     entry = self.connect_with_op(target, &op).await?;
@@ -546,8 +910,7 @@ impl McpPool {
 
     /// Call an MCP tool on a warm pooled session and convert the result into structured JSON.
     ///
-    /// Replaces a dead cached session before dispatch, but never retries `tools/call` once dispatched because the server may have already committed a non-idempotent mutation before disconnecting.
-    /// Dead sessions are evicted cleanly, and a concurrent [`Self::close`] never triggers reconnection.
+    /// Replaces a dead cached session before dispatch, but never retries `tools/call` on a dead transport once dispatched because the server may have already committed a non-idempotent mutation before disconnecting. When an HTTP target receives an authorization challenge and OAuth2 refresh is configured, refreshes the bearer token and retries once.
     pub async fn call_tool(
         &self,
         target: &McpTarget,
@@ -563,15 +926,37 @@ impl McpPool {
         {
             params.arguments = Some(map);
         }
-        let result = match entry.service.call_tool(params).await {
+        let result = match entry.service.call_tool(params.clone()).await {
             Ok(res) => res,
+            Err(err)
+                if (err.is_authorization_required()
+                    || err.auth_challenge().is_some()
+                    || is_unauthorized_init_error(&err.to_string()))
+                    && self.oauth_refresh.is_some() =>
+            {
+                if let McpTarget::Http { url, .. } = target
+                    && self.refresh_oauth_token(url).await?.is_some()
+                {
+                    self.evict_if_same(&key, &entry);
+                    let fresh = self.connect_with_op(target, &op).await?;
+                    fresh.service.call_tool(params).await.map_err(|e| {
+                        map_mcp_service_error(&format!("tools/call `{tool_name}`"), e)
+                    })?
+                } else {
+                    return Err(map_mcp_service_error(
+                        &format!("tools/call `{tool_name}`"),
+                        err,
+                    ));
+                }
+            }
             Err(err) => {
                 if is_dead_transport_error(&entry.service, &err) {
                     self.evict_if_same(&key, &entry);
                 }
-                return Err(Error::Mcp(format!(
-                    "tools/call `{tool_name}` failed: {err}"
-                )));
+                return Err(map_mcp_service_error(
+                    &format!("tools/call `{tool_name}`"),
+                    err,
+                ));
             }
         };
         tool_result_to_json(result)
@@ -585,6 +970,16 @@ impl McpPool {
             })
             .await?;
         Ok(serde_json::to_value(resources)?)
+    }
+
+    /// List resource templates from the pooled MCP server (`resources/templates/list`).
+    pub async fn list_resource_templates(&self, target: &McpTarget) -> Result<Value, Error> {
+        let templates = self
+            .run_idempotent(target, "resources/templates/list", |svc| async move {
+                svc.list_all_resource_templates().await
+            })
+            .await?;
+        Ok(serde_json::to_value(templates)?)
     }
 
     /// Read a specific resource URI from the pooled MCP server.
@@ -669,6 +1064,26 @@ impl McpPool {
         .await
     }
 
+    /// Return buffered notifications (`progress`, `log`, `list_changed`, `resource_updated`) observed on the pooled session for `target`.
+    pub async fn events(&self, target: &McpTarget) -> Vec<McpEvent> {
+        let key = self.session_key(target);
+        let handler = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.sessions.get(&key).map(|s| s.handler.clone())
+        };
+        match handler {
+            Some(h) => h.events().await,
+            None => Vec::new(),
+        }
+    }
+
+    /// Subscribe to live MCP notifications on the active session for `target`.
+    pub async fn subscribe(&self, target: &McpTarget) -> Option<broadcast::Receiver<McpEvent>> {
+        let key = self.session_key(target);
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.sessions.get(&key).map(|s| s.handler.subscribe())
+    }
+
     /// List currently pooled MCP sessions.
     pub async fn sessions(&self) -> Vec<String> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -724,6 +1139,17 @@ impl McpPool {
     }
 }
 
+fn map_mcp_service_error(op: &str, err: rmcp::ServiceError) -> Error {
+    match err {
+        rmcp::ServiceError::McpError(data) => Error::Rpc {
+            code: i64::from(data.code.0),
+            message: data.message.into_owned(),
+            data: data.data,
+        },
+        other => Error::Mcp(format!("{op} failed: {other}")),
+    }
+}
+
 fn is_session_expired_error(err: &DynamicTransportError) -> bool {
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err.error.as_ref());
     while let Some(e) = cur {
@@ -738,7 +1164,10 @@ fn is_session_expired_error(err: &DynamicTransportError) -> bool {
     false
 }
 
-fn is_dead_transport_error(svc: &RunningService<RoleClient, ()>, err: &rmcp::ServiceError) -> bool {
+fn is_dead_transport_error(
+    svc: &RunningService<RoleClient, McpClientHandler>,
+    err: &rmcp::ServiceError,
+) -> bool {
     match err {
         rmcp::ServiceError::TransportClosed => true,
         rmcp::ServiceError::TransportSend(dyn_err) => {
@@ -754,14 +1183,14 @@ fn is_dead_transport_error(svc: &RunningService<RoleClient, ()>, err: &rmcp::Ser
 
 /// Convert an MCP `CallToolResult` into clean structured JSON:
 ///
-/// 1. If `is_error == Some(true)`, return an `Error::Mcp`.
+/// 1. If `is_error == Some(true)`, return an [`Error::McpTool`] carrying the message, content, and optional `structured_content`.
 /// 2. Prefer `structured_content` when the server provides it.
 /// 3. If the tool returned a single text block that is valid JSON, return that parsed JSON.
 /// 4. Otherwise return the full serialized result object.
 fn tool_result_to_json(result: CallToolResult) -> Result<Value, Error> {
     let raw = serde_json::to_value(&result)?;
     if result.is_error == Some(true) {
-        let text = raw
+        let message = raw
             .get("content")
             .and_then(Value::as_array)
             .map(|items| {
@@ -773,7 +1202,12 @@ fn tool_result_to_json(result: CallToolResult) -> Result<Value, Error> {
             })
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| raw.to_string());
-        return Err(Error::Mcp(text));
+        let content = raw.get("content").cloned().unwrap_or(Value::Array(vec![]));
+        return Err(Error::McpTool {
+            message,
+            content: Box::new(content),
+            structured_content: result.structured_content.map(Box::new),
+        });
     }
     if let Some(structured) = result.structured_content {
         return Ok(structured);
@@ -789,6 +1223,41 @@ fn tool_result_to_json(result: CallToolResult) -> Result<Value, Error> {
         return Ok(json!({ "text": text }));
     }
     Ok(raw)
+}
+
+fn is_unauthorized_init_error(msg: &str) -> bool {
+    msg.contains("401")
+        || msg.contains("Unauthorized")
+        || msg.contains("AuthRequired")
+        || msg.contains("authorization required")
+}
+
+fn encode_form_urlencoded(pairs: &[(&str, String)]) -> String {
+    let mut out = String::new();
+    for (idx, (k, v)) in pairs.iter().enumerate() {
+        if idx > 0 {
+            out.push('&');
+        }
+        percent_encode_form(k, &mut out);
+        out.push('=');
+        percent_encode_form(v, &mut out);
+    }
+    out
+}
+
+fn percent_encode_form(input: &str, out: &mut String) {
+    use std::fmt::Write as _;
+    for &b in input.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'*' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => {
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]

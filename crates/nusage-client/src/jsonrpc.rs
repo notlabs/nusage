@@ -118,6 +118,14 @@ pub struct StreamedCall {
     pub result: Value,
 }
 
+/// One incremental item yielded by a streaming JSON-RPC 2.0 request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RpcStreamItem {
+    Event(RpcEvent),
+    Result { result: Value },
+}
+
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, Error>>>>>;
 type CloseHook = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
@@ -496,6 +504,64 @@ impl RpcConnection {
             events: collected,
             result,
         })
+    }
+
+    /// Send a JSON-RPC request and stream server notifications followed by the final result incrementally over a bounded channel without unbounded buffering.
+    pub fn request_streaming_channel(
+        &self,
+        method: String,
+        params: Value,
+        session_id: Option<String>,
+        timeout: Option<Duration>,
+    ) -> mpsc::Receiver<Result<RpcStreamItem, Error>> {
+        let conn = self.clone();
+        let (tx, rx) = mpsc::channel(64);
+        tokio::spawn(async move {
+            let mut sub = conn.subscribe();
+            let start_seq = conn.current_seq();
+            let req_fut =
+                conn.request_with_timeout(&method, params, session_id.as_deref(), timeout);
+            tokio::pin!(req_fut);
+
+            let result = loop {
+                tokio::select! {
+                    res = &mut req_fut => break res,
+                    ev = sub.recv() => {
+                        match ev {
+                            Ok(event) if event.seq > start_seq => {
+                                if session_id.as_deref().is_none_or(|sid| event.session_id.as_deref() == Some(sid))
+                                    && tx.send(Ok(RpcStreamItem::Event(event))).await.is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            Ok(_)
+                            | Err(broadcast::error::RecvError::Lagged(_))
+                            | Err(broadcast::error::RecvError::Closed) => {}
+                        }
+                    }
+                }
+            };
+            while let Ok(event) = sub.try_recv() {
+                if event.seq > start_seq
+                    && session_id
+                        .as_deref()
+                        .is_none_or(|sid| event.session_id.as_deref() == Some(sid))
+                    && tx.send(Ok(RpcStreamItem::Event(event))).await.is_err()
+                {
+                    return;
+                }
+            }
+            match result {
+                Ok(val) => {
+                    let _ = tx.send(Ok(RpcStreamItem::Result { result: val })).await;
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(err)).await;
+                }
+            }
+        });
+        rx
     }
 
     /// Send a JSON-RPC notification (no `id`, no response expected).
@@ -1018,6 +1084,46 @@ impl RpcPool {
                     self.evict_if_same(target, &conn).await;
                 }
                 res
+            }
+        }
+    }
+
+    /// Invoke a JSON-RPC 2.0 method and stream notifications plus the final result incrementally over a bounded channel.
+    pub async fn call_streaming_channel(
+        &self,
+        target: &Target,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+    ) -> Result<mpsc::Receiver<Result<RpcStreamItem, Error>>, Error> {
+        match target {
+            Target::Stdio { .. } | Target::Ws { .. } => {
+                let conn = self.connect(target).await?;
+                Ok(conn.request_streaming_channel(
+                    method.to_string(),
+                    params,
+                    session_id.map(ToOwned::to_owned),
+                    self.request_timeout,
+                ))
+            }
+            Target::Http { .. } => {
+                let streamed = self
+                    .call_streaming(target, method, params, session_id)
+                    .await?;
+                let (tx, rx) = mpsc::channel(64);
+                tokio::spawn(async move {
+                    for ev in streamed.events {
+                        if tx.send(Ok(RpcStreamItem::Event(ev))).await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = tx
+                        .send(Ok(RpcStreamItem::Result {
+                            result: streamed.result,
+                        }))
+                        .await;
+                });
+                Ok(rx)
             }
         }
     }

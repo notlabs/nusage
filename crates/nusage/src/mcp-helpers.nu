@@ -1,68 +1,80 @@
-def "nus mcp-auth" [service: string, auth: list]: nothing -> record {
-    let prefix = $service | str uppercase | str replace --all "-" "_"
-    let token = $env | get --optional $"($prefix)_TOKEN"
-    $auth | reduce --fold {} {|entry, carried|
-        match $entry.kind {
-            "bearer" if $token != null => ($carried | insert Authorization $"Bearer ($token)")
-            "header" if $token != null => ($carried | insert $entry.name $token)
-            _ => $carried
-        }
-    }
-}
-
-def "nus mcp-value" []: any -> any {
-    let value = $in
-    match ($value | describe --detailed | get type) {
-        "datetime" => ($value | format date "%+")
-        "list" => ($value | each { nus mcp-value })
-        "record" => (
-            $value | transpose k v | where v != null | reduce --fold {} {|row, acc|
-                $acc | insert $row.k ($row.v | nus mcp-value)
-            }
-        )
-        _ => $value
-    }
-}
-
-# Invoke an MCP tool, resource, or prompt through persistent `nus mcp` (plugin when registered).
-def "nus mcp-invoke" [req: record]: nothing -> string {
+# Resolve MCP transport, target, headers, session ID, and normalized tool/prompt arguments.
+def "nus mcp-prepare" [req: record]: nothing -> record {
     let prefix = $req.service | str uppercase | str replace --all "-" "_"
     let transport = $req.transport? | default "stdio"
     let target = if $transport == "stdio" {
         $env | get --optional $"($prefix)_CMD" | default ($req.command? | default "")
     } else {
-        let ep = $env | get --optional $"($prefix)_URL" | default ($req.endpoint? | default null)
-        if $ep == null {
-            error make --unspanned { msg: $"the MCP mapping names no endpoint for ($req.service); set $env.($prefix)_URL" }
-        }
-        $ep
+        nus protocol-endpoint $req.service ($req.endpoint? | default null) "MCP"
     }
+    let session_id = $req.session_id? | default ($env | get --optional $"($prefix)_SESSION_ID")
     let args_json = ($req.cmd_args? | default []) | to json -r
-    let headers_json = (nus mcp-auth $req.service ($req.auth? | default [])) | to json -r
+    let headers_json = (nus protocol-auth $req.service ($req.auth? | default []) | get headers) | to json -r
     let base_args = ($req.args? | default {}) | transpose k v | where v != null | reduce --fold {} {|row, acc|
-        $acc | insert $row.k ($row.v | nus mcp-value)
+        $acc | insert $row.k ($row.v | nus protocol-value)
     }
     let body = $req.body? | default null
     let tool_args = if $body == null {
         $base_args
     } else {
-        $base_args | merge ($body | nus mcp-value)
+        $base_args | merge ($body | nus protocol-value)
     }
+    {
+        transport: $transport
+        target: $target
+        session_id: $session_id
+        args_json: $args_json
+        headers_json: $headers_json
+        tool_args: $tool_args
+    }
+}
+
+# Invoke an MCP tool, resource, resource template list, or prompt through persistent `nus mcp`.
+def "nus mcp-invoke" [req: record]: nothing -> string {
+    let ctx = nus mcp-prepare $req
+    let sid = $ctx.session_id
     match $req.kind {
         "tool" => (
-            $tool_args | to json -r | nus mcp call --transport $transport --target $target --args-json $args_json --headers-json $headers_json --tool $req.target --raw
+            if $sid != null {
+                $ctx.tool_args | to json -r | nus mcp call --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --headers-json $ctx.headers_json --session-id $sid --tool $req.target --raw
+            } else {
+                $ctx.tool_args | to json -r | nus mcp call --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --headers-json $ctx.headers_json --tool $req.target --raw
+            }
         )
         "resources_list" => (
-            nus mcp resources --transport $transport --target $target --args-json $args_json --headers-json $headers_json --raw
+            if $sid != null {
+                nus mcp resources --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --headers-json $ctx.headers_json --session-id $sid --raw
+            } else {
+                nus mcp resources --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --headers-json $ctx.headers_json --raw
+            }
+        )
+        "resource_templates_list" => (
+            if $sid != null {
+                nus mcp resource-templates --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --headers-json $ctx.headers_json --session-id $sid --raw
+            } else {
+                nus mcp resource-templates --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --headers-json $ctx.headers_json --raw
+            }
         )
         "resource_read" => (
-            nus mcp read-resource --transport $transport --target $target --args-json $args_json --headers-json $headers_json --uri $req.uri --raw
+            if $sid != null {
+                nus mcp read-resource --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --headers-json $ctx.headers_json --session-id $sid --uri $req.uri --raw
+            } else {
+                nus mcp read-resource --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --headers-json $ctx.headers_json --uri $req.uri --raw
+            }
         )
         "prompts_list" => (
-            nus mcp prompts --transport $transport --target $target --args-json $args_json --headers-json $headers_json --raw
+            if $sid != null {
+                nus mcp prompts --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --headers-json $ctx.headers_json --session-id $sid --raw
+            } else {
+                nus mcp prompts --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --headers-json $ctx.headers_json --raw
+            }
         )
         "prompt" => (
-            $tool_args | to json -r | nus mcp prompt --transport $transport --target $target --args-json $args_json --headers-json $headers_json --name $req.target --raw
+            if $sid != null {
+                $ctx.tool_args | to json -r | nus mcp prompt --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --headers-json $ctx.headers_json --session-id $sid --name $req.target --raw
+            } else {
+                $ctx.tool_args | to json -r | nus mcp prompt --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --headers-json $ctx.headers_json --name $req.target --raw
+            }
         )
         _ => (error make --unspanned { msg: $"unknown MCP operation kind ($req.kind)" })
     }

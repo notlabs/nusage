@@ -151,3 +151,278 @@ fn typed_errors_extracts_non_2xx_responses_into_errors_overlay() {
     // Base spec stays pure canonical Usage KDL without `nusage-error`.
     assert!(!transformed.spec.contains("nusage-error"));
 }
+
+#[test]
+fn handles_openapi_31_refs_escapes_discriminator_server_vars_collisions_and_overlays() {
+    use serde_json::json;
+
+    let dir = std::env::temp_dir().join(format!("openapi-usage-ext-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("common.yaml"),
+        r#"
+components:
+  schemas:
+    ExternalTag:
+      type: object
+      required: [label]
+      properties:
+        label:
+          type: string
+"#,
+    )
+    .unwrap();
+
+    let doc = json!({
+        "openapi": "3.1.0",
+        "info": { "title": "Widget API", "version": "2.0.0" },
+        "servers": [{
+            "url": "https://{region}.widgets.example.com/{stage}",
+            "variables": {
+                "region": { "default": "us-east" },
+                "stage": { "default": "v2" }
+            }
+        }],
+        "security": [{ "bearerAuth": [] }],
+        "components": {
+            "securitySchemes": {
+                "bearerAuth": { "type": "http", "scheme": "bearer" }
+            },
+            "pathItems": {
+                "SharedWidget": {
+                    "get": {
+                        "operationId": "dup",
+                        "summary": "Read widget via PathItem ref",
+                        "parameters": [
+                            { "$ref": "#/components/parameters/ParamChain" },
+                            {
+                                "name": "since",
+                                "in": "query",
+                                "schema": {
+                                    "anyOf": [
+                                        { "type": "string", "format": "date-time" },
+                                        { "type": "null" }
+                                    ]
+                                }
+                            },
+                            {
+                                "name": "id",
+                                "in": "query",
+                                "schema": { "allOf": [{ "$ref": "#/components/schemas/a~1b~0c" }] }
+                            },
+                            {
+                                "name": "id",
+                                "in": "header",
+                                "schema": { "type": "string" }
+                            }
+                        ],
+                        "responses": {
+                            "200": { "$ref": "#/components/responses/RespChain" },
+                            "4XX": {
+                                "description": "Client failure",
+                                "content": {
+                                    "application/problem+json": {
+                                        "schema": { "$ref": "#/components/schemas/ErrBody" }
+                                    }
+                                }
+                            },
+                            "5XX": { "description": "Server failure" },
+                            "default": { "description": "Fallback failure" }
+                        }
+                    }
+                }
+            },
+            "parameters": {
+                "ParamChain": { "$ref": "#/components/parameters/RealLimit" },
+                "RealLimit": {
+                    "name": "limit",
+                    "in": "query",
+                    "schema": { "$ref": "#/components/schemas/Limit" }
+                }
+            },
+            "responses": {
+                "RespChain": { "$ref": "#/components/responses/WidgetResp" },
+                "WidgetResp": {
+                    "description": "OK",
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "$defs": {
+                                    "LocalNote": { "type": "string" }
+                                },
+                                "type": "object",
+                                "properties": {
+                                    "animal": { "$ref": "#/components/schemas/Animal" },
+                                    "subId": { "$ref": "#/components/schemas/User/properties/id" },
+                                    "note": { "$ref": "#/$defs/LocalNote" },
+                                    "ext": { "$ref": "./common.yaml#/components/schemas/ExternalTag" }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "schemas": {
+                "Limit": { "type": "integer" },
+                "a/b~c": { "type": "integer" },
+                "User": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "integer" }
+                    }
+                },
+                "Cat": {
+                    "type": "object",
+                    "properties": { "kind": { "type": "string" } }
+                },
+                "Animal": {
+                    "oneOf": [{ "$ref": "#/components/schemas/Cat" }],
+                    "discriminator": {
+                        "propertyName": "kind",
+                        "mapping": {
+                            "cat": "#/components/schemas/Cat"
+                        }
+                    }
+                },
+                "ErrBody": {
+                    "type": "object",
+                    "required": ["detail"],
+                    "properties": { "detail": { "type": "string" } }
+                }
+            }
+        },
+        "paths": {
+            "/a": { "$ref": "#/components/pathItems/SharedWidget" },
+            "/b": {
+                "get": {
+                    "operationId": "dup",
+                    "responses": {
+                        "200": {
+                            "description": "Binary download",
+                            "content": {
+                                "application/octet-stream": {
+                                    "schema": { "type": "string", "format": "binary" }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/c": {
+                "get": {
+                    "operationId": "dup",
+                    "responses": { "204": { "description": "Empty" } }
+                },
+                "post": {
+                    "operationId": "createWidget",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/xml": { "schema": { "type": "string" } },
+                            "application/vnd.widget+json": {
+                                "schema": { "$ref": "#/components/schemas/Cat" }
+                            }
+                        }
+                    },
+                    "responses": { "201": { "description": "Created" } }
+                }
+            }
+        }
+    });
+
+    let out = openapi_usage::transform_with_base(
+        &doc,
+        Some(&dir),
+        &Options {
+            typed_errors: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Server URL variables expanded.
+    assert!(
+        out.http
+            .contains(r#"base "https://us-east.widgets.example.com/v2""#),
+        "{}",
+        out.http
+    );
+    // 3-way command name collision deduplicated (`dup`, `dup-get`, `dup-get-2`).
+    assert!(out.spec.contains(r#"cmd "dup""#), "{}", out.spec);
+    assert!(out.spec.contains(r#"cmd "dup-get""#), "{}", out.spec);
+    assert!(out.spec.contains(r#"cmd "dup-get-2""#), "{}", out.spec);
+    // Parameter $ref, allOf with RFC 6901 escape, nullable datetime, and flag collision (`--id` + `--id-header`).
+    assert!(out.spec.contains(r#"arg (int)"<LIMIT>""#), "{}", out.spec);
+    assert!(
+        out.spec.contains(r#"arg (datetime)"<SINCE>""#),
+        "{}",
+        out.spec
+    );
+    assert!(out.spec.contains(r#"flag "--id""#), "{}", out.spec);
+    assert!(out.spec.contains(r#"flag "--id-header""#), "{}", out.spec);
+    assert!(out.spec.contains(r#"arg (int)"<ID>""#), "{}", out.spec);
+    // Request body prefers `+json` over `application/xml`.
+    assert!(
+        out.http.contains(r#"body "application/vnd.widget+json""#),
+        "{}",
+        out.http
+    );
+    // Binary response emitted as typed binary output.
+    assert!(
+        out.spec
+            .contains(r#"output "binary" media_type="application/octet-stream" default=#true"#),
+        "{}",
+        out.spec
+    );
+    // External file ref, sub-pointer, local $defs, and discriminator.mapping rewritten cleanly.
+    let dup_schema = &out.schemas["schemas/dup.schema.json"];
+    let defs = dup_schema["$defs"].as_object().unwrap();
+    assert!(defs.contains_key("Cat"), "{dup_schema}");
+    assert!(defs.contains_key("LocalNote"), "{dup_schema}");
+    assert!(
+        defs.keys().any(|k| k.contains("ExternalTag")),
+        "{dup_schema}"
+    );
+    assert_eq!(
+        defs["Animal"]["discriminator"]["mapping"]["cat"],
+        json!("#/$defs/Cat")
+    );
+    // 4XX / 5XX / default typed errors extracted cleanly.
+    let err_overlay = out.errors_overlay.as_deref().unwrap();
+    assert!(
+        err_overlay.contains(r#"nusage-error "ClientError" status="4XX""#),
+        "{err_overlay}"
+    );
+    assert!(
+        err_overlay.contains(r#"nusage-error "ServerError" status="5XX""#),
+        "{err_overlay}"
+    );
+    assert!(
+        err_overlay.contains(r#"nusage-error "Error" status="default""#),
+        "{err_overlay}"
+    );
+    // Overlay emits `nusage-require` and `nusage-effect` (observe vs mutate).
+    let overlay = out.overlay.as_deref().unwrap();
+    assert!(
+        overlay.contains(r#"nusage-require "credential:widget-api" env="WIDGET_API_TOKEN""#),
+        "{overlay}"
+    );
+    assert!(
+        overlay.contains(r#"nusage-effect "observe" authority="network""#),
+        "{overlay}"
+    );
+    assert!(
+        overlay.contains(r#"nusage-effect "mutate" authority="network""#),
+        "{overlay}"
+    );
+
+    // Pure Usage spec parses cleanly with `usage-lib`.
+    let spec_dir = written(&out, "openapi31");
+    let parsed = usage::Spec::parse_file(&spec_dir.join("api.usage.kdl")).unwrap();
+    assert!(parsed.cmd.subcommands.contains_key("dup"));
+    assert!(parsed.cmd.subcommands.contains_key("dup-get"));
+    assert!(parsed.cmd.subcommands.contains_key("dup-get-2"));
+    let _ = std::fs::remove_dir_all(&spec_dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}

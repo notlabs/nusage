@@ -35,7 +35,8 @@ use rmcp::model::{
     CompleteResult, ContentBlock, ErrorCode, ErrorData, GetPromptRequestParams, GetPromptResponse,
     Implementation, JsonObject, ListPromptsResult, ListResourceTemplatesResult,
     ListResourcesResult, ListToolsResult, PaginatedRequestParams, Prompt,
-    ReadResourceRequestParams, ReadResourceResponse, Resource, ServerCapabilities, ServerConfig,
+    ReadResourceRequestParams, ReadResourceResponse, Resource, ResourceTemplate,
+    ServerCapabilities, ServerConfig,
     Tool, ToolAnnotations,
 };
 use rmcp::service::{
@@ -329,6 +330,7 @@ async fn bind_listener(listen: &str) -> Result<(TcpListener, SocketAddr), Error>
 struct McpCache {
     tools: Option<Vec<Tool>>,
     resources: Option<Vec<Resource>>,
+    resource_templates: Option<Vec<ResourceTemplate>>,
     prompts: Option<Vec<Prompt>>,
     usage_kdl: Option<String>,
     tools_gen: u64,
@@ -360,6 +362,7 @@ impl ClientHandler for BridgeClientHandler {
     async fn on_resource_list_changed(&self, _context: NotificationContext<RoleClient>) {
         let mut guard = self.cache.write().await;
         guard.resources = None;
+        guard.resource_templates = None;
         guard.usage_kdl = None;
         guard.resources_gen = guard.resources_gen.wrapping_add(1);
         guard.kdl_gen = guard.kdl_gen.wrapping_add(1);
@@ -433,6 +436,24 @@ impl McpBridgeState {
         Ok(resources)
     }
 
+    async fn list_resource_templates_cached(&self) -> Result<Vec<ResourceTemplate>, ErrorData> {
+        let generation = {
+            let guard = self.cache.read().await;
+            if let Some(templates) = guard.resource_templates.clone() {
+                return Ok(templates);
+            }
+            guard.resources_gen
+        };
+        let templates = self
+            .run_upstream(self.upstream.list_all_resource_templates())
+            .await?;
+        let mut guard = self.cache.write().await;
+        if guard.resources_gen == generation {
+            guard.resource_templates = Some(templates.clone());
+        }
+        Ok(templates)
+    }
+
     async fn list_prompts_cached(&self) -> Result<Vec<Prompt>, ErrorData> {
         let generation = {
             let guard = self.cache.read().await;
@@ -471,6 +492,17 @@ impl McpBridgeState {
         } else {
             Vec::new()
         };
+        let resource_templates = if fetch_resources {
+            match self.list_resource_templates_cached().await {
+                Ok(items) => items,
+                Err(e) if self.tracker.cancel.is_cancelled() => {
+                    return Err(Error::Mcp(format!("resources/templates/list failed: {e}")));
+                }
+                Err(_) => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
         let prompts = if fetch_prompts {
             match self.list_prompts_cached().await {
                 Ok(items) => items,
@@ -483,6 +515,7 @@ impl McpBridgeState {
         Ok(Introspected {
             tools,
             resources,
+            resource_templates,
             prompts,
         })
     }
@@ -734,6 +767,8 @@ struct BridgeCatalogPayload {
     nusage_bridge: String,
     tools: Vec<Tool>,
     resources: Vec<Resource>,
+    #[serde(default)]
+    resource_templates: Vec<ResourceTemplate>,
     prompts: Vec<Prompt>,
 }
 
@@ -755,6 +790,7 @@ async fn mcp_catalog(State(state): State<McpBridgeState>) -> Response {
             nusage_bridge: "mcp".to_string(),
             tools: cat.tools,
             resources: cat.resources,
+            resource_templates: cat.resource_templates,
             prompts: cat.prompts,
         })
         .into_response(),
@@ -1005,6 +1041,7 @@ impl WebMcpState {
         Introspected {
             tools: self.active_tools().await,
             resources: Vec::new(),
+            resource_templates: Vec::new(),
             prompts: Vec::new(),
         }
     }
@@ -1309,6 +1346,7 @@ async fn webmcp_catalog(State(state): State<WebMcpState>) -> Response {
         nusage_bridge: "webmcp".to_string(),
         tools: cat.tools,
         resources: cat.resources,
+        resource_templates: cat.resource_templates,
         prompts: cat.prompts,
     })
     .into_response()
@@ -2477,6 +2515,7 @@ pub async fn fetch_mcp_catalog(
     Ok(Introspected {
         tools: payload.tools,
         resources: payload.resources,
+        resource_templates: payload.resource_templates,
         prompts: payload.prompts,
     })
 }
