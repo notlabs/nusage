@@ -196,10 +196,10 @@ def skipped [why: string] {
 }
 
 # The interpreter entrypoint itself: `nus <root script> ...argv` routes the call to the
-# script of the command the words select and runs it with its `$usage`, so it prints the
-# value the shim and the handoff return, as Nushell shows it; the same value rendered by
-# the same Nushell is what it must print. `--help` prints the spec's help, and a call
-# without arguments ends as `nus parse` says: refused with exit code 2, or run.
+# script of the command the words select and runs it with its `$usage`. When the selected
+# output declares a machine-readable format (such as `nuon`), stdout carries that wire
+# encoding; otherwise stdout carries Nushell's display rendering. `--help` prints the spec's
+# help, and a call without arguments ends as `nus parse` says: refused with exit code 2, or run.
 def check-run [dir: path, bin: string, case: record] {
     if not ($env.NUS_BIN | path exists) {
         return (skipped $"($env.NUS_BIN) is not built")
@@ -212,9 +212,6 @@ def check-run [dir: path, bin: string, case: record] {
             detail: $"exit ($ran.exit_code): ($ran.stderr | str trim)"
         }
     }
-    let shown = run-nu '$env.NUS_EXPECTED | from nuon' {
-        NUS_EXPECTED: ((expected-output $case) | to nuon)
-    }
     let printed = {
         ok: true
         detail: ($ran.stdout | str trim)
@@ -222,10 +219,33 @@ def check-run [dir: path, bin: string, case: record] {
     if not $printed.ok {
         return $printed
     }
-    if $printed.detail != $shown.detail {
-        return {
-            ok: false
-            detail: $"printed:\n($ran.stdout | str trim)\nexpected:\n($shown.detail)"
+    let explained = ^$env.NUS_BIN explain $script -- ...$case.argv | complete
+    let wire_format = if $explained.exit_code == 0 {
+        let rep = ($explained.stdout | from json --strict)
+        let sel = $rep.result?.selected?
+        if ($sel | is-not-empty) {
+            let alt = ($rep.result.alternatives | where name == $sel | get 0?)
+            $alt.decoder?.from?.format?
+        } else {
+            null
+        }
+    } else {
+        null
+    }
+    if $wire_format == "nuon" {
+        let checked = $printed | compare (expected-output $case)
+        if not $checked.ok {
+            return $checked
+        }
+    } else {
+        let shown = run-nu '$env.NUS_EXPECTED | from nuon' {
+            NUS_EXPECTED: ((expected-output $case) | to nuon)
+        }
+        if $printed.detail != $shown.detail {
+            return {
+                ok: false
+                detail: $"printed:\n($ran.stdout | str trim)\nexpected:\n($shown.detail)"
+            }
         }
     }
     let help = ^$env.NUS_BIN $script --help | complete

@@ -112,8 +112,8 @@ pub fn analyze_with_context(
     };
     let usage_start = line.len();
     let mut handlers = Vec::new();
-    let header = match command_of(script, &texts, facts, &mut handlers) {
-        Ok((command, alone)) => {
+    let (resolved_commands, header) = match command_of(script, &texts, facts, &mut handlers) {
+        Ok((command, alone, owned)) => {
             // A script that runs commands its spec declares below its own reads a different
             // `$usage` for each, which `cmd` says: no one command's arguments are its type.
             let ty = if alone {
@@ -122,11 +122,11 @@ pub fn analyze_with_context(
                 "record<cmd: list<string>, args: record, flags: record>".to_string()
             };
             line.push_str(&format!("let usage: {ty} = {value}"));
-            None
+            (Some((command, alone, owned)), None)
         }
         Err(err) => {
             line.push_str(&format!("let usage = {value}"));
-            Some(err)
+            (None, Some(err))
         }
     };
     let usage_span = usage_start..line.len();
@@ -140,9 +140,21 @@ pub fn analyze_with_context(
         line.push_str(&nusage_nu::print_line(def));
         shadows.push((start..line.len(), shadow.target.clone()));
     }
-    let mut error_catalog = nusage_nu::plan::EffectCatalog::default();
+    let mut error_catalog = nusage_nu::plan::EffectCatalog::with_defaults();
     for spec_path in specs {
         error_catalog.load_spec_file(spec_path);
+    }
+    for shadow in &calls.shadows {
+        let words: Vec<&str> = shadow.name.split_whitespace().collect();
+        let tags: Vec<&str> = shadow
+            .command
+            .errors
+            .iter()
+            .map(|e| e.tag.as_str())
+            .collect();
+        if !words.is_empty() {
+            error_catalog.set_errors(&words, &tags);
+        }
     }
     let mut nu_lib_dirs = Vec::new();
     match explicit_nu_lib_dirs {
@@ -161,13 +173,35 @@ pub fn analyze_with_context(
         Some((_, rest)) => format!("{line}\n{rest}"),
         None => line.clone(),
     };
-    let error_diagnostics = nusage_nu::plan::check_script_errors_with_header(
+    let mut error_diagnostics = nusage_nu::plan::check_script_errors_with_header(
         &check_src,
         source,
         Some(script),
         &nu_lib_dirs,
         &error_catalog,
     );
+    if let Some((primary, alone, owned)) = resolved_commands {
+        let targets: Vec<Command> = if alone {
+            vec![primary]
+        } else {
+            owned
+                .into_iter()
+                .filter(|c| c.execution.handler().is_some())
+                .collect()
+        };
+        for cmd in &targets {
+            let exits = nusage_nu::plan::collect_exit_returns(
+                &check_src,
+                source,
+                Some(script),
+                cmd.execution.handler(),
+                &nu_lib_dirs,
+            );
+            error_diagnostics.extend(crate::script_contract::check_static_outputs(
+                cmd, None, &exits,
+            ));
+        }
+    }
     Ok(Analysis {
         handlers,
         line,
@@ -218,13 +252,13 @@ fn read(script: &Path) -> Result<String, Diagnostic> {
         .map_err(|err| Diagnostic::new(script, format!("cannot read: {err}")))
 }
 
-/// The command the script is in its tree, and whether it is the only command the script runs, or its spec declares more below it.
+/// The command the script is in its tree, whether it is the only command the script runs, and all commands backed by this script file.
 fn command_of(
     script: &Path,
     texts: &Texts,
     spec_context: &SpecContext,
     views: &mut Vec<nusage_model::HandlerView>,
-) -> Result<(Command, bool), Diagnostic> {
+) -> Result<(Command, bool, Vec<Command>), Diagnostic> {
     let (root, path) = calls::place_in_tree(script)?;
     let tree = crate::declared(&root, &path, texts, spec_context, views)?;
     let commands = tree.commands;
@@ -240,7 +274,12 @@ fn command_of(
         })?;
     let runs = |other: &Command| other.execution == command.execution;
     let alone = commands.iter().filter(|other| runs(other)).count() == 1;
-    Ok((command, alone))
+    let script_path = command.execution.script().map(Path::to_path_buf);
+    let owned = commands
+        .into_iter()
+        .filter(|other| other.execution.script() == script_path.as_deref())
+        .collect();
+    Ok((command, alone, owned))
 }
 
 #[cfg(test)]
@@ -290,6 +329,79 @@ mod tests {
                 .any(|d| d.message.contains("GhostFail")),
             "explicitly supplied spec must produce GhostFail diagnostic: {:?}",
             with_spec.error_diagnostics
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn analyze_reports_static_output_mismatch_and_sibling_script_error_exhaustiveness() {
+        let dir =
+            std::env::temp_dir().join(format!("nusage-prelude-contracts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mismatch = dir.join("mismatch.nu");
+        let mismatch_src = "#!/usr/bin/env nus\n#USAGE output (\"record<n: int>\")\"nuon\" default=#true\n{n: \"bad\"}\n";
+        std::fs::write(&mismatch, mismatch_src).unwrap();
+        let m_analysis = analyze(&mismatch, mismatch_src, &Texts::new()).unwrap();
+        assert!(
+            m_analysis
+                .error_diagnostics
+                .iter()
+                .any(|d| d.code == "output_type_mismatch"),
+            "LSP prelude analysis must diagnose output_type_mismatch: {:?}",
+            m_analysis.error_diagnostics
+        );
+
+        let callee = dir.join("callee.nu");
+        let callee_src = "#!/usr/bin/env nus\n#USAGE output (int)\"nuon\" default=#true\n#NUSAGE nusage-error \"NoVertexShards\"\n{_tag: \"Ok\", value: 1}\n";
+        std::fs::write(&callee, callee_src).unwrap();
+
+        let caller = dir.join("caller.nu");
+        let bad_caller =
+            "#!/usr/bin/env nus\nmatch (./callee.nu) {\n  {_tag: \"Ok\", value: $v} => $v\n}\n";
+        std::fs::write(&caller, bad_caller).unwrap();
+        let c_analysis = analyze(&caller, bad_caller, &Texts::new()).unwrap();
+        assert!(
+            c_analysis
+                .error_diagnostics
+                .iter()
+                .any(|d| d.code == "non_exhaustive_result_match"
+                    && d.message.contains("NoVertexShards")),
+            "LSP prelude analysis must catch sibling ./callee.nu incomplete match: {:?}",
+            c_analysis.error_diagnostics
+        );
+
+        // Also works for unsaved editor buffers via `texts` without touching disk!
+        let mut unsaved = Texts::new();
+        unsaved.insert(
+            callee.clone(),
+            "#!/usr/bin/env nus\n#USAGE output (int)\"nuon\" default=#true\n#NUSAGE nusage-error \"UnsavedVariant\"\n{_tag: \"Ok\", value: 1}\n".into(),
+        );
+        let u_analysis = analyze(&caller, bad_caller, &unsaved).unwrap();
+        assert!(
+            u_analysis
+                .error_diagnostics
+                .iter()
+                .any(|d| d.code == "non_exhaustive_result_match"
+                    && d.message.contains("UnsavedVariant")),
+            "LSP prelude analysis must respect unsaved sibling buffers: {:?}",
+            u_analysis.error_diagnostics
+        );
+
+        // Deleting the last `#NUSAGE nusage-error` in an unsaved sibling buffer must NOT fall back to stale on-disk tags!
+        let mut cleared = Texts::new();
+        cleared.insert(
+            callee.clone(),
+            "#!/usr/bin/env nus\n#USAGE output (int)\"nuon\" default=#true\n1\n".into(),
+        );
+        let plain_caller = "#!/usr/bin/env nus\n./callee.nu\n";
+        let cleared_analysis = analyze(&caller, plain_caller, &cleared).unwrap();
+        assert!(
+            cleared_analysis.error_diagnostics.is_empty(),
+            "unsaved sibling with removed nusage-error must not resurrect on-disk tags: {:?}",
+            cleared_analysis.error_diagnostics
         );
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -1047,3 +1047,269 @@ $v
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn event_schema_input_enforced_identically_across_stdin_nested_and_generated_calls() {
+    if find_nu().is_none() {
+        return;
+    }
+    let dir = temp_dir("event-boundaries");
+    std::fs::write(
+        dir.join("schemas/event.json"),
+        r#"{
+  "type": "object",
+  "required": ["at", "epoch", "elapsed", "size", "data"],
+  "additionalProperties": false,
+  "properties": {
+    "at": {"type": "string", "format": "date-time"},
+    "epoch": {"type": "integer", "x-nu": {"type": "datetime", "unit": "sec"}},
+    "elapsed": {"type": "number", "x-nu": {"type": "duration", "unit": "ms"}},
+    "extra": {"type": "integer", "x-nu": {"type": "duration", "unit": "sec"}},
+    "size": {"type": "integer", "minimum": 2, "x-nu": {"type": "filesize", "unit": "kB"}},
+    "data": {"type": "string", "contentEncoding": "base64"}
+  }
+}"#,
+    )
+    .unwrap();
+    let event_script = dir.join("event.nu");
+    std::fs::write(
+        &event_script,
+        r#"#!/usr/bin/env nus
+#NUSAGE nusage-input "event" framing="json" required=#true {
+#NUSAGE   schema file="schemas/event.json"
+#NUSAGE }
+#USAGE output ("record<at: datetime, epoch: datetime, elapsed: duration, extra: oneof<duration, nothing>, size: filesize, data: binary>")"nuon" default=#true
+$in
+"#,
+    )
+    .unwrap();
+    let caller_script = dir.join("caller.nu");
+    std::fs::write(
+        &caller_script,
+        r#"#!/usr/bin/env nus
+#USAGE flag "--size-kb <n>" default="8"
+#USAGE flag "--fractional"
+#USAGE flag "--with-extra-null"
+let sz = if $usage.flags.fractional { 1500B } else { ($usage.flags.size_kb | into int) * 1kB }
+let base = {
+  at: ("2026-03-22T01:02:03+01:00" | into datetime)
+  epoch: ("1970-01-01T00:00:05Z" | into datetime)
+  elapsed: 12ms
+  size: $sz
+  data: 0x[00ff]
+}
+let payload = if $usage.flags.with_extra_null { $base | insert extra null } else { $base }
+$payload | ./event.nu | to nuon
+"#,
+    )
+    .unwrap();
+
+    // Generate module for `event.nu`.
+    let mod_path = dir.join("event_mod.nu");
+    let generated = nusage::generate(&event_script, Some(&mod_path)).unwrap();
+    std::fs::write(&mod_path, &generated).unwrap();
+
+    // 1. Valid 8kB succeeds across direct stdin, nested `./event.nu`, and generated module,
+    //    filling optional `extra` to `null` identically in all three paths.
+    let valid_json = json!({
+        "at": "2026-03-22T01:02:03+01:00", "epoch": 5, "elapsed": 12, "size": 8, "data": "AP8="
+    });
+    let direct_ok = run_nu(
+        &format!(
+            "'{valid_json}' | ^nus {}",
+            nusage_nu::word(&event_script.to_string_lossy())
+        ),
+        &[],
+    );
+    let nested_ok = run_nu(
+        &format!("^nus {}", nusage_nu::word(&caller_script.to_string_lossy())),
+        &[],
+    );
+    let nested_null_extra = run_nu(
+        &format!(
+            "^nus {} --with-extra-null",
+            nusage_nu::word(&caller_script.to_string_lossy())
+        ),
+        &[],
+    );
+    let gen_ok = run_nu(
+        &format!(
+            "use {}; {{at: (\"2026-03-22T01:02:03+01:00\" | into datetime), epoch: (\"1970-01-01T00:00:05Z\" | into datetime), elapsed: 12ms, size: 8kB, data: 0x[00ff]}} | event_mod | to nuon",
+            nusage_nu::word(&mod_path.to_string_lossy())
+        ),
+        &[],
+    );
+    for (label, out) in [
+        ("direct", direct_ok),
+        ("nested", nested_ok),
+        ("nested_with_extra_null", nested_null_extra),
+        ("generated", gen_ok),
+    ] {
+        assert!(out.status.success(), "{label}: {out:?}");
+        let val = nuon::from_nuon(String::from_utf8_lossy(&out.stdout).trim(), None).unwrap();
+        let rec = val.as_record().unwrap();
+        assert_eq!(rec["size"].as_filesize().unwrap().get(), 8000, "{label}");
+        assert_eq!(rec["elapsed"].as_duration().unwrap(), 12_000_000, "{label}");
+        assert!(
+            rec["extra"].is_nothing(),
+            "{label} must fill optional extra: null"
+        );
+        assert_eq!(rec["data"].as_binary().unwrap(), &[0, 255], "{label}");
+    }
+
+    // 2. 1 kB violates `minimum: 2` across direct stdin, nested `./event.nu`, and generated module!
+    let mut small_json = valid_json.clone();
+    small_json["size"] = json!(1);
+    let direct_small = run_nu(
+        &format!(
+            "'{small_json}' | ^nus {}",
+            nusage_nu::word(&event_script.to_string_lossy())
+        ),
+        &[],
+    );
+    let nested_small = run_nu(
+        &format!(
+            "^nus {} --size-kb 1",
+            nusage_nu::word(&caller_script.to_string_lossy())
+        ),
+        &[],
+    );
+    let nested_frac = run_nu(
+        &format!(
+            "^nus {} --fractional",
+            nusage_nu::word(&caller_script.to_string_lossy())
+        ),
+        &[],
+    );
+    let gen_small = run_nu(
+        &format!(
+            "use {}; {{at: (\"2026-03-22T01:02:03+01:00\" | into datetime), epoch: (\"1970-01-01T00:00:05Z\" | into datetime), elapsed: 12ms, size: 1kB, data: 0x[00ff]}} | event_mod",
+            nusage_nu::word(&mod_path.to_string_lossy())
+        ),
+        &[],
+    );
+    for (label, out) in [
+        ("direct_1kB", direct_small),
+        ("nested_1kB", nested_small),
+        ("nested_1500B", nested_frac),
+        ("generated_1kB", gen_small),
+    ] {
+        assert!(!out.status.success(), "{label} must fail: {out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("does not match declared schema"),
+            "{label}: expected schema error, got: {err}"
+        );
+    }
+
+    // 3. Optional vs required schema inputs distinguish absent/null cleanly.
+    std::fs::write(
+        dir.join("schemas/box.json"),
+        r#"{"type": "object", "required": ["x"], "properties": {"x": {"type": "integer"}}}"#,
+    )
+    .unwrap();
+    let opt_script = dir.join("opt.nu");
+    std::fs::write(
+        &opt_script,
+        "#!/usr/bin/env nus\n#NUSAGE nusage-input \"box\" framing=\"json\" {\n#NUSAGE   schema file=\"schemas/box.json\"\n#NUSAGE }\n$in | describe\n",
+    )
+    .unwrap();
+    let req_script = dir.join("req.nu");
+    std::fs::write(
+        &req_script,
+        "#!/usr/bin/env nus\n#NUSAGE nusage-input \"box\" framing=\"json\" required=#true {\n#NUSAGE   schema file=\"schemas/box.json\"\n#NUSAGE }\n$in | describe\n",
+    )
+    .unwrap();
+    let opt_mod = dir.join("opt_mod.nu");
+    std::fs::write(
+        &opt_mod,
+        nusage::generate(&opt_script, Some(&opt_mod)).unwrap(),
+    )
+    .unwrap();
+    let req_mod = dir.join("req_mod.nu");
+    std::fs::write(
+        &req_mod,
+        nusage::generate(&req_script, Some(&req_mod)).unwrap(),
+    )
+    .unwrap();
+
+    let opt_absent = run_nu(
+        &format!(
+            "use {}; opt_mod",
+            nusage_nu::word(&opt_mod.to_string_lossy())
+        ),
+        &[],
+    );
+    assert!(opt_absent.status.success(), "{opt_absent:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&opt_absent.stdout).trim(),
+        "nothing"
+    );
+    // Explicitly piping `null` into an optional non-nullable schema MUST fail (matching JSON `null` on stdin).
+    for (label, cmd) in [
+        (
+            "opt_mod_do_null",
+            format!(
+                "use {}; (do {{ null }}) | opt_mod",
+                nusage_nu::word(&opt_mod.to_string_lossy())
+            ),
+        ),
+        (
+            "opt_mod_null_lit",
+            format!(
+                "use {}; null | opt_mod",
+                nusage_nu::word(&opt_mod.to_string_lossy())
+            ),
+        ),
+        (
+            "opt_stdin_null",
+            format!(
+                "'null' | ^nus {}",
+                nusage_nu::word(&opt_script.to_string_lossy())
+            ),
+        ),
+    ] {
+        let out = run_nu(&cmd, &[]);
+        assert!(
+            !out.status.success(),
+            "{label} must reject explicit null against non-nullable schema: {out:?}"
+        );
+    }
+    // Nested `./opt.nu` also allows absent input and rejects explicit `null`.
+    let opt_caller = dir.join("opt_caller.nu");
+    std::fs::write(
+        &opt_caller,
+        "#!/usr/bin/env nus\n#USAGE flag \"--pass-null\"\nif $usage.flags.pass_null { (do { null }) | ./opt.nu } else { ./opt.nu }\n",
+    )
+    .unwrap();
+    let nested_opt_absent = run_nu(
+        &format!("^nus {}", nusage_nu::word(&opt_caller.to_string_lossy())),
+        &[],
+    );
+    assert!(nested_opt_absent.status.success(), "{nested_opt_absent:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&nested_opt_absent.stdout).trim(),
+        "nothing"
+    );
+    let nested_opt_null = run_nu(
+        &format!(
+            "^nus {} --pass-null",
+            nusage_nu::word(&opt_caller.to_string_lossy())
+        ),
+        &[],
+    );
+    assert!(
+        !nested_opt_null.status.success(),
+        "nested optional non-nullable schema must reject explicit null: {nested_opt_null:?}"
+    );
+    let req_null = run_nu(
+        &format!(
+            "use {}; (do {{ null }}) | req_mod",
+            nusage_nu::word(&req_mod.to_string_lossy())
+        ),
+        &[],
+    );
+    assert!(!req_null.status.success(), "{req_null:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

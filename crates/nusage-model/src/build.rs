@@ -12,9 +12,9 @@ use usage::{SpecArg, SpecCommand, SpecComplete, SpecFlag, SpecOutput};
 use crate::{
     AncestorUsage, Body, Command, CommandTree, CommandUsage, Completer, Conversion, Decoder,
     Encoder, ErrorVariant, Execution, Framing, GraphqlCall, GrpcCall, InputReplacement, McpCall,
-    NuType, OutputHints, Param, ParamKind, ParamUsage, ProtocolService, Request, ResolvedBody,
-    ResolvedParam, RpcCall, Service, Structured, StructuredError, StructuredInput, TaskType, Value,
-    Wire,
+    NuType, OutputContract, OutputHints, Param, ParamKind, ParamUsage, ProtocolService, Request,
+    ResolvedBody, ResolvedParam, RpcCall, Service, Structured, StructuredError, StructuredInput,
+    TaskType, Value, Wire,
 };
 
 /// Header nodes that have a native place in the module and so do not become attributes.
@@ -1431,21 +1431,61 @@ fn output_annotation(chain: &[Level<'_>], name: &str) -> Option<NuType> {
         .map(|ty| NuType(ty.to_string()))
 }
 
-/// How the output is decoded, when it is: the `nusage-decode` pipeline its declaration states, else Nushell's reader for its media type, else `from json` for the JSON framings.
+/// How the output is decoded, when it is: the `nusage-decode` pipeline its declaration states, else Nushell's reader for its explicit `media_type`, else `from json` for explicit JSON framings, else Nushell's reader for a well-known bare format name (`nuon`, `json`, `jsonl`, `yaml`, `toml`, `csv`, `tsv`, `xml`).
+/// An explicit undecodable `media_type` (such as `text/plain` or `application/octet-stream`) suppresses bare-name fallback.
 fn decoder_of(output: &SpecOutput, chain: &[Level<'_>]) -> Option<Decoder> {
     if let Some(pipeline) = output_node(chain, &output.name).and_then(|node| node.decode.clone()) {
         return Some(Decoder::Pipeline(pipeline));
     }
-    let objects = output.framing == usage::Framing::Jsonl;
-    let reader = match output.media_type.as_deref().and_then(crate::reader_for) {
-        Some(reader) => reader,
-        None if objects || output.framing == usage::Framing::Json => "json",
-        None => return None,
-    };
-    Some(Decoder::From {
-        format: reader.to_string(),
-        objects,
-    })
+    if let Some(mt) = output.media_type.as_deref() {
+        if let Some(reader) = crate::reader_for(mt) {
+            let objects = output.framing == usage::Framing::Jsonl || crate::is_jsonl_media_type(mt);
+            return Some(Decoder::From {
+                format: reader.to_string(),
+                objects,
+            });
+        }
+        if matches!(output.framing, usage::Framing::Json | usage::Framing::Jsonl) {
+            return Some(Decoder::From {
+                format: "json".to_string(),
+                objects: output.framing == usage::Framing::Jsonl,
+            });
+        }
+        return None;
+    }
+    match output.framing {
+        usage::Framing::Json => Some(Decoder::From {
+            format: "json".to_string(),
+            objects: false,
+        }),
+        usage::Framing::Jsonl => Some(Decoder::From {
+            format: "json".to_string(),
+            objects: true,
+        }),
+        usage::Framing::Text => {
+            crate::reader_for_name(&output.name).map(|(format, objects)| Decoder::From {
+                format: format.to_string(),
+                objects,
+            })
+        }
+    }
+}
+
+fn effective_framing(output: &SpecOutput, decoder: Option<&Decoder>) -> Framing {
+    match output.framing {
+        usage::Framing::Json => Framing::Json,
+        usage::Framing::Jsonl => Framing::Jsonl,
+        usage::Framing::Text => match decoder {
+            Some(Decoder::From { format, objects }) if format == "json" => {
+                if *objects {
+                    Framing::Jsonl
+                } else {
+                    Framing::Json
+                }
+            }
+            _ => Framing::Text,
+        },
+    }
 }
 
 /// Whether a selector word, `--json` or `-j`, names the flag.
@@ -1481,7 +1521,7 @@ fn script_output(
         let secondary = outputs
             .iter()
             .filter(|o| o.name != out.name && o.schema.is_some())
-            .find(|o| o.framing == usage::Framing::Json)
+            .find(|o| effective_framing(o, decoder_of(o, chain).as_ref()) == Framing::Json)
             .or_else(|| {
                 outputs
                     .iter()
@@ -1496,7 +1536,7 @@ fn script_output(
     let chosen = outputs
         .iter()
         .filter(|o| o.schema.is_some())
-        .find(|o| o.framing == usage::Framing::Json)
+        .find(|o| effective_framing(o, decoder_of(o, chain).as_ref()) == Framing::Json)
         .or_else(|| outputs.iter().find(|o| o.schema.is_some()));
     match chosen {
         Some(out) => Ok((None, Some(schema_structured(out, select_args(out), chain)?))),
@@ -1519,11 +1559,6 @@ fn schema_structured(
         .schema
         .as_deref()
         .expect("schema_structured requires output.schema");
-    let framing = match output.framing {
-        usage::Framing::Json => Framing::Json,
-        usage::Framing::Jsonl => Framing::Jsonl,
-        usage::Framing::Text => Framing::Text,
-    };
     let decoder = match decoder_of(output, chain) {
         Some(decoder) if !decoder.is_json() => {
             return Err(format!(
@@ -1534,9 +1569,10 @@ fn schema_structured(
         Some(decoder) => decoder,
         None => Decoder::From {
             format: "json".to_string(),
-            objects: framing == Framing::Jsonl,
+            objects: output.framing == usage::Framing::Jsonl,
         },
     };
+    let framing = effective_framing(output, Some(&decoder));
     let shape = nushell_schema::shape(schema)
         .map_err(|why| format!("the schema of output `{}`: {why}", output.name))?;
     let ty = match framing {
@@ -1804,6 +1840,323 @@ impl Command {
         }
         hints
     }
+
+    /// Resolve one declared `output` alternative into its unified [`OutputContract`].
+    pub fn output_contract(&self, output: &SpecOutput) -> Result<OutputContract, String> {
+        let hints = self.usage.output_hints.get(&output.name);
+        let decoder = hints
+            .and_then(|h| h.decoder.clone())
+            .or_else(|| decoder_of(output, &[]));
+        let framing = effective_framing(output, decoder.as_ref());
+        let annotation = hints.and_then(|h| h.ty.clone());
+        let (ty, fills, conversions) = match (&output.schema, annotation) {
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "output `{}` has both a schema and a type annotation; declare one",
+                    output.name
+                ));
+            }
+            (Some(_), None) if decoder.as_ref().is_some_and(|d| !d.is_json()) => {
+                return Err(format!(
+                    "output `{}` has a schema, which describes JSON, but is not decoded by `from json`; annotate its Nushell type instead",
+                    output.name
+                ));
+            }
+            (Some(schema), None) => {
+                let shape = nushell_schema::shape(schema)
+                    .map_err(|why| format!("the schema of output `{}`: {why}", output.name))?;
+                let ty = match framing {
+                    Framing::Jsonl => match shape.ty.0.strip_prefix("record<") {
+                        Some(rest) => NuType(format!("table<{rest}")),
+                        None => NuType(format!("list<{}>", shape.ty.0)),
+                    },
+                    _ => shape.ty,
+                };
+                (Some(ty), shape.fills, shape.conversions)
+            }
+            (None, Some(ty)) => {
+                let conversions = match &decoder {
+                    None => Vec::new(),
+                    Some(Decoder::From { format, .. }) if format == "nuon" => Vec::new(),
+                    Some(_) if self.execution.script().is_some() => {
+                        conversions_for(&ty).unwrap_or_default()
+                    }
+                    Some(_) => conversions_for(&ty)?,
+                };
+                (Some(ty), Vec::new(), conversions)
+            }
+            (None, None) => (None, Vec::new(), Vec::new()),
+        };
+        let decoder = if output.schema.is_some() && decoder.is_none() {
+            Some(Decoder::From {
+                format: "json".to_string(),
+                objects: framing == Framing::Jsonl,
+            })
+        } else {
+            decoder
+        };
+        let selector = hints
+            .map(|h| {
+                h.selector
+                    .iter()
+                    .map(|(flag, pv)| self.selector_condition(flag, pv))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(OutputContract {
+            name: output.name.clone(),
+            ty,
+            schema: output.schema.clone(),
+            framing,
+            decoder,
+            default: output.default,
+            select: output.select.clone(),
+            selector,
+            fills,
+            conversions,
+        })
+    }
+
+    /// Lower one `(SpecFlag, ParseValue)` pair from `OutputHints.selector` (`nusage-args`) into a [`SelectorCondition`].
+    fn selector_condition(
+        &self,
+        flag: &SpecFlag,
+        value: &usage::parse::ParseValue,
+    ) -> crate::SelectorCondition {
+        use usage::parse::ParseValue;
+        let span = Span::unknown();
+        let param = self.flags.iter().find(|p| {
+            p.usage_name == flag.name
+                || flag
+                    .long
+                    .iter()
+                    .any(|l| p.long.as_deref() == Some(l.as_str()))
+                || flag.short.iter().any(|s| p.short == Some(*s))
+        });
+        let flag_key = param
+            .map(|p| p.key.clone())
+            .unwrap_or_else(|| identifier(&flag.name).key);
+        let expected = match value {
+            ParseValue::Bool(b) => {
+                if param.is_some_and(|p| p.kind == ParamKind::Count) {
+                    Value::int(if *b { 1 } else { 0 }, span)
+                } else {
+                    Value::bool(*b, span)
+                }
+            }
+            ParseValue::MultiBool(bs) => {
+                if param.is_some_and(|p| p.kind == ParamKind::Count) {
+                    Value::int(bs.iter().filter(|b| **b).count() as i64, span)
+                } else {
+                    Value::list(bs.iter().map(|b| Value::bool(*b, span)).collect(), span)
+                }
+            }
+            ParseValue::String(s) => param
+                .and_then(|p| value_from_text(s, &p.ty).ok())
+                .unwrap_or_else(|| Value::string(s.clone(), span)),
+            ParseValue::MultiString(ss) => Value::list(
+                ss.iter()
+                    .map(|s| {
+                        param
+                            .and_then(|p| value_from_text(s, &p.ty).ok())
+                            .unwrap_or_else(|| Value::string(s.clone(), span))
+                    })
+                    .collect(),
+                span,
+            ),
+        };
+        let default_val = match param {
+            Some(p) => match &p.default {
+                Some(v) => v.clone(),
+                None => match p.kind {
+                    ParamKind::Switch => Value::bool(false, span),
+                    ParamKind::Count => Value::int(0, span),
+                    ParamKind::Repeated | ParamKind::Rest => Value::list(Vec::new(), span),
+                    _ => Value::nothing(span),
+                },
+            },
+            None => Value::nothing(span),
+        };
+        let non_default = expected != default_val;
+        crate::SelectorCondition {
+            flag_key,
+            expected,
+            non_default,
+        }
+    }
+
+    /// Resolve a CLI flag selector word (such as `--json` or `-f`) to its `$usage.flags` key and bound default value.
+    pub fn selector_flag_info(&self, selector: &str) -> Option<(String, Value)> {
+        let span = Span::unknown();
+        let name = selector.trim_start_matches('-');
+        let param = self.flags.iter().find(|f| {
+            f.long.as_deref() == Some(name)
+                || (name.chars().count() == 1 && f.short == name.chars().next())
+        })?;
+        let default_val = match &param.default {
+            Some(v) => v.clone(),
+            None => match param.kind {
+                ParamKind::Switch => Value::bool(false, span),
+                ParamKind::Count => Value::int(0, span),
+                ParamKind::Repeated | ParamKind::Rest => Value::list(Vec::new(), span),
+                _ => Value::nothing(span),
+            },
+        };
+        Some((param.key.clone(), default_val))
+    }
+
+    /// Resolve the active [`OutputContract`] from a bound JSON `$usage.flags` map using the same selector semantics and precedence as [`Self::selected_output`] (`output.select`, `nusage-args`, command-wide `select`, and default fallback).
+    pub fn select_contract_from_flags(
+        &self,
+        flags: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) -> Result<Option<OutputContract>, String> {
+        let contracts = self.all_output_contracts()?;
+        if contracts.is_empty() {
+            return Ok(None);
+        }
+        let Some(flags) = flags else {
+            return Ok(contracts
+                .iter()
+                .find(|c| c.default)
+                .or_else(|| (contracts.len() == 1).then(|| &contracts[0]))
+                .cloned());
+        };
+
+        let json_eq_nu = |actual: &serde_json::Value, expected: &Value| -> bool {
+            match (actual, expected) {
+                (serde_json::Value::Null, Value::Nothing { .. }) => true,
+                (serde_json::Value::Bool(a), Value::Bool { val: b, .. }) => a == b,
+                (serde_json::Value::Number(a), Value::Int { val: b, .. }) => a.as_i64() == Some(*b),
+                (serde_json::Value::Number(a), Value::Float { val: b, .. }) => {
+                    a.as_f64() == Some(*b)
+                }
+                (serde_json::Value::String(a), Value::String { val: b, .. }) => a == b,
+                (serde_json::Value::Array(a), Value::List { vals: b, .. }) => {
+                    a.len() == b.len()
+                        && a.iter().zip(b.iter()).all(|(x, y)| match (x, y) {
+                            (serde_json::Value::Bool(xb), Value::Bool { val: yb, .. }) => xb == yb,
+                            (serde_json::Value::Number(xn), Value::Int { val: yn, .. }) => {
+                                xn.as_i64() == Some(*yn)
+                            }
+                            (serde_json::Value::String(xs), Value::String { val: ys, .. }) => {
+                                xs == ys
+                            }
+                            _ => false,
+                        })
+                }
+                _ => false,
+            }
+        };
+
+        let cmd_select = self
+            .usage
+            .select
+            .as_deref()
+            .and_then(|s| self.selector_flag_info(s));
+
+        // Mirror `selection(..., include_defaults: false)` then `selection(..., include_defaults: true)`.
+        for include_defaults in [false, true] {
+            let mut selected: Option<&str> = None;
+            let mut unresolved = false;
+
+            if let Some((select_key, default_val)) = &cmd_select
+                && let Some(actual) = flags.get(select_key)
+                && !actual.is_null()
+                && (include_defaults || !json_eq_nu(actual, default_val))
+            {
+                match actual.as_str() {
+                    Some(name) => {
+                        if contracts.iter().any(|c| c.name == name) {
+                            selected = Some(name);
+                        } else {
+                            unresolved = true;
+                        }
+                    }
+                    None => unresolved = true,
+                }
+            }
+
+            if !unresolved {
+                for contract in &contracts {
+                    if let Some(switch) = contract.select.as_deref()
+                        && let Some((key, default_val)) = self.selector_flag_info(switch)
+                        && let Some(actual) = flags.get(&key)
+                        && (include_defaults || !json_eq_nu(actual, &default_val))
+                    {
+                        match actual.as_bool() {
+                            Some(true) => {
+                                if selected.is_some_and(|name| name != contract.name) {
+                                    unresolved = true;
+                                    break;
+                                }
+                                selected = Some(&contract.name);
+                            }
+                            Some(false) if include_defaults => {}
+                            _ => {
+                                unresolved = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !contract.selector.is_empty() {
+                        let any_explicit = contract.selector.iter().any(|cond| cond.non_default);
+                        let all_match = contract.selector.iter().all(|cond| {
+                            flags
+                                .get(&cond.flag_key)
+                                .is_some_and(|actual| json_eq_nu(actual, &cond.expected))
+                        });
+                        if all_match && (include_defaults || any_explicit) {
+                            if selected.is_some_and(|name| name != contract.name) {
+                                unresolved = true;
+                                break;
+                            }
+                            selected = Some(&contract.name);
+                        }
+                    }
+                }
+            }
+
+            if unresolved {
+                return Ok(None);
+            }
+            if let Some(name) = selected {
+                let chosen = name.to_string();
+                return Ok(contracts.into_iter().find(|c| c.name == chosen));
+            }
+        }
+
+        Ok(contracts
+            .iter()
+            .find(|c| c.default)
+            .or_else(|| (contracts.len() == 1).then(|| &contracts[0]))
+            .cloned())
+    }
+
+    /// Resolve the [`OutputContract`] selected by a parsed CLI invocation, if any.
+    pub fn selected_output_contract(
+        &self,
+        parsed: &usage::parse::ParseOutput,
+    ) -> Result<Option<OutputContract>, String> {
+        self.selected_output(parsed)
+            .map(|output| self.output_contract(output))
+            .transpose()
+    }
+
+    /// Resolve the default [`OutputContract`] declared on this command, if any.
+    pub fn default_output_contract(&self) -> Result<Option<OutputContract>, String> {
+        default_output(&self.usage.outputs)
+            .map(|output| self.output_contract(output))
+            .transpose()
+    }
+
+    /// Resolve all declared [`OutputContract`] alternatives on this command, in declaration order.
+    pub fn all_output_contracts(&self) -> Result<Vec<OutputContract>, String> {
+        self.usage
+            .outputs
+            .iter()
+            .map(|output| self.output_contract(output))
+            .collect()
+    }
 }
 
 /// The structured output a wrapper asks for, chosen as [`crate::Structured`] says; `None` for a text command.
@@ -1814,11 +2167,6 @@ fn structured_output(
     hints: &BTreeMap<String, OutputHints>,
     already_selected: bool,
 ) -> Result<Option<Structured>, String> {
-    let framing_of = |output: &SpecOutput| match output.framing {
-        usage::Framing::Json => Framing::Json,
-        usage::Framing::Jsonl => Framing::Jsonl,
-        usage::Framing::Text => Framing::Text,
-    };
     let args_of = |output: &SpecOutput| -> Option<Vec<String>> {
         if already_selected {
             Some(Vec::new())
@@ -1843,11 +2191,16 @@ fn structured_output(
     };
     let chosen = candidates()
         .find(|(output, _, _)| output.default)
-        .or_else(|| candidates().find(|(output, _, _)| output.framing == usage::Framing::Json))
+        .or_else(|| {
+            candidates().find(|(output, _, decoder)| {
+                effective_framing(output, Some(decoder)) == Framing::Json
+            })
+        })
         .or_else(|| candidates().next());
     let Some((output, args, decoder)) = chosen else {
         return Ok(None);
     };
+    let framing = effective_framing(output, Some(&decoder));
     // The type: the output's schema, which usage carries, else the annotation on its
     // declaration, which is nusage's own and says the same thing in Nushell's words.
     let annotation = hints.get(&output.name).and_then(|h| h.ty.clone());
@@ -1869,7 +2222,7 @@ fn structured_output(
                 .map_err(|why| format!("the schema of output `{}`: {why}", output.name))?;
             // A schema describes one document; JSON lines are a list of them, a table when
             // they are objects, and the fills and conversions apply to every row.
-            let ty = match framing_of(output) {
+            let ty = match framing {
                 Framing::Jsonl => match shape.ty.0.strip_prefix("record<") {
                     Some(rest) => NuType(format!("table<{rest}")),
                     None => NuType(format!("list<{}>", shape.ty.0)),
@@ -1879,7 +2232,10 @@ fn structured_output(
             (Some(ty), shape.fills, shape.conversions)
         }
         (None, Some(ty)) => {
-            let conversions = conversions_for(&ty)?;
+            let conversions = match &decoder {
+                Decoder::From { format, .. } if format == "nuon" => Vec::new(),
+                _ => conversions_for(&ty)?,
+            };
             (Some(ty), Vec::new(), conversions)
         }
         (None, None) => (None, Vec::new(), Vec::new()),
@@ -1888,7 +2244,7 @@ fn structured_output(
         name: output.name.clone(),
         schema: output.schema.clone(),
         args,
-        framing: framing_of(output),
+        framing,
         decoder,
         ty,
         fills,

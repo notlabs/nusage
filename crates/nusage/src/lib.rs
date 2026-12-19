@@ -27,6 +27,7 @@ mod plan;
 mod prelude;
 mod protocol;
 mod route;
+mod script_contract;
 mod shim;
 mod switch_overlay;
 mod task;
@@ -219,8 +220,7 @@ pub fn check_script_with_context(
     }
 
     let mut findings: Vec<String> = Vec::new();
-    let mut check_src = source.clone();
-    if calls::names_nusage(&source) {
+    let error_diags = if calls::names_nusage(&source) {
         let analysis = prelude::analyze_with_context(
             &abs,
             &source,
@@ -242,33 +242,30 @@ pub fn check_script_with_context(
                 + 1;
             findings.push(format!("line {line}: {}", call_finding.message));
         }
-        check_src = match source.split_once('\n') {
-            Some((_, rest)) => format!("{}\n{rest}", analysis.line),
-            None => analysis.line,
-        };
-    } else if calls::has_script_parent(&abs) {
-        let (root, path) = calls::place_in_tree(&abs)?;
-        declared(
-            &root,
-            &path,
-            &nusage_spec::Texts::new(),
-            spec_context.unwrap_or(&SpecContext::default()),
-            &mut Vec::new(),
-        )?;
-    }
-
-    let mut catalog = nusage_nu::plan::EffectCatalog::with_defaults();
-    for spec_path in specs {
-        catalog.load_spec_file(spec_path);
-    }
-
-    let error_diags = nusage_nu::plan::check_script_errors_with_header(
-        &check_src,
-        &source,
-        Some(&abs),
-        &nu_lib_dirs,
-        &catalog,
-    );
+        analysis.error_diagnostics
+    } else {
+        if calls::has_script_parent(&abs) {
+            let (root, path) = calls::place_in_tree(&abs)?;
+            declared(
+                &root,
+                &path,
+                &nusage_spec::Texts::new(),
+                spec_context.unwrap_or(&SpecContext::default()),
+                &mut Vec::new(),
+            )?;
+        }
+        let mut catalog = nusage_nu::plan::EffectCatalog::with_defaults();
+        for spec_path in specs {
+            catalog.load_spec_file(spec_path);
+        }
+        nusage_nu::plan::check_script_errors_with_header(
+            &source,
+            &source,
+            Some(&abs),
+            &nu_lib_dirs,
+            &catalog,
+        )
+    };
     for diag in error_diags {
         if diag.level == "error" {
             findings.push(format!(

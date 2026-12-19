@@ -38,6 +38,8 @@ fn omitted_and_explicit_default_have_different_negotiation() {
         output "nu" default=#true
         output "structured" media_type="application/yaml"
         output "nuon" help="One record per line"
+        output "summary" help="Human summary without media type"
+        output "opaque" media_type="application/octet-stream"
         output "rows" framing="jsonl" select="--rows"
         select "--format"
     "#
@@ -65,7 +67,16 @@ fn omitted_and_explicit_default_have_different_negotiation() {
     assert_eq!(yaml["args"], json!(["--format=structured"]));
     assert_eq!(yaml["decoder"]["from"]["format"], "yaml");
     assert_eq!(yaml["framing"], "text");
-    assert!(alternative(&omitted, "nuon")["decoder"].is_null());
+    assert_eq!(
+        alternative(&omitted, "nuon")["decoder"]["from"]["format"],
+        "nuon"
+    );
+    assert_eq!(
+        alternative(&omitted, "nuon")["decoder"]["from"]["objects"],
+        false
+    );
+    assert!(alternative(&omitted, "summary")["decoder"].is_null());
+    assert!(alternative(&omitted, "opaque")["decoder"].is_null());
     let chosen = call(&["--format=structured"]);
     assert_eq!(chosen["selected"], "structured");
     assert_eq!(chosen["automatic"]["args"], json!([]));

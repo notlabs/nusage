@@ -32,6 +32,8 @@ impl Validate {
 /// The documents held to the schema so far: a finding a row each.
 struct Held {
     schema: Schema,
+    schema_json: serde_json::Value,
+    shape: Option<nusage_model::Shape>,
     lines: bool,
     span: Span,
     findings: Vec<Value>,
@@ -43,6 +45,27 @@ impl Held {
             self.findings
                 .push(row(name, line, &finding.path, &finding.what, self.span));
         }
+    }
+
+    fn nu_value(
+        &mut self,
+        name: &str,
+        line: Option<usize>,
+        val: &Value,
+    ) -> Result<(), LabeledError> {
+        let document = if let Some(shape) = &self.shape {
+            match value::encode_document(val, shape, &self.schema_json) {
+                Ok(doc) => doc,
+                Err(why) => {
+                    self.findings.push(row(name, line, "", &why, self.span));
+                    return Ok(());
+                }
+            }
+        } else {
+            value::to_json(val)?
+        };
+        self.json(name, line, &document);
+        Ok(())
     }
 
     /// Text as one document, or one per line that is not blank with `--lines`; text that is not JSON is a finding on the document, with no path into it.
@@ -71,11 +94,11 @@ impl Held {
         match input {
             PipelineData::Empty => {}
             PipelineData::Value(Value::String { val, .. }, _) => self.text(name, &val),
-            PipelineData::Value(other, _) => self.json(name, None, &value::to_json(&other)?),
+            PipelineData::Value(other, _) => self.nu_value(name, None, &other)?,
             PipelineData::ByteStream(stream, _) => self.text(name, &stream.into_string()?),
             PipelineData::ListStream(stream, _) => {
                 for (index, item) in stream.into_iter().enumerate() {
-                    self.json(name, Some(index + 1), &value::to_json(&item)?);
+                    self.nu_value(name, Some(index + 1), &item)?;
                 }
             }
         }
@@ -127,8 +150,11 @@ impl Run for Validate {
             LabeledError::new(format!("{}: {err}", schema_path.display()))
                 .with_label("not a schema in the dialect", schema.span)
         })?;
+        let shape = nushell_schema::shape_of(&schema_json).ok();
         let mut held = Held {
             schema,
+            schema_json,
+            shape,
             lines,
             span,
             findings: Vec::new(),

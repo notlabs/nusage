@@ -24,6 +24,7 @@ pub use nusage_spec::{
 };
 pub use nushell_schema::{Conversion, Fill, NuType, Shape};
 
+use nu_protocol::Type;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -497,6 +498,74 @@ pub struct Structured {
     pub conversions: Vec<Conversion>,
 }
 
+/// One flag condition from `nusage-args` matching a bound `$usage.flags.<flag_key>` value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SelectorCondition {
+    /// Key in `$usage.flags` (matching [`Param::key`]).
+    pub flag_key: String,
+    /// Expected bound Nushell value of `$usage.flags.<flag_key>`.
+    pub expected: Value,
+    /// Whether `expected` differs from the flag's own declared default value.
+    pub non_default: bool,
+}
+
+/// Resolved contract for one declared `output` alternative on a command.
+/// Shared by static checking, in-process calls, generated modules, and process-boundary serialization.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutputContract {
+    pub name: String,
+    pub ty: Option<NuType>,
+    pub schema: Option<String>,
+    pub framing: Framing,
+    pub decoder: Option<Decoder>,
+    pub default: bool,
+    pub select: Option<String>,
+    /// Flag conditions lowered from `nusage-args`, matching `Command::selected_output`.
+    pub selector: Vec<SelectorCondition>,
+    pub fills: Vec<Fill>,
+    pub conversions: Vec<Conversion>,
+}
+
+impl OutputContract {
+    /// Machine-readable wire format `(format, objects)` when this output has a standard `from`/`to` codec.
+    /// Custom `nusage-decode` pipelines and display/untyped outputs return `None`.
+    pub fn wire_format(&self) -> Option<(&str, bool)> {
+        match &self.decoder {
+            Some(Decoder::From { format, objects }) => Some((format.as_str(), *objects)),
+            _ => None,
+        }
+    }
+
+    /// Whether `null` (`nothing`) satisfies this output's declared type.
+    pub fn is_nullable(&self) -> bool {
+        let Some(ty) = &self.ty else {
+            return true;
+        };
+        match nu_type(ty) {
+            Ok(Type::Any | Type::Nothing) => true,
+            Ok(Type::OneOf(members)) => members
+                .iter()
+                .any(|m| matches!(m, Type::Any | Type::Nothing)),
+            _ => false,
+        }
+    }
+
+    /// Whether a bare Nushell `string` value is itself a valid value of this output's declared type.
+    /// When false and [`Self::wire_format`] is `Some`, a returned `string` is validated as pre-encoded wire text.
+    pub fn accepts_string(&self) -> bool {
+        let Some(ty) = &self.ty else {
+            return true;
+        };
+        match nu_type(ty) {
+            Ok(Type::Any | Type::String | Type::Glob) => true,
+            Ok(Type::OneOf(members)) => members
+                .iter()
+                .any(|m| matches!(m, Type::Any | Type::String | Type::Glob)),
+            _ => false,
+        }
+    }
+}
+
 /// usage's `framing`: the stream contract of an output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -551,6 +620,40 @@ pub fn reader_for(media_type: &str) -> Option<&'static str> {
         "application/nuon" | "text/nuon" => "nuon",
         _ => return None,
     })
+}
+
+/// Whether an IANA media type denotes line-delimited JSON objects.
+pub fn is_jsonl_media_type(media_type: &str) -> bool {
+    let essence = media_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        essence.as_str(),
+        "application/jsonl"
+            | "application/x-ndjson"
+            | "application/jsonlines"
+            | "application/x-jsonlines"
+    )
+}
+
+/// Nushell's `from` reader for a well-known bare output format name when no `media_type` is given.
+/// Returns `(format, objects)` where `objects` is `true` for line-delimited JSON (`jsonl`/`ndjson`).
+/// Display and generic names (`text`, `human`, `nu`, `result`, `table`, `plain`, etc.) return `None`.
+pub fn reader_for_name(name: &str) -> Option<(&'static str, bool)> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "nuon" => Some(("nuon", false)),
+        "json" => Some(("json", false)),
+        "jsonl" | "ndjson" => Some(("json", true)),
+        "yaml" | "yml" => Some(("yaml", false)),
+        "toml" => Some(("toml", false)),
+        "csv" => Some(("csv", false)),
+        "tsv" => Some(("tsv", false)),
+        "xml" => Some(("xml", false)),
+        _ => None,
+    }
 }
 
 /// A task-backed semantic type named in a KDL type annotation, such as `(env:bin)` or `(forge:issue)`.
@@ -770,7 +873,7 @@ pub enum Completer {
 
 #[cfg(test)]
 mod tests {
-    use super::reader_for;
+    use super::{is_jsonl_media_type, reader_for, reader_for_name};
 
     #[test]
     fn readers_follow_the_media_type() {
@@ -781,5 +884,24 @@ mod tests {
         assert_eq!(reader_for("text/plain"), None);
         assert_eq!(reader_for("application/json-seq"), None);
         assert_eq!(reader_for("image/png"), None);
+        assert!(is_jsonl_media_type("application/x-ndjson"));
+        assert!(!is_jsonl_media_type("application/json"));
+    }
+
+    #[test]
+    fn bare_format_names_distinguish_machine_formats_from_display_defaults() {
+        assert_eq!(reader_for_name("nuon"), Some(("nuon", false)));
+        assert_eq!(reader_for_name("JSON"), Some(("json", false)));
+        assert_eq!(reader_for_name("jsonl"), Some(("json", true)));
+        assert_eq!(reader_for_name("ndjson"), Some(("json", true)));
+        assert_eq!(reader_for_name("yaml"), Some(("yaml", false)));
+        assert_eq!(reader_for_name("yml"), Some(("yaml", false)));
+        assert_eq!(reader_for_name("toml"), Some(("toml", false)));
+        assert_eq!(reader_for_name("csv"), Some(("csv", false)));
+        assert_eq!(reader_for_name("tsv"), Some(("tsv", false)));
+        assert_eq!(reader_for_name("xml"), Some(("xml", false)));
+        for display in ["text", "human", "nu", "result", "table", "plain", "lines"] {
+            assert_eq!(reader_for_name(display), None, "{display}");
+        }
     }
 }

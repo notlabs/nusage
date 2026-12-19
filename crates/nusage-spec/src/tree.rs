@@ -429,6 +429,7 @@ fn read_directory(
 ) -> Result<Assembled, Diagnostic> {
     let mut bodies = BTreeMap::new();
     let mut headers = BTreeMap::new();
+    let mut output_args = OutputArgs::new();
     let mut effects = CommandEffects::new();
     let mut requirements = CommandRequirements::new();
     let mut inputs = CommandInputs::new();
@@ -449,6 +450,7 @@ fn read_directory(
         deferred,
         bodies: &mut bodies,
         headers: &mut headers,
+        output_args: &mut output_args,
         effects: &mut effects,
         requirements: &mut requirements,
         inputs: &mut inputs,
@@ -457,6 +459,7 @@ fn read_directory(
     children(source, &root, &mut spec.cmd, &mut lifted, texts, context)?;
     bodies.insert(root.clone(), source.join("mod.nu"));
     insert_nested(&root, &root_header.nested, &mut headers);
+    insert_nested_output_args(&root, &root_header.output_args, &mut output_args);
     insert_nested_effects(&root, &root_header.effects, &mut effects);
     insert_nested_requirements(&root, &root_header.requirements, &mut requirements);
     insert_nested_inputs(&root, &root_header.inputs, &mut inputs);
@@ -471,7 +474,7 @@ fn read_directory(
         source,
         headers,
         providers: Vec::new(),
-        output_args: OutputArgs::new(),
+        output_args,
         effects,
         requirements,
         inputs,
@@ -509,7 +512,7 @@ fn assemble_single(
         source,
         headers,
         providers: Vec::new(),
-        output_args: OutputArgs::new(),
+        output_args: script.output_args,
         effects: script.effects,
         requirements: script.requirements,
         inputs: script.inputs,
@@ -811,6 +814,7 @@ struct LiftedScriptMeta<'a> {
     deferred: &'a BTreeSet<PathBuf>,
     bodies: &'a mut BTreeMap<CommandPath, PathBuf>,
     headers: &'a mut BTreeMap<CommandPath, Header>,
+    output_args: &'a mut OutputArgs,
     effects: &'a mut CommandEffects,
     requirements: &'a mut CommandRequirements,
     inputs: &'a mut CommandInputs,
@@ -870,6 +874,7 @@ fn children(
         }
         lifted.bodies.insert(path.clone(), body);
         insert_nested(&path, &script.nested, lifted.headers);
+        insert_nested_output_args(&path, &script.output_args, lifted.output_args);
         insert_nested_effects(&path, &script.effects, lifted.effects);
         insert_nested_requirements(&path, &script.requirements, lifted.requirements);
         insert_nested_inputs(&path, &script.inputs, lifted.inputs);
@@ -878,6 +883,19 @@ fn children(
         group.subcommands.insert(name, cmd);
     }
     Ok(())
+}
+
+fn insert_nested_output_args(at: &CommandPath, nested: &OutputArgs, output_args: &mut OutputArgs) {
+    for (relative, by_output) in nested {
+        let path = relative
+            .words()
+            .iter()
+            .fold(at.clone(), |path, word| path.child(word));
+        output_args
+            .entry(path)
+            .or_default()
+            .extend(by_output.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
 }
 
 fn insert_nested_effects(at: &CommandPath, nested: &CommandEffects, effects: &mut CommandEffects) {

@@ -43,6 +43,7 @@ pub enum Commands {
     Search(Search),
     Plan(Plan),
     Validate(Validate),
+    SchemaValue(SchemaValue),
     Bridge(crate::cli_clients::Bridge),
     Rpc(crate::cli_clients::Rpc),
     Ws(crate::cli_clients::Ws),
@@ -359,6 +360,68 @@ impl Run for Validate {
             eprintln!("{finding}");
         }
         std::process::exit(1)
+    }
+}
+
+/// Validate a native NUON value or JSON text against a JSON Schema and optionally emit JSON or decoded NUON
+#[derive(Args)]
+pub struct SchemaValue {
+    /// Path to a JSON Schema file (when omitted, read `{schema, value}` or `{schema, text}` NUON from stdin)
+    #[usage(long, value_hint = usage_rs::ValueHint::FilePath)]
+    schema: Option<PathBuf>,
+    /// Validate as JSON lines (list of documents for native values, line-by-line for JSON text)
+    #[usage(long)]
+    lines: bool,
+    /// Read raw JSON/JSONL text instead of native NUON
+    #[usage(long)]
+    from_json: bool,
+    /// Emit mode after successful validation: `none`, `json`, or `nuon`
+    #[usage(long)]
+    emit: Option<String>,
+    /// Subject label used in schema violation messages (`output`, `input`, or `error`)
+    #[usage(long)]
+    label: Option<String>,
+}
+
+impl Run for SchemaValue {
+    type Output = Result<(), String>;
+
+    fn run(self) -> Self::Output {
+        let emit = match self.emit.as_deref().unwrap_or("none") {
+            "none" => crate::validate::SchemaEmit::None,
+            "json" => crate::validate::SchemaEmit::Json,
+            "nuon" => crate::validate::SchemaEmit::Nuon,
+            other => {
+                eprintln!("nus: unknown --emit mode `{other}` (expected none, json, or nuon)");
+                std::process::exit(2);
+            }
+        };
+        let label = self.label.as_deref().unwrap_or("output");
+        match crate::validate::check_schema_value(
+            self.schema.as_deref(),
+            self.lines,
+            self.from_json,
+            emit,
+            label,
+        ) {
+            crate::validate::SchemaValueOutcome::Ok(Some(text)) => {
+                if text.ends_with('\n') {
+                    print!("{text}");
+                } else {
+                    println!("{text}");
+                }
+                Ok(())
+            }
+            crate::validate::SchemaValueOutcome::Ok(None) => Ok(()),
+            crate::validate::SchemaValueOutcome::Violation(why) => {
+                eprintln!("nus: {why}");
+                std::process::exit(1);
+            }
+            crate::validate::SchemaValueOutcome::Error(why) => {
+                eprintln!("nus: {why}");
+                std::process::exit(2);
+            }
+        }
     }
 }
 

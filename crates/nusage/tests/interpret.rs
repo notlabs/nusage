@@ -2304,6 +2304,7 @@ tags = ["node"]
 usage = """
 arg "<name>"
 flag "--assert"
+output (nothing)"assert" select="--assert"
 """
 
 [task_templates.change]
@@ -3220,4 +3221,1005 @@ fn check_script_and_prelude_do_not_privately_discover_unactivated_mise_conf_d() 
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn nu_with_nus_on_path(cwd: &Path, expr: &str) -> Option<Output> {
+    if Command::new("nu").arg("--version").output().is_err() {
+        assert!(std::env::var_os("CI").is_none(), "nu is required in CI");
+        return None;
+    }
+    let nus_dir = PathBuf::from(env!("CARGO_BIN_EXE_nus"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let mut paths = vec![nus_dir];
+    if let Some(existing) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    let joined = std::env::join_paths(paths).unwrap();
+    Some(
+        Command::new("nu")
+            .current_dir(cwd)
+            .env("PATH", joined)
+            .args(["-n", "-c", expr])
+            .output()
+            .unwrap(),
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn typed_script_outputs_enforced_across_direct_nested_generated_and_static_checks() {
+    let dir = scripts(&[
+        (
+            "mismatch.nu",
+            "#!/usr/bin/env nus\n#USAGE output (\"record<n: int>\")\"nuon\" default=#true\n{n: \"bad\"}\n",
+        ),
+        (
+            "call_mismatch.nu",
+            "#!/usr/bin/env nus\n./mismatch.nu | get n | describe\n",
+        ),
+        (
+            "bad_int.nu",
+            "#!/usr/bin/env nus\n#USAGE output (int)\"result\" default=#true\n\"bad\"\n",
+        ),
+        ("call_bad_int.nu", "#!/usr/bin/env nus\n./bad_int.nu\n"),
+        (
+            "good_int.nu",
+            "#!/usr/bin/env nus\n#USAGE output (int)\"result\" default=#true\n42\n",
+        ),
+        (
+            "call_good_int.nu",
+            "#!/usr/bin/env nus\nlet v = (./good_int.nu)\n[($v | describe) $v] | to nuon\n",
+        ),
+        (
+            "null_nonnull.nu",
+            "#!/usr/bin/env nus\n#USAGE flag \"--ok\"\n#USAGE output (int)\"nuon\" default=#true\nif $usage.flags.ok { 7 }\n",
+        ),
+        (
+            "call_null_nonnull.nu",
+            "#!/usr/bin/env nus\n./null_nonnull.nu\n",
+        ),
+        (
+            "nullable.nu",
+            "#!/usr/bin/env nus\n#USAGE flag \"--mode <m>\" default=\"some\"\n#USAGE output (\"oneof<record<n: int>, nothing>\")\"nuon\" default=#true\nmatch $usage.flags.mode {\n  \"some\" => { {n: 7} }\n  \"none\" => { null }\n  _ => { {n: \"bad\"} }\n}\n",
+        ),
+        (
+            "call_nullable.nu",
+            "#!/usr/bin/env nus\n#USAGE flag \"--mode <m>\" default=\"some\"\nlet v = (./nullable.nu --mode $usage.flags.mode)\n[($v | describe) $v] | to nuon\n",
+        ),
+        (
+            "multi_oneof.nu",
+            "#!/usr/bin/env nus\n#USAGE flag \"--mode <m>\" default=\"a\"\n#USAGE output (\"oneof<record<a: int>, record<b: string>>\")\"nuon\" default=#true\nmatch $usage.flags.mode {\n  \"a\" => { {a: 1} }\n  \"b\" => { {b: \"ok\"} }\n  _ => { {a: \"bad\"} }\n}\n",
+        ),
+        (
+            "call_multi_oneof.nu",
+            "#!/usr/bin/env nus\n#USAGE flag \"--mode <m>\" default=\"a\"\n./multi_oneof.nu --mode $usage.flags.mode | to nuon\n",
+        ),
+    ]);
+
+    let nus_exe = env!("CARGO_BIN_EXE_nus");
+
+    // 1. Static checks (`nus check`, `nus plan --strict`, LSP prelude analysis) reject provable mismatches.
+    for (file, expected_code) in [
+        ("mismatch.nu", "output_type_mismatch"),
+        ("bad_int.nu", "output_type_mismatch"),
+        ("null_nonnull.nu", "output_type_mismatch"),
+    ] {
+        let path = dir.join(file);
+        let chk = Command::new(nus_exe)
+            .args(["check"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            !chk.status.success(),
+            "nus check must reject {file}: {chk:?}"
+        );
+        let chk_err = String::from_utf8_lossy(&chk.stderr);
+        assert!(chk_err.contains(expected_code), "{file}: {chk_err}");
+
+        let pln = Command::new(nus_exe)
+            .args(["plan", "--strict"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            !pln.status.success(),
+            "nus plan --strict must reject {file}: {pln:?}"
+        );
+        let rep: serde_json::Value = serde_json::from_slice(&pln.stdout).unwrap();
+        assert!(
+            rep["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["level"] == "error" && d["code"] == expected_code),
+            "{file}: {rep}"
+        );
+
+        let src = std::fs::read_to_string(&path).unwrap();
+        let analysis = nusage::check_script(&path, &[])
+            .expect_err(&format!("check_script must reject {file}"));
+        assert!(analysis.message.contains(expected_code), "{analysis}");
+        let _ = src;
+    }
+
+    // Valid control passes `nus check` and `nus plan --strict`.
+    assert!(
+        Command::new(nus_exe)
+            .args(["check"])
+            .arg(dir.join("good_int.nu"))
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        Command::new(nus_exe)
+            .args(["plan", "--strict"])
+            .arg(dir.join("good_int.nu"))
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // 2. Runtime enforcement across direct `^nus`, nested `./script.nu`, and generated modules.
+    let Some(direct_mismatch) = nus(&dir, "mismatch.nu", &[], None) else {
+        std::fs::remove_dir_all(dir).unwrap();
+        return;
+    };
+    assert!(!direct_mismatch.status.success(), "{direct_mismatch:?}");
+    let nested_mismatch = nus(&dir, "call_mismatch.nu", &[], None).unwrap();
+    assert!(!nested_mismatch.status.success(), "{nested_mismatch:?}");
+
+    let mismatch_mod = dir.join("gen_mismatch.nu");
+    std::fs::write(
+        &mismatch_mod,
+        nusage::generate(&dir.join("mismatch.nu"), Some(&mismatch_mod)).unwrap(),
+    )
+    .unwrap();
+    let gen_mismatch = nu_with_nus_on_path(&dir, "use gen_mismatch.nu; gen_mismatch").unwrap();
+    assert!(!gen_mismatch.status.success(), "{gen_mismatch:?}");
+
+    // `bad_int.nu` fails direct, nested, and generated; `good_int.nu` succeeds with display stdout + native int in-process.
+    assert!(!nus(&dir, "bad_int.nu", &[], None).unwrap().status.success());
+    assert!(
+        !nus(&dir, "call_bad_int.nu", &[], None)
+            .unwrap()
+            .status
+            .success()
+    );
+    let bad_int_mod = dir.join("gen_bad_int.nu");
+    std::fs::write(
+        &bad_int_mod,
+        nusage::generate(&dir.join("bad_int.nu"), Some(&bad_int_mod)).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !nu_with_nus_on_path(&dir, "use gen_bad_int.nu; gen_bad_int")
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let good_direct = nus(&dir, "good_int.nu", &[], None).unwrap();
+    assert!(good_direct.status.success(), "{good_direct:?}");
+    assert_eq!(stdout(&good_direct), "42");
+    let good_nested = nus(&dir, "call_good_int.nu", &[], None).unwrap();
+    assert!(good_nested.status.success(), "{good_nested:?}");
+    assert_eq!(stdout(&good_nested), "[int, 42]");
+
+    // Non-nullable returning null fails direct, nested, and generated.
+    assert!(
+        !nus(&dir, "null_nonnull.nu", &[], None)
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        !nus(&dir, "call_null_nonnull.nu", &[], None)
+            .unwrap()
+            .status
+            .success()
+    );
+    let nonnull_mod = dir.join("gen_nonnull.nu");
+    std::fs::write(
+        &nonnull_mod,
+        nusage::generate(&dir.join("null_nonnull.nu"), Some(&nonnull_mod)).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !nu_with_nus_on_path(&dir, "use gen_nonnull.nu; gen_nonnull")
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // Nullable `oneof<record<n: int>, nothing>` accepts valid record and `null`, rejects `{n: "bad"}`.
+    let nullable_mod = dir.join("gen_nullable.nu");
+    std::fs::write(
+        &nullable_mod,
+        nusage::generate(&dir.join("nullable.nu"), Some(&nullable_mod)).unwrap(),
+    )
+    .unwrap();
+    let null_ok_direct = nus(&dir, "nullable.nu", &["--mode", "none"], None).unwrap();
+    assert!(null_ok_direct.status.success(), "{null_ok_direct:?}");
+    assert_eq!(stdout(&null_ok_direct), "null");
+    let some_ok_direct = nus(&dir, "nullable.nu", &["--mode", "some"], None).unwrap();
+    assert!(some_ok_direct.status.success(), "{some_ok_direct:?}");
+    assert_eq!(stdout(&some_ok_direct), "{n: 7}");
+    assert!(
+        !nus(&dir, "nullable.nu", &["--mode", "bad"], None)
+            .unwrap()
+            .status
+            .success()
+    );
+    let null_ok_nested = nus(&dir, "call_nullable.nu", &["--mode", "none"], None).unwrap();
+    assert!(null_ok_nested.status.success(), "{null_ok_nested:?}");
+    assert_eq!(stdout(&null_ok_nested), "[nothing, null]");
+    assert!(
+        !nus(&dir, "call_nullable.nu", &["--mode", "bad"], None)
+            .unwrap()
+            .status
+            .success()
+    );
+    let null_ok_gen = nu_with_nus_on_path(
+        &dir,
+        "use gen_nullable.nu; [(gen_nullable --mode none | describe) (gen_nullable --mode some).n] | to nuon",
+    )
+    .unwrap();
+    assert!(null_ok_gen.status.success(), "{null_ok_gen:?}");
+    assert_eq!(stdout(&null_ok_gen), "[nothing, 7]");
+    assert!(
+        !nu_with_nus_on_path(&dir, "use gen_nullable.nu; gen_nullable --mode bad")
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // Multi-record `oneof<record<a: int>, record<b: string>>` defeats Nu 0.117.0 record-union collapse.
+    let multi_mod = dir.join("gen_multi.nu");
+    std::fs::write(
+        &multi_mod,
+        nusage::generate(&dir.join("multi_oneof.nu"), Some(&multi_mod)).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        nus(&dir, "multi_oneof.nu", &["--mode", "a"], None)
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        nus(&dir, "multi_oneof.nu", &["--mode", "b"], None)
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        !nus(&dir, "multi_oneof.nu", &["--mode", "bad"], None)
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        !nus(&dir, "call_multi_oneof.nu", &["--mode", "bad"], None)
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        !nu_with_nus_on_path(&dir, "use gen_multi.nu; gen_multi --mode bad")
+            .unwrap()
+            .status
+            .success()
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn schema_output_enforced_and_serialized_without_double_encoding_or_double_execution() {
+    let schema = r#"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["verdict", "score"],
+  "additionalProperties": false,
+  "properties": {
+    "verdict": {"enum": ["pass", "escalate", "fail"]},
+    "score": {"type": "number", "minimum": 0, "maximum": 1}
+  }
+}"#;
+    let nullable_schema = r#"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": ["object", "null"],
+  "required": ["verdict", "score"],
+  "additionalProperties": false,
+  "properties": {
+    "verdict": {"enum": ["pass", "escalate", "fail"]},
+    "score": {"type": "number", "minimum": 0, "maximum": 1}
+  }
+}"#;
+    let dir = scripts(&[
+        ("report.schema.json", schema),
+        ("nullable.schema.json", nullable_schema),
+        (
+            "audit.nu",
+            r#"#!/usr/bin/env nus
+#USAGE flag "--verdict <v>" default="pass"
+#USAGE flag "--score <n>" default="0.9"
+#USAGE flag "--as-record"
+#USAGE flag "--return-null"
+#USAGE flag "--counter <path>"
+#USAGE output "json" framing="json" default=#true {
+#USAGE   schema file="report.schema.json"
+#USAGE }
+if ($usage.flags.counter? | is-not-empty) {
+  "x" | save --append $usage.flags.counter
+}
+if $usage.flags.return_null {
+  null
+} else {
+  let rec = {verdict: $usage.flags.verdict, score: ($usage.flags.score | into float)}
+  if $usage.flags.as_record {
+    $rec
+  } else {
+    $rec | to json --raw
+  }
+}
+"#,
+        ),
+        (
+            "call_audit.nu",
+            r#"#!/usr/bin/env nus
+#USAGE flag "--score <n>" default="0.9"
+#USAGE flag "--as-record"
+#USAGE flag "--return-null"
+#USAGE flag "--counter <path>"
+let res = if ($usage.flags.counter? | is-not-empty) {
+  if $usage.flags.return_null {
+    ./audit.nu --return-null --counter $usage.flags.counter
+  } else if $usage.flags.as_record {
+    ./audit.nu --as-record --score $usage.flags.score --counter $usage.flags.counter
+  } else {
+    ./audit.nu --score $usage.flags.score --counter $usage.flags.counter
+  }
+} else {
+  if $usage.flags.return_null {
+    ./audit.nu --return-null
+  } else if $usage.flags.as_record {
+    ./audit.nu --as-record --score $usage.flags.score
+  } else {
+    ./audit.nu --score $usage.flags.score
+  }
+}
+[($res | describe) $res.verdict $res.score] | to nuon
+"#,
+        ),
+        (
+            "nullable_audit.nu",
+            r#"#!/usr/bin/env nus
+#USAGE flag "--return-null"
+#USAGE output "json" framing="json" default=#true {
+#USAGE   schema file="nullable.schema.json"
+#USAGE }
+if $usage.flags.return_null { null } else { {verdict: "pass", score: 0.5} }
+"#,
+        ),
+        (
+            "events.nu",
+            r#"#!/usr/bin/env nus
+#USAGE flag "--mode <m>" default="rows"
+#USAGE output "jsonl" framing="jsonl" default=#true {
+#USAGE   schema file="report.schema.json"
+#USAGE }
+match $usage.flags.mode {
+  "rows" => { [{verdict: "pass", score: 0.9} {verdict: "fail", score: 0.1}] }
+  "empty" => { [] }
+  "null" => { null }
+  "null_elem" => { [{verdict: "pass", score: 0.9} null] }
+  _ => { [{verdict: "pass", score: 1.5}] }
+}
+"#,
+        ),
+        (
+            "call_events.nu",
+            r#"#!/usr/bin/env nus
+#USAGE flag "--mode <m>" default="rows"
+let rows = (./events.nu --mode $usage.flags.mode)
+[($rows | length) ($rows | describe)] | to nuon
+"#,
+        ),
+        (
+            "dual.nu",
+            r#"#!/usr/bin/env nus
+#USAGE flag "--json"
+#USAGE flag "--bad"
+#USAGE output "human" default=#true
+#USAGE output "json" framing="json" select="--json" {
+#USAGE   schema file="report.schema.json"
+#USAGE }
+if $usage.flags.json {
+  if $usage.flags.bad {
+    {verdict: "bogus", score: 2.0} | to json --raw
+  } else {
+    {verdict: "escalate", score: 0.55} | to json --raw
+  }
+} else {
+  "human summary"
+}
+"#,
+        ),
+        (
+            "call_dual.nu",
+            r#"#!/usr/bin/env nus
+#USAGE flag "--json"
+#USAGE flag "--bad"
+let v = if $usage.flags.json {
+  if $usage.flags.bad { ./dual.nu --json --bad } else { ./dual.nu --json }
+} else {
+  ./dual.nu
+}
+[($v | describe) $v] | to nuon
+"#,
+        ),
+    ]);
+
+    let nus_exe = env!("CARGO_BIN_EXE_nus");
+    let audit_mod = dir.join("gen_audit.nu");
+    std::fs::write(
+        &audit_mod,
+        nusage::generate(&dir.join("audit.nu"), Some(&audit_mod)).unwrap(),
+    )
+    .unwrap();
+    let dual_mod = dir.join("gen_dual.nu");
+    std::fs::write(
+        &dual_mod,
+        nusage::generate(&dir.join("dual.nu"), Some(&dual_mod)).unwrap(),
+    )
+    .unwrap();
+
+    // 1. `--as-record --score 1.5` rejected statically by `nus plan --strict` and at runtime across direct, nested, and generated.
+    let plan_bad = Command::new(nus_exe)
+        .args(["plan", "--strict"])
+        .arg(dir.join("audit.nu"))
+        .args(["--", "--as-record", "--score", "1.5"])
+        .output()
+        .unwrap();
+    assert!(!plan_bad.status.success(), "{plan_bad:?}");
+    let rep: serde_json::Value = serde_json::from_slice(&plan_bad.stdout).unwrap();
+    assert!(
+        rep["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["level"] == "error" && d["code"] == "output_schema_mismatch"),
+        "{rep}"
+    );
+
+    let Some(direct_bad) = nus(&dir, "audit.nu", &["--as-record", "--score", "1.5"], None) else {
+        std::fs::remove_dir_all(dir).unwrap();
+        return;
+    };
+    assert!(!direct_bad.status.success(), "{direct_bad:?}");
+    assert!(
+        !nus(
+            &dir,
+            "call_audit.nu",
+            &["--as-record", "--score", "1.5"],
+            None
+        )
+        .unwrap()
+        .status
+        .success()
+    );
+    assert!(
+        !nu_with_nus_on_path(&dir, "use gen_audit.nu; gen_audit --as-record --score 1.5")
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // 2. Valid `--as-record`: raw stdout is compact JSON (NOT table), nested/generated receive native record, handler runs ONCE.
+    let counter = dir.join("count.txt");
+    let direct_rec = nus(
+        &dir,
+        "audit.nu",
+        &["--as-record", "--counter", counter.to_str().unwrap()],
+        None,
+    )
+    .unwrap();
+    assert!(direct_rec.status.success(), "{direct_rec:?}");
+    assert_eq!(stdout(&direct_rec), r#"{"verdict":"pass","score":0.9}"#);
+    assert_eq!(std::fs::read_to_string(&counter).unwrap(), "x");
+
+    let _ = std::fs::remove_file(&counter);
+    let nested_rec = nus(
+        &dir,
+        "call_audit.nu",
+        &["--as-record", "--counter", counter.to_str().unwrap()],
+        None,
+    )
+    .unwrap();
+    assert!(nested_rec.status.success(), "{nested_rec:?}");
+    assert_eq!(
+        stdout(&nested_rec),
+        r#"["record<verdict: string, score: float>", pass, 0.9]"#
+    );
+    assert_eq!(std::fs::read_to_string(&counter).unwrap(), "x");
+
+    let _ = std::fs::remove_file(&counter);
+    let gen_rec = nu_with_nus_on_path(
+        &dir,
+        &format!(
+            "use gen_audit.nu; let r = (gen_audit --as-record --counter {:?}); [($r | describe) $r.verdict $r.score] | to nuon",
+            counter.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    assert!(gen_rec.status.success(), "{gen_rec:?}");
+    assert_eq!(
+        stdout(&gen_rec),
+        r#"["record<verdict: string, score: float>", pass, 0.9]"#
+    );
+    assert_eq!(std::fs::read_to_string(&counter).unwrap(), "x");
+
+    // 3. Pre-encoded JSON string: direct stdout is NOT double-encoded; nested/generated decode to native record; runs ONCE.
+    let _ = std::fs::remove_file(&counter);
+    let direct_str = nus(
+        &dir,
+        "audit.nu",
+        &["--counter", counter.to_str().unwrap()],
+        None,
+    )
+    .unwrap();
+    assert!(direct_str.status.success(), "{direct_str:?}");
+    assert_eq!(stdout(&direct_str), r#"{"verdict":"pass","score":0.9}"#);
+    assert_eq!(std::fs::read_to_string(&counter).unwrap(), "x");
+
+    let _ = std::fs::remove_file(&counter);
+    let nested_str = nus(
+        &dir,
+        "call_audit.nu",
+        &["--counter", counter.to_str().unwrap()],
+        None,
+    )
+    .unwrap();
+    assert!(nested_str.status.success(), "{nested_str:?}");
+    assert_eq!(
+        stdout(&nested_str),
+        r#"["record<verdict: string, score: float>", pass, 0.9]"#
+    );
+    assert_eq!(std::fs::read_to_string(&counter).unwrap(), "x");
+
+    // 4. Non-nullable object schema rejects `null` across all paths; nullable object schema accepts `null`.
+    assert!(
+        !nus(&dir, "audit.nu", &["--return-null"], None)
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        !nus(&dir, "call_audit.nu", &["--return-null"], None)
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        !nu_with_nus_on_path(&dir, "use gen_audit.nu; gen_audit --return-null")
+            .unwrap()
+            .status
+            .success()
+    );
+    let null_allowed = nus(&dir, "nullable_audit.nu", &["--return-null"], None).unwrap();
+    assert!(null_allowed.status.success(), "{null_allowed:?}");
+    assert_eq!(stdout(&null_allowed), "null");
+
+    // 5. JSONL framing: valid rows emit compact JSONL; `[]` emits 0 bytes; `null` and `[null]` fail everywhere.
+    let rows_direct = nus(&dir, "events.nu", &["--mode", "rows"], None).unwrap();
+    assert!(rows_direct.status.success(), "{rows_direct:?}");
+    assert_eq!(
+        stdout(&rows_direct),
+        "{\"verdict\":\"pass\",\"score\":0.9}\n{\"verdict\":\"fail\",\"score\":0.1}"
+    );
+    let empty_direct = nus(&dir, "events.nu", &["--mode", "empty"], None).unwrap();
+    assert!(empty_direct.status.success(), "{empty_direct:?}");
+    assert_eq!(String::from_utf8_lossy(&empty_direct.stdout), "");
+    let empty_nested = nus(&dir, "call_events.nu", &["--mode", "empty"], None).unwrap();
+    assert!(empty_nested.status.success(), "{empty_nested:?}");
+    assert!(stdout(&empty_nested).starts_with("[0,"), "{empty_nested:?}");
+    for bad_mode in ["null", "null_elem", "bad_score"] {
+        assert!(
+            !nus(&dir, "events.nu", &["--mode", bad_mode], None)
+                .unwrap()
+                .status
+                .success(),
+            "direct events.nu --mode {bad_mode} must fail"
+        );
+        assert!(
+            !nus(&dir, "call_events.nu", &["--mode", bad_mode], None)
+                .unwrap()
+                .status
+                .success(),
+            "nested events.nu --mode {bad_mode} must fail"
+        );
+    }
+
+    // 6. Selectable `--json` output in `dual.nu`: `--json --bad` fails across `plan --strict`, direct, nested, generated.
+    assert!(
+        !Command::new(nus_exe)
+            .args(["plan", "--strict"])
+            .arg(dir.join("dual.nu"))
+            .args(["--", "--json", "--bad"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        !nus(&dir, "call_dual.nu", &["--json", "--bad"], None)
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        !nu_with_nus_on_path(&dir, "use gen_dual.nu; gen_dual --json --bad")
+            .unwrap()
+            .status
+            .success()
+    );
+    let dual_nested_ok = nus(&dir, "call_dual.nu", &["--json"], None).unwrap();
+    assert!(dual_nested_ok.status.success(), "{dual_nested_ok:?}");
+    assert!(
+        stdout(&dual_nested_ok).contains("escalate"),
+        "{dual_nested_ok:?}"
+    );
+    let dual_nested_human = nus(&dir, "call_dual.nu", &[], None).unwrap();
+    assert!(dual_nested_human.status.success(), "{dual_nested_human:?}");
+    assert_eq!(stdout(&dual_nested_human), "[string, \"human summary\"]");
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn process_boundary_serialization_handles_multi_format_single_handler_and_preserves_display_defaults()
+ {
+    // 1. Existing `script-calls/callee.nu` emits decodable NUON preserving `datetime`.
+    let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/script-calls");
+    let Some(callee_out) = nus(&fixture_dir, "callee.nu", &["ana"], None) else {
+        return;
+    };
+    assert!(callee_out.status.success(), "{callee_out:?}");
+    let parsed = nuon::from_nuon(&stdout(&callee_out), None)
+        .expect("callee.nu stdout must parse as valid NUON");
+    let rec = parsed.as_record().unwrap();
+    assert_eq!(rec["greeting"].as_str().unwrap(), "hello ana");
+    assert_eq!(rec["times"].as_int().unwrap(), 1);
+    assert!(
+        rec["at"].as_date().is_ok(),
+        "datetime must round-trip through NUON"
+    );
+
+    // 2. Single handler returning one native record without branching on `--format`.
+    let dir = scripts(&[
+        (
+            "multi.nu",
+            r#"#!/usr/bin/env nus
+#USAGE flag "--format <fmt>" default="human"
+#USAGE flag "--counter <path>"
+#USAGE select "--format"
+#USAGE output "human" default=#true
+#USAGE output ("record<id: int, name: string>")"json"
+#USAGE output ("record<id: int, name: string>")"nuon"
+#USAGE output ("record<id: int, name: string>")"yaml"
+if ($usage.flags.counter? | is-not-empty) {
+  "x" | save --append $usage.flags.counter
+}
+print --stderr "note on stderr"
+{id: 7, name: "ada"}
+"#,
+        ),
+        (
+            "call_multi.nu",
+            r#"#!/usr/bin/env nus
+#USAGE flag "--format <fmt>" default="human"
+let v = (./multi.nu --format $usage.flags.format)
+[($v | describe) $v.id $v.name] | to nuon
+"#,
+        ),
+        (
+            "opaque.nu",
+            r#"#!/usr/bin/env nus
+#USAGE output "json" media_type="application/octet-stream" default=#true
+"raw display text"
+"#,
+        ),
+        (
+            "untyped_json.nu",
+            r#"#!/usr/bin/env nus
+#USAGE flag "--pre"
+#USAGE output "json" default=#true
+if $usage.flags.pre {
+  '{"ok":true}'
+} else {
+  {ok: true}
+}
+"#,
+        ),
+    ]);
+
+    let counter = dir.join("ran.txt");
+    let json_out = nus(
+        &dir,
+        "multi.nu",
+        &["--format", "json", "--counter", counter.to_str().unwrap()],
+        None,
+    )
+    .unwrap();
+    assert!(json_out.status.success(), "{json_out:?}");
+    assert_eq!(stdout(&json_out), r#"{"id":7,"name":"ada"}"#);
+    assert_eq!(
+        String::from_utf8_lossy(&json_out.stderr).trim(),
+        "note on stderr"
+    );
+    assert_eq!(std::fs::read_to_string(&counter).unwrap(), "x");
+
+    let nuon_out = nus(&dir, "multi.nu", &["--format", "nuon"], None).unwrap();
+    assert!(nuon_out.status.success(), "{nuon_out:?}");
+    assert_eq!(stdout(&nuon_out), "{id: 7, name: ada}");
+
+    let yaml_out = nus(&dir, "multi.nu", &["--format", "yaml"], None).unwrap();
+    assert!(yaml_out.status.success(), "{yaml_out:?}");
+    let yaml_txt = String::from_utf8_lossy(&yaml_out.stdout);
+    assert!(
+        yaml_txt.contains("id: 7") && yaml_txt.contains("name: ada"),
+        "{yaml_txt}"
+    );
+    assert!(
+        !yaml_txt.ends_with("\n\n"),
+        "must not emit trailing blank line: {yaml_txt:?}"
+    );
+
+    // Default `human` preserves display rendering (NOT JSON or NUON).
+    let human_out = nus(&dir, "multi.nu", &[], None).unwrap();
+    assert!(human_out.status.success(), "{human_out:?}");
+    let human_txt = stdout(&human_out);
+    assert!(
+        !human_txt.starts_with('{'),
+        "human mode must keep Nu table display: {human_txt}"
+    );
+    assert!(human_txt.contains("ada"), "{human_txt}");
+
+    // In-process nested caller keeps native record regardless of `--format`.
+    for fmt in ["human", "json", "nuon", "yaml"] {
+        let nested = nus(&dir, "call_multi.nu", &["--format", fmt], None).unwrap();
+        assert!(nested.status.success(), "{fmt}: {nested:?}");
+        assert_eq!(
+            stdout(&nested),
+            r#"["record<id: int, name: string>", 7, ada]"#
+        );
+    }
+
+    // Explicit non-decodable `media_type` suppresses bare-name fallback.
+    let opaque_out = nus(&dir, "opaque.nu", &[], None).unwrap();
+    assert!(opaque_out.status.success(), "{opaque_out:?}");
+    assert_eq!(stdout(&opaque_out), "raw display text");
+
+    // Untyped `output "json"` encodes native records, avoids double-encoding pre-encoded JSON strings, and emits `null` rather than empty bytes for native null.
+    let untyped_rec = nus(&dir, "untyped_json.nu", &[], None).unwrap();
+    assert!(untyped_rec.status.success(), "{untyped_rec:?}");
+    assert_eq!(stdout(&untyped_rec), r#"{"ok":true}"#);
+    let untyped_pre = nus(&dir, "untyped_json.nu", &["--pre"], None).unwrap();
+    assert!(untyped_pre.status.success(), "{untyped_pre:?}");
+    assert_eq!(stdout(&untyped_pre), r#"{"ok":true}"#);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn review_regressions_list_datetime_nusage_args_bare_null_and_preencoded_conversions() {
+    let dir = scripts(&[
+        (
+            "dates_nuon.nu",
+            r#"#!/usr/bin/env nus
+#USAGE output ("list<datetime>")"nuon" default=#true
+[("2026-03-22T01:02:03Z" | into datetime)]
+"#,
+        ),
+        (
+            "call_dates.nu",
+            r#"#!/usr/bin/env nus
+let ds = (./dates_nuon.nu)
+[($ds | length) ($ds.0 | describe)] | to nuon
+"#,
+        ),
+        (
+            "bare_null_json.nu",
+            "#!/usr/bin/env nus\n#USAGE output \"json\" default=#true\nnull\n",
+        ),
+        (
+            "nusage_args_out.nu",
+            r#"#!/usr/bin/env nus
+#USAGE flag "--machine"
+#USAGE flag "--bad"
+#USAGE output "human" default=#true
+#USAGE output (int)"json" framing="json" {
+#USAGE   nusage-args "--machine"
+#USAGE }
+if $usage.flags.machine {
+  if $usage.flags.bad { "not-int" } else { 7 }
+} else {
+  "human display"
+}
+"#,
+        ),
+        (
+            "call_nusage_args.nu",
+            r#"#!/usr/bin/env nus
+#USAGE flag "--machine"
+#USAGE flag "--bad"
+if $usage.flags.machine and $usage.flags.bad {
+  ./nusage_args_out.nu --machine --bad
+} else if $usage.flags.machine {
+  ./nusage_args_out.nu --machine
+} else {
+  ./nusage_args_out.nu
+}
+"#,
+        ),
+        (
+            "pre_dt.nu",
+            r#"#!/usr/bin/env nus
+#USAGE flag "--native"
+#USAGE output ("record<at: datetime>")"json" framing="json" default=#true
+if $usage.flags.native {
+  {at: ("2026-03-22T01:02:03Z" | into datetime)}
+} else {
+  '{"at":"2026-03-22T01:02:03Z"}'
+}
+"#,
+        ),
+        (
+            "call_pre_dt.nu",
+            r#"#!/usr/bin/env nus
+let r = (./pre_dt.nu)
+($r.at | describe)
+"#,
+        ),
+        (
+            "static_pre_dt_ok.nu",
+            "#!/usr/bin/env nus\n#USAGE output (\"record<at: datetime>\")\"json\" framing=\"json\" default=#true\n'{\"at\":\"2026-03-22T01:02:03Z\"}'\n",
+        ),
+        (
+            "static_pre_dt_jsonl_ok.nu",
+            "#!/usr/bin/env nus\n#USAGE output (\"table<at: datetime>\")\"jsonl\" framing=\"jsonl\" default=#true\n\"{\\\"at\\\":\\\"2026-03-22T01:02:03Z\\\"}\n{\\\"at\\\":\\\"2026-03-23T01:02:03Z\\\"}\"\n",
+        ),
+        (
+            "static_pre_dt_bad.nu",
+            "#!/usr/bin/env nus\n#USAGE output (\"record<at: datetime>\")\"json\" framing=\"json\" default=#true\n'{\"at\":\"not-a-date\"}'\n",
+        ),
+    ]);
+    let Some(dates_direct) = nus(&dir, "dates_nuon.nu", &[], None) else {
+        std::fs::remove_dir_all(dir).unwrap();
+        return;
+    };
+    // 1. `output ("list<datetime>")"nuon"` works across direct, nested, and generated paths.
+    assert!(dates_direct.status.success(), "{dates_direct:?}");
+    let decoded_dates = nuon::from_nuon(&stdout(&dates_direct), None).unwrap();
+    assert_eq!(decoded_dates.as_list().unwrap().len(), 1);
+    let dates_nested = nus(&dir, "call_dates.nu", &[], None).unwrap();
+    assert!(dates_nested.status.success(), "{dates_nested:?}");
+    assert_eq!(stdout(&dates_nested), "[1, datetime]");
+    let dates_mod = dir.join("dates_mod.nu");
+    std::fs::write(
+        &dates_mod,
+        nusage::generate(&dir.join("dates_nuon.nu"), Some(&dates_mod)).unwrap(),
+    )
+    .unwrap();
+    let dates_gen = Command::new("nu")
+        .args([
+            "-n",
+            "-c",
+            &format!(
+                "use {}; (dates_mod).0 | describe",
+                nusage_nu::word(&dates_mod.to_string_lossy())
+            ),
+        ])
+        .output()
+        .unwrap();
+    assert!(dates_gen.status.success(), "{dates_gen:?}");
+    assert_eq!(stdout(&dates_gen), "datetime");
+
+    // 2. Bare `output "json"` returning `null` serializes `"null"` rather than zero bytes.
+    let null_json = nus(&dir, "bare_null_json.nu", &[], None).unwrap();
+    assert!(null_json.status.success(), "{null_json:?}");
+    assert_eq!(stdout(&null_json), "null");
+
+    // 3. `nusage-args` selector is enforced across direct, nested, generated, and `nus plan --strict`.
+    let nusage_exe = env!("CARGO_BIN_EXE_nus");
+    let na_ok = nus(&dir, "call_nusage_args.nu", &["--machine"], None).unwrap();
+    assert!(na_ok.status.success(), "{na_ok:?}");
+    assert_eq!(stdout(&na_ok), "7");
+    let na_bad = nus(&dir, "call_nusage_args.nu", &["--machine", "--bad"], None).unwrap();
+    assert!(!na_bad.status.success(), "{na_bad:?}");
+    let na_human = nus(&dir, "call_nusage_args.nu", &[], None).unwrap();
+    assert!(na_human.status.success(), "{na_human:?}");
+    assert_eq!(stdout(&na_human), "human display");
+
+    let na_mod = dir.join("na_mod.nu");
+    std::fs::write(
+        &na_mod,
+        nusage::generate(&dir.join("nusage_args_out.nu"), Some(&na_mod)).unwrap(),
+    )
+    .unwrap();
+    let na_gen_bad = Command::new("nu")
+        .args([
+            "-n",
+            "-c",
+            &format!(
+                "use {}; na_mod --machine --bad",
+                nusage_nu::word(&na_mod.to_string_lossy())
+            ),
+        ])
+        .output()
+        .unwrap();
+    assert!(!na_gen_bad.status.success(), "{na_gen_bad:?}");
+
+    let na_plan_bad = Command::new(nusage_exe)
+        .args([
+            "plan",
+            "--strict",
+            "--args-json",
+            r#"{"flags":{"machine":true,"bad":true}}"#,
+        ])
+        .arg(dir.join("nusage_args_out.nu"))
+        .output()
+        .unwrap();
+    assert!(!na_plan_bad.status.success(), "{na_plan_bad:?}");
+    let na_rep: serde_json::Value = serde_json::from_slice(&na_plan_bad.stdout).unwrap();
+    assert!(
+        na_rep["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "output_type_mismatch"),
+        "{na_rep}"
+    );
+
+    // 4. Pre-encoded typed JSON restores native conversions at runtime (process + in-process) and statically (JSON + JSONL).
+    let pre_proc = nus(&dir, "pre_dt.nu", &[], None).unwrap();
+    assert!(pre_proc.status.success(), "{pre_proc:?}");
+    assert_eq!(stdout(&pre_proc), r#"{"at":"2026-03-22T01:02:03Z"}"#);
+    let pre_nested = nus(&dir, "call_pre_dt.nu", &[], None).unwrap();
+    assert!(pre_nested.status.success(), "{pre_nested:?}");
+    assert_eq!(stdout(&pre_nested), "datetime");
+
+    for ok_script in ["static_pre_dt_ok.nu", "static_pre_dt_jsonl_ok.nu"] {
+        let chk = Command::new(nusage_exe)
+            .args(["check"])
+            .arg(dir.join(ok_script))
+            .output()
+            .unwrap();
+        assert!(
+            chk.status.success(),
+            "{ok_script}: {}",
+            String::from_utf8_lossy(&chk.stderr)
+        );
+    }
+    let bad_chk = Command::new(nusage_exe)
+        .args(["check"])
+        .arg(dir.join("static_pre_dt_bad.nu"))
+        .output()
+        .unwrap();
+    assert!(!bad_chk.status.success(), "{bad_chk:?}");
+    assert!(
+        String::from_utf8_lossy(&bad_chk.stderr).contains("output_type_mismatch"),
+        "{bad_chk:?}"
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
 }
