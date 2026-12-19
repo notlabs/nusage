@@ -288,6 +288,11 @@
           "line": { "type": "integer", "minimum": 0 }
         }
       }
+    },
+    "content_digest": {
+      "description": "Optional canonical content digest (e.g. `sha256:<hex>`) over the plan's normalized call, analysis, and residual content for caching and verification.",
+      "type": "string",
+      "minLength": 1
     }
   },
   "$defs": {

@@ -2,19 +2,23 @@
 //!
 //! Solves the `nu 0.117.0` silent unmatched-`match` hazard (where matching only `Ok` against an `Err` value exits 0 and silently yields `nothing`) by emitting blocking `error` diagnostics whenever:
 //!
-//! 1. A `match` on a `Result` (or its `error` payload / `_tag`) omits `Ok` or any declared `ErrorVariant` tag without an unconditional catch-all wildcard (`_`).
-//! 2. An `if` checks `$r._tag` without an `else` branch.
-//! 3. A `Result`-producing call or `let` binding is silently discarded without handling.
-//! 4. Expected failure variants escape the script (via tail return or `return`) without being re-declared in the script's `#USAGE nusage-error` header.
+//! 1. A `match` on a `Result` (or its `_tag` / `error` payload / `error._tag`) omits `Ok` or any declared `ErrorVariant` tag without an unconditional irrefutable arm or catch-all wildcard (`_`).
+//! 2. An `if` checks `$r._tag` without an exhaustive `else` branch (unless it is an early-return/abort guard clause).
+//! 3. A `Result`-producing call, inline field access, or `let`/`mut` binding is silently discarded or only read without handling.
+//! 4. Expected failure variants escape an entrypoint or subcommand handler (via tail return or `return`) without being re-declared in that command's `#NUSAGE nusage-error` header.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use nu_protocol::ast::{
-    Argument, Block, Call, Expr, Expression, ExternalArgument, MatchPattern, Pattern, RecordItem,
+    Argument, Block, Call, Comparison, Expr, Expression, ExternalArgument, MatchPattern, Operator,
+    PathMember, Pattern, PipelineRedirection, RecordItem, RedirectionSource, RedirectionTarget,
 };
 use nu_protocol::{DeclId, IN_VARIABLE_ID, Value, VarId};
-use nusage_spec::errors::{parse_attr_tag, parse_script_header_errors};
+use nusage_spec::CommandPath;
+use nusage_spec::errors::{
+    CommandErrors, effective_errors, parse_attr_tag, parse_catalog_kdl, parse_script_header_errors,
+};
 
 use super::analyze::static_literal_string;
 use super::catalog::EffectCatalog;
@@ -26,6 +30,9 @@ struct ResultInfo {
     command: String,
     tags: BTreeSet<String>,
     line: usize,
+    /// Tracked local variables whose `Result` ownership flows through this expression.
+    /// Empty for unnamed inline expressions (e.g. `(tool check)`).
+    source_vars: BTreeSet<VarId>,
 }
 
 /// Variable bound to a `Result` value (`let r = (tool check)`).
@@ -33,9 +40,13 @@ struct ResultInfo {
 struct ResultVar {
     info: ResultInfo,
     consumed: bool,
+    /// Proven `Ok` on the current path (after a diverging `Err` guard).
+    narrowed_ok: bool,
+    /// Proven `Err` on the current path (after a diverging `Ok` guard).
+    narrowed_err: bool,
 }
 
-/// Variable bound to the inner `error` record inside `{ _tag: "Err", error: $e }`.
+/// Variable bound to the inner `error` record inside `{ _tag: "Err", error: $e }` or `let e = $r.error`.
 #[derive(Debug, Clone)]
 struct ErrPayloadVar {
     command: String,
@@ -45,65 +56,75 @@ struct ErrPayloadVar {
 /// What a `match` scrutinee represents for exhaustiveness checking.
 #[derive(Debug, Clone)]
 enum Scrutinee {
-    Result(ResultInfo),
+    Result {
+        info: ResultInfo,
+        narrowed_err: bool,
+    },
+    ResultTag {
+        info: ResultInfo,
+        narrowed_err: bool,
+    },
     ErrRecord(ErrPayloadVar),
     ErrTag(ErrPayloadVar),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReturnPolicy {
+    /// Entrypoint (`main`, subcommand handler, or top-level script): escaping `Result`s must be declared in `#NUSAGE nusage-error`.
+    Entrypoint,
+    /// Private helper `def` or inline `do { ... }`: escaping `Result`s propagate to callers.
+    LocalHelper,
+    /// Detached closure (`each`, `filter`, `where`, `let f = { || ... }`): returning an unhandled `Result` is an error.
+    DetachedClosure,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TagCheck {
+    IsErr(VarId),
+    IsOk(VarId),
+    Other(VarId),
 }
 
 struct ErrorChecker<'a> {
     prog: &'a ParsedProgram<'a>,
     catalog: &'a EffectCatalog,
     has_synthetic_prelude: bool,
-    script_errors: BTreeSet<String>,
+    /// Active declared error tags for the handler currently being checked.
+    active_errors: BTreeSet<String>,
     local_fn_returns: HashMap<DeclId, ResultInfo>,
+    /// Stack of accumulated explicit `return` results for active inline `do { ... }` closures.
+    do_return_stack: Vec<Option<ResultInfo>>,
     diagnostics: Vec<PlanDiagnostic>,
 }
 
-/// Run static typed-error exhaustiveness and propagation checks on an already-parsed program.
-pub(crate) fn check_program_errors(
-    prog: &ParsedProgram<'_>,
-    catalog: &EffectCatalog,
-    script_file: Option<&Path>,
-) -> Vec<PlanDiagnostic> {
-    check_program_errors_with_header(prog, &prog.orig_source, catalog, script_file)
-}
-
-fn check_program_errors_with_header(
+pub(crate) fn check_program_errors_with_header(
     prog: &ParsedProgram<'_>,
     header_source: &str,
     catalog: &EffectCatalog,
     script_file: Option<&Path>,
 ) -> Vec<PlanDiagnostic> {
     let path = script_file.unwrap_or_else(|| Path::new("<script>"));
-    let script_errors: BTreeSet<String> = parse_script_header_errors(header_source, path)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|e| e.tag)
-        .collect();
-    let has_synthetic_prelude = prog.orig_source != header_source;
-    let is_prelude_def = |bid: nu_protocol::BlockId| -> bool {
-        has_synthetic_prelude
-            && prog
-                .working_set
-                .get_block(bid)
-                .span
-                .is_some_and(|s| prog.line_of(s) == 1)
-    };
+    let (root_errors, handler_errors) = load_header_command_errors(header_source, path);
+    let has_synthetic_prelude = prog.has_synthetic_prelude || prog.orig_source != header_source;
 
     let mut checker = ErrorChecker {
         prog,
         catalog,
         has_synthetic_prelude,
-        script_errors,
+        active_errors: root_errors.clone(),
         local_fn_returns: HashMap::new(),
+        do_return_stack: Vec::new(),
         diagnostics: Vec::new(),
     };
 
-    // Pass 1: infer which local helper `def`s return a `Result` (fixed point up to 3 passes for
-    // helper-calls-helper chains).
-    for _ in 0..3 {
+    // Pass 1: infer which local helper `def`s return a `Result` (fixed point across helper chains).
+    let max_iters = prog.local_decls.len().clamp(3, 16);
+    for _ in 0..max_iters {
         let mut changed = false;
         for &decl_id in &prog.local_decls {
+            if checker.is_prelude_decl(decl_id) {
+                continue;
+            }
             let decl = prog.working_set.get_decl(decl_id);
             if decl.name() == "main" {
                 continue;
@@ -111,14 +132,13 @@ fn check_program_errors_with_header(
             let Some(bid) = decl.block_id() else {
                 continue;
             };
-            if is_prelude_def(bid) {
-                continue;
-            }
             let mut scope = Scope::default();
             let block = prog.working_set.get_block(bid).clone();
-            let mut dummy = Vec::new();
-            let ret = checker.infer_block_return(&block, &mut scope, &mut dummy, false);
-            if let Some(info) = ret {
+            let mut returned = None;
+            let tail = checker.infer_block_return(&block, &mut scope, &mut returned, false, None);
+            let ret = merge_result_info(returned, tail);
+            if let Some(mut info) = ret {
+                info.source_vars.clear();
                 let replace = checker
                     .local_fn_returns
                     .get(&decl_id)
@@ -134,42 +154,78 @@ fn check_program_errors_with_header(
         }
     }
 
-    // Pass 2: check every non-main local helper `def` for internal non-exhaustive matches and
-    // discarded results (local helpers may return `Result` to callers without `#USAGE`).
+    // Pass 2: check every non-entrypoint local `def`.
+    // Declared subcommand handlers (`#USAGE cmd "..."` or `def "main ..."`) enforce their own
+    // per-subcommand `#NUSAGE nusage-error` propagation contract; private helpers may return
+    // `Result` to callers without declaring `#NUSAGE`.
     for &decl_id in &prog.local_decls {
+        if checker.is_prelude_decl(decl_id) || Some(decl_id) == prog.entrypoint_decl {
+            continue;
+        }
         let decl = prog.working_set.get_decl(decl_id);
-        if decl.name() == "main" {
+        let decl_name = decl.name().to_string();
+        if decl_name == "main" {
             continue;
         }
         let Some(bid) = decl.block_id() else {
             continue;
         };
-        if is_prelude_def(bid) {
-            continue;
-        }
+        let subcmd_errors = subcommand_errors_for_decl(&decl_name, &handler_errors, &root_errors);
+        let policy = if let Some(errs) = subcmd_errors {
+            checker.active_errors = errs;
+            ReturnPolicy::Entrypoint
+        } else {
+            checker.active_errors = root_errors.clone();
+            ReturnPolicy::LocalHelper
+        };
         let block = prog.working_set.get_block(bid).clone();
         let mut scope = Scope::default();
-        checker.check_block(&block, &mut scope, false, false);
+        let escaped = checker.check_block(&block, &mut scope, false, policy, None);
+        if let Some(rv) = escaped {
+            scope.mark_source_vars_consumed(&rv);
+            if policy == ReturnPolicy::Entrypoint {
+                checker.check_propagated(&rv);
+            }
+        }
         checker.report_unconsumed(&scope);
     }
 
-    // Pass 3: check entrypoint (`main` if defined, else top-level script block), enforcing
-    // `#USAGE nusage-error` propagation rules for any escaping `Result`.
+    // Pass 3: check entrypoint (`main`, selected subcommand handler, or top-level script block),
+    // enforcing `#NUSAGE nusage-error` propagation rules for any escaping `Result`.
     let mut entry_scope = Scope::default();
-    if let Some(main_id) = prog.entrypoint_decl {
-        if let Some(bid) = prog.working_set.get_decl(main_id).block_id()
-            && !is_prelude_def(bid)
+    if let Some(entry_id) = prog.entrypoint_decl {
+        if !checker.is_prelude_decl(entry_id)
+            && let Some(bid) = prog.working_set.get_decl(entry_id).block_id()
         {
+            let entry_name = prog.working_set.get_decl(entry_id).name().to_string();
+            checker.active_errors =
+                subcommand_errors_for_decl(&entry_name, &handler_errors, &root_errors)
+                    .unwrap_or_else(|| root_errors.clone());
             let block = prog.working_set.get_block(bid).clone();
-            let escaped = checker.check_block(&block, &mut entry_scope, false, true);
+            let escaped = checker.check_block(
+                &block,
+                &mut entry_scope,
+                false,
+                ReturnPolicy::Entrypoint,
+                None,
+            );
             if let Some(rv) = escaped {
+                entry_scope.mark_source_vars_consumed(&rv);
                 checker.check_propagated(&rv);
             }
         }
     } else {
+        checker.active_errors = root_errors;
         let block = (*prog.root_block).clone();
-        let escaped = checker.check_block(&block, &mut entry_scope, true, true);
+        let escaped = checker.check_block(
+            &block,
+            &mut entry_scope,
+            true,
+            ReturnPolicy::Entrypoint,
+            None,
+        );
         if let Some(rv) = escaped {
+            entry_scope.mark_source_vars_consumed(&rv);
             checker.check_propagated(&rv);
         }
     }
@@ -207,46 +263,273 @@ pub fn check_script_errors_with_header(
     check_program_errors_with_header(&program, header_source, catalog, file)
 }
 
+/// Extract root `#NUSAGE nusage-error` tags and per-subcommand handler error sets.
+fn load_header_command_errors(
+    header_source: &str,
+    path: &Path,
+) -> (BTreeSet<String>, BTreeMap<String, BTreeSet<String>>) {
+    let mut texts = nusage_spec::Texts::new();
+    texts.insert(path.to_path_buf(), header_source.to_string());
+    if let Ok(sh) = nusage_spec::read_header_in(path, &texts) {
+        let root_tags: BTreeSet<String> = effective_errors(&sh.errors, &CommandPath::root(), path)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| e.tag)
+            .collect();
+        let mut handlers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut paths: BTreeSet<CommandPath> = BTreeSet::new();
+        for p in sh.nested.keys().chain(sh.errors.keys()) {
+            if !p.is_root() {
+                paths.insert(p.clone());
+            }
+        }
+        for cmd_path in paths {
+            let tags: BTreeSet<String> = effective_errors(&sh.errors, &cmd_path, path)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|e| e.tag)
+                .collect();
+            let handler_name = cmd_path.words().join(" ");
+            handlers.insert(handler_name.clone(), tags.clone());
+            handlers.insert(format!("main {handler_name}"), tags);
+        }
+        return (root_tags, handlers);
+    }
+
+    // Fallback for scripts without `#!` or with unresolved `#MISE extends`: parse `#NUSAGE` directly.
+    let root_tags: BTreeSet<String> = parse_script_header_errors(header_source, path)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|e| e.tag)
+        .collect();
+    let mut handlers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let nusage_kdl = extract_raw_nusage_kdl(header_source);
+    if !nusage_kdl.is_empty()
+        && let Ok(all_errors) = parse_catalog_kdl(&nusage_kdl, path)
+    {
+        populate_handler_errors_from_map(&all_errors, path, &mut handlers);
+    }
+    (root_tags, handlers)
+}
+
+fn populate_handler_errors_from_map(
+    all_errors: &CommandErrors,
+    path: &Path,
+    handlers: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    for cmd_path in all_errors.keys() {
+        if cmd_path.is_root() {
+            continue;
+        }
+        let tags: BTreeSet<String> = effective_errors(all_errors, cmd_path, path)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| e.tag)
+            .collect();
+        let handler_name = cmd_path.words().join(" ");
+        handlers.insert(handler_name.clone(), tags.clone());
+        handlers.insert(format!("main {handler_name}"), tags);
+    }
+}
+
+fn extract_raw_nusage_kdl(source: &str) -> String {
+    let mut out = String::new();
+    for (idx, line) in source.lines().enumerate() {
+        let trimmed = line.trim();
+        if idx == 0 && trimmed.starts_with("#!") {
+            continue;
+        }
+        if let Some(rest) = line
+            .strip_prefix("#NUSAGE")
+            .or_else(|| line.strip_prefix("#[NUSAGE]"))
+            .or_else(|| line.strip_prefix("# [NUSAGE]"))
+        {
+            out.push_str(rest.trim());
+            out.push('\n');
+        } else if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn subcommand_errors_for_decl(
+    decl_name: &str,
+    handler_errors: &BTreeMap<String, BTreeSet<String>>,
+    root_errors: &BTreeSet<String>,
+) -> Option<BTreeSet<String>> {
+    if let Some(errs) = handler_errors.get(decl_name) {
+        return Some(errs.clone());
+    }
+    if decl_name.starts_with("main ") {
+        return Some(root_errors.clone());
+    }
+    None
+}
+
 #[derive(Default, Clone)]
 struct Scope {
     results: BTreeMap<VarId, ResultVar>,
     err_payloads: BTreeMap<VarId, ErrPayloadVar>,
+    err_tags: BTreeMap<VarId, ErrPayloadVar>,
+    declared_in_scope: BTreeSet<VarId>,
 }
 
 impl Scope {
+    fn child(&self) -> Self {
+        Self {
+            results: self.results.clone(),
+            err_payloads: self.err_payloads.clone(),
+            err_tags: self.err_tags.clone(),
+            declared_in_scope: BTreeSet::new(),
+        }
+    }
+
     fn mark_consumed(&mut self, vid: VarId) -> Option<ResultInfo> {
         let binding = self.results.get_mut(&vid)?;
         binding.consumed = true;
         Some(binding.info.clone())
     }
+
+    fn mark_source_vars_consumed(&mut self, info: &ResultInfo) {
+        for &vid in &info.source_vars {
+            if let Some(binding) = self.results.get_mut(&vid) {
+                binding.consumed = true;
+            }
+        }
+    }
+
+    fn bind_result(&mut self, vid: VarId, mut info: ResultInfo, is_decl: bool) {
+        info.source_vars.clear();
+        if is_decl {
+            self.declared_in_scope.insert(vid);
+        }
+        self.results.insert(
+            vid,
+            ResultVar {
+                info,
+                consumed: false,
+                narrowed_ok: false,
+                narrowed_err: false,
+            },
+        );
+        self.err_payloads.remove(&vid);
+        self.err_tags.remove(&vid);
+    }
+
+    fn bind_err_payload(&mut self, vid: VarId, ep: ErrPayloadVar, is_decl: bool) {
+        if is_decl {
+            self.declared_in_scope.insert(vid);
+        }
+        self.results.remove(&vid);
+        self.err_payloads.insert(vid, ep);
+        self.err_tags.remove(&vid);
+    }
+
+    fn bind_err_tag(&mut self, vid: VarId, ep: ErrPayloadVar, is_decl: bool) {
+        if is_decl {
+            self.declared_in_scope.insert(vid);
+        }
+        self.results.remove(&vid);
+        self.err_payloads.remove(&vid);
+        self.err_tags.insert(vid, ep);
+    }
+
+    fn clear_var(&mut self, vid: VarId, is_decl: bool) {
+        if is_decl {
+            self.declared_in_scope.insert(vid);
+        }
+        self.results.remove(&vid);
+        self.err_payloads.remove(&vid);
+        self.err_tags.remove(&vid);
+    }
 }
 
 impl ErrorChecker<'_> {
+    fn is_prelude_decl(&self, decl_id: DeclId) -> bool {
+        if self.prog.is_prelude_decl(decl_id) {
+            return true;
+        }
+        self.has_synthetic_prelude
+            && self
+                .prog
+                .working_set
+                .get_decl(decl_id)
+                .block_id()
+                .is_some_and(|bid| {
+                    self.prog
+                        .working_set
+                        .get_block(bid)
+                        .span
+                        .is_some_and(|s| self.prog.line_of(s) == 1)
+                })
+    }
+
+    fn is_helper_def(&self, decl_id: DeclId) -> bool {
+        let decl = self.prog.working_set.get_decl(decl_id);
+        if decl.block_id().is_none() || self.is_prelude_decl(decl_id) {
+            return false;
+        }
+        if self.prog.local_decls.contains(&decl_id) {
+            return true;
+        }
+        !decl.attributes().iter().any(|(k, _)| k == "usage")
+    }
+
     fn infer_block_return(
         &self,
         block: &Block,
         scope: &mut Scope,
-        _diags: &mut Vec<PlanDiagnostic>,
+        returned: &mut Option<ResultInfo>,
         skip_preamble: bool,
+        mut block_in: Option<ResultInfo>,
     ) -> Option<ResultInfo> {
         let preamble_end = self.prog.base_offset + self.prog.preamble_len;
-        let pipelines: Vec<_> = block
+        let after_preamble: Vec<_> = block
             .pipelines
             .iter()
             .filter(|p| {
                 !skip_preamble
-                    || p.elements.first().is_none_or(|e| {
-                        e.expr.span.start >= preamble_end
-                            && (!self.has_synthetic_prelude || self.prog.line_of(e.expr.span) > 1)
-                    })
+                    || p.elements
+                        .first()
+                        .is_none_or(|e| e.expr.span.end > preamble_end)
+            })
+            .collect();
+        if skip_preamble
+            && after_preamble.len() == 1
+            && after_preamble[0].elements.len() == 1
+            && let Expr::Collect(_, inner) = &after_preamble[0].elements[0].expr.expr
+            && let Expr::Block(inner_bid) | Expr::Subexpression(inner_bid) = &inner.expr
+        {
+            let inner_block = self.prog.working_set.get_block(*inner_bid).clone();
+            return self.infer_block_return(&inner_block, scope, returned, true, block_in);
+        }
+
+        let pipelines: Vec<_> = after_preamble
+            .into_iter()
+            .filter(|p| {
+                !skip_preamble
+                    || !self.has_synthetic_prelude
+                    || p.elements
+                        .first()
+                        .is_none_or(|e| self.prog.line_of(e.expr.span) > 1)
             })
             .collect();
         let mut last = None;
         for (idx, pipeline) in pipelines.iter().enumerate() {
             let is_last = idx + 1 == pipelines.len();
-            let mut piped: Option<ResultInfo> = None;
+            let mut piped: Option<ResultInfo> = if idx == 0 { block_in.take() } else { None };
             for elem in &pipeline.elements {
-                piped = self.eval_expr_pure(&elem.expr, scope, piped);
+                piped = self.eval_expr_pure(&elem.expr, scope, returned, piped);
+                if elem
+                    .redirection
+                    .as_ref()
+                    .is_some_and(redirects_stdout_to_file)
+                {
+                    piped = None;
+                }
             }
             if is_last {
                 last = piped;
@@ -259,6 +542,7 @@ impl ErrorChecker<'_> {
         &self,
         expr: &Expression,
         scope: &mut Scope,
+        returned: &mut Option<ResultInfo>,
         piped: Option<ResultInfo>,
     ) -> Option<ResultInfo> {
         match &expr.expr {
@@ -269,51 +553,292 @@ impl ErrorChecker<'_> {
                     .get_decl(call.decl_id)
                     .name()
                     .to_string();
-                if matches!(name.as_str(), "let" | "mut") {
-                    let lhs_vid = call.positional_iter().next().and_then(extract_var_decl);
-                    let rhs_res = call
-                        .positional_iter()
-                        .nth(1)
-                        .and_then(|rhs| self.eval_expr_pure(rhs, scope, None));
-                    if let (Some(vid), Some(info)) = (lhs_vid, rhs_res) {
-                        scope.results.insert(
-                            vid,
-                            ResultVar {
-                                info,
-                                consumed: false,
-                            },
-                        );
+                match name.as_str() {
+                    "let" | "mut" => {
+                        let lhs_vid = call.positional_iter().next().and_then(extract_var_decl);
+                        let rhs = call.positional_iter().nth(1);
+                        let rhs_res =
+                            rhs.and_then(|e| self.eval_expr_pure(e, scope, returned, None));
+                        if let Some(vid) = lhs_vid {
+                            if let Some(info) = rhs_res {
+                                scope.bind_result(vid, info, true);
+                            } else if let Some(ep) =
+                                rhs.and_then(|e| self.extract_err_payload(e, scope))
+                            {
+                                scope.bind_err_payload(vid, ep, true);
+                            } else if let Some(et) =
+                                rhs.and_then(|e| self.extract_err_tag(e, scope))
+                            {
+                                scope.bind_err_tag(vid, et, true);
+                            } else {
+                                scope.clear_var(vid, true);
+                            }
+                        }
+                        return None;
                     }
-                    return None;
-                }
-                if name == "return" {
-                    return call
-                        .positional_iter()
-                        .next()
-                        .and_then(|arg| self.eval_expr_pure(arg, scope, None));
+                    "return" => {
+                        let ret = call
+                            .positional_iter()
+                            .next()
+                            .and_then(|arg| self.eval_expr_pure(arg, scope, returned, None));
+                        *returned = merge_result_info(returned.take(), ret);
+                        return None;
+                    }
+                    "if" => {
+                        let then_e = call.positional_iter().nth(1);
+                        let else_e = call.positional_iter().nth(2);
+                        let mut then_scope = scope.child();
+                        let then_ret = then_e
+                            .and_then(|e| self.eval_expr_pure(e, &mut then_scope, returned, None));
+                        let mut else_scope = scope.child();
+                        let else_ret = else_e
+                            .and_then(|e| self.eval_expr_pure(e, &mut else_scope, returned, None));
+                        merge_outer_mut_results_pure(scope, &then_scope);
+                        merge_outer_mut_results_pure(scope, &else_scope);
+                        return merge_result_info(then_ret, else_ret);
+                    }
+                    "match" => {
+                        let scrut_expr = call.positional_iter().next();
+                        let arms_expr = call.positional_iter().nth(1);
+                        let scrutinee = scrut_expr
+                            .and_then(|s| self.resolve_scrutinee_pure(s, scope, returned, piped));
+                        let mut merged = None;
+                        if let Some(arms) = arms_expr
+                            && let Expr::MatchBlock(arm_list) = &arms.expr
+                        {
+                            for (pat, body) in arm_list {
+                                let mut arm_scope = scope.child();
+                                if let Some(Scrutinee::Result { info, .. }) = &scrutinee {
+                                    let mut analysis = ResultPatAnalysis::default();
+                                    analyze_result_pattern(&pat.pattern, &mut analysis);
+                                    if let Some(err_var) = analysis.err_binding {
+                                        let bound_tags = if analysis.err_tags.is_empty() {
+                                            info.tags.clone()
+                                        } else {
+                                            analysis.err_tags.clone()
+                                        };
+                                        arm_scope.bind_err_payload(
+                                            err_var,
+                                            ErrPayloadVar {
+                                                command: info.command.clone(),
+                                                tags: bound_tags,
+                                            },
+                                            true,
+                                        );
+                                    }
+                                }
+                                let arm_ret =
+                                    self.eval_expr_pure(body, &mut arm_scope, returned, None);
+                                merge_outer_mut_results_pure(scope, &arm_scope);
+                                merged = merge_result_info(merged, arm_ret);
+                            }
+                        }
+                        return merged;
+                    }
+                    "try" => {
+                        let body = call.positional_iter().next();
+                        let catch_e = call.positional_iter().nth(1);
+                        let mut body_scope = scope.child();
+                        let body_ret = body
+                            .and_then(|e| self.eval_expr_pure(e, &mut body_scope, returned, None));
+                        let mut catch_scope = scope.child();
+                        let catch_ret = catch_e
+                            .and_then(|e| self.eval_catch_expr_pure(e, &mut catch_scope, returned));
+                        merge_outer_mut_results_pure(scope, &body_scope);
+                        merge_outer_mut_results_pure(scope, &catch_scope);
+                        return merge_result_info(body_ret, catch_ret);
+                    }
+                    "for" => {
+                        if let Some(body) = call.positional_iter().nth(2) {
+                            let mut body_scope = scope.child();
+                            self.eval_expr_pure(body, &mut body_scope, returned, None);
+                            merge_outer_mut_results_pure(scope, &body_scope);
+                        }
+                        return None;
+                    }
+                    "while" => {
+                        if let Some(body) = call.positional_iter().nth(1) {
+                            let mut body_scope = scope.child();
+                            self.eval_expr_pure(body, &mut body_scope, returned, None);
+                            merge_outer_mut_results_pure(scope, &body_scope);
+                        }
+                        return None;
+                    }
+                    "loop" => {
+                        if let Some(body) = call.positional_iter().next() {
+                            let mut body_scope = scope.child();
+                            self.eval_expr_pure(body, &mut body_scope, returned, None);
+                            merge_outer_mut_results_pure(scope, &body_scope);
+                        }
+                        return None;
+                    }
+                    "do" => {
+                        let mut pos = call.positional_iter();
+                        if let Some(first) = pos.next()
+                            && let Some(bid) = self.extract_closure_block_id(first)
+                        {
+                            let blk = self.prog.working_set.get_block(bid).clone();
+                            let mut inner = scope.child();
+                            let param_vids: Vec<Option<VarId>> = blk
+                                .signature
+                                .required_positional
+                                .iter()
+                                .chain(&blk.signature.optional_positional)
+                                .map(|p| p.var_id)
+                                .collect();
+                            for (idx, arg_expr) in pos.enumerate() {
+                                let arg_res = self.eval_expr_pure(arg_expr, scope, returned, None);
+                                if let Some(Some(pvid)) = param_vids.get(idx)
+                                    && let Some(info) = arg_res
+                                {
+                                    inner.bind_result(*pvid, info, true);
+                                }
+                            }
+                            let mut do_ret = None;
+                            let tail = self.infer_block_return(
+                                &blk,
+                                &mut inner,
+                                &mut do_ret,
+                                false,
+                                piped,
+                            );
+                            merge_outer_mut_results_pure(scope, &inner);
+                            return merge_result_info(do_ret, tail);
+                        }
+                        return None;
+                    }
+                    "tee" | "inspect" => {
+                        return piped;
+                    }
+                    _ => {}
                 }
                 self.resolve_call_result(expr, call)
             }
             Expr::ExternalCall(head, args) => self.resolve_external_result(expr, head, args),
+            Expr::BinaryOp(lhs, op, rhs) => {
+                if matches!(op.expr, Expr::Operator(Operator::Assignment(_))) {
+                    let rhs_res = self.eval_expr_pure(rhs, scope, returned, None);
+                    if let Some(vid) = extract_assigned_var(lhs) {
+                        if let Some(info) = rhs_res {
+                            scope.bind_result(vid, info, false);
+                        } else if let Some(ep) = self.extract_err_payload(rhs, scope) {
+                            scope.bind_err_payload(vid, ep, false);
+                        } else if let Some(et) = self.extract_err_tag(rhs, scope) {
+                            scope.bind_err_tag(vid, et, false);
+                        } else {
+                            scope.clear_var(vid, false);
+                        }
+                    }
+                }
+                None
+            }
             Expr::Var(vid) => {
                 if *vid == IN_VARIABLE_ID {
                     piped
                 } else {
-                    scope.results.get(vid).map(|r| r.info.clone())
+                    scope
+                        .results
+                        .get(vid)
+                        .filter(|r| !r.narrowed_ok)
+                        .map(|r| r.info.clone())
+                }
+            }
+            Expr::Collect(vid, inner) => {
+                if let Some(rv) = piped {
+                    let mut inner_scope = scope.child();
+                    inner_scope.bind_result(*vid, rv, true);
+                    let res = self.eval_expr_pure(inner, &mut inner_scope, returned, None);
+                    merge_outer_mut_results_pure(scope, &inner_scope);
+                    res
+                } else {
+                    self.eval_expr_pure(inner, scope, returned, None)
                 }
             }
             Expr::Subexpression(bid) | Expr::Block(bid) => {
                 let block = self.prog.working_set.get_block(*bid).clone();
-                let mut inner = scope.clone();
-                self.infer_block_return(&block, &mut inner, &mut Vec::new(), false)
+                let mut inner = scope.child();
+                let res = self.infer_block_return(&block, &mut inner, returned, false, piped);
+                merge_outer_mut_results_pure(scope, &inner);
+                res
             }
             Expr::FullCellPath(fcp) if fcp.tail.is_empty() => {
-                self.eval_expr_pure(&fcp.head, scope, piped)
+                self.eval_expr_pure(&fcp.head, scope, returned, piped)
             }
-            Expr::Keyword(kw) => self.eval_expr_pure(&kw.expr, scope, piped),
-            Expr::AttributeBlock(ab) => self.eval_expr_pure(&ab.item, scope, piped),
+            Expr::Keyword(kw) => self.eval_expr_pure(&kw.expr, scope, returned, piped),
+            Expr::AttributeBlock(ab) => self.eval_expr_pure(&ab.item, scope, returned, piped),
             Expr::Record(items) => self.infer_err_record_literal(items, scope),
             _ => None,
+        }
+    }
+
+    fn eval_catch_expr_pure(
+        &self,
+        expr: &Expression,
+        scope: &mut Scope,
+        returned: &mut Option<ResultInfo>,
+    ) -> Option<ResultInfo> {
+        if let Some(bid) = self.extract_closure_block_id(expr) {
+            let block = self.prog.working_set.get_block(bid).clone();
+            return self.infer_block_return(&block, scope, returned, false, None);
+        }
+        self.eval_expr_pure(expr, scope, returned, None)
+    }
+
+    fn resolve_scrutinee_pure(
+        &self,
+        expr: &Expression,
+        scope: &mut Scope,
+        returned: &mut Option<ResultInfo>,
+        piped: Option<ResultInfo>,
+    ) -> Option<Scrutinee> {
+        let unwrapped = self.unwrap_single_expr(expr);
+        match &unwrapped.expr {
+            Expr::Var(vid) => {
+                if *vid == IN_VARIABLE_ID {
+                    return piped.map(|info| Scrutinee::Result {
+                        info,
+                        narrowed_err: false,
+                    });
+                }
+                if let Some(r) = scope.results.get(vid).filter(|r| !r.narrowed_ok) {
+                    return Some(Scrutinee::Result {
+                        info: r.info.clone(),
+                        narrowed_err: r.narrowed_err,
+                    });
+                }
+                if let Some(ep) = scope.err_payloads.get(vid).cloned() {
+                    return Some(Scrutinee::ErrRecord(ep));
+                }
+                if let Some(et) = scope.err_tags.get(vid).cloned() {
+                    return Some(Scrutinee::ErrTag(et));
+                }
+                None
+            }
+            Expr::FullCellPath(fcp) if !fcp.tail.is_empty() => {
+                let tail_names = cell_path_string_names(&fcp.tail);
+                if let Some(ep) = self.extract_err_payload(unwrapped, scope) {
+                    return Some(Scrutinee::ErrRecord(ep));
+                }
+                if let Some(et) = self.extract_err_tag(unwrapped, scope) {
+                    return Some(Scrutinee::ErrTag(et));
+                }
+                if let Expr::Var(vid) = &fcp.head.expr
+                    && let Some(r) = scope.results.get(vid).filter(|r| !r.narrowed_ok)
+                    && tail_names == ["_tag"]
+                {
+                    return Some(Scrutinee::ResultTag {
+                        info: r.info.clone(),
+                        narrowed_err: r.narrowed_err,
+                    });
+                }
+                None
+            }
+            _ => self
+                .eval_expr_pure(unwrapped, scope, returned, piped)
+                .map(|info| Scrutinee::Result {
+                    info,
+                    narrowed_err: false,
+                }),
         }
     }
 
@@ -322,52 +847,74 @@ impl ErrorChecker<'_> {
         block: &Block,
         scope: &mut Scope,
         skip_preamble: bool,
-        enforce_propagation: bool,
+        policy: ReturnPolicy,
+        mut block_in: Option<ResultInfo>,
     ) -> Option<ResultInfo> {
         let preamble_end = self.prog.base_offset + self.prog.preamble_len;
-        let pipelines: Vec<_> = block
+        let after_preamble: Vec<_> = block
             .pipelines
             .iter()
             .filter(|p| {
                 !skip_preamble
-                    || p.elements.first().is_none_or(|e| {
-                        e.expr.span.start >= preamble_end
-                            && (!self.has_synthetic_prelude || self.prog.line_of(e.expr.span) > 1)
-                    })
+                    || p.elements
+                        .first()
+                        .is_none_or(|e| e.expr.span.end > preamble_end)
+            })
+            .collect();
+        // Top-level scripts referencing `$in` get wrapped by `nu_parser` in a single
+        // `Expr::Collect(in_vid, Expr::Block(inner_bid))` spanning from preamble/line-1 to EOF.
+        if skip_preamble
+            && after_preamble.len() == 1
+            && after_preamble[0].elements.len() == 1
+            && let Expr::Collect(_, inner) = &after_preamble[0].elements[0].expr.expr
+            && let Expr::Block(inner_bid) | Expr::Subexpression(inner_bid) = &inner.expr
+        {
+            let inner_block = self.prog.working_set.get_block(*inner_bid).clone();
+            return self.check_block(&inner_block, scope, true, policy, block_in);
+        }
+
+        let pipelines: Vec<_> = after_preamble
+            .into_iter()
+            .filter(|p| {
+                !skip_preamble
+                    || !self.has_synthetic_prelude
+                    || p.elements
+                        .first()
+                        .is_none_or(|e| self.prog.line_of(e.expr.span) > 1)
             })
             .collect();
 
         let mut tail_result = None;
         for (idx, pipeline) in pipelines.iter().enumerate() {
             let is_tail = idx + 1 == pipelines.len();
-            let mut piped: Option<ResultInfo> = None;
+            let mut piped: Option<ResultInfo> = if idx == 0 { block_in.take() } else { None };
             let num_elems = pipeline.elements.len();
             for (ei, elem) in pipeline.elements.iter().enumerate() {
                 let next_is_stage = ei + 1 < num_elems;
                 let expr = &elem.expr;
-                let out = self.check_expr(expr, scope, piped.take(), enforce_propagation);
+                let mut out = self.check_expr(expr, scope, piped.take(), policy);
+
+                // Walk any file target expressions in pipeline redirections (`o>`, `e>`, `o>>`, `o+e>`).
+                if let Some(redir) = &elem.redirection {
+                    self.check_redirection_targets(redir, scope, policy);
+                    if redirects_stdout_to_file(redir)
+                        && let Some(rv) = out.take()
+                    {
+                        self.report_discarded_result(&rv, scope, "redirected to file");
+                    }
+                }
+
                 if next_is_stage {
                     piped = out;
                 } else if is_tail {
                     tail_result = out;
                 } else if let Some(rv) = out {
-                    // Non-tail statement produced a Result and neither bound nor matched it.
-                    let tags = format_tags(&rv.tags);
-                    self.diagnostics.push(PlanDiagnostic {
-                        level: "error".into(),
-                        code: "unhandled_expected_error".into(),
-                        message: format!(
-                            "discarded Result from `{}`: declared error variants [{tags}] are neither handled nor propagated",
-                            rv.command
-                        ),
-                        line: rv.line,
-                    });
+                    self.report_discarded_result(&rv, scope, "discarded");
                 }
             }
-            // If an intermediate stage produced a Result that wasn't consumed by a subsequent
-            // stage (piped into an arbitrary command rather than `match`), flag it if unhandled.
             if let Some(rv) = piped {
                 let tags = format_tags(&rv.tags);
+                scope.mark_source_vars_consumed(&rv);
                 self.diagnostics.push(PlanDiagnostic {
                     level: "error".into(),
                     code: "unhandled_expected_error".into(),
@@ -379,7 +926,95 @@ impl ErrorChecker<'_> {
                 });
             }
         }
+        if let Some(rv) = block_in {
+            self.report_discarded_result(&rv, scope, "discarded");
+        }
         tail_result
+    }
+
+    fn check_redirection_targets(
+        &mut self,
+        redir: &PipelineRedirection,
+        scope: &mut Scope,
+        policy: ReturnPolicy,
+    ) {
+        let check_target = |this: &mut Self, target: &RedirectionTarget, scope: &mut Scope| {
+            if let RedirectionTarget::File { expr, .. } = target
+                && let Some(rv) = this.check_expr(expr, scope, None, policy)
+            {
+                this.report_inline_unhandled(&rv);
+            }
+        };
+        match redir {
+            PipelineRedirection::Single { target, .. } => check_target(self, target, scope),
+            PipelineRedirection::Separate { out, err } => {
+                check_target(self, out, scope);
+                check_target(self, err, scope);
+            }
+        }
+    }
+
+    fn report_discarded_result(&mut self, rv: &ResultInfo, scope: &Scope, verb: &str) {
+        // If `rv` comes solely from already-tracked local vars that are still unconsumed, let
+        // `report_unconsumed` report them once (and if already consumed, e.g. narrowed Ok, skip).
+        if !rv.source_vars.is_empty() {
+            let any_unconsumed = rv
+                .source_vars
+                .iter()
+                .any(|v| scope.results.get(v).is_some_and(|b| !b.consumed));
+            if any_unconsumed {
+                return;
+            }
+            // If all source vars are already consumed (e.g. from an `if`/`else`), don't re-flag a bare read.
+            return;
+        }
+        let tags = format_tags(&rv.tags);
+        self.diagnostics.push(PlanDiagnostic {
+            level: "error".into(),
+            code: "unhandled_expected_error".into(),
+            message: format!(
+                "{verb} Result from `{}`: declared error variants [{tags}] are neither handled nor propagated",
+                rv.command
+            ),
+            line: rv.line,
+        });
+    }
+
+    fn report_inline_unhandled(&mut self, rv: &ResultInfo) {
+        if !rv.source_vars.is_empty() {
+            return;
+        }
+        let tags = format_tags(&rv.tags);
+        self.diagnostics.push(PlanDiagnostic {
+            level: "error".into(),
+            code: "unhandled_expected_error".into(),
+            message: format!(
+                "unhandled Result from `{}`: declared error variants [{tags}] are neither handled nor propagated",
+                rv.command
+            ),
+            line: rv.line,
+        });
+    }
+
+    fn reject_unhandled_piped(
+        &mut self,
+        piped: Option<ResultInfo>,
+        line: usize,
+        scope: &mut Scope,
+    ) {
+        if let Some(rv) = piped {
+            let tags = format_tags(&rv.tags);
+            scope.mark_source_vars_consumed(&rv);
+            self.diagnostics.push(PlanDiagnostic {
+                level: "error".into(),
+                code: "unhandled_expected_error".into(),
+                message: format!(
+                    "unhandled Result from `{}` passed through pipeline without handling declared error variants [{tags}]",
+                    rv.command
+                ),
+                line,
+            });
+        }
     }
 
     fn check_expr(
@@ -387,87 +1022,205 @@ impl ErrorChecker<'_> {
         expr: &Expression,
         scope: &mut Scope,
         piped: Option<ResultInfo>,
-        enforce_propagation: bool,
+        policy: ReturnPolicy,
     ) -> Option<ResultInfo> {
+        let line = self.prog.line_of(expr.span);
         match &expr.expr {
-            Expr::AttributeBlock(ab) => {
-                self.check_expr(&ab.item, scope, piped, enforce_propagation)
+            Expr::AttributeBlock(ab) => self.check_expr(&ab.item, scope, piped, policy),
+            Expr::Keyword(kw) => self.check_expr(&kw.expr, scope, piped, policy),
+            Expr::Collect(vid, inner) => {
+                if let Some(rv) = piped {
+                    let orig_sources = rv.source_vars.clone();
+                    scope.mark_source_vars_consumed(&rv);
+                    let mut inner_scope = scope.child();
+                    inner_scope.bind_result(*vid, rv, true);
+                    let mut res = self.check_expr(inner, &mut inner_scope, None, policy);
+                    let returned_vid = res.as_ref().is_some_and(|r| r.source_vars.contains(vid));
+                    if returned_vid {
+                        inner_scope.mark_consumed(*vid);
+                        if let Some(r) = res.as_mut() {
+                            r.source_vars.remove(vid);
+                            // Preserve empty source_vars so caller (`let`, `return`, tail, or non-tail)
+                            // must handle the returned Result (since orig_sources were transferred).
+                            let _ = orig_sources;
+                        }
+                    }
+                    self.merge_straight_line_child(scope, &inner_scope, res.as_mut());
+                    res
+                } else {
+                    self.check_expr(inner, scope, None, policy)
+                }
             }
-            Expr::Keyword(kw) => self.check_expr(&kw.expr, scope, piped, enforce_propagation),
             Expr::Subexpression(bid) | Expr::Block(bid) => {
                 let block = self.prog.working_set.get_block(*bid).clone();
-                let mut inner = scope.clone();
-                let res = self.check_block(&block, &mut inner, false, enforce_propagation);
-                // Propagate consumption of outer variables back to outer scope.
-                for (vid, rv) in &inner.results {
-                    if rv.consumed
-                        && let Some(outer) = scope.results.get_mut(vid)
-                    {
-                        outer.consumed = true;
-                    }
-                }
-                // Report any bindings introduced inside the block that went unconsumed.
-                for (vid, rv) in &inner.results {
-                    if !scope.results.contains_key(vid) && !rv.consumed {
-                        self.push_unconsumed(rv);
-                    }
-                }
+                let mut inner = scope.child();
+                let mut res = self.check_block(&block, &mut inner, false, policy, piped);
+                self.merge_straight_line_child(scope, &inner, res.as_mut());
                 res
             }
-            Expr::Closure(bid) | Expr::RowCondition(bid) => {
+            Expr::Closure(bid) => {
+                self.reject_unhandled_piped(piped, line, scope);
                 let block = self.prog.working_set.get_block(*bid).clone();
-                let mut inner = scope.clone();
-                let _ = self.check_block(&block, &mut inner, false, false);
-                for (vid, rv) in &inner.results {
-                    if !scope.results.contains_key(vid) && !rv.consumed {
-                        self.push_unconsumed(rv);
+                let mut inner = scope.child();
+                let tail = self.check_block(
+                    &block,
+                    &mut inner,
+                    false,
+                    ReturnPolicy::DetachedClosure,
+                    None,
+                );
+                if let Some(rv) = tail {
+                    let tags = format_tags(&rv.tags);
+                    inner.mark_source_vars_consumed(&rv);
+                    self.diagnostics.push(PlanDiagnostic {
+                        level: "error".into(),
+                        code: "unhandled_expected_error".into(),
+                        message: format!(
+                            "Result from `{}` returned unhandled from closure: declared error variants [{tags}] are unchecked",
+                            rv.command
+                        ),
+                        line: rv.line,
+                    });
+                }
+                self.report_child_locals(&inner);
+                None
+            }
+            Expr::RowCondition(bid) => {
+                self.reject_unhandled_piped(piped, line, scope);
+                let block = self.prog.working_set.get_block(*bid).clone();
+                let mut inner = scope.child();
+                let tail = self.check_block(
+                    &block,
+                    &mut inner,
+                    false,
+                    ReturnPolicy::DetachedClosure,
+                    None,
+                );
+                if let Some(rv) = tail {
+                    self.report_inline_unhandled(&rv);
+                }
+                self.report_child_locals(&inner);
+                None
+            }
+            Expr::UnaryNot(inner) | Expr::UnaryMinus(inner) => {
+                self.reject_unhandled_piped(piped, line, scope);
+                if let Some(rv) = self.check_expr(inner, scope, None, policy) {
+                    self.report_inline_unhandled(&rv);
+                }
+                None
+            }
+            Expr::Range(range) => {
+                self.reject_unhandled_piped(piped, line, scope);
+                for bound in [&range.from, &range.next, &range.to].into_iter().flatten() {
+                    if let Some(rv) = self.check_expr(bound, scope, None, policy) {
+                        self.report_inline_unhandled(&rv);
                     }
                 }
                 None
             }
-            Expr::UnaryNot(inner) | Expr::Collect(_, inner) => {
-                self.check_expr(inner, scope, None, enforce_propagation);
-                None
-            }
-            Expr::BinaryOp(lhs, _op, rhs) => {
-                self.check_expr(lhs, scope, None, enforce_propagation);
-                self.check_expr(rhs, scope, None, enforce_propagation);
+            Expr::BinaryOp(lhs, op, rhs) => {
+                self.reject_unhandled_piped(piped, line, scope);
+                if matches!(op.expr, Expr::Operator(Operator::Assignment(_))) {
+                    let rhs_res = self.check_expr(rhs, scope, None, policy);
+                    let rhs_ep = self.extract_err_payload(rhs, scope);
+                    let rhs_et = self.extract_err_tag(rhs, scope);
+                    if let Some(vid) = extract_assigned_var(lhs) {
+                        if let Some(ref info) = rhs_res {
+                            for &src in &info.source_vars {
+                                if src != vid
+                                    && let Some(b) = scope.results.get_mut(&src)
+                                {
+                                    b.consumed = true;
+                                }
+                            }
+                        }
+                        let self_assign = rhs_res
+                            .as_ref()
+                            .is_some_and(|r| r.source_vars.contains(&vid));
+                        if !self_assign
+                            && let Some(prev) = scope.results.get(&vid)
+                            && !prev.consumed
+                        {
+                            let prev_clone = prev.clone();
+                            self.push_unconsumed(&prev_clone);
+                        }
+                        if let Some(info) = rhs_res {
+                            scope.bind_result(vid, info, false);
+                        } else if let Some(ep) = rhs_ep {
+                            scope.bind_err_payload(vid, ep, false);
+                        } else if let Some(et) = rhs_et {
+                            scope.bind_err_tag(vid, et, false);
+                        } else {
+                            scope.clear_var(vid, false);
+                        }
+                    } else {
+                        let _ = self.check_expr(lhs, scope, None, policy);
+                        if let Some(rv) = rhs_res {
+                            self.report_inline_unhandled(&rv);
+                        }
+                    }
+                    return None;
+                }
+                if let Some(rv) = self.check_expr(lhs, scope, None, policy) {
+                    self.report_inline_unhandled(&rv);
+                }
+                if let Some(rv) = self.check_expr(rhs, scope, None, policy) {
+                    self.report_inline_unhandled(&rv);
+                }
                 None
             }
             Expr::StringInterpolation(parts) | Expr::GlobInterpolation(parts, _) => {
+                self.reject_unhandled_piped(piped, line, scope);
                 for p in parts {
-                    self.check_expr(p, scope, None, enforce_propagation);
+                    if let Some(rv) = self.check_expr(p, scope, None, policy) {
+                        self.report_inline_unhandled(&rv);
+                    }
                 }
                 None
             }
             Expr::List(items) => {
+                self.reject_unhandled_piped(piped, line, scope);
                 for item in items {
-                    self.check_expr(item.expr(), scope, None, enforce_propagation);
+                    if let Some(rv) = self.check_expr(item.expr(), scope, None, policy) {
+                        self.report_inline_unhandled(&rv);
+                    }
                 }
                 None
             }
             Expr::Record(items) => {
+                self.reject_unhandled_piped(piped, line, scope);
                 let inferred = self.infer_err_record_literal(items, scope);
                 for item in items {
                     match item {
                         RecordItem::Pair(k, v) => {
-                            self.check_expr(k, scope, None, enforce_propagation);
-                            self.check_expr(v, scope, None, enforce_propagation);
+                            if let Some(rv) = self.check_expr(k, scope, None, policy) {
+                                self.report_inline_unhandled(&rv);
+                            }
+                            if let Some(rv) = self.check_expr(v, scope, None, policy) {
+                                self.report_inline_unhandled(&rv);
+                            }
                         }
                         RecordItem::Spread(_, e) => {
-                            self.check_expr(e, scope, None, enforce_propagation);
+                            if let Some(rv) = self.check_expr(e, scope, None, policy) {
+                                self.report_inline_unhandled(&rv);
+                            }
                         }
                     }
                 }
                 inferred
             }
             Expr::Table(tbl) => {
+                self.reject_unhandled_piped(piped, line, scope);
                 for col in tbl.columns.iter() {
-                    self.check_expr(col, scope, None, enforce_propagation);
+                    if let Some(rv) = self.check_expr(col, scope, None, policy) {
+                        self.report_inline_unhandled(&rv);
+                    }
                 }
                 for row in tbl.rows.iter() {
                     for cell in row.iter() {
-                        self.check_expr(cell, scope, None, enforce_propagation);
+                        if let Some(rv) = self.check_expr(cell, scope, None, policy) {
+                            self.report_inline_unhandled(&rv);
+                        }
                     }
                 }
                 None
@@ -476,33 +1229,59 @@ impl ErrorChecker<'_> {
                 if *vid == IN_VARIABLE_ID {
                     piped
                 } else {
-                    scope.mark_consumed(*vid)
+                    self.reject_unhandled_piped(piped, line, scope);
+                    // Bare reads (`print $r`, `[$r]`, `{a: $r}`, `ignore $r`) do NOT mark `$r`
+                    // handled; ownership flows via `source_vars` to handling/transfer/return sites.
+                    scope.results.get(vid).and_then(|r| {
+                        if r.narrowed_ok {
+                            None
+                        } else {
+                            let mut info = r.info.clone();
+                            info.source_vars.clear();
+                            info.source_vars.insert(*vid);
+                            Some(info)
+                        }
+                    })
                 }
             }
             Expr::FullCellPath(fcp) => {
                 if fcp.tail.is_empty() {
-                    return self.check_expr(&fcp.head, scope, piped, enforce_propagation);
+                    return self.check_expr(&fcp.head, scope, piped, policy);
                 }
-                // Accessing `$r._tag`, `$r.value`, or `$r.error` does not silently discard `$r`
-                // only when checked exhaustively (handled in `match`/`if`); walk head for nested calls.
-                if !matches!(fcp.head.expr, Expr::Var(_)) {
-                    self.check_expr(&fcp.head, scope, None, enforce_propagation);
+                let head_piped = if matches!(fcp.head.expr, Expr::Var(v) if v == IN_VARIABLE_ID) {
+                    piped
+                } else {
+                    self.reject_unhandled_piped(piped, line, scope);
+                    None
+                };
+                if let Some(rv) = self.check_expr(&fcp.head, scope, head_piped, policy) {
+                    // Accessing `.value` / `.error` on an inline unchecked `Result` (e.g.
+                    // `(tool check).value` or `tool check | $in.value`) discards unhandled errors.
+                    self.report_inline_unhandled(&rv);
                 }
                 None
             }
             Expr::ExternalCall(head, args) => {
-                self.check_expr(head, scope, None, enforce_propagation);
+                self.reject_unhandled_piped(piped, line, scope);
+                if let Some(rv) = self.check_expr(head, scope, None, policy) {
+                    self.report_inline_unhandled(&rv);
+                }
                 for arg in args {
                     match arg {
                         ExternalArgument::Regular(e) | ExternalArgument::Spread(e) => {
-                            self.check_expr(e, scope, None, enforce_propagation);
+                            if let Some(rv) = self.check_expr(e, scope, None, policy) {
+                                self.report_inline_unhandled(&rv);
+                            }
                         }
                     }
                 }
                 self.resolve_external_result(expr, head, args)
             }
-            Expr::Call(call) => self.check_call(expr, call, scope, piped, enforce_propagation),
-            _ => None,
+            Expr::Call(call) => self.check_call(expr, call, scope, piped, policy),
+            _ => {
+                self.reject_unhandled_piped(piped, line, scope);
+                None
+            }
         }
     }
 
@@ -512,7 +1291,7 @@ impl ErrorChecker<'_> {
         call: &Call,
         scope: &mut Scope,
         piped: Option<ResultInfo>,
-        enforce_propagation: bool,
+        policy: ReturnPolicy,
     ) -> Option<ResultInfo> {
         let decl = self.prog.working_set.get_decl(call.decl_id);
         let name = decl.name().to_string();
@@ -538,157 +1317,591 @@ impl ErrorChecker<'_> {
 
         match name.as_str() {
             "let" | "mut" => {
+                self.reject_unhandled_piped(piped, line, scope);
                 let lhs_vid = call.positional_iter().next().and_then(extract_var_decl);
                 let rhs = call.positional_iter().nth(1);
-                let rhs_res =
-                    rhs.and_then(|e| self.check_expr(e, scope, None, enforce_propagation));
-                if let (Some(vid), Some(info)) = (lhs_vid, rhs_res) {
-                    scope.results.insert(
-                        vid,
-                        ResultVar {
-                            info,
-                            consumed: false,
-                        },
-                    );
+                let rhs_res = rhs.and_then(|e| self.check_expr(e, scope, None, policy));
+                let rhs_ep = rhs.and_then(|e| self.extract_err_payload(e, scope));
+                let rhs_et = rhs.and_then(|e| self.extract_err_tag(e, scope));
+                if let Some(vid) = lhs_vid {
+                    if let Some(info) = rhs_res {
+                        scope.mark_source_vars_consumed(&info);
+                        scope.bind_result(vid, info, true);
+                    } else if let Some(ep) = rhs_ep {
+                        scope.bind_err_payload(vid, ep, true);
+                    } else if let Some(et) = rhs_et {
+                        scope.bind_err_tag(vid, et, true);
+                    } else {
+                        scope.clear_var(vid, true);
+                    }
+                } else if let Some(rv) = rhs_res {
+                    self.report_inline_unhandled(&rv);
                 }
                 return None;
             }
             "return" => {
+                self.reject_unhandled_piped(piped, line, scope);
                 let ret = call
                     .positional_iter()
                     .next()
-                    .and_then(|arg| self.check_expr(arg, scope, None, enforce_propagation));
-                if enforce_propagation && let Some(rv) = ret {
-                    self.check_propagated(&rv);
+                    .and_then(|arg| self.check_expr(arg, scope, None, policy));
+                if let Some(rv) = ret {
+                    scope.mark_source_vars_consumed(&rv);
+                    match policy {
+                        ReturnPolicy::Entrypoint => {
+                            self.check_propagated(&rv);
+                        }
+                        ReturnPolicy::LocalHelper => {
+                            if let Some(top) = self.do_return_stack.last_mut() {
+                                let mut clean = rv;
+                                clean.source_vars.clear();
+                                *top = merge_result_info(top.take(), Some(clean));
+                            }
+                        }
+                        ReturnPolicy::DetachedClosure => {
+                            let tags = format_tags(&rv.tags);
+                            self.diagnostics.push(PlanDiagnostic {
+                                level: "error".into(),
+                                code: "unhandled_expected_error".into(),
+                                message: format!(
+                                    "Result from `{}` returned unhandled from closure: declared error variants [{tags}] are unchecked",
+                                    rv.command
+                                ),
+                                line: rv.line,
+                            });
+                        }
+                    }
                 }
                 return None;
             }
             "match" => {
                 let scrut_expr = call.positional_iter().next();
                 let arms_expr = call.positional_iter().nth(1);
-                let scrutinee = scrut_expr
-                    .and_then(|s| self.resolve_scrutinee(s, scope, piped, enforce_propagation));
+                let scrutinee =
+                    scrut_expr.and_then(|s| self.resolve_scrutinee(s, scope, piped, policy));
                 if let Some(arms) = arms_expr {
                     if let (Some(scrut), Expr::MatchBlock(arm_list)) = (scrutinee, &arms.expr) {
-                        return self.check_match_arms(
-                            &scrut,
-                            arm_list,
-                            line,
-                            scope,
-                            enforce_propagation,
-                        );
+                        return self.check_match_arms(&scrut, arm_list, line, scope, policy);
                     }
-                    // Normal non-Result match: still walk all arms for nested Results.
+                    // Normal non-Result match: walk all arms in cloned scopes and intersect consumption.
                     if let Expr::MatchBlock(arm_list) = &arms.expr {
-                        let mut merged_ret: Option<ResultInfo> = None;
+                        let exhaustive =
+                            arm_list.iter().any(|(pat, _)| is_irrefutable_pattern(pat));
+                        let mut branch_outcomes: Vec<(Scope, Option<ResultInfo>)> = Vec::new();
                         for (pat, body) in arm_list {
-                            if let Some(g) = &pat.guard {
-                                self.check_expr(g, scope, None, enforce_propagation);
+                            let mut arm_scope = scope.child();
+                            if let Some(g) = &pat.guard
+                                && let Some(rv) = self.check_expr(g, &mut arm_scope, None, policy)
+                            {
+                                self.report_inline_unhandled(&rv);
                             }
-                            let arm_ret = self.check_expr(body, scope, None, enforce_propagation);
-                            merged_ret = merge_result_info(merged_ret, arm_ret);
+                            let arm_ret = self.check_expr(body, &mut arm_scope, None, policy);
+                            branch_outcomes.push((arm_scope, arm_ret));
                         }
-                        return merged_ret;
+                        return self.merge_branches(scope, branch_outcomes, exhaustive);
                     }
                 }
                 return None;
             }
             "if" => {
+                self.reject_unhandled_piped(piped, line, scope);
                 let cond = call.positional_iter().next();
                 let then_e = call.positional_iter().nth(1);
                 let else_e = call.positional_iter().nth(2);
 
-                let checked_var = cond.and_then(|c| self.find_tag_checked_var(c, scope));
-                if let Some(c) = cond {
-                    self.check_expr(c, scope, None, enforce_propagation);
+                let tag_check = cond.and_then(|c| self.classify_tag_check(c, scope));
+                if let Some(c) = cond
+                    && let Some(rv) = self.check_expr(c, scope, None, policy)
+                {
+                    self.report_inline_unhandled(&rv);
                 }
-                if let Some(vid) = checked_var {
-                    if else_e.is_some() {
+
+                let has_final_else = self.if_chain_has_final_else(else_e);
+                let then_diverges = then_e.is_some_and(|e| self.expr_diverges(e));
+
+                // Early-return / abort guard clauses:
+                // 1) `if $r._tag == "Err" { return $r }` (or `error make` / `exit`):
+                //    after the guard, `$r` is proven `Ok`.
+                if let Some(TagCheck::IsErr(vid)) = tag_check
+                    && else_e.is_none()
+                    && then_diverges
+                {
+                    let mut then_scope = scope.child();
+                    if let Some(rv) = then_scope.results.get_mut(&vid) {
+                        rv.narrowed_err = true;
+                    }
+                    if let Some(te) = then_e {
+                        let _ = self.check_expr(te, &mut then_scope, None, policy);
+                    }
+                    self.report_child_locals(&then_scope);
+                    if let Some(outer) = scope.results.get_mut(&vid) {
+                        outer.consumed = true;
+                        outer.narrowed_ok = true;
+                    }
+                    return None;
+                }
+
+                // 2) `if $r._tag == "Ok" { return $r.value }`:
+                //    after the guard, execution only continues for `Err`, so `$r` remains
+                //    unconsumed in the outer scope (narrowed to `Err`) until handled/propagated.
+                if let Some(TagCheck::IsOk(vid)) = tag_check
+                    && else_e.is_none()
+                    && then_diverges
+                {
+                    let mut then_scope = scope.child();
+                    if let Some(rv) = then_scope.results.get_mut(&vid) {
+                        rv.consumed = true;
+                        rv.narrowed_ok = true;
+                    }
+                    if let Some(te) = then_e {
+                        let _ = self.check_expr(te, &mut then_scope, None, policy);
+                    }
+                    self.report_child_locals(&then_scope);
+                    if let Some(outer) = scope.results.get_mut(&vid) {
+                        outer.narrowed_err = true;
+                    }
+                    return None;
+                }
+
+                if let Some(check) = tag_check {
+                    let vid = match check {
+                        TagCheck::IsErr(v) | TagCheck::IsOk(v) | TagCheck::Other(v) => v,
+                    };
+                    if has_final_else {
                         scope.mark_consumed(vid);
                     } else if let Some(rv) = scope.mark_consumed(vid) {
                         let tags = format_tags(&rv.tags);
+                        let missing_desc = if else_e.is_some() {
+                            "missing final `else` branch in `else if` chain"
+                        } else {
+                            "missing `else` branch"
+                        };
                         self.diagnostics.push(PlanDiagnostic {
                             level: "error".into(),
                             code: "non_exhaustive_result_match".into(),
                             message: format!(
-                                "non-exhaustive `if` on Result from `{}`: missing `else` branch for declared error variants [{tags}]",
+                                "non-exhaustive `if` on Result from `{}`: {missing_desc} for declared error variants [{tags}]",
                                 rv.command
                             ),
                             line,
                         });
                     }
                 }
+
+                let mut then_scope = scope.child();
+                if let Some(TagCheck::IsOk(vid)) = tag_check
+                    && let Some(rv) = then_scope.results.get_mut(&vid)
+                {
+                    rv.narrowed_ok = true;
+                } else if let Some(TagCheck::IsErr(vid)) = tag_check
+                    && let Some(rv) = then_scope.results.get_mut(&vid)
+                {
+                    rv.narrowed_err = true;
+                }
                 let then_ret =
-                    then_e.and_then(|e| self.check_expr(e, scope, None, enforce_propagation));
-                let else_ret =
-                    else_e.and_then(|e| self.check_expr(e, scope, None, enforce_propagation));
-                return merge_result_info(then_ret, else_ret);
+                    then_e.and_then(|e| self.check_expr(e, &mut then_scope, None, policy));
+
+                let mut branches = vec![(then_scope, then_ret)];
+                if let Some(ee) = else_e {
+                    let mut else_scope = scope.child();
+                    if let Some(TagCheck::IsErr(vid)) = tag_check
+                        && let Some(rv) = else_scope.results.get_mut(&vid)
+                    {
+                        rv.narrowed_ok = true;
+                    } else if let Some(TagCheck::IsOk(vid)) = tag_check
+                        && let Some(rv) = else_scope.results.get_mut(&vid)
+                    {
+                        rv.narrowed_err = true;
+                    }
+                    let else_ret = self.check_expr(ee, &mut else_scope, None, policy);
+                    branches.push((else_scope, else_ret));
+                }
+
+                return self.merge_branches(scope, branches, has_final_else);
             }
             "try" => {
+                self.reject_unhandled_piped(piped, line, scope);
                 let body = call.positional_iter().next();
                 let catch_e = call.positional_iter().nth(1);
-                let body_ret =
-                    body.and_then(|e| self.check_expr(e, scope, None, enforce_propagation));
-                let catch_ret =
-                    catch_e.and_then(|e| self.check_expr(e, scope, None, enforce_propagation));
-                return merge_result_info(body_ret, catch_ret);
+                let mut body_scope = scope.child();
+                let body_ret = body.and_then(|e| self.check_expr(e, &mut body_scope, None, policy));
+                let mut branches = vec![(body_scope, body_ret)];
+                let has_catch = catch_e.is_some();
+                if let Some(ce) = catch_e {
+                    let mut catch_scope = scope.child();
+                    let catch_ret = self.check_catch_expr(ce, &mut catch_scope, policy);
+                    branches.push((catch_scope, catch_ret));
+                }
+                return self.merge_branches(scope, branches, has_catch);
             }
             "for" => {
-                if let Some(iter_e) = call.positional_iter().nth(1) {
-                    self.check_expr(iter_e, scope, None, enforce_propagation);
+                self.reject_unhandled_piped(piped, line, scope);
+                if let Some(iter_e) = call.positional_iter().nth(1)
+                    && let Some(rv) = self.check_expr(iter_e, scope, None, policy)
+                {
+                    self.report_inline_unhandled(&rv);
                 }
                 if let Some(body) = call.positional_iter().nth(2) {
-                    self.check_expr(body, scope, None, enforce_propagation);
+                    let mut body_scope = scope.child();
+                    if let Some(rv) = self.check_expr(body, &mut body_scope, None, policy) {
+                        self.report_discarded_result(&rv, &body_scope, "discarded");
+                    }
+                    self.merge_loop_child(scope, &body_scope);
                 }
                 return None;
             }
             "while" => {
-                if let Some(cond) = call.positional_iter().next() {
-                    self.check_expr(cond, scope, None, enforce_propagation);
+                self.reject_unhandled_piped(piped, line, scope);
+                if let Some(cond) = call.positional_iter().next()
+                    && let Some(rv) = self.check_expr(cond, scope, None, policy)
+                {
+                    self.report_inline_unhandled(&rv);
                 }
                 if let Some(body) = call.positional_iter().nth(1) {
-                    self.check_expr(body, scope, None, enforce_propagation);
+                    let mut body_scope = scope.child();
+                    if let Some(rv) = self.check_expr(body, &mut body_scope, None, policy) {
+                        self.report_discarded_result(&rv, &body_scope, "discarded");
+                    }
+                    self.merge_loop_child(scope, &body_scope);
                 }
                 return None;
             }
             "loop" => {
+                self.reject_unhandled_piped(piped, line, scope);
                 if let Some(body) = call.positional_iter().next() {
-                    self.check_expr(body, scope, None, enforce_propagation);
+                    let mut body_scope = scope.child();
+                    if let Some(rv) = self.check_expr(body, &mut body_scope, None, policy) {
+                        self.report_discarded_result(&rv, &body_scope, "discarded");
+                    }
+                    self.merge_loop_child(scope, &body_scope);
                 }
                 return None;
+            }
+            "do" => {
+                let mut pos_args: Vec<&Expression> = Vec::new();
+                for arg in &call.arguments {
+                    match arg {
+                        Argument::Positional(e) | Argument::Unknown(e) => pos_args.push(e),
+                        Argument::Spread(e) => {
+                            if let Some(rv) = self.check_expr(e, scope, None, policy) {
+                                self.report_inline_unhandled(&rv);
+                            }
+                        }
+                        Argument::Named((_, _, Some(e))) => {
+                            if let Some(rv) = self.check_expr(e, scope, None, policy) {
+                                self.report_inline_unhandled(&rv);
+                            }
+                        }
+                        Argument::Named((_, _, None)) => {}
+                    }
+                }
+                if let Some(&first) = pos_args.first()
+                    && let Some(bid) = self.extract_closure_block_id(first)
+                {
+                    let blk = self.prog.working_set.get_block(bid).clone();
+                    let param_vids: Vec<Option<VarId>> = blk
+                        .signature
+                        .required_positional
+                        .iter()
+                        .chain(&blk.signature.optional_positional)
+                        .map(|p| p.var_id)
+                        .collect();
+                    let mut closure_scope = scope.child();
+                    for (idx, arg_expr) in pos_args[1..].iter().enumerate() {
+                        let arg_res = self.check_expr(arg_expr, scope, None, policy);
+                        if let Some(info) = arg_res {
+                            if let Some(Some(pvid)) = param_vids.get(idx) {
+                                scope.mark_source_vars_consumed(&info);
+                                closure_scope.bind_result(*pvid, info, true);
+                            } else {
+                                self.report_inline_unhandled(&info);
+                            }
+                        }
+                    }
+                    let block_in = piped.map(|rv| {
+                        scope.mark_source_vars_consumed(&rv);
+                        let mut clean = rv;
+                        clean.source_vars.clear();
+                        clean
+                    });
+                    self.do_return_stack.push(None);
+                    let tail = self.check_block(
+                        &blk,
+                        &mut closure_scope,
+                        false,
+                        ReturnPolicy::LocalHelper,
+                        block_in,
+                    );
+                    let explicit_ret = self.do_return_stack.pop().flatten();
+                    if let Some(ref rv) = tail {
+                        closure_scope.mark_source_vars_consumed(rv);
+                    }
+                    let mut merged = merge_result_info(explicit_ret, tail);
+                    self.merge_straight_line_child(scope, &closure_scope, merged.as_mut());
+                    return merged;
+                }
+                // Dynamic `do $f`: check positional args and reject unhandled pipe.
+                for arg_expr in pos_args {
+                    if let Some(rv) = self.check_expr(arg_expr, scope, None, policy) {
+                        self.report_inline_unhandled(&rv);
+                    }
+                }
+                self.reject_unhandled_piped(piped, line, scope);
+                return None;
+            }
+            "tee" | "inspect" => {
+                // Pass-through combinators forward the pipeline Result untouched to the next stage
+                // while observing a copy inside their closure.
+                for arg in &call.arguments {
+                    match arg {
+                        Argument::Positional(e) | Argument::Unknown(e) | Argument::Spread(e) => {
+                            if let Some(rv) = self.check_expr(e, scope, None, policy) {
+                                self.report_inline_unhandled(&rv);
+                            }
+                        }
+                        Argument::Named((_, _, Some(e))) => {
+                            if let Some(rv) = self.check_expr(e, scope, None, policy) {
+                                self.report_inline_unhandled(&rv);
+                            }
+                        }
+                        Argument::Named((_, _, None)) => {}
+                    }
+                }
+                return piped;
             }
             _ => {}
         }
 
-        // Walk all call arguments.
+        let is_helper = self.is_helper_def(call.decl_id);
+
+        // Walk all call arguments. Only user helper `def`s consume `Result` arguments;
+        // builtins (`print`, `ignore`, `echo`, `to json`, ...) do NOT handle `Result`s.
         for arg in &call.arguments {
             match arg {
                 Argument::Positional(e) | Argument::Unknown(e) | Argument::Spread(e) => {
-                    self.check_expr(e, scope, None, enforce_propagation);
+                    if let Some(rv) = self.check_expr(e, scope, None, policy) {
+                        if is_helper {
+                            scope.mark_source_vars_consumed(&rv);
+                        } else {
+                            self.report_inline_unhandled(&rv);
+                        }
+                    }
                 }
                 Argument::Named((_, _, Some(e))) => {
-                    self.check_expr(e, scope, None, enforce_propagation);
+                    if let Some(rv) = self.check_expr(e, scope, None, policy) {
+                        if is_helper {
+                            scope.mark_source_vars_consumed(&rv);
+                        } else {
+                            self.report_inline_unhandled(&rv);
+                        }
+                    }
                 }
                 Argument::Named((_, _, None)) => {}
             }
         }
 
-        // Passing a Result via pipeline into another command (not `match`) leaves it unhandled
-        // unless the consumer is a local helper or known combinator; warn on unhandled piped Result.
+        // Passing a Result via pipeline into another command handles it ONLY when the target is
+        // a local/imported helper `def` (or `match` / `do` / `tee` / `inspect` handled above).
         if let Some(rv) = piped {
-            let tags = format_tags(&rv.tags);
-            self.diagnostics.push(PlanDiagnostic {
-                level: "error".into(),
-                code: "unhandled_expected_error".into(),
-                message: format!(
-                    "Result from `{}` piped into `{name}` without handling declared error variants [{tags}]",
-                    rv.command
-                ),
-                line,
-            });
+            if is_helper {
+                scope.mark_source_vars_consumed(&rv);
+            } else {
+                let tags = format_tags(&rv.tags);
+                scope.mark_source_vars_consumed(&rv);
+                self.diagnostics.push(PlanDiagnostic {
+                    level: "error".into(),
+                    code: "unhandled_expected_error".into(),
+                    message: format!(
+                        "Result from `{}` piped into `{name}` without handling declared error variants [{tags}]",
+                        rv.command
+                    ),
+                    line,
+                });
+            }
         }
 
         self.resolve_call_result(expr, call)
+    }
+
+    fn check_catch_expr(
+        &mut self,
+        expr: &Expression,
+        scope: &mut Scope,
+        policy: ReturnPolicy,
+    ) -> Option<ResultInfo> {
+        if let Some(bid) = self.extract_closure_block_id(expr) {
+            let block = self.prog.working_set.get_block(bid).clone();
+            return self.check_block(&block, scope, false, policy, None);
+        }
+        self.check_expr(expr, scope, None, policy)
+    }
+
+    /// Merge a child scope that runs unconditionally in straight-line code (`Block`, `Subexpression`, `Collect`, `do`).
+    fn merge_straight_line_child(
+        &mut self,
+        outer: &mut Scope,
+        child: &Scope,
+        ret: Option<&mut ResultInfo>,
+    ) {
+        let returned_locals: BTreeSet<VarId> = ret
+            .as_ref()
+            .map(|r| {
+                r.source_vars
+                    .iter()
+                    .copied()
+                    .filter(|v| child.declared_in_scope.contains(v))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // Propagate consumption and reassignments of outer variables back to outer scope.
+        for (vid, rv) in &child.results {
+            if child.declared_in_scope.contains(vid) {
+                if !rv.consumed && !returned_locals.contains(vid) {
+                    self.push_unconsumed(rv);
+                }
+                continue;
+            }
+            if let Some(outer_rv) = outer.results.get_mut(vid) {
+                outer_rv.consumed = rv.consumed;
+                outer_rv.narrowed_ok = rv.narrowed_ok;
+                outer_rv.narrowed_err = rv.narrowed_err;
+                outer_rv.info = rv.info.clone();
+            } else {
+                // Outer `mut` variable was assigned a `Result` inside this block.
+                outer.results.insert(*vid, rv.clone());
+            }
+        }
+        // Outer `mut` variable cleared inside this block.
+        let cleared: Vec<VarId> = outer
+            .results
+            .keys()
+            .copied()
+            .filter(|vid| !child.results.contains_key(vid))
+            .collect();
+        for vid in cleared {
+            outer.results.remove(&vid);
+        }
+        for (vid, ep) in &child.err_payloads {
+            if !child.declared_in_scope.contains(vid) {
+                outer.err_payloads.insert(*vid, ep.clone());
+            }
+        }
+        for (vid, et) in &child.err_tags {
+            if !child.declared_in_scope.contains(vid) {
+                outer.err_tags.insert(*vid, et.clone());
+            }
+        }
+        if let Some(r) = ret {
+            r.source_vars
+                .retain(|v| !child.declared_in_scope.contains(v));
+        }
+    }
+
+    /// Merge multiple conditional branches (`if`, `match`, `try`).
+    /// Outer variables are only marked consumed when the construct is exhaustive and EVERY branch consumes them; outer `mut` variables assigned a `Result` in any branch bubble up to `outer`.
+    fn merge_branches(
+        &mut self,
+        outer: &mut Scope,
+        branches: Vec<(Scope, Option<ResultInfo>)>,
+        exhaustive: bool,
+    ) -> Option<ResultInfo> {
+        // 1. Report any local bindings declared inside each branch that went unconsumed (unless returned).
+        for (b_scope, b_ret) in &branches {
+            for (vid, rv) in &b_scope.results {
+                if b_scope.declared_in_scope.contains(vid) {
+                    let returned = b_ret.as_ref().is_some_and(|r| r.source_vars.contains(vid));
+                    if !rv.consumed && !returned {
+                        self.push_unconsumed(rv);
+                    }
+                }
+            }
+        }
+
+        // 2. Bubble up outer `mut` variables newly assigned a `Result` inside any branch.
+        for (b_scope, b_ret) in &branches {
+            for (vid, rv) in &b_scope.results {
+                if !b_scope.declared_in_scope.contains(vid)
+                    && !outer.results.contains_key(vid)
+                    && !rv.consumed
+                {
+                    let returned = b_ret.as_ref().is_some_and(|r| r.source_vars.contains(vid));
+                    if !returned {
+                        outer.results.insert(*vid, rv.clone());
+                    }
+                }
+            }
+        }
+
+        // 3. Intersect consumption of pre-existing outer variables across all branches.
+        let mut transfer_vars: BTreeSet<VarId> = BTreeSet::new();
+        if exhaustive && !branches.is_empty() {
+            let outer_vids: Vec<VarId> = outer.results.keys().copied().collect();
+            for vid in outer_vids {
+                if outer.results.get(&vid).is_some_and(|r| r.consumed) {
+                    continue;
+                }
+                let mut all_consumed = true;
+                let mut all_consumed_or_returned = true;
+                let mut any_returned = false;
+                for (b_scope, b_ret) in &branches {
+                    let consumed_here = b_scope
+                        .results
+                        .get(&vid)
+                        .map(|r| r.consumed)
+                        .unwrap_or(true); // overwritten/cleared in this branch (already checked on overwrite)
+                    let returned_here =
+                        b_ret.as_ref().is_some_and(|r| r.source_vars.contains(&vid));
+                    if !consumed_here {
+                        all_consumed = false;
+                    }
+                    if returned_here {
+                        any_returned = true;
+                    }
+                    if !consumed_here && !returned_here {
+                        all_consumed_or_returned = false;
+                    }
+                }
+                if all_consumed {
+                    if let Some(o) = outer.results.get_mut(&vid) {
+                        o.consumed = true;
+                    }
+                } else if all_consumed_or_returned && any_returned {
+                    transfer_vars.insert(vid);
+                }
+            }
+        }
+
+        // 4. Merge branch return ResultInfos; only keep `transfer_vars` in `source_vars`.
+        let mut merged: Option<ResultInfo> = None;
+        for (_, b_ret) in branches {
+            if let Some(mut rv) = b_ret {
+                rv.source_vars.retain(|v| transfer_vars.contains(v));
+                merged = merge_result_info(merged, Some(rv));
+            }
+        }
+        merged
+    }
+
+    /// Merge a loop body (`for`, `while`, `loop`): never propagates outer consumption out of a loop (which may execute 0 times), reports unconsumed loop-local bindings, and bubbles up outer `mut` variables newly assigned a `Result`.
+    fn merge_loop_child(&mut self, outer: &mut Scope, child: &Scope) {
+        for (vid, rv) in &child.results {
+            if child.declared_in_scope.contains(vid) {
+                if !rv.consumed {
+                    self.push_unconsumed(rv);
+                }
+            } else if !outer.results.contains_key(vid) && !rv.consumed {
+                outer.results.insert(*vid, rv.clone());
+            }
+        }
+    }
+
+    fn report_child_locals(&mut self, child: &Scope) {
+        for (vid, rv) in &child.results {
+            if child.declared_in_scope.contains(vid) && !rv.consumed {
+                self.push_unconsumed(rv);
+            }
+        }
     }
 
     fn resolve_scrutinee(
@@ -696,62 +1909,155 @@ impl ErrorChecker<'_> {
         expr: &Expression,
         scope: &mut Scope,
         piped: Option<ResultInfo>,
-        enforce_propagation: bool,
+        policy: ReturnPolicy,
     ) -> Option<Scrutinee> {
-        match &expr.expr {
+        let unwrapped = self.unwrap_single_expr(expr).clone();
+        match &unwrapped.expr {
             Expr::Var(vid) => {
                 if *vid == IN_VARIABLE_ID {
-                    return piped.map(Scrutinee::Result);
+                    if let Some(info) = piped {
+                        scope.mark_source_vars_consumed(&info);
+                        return Some(Scrutinee::Result {
+                            info,
+                            narrowed_err: false,
+                        });
+                    }
+                    return None;
                 }
-                if let Some(info) = scope.mark_consumed(*vid) {
-                    return Some(Scrutinee::Result(info));
+                self.reject_unhandled_piped(piped, self.prog.line_of(unwrapped.span), scope);
+                if let Some(r) = scope.results.get(vid).cloned() {
+                    if r.narrowed_ok {
+                        return None;
+                    }
+                    scope.mark_consumed(*vid);
+                    return Some(Scrutinee::Result {
+                        info: r.info,
+                        narrowed_err: r.narrowed_err,
+                    });
                 }
                 if let Some(ep) = scope.err_payloads.get(vid).cloned() {
                     return Some(Scrutinee::ErrRecord(ep));
+                }
+                if let Some(et) = scope.err_tags.get(vid).cloned() {
+                    return Some(Scrutinee::ErrTag(et));
                 }
                 None
             }
             Expr::FullCellPath(fcp) => {
                 if fcp.tail.is_empty() {
-                    return self.resolve_scrutinee(&fcp.head, scope, piped, enforce_propagation);
+                    return self.resolve_scrutinee(&fcp.head, scope, piped, policy);
                 }
-                let tail_names: Vec<&str> = fcp
-                    .tail
-                    .iter()
-                    .filter_map(|m| match m {
-                        nu_protocol::ast::PathMember::String { val, .. } => Some(val.as_str()),
-                        _ => None,
-                    })
-                    .collect();
+                let tail_names = cell_path_string_names(&fcp.tail);
                 if let Expr::Var(vid) = &fcp.head.expr {
-                    if let Some(ep) = scope.err_payloads.get(vid).cloned()
-                        && tail_names == ["_tag"]
-                    {
-                        return Some(Scrutinee::ErrTag(ep));
+                    if *vid != IN_VARIABLE_ID {
+                        self.reject_unhandled_piped(
+                            piped,
+                            self.prog.line_of(unwrapped.span),
+                            scope,
+                        );
+                        if let Some(ep) = scope.err_payloads.get(vid).cloned()
+                            && tail_names == ["_tag"]
+                        {
+                            return Some(Scrutinee::ErrTag(ep));
+                        }
+                        if let Some(r) = scope.results.get(vid).cloned()
+                            && !r.narrowed_ok
+                        {
+                            if tail_names == ["_tag"] {
+                                scope.mark_consumed(*vid);
+                                return Some(Scrutinee::ResultTag {
+                                    info: r.info,
+                                    narrowed_err: r.narrowed_err,
+                                });
+                            }
+                            if tail_names == ["error"] {
+                                scope.mark_consumed(*vid);
+                                return Some(Scrutinee::ErrRecord(ErrPayloadVar {
+                                    command: r.info.command,
+                                    tags: r.info.tags,
+                                }));
+                            }
+                            if tail_names == ["error", "_tag"] {
+                                scope.mark_consumed(*vid);
+                                return Some(Scrutinee::ErrTag(ErrPayloadVar {
+                                    command: r.info.command,
+                                    tags: r.info.tags,
+                                }));
+                            }
+                        }
+                        // Unrecognized cell path (e.g. `match $r.value`) does NOT consume `$r`.
+                        return None;
                     }
-                    if let Some(rv) = scope.results.get(vid).map(|r| r.info.clone()) {
+                    // `match $in._tag` / `match $in.error` / `match $in.error._tag`
+                    if let Some(info) = piped {
+                        if tail_names == ["_tag"] {
+                            scope.mark_source_vars_consumed(&info);
+                            return Some(Scrutinee::ResultTag {
+                                info,
+                                narrowed_err: false,
+                            });
+                        }
                         if tail_names == ["error"] {
-                            scope.mark_consumed(*vid);
+                            scope.mark_source_vars_consumed(&info);
                             return Some(Scrutinee::ErrRecord(ErrPayloadVar {
-                                command: rv.command,
-                                tags: rv.tags,
+                                command: info.command,
+                                tags: info.tags,
                             }));
                         }
                         if tail_names == ["error", "_tag"] {
-                            scope.mark_consumed(*vid);
+                            scope.mark_source_vars_consumed(&info);
                             return Some(Scrutinee::ErrTag(ErrPayloadVar {
-                                command: rv.command,
-                                tags: rv.tags,
+                                command: info.command,
+                                tags: info.tags,
                             }));
                         }
+                        self.reject_unhandled_piped(
+                            Some(info),
+                            self.prog.line_of(unwrapped.span),
+                            scope,
+                        );
+                        return None;
                     }
+                    return None;
                 }
-                self.check_expr(expr, scope, None, enforce_propagation);
+
+                // Inline expression head: e.g. `match (tool check)._tag { ... }` or `match (tool check).error { ... }`.
+                self.reject_unhandled_piped(piped, self.prog.line_of(unwrapped.span), scope);
+                if let Some(info) = self.check_expr(&fcp.head, scope, None, policy) {
+                    if tail_names == ["_tag"] {
+                        scope.mark_source_vars_consumed(&info);
+                        return Some(Scrutinee::ResultTag {
+                            info,
+                            narrowed_err: false,
+                        });
+                    }
+                    if tail_names == ["error"] {
+                        scope.mark_source_vars_consumed(&info);
+                        return Some(Scrutinee::ErrRecord(ErrPayloadVar {
+                            command: info.command,
+                            tags: info.tags,
+                        }));
+                    }
+                    if tail_names == ["error", "_tag"] {
+                        scope.mark_source_vars_consumed(&info);
+                        return Some(Scrutinee::ErrTag(ErrPayloadVar {
+                            command: info.command,
+                            tags: info.tags,
+                        }));
+                    }
+                    self.report_inline_unhandled(&info);
+                }
                 None
             }
             _ => self
-                .check_expr(expr, scope, piped, enforce_propagation)
-                .map(Scrutinee::Result),
+                .check_expr(&unwrapped, scope, piped, policy)
+                .map(|info| {
+                    scope.mark_source_vars_consumed(&info);
+                    Scrutinee::Result {
+                        info,
+                        narrowed_err: false,
+                    }
+                }),
         }
     }
 
@@ -761,33 +2067,31 @@ impl ErrorChecker<'_> {
         arms: &[(MatchPattern, Expression)],
         match_line: usize,
         scope: &mut Scope,
-        enforce_propagation: bool,
+        policy: ReturnPolicy,
     ) -> Option<ResultInfo> {
         let mut has_wildcard = false;
         let mut covers_ok = false;
         let mut covers_all_err = false;
         let mut covered_tags: BTreeSet<String> = BTreeSet::new();
         let mut unknown_tags: Vec<(String, usize)> = Vec::new();
-        let mut returned_result: Option<ResultInfo> = None;
+        let mut branch_outcomes: Vec<(Scope, Option<ResultInfo>)> = Vec::new();
 
         let (cmd_name, declared_tags) = match scrutinee {
-            Scrutinee::Result(info) => (&info.command, &info.tags),
+            Scrutinee::Result { info, .. } | Scrutinee::ResultTag { info, .. } => {
+                (&info.command, &info.tags)
+            }
             Scrutinee::ErrRecord(ep) | Scrutinee::ErrTag(ep) => (&ep.command, &ep.tags),
         };
 
         for (pat, body) in arms {
             let arm_line = self.prog.line_of(pat.span);
-            let mut arm_scope = scope.clone();
-
-            if let Some(g) = &pat.guard {
-                self.check_expr(g, &mut arm_scope, None, enforce_propagation);
-            }
+            let mut arm_scope = scope.child();
 
             // Guarded arms are NOT unconditional and never prove exhaustiveness.
             let unconditional = pat.guard.is_none();
 
             match scrutinee {
-                Scrutinee::Result(info) => {
+                Scrutinee::Result { info, .. } => {
                     let mut analysis = ResultPatAnalysis::default();
                     analyze_result_pattern(&pat.pattern, &mut analysis);
 
@@ -809,20 +2113,42 @@ impl ErrorChecker<'_> {
                             }
                         }
                     }
-                    // Bind inner `$e` error payload variable for nested `match $e { ... }`.
+                    for tag in &analysis.mentioned_err_tags {
+                        if !declared_tags.contains(tag) {
+                            unknown_tags.push((tag.clone(), arm_line));
+                        }
+                    }
+                    // Bind inner `$e` error payload variable for guards and nested `match $e { ... }`.
                     if let Some(err_var) = analysis.err_binding {
                         let bound_tags = if analysis.err_tags.is_empty() {
                             info.tags.clone()
                         } else {
                             analysis.err_tags.clone()
                         };
-                        arm_scope.err_payloads.insert(
+                        arm_scope.bind_err_payload(
                             err_var,
                             ErrPayloadVar {
                                 command: info.command.clone(),
                                 tags: bound_tags,
                             },
+                            true,
                         );
+                    }
+                }
+                Scrutinee::ResultTag { .. } => {
+                    let mut analysis = TagStringPatAnalysis::default();
+                    analyze_tag_string_pattern(&pat.pattern, &mut analysis);
+                    if unconditional {
+                        if analysis.wildcard {
+                            has_wildcard = true;
+                        }
+                        for tag in &analysis.tags {
+                            match tag.as_str() {
+                                "Ok" => covers_ok = true,
+                                "Err" => covers_all_err = true,
+                                _ => unknown_tags.push((tag.clone(), arm_line)),
+                            }
+                        }
                     }
                 }
                 Scrutinee::ErrRecord(_) => {
@@ -838,6 +2164,11 @@ impl ErrorChecker<'_> {
                             } else {
                                 unknown_tags.push((tag.clone(), arm_line));
                             }
+                        }
+                    }
+                    for tag in &analysis.mentioned_tags {
+                        if !declared_tags.contains(tag) {
+                            unknown_tags.push((tag.clone(), arm_line));
                         }
                     }
                 }
@@ -859,23 +2190,21 @@ impl ErrorChecker<'_> {
                 }
             }
 
-            let arm_ret = self.check_expr(body, &mut arm_scope, None, enforce_propagation);
-            returned_result = merge_result_info(returned_result, arm_ret);
-
-            for (vid, rv) in &arm_scope.results {
-                if rv.consumed
-                    && let Some(outer) = scope.results.get_mut(vid)
-                {
-                    outer.consumed = true;
-                }
-                if !scope.results.contains_key(vid) && !rv.consumed {
-                    self.push_unconsumed(rv);
-                }
+            if let Some(g) = &pat.guard
+                && let Some(rv) = self.check_expr(g, &mut arm_scope, None, policy)
+            {
+                self.report_inline_unhandled(&rv);
             }
+
+            let arm_ret = self.check_expr(body, &mut arm_scope, None, policy);
+            branch_outcomes.push((arm_scope, arm_ret));
         }
 
         for (tag, line) in unknown_tags {
-            let known = format_tags(declared_tags);
+            let known = match scrutinee {
+                Scrutinee::ResultTag { .. } => "Ok, Err".to_string(),
+                _ => format_tags(declared_tags),
+            };
             self.diagnostics.push(PlanDiagnostic {
                 level: "warn".into(),
                 code: "unknown_error_variant".into(),
@@ -886,11 +2215,12 @@ impl ErrorChecker<'_> {
             });
         }
 
+        let mut is_exhaustive = has_wildcard;
         if !has_wildcard {
             match scrutinee {
-                Scrutinee::Result(_) => {
+                Scrutinee::Result { narrowed_err, .. } => {
                     let mut missing_parts = Vec::new();
-                    if !covers_ok {
+                    if !covers_ok && !*narrowed_err {
                         missing_parts.push("Ok".to_string());
                     }
                     if !covers_all_err {
@@ -904,12 +2234,37 @@ impl ErrorChecker<'_> {
                                 .push(format!("error variants [{}]", missing_err.join(", ")));
                         }
                     }
-                    if !missing_parts.is_empty() {
+                    if missing_parts.is_empty() {
+                        is_exhaustive = true;
+                    } else {
                         self.diagnostics.push(PlanDiagnostic {
                             level: "error".into(),
                             code: "non_exhaustive_result_match".into(),
                             message: format!(
                                 "non-exhaustive match on Result from `{cmd_name}`: missing {} (Nushell silently returns nothing with exit code 0 when no arm matches)",
+                                missing_parts.join(" and ")
+                            ),
+                            line: match_line,
+                        });
+                    }
+                }
+                Scrutinee::ResultTag { narrowed_err, .. } => {
+                    let mut missing_parts = Vec::new();
+                    if !covers_ok && !*narrowed_err {
+                        missing_parts.push("Ok".to_string());
+                    }
+                    if !covers_all_err {
+                        let tags = format_tags(declared_tags);
+                        missing_parts.push(format!("Err (error variants [{tags}])"));
+                    }
+                    if missing_parts.is_empty() {
+                        is_exhaustive = true;
+                    } else {
+                        self.diagnostics.push(PlanDiagnostic {
+                            level: "error".into(),
+                            code: "non_exhaustive_result_match".into(),
+                            message: format!(
+                                "non-exhaustive match on Result `_tag` from `{cmd_name}`: missing {} (Nushell silently returns nothing with exit code 0 when no arm matches)",
                                 missing_parts.join(" and ")
                             ),
                             line: match_line,
@@ -922,7 +2277,9 @@ impl ErrorChecker<'_> {
                         .filter(|t| !covered_tags.contains(*t))
                         .map(String::as_str)
                         .collect();
-                    if !missing_err.is_empty() {
+                    if missing_err.is_empty() {
+                        is_exhaustive = true;
+                    } else {
                         self.diagnostics.push(PlanDiagnostic {
                             level: "error".into(),
                             code: "non_exhaustive_result_match".into(),
@@ -937,7 +2294,7 @@ impl ErrorChecker<'_> {
             }
         }
 
-        returned_result
+        self.merge_branches(scope, branch_outcomes, is_exhaustive)
     }
 
     fn resolve_call_result(&self, expr: &Expression, call: &Call) -> Option<ResultInfo> {
@@ -951,6 +2308,7 @@ impl ErrorChecker<'_> {
                 command: info.command.clone(),
                 tags: info.tags.clone(),
                 line,
+                source_vars: BTreeSet::new(),
             });
         }
 
@@ -967,7 +2325,14 @@ impl ErrorChecker<'_> {
                 command: name,
                 tags,
                 line,
+                source_vars: BTreeSet::new(),
             });
+        }
+
+        // A non-prelude local `def` shadowing a catalog binary name MUST NOT fall through to the
+        // shadowed binary's error contract.
+        if self.prog.local_decls.contains(&call.decl_id) && !self.is_prelude_decl(call.decl_id) {
+            return None;
         }
 
         // 3. Fallback to `EffectCatalog` `.usage.kdl` / shadow error declarations for wrapper calls.
@@ -987,6 +2352,7 @@ impl ErrorChecker<'_> {
                             command: name,
                             tags: cat_tags.into_iter().collect(),
                             line,
+                            source_vars: BTreeSet::new(),
                         });
                     }
                     return None;
@@ -999,6 +2365,7 @@ impl ErrorChecker<'_> {
                             command: cmd_label,
                             tags: script_tags,
                             line,
+                            source_vars: BTreeSet::new(),
                         });
                     }
                 }
@@ -1048,6 +2415,7 @@ impl ErrorChecker<'_> {
                 command,
                 tags: cat_tags.into_iter().collect(),
                 line,
+                source_vars: BTreeSet::new(),
             });
         }
         let (command, tags) = self.resolve_sibling_script_errors(&bin, &arg_strings)?;
@@ -1055,6 +2423,7 @@ impl ErrorChecker<'_> {
             command,
             tags,
             line,
+            source_vars: BTreeSet::new(),
         })
     }
 
@@ -1146,7 +2515,7 @@ impl ErrorChecker<'_> {
             }
             if let Some(sidecar_path) = sidecar
                 && let Ok(kdl) = std::fs::read_to_string(&sidecar_path)
-                && let Ok(parsed) = nusage_spec::errors::parse_catalog_kdl(&kdl, &sidecar_path)
+                && let Ok(parsed) = parse_catalog_kdl(&kdl, &sidecar_path)
             {
                 for specs in parsed.values() {
                     for spec in specs {
@@ -1166,7 +2535,61 @@ impl ErrorChecker<'_> {
         Some((label_parts.join(" "), tags))
     }
 
-    /// Detect `{ _tag: "Err", error: $e }` or `{ _tag: "Err", error: { _tag: "Tag", ... } }` returned from a match arm or script tail so propagation is checked against `#USAGE nusage-error`.
+    fn extract_err_payload(&self, expr: &Expression, scope: &Scope) -> Option<ErrPayloadVar> {
+        let unwrapped = self.unwrap_single_expr(expr);
+        match &unwrapped.expr {
+            Expr::Var(vid) => scope.err_payloads.get(vid).cloned(),
+            Expr::FullCellPath(fcp) => {
+                if fcp.tail.is_empty() {
+                    return self.extract_err_payload(&fcp.head, scope);
+                }
+                let tail_names = cell_path_string_names(&fcp.tail);
+                if tail_names == ["error"]
+                    && let Expr::Var(vid) = &fcp.head.expr
+                    && let Some(r) = scope.results.get(vid)
+                {
+                    return Some(ErrPayloadVar {
+                        command: r.info.command.clone(),
+                        tags: r.info.tags.clone(),
+                    });
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn extract_err_tag(&self, expr: &Expression, scope: &Scope) -> Option<ErrPayloadVar> {
+        let unwrapped = self.unwrap_single_expr(expr);
+        match &unwrapped.expr {
+            Expr::Var(vid) => scope.err_tags.get(vid).cloned(),
+            Expr::FullCellPath(fcp) => {
+                if fcp.tail.is_empty() {
+                    return self.extract_err_tag(&fcp.head, scope);
+                }
+                let tail_names = cell_path_string_names(&fcp.tail);
+                if let Expr::Var(vid) = &fcp.head.expr {
+                    if tail_names == ["_tag"]
+                        && let Some(ep) = scope.err_payloads.get(vid)
+                    {
+                        return Some(ep.clone());
+                    }
+                    if tail_names == ["error", "_tag"]
+                        && let Some(r) = scope.results.get(vid)
+                    {
+                        return Some(ErrPayloadVar {
+                            command: r.info.command.clone(),
+                            tags: r.info.tags.clone(),
+                        });
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Detect `{ _tag: "Err", error: $e }`, `{ _tag: "Err", error: $r.error }`, or `{ _tag: "Err", error: { _tag: "Tag", ... } }` so propagation is checked against `#NUSAGE nusage-error`.
     fn infer_err_record_literal(&self, items: &[RecordItem], scope: &Scope) -> Option<ResultInfo> {
         let mut is_err_tag = false;
         let mut err_val: Option<&Expression> = None;
@@ -1190,63 +2613,176 @@ impl ErrorChecker<'_> {
         }
         let ev = err_val?;
         let line = self.prog.line_of(ev.span);
-        match &ev.expr {
-            Expr::Var(vid) => {
-                let ep = scope.err_payloads.get(vid)?;
-                Some(ResultInfo {
-                    command: ep.command.clone(),
-                    tags: ep.tags.clone(),
-                    line,
-                })
+        if let Some(ep) = self.extract_err_payload(ev, scope) {
+            return Some(ResultInfo {
+                command: ep.command,
+                tags: ep.tags,
+                line,
+                source_vars: BTreeSet::new(),
+            });
+        }
+        if let Expr::Record(inner) = &self.unwrap_single_expr(ev).expr {
+            for item in inner {
+                if let RecordItem::Pair(k, v) = item
+                    && static_literal_string(k).as_deref() == Some("_tag")
+                    && let Some(tag) = static_literal_string(v)
+                {
+                    return Some(ResultInfo {
+                        command: "Err literal".into(),
+                        tags: BTreeSet::from([tag]),
+                        line,
+                        source_vars: BTreeSet::new(),
+                    });
+                }
             }
-            Expr::Record(inner) => {
-                for item in inner {
-                    if let RecordItem::Pair(k, v) = item
-                        && static_literal_string(k).as_deref() == Some("_tag")
-                        && let Some(tag) = static_literal_string(v)
-                    {
-                        return Some(ResultInfo {
-                            command: "Err literal".into(),
-                            tags: BTreeSet::from([tag]),
-                            line,
+        }
+        None
+    }
+
+    fn classify_tag_check(&self, expr: &Expression, scope: &Scope) -> Option<TagCheck> {
+        let unwrapped = self.unwrap_single_expr(expr);
+        match &unwrapped.expr {
+            Expr::UnaryNot(inner) => match self.classify_tag_check(inner, scope)? {
+                TagCheck::IsErr(v) => Some(TagCheck::IsOk(v)),
+                TagCheck::IsOk(v) => Some(TagCheck::IsErr(v)),
+                TagCheck::Other(v) => Some(TagCheck::Other(v)),
+            },
+            Expr::BinaryOp(lhs, op, rhs) => {
+                let cmp = match &op.expr {
+                    Expr::Operator(Operator::Comparison(c)) => Some(*c),
+                    _ => None,
+                };
+                if let Some(c @ (Comparison::Equal | Comparison::NotEqual)) = cmp {
+                    let pair = self
+                        .result_tag_var(lhs, scope)
+                        .and_then(|vid| static_literal_string(rhs).map(|s| (vid, s)))
+                        .or_else(|| {
+                            self.result_tag_var(rhs, scope)
+                                .and_then(|vid| static_literal_string(lhs).map(|s| (vid, s)))
+                        });
+                    if let Some((vid, tag)) = pair {
+                        return Some(match (c, tag.as_str()) {
+                            (Comparison::Equal, "Err") | (Comparison::NotEqual, "Ok") => {
+                                TagCheck::IsErr(vid)
+                            }
+                            (Comparison::Equal, "Ok") | (Comparison::NotEqual, "Err") => {
+                                TagCheck::IsOk(vid)
+                            }
+                            _ => TagCheck::Other(vid),
                         });
                     }
                 }
-                None
+                self.classify_tag_check(lhs, scope)
+                    .or_else(|| self.classify_tag_check(rhs, scope))
+                    .map(|c| match c {
+                        TagCheck::IsErr(v) | TagCheck::IsOk(v) | TagCheck::Other(v) => {
+                            // Compound boolean expression (e.g. `and`/`or`): not a pure guard.
+                            TagCheck::Other(v)
+                        }
+                    })
             }
+            _ => self.result_tag_var(unwrapped, scope).map(TagCheck::Other),
+        }
+    }
+
+    fn result_tag_var(&self, expr: &Expression, scope: &Scope) -> Option<VarId> {
+        let unwrapped = self.unwrap_single_expr(expr);
+        if let Expr::FullCellPath(fcp) = &unwrapped.expr
+            && let Expr::Var(vid) = &fcp.head.expr
+            && scope.results.contains_key(vid)
+            && cell_path_string_names(&fcp.tail) == ["_tag"]
+        {
+            return Some(*vid);
+        }
+        None
+    }
+
+    fn if_chain_has_final_else(&self, else_e: Option<&Expression>) -> bool {
+        let Some(mut cur) = else_e else {
+            return false;
+        };
+        loop {
+            cur = match &cur.expr {
+                Expr::Keyword(kw) => &kw.expr,
+                Expr::AttributeBlock(ab) => &ab.item,
+                _ => cur,
+            };
+            if let Expr::Call(call) = &cur.expr
+                && self.prog.working_set.get_decl(call.decl_id).name() == "if"
+            {
+                match call.positional_iter().nth(2) {
+                    Some(next_else) => cur = next_else,
+                    None => return false,
+                }
+            } else {
+                return true;
+            }
+        }
+    }
+
+    fn expr_diverges(&self, expr: &Expression) -> bool {
+        match &expr.expr {
+            Expr::AttributeBlock(ab) => self.expr_diverges(&ab.item),
+            Expr::Keyword(kw) => self.expr_diverges(&kw.expr),
+            Expr::Collect(_, inner) => self.expr_diverges(inner),
+            Expr::Block(bid) | Expr::Subexpression(bid) => {
+                let blk = self.prog.working_set.get_block(*bid);
+                blk.pipelines
+                    .iter()
+                    .any(|p| p.elements.iter().any(|e| self.expr_diverges(&e.expr)))
+            }
+            Expr::Call(call) => {
+                let name = self.prog.working_set.get_decl(call.decl_id).name();
+                match name {
+                    "return" | "error make" | "exit" => true,
+                    "if" => {
+                        let then_e = call.positional_iter().nth(1);
+                        let else_e = call.positional_iter().nth(2);
+                        then_e.is_some_and(|e| self.expr_diverges(e))
+                            && else_e.is_some_and(|e| self.expr_diverges(e))
+                    }
+                    "match" => {
+                        if let Some(arms) = call.positional_iter().nth(1)
+                            && let Expr::MatchBlock(arm_list) = &arms.expr
+                        {
+                            !arm_list.is_empty()
+                                && arm_list.iter().any(|(pat, _)| is_irrefutable_pattern(pat))
+                                && arm_list.iter().all(|(_, body)| self.expr_diverges(body))
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn extract_closure_block_id(&self, expr: &Expression) -> Option<nu_protocol::BlockId> {
+        let unwrapped = self.unwrap_single_expr(expr);
+        match &unwrapped.expr {
+            Expr::Closure(bid) => Some(*bid),
             _ => None,
         }
     }
 
-    fn find_tag_checked_var(&self, expr: &Expression, scope: &Scope) -> Option<VarId> {
-        match &expr.expr {
-            Expr::BinaryOp(lhs, _, rhs) => self
-                .find_tag_checked_var(lhs, scope)
-                .or_else(|| self.find_tag_checked_var(rhs, scope)),
-            Expr::FullCellPath(fcp) => {
-                if let Expr::Var(vid) = &fcp.head.expr
-                    && scope.results.contains_key(vid)
-                    && fcp.tail.first().is_some_and(|m| {
-                        matches!(m, nu_protocol::ast::PathMember::String { val, .. } if val == "_tag")
-                    })
-                {
-                    return Some(*vid);
-                }
-                None
-            }
-            Expr::UnaryNot(inner) => self.find_tag_checked_var(inner, scope),
-            Expr::Subexpression(bid) | Expr::Block(bid) => {
-                let blk = self.prog.working_set.get_block(*bid);
-                for p in &blk.pipelines {
-                    for e in &p.elements {
-                        if let Some(v) = self.find_tag_checked_var(&e.expr, scope) {
-                            return Some(v);
-                        }
+    fn unwrap_single_expr<'b>(&'b self, mut expr: &'b Expression) -> &'b Expression {
+        loop {
+            match &expr.expr {
+                Expr::AttributeBlock(ab) => expr = &ab.item,
+                Expr::Keyword(kw) => expr = &kw.expr,
+                Expr::FullCellPath(fcp) if fcp.tail.is_empty() => expr = &fcp.head,
+                Expr::Subexpression(bid) | Expr::Block(bid) => {
+                    let blk = self.prog.working_set.get_block(*bid);
+                    if blk.pipelines.len() == 1 && blk.pipelines[0].elements.len() == 1 {
+                        expr = &blk.pipelines[0].elements[0].expr;
+                    } else {
+                        return expr;
                     }
                 }
-                None
+                _ => return expr,
             }
-            _ => None,
         }
     }
 
@@ -1254,7 +2790,7 @@ impl ErrorChecker<'_> {
         let missing: Vec<&str> = rv
             .tags
             .iter()
-            .filter(|t| !self.script_errors.contains(*t))
+            .filter(|t| !self.active_errors.contains(*t))
             .map(String::as_str)
             .collect();
         if !missing.is_empty() {
@@ -1293,12 +2829,78 @@ impl ErrorChecker<'_> {
     }
 }
 
+fn merge_outer_mut_results_pure(outer: &mut Scope, child: &Scope) {
+    for (vid, rv) in &child.results {
+        if !child.declared_in_scope.contains(vid) {
+            if let Some(existing) = outer.results.get_mut(vid) {
+                existing.info.tags.extend(rv.info.tags.iter().cloned());
+            } else {
+                outer.results.insert(*vid, rv.clone());
+            }
+        }
+    }
+    for (vid, ep) in &child.err_payloads {
+        if !child.declared_in_scope.contains(vid) {
+            outer.err_payloads.insert(*vid, ep.clone());
+        }
+    }
+    for (vid, et) in &child.err_tags {
+        if !child.declared_in_scope.contains(vid) {
+            outer.err_tags.insert(*vid, et.clone());
+        }
+    }
+}
+
+fn redirects_stdout_to_file(redir: &PipelineRedirection) -> bool {
+    match redir {
+        PipelineRedirection::Single { source, target } => {
+            matches!(
+                source,
+                RedirectionSource::Stdout | RedirectionSource::StdoutAndStderr
+            ) && matches!(target, RedirectionTarget::File { .. })
+        }
+        PipelineRedirection::Separate { out, .. } => matches!(out, RedirectionTarget::File { .. }),
+    }
+}
+
+fn cell_path_string_names(tail: &[PathMember]) -> Vec<&str> {
+    tail.iter()
+        .filter_map(|m| match m {
+            PathMember::String { val, .. } => Some(val.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn extract_assigned_var(expr: &Expression) -> Option<VarId> {
+    match &expr.expr {
+        Expr::Var(vid) | Expr::VarDecl(vid) => Some(*vid),
+        Expr::FullCellPath(fcp) if fcp.tail.is_empty() => extract_assigned_var(&fcp.head),
+        _ => None,
+    }
+}
+
+/// Whether `pat` unconditionally matches any value (no guard, no refutable value/structure constraints).
+fn is_irrefutable_pattern(pat: &MatchPattern) -> bool {
+    if pat.guard.is_some() {
+        return false;
+    }
+    match &pat.pattern {
+        Pattern::IgnoreValue | Pattern::Variable(_) | Pattern::IgnoreRest | Pattern::Rest(_) => {
+            true
+        }
+        Pattern::Or(subpats) => subpats.iter().any(is_irrefutable_pattern),
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 struct ResultPatAnalysis {
     wildcard: bool,
     ok: bool,
     all_err: bool,
     err_tags: BTreeSet<String>,
+    mentioned_err_tags: BTreeSet<String>,
     err_binding: Option<VarId>,
 }
 
@@ -1315,39 +2917,63 @@ fn analyze_result_pattern(pat: &Pattern, out: &mut ResultPatAnalysis) {
             }
         }
         Pattern::Record(fields) => {
-            let tag_pat = fields.iter().find(|(k, _)| k == "_tag").map(|(_, p)| p);
-            let err_pat = fields.iter().find(|(k, _)| k == "error").map(|(_, p)| p);
-            let Some(tag_pat) = tag_pat else {
-                return;
-            };
-            let mut tags = TagStringPatAnalysis::default();
-            analyze_tag_string_pattern(&tag_pat.pattern, &mut tags);
-            if tags.wildcard {
+            if fields.is_empty() {
                 out.wildcard = true;
                 return;
             }
-            if tags.tags.contains("Ok") {
+            let tag_pat = fields.iter().find(|(k, _)| k == "_tag").map(|(_, p)| p);
+            let value_pat = fields.iter().find(|(k, _)| k == "value").map(|(_, p)| p);
+            let err_pat = fields.iter().find(|(k, _)| k == "error").map(|(_, p)| p);
+            let has_unknown_fields = fields
+                .iter()
+                .any(|(k, _)| !matches!(k.as_str(), "_tag" | "value" | "error"));
+
+            let Some(tag_pat) = tag_pat else {
+                return;
+            };
+            if tag_pat.guard.is_some() {
+                return;
+            }
+            let mut tags = TagStringPatAnalysis::default();
+            analyze_tag_string_pattern(&tag_pat.pattern, &mut tags);
+            if tags.wildcard {
+                if value_pat.is_none() && err_pat.is_none() && !has_unknown_fields {
+                    out.wildcard = true;
+                }
+                return;
+            }
+            if tags.tags.contains("Ok")
+                && err_pat.is_none()
+                && !has_unknown_fields
+                && value_pat.is_none_or(is_irrefutable_pattern)
+            {
                 out.ok = true;
             }
-            if tags.tags.contains("Err") {
+            if tags.tags.contains("Err") && value_pat.is_none() && !has_unknown_fields {
                 match err_pat {
                     None => out.all_err = true,
-                    Some(ep) => match &ep.pattern {
-                        Pattern::IgnoreValue => out.all_err = true,
-                        Pattern::Variable(vid) => {
-                            out.all_err = true;
-                            out.err_binding = Some(*vid);
+                    Some(ep) => {
+                        if ep.guard.is_some() {
+                            return;
                         }
-                        Pattern::Record(_) | Pattern::Or(_) => {
-                            let mut inner = ErrRecordPatAnalysis::default();
-                            analyze_err_record_pattern(&ep.pattern, &mut inner);
-                            if inner.wildcard {
+                        match &ep.pattern {
+                            Pattern::IgnoreValue => out.all_err = true,
+                            Pattern::Variable(vid) => {
                                 out.all_err = true;
+                                out.err_binding = Some(*vid);
                             }
-                            out.err_tags.extend(inner.tags);
+                            Pattern::Record(_) | Pattern::Or(_) => {
+                                let mut inner = ErrRecordPatAnalysis::default();
+                                analyze_err_record_pattern(&ep.pattern, &mut inner);
+                                if inner.wildcard {
+                                    out.all_err = true;
+                                }
+                                out.err_tags.extend(inner.tags);
+                                out.mentioned_err_tags.extend(inner.mentioned_tags);
+                            }
+                            _ => {}
                         }
-                        _ => {}
-                    },
+                    }
                 }
             }
         }
@@ -1359,6 +2985,7 @@ fn analyze_result_pattern(pat: &Pattern, out: &mut ResultPatAnalysis) {
 struct ErrRecordPatAnalysis {
     wildcard: bool,
     tags: BTreeSet<String>,
+    mentioned_tags: BTreeSet<String>,
 }
 
 fn analyze_err_record_pattern(pat: &Pattern, out: &mut ErrRecordPatAnalysis) {
@@ -1373,17 +3000,43 @@ fn analyze_err_record_pattern(pat: &Pattern, out: &mut ErrRecordPatAnalysis) {
                 }
             }
         }
-        Pattern::Record(fields) => match fields.iter().find(|(k, _)| k == "_tag").map(|(_, p)| p) {
-            None => out.wildcard = true,
-            Some(tp) => {
-                let mut inner = TagStringPatAnalysis::default();
-                analyze_tag_string_pattern(&tp.pattern, &mut inner);
-                if inner.wildcard {
-                    out.wildcard = true;
-                }
-                out.tags.extend(inner.tags);
+        Pattern::Record(fields) => {
+            if fields.is_empty() {
+                out.wildcard = true;
+                return;
             }
-        },
+            let tag_pat = fields.iter().find(|(k, _)| k == "_tag").map(|(_, p)| p);
+            let data_pat = fields.iter().find(|(k, _)| k == "data").map(|(_, p)| p);
+            let has_unknown_fields = fields
+                .iter()
+                .any(|(k, _)| !matches!(k.as_str(), "_tag" | "data"));
+            let subfields_irrefutable =
+                !has_unknown_fields && data_pat.is_none_or(is_irrefutable_pattern);
+
+            match tag_pat {
+                None => {
+                    // Without `_tag`, only `{}` (handled above) or `{ data: <irrefutable> }`
+                    // matches all error records unconditionally.
+                    if subfields_irrefutable {
+                        out.wildcard = true;
+                    }
+                }
+                Some(tp) => {
+                    if tp.guard.is_some() {
+                        return;
+                    }
+                    let mut inner = TagStringPatAnalysis::default();
+                    analyze_tag_string_pattern(&tp.pattern, &mut inner);
+                    out.mentioned_tags.extend(inner.tags.iter().cloned());
+                    if subfields_irrefutable {
+                        if inner.wildcard {
+                            out.wildcard = true;
+                        }
+                        out.tags.extend(inner.tags);
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -1446,6 +3099,7 @@ fn merge_result_info(a: Option<ResultInfo>, b: Option<ResultInfo>) -> Option<Res
         (None, x) | (x, None) => x,
         (Some(mut x), Some(y)) => {
             x.tags.extend(y.tags);
+            x.source_vars.extend(y.source_vars);
             Some(x)
         }
     }
@@ -1601,5 +3255,322 @@ match (tool check) {
         assert!(caret_diags.is_empty(), "{caret_diags:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fixes_error_checker_false_negatives() {
+        let cat = catalog_with_tool();
+
+        // 1. Top-level `$in` (`Expr::Collect` root wrapper) must still check Result errors.
+        let in_script = r#"#!/usr/bin/env nus
+let _x = $in
+let r = (tool check)
+match $r {
+    { _tag: "Ok", value: $v } => $v
+}
+"#;
+        let diags = check_script_errors(in_script, None, &[], &cat);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code == "non_exhaustive_result_match"),
+            "root Expr::Collect must not hide non-exhaustive match: {diags:?}"
+        );
+
+        // 2. Bare `$r` reads (`print`, list, record, `ignore`) must NOT mark `$r` handled.
+        for bad_read in [
+            "let r = (tool check)\nprint $r\n\"done\"\n",
+            "let r = (tool check)\nlet xs = [$r]\n\"done\"\n",
+            "let r = (tool check)\nlet rec = {a: $r}\n\"done\"\n",
+            "let r = (tool check)\nignore $r\n\"done\"\n",
+        ] {
+            let diags = check_script_errors(bad_read, None, &[], &cat);
+            assert!(
+                diags.iter().any(|d| d.code == "unhandled_expected_error"),
+                "expected unhandled_expected_error for `{bad_read}`, got {diags:?}"
+            );
+        }
+
+        // 3. Inline `(tool check).value` must be caught.
+        let inline_field = "let v = (tool check).value\n$v\n";
+        let diags = check_script_errors(inline_field, None, &[], &cat);
+        assert!(
+            diags.iter().any(|d| d.code == "unhandled_expected_error"),
+            "{diags:?}"
+        );
+
+        // 4. `else if` chain without a final `else` must be rejected.
+        let else_if_no_else = r#"
+let r = (tool check)
+if $r._tag == "Ok" {
+    $r.value
+} else if $r._tag == "Err" {
+    "err"
+}
+"#;
+        let diags = check_script_errors(else_if_no_else, None, &[], &cat);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code == "non_exhaustive_result_match"),
+            "{diags:?}"
+        );
+
+        // 5. Non-`main` subcommand handlers enforce per-subcommand `#NUSAGE nusage-error`.
+        let subcmd_script = r#"#!/usr/bin/env nus
+#USAGE subcommand_required #true
+#USAGE cmd "deploy"
+#USAGE cmd "verify"
+#NUSAGE cmd "verify" {
+#NUSAGE   nusage-error "ValidationFailed"
+#NUSAGE   nusage-error "NotFound"
+#NUSAGE }
+
+export def deploy [usage] {
+    tool check
+}
+
+export def verify [usage] {
+    tool check
+}
+"#;
+        let diags = check_script_errors(subcmd_script, None, &[], &cat);
+        assert_eq!(diags.len(), 1, "only `deploy` should fail: {diags:?}");
+        assert_eq!(diags[0].code, "undeclared_propagated_error");
+
+        let nu_main_sub = "def \"main sub\" [] {\n    tool check\n}\n";
+        let diags = check_script_errors(nu_main_sub, None, &[], &cat);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code == "undeclared_propagated_error"),
+            "{diags:?}"
+        );
+
+        // 6. Pass-1 helper inference across `if`, `match`, `try`, and early `return`.
+        for helper_src in [
+            "def h [c] { if $c { tool check } else { { _tag: \"Ok\", value: 1 } } }\nh true\n\"done\"\n",
+            "def h [x] { match $x { 1 => (tool check), _ => { _tag: \"Ok\", value: 1 } } }\nh 1\n\"done\"\n",
+            "def h [] { try { tool check } catch { { _tag: \"Ok\", value: 1 } } }\nh\n\"done\"\n",
+            "def h [c] { if $c { return (tool check) }; { _tag: \"Ok\", value: 1 } }\nh true\n\"done\"\n",
+        ] {
+            let diags = check_script_errors(helper_src, None, &[], &cat);
+            assert!(
+                diags.iter().any(|d| d.code == "unhandled_expected_error"),
+                "helper return not inferred for `{helper_src}`: {diags:?}"
+            );
+        }
+
+        // 7. Refutable sub-patterns in `match` must NOT count as exhaustive.
+        let refutable_ok = r#"
+match (tool check) {
+    { _tag: "Ok", value: 42 } => 42
+    { _tag: "Err", error: $_ } => 0
+}
+"#;
+        let diags = check_script_errors(refutable_ok, None, &[], &cat);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code == "non_exhaustive_result_match"),
+            "{diags:?}"
+        );
+
+        let refutable_err_data = r#"
+match (tool check) {
+    { _tag: "Ok", value: $v } => $v
+    { _tag: "Err", error: { _tag: "ValidationFailed", data: "only-one" } } => 1
+    { _tag: "Err", error: { _tag: "NotFound", data: $_ } } => 2
+}
+"#;
+        let diags = check_script_errors(refutable_err_data, None, &[], &cat);
+        assert!(
+            diags.iter().any(|d| d.code == "non_exhaustive_result_match"
+                && d.message.contains("ValidationFailed")),
+            "{diags:?}"
+        );
+
+        // 8. Branch-sensitive consumption and loop non-propagation.
+        let one_branch_only = r#"
+let r = (tool check)
+if true {
+    match $r { { _tag: "Ok", value: $v } => $v, _ => null }
+} else {
+    "forgot"
+}
+"#;
+        let diags = check_script_errors(one_branch_only, None, &[], &cat);
+        assert!(
+            diags.iter().any(|d| d.code == "unhandled_expected_error"),
+            "{diags:?}"
+        );
+
+        let loop_only = r#"
+let r = (tool check)
+for _ in [1] {
+    match $r { { _tag: "Ok", value: $v } => $v, _ => null }
+}
+"#;
+        let diags = check_script_errors(loop_only, None, &[], &cat);
+        assert!(
+            diags.iter().any(|d| d.code == "unhandled_expected_error"),
+            "{diags:?}"
+        );
+
+        // 9. Closure tails returning unhandled Results.
+        let closure_tail = "[1 2] | each { |x| tool check }\n";
+        let diags = check_script_errors(closure_tail, None, &[], &cat);
+        assert!(
+            diags.iter().any(|d| d.code == "unhandled_expected_error"),
+            "{diags:?}"
+        );
+
+        let closure_return = "[1 2] | each { |x| return (tool check) }\n";
+        let diags = check_script_errors(closure_return, None, &[], &cat);
+        assert!(
+            diags.iter().any(|d| d.code == "unhandled_expected_error"),
+            "{diags:?}"
+        );
+
+        // 10. `let e = $r.error` tracking and `mut r` reassignments.
+        let let_e_err = r#"
+let r = (tool check)
+if $r._tag == "Err" {
+    let e = $r.error
+    match $e {
+        { _tag: "ValidationFailed" } => "bad"
+    }
+} else {
+    $r.value
+}
+"#;
+        let diags = check_script_errors(let_e_err, None, &[], &cat);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code == "non_exhaustive_result_match" && d.message.contains("NotFound")),
+            "{diags:?}"
+        );
+
+        let mut_overwrite = "mut r = (tool check)\n$r = \"ok\"\n$r\n";
+        let diags = check_script_errors(mut_overwrite, None, &[], &cat);
+        assert!(
+            diags.iter().any(|d| d.code == "unhandled_expected_error"),
+            "{diags:?}"
+        );
+
+        let mut_assign_unhandled = "mut r = null\n$r = (tool check)\n\"done\"\n";
+        let diags = check_script_errors(mut_assign_unhandled, None, &[], &cat);
+        assert!(
+            diags.iter().any(|d| d.code == "unhandled_expected_error"),
+            "{diags:?}"
+        );
+
+        // 11. Redirecting a Result to a file discards its errors.
+        let redir_discard = "tool check o> out.txt\n\"done\"\n";
+        let diags = check_script_errors(redir_discard, None, &[], &cat);
+        assert!(
+            diags.iter().any(|d| d.code == "unhandled_expected_error"),
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn fixes_error_checker_false_positives() {
+        let cat = catalog_with_tool();
+
+        // 1. Piping into a local helper `def` or pass-through combinator (`tee`, `do`).
+        let helper_pipe = r#"
+def handle-result [] {
+    match $in {
+        { _tag: "Ok", value: $v } => $v
+        _ => null
+    }
+}
+tool check | handle-result
+"#;
+        let diags = check_script_errors(helper_pipe, None, &[], &cat);
+        assert!(diags.is_empty(), "{diags:?}");
+
+        let tee_pipe = r#"
+tool check | tee { print "logged" } | match $in {
+    { _tag: "Ok", value: $v } => $v
+    _ => null
+}
+"#;
+        let diags = check_script_errors(tee_pipe, None, &[], &cat);
+        assert!(diags.is_empty(), "{diags:?}");
+
+        let do_pipe = r#"
+tool check | do {
+    match $in {
+        { _tag: "Ok", value: $v } => $v
+        _ => null
+    }
+}
+"#;
+        let diags = check_script_errors(do_pipe, None, &[], &cat);
+        assert!(diags.is_empty(), "{diags:?}");
+
+        // 2. Early-return guard clauses.
+        let err_guard_return = r#"#!/usr/bin/env nus
+#NUSAGE nusage-error "ValidationFailed"
+#NUSAGE nusage-error "NotFound"
+let r = (tool check)
+if $r._tag == "Err" { return $r }
+$r.value
+"#;
+        let diags = check_script_errors(err_guard_return, None, &[], &cat);
+        assert!(diags.is_empty(), "{diags:?}");
+
+        let err_guard_abort = r#"
+let r = (tool check)
+if $r._tag != "Ok" { error make { msg: "failed" } }
+$r.value
+"#;
+        let diags = check_script_errors(err_guard_abort, None, &[], &cat);
+        assert!(diags.is_empty(), "{diags:?}");
+
+        let ok_guard_fallthrough = r#"
+let r = (tool check)
+if $r._tag == "Ok" { return $r.value }
+match $r.error {
+    { _tag: "ValidationFailed" } => "bad"
+    { _tag: "NotFound" } => "missing"
+}
+"#;
+        let diags = check_script_errors(ok_guard_fallthrough, None, &[], &cat);
+        assert!(diags.is_empty(), "{diags:?}");
+
+        // 3. `match $r._tag { "Ok" => ..., "Err" => ... }` and `match (tool check)._tag`.
+        let match_tag = r#"
+let r = (tool check)
+match $r._tag {
+    "Ok" => $r.value
+    "Err" => null
+}
+"#;
+        let diags = check_script_errors(match_tag, None, &[], &cat);
+        assert!(diags.is_empty(), "{diags:?}");
+
+        let match_inline_tag = r#"
+match (tool check)._tag {
+    "Ok" => "good"
+    "Err" => "bad"
+}
+"#;
+        let diags = check_script_errors(match_inline_tag, None, &[], &cat);
+        assert!(diags.is_empty(), "{diags:?}");
+
+        // 4. Local `def` shadowing a catalog binary does NOT inherit the binary's error contract.
+        let shadowed = r#"
+def "tool check" [] {
+    "local plain value"
+}
+tool check
+"done"
+"#;
+        let diags = check_script_errors(shadowed, None, &[], &cat);
+        assert!(diags.is_empty(), "{diags:?}");
     }
 }
