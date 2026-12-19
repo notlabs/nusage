@@ -63,7 +63,7 @@ export def main []: nothing -> record<ok: bool> {
 }
 
 # List reports
-export def "rep list" [] {
+export def "rep list" []: nothing -> list<string> {
     ^rep list --format json ...(nus argv [] {}) | from json
 }
 

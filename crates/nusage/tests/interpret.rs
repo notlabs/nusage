@@ -1286,16 +1286,35 @@ $usage | to nuon
 
 #[test]
 fn generated_commands_report_rules_that_need_the_original_invocation() {
-    let dir = scripts(&[(
-        "pack.nu",
-        r#"#!/usr/bin/env nus
+    let dir = scripts(&[
+        (
+            "pack.nu",
+            r#"#!/usr/bin/env nus
 #USAGE flag "--json"
 #USAGE flag "--style <style>" { default_if "--json" "pretty" }
+'ran' | save --force mark.txt
+$usage | to nuon
+"#,
+        ),
+        (
+            "validated.nu",
+            r#"#!/usr/bin/env nus
+#USAGE arg (int)"<port>" validate="int(value) >= 1 && int(value) <= 65535"
 $usage
 "#,
-    )]);
-    let err = nusage::generate_with(&dir.join("pack.nu"), None, &[], None).unwrap_err();
-    assert!(err.to_string().contains("Usage CLI"), "{err}");
+        ),
+        ("caller.nu", ""),
+    ]);
+    // Declarative `default_if` now lowers cleanly to generated Nu.
+    generate_example(&dir, "pack.nu");
+    let expected_json =
+        serde_json::json!({"cmd": [], "args": {}, "flags": {"json": true, "style": "pretty"}});
+    check_pack_call(&dir, &["--json"], &[], Some(&expected_json));
+    let expected_plain =
+        serde_json::json!({"cmd": [], "args": {}, "flags": {"json": false, "style": null}});
+    check_pack_call(&dir, &[], &[], Some(&expected_plain));
+
+    // `--args-json` replay still requires the bound value of `default_if` when omitted.
     let mut record = serde_json::json!({"flags": {"json": true}});
     let missing = replay_pack(&dir, &record);
     assert!(!missing.status.success());
@@ -1303,7 +1322,266 @@ $usage
     record["flags"]["style"] = "pretty".into();
     let complete = replay_pack(&dir, &record);
     assert!(complete.status.success(), "{complete:?}");
+
+    // Rules that genuinely need the original evaluator (`validate`) still require the Usage CLI in generated Nu.
+    let err = nusage::generate_with(&dir.join("validated.nu"), None, &[], None).unwrap_err();
+    assert!(err.to_string().contains("Usage CLI"), "{err}");
+
+    // `--args-json` replay enforces `arg.validate` natively.
+    let ok_val = strict_plan(&dir)
+        .args(["--args-json", r#"{"args":{"port":8080}}"#, "validated.nu"])
+        .output()
+        .unwrap();
+    assert!(ok_val.status.success(), "{ok_val:?}");
+    let bad_val = strict_plan(&dir)
+        .args(["--args-json", r#"{"args":{"port":70000}}"#, "validated.nu"])
+        .output()
+        .unwrap();
+    assert!(!bad_val.status.success(), "{bad_val:?}");
+
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn generated_nu_and_replay_enforce_conditional_rules_bool_value_and_clause_env() {
+    // 1. conflicts, requires, requires_if, required_if, required_if_eq, required_if_eq_all,
+    //    required_unless, required_unless_all, default_if, overrides, exclusive
+    let dir = scripts(&[
+        (
+            "pack.nu",
+            r#"#!/usr/bin/env nus
+#USAGE flag "--version" exclusive=#true
+#USAGE flag "--a" conflicts="--b"
+#USAGE flag "--b"
+#USAGE flag "--mode <mode>" { requires_if "fast" "--threads" }
+#USAGE flag (int)"--threads <n>"
+#USAGE flag "--tls" requires="--cert"
+#USAGE flag "--cert <path>"
+#USAGE flag "--fmt <fmt>"
+#USAGE flag "--indent <n>" { required_if_eq "--fmt" "json" }
+#USAGE flag "--strict"
+#USAGE flag "--audit" { required_if_eq_all "--fmt" "json" "--strict" "true" }
+#USAGE flag "--stdin"
+#USAGE flag "--file <file>" required_unless="--stdin"
+#USAGE flag "--quiet" overrides="--loud"
+#USAGE flag "--loud" env="NUSAGE_COND_LOUD"
+#USAGE flag "--trace" default=#true bool_value=#true
+'ran' | save --force mark.txt
+$usage | to nuon
+"#,
+        ),
+        ("caller.nu", ""),
+    ]);
+    generate_example(&dir, "pack.nu");
+
+    // Exclusive flag escapes required_unless (`--file`/`--stdin`) and succeeds alone.
+    let base_flags = || {
+        serde_json::json!({
+            "version": false, "a": false, "b": false, "mode": null, "threads": null,
+            "tls": false, "cert": null, "fmt": null, "indent": null, "strict": false,
+            "audit": false, "stdin": false, "file": null, "quiet": false, "loud": false,
+            "trace": true
+        })
+    };
+    let mut rec = serde_json::json!({"cmd": [], "args": {}, "flags": base_flags()});
+    rec["flags"]["version"] = true.into();
+    check_pack_call(&dir, &["--version"], &[], Some(&rec));
+    assert!(replay_pack(&dir, &rec).status.success());
+
+    // Exclusive flag rejects any companion.
+    check_pack_call(&dir, &["--version", "--stdin"], &[], None);
+    let mut bad_excl = rec.clone();
+    bad_excl["flags"]["stdin"] = true.into();
+    assert!(!replay_pack(&dir, &bad_excl).status.success());
+
+    // Missing required_unless rejected.
+    check_pack_call(&dir, &[], &[], None);
+    let empty_rec = serde_json::json!({"cmd": [], "args": {}, "flags": base_flags()});
+    assert!(!replay_pack(&dir, &empty_rec).status.success());
+
+    // Satisfying `--stdin` works, and explicit `--trace=false` differs from omission (`default=#true`).
+    let mut trace_off = serde_json::json!({"cmd": [], "args": {}, "flags": base_flags()});
+    trace_off["flags"]["stdin"] = true.into();
+    trace_off["flags"]["trace"] = false.into();
+    check_pack_call(&dir, &["--stdin", "--trace=false"], &[], Some(&trace_off));
+    assert!(replay_pack(&dir, &trace_off).status.success());
+
+    // Conflicts rejected in both generated Nu and replay.
+    check_pack_call(&dir, &["--stdin", "--a", "--b"], &[], None);
+    let mut bad_conflict = trace_off.clone();
+    bad_conflict["flags"]["a"] = true.into();
+    bad_conflict["flags"]["b"] = true.into();
+    assert!(!replay_pack(&dir, &bad_conflict).status.success());
+
+    // `requires` and `requires_if` enforced in both generated Nu and replay.
+    check_pack_call(&dir, &["--stdin", "--tls"], &[], None);
+    check_pack_call(&dir, &["--stdin", "--mode", "fast"], &[], None);
+    let mut ok_req = trace_off.clone();
+    ok_req["flags"]["trace"] = true.into();
+    ok_req["flags"]["tls"] = true.into();
+    ok_req["flags"]["cert"] = "ca.pem".into();
+    ok_req["flags"]["mode"] = "fast".into();
+    ok_req["flags"]["threads"] = 4.into();
+    check_pack_call(
+        &dir,
+        &[
+            "--stdin",
+            "--tls",
+            "--cert",
+            "ca.pem",
+            "--mode",
+            "fast",
+            "--threads",
+            "4",
+        ],
+        &[],
+        Some(&ok_req),
+    );
+    assert!(replay_pack(&dir, &ok_req).status.success());
+    let mut bad_req_if = ok_req.clone();
+    bad_req_if["flags"]["threads"] = serde_json::Value::Null;
+    assert!(!replay_pack(&dir, &bad_req_if).status.success());
+
+    // `required_if_eq` & `required_if_eq_all` enforced in both generated Nu and replay.
+    check_pack_call(&dir, &["--stdin", "--fmt", "json"], &[], None);
+    check_pack_call(
+        &dir,
+        &["--stdin", "--fmt", "json", "--indent", "2", "--strict"],
+        &[],
+        None,
+    );
+    let mut ok_eq = serde_json::json!({"cmd": [], "args": {}, "flags": base_flags()});
+    ok_eq["flags"]["stdin"] = true.into();
+    ok_eq["flags"]["fmt"] = "json".into();
+    ok_eq["flags"]["indent"] = "2".into();
+    ok_eq["flags"]["strict"] = true.into();
+    ok_eq["flags"]["audit"] = true.into();
+    check_pack_call(
+        &dir,
+        &[
+            "--stdin", "--fmt", "json", "--indent", "2", "--strict", "--audit",
+        ],
+        &[],
+        Some(&ok_eq),
+    );
+    assert!(replay_pack(&dir, &ok_eq).status.success());
+
+    // `overrides` suppresses overridden peer's env value!
+    let mut ok_override = serde_json::json!({"cmd": [], "args": {}, "flags": base_flags()});
+    ok_override["flags"]["stdin"] = true.into();
+    ok_override["flags"]["quiet"] = true.into();
+    check_pack_call(
+        &dir,
+        &["--stdin", "--quiet"],
+        &[("NUSAGE_COND_LOUD", "true".into())],
+        Some(&ok_override),
+    );
+    let mut bad_both_override = ok_override.clone();
+    bad_both_override["flags"]["loud"] = true.into();
+    assert!(!replay_pack(&dir, &bad_both_override).status.success());
+
+    std::fs::remove_dir_all(dir).unwrap();
+
+    // 2. Clause flag `env=` fallback works in generated Nu, flat keys do not match clause keys,
+    //    and non-object `clauses` reports a clear error.
+    let dir2 = scripts(&[
+        (
+            "pack.nu",
+            r#"#!/usr/bin/env nus
+#USAGE clause "steps" {
+#USAGE     arg "<name>"
+#USAGE     flag "--mode <m>" env="NUSAGE_CLAUSE_MODE"
+#USAGE }
+$usage | to nuon
+"#,
+        ),
+        ("caller.nu", ""),
+    ]);
+    let generated =
+        nusage::generate_with(&dir2.join("pack.nu"), Some(&dir2.join("gen.nu")), &[], None)
+            .unwrap();
+    assert!(generated.contains("NUSAGE_CLAUSE_MODE"), "{generated}");
+    std::fs::write(dir2.join("gen.nu"), &generated).unwrap();
+    let out = std::process::Command::new("nu")
+        .current_dir(&dir2)
+        .env("NUSAGE_CLAUSE_MODE", "fast")
+        .args([
+            "-c",
+            "use gen.nu; gen [{args: {name: 'a'}}] | from nuon | get clauses.steps.0.flags.mode",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "fast");
+
+    // Flat key `"mode"` must NOT match clause-scoped key `"mode"`.
+    let flat_clause = replay_pack(&dir2, &serde_json::json!({"mode": "fast"}));
+    assert!(!flat_clause.status.success());
+    assert!(
+        String::from_utf8_lossy(&flat_clause.stderr).contains("unknown binding `mode`"),
+        "{}",
+        String::from_utf8_lossy(&flat_clause.stderr)
+    );
+
+    // Non-object `clauses` reports `expected a record in $usage.clauses`.
+    let bad_clauses = replay_pack(&dir2, &serde_json::json!({"clauses": 123}));
+    assert!(!bad_clauses.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_clauses.stderr)
+            .contains("expected a record in $usage.clauses"),
+        "{}",
+        String::from_utf8_lossy(&bad_clauses.stderr)
+    );
+
+    std::fs::remove_dir_all(dir2).unwrap();
+
+    // 3. `--args-json` validates `groups`, `hidden_flags`, and ancestor params.
+    let dir3 = scripts(&[(
+        "pack.nu",
+        r#"#!/usr/bin/env nus
+#USAGE subcommand_required #true
+#USAGE flag "--parent-tag <tag>" { choices "alpha" "beta" }
+#USAGE cmd "sub" {
+#USAGE     flag "--secret" hide=#true
+#USAGE     flag "--x"
+#USAGE     flag "--y"
+#USAGE     group "xy" "--x" "--y" required=#true
+#USAGE }
+export def sub [usage] { $usage | to nuon }
+"#,
+    )]);
+    let plan_sub = |json: serde_json::Value| {
+        strict_plan(&dir3)
+            .args(["--args-json", &json.to_string(), "pack.nu"])
+            .output()
+            .unwrap()
+    };
+    // Missing required group fails in replay.
+    let missing_grp = plan_sub(
+        serde_json::json!({"cmd": ["sub"], "args": {}, "flags": {"x": false, "y": false}}),
+    );
+    assert!(!missing_grp.status.success(), "{missing_grp:?}");
+    // Both group members fail in replay.
+    let both_grp =
+        plan_sub(serde_json::json!({"cmd": ["sub"], "args": {}, "flags": {"x": true, "y": true}}));
+    assert!(!both_grp.status.success(), "{both_grp:?}");
+    // Wrong type on hidden switch flag fails in replay.
+    let bad_hidden = plan_sub(
+        serde_json::json!({"cmd": ["sub"], "args": {}, "flags": {"x": true, "y": false, "secret": "nope"}}),
+    );
+    assert!(!bad_hidden.status.success(), "{bad_hidden:?}");
+    // Invalid choice on ancestor flag fails in replay.
+    let bad_anc = plan_sub(
+        serde_json::json!({"cmd": ["sub"], "args": {}, "flags": {"x": true, "y": false, "parent_tag": "gamma"}}),
+    );
+    assert!(!bad_anc.status.success(), "{bad_anc:?}");
+    // Valid hidden + ancestor + group succeeds.
+    let ok_all = plan_sub(
+        serde_json::json!({"cmd": ["sub"], "args": {}, "flags": {"x": true, "y": false, "secret": true, "parent_tag": "alpha"}}),
+    );
+    assert!(ok_all.status.success(), "{ok_all:?}");
+
+    std::fs::remove_dir_all(dir3).unwrap();
 }
 
 #[test]

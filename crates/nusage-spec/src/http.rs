@@ -71,6 +71,8 @@ pub enum Location {
     Query,
     /// As a header.
     Header,
+    /// As a cookie.
+    Cookie,
 }
 
 /// The request body.
@@ -146,27 +148,22 @@ fn read_cmd(
     let at = |node: &KdlNode, what: String| Diagnostic::new(file, what).at_line(line_of(node));
     let name = first_arg(node).ok_or_else(|| at(node, "`cmd` names no command".into()))?;
     let path = parent.child(&name);
-    let method = prop(node, "method")
-        .ok_or_else(|| at(node, format!("`{path}` has no `method=`")))?
-        .to_lowercase();
-    let template =
-        prop(node, "path").ok_or_else(|| at(node, format!("`{path}` has no `path=`")))?;
-    let mut request = Request {
-        method,
-        path: template,
-        params: Vec::new(),
-        body: None,
-    };
+    let method = prop(node, "method").map(|m| m.to_lowercase());
+    let template = prop(node, "path");
+    let mut params = Vec::new();
+    let mut body = None;
+    let mut has_children_cmds = false;
     for child in node.children().map(KdlDocument::nodes).unwrap_or_default() {
         let kind = child.name().value();
         match kind {
-            "path" | "query" | "header" => {
+            "path" | "query" | "header" | "cookie" => {
                 let wire = first_arg(child)
                     .ok_or_else(|| at(child, format!("`{path}`: `{kind}` names no parameter")))?;
                 let (location, key) = match kind {
                     "path" => (Location::Path, "arg"),
                     "query" => (Location::Query, "flag"),
-                    _ => (Location::Header, "flag"),
+                    "header" => (Location::Header, "flag"),
+                    _ => (Location::Cookie, "flag"),
                 };
                 let param = prop(child, key).ok_or_else(|| {
                     at(
@@ -174,7 +171,7 @@ fn read_cmd(
                         format!("`{path}`: `{kind} \"{wire}\"` names no `{key}=`"),
                     )
                 })?;
-                request.params.push(Wire {
+                params.push(Wire {
                     location,
                     name: wire,
                     param,
@@ -205,13 +202,16 @@ fn read_cmd(
                     entry.name().map(|n| n.value()) == Some("required")
                         && entry.value().as_bool() == Some(true)
                 });
-                request.body = Some(Body {
+                body = Some(Body {
                     media,
                     schema,
                     required,
                 });
             }
-            "cmd" => read_cmd(child, &path, file, line_of, out)?,
+            "cmd" => {
+                has_children_cmds = true;
+                read_cmd(child, &path, file, line_of, out)?;
+            }
             other => {
                 return Err(at(
                     child,
@@ -220,6 +220,22 @@ fn read_cmd(
             }
         }
     }
+    if method.is_none()
+        && template.is_none()
+        && params.is_empty()
+        && body.is_none()
+        && has_children_cmds
+    {
+        return Ok(());
+    }
+    let method = method.ok_or_else(|| at(node, format!("`{path}` has no `method=`")))?;
+    let template = template.ok_or_else(|| at(node, format!("`{path}` has no `path=`")))?;
+    let request = Request {
+        method,
+        path: template,
+        params,
+        body,
+    };
     if out.insert(path.clone(), request).is_some() {
         return Err(at(node, format!("`{path}` is mapped twice")));
     }
@@ -353,8 +369,13 @@ cmd "pets" method="get" path="/pets" {
             ),
             (
                 "node",
-                "cmd \"x\" method=\"get\" path=\"/x\" {\n    cookie \"c\"\n}\n",
+                "cmd \"x\" method=\"get\" path=\"/x\" {\n    bogus \"c\"\n}\n",
                 "not a node",
+            ),
+            (
+                "cookie_missing_flag",
+                "cmd \"x\" method=\"get\" path=\"/x\" {\n    cookie \"c\"\n}\n",
+                "names no `flag=`",
             ),
             (
                 "schema",
@@ -367,5 +388,40 @@ cmd "pets" method="get" path="/pets" {
             assert!(err.contains(what), "{name}: {err}");
             std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
         }
+    }
+
+    #[test]
+    fn allows_pure_namespace_groups_and_cookie_params() {
+        let file = written(
+            "namespace-cookie",
+            r#"base "https://example.com/v1"
+cmd "admin" {
+    cmd "users" {
+        cmd "list" method="get" path="/admin/users" {
+            cookie "session" flag="session"
+        }
+    }
+}
+"#,
+        );
+        let http = read_http(&file).unwrap();
+        assert!(
+            !http
+                .commands
+                .contains_key(&CommandPath(vec!["admin".into()]))
+        );
+        assert!(
+            !http
+                .commands
+                .contains_key(&CommandPath(vec!["admin".into(), "users".into()]))
+        );
+        let list =
+            &http.commands[&CommandPath(vec!["admin".into(), "users".into(), "list".into()])];
+        assert_eq!(list.method, "get");
+        assert_eq!(list.params.len(), 1);
+        assert_eq!(list.params[0].location, Location::Cookie);
+        assert_eq!(list.params[0].name, "session");
+        assert_eq!(list.params[0].param, "session");
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
     }
 }

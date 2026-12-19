@@ -25,8 +25,8 @@ pub use effect::{CommandEffects, EffectKind, EffectSpec, NODE as EFFECT_NODE};
 pub use error::Diagnostic;
 pub use errors::{CommandErrors, ErrorChannel, ErrorMatcher, ErrorSpec, NODE as ERROR_NODE};
 pub use header::{
-    Header, HeaderNode, ScriptHeader, Texts, own_output_type, read_header, read_header_in,
-    read_header_with_context, read_subcommand_header, script_mise_extends,
+    Header, HeaderNode, ScriptHeader, Texts, own_output_type, own_output_type_in, read_header,
+    read_header_in, read_header_with_context, read_subcommand_header, script_mise_extends,
 };
 pub use input::{
     CommandInputs, ENCODE as INPUT_ENCODE_NODE, InputSpec, NODE as INPUT_NODE,

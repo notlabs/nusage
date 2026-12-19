@@ -25,9 +25,19 @@ pub const NODE: &str = "nusage-args";
 pub type OutputArgs = BTreeMap<CommandPath, BTreeMap<String, Vec<String>>>;
 
 /// Take every `nusage-args` out of `doc`'s `output` nodes, the top level's and each `cmd`'s, and return their words by command and output.
-pub(crate) fn lift(doc: &mut KdlDocument, file: &Path) -> Result<OutputArgs, Diagnostic> {
+pub(crate) fn lift(
+    doc: &mut KdlDocument,
+    file: &Path,
+    line_of: &impl Fn(usize) -> usize,
+) -> Result<OutputArgs, Diagnostic> {
     let mut found = OutputArgs::new();
-    lift_level(doc.nodes_mut(), &CommandPath::root(), file, &mut found)?;
+    lift_level(
+        doc.nodes_mut(),
+        &CommandPath::root(),
+        file,
+        line_of,
+        &mut found,
+    )?;
     Ok(found)
 }
 
@@ -35,6 +45,7 @@ fn lift_level(
     nodes: &mut [KdlNode],
     path: &CommandPath,
     file: &Path,
+    line_of: &impl Fn(usize) -> usize,
     found: &mut OutputArgs,
 ) -> Result<(), Diagnostic> {
     for node in nodes {
@@ -45,14 +56,14 @@ fn lift_level(
                 };
                 let path = path.child(&name);
                 if let Some(children) = node.children_mut() {
-                    lift_level(children.nodes_mut(), &path, file, found)?;
+                    lift_level(children.nodes_mut(), &path, file, line_of, found)?;
                 }
             }
             "output" => {
                 let Some(output) = first_arg(node) else {
                     continue;
                 };
-                let Some(words) = lift_output(node, file, path, &output)? else {
+                let Some(words) = lift_output(node, file, path, &output, line_of)? else {
                     continue;
                 };
                 found.entry(path.clone()).or_default().insert(output, words);
@@ -69,17 +80,20 @@ fn lift_output(
     file: &Path,
     path: &CommandPath,
     name: &str,
+    line_of: &impl Fn(usize) -> usize,
 ) -> Result<Option<Vec<String>>, Diagnostic> {
     let Some(children) = output.children_mut() else {
         return Ok(None);
     };
-    let at = |what: &str| {
+    let at = |node: &KdlNode, what: &str| {
         let command = if path.is_root() {
             String::new()
         } else {
             format!("`{path}`: ")
         };
-        Diagnostic::new(file, format!("{command}output `{name}`: {what}"))
+        let diag = Diagnostic::new(file, format!("{command}output `{name}`: {what}"));
+        let line = line_of(node.span().offset());
+        if line > 0 { diag.at_line(line) } else { diag }
     };
     // A node's leading whitespace is its place in the text, the line break before it
     // included; the node after one taken out takes its place, so the text still reads as
@@ -109,32 +123,35 @@ fn lift_output(
         return if lifted.is_empty() {
             Ok(None)
         } else {
-            Err(at(&format!("`{NODE}` is declared more than once")))
+            Err(at(
+                &lifted[1],
+                &format!("`{NODE}` is declared more than once"),
+            ))
         };
     };
     if node.children().is_some() {
-        return Err(at(&format!("`{NODE}` takes words, not children")));
+        return Err(at(node, &format!("`{NODE}` takes words, not children")));
     }
     let mut words = Vec::new();
     for entry in node.entries() {
         match (entry.name(), entry.value().as_string()) {
             (None, Some(word)) => words.push(word.to_string()),
             (Some(key), _) => {
-                return Err(at(&format!(
-                    "`{NODE}` takes words, not a property `{}`",
-                    key.value()
-                )));
+                return Err(at(
+                    node,
+                    &format!("`{NODE}` takes words, not a property `{}`", key.value()),
+                ));
             }
             (None, None) => {
-                return Err(at(&format!(
-                    "`{NODE}` takes strings; `{}` is not one",
-                    entry.value()
-                )));
+                return Err(at(
+                    node,
+                    &format!("`{NODE}` takes strings; `{}` is not one", entry.value()),
+                ));
             }
         }
     }
     if words.is_empty() {
-        return Err(at(&format!("`{NODE}` names no words")));
+        return Err(at(node, &format!("`{NODE}` names no words")));
     }
     Ok(Some(words))
 }
@@ -158,9 +175,13 @@ pub fn flag_word(word: &str) -> Option<&str> {
 mod tests {
     use super::*;
 
+    fn line_of(text: &str) -> impl Fn(usize) -> usize + '_ {
+        move |offset| text[..offset.min(text.len())].matches('\n').count() + 1
+    }
+
     fn lifted(text: &str) -> (OutputArgs, String) {
         let mut doc: KdlDocument = text.parse().unwrap();
-        let found = lift(&mut doc, Path::new("spec.kdl")).unwrap();
+        let found = lift(&mut doc, Path::new("spec.kdl"), &line_of(text)).unwrap();
         (found, doc.to_string())
     }
 
@@ -207,9 +228,14 @@ output "text" default=#true {
             ),
         ] {
             let mut doc: KdlDocument = text.parse().unwrap();
-            let err = lift(&mut doc, Path::new("spec.kdl")).unwrap_err();
+            let err = lift(&mut doc, Path::new("spec.kdl"), &line_of(text)).unwrap_err();
             assert!(err.to_string().contains(why), "{text}: {err}");
+            assert_eq!(err.line, Some(1), "{text}: {err:?}");
         }
+        let multiline = "output \"j\" {\n    nusage-args \"-a\"\n    nusage-args \"-b\"\n}\n";
+        let mut doc: KdlDocument = multiline.parse().unwrap();
+        let err = lift(&mut doc, Path::new("spec.kdl"), &line_of(multiline)).unwrap_err();
+        assert_eq!(err.line, Some(3), "{err:?}");
     }
 
     #[test]

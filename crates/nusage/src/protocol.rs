@@ -664,6 +664,7 @@ fn mcp_record(
     let transport_str = match transport {
         nusage_model::McpTransport::Stdio => "stdio",
         nusage_model::McpTransport::Http => "http",
+        nusage_model::McpTransport::WebMcp => "webmcp",
     };
     let kind_str = match op.kind {
         McpOpKind::Tool => "tool",
