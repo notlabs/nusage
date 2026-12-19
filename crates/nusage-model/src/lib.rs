@@ -22,7 +22,7 @@ pub use nusage_spec::protocol::{
 pub use nusage_spec::{
     CommandPath, Diagnostic, EffectKind, EffectSpec, ErrorChannel, ErrorMatcher, RequirementSpec,
 };
-pub use nushell_schema::{Conversion, Fill, NuType, Shape};
+pub use nushell_schema::{Conversion, Fill, NuType, Shape, Step};
 
 use nu_protocol::Type;
 use std::collections::BTreeMap;

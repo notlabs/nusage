@@ -2642,6 +2642,7 @@ fn collect_conversions(
             unit: None,
             nullable: Vec::new(),
             tables,
+            steps: Vec::new(),
         });
         return Ok(());
     }
