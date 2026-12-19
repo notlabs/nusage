@@ -1,7 +1,9 @@
 //! Persistent `rmcp` MCP client pool supporting both stateful stdio child processes and Streamable HTTP servers, plus full server introspection (`tools`, `resources`, `prompts`) and `completion/complete`.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, GetPromptRequestParams, JsonObject, Prompt,
@@ -10,6 +12,7 @@ use rmcp::model::{
 use rmcp::service::{RoleClient, RunningService, ServiceExt};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio::sync::Mutex;
@@ -52,19 +55,24 @@ impl McpTarget {
 }
 
 /// Complete introspected catalog of an MCP server.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Introspected {
+    #[serde(default)]
     pub tools: Vec<Tool>,
+    #[serde(default)]
     pub resources: Vec<Resource>,
+    #[serde(default)]
     pub prompts: Vec<Prompt>,
 }
 
-type McpServiceMap = Arc<Mutex<HashMap<McpTarget, Arc<RunningService<RoleClient, ()>>>>>;
+type McpSessionKey = (McpTarget, Option<PathBuf>);
+type McpServiceMap = Arc<Mutex<HashMap<McpSessionKey, Arc<RunningService<RoleClient, ()>>>>>;
 
 /// Persistent pool of active `rmcp` client sessions.
 #[derive(Clone, Default)]
 pub struct McpPool {
     sessions: McpServiceMap,
+    cwd: Option<PathBuf>,
 }
 
 impl McpPool {
@@ -72,20 +80,47 @@ impl McpPool {
         Self::default()
     }
 
+    /// Return a lightweight handle sharing the same underlying session map, scoped to `cwd` for stdio spawns.
+    pub fn with_cwd(&self, cwd: Option<PathBuf>) -> Self {
+        Self {
+            sessions: self.sessions.clone(),
+            cwd,
+        }
+    }
+
+    fn session_key(&self, target: &McpTarget) -> McpSessionKey {
+        let cwd = match target {
+            McpTarget::Stdio { .. } => self
+                .cwd
+                .as_ref()
+                .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())),
+            McpTarget::Http { .. } | McpTarget::WebMcp { .. } => None,
+        };
+        (target.clone(), cwd)
+    }
+
     async fn connect(
         &self,
         target: &McpTarget,
     ) -> Result<Arc<RunningService<RoleClient, ()>>, Error> {
+        let key = self.session_key(target);
         let mut map = self.sessions.lock().await;
-        if let Some(existing) = map.get(target)
+        if let Some(existing) = map.get(&key)
             && !existing.is_closed()
+            && !existing.is_transport_closed()
         {
             return Ok(existing.clone());
+        }
+        if let Some(stale) = map.remove(&key) {
+            stale.cancellation_token().cancel();
         }
         let service = match target {
             McpTarget::Stdio { command, args } => {
                 let mut cmd = Command::new(command);
                 cmd.args(args);
+                if let Some(dir) = &self.cwd {
+                    cmd.current_dir(dir);
+                }
                 let transport = TokioChildProcess::new(cmd)
                     .map_err(|e| Error::Mcp(format!("spawn `{command}`: {e}")))?;
                 ().serve(transport)
@@ -124,7 +159,7 @@ impl McpPool {
             }
         };
         let arc = Arc::new(service);
-        map.insert(target.clone(), arc.clone());
+        map.insert(key, arc.clone());
         Ok(arc)
     }
 
@@ -145,6 +180,9 @@ impl McpPool {
     }
 
     /// Call an MCP tool on a warm pooled session and convert the result into structured JSON.
+    ///
+    /// Retries once **only** when the underlying session transport is dead/closed — never on
+    /// MCP protocol/application errors, authorization errors, cancellations, or timeouts.
     pub async fn call_tool(
         &self,
         target: &McpTarget,
@@ -160,14 +198,26 @@ impl McpPool {
         }
         let result = match svc.call_tool(params.clone()).await {
             Ok(res) => res,
-            Err(_) => {
-                // Retry once after dropping a stale/dead session.
-                self.sessions.lock().await.remove(target);
+            Err(err) if is_dead_transport_error(&svc, &err) => {
+                // Retry once only after evicting a confirmed dead/closed transport session.
+                let key = self.session_key(target);
+                {
+                    let mut map = self.sessions.lock().await;
+                    if map.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &svc)) {
+                        map.remove(&key);
+                    }
+                }
+                svc.cancellation_token().cancel();
                 let fresh = self.connect(target).await?;
                 fresh
                     .call_tool(params)
                     .await
                     .map_err(|e| Error::Mcp(format!("tools/call `{tool_name}` failed: {e}")))?
+            }
+            Err(err) => {
+                return Err(Error::Mcp(format!(
+                    "tools/call `{tool_name}` failed: {err}"
+                )));
             }
         };
         tool_result_to_json(result)
@@ -262,7 +312,7 @@ impl McpPool {
             .lock()
             .await
             .keys()
-            .map(McpTarget::describe)
+            .map(|(target, _)| target.describe())
             .collect();
         out.sort();
         out
@@ -270,22 +320,50 @@ impl McpPool {
 
     /// Close pooled MCP sessions matching an optional substring filter.
     pub async fn close(&self, filter: Option<&str>) -> usize {
-        let mut map = self.sessions.lock().await;
-        let keys: Vec<McpTarget> = map
-            .keys()
-            .filter(|k| filter.is_none_or(|f| k.describe().contains(f)))
-            .cloned()
-            .collect();
-        let mut count = 0;
-        for k in keys {
-            if let Some(svc) = map.remove(&k) {
-                if let Ok(owned) = Arc::try_unwrap(svc) {
-                    let _ = owned.cancel().await;
+        let removed: Vec<Arc<RunningService<RoleClient, ()>>> = {
+            let mut map = self.sessions.lock().await;
+            let keys: Vec<McpSessionKey> = map
+                .keys()
+                .filter(|(target, cwd)| {
+                    filter.is_none_or(|f| {
+                        target.describe().contains(f)
+                            || cwd
+                                .as_ref()
+                                .is_some_and(|p| p.to_string_lossy().contains(f))
+                    })
+                })
+                .cloned()
+                .collect();
+            let mut removed = Vec::with_capacity(keys.len());
+            for k in keys {
+                if let Some(svc) = map.remove(&k) {
+                    removed.push(svc);
                 }
-                count += 1;
+            }
+            removed
+        };
+        let count = removed.len();
+        for svc in removed {
+            // Always trigger cancellation even when another Arc clone is still alive; then
+            // await graceful cleanup when we hold the last reference.
+            svc.cancellation_token().cancel();
+            if let Ok(owned) = Arc::try_unwrap(svc) {
+                let _ = tokio::time::timeout(Duration::from_secs(2), owned.cancel()).await;
             }
         }
         count
+    }
+}
+
+fn is_dead_transport_error(svc: &RunningService<RoleClient, ()>, err: &rmcp::ServiceError) -> bool {
+    match err {
+        rmcp::ServiceError::TransportClosed => true,
+        rmcp::ServiceError::TransportSend(_) => {
+            !err.is_authorization_required()
+                && err.auth_challenge().is_none()
+                && (svc.is_closed() || svc.is_transport_closed())
+        }
+        _ => false,
     }
 }
 

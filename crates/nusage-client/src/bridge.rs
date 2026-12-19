@@ -587,7 +587,7 @@ async fn connect_mcp_upstream(
 }
 
 async fn mcp_health(State(state): State<McpBridgeState>) -> Response {
-    if state.upstream.is_closed() {
+    if state.upstream.is_closed() || state.upstream.is_transport_closed() {
         state.tracker.cancel.cancel();
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -671,7 +671,7 @@ pub async fn start_mcp(
     }
 
     // Monitor upstream health so a crashed child exits the bridge promptly.
-    {
+    let health_monitor = {
         let up = upstream.clone();
         let ct = cancel.clone();
         tokio::spawn(async move {
@@ -680,15 +680,15 @@ pub async fn start_mcp(
                 tokio::select! {
                     _ = ct.cancelled() => break,
                     _ = interval.tick() => {
-                        if up.is_closed() {
+                        if up.is_closed() || up.is_transport_closed() {
                             ct.cancel();
                             break;
                         }
                     }
                 }
             }
-        });
-    }
+        })
+    };
 
     let token = config.resolve_token();
     let endpoint = BridgeEndpoint {
@@ -740,11 +740,17 @@ pub async fn start_mcp(
     let endpoint_file = config.endpoint_file.clone();
     let shutdown_cancel = cancel.clone();
     let join = tokio::spawn(async move {
-        let server = axum::serve(listener, app)
-            .with_graceful_shutdown(async move { shutdown_cancel.cancelled().await });
-        let res = server.await.map_err(Error::Io);
+        let res = {
+            let server = axum::serve(listener, app)
+                .with_graceful_shutdown(async move { shutdown_cancel.cancelled().await });
+            server.await.map_err(Error::Io)
+        };
+        let _ = health_monitor.await;
+        // Always cancel the upstream service even if another Arc clone still lingers, then
+        // await full graceful teardown when we hold the sole remaining reference.
+        upstream.cancellation_token().cancel();
         if let Ok(owned) = Arc::try_unwrap(upstream) {
-            let _ = owned.cancel().await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), owned.cancel()).await;
         }
         if let Some(path) = endpoint_file {
             let _ = std::fs::remove_file(path);
@@ -1772,7 +1778,8 @@ pub enum WsBridgeFrame {
 }
 
 async fn ws_health(State(state): State<WsBridgeState>) -> Response {
-    if !state.alive.load(Ordering::SeqCst) {
+    if !state.alive.load(Ordering::SeqCst) || !state.pool.is_connected_alive(&state.key).await {
+        state.alive.store(false, Ordering::SeqCst);
         state.tracker.cancel.cancel();
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1812,6 +1819,9 @@ async fn ws_send(State(state): State<WsBridgeState>, Json(req): Json<WsSendReque
     };
     match res {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(Error::Invalid(msg)) => {
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
+        }
         Err(err) => {
             state.alive.store(false, Ordering::SeqCst);
             state.tracker.cancel.cancel();
@@ -1867,10 +1877,34 @@ pub async fn start_ws(key: WsKey, config: BridgeConfig) -> Result<RunningBridge,
 
     let (listener, addr) = bind_listener(&config.listen).await?;
     let cancel = CancellationToken::new();
+    let alive = Arc::new(AtomicBool::new(true));
     let tracker = ActivityTracker::new(config.idle_timeout, cancel.clone());
     tracker.spawn_watchdog();
     if config.handle_signals {
         spawn_signal_handler(cancel.clone());
+    }
+
+    // Monitor upstream WebSocket health so an upstream disconnect exits the bridge promptly.
+    {
+        let p = pool.clone();
+        let k = key.clone();
+        let alive_bg = alive.clone();
+        let ct = cancel.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(250));
+            loop {
+                tokio::select! {
+                    _ = ct.cancelled() => break,
+                    _ = interval.tick() => {
+                        if !p.is_connected_alive(&k).await {
+                            alive_bg.store(false, Ordering::SeqCst);
+                            ct.cancel();
+                            break;
+                        }
+                    }
+                }
+            }
+        });
     }
 
     let token = config.resolve_token();
@@ -1889,7 +1923,7 @@ pub async fn start_ws(key: WsKey, config: BridgeConfig) -> Result<RunningBridge,
     let state = WsBridgeState {
         pool: pool.clone(),
         key,
-        alive: Arc::new(AtomicBool::new(true)),
+        alive,
         tracker,
         endpoint: endpoint.clone(),
     };
@@ -1935,6 +1969,16 @@ fn with_bearer(req: reqwest::RequestBuilder, token: Option<&str>) -> reqwest::Re
     }
 }
 
+fn with_request_timeout(
+    req: reqwest::RequestBuilder,
+    timeout: Option<Duration>,
+) -> reqwest::RequestBuilder {
+    match timeout {
+        Some(dur) => req.timeout(dur),
+        None => req,
+    }
+}
+
 /// Send a text frame through a running WebSocket bridge (`POST <url>/ws/send`).
 pub async fn ws_bridge_send_text(
     bridge_url: &str,
@@ -1975,12 +2019,15 @@ async fn ws_bridge_send(
     token: Option<&str>,
     req: WsSendRequest,
 ) -> Result<(), Error> {
-    let client = reqwest::Client::new();
-    let resp = with_bearer(
-        client
-            .post(format!("{}/ws/send", bridge_url.trim_end_matches('/')))
-            .json(&req),
-        token,
+    let client = crate::shared_http_client();
+    let resp = with_request_timeout(
+        with_bearer(
+            client
+                .post(format!("{}/ws/send", bridge_url.trim_end_matches('/')))
+                .json(&req),
+            token,
+        ),
+        crate::default_request_timeout(),
     )
     .send()
     .await
@@ -2000,12 +2047,17 @@ pub async fn ws_bridge_recv(
     count: usize,
     timeout_ms: Option<u64>,
 ) -> Result<Vec<WsFrame>, Error> {
-    let client = reqwest::Client::new();
-    let resp = with_bearer(
-        client
-            .post(format!("{}/ws/recv", bridge_url.trim_end_matches('/')))
-            .json(&WsRecvRequest { count, timeout_ms }),
-        token,
+    let client = crate::shared_http_client();
+    let http_timeout =
+        timeout_ms.map(|ms| Duration::from_millis(ms).saturating_add(Duration::from_secs(5)));
+    let resp = with_request_timeout(
+        with_bearer(
+            client
+                .post(format!("{}/ws/recv", bridge_url.trim_end_matches('/')))
+                .json(&WsRecvRequest { count, timeout_ms }),
+            token,
+        ),
+        http_timeout,
     )
     .send()
     .await
@@ -2037,10 +2089,13 @@ pub async fn ws_bridge_recv(
 
 /// Fetch cached self-contained Usage KDL from a running MCP/WebMCP bridge (`GET <url>/usage.kdl`).
 pub async fn fetch_usage_kdl(bridge_url: &str, token: Option<&str>) -> Result<String, Error> {
-    let client = reqwest::Client::new();
-    let resp = with_bearer(
-        client.get(format!("{}/usage.kdl", bridge_url.trim_end_matches('/'))),
-        token,
+    let client = crate::shared_http_client();
+    let resp = with_request_timeout(
+        with_bearer(
+            client.get(format!("{}/usage.kdl", bridge_url.trim_end_matches('/'))),
+            token,
+        ),
+        crate::default_request_timeout(),
     )
     .send()
     .await
@@ -2055,6 +2110,34 @@ pub async fn fetch_usage_kdl(bridge_url: &str, token: Option<&str>) -> Result<St
     resp.text()
         .await
         .map_err(|e| Error::Http(format!("read /usage.kdl body: {e}")))
+}
+
+/// Fetch cached MCP catalog (`tools`, `resources`, `prompts`) from a running MCP/WebMCP bridge (`GET <url>/catalog`).
+pub async fn fetch_mcp_catalog(
+    bridge_url: &str,
+    token: Option<&str>,
+) -> Result<Introspected, Error> {
+    let client = crate::shared_http_client();
+    let resp = with_request_timeout(
+        with_bearer(
+            client.get(format!("{}/catalog", bridge_url.trim_end_matches('/'))),
+            token,
+        ),
+        crate::default_request_timeout(),
+    )
+    .send()
+    .await
+    .map_err(|e| Error::Http(format!("bridge /catalog failed: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(Error::Http(format!(
+            "bridge /catalog HTTP {status}: {body}"
+        )));
+    }
+    resp.json::<Introspected>()
+        .await
+        .map_err(|e| Error::Http(format!("invalid /catalog JSON: {e}")))
 }
 
 /// Build an `Authorization: Bearer <token>` header map for talking to an authenticated bridge.

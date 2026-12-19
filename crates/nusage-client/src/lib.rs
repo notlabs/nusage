@@ -15,20 +15,97 @@ pub mod proto;
 pub mod ws;
 
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tokio::runtime::Runtime;
 
 use crate::bridge::{
-    KdlRenderer, bearer_headers, fetch_usage_kdl, ws_bridge_recv, ws_bridge_send_binary,
-    ws_bridge_send_text,
+    KdlRenderer, bearer_headers, fetch_mcp_catalog, fetch_usage_kdl, ws_bridge_recv,
+    ws_bridge_send_binary, ws_bridge_send_text,
 };
 use crate::jsonrpc::{RpcEvent, StreamedCall, Target as RpcTarget};
 use crate::mcp::{Introspected, McpTarget};
 use crate::pitchfork::{BridgeSpec, PitchforkSupervisor, SupervisedSession, SupervisorMode};
 use crate::ws::{WsFrame, WsKey};
+
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_PITCHFORK_PROBE_TTL: Duration = Duration::from_secs(5);
+
+static SHARED_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+/// Shared process-wide `reqwest::Client` with connection pooling and connect timeout.
+///
+/// Per-request timeouts should be applied on individual `RequestBuilder`s so tight health probes
+/// and long-running streaming/wait-event calls do not interfere with each other.
+pub(crate) fn shared_http_client() -> &'static reqwest::Client {
+    SHARED_HTTP_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(default_connect_timeout())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+/// Parse a positive duration from an environment variable (`humantime` like `"15s"`, `"500ms"` or plain integer seconds like `"15"`).
+pub(crate) fn parse_duration_env(var: &str) -> Option<Duration> {
+    let raw = std::env::var(var).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return (secs > 0).then(|| Duration::from_secs(secs));
+    }
+    humantime::parse_duration(trimmed)
+        .ok()
+        .filter(|d| !d.is_zero())
+}
+
+/// Parse an optional duration from an environment variable (`"0"`, `"none"`, `"off"` disable the timeout; unset uses `default`).
+pub(crate) fn parse_optional_duration_env(
+    var: &str,
+    default: Option<Duration>,
+) -> Option<Duration> {
+    let Ok(raw) = std::env::var(var) else {
+        return default;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return default;
+    }
+    if trimmed == "0" || trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("off")
+    {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return (secs > 0).then(|| Duration::from_secs(secs));
+    }
+    match humantime::parse_duration(trimmed) {
+        Ok(d) if d.is_zero() => None,
+        Ok(d) => Some(d),
+        Err(_) => default,
+    }
+}
+
+pub(crate) fn default_connect_timeout() -> Duration {
+    parse_duration_env("NUSAGE_CONNECT_TIMEOUT").unwrap_or(DEFAULT_CONNECT_TIMEOUT)
+}
+
+pub(crate) fn default_request_timeout() -> Option<Duration> {
+    parse_optional_duration_env("NUSAGE_REQUEST_TIMEOUT", Some(DEFAULT_REQUEST_TIMEOUT))
+}
+
+fn format_grpc_status(status: &str, message: &str, details: &[serde_json::Value]) -> String {
+    if details.is_empty() {
+        format!("gRPC status {status}: {message}")
+    } else {
+        let rendered = serde_json::to_string(details).unwrap_or_default();
+        format!("gRPC status {status}: {message} (details: {rendered})")
+    }
+}
 
 /// Errors returned by protocol clients.
 #[derive(Debug, thiserror::Error)]
@@ -53,8 +130,12 @@ pub enum Error {
     Proto(String),
     #[error("gRPC error: {0}")]
     Grpc(String),
-    #[error("gRPC status {status}: {message}")]
-    GrpcStatus { status: String, message: String },
+    #[error("{}", format_grpc_status(status, message, details))]
+    GrpcStatus {
+        status: String,
+        message: String,
+        details: Vec<serde_json::Value>,
+    },
     #[error("invalid argument: {0}")]
     Invalid(String),
 }
@@ -70,7 +151,8 @@ pub struct ClientPool {
     pub grpc: grpc::GrpcPool,
     pub supervisor: PitchforkSupervisor,
     supervisor_mode: SupervisorMode,
-    pitchfork_ready: Arc<OnceLock<bool>>,
+    pitchfork_ready: Arc<Mutex<Option<(Instant, bool)>>>,
+    pitchfork_probe_ttl: Duration,
     cwd: Option<PathBuf>,
 }
 
@@ -101,14 +183,30 @@ impl ClientPool {
             grpc: grpc::GrpcPool::new(proto),
             supervisor,
             supervisor_mode,
-            pitchfork_ready: Arc::new(OnceLock::new()),
+            pitchfork_ready: Arc::new(Mutex::new(None)),
+            pitchfork_probe_ttl: DEFAULT_PITCHFORK_PROBE_TTL,
             cwd: None,
         })
     }
 
-    /// Return a lightweight handle sharing the same pools/runtime but scoped to `cwd` for CWD-sensitive stdio bridges (used by `nu_plugin_nus` when the shell changes directories).
+    /// Override how long Pitchfork supervisor availability probe results are cached before re-checking.
+    pub fn with_pitchfork_probe_ttl(mut self, ttl: Duration) -> Self {
+        self.pitchfork_probe_ttl = ttl;
+        self
+    }
+
+    /// Clear the cached Pitchfork supervisor availability probe so the next call re-checks immediately.
+    pub fn invalidate_pitchfork_cache(&self) {
+        if let Ok(mut guard) = self.pitchfork_ready.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Return a lightweight handle sharing the same pools/runtime but scoped to `cwd` for CWD-sensitive stdio bridges and in-process stdio pools (used by `nu_plugin_nus` when the shell changes directories).
     pub fn with_cwd(&self, cwd: PathBuf) -> Self {
         let mut cloned = self.clone();
+        cloned.rpc = self.rpc.with_cwd(Some(cwd.clone()));
+        cloned.mcp = self.mcp.with_cwd(Some(cwd.clone()));
         cloned.cwd = Some(cwd);
         cloned
     }
@@ -118,18 +216,24 @@ impl ClientPool {
         self.runtime.block_on(fut)
     }
 
-    /// Whether stateful stdio/WebSocket targets should be delegated to Pitchfork bridges.
-    pub fn uses_pitchfork(&self) -> Result<bool, Error> {
+    fn cached_pitchfork_ready(&self) -> Option<bool> {
+        let guard = self.pitchfork_ready.lock().ok()?;
+        let (checked_at, ready) = (*guard)?;
+        (checked_at.elapsed() < self.pitchfork_probe_ttl).then_some(ready)
+    }
+
+    fn store_pitchfork_ready(&self, ready: bool) {
+        if let Ok(mut guard) = self.pitchfork_ready.lock() {
+            *guard = Some((Instant::now(), ready));
+        }
+    }
+
+    fn interpret_pitchfork_ready(&self, ready: bool) -> Result<bool, Error> {
         match self.supervisor_mode {
             SupervisorMode::InProcess => Ok(false),
-            SupervisorMode::Auto => Ok(*self
-                .pitchfork_ready
-                .get_or_init(|| self.supervisor.is_available())),
+            SupervisorMode::Auto => Ok(ready),
             SupervisorMode::Pitchfork => {
-                let ok = *self
-                    .pitchfork_ready
-                    .get_or_init(|| self.supervisor.is_available());
-                if ok {
+                if ready {
                     Ok(true)
                 } else {
                     Err(Error::Io(std::io::Error::other(
@@ -140,6 +244,38 @@ impl ClientPool {
         }
     }
 
+    /// Whether stateful stdio/WebSocket targets should be delegated to Pitchfork bridges (re-checked after TTL expiry).
+    pub fn uses_pitchfork(&self) -> Result<bool, Error> {
+        if matches!(self.supervisor_mode, SupervisorMode::InProcess) {
+            return Ok(false);
+        }
+        let ready = match self.cached_pitchfork_ready() {
+            Some(cached) => cached,
+            None => {
+                let probed = self.supervisor.is_available();
+                self.store_pitchfork_ready(probed);
+                probed
+            }
+        };
+        self.interpret_pitchfork_ready(ready)
+    }
+
+    /// Non-blocking async check of whether Pitchfork bridges should be used (avoids blocking Tokio worker threads).
+    pub async fn uses_pitchfork_async(&self) -> Result<bool, Error> {
+        if matches!(self.supervisor_mode, SupervisorMode::InProcess) {
+            return Ok(false);
+        }
+        let ready = match self.cached_pitchfork_ready() {
+            Some(cached) => cached,
+            None => {
+                let probed = self.supervisor.is_available_async().await;
+                self.store_pitchfork_ready(probed);
+                probed
+            }
+        };
+        self.interpret_pitchfork_ready(ready)
+    }
+
     // ------------------------------------------------------------------------
     // Supervised JSON-RPC / ACP / CDP operations
     // ------------------------------------------------------------------------
@@ -147,7 +283,9 @@ impl ClientPool {
     async fn resolve_rpc_target(&self, target: &RpcTarget) -> Result<RpcTarget, Error> {
         match target {
             RpcTarget::Http { .. } => Ok(target.clone()),
-            RpcTarget::Stdio { .. } | RpcTarget::Ws { .. } if self.uses_pitchfork()? => {
+            RpcTarget::Stdio { .. } | RpcTarget::Ws { .. }
+                if self.uses_pitchfork_async().await? =>
+            {
                 let ep = self
                     .supervisor
                     .ensure_bridge(&BridgeSpec::Rpc {
@@ -260,7 +398,7 @@ impl ClientPool {
 
     /// List active JSON-RPC sessions (Pitchfork-supervised bridges when active, else in-process).
     pub async fn rpc_sessions(&self) -> Result<Vec<SupervisedSession>, Error> {
-        if self.uses_pitchfork()? {
+        if self.uses_pitchfork_async().await? {
             self.supervisor.sessions(Some("rpc")).await
         } else {
             Ok(self
@@ -285,7 +423,7 @@ impl ClientPool {
     /// Close JSON-RPC sessions (Pitchfork-supervised bridges + any local handles).
     pub async fn rpc_close(&self, filter: Option<&str>) -> Result<usize, Error> {
         let local = self.rpc.close(filter).await;
-        if self.uses_pitchfork()? {
+        if self.uses_pitchfork_async().await? {
             Ok(self.supervisor.close(Some("rpc"), filter).await? + local)
         } else {
             Ok(local)
@@ -298,7 +436,7 @@ impl ClientPool {
 
     /// Send a text frame on a persistent WebSocket (Pitchfork-supervised bridge when active).
     pub async fn ws_send_text(&self, key: &WsKey, text: String) -> Result<(), Error> {
-        if self.uses_pitchfork()? {
+        if self.uses_pitchfork_async().await? {
             let ep = self
                 .supervisor
                 .ensure_bridge(&BridgeSpec::Ws { key: key.clone() })
@@ -311,7 +449,7 @@ impl ClientPool {
 
     /// Send a binary frame on a persistent WebSocket (Pitchfork-supervised bridge when active).
     pub async fn ws_send_binary(&self, key: &WsKey, bytes: Vec<u8>) -> Result<(), Error> {
-        if self.uses_pitchfork()? {
+        if self.uses_pitchfork_async().await? {
             let ep = self
                 .supervisor
                 .ensure_bridge(&BridgeSpec::Ws { key: key.clone() })
@@ -329,7 +467,7 @@ impl ClientPool {
         count: usize,
         timeout_ms: Option<u64>,
     ) -> Result<Vec<WsFrame>, Error> {
-        if self.uses_pitchfork()? {
+        if self.uses_pitchfork_async().await? {
             let ep = self
                 .supervisor
                 .ensure_bridge(&BridgeSpec::Ws { key: key.clone() })
@@ -342,7 +480,7 @@ impl ClientPool {
 
     /// List active WebSocket sessions.
     pub async fn ws_sessions(&self) -> Result<Vec<SupervisedSession>, Error> {
-        if self.uses_pitchfork()? {
+        if self.uses_pitchfork_async().await? {
             self.supervisor.sessions(Some("ws")).await
         } else {
             Ok(self
@@ -367,7 +505,7 @@ impl ClientPool {
     /// Close WebSocket sessions.
     pub async fn ws_close(&self, filter: Option<&str>) -> Result<usize, Error> {
         let local = self.ws.close(filter).await;
-        if self.uses_pitchfork()? {
+        if self.uses_pitchfork_async().await? {
             Ok(self.supervisor.close(Some("ws"), filter).await? + local)
         } else {
             Ok(local)
@@ -381,7 +519,7 @@ impl ClientPool {
     async fn resolve_mcp_target(&self, target: &McpTarget) -> Result<McpTarget, Error> {
         match target {
             McpTarget::Http { .. } => Ok(target.clone()),
-            McpTarget::Stdio { .. } if self.uses_pitchfork()? => {
+            McpTarget::Stdio { .. } if self.uses_pitchfork_async().await? => {
                 let ep = self
                     .supervisor
                     .ensure_bridge(&BridgeSpec::Mcp {
@@ -399,7 +537,7 @@ impl ClientPool {
                 cdp_url,
                 headers,
                 session_id,
-            } if self.uses_pitchfork()? => {
+            } if self.uses_pitchfork_async().await? => {
                 let ep = self
                     .supervisor
                     .ensure_bridge(&BridgeSpec::WebMcp {
@@ -421,6 +559,57 @@ impl ClientPool {
     pub async fn mcp_introspect(&self, target: &McpTarget) -> Result<Introspected, Error> {
         let eff = self.resolve_mcp_target(target).await?;
         self.mcp.introspect(&eff).await
+    }
+
+    /// Fetch the MCP server catalog (`tools`, `resources`, `prompts`), taking the fast cached
+    /// bridge `GET /catalog` path whenever backed by a `nus bridge --kind mcp` or `--kind webmcp`,
+    /// and falling back to live 3-RPC `mcp_introspect` otherwise.
+    pub async fn mcp_catalog(&self, target: &McpTarget) -> Result<Introspected, Error> {
+        match target {
+            McpTarget::Stdio { .. } if self.uses_pitchfork_async().await? => {
+                let ep = self
+                    .supervisor
+                    .ensure_bridge(&BridgeSpec::Mcp {
+                        target: target.clone(),
+                        name: None,
+                        cwd: self.cwd.clone(),
+                    })
+                    .await?;
+                fetch_mcp_catalog(&ep.url, ep.token.as_deref()).await
+            }
+            McpTarget::WebMcp {
+                cdp_url,
+                headers,
+                session_id,
+            } if self.uses_pitchfork_async().await? => {
+                let ep = self
+                    .supervisor
+                    .ensure_bridge(&BridgeSpec::WebMcp {
+                        cdp_url: cdp_url.clone(),
+                        headers: headers.clone(),
+                        session_id: session_id.clone(),
+                        name: None,
+                    })
+                    .await?;
+                fetch_mcp_catalog(&ep.url, ep.token.as_deref()).await
+            }
+            McpTarget::Http { url, headers } => {
+                if let Some(base) = url.trim_end_matches('/').strip_suffix("/mcp") {
+                    let token = headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                        .and_then(|(_, v)| {
+                            v.strip_prefix("Bearer ")
+                                .or_else(|| v.strip_prefix("bearer "))
+                        });
+                    if let Ok(cat) = fetch_mcp_catalog(base, token).await {
+                        return Ok(cat);
+                    }
+                }
+                self.mcp.introspect(target).await
+            }
+            other => self.mcp.introspect(other).await,
+        }
     }
 
     pub async fn mcp_call_tool(
@@ -479,7 +668,7 @@ impl ClientPool {
         renderer: KdlRenderer,
     ) -> Result<String, Error> {
         match target {
-            McpTarget::Stdio { .. } if self.uses_pitchfork()? => {
+            McpTarget::Stdio { .. } if self.uses_pitchfork_async().await? => {
                 let ep = self
                     .supervisor
                     .ensure_bridge(&BridgeSpec::Mcp {
@@ -494,7 +683,7 @@ impl ClientPool {
                 cdp_url,
                 headers,
                 session_id,
-            } if self.uses_pitchfork()? => {
+            } if self.uses_pitchfork_async().await? => {
                 let ep = self
                     .supervisor
                     .ensure_bridge(&BridgeSpec::WebMcp {
@@ -511,7 +700,10 @@ impl ClientPool {
                     let token = headers
                         .iter()
                         .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-                        .and_then(|(_, v)| v.strip_prefix("Bearer "));
+                        .and_then(|(_, v)| {
+                            v.strip_prefix("Bearer ")
+                                .or_else(|| v.strip_prefix("bearer "))
+                        });
                     if let Ok(kdl) = fetch_usage_kdl(base, token).await {
                         return Ok(kdl);
                     }
@@ -528,7 +720,7 @@ impl ClientPool {
 
     /// List active MCP (and WebMCP) sessions.
     pub async fn mcp_sessions(&self) -> Result<Vec<SupervisedSession>, Error> {
-        if self.uses_pitchfork()? {
+        if self.uses_pitchfork_async().await? {
             let mut list = self.supervisor.sessions(Some("mcp")).await?;
             list.extend(self.supervisor.sessions(Some("webmcp")).await?);
             list.sort_by(|a, b| a.id.cmp(&b.id));
@@ -555,7 +747,7 @@ impl ClientPool {
 
     /// Close MCP (and WebMCP) sessions.
     pub async fn mcp_close(&self, filter: Option<&str>) -> Result<usize, Error> {
-        if self.uses_pitchfork()? {
+        if self.uses_pitchfork_async().await? {
             let count = self.supervisor.close(Some("mcp"), filter).await?
                 + self.supervisor.close(Some("webmcp"), filter).await?;
             let _ = self.mcp.close(filter).await;

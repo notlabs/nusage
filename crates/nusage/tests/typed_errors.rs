@@ -1218,3 +1218,130 @@ match (./query.nu --mode $usage.flags.mode) {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn grpc_server_streaming_typed_errors_validate_jsonl_envelopes() {
+    if find_nu().is_none() {
+        eprintln!("skipped: nu is not available");
+        return;
+    }
+    let dir = temp_dir("grpc-stream-errors");
+    let bin_dir = dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    std::fs::write(
+        dir.join("schemas/event.schema.json"),
+        r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"reply":{"type":"string"}},"required":["reply"],"additionalProperties":false}"#,
+    )
+    .unwrap();
+    let spec_path = dir.join("stream.usage.kdl");
+    std::fs::write(
+        &spec_path,
+        r#"name "stream"
+bin "stream"
+cmd "watch" {
+    flag "--mode <mode>" required=#true
+    output "json" framing="jsonl" default=#true {
+        schema file="schemas/event.schema.json"
+    }
+    nusage-error "NotFound" grpc_status="NOT_FOUND"
+}
+"#,
+    )
+    .unwrap();
+    let grpc_path = dir.join("stream.grpc.kdl");
+    std::fs::write(
+        &grpc_path,
+        r#"endpoint "http://127.0.0.1:50051"
+reflection #true
+cmd "watch" service="demo.StreamService" method="Watch" request="demo.WatchReq" response="demo.WatchResp" streaming="server" {
+    field "mode" flag="mode"
+}
+"#,
+    )
+    .unwrap();
+
+    let mod_path = dir.join("stream.nu");
+    let generated = generate_with(&spec_path, Some(&mod_path), &[], Some(&grpc_path)).unwrap();
+    assert!(generated.contains("nus grpc-invoke-outcome"), "{generated}");
+    assert!(generated.contains("streaming: server"), "{generated}");
+    std::fs::write(&mod_path, &generated).unwrap();
+
+    // Shim `nus` so `nus validate` delegates to the real binary while `nus grpc call --envelope`
+    // emits the exact wire envelope for streaming success, empty stream, schema-violating item,
+    // declared NOT_FOUND, and undeclared INTERNAL.
+    let real_nus = env!("CARGO_BIN_EXE_nus");
+    let shim = bin_dir.join("nus");
+    std::fs::write(
+        &shim,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = "grpc" ] && [ "$2" = "call" ]; then
+    payload=$(cat)
+    case "$payload" in
+        *'"mode":"ok"'*)
+            printf '%s\n' '{{"ok":true,"result":[{{"reply":"a"}},{{"reply":"b"}}]}}'
+            ;;
+        *'"mode":"empty"'*)
+            printf '%s\n' '{{"ok":true,"result":[]}}'
+            ;;
+        *'"mode":"bad_schema"'*)
+            printf '%s\n' '{{"ok":true,"result":[{{"wrong":123}}]}}'
+            ;;
+        *'"mode":"not_found"'*)
+            printf '%s\n' '{{"ok":false,"error":{{"status":"NOT_FOUND","message":"no stream"}}}}'
+            ;;
+        *)
+            printf '%s\n' '{{"ok":false,"error":{{"status":"INTERNAL","message":"boom"}}}}'
+            ;;
+    esac
+    exit 0
+fi
+exec "{real_nus}" "$@"
+"#
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&shim).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&shim, perms).unwrap();
+
+    let script = format!(
+        r#"use {mod_lit:?} *
+let ok_res = (stream watch --mode ok)
+let empty_res = (stream watch --mode empty)
+let bad_raised = (try {{ stream watch --mode bad_schema; false }} catch {{ true }})
+let not_found_res = (stream watch --mode not_found)
+let internal_raised = (try {{ stream watch --mode internal; false }} catch {{ true }})
+{{
+    ok_res: $ok_res,
+    empty_res: $empty_res,
+    bad_raised: $bad_raised,
+    not_found_res: $not_found_res,
+    internal_raised: $internal_raised,
+}} | to json -r
+"#,
+        mod_lit = mod_path.to_string_lossy()
+    );
+    let out = run_nu(&script, &[&bin_dir], &[]);
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        parsed["ok_res"],
+        json!({"_tag": "Ok", "value": [{"reply": "a"}, {"reply": "b"}]})
+    );
+    assert_eq!(parsed["empty_res"], json!({"_tag": "Ok", "value": []}));
+    assert_eq!(parsed["bad_raised"], json!(true));
+    assert_eq!(
+        parsed["not_found_res"],
+        json!({"_tag": "Err", "error": {"_tag": "NotFound", "data": {"status": "NOT_FOUND", "message": "no stream"}}})
+    );
+    assert_eq!(parsed["internal_raised"], json!(true));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
