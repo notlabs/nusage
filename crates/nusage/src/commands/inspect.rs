@@ -446,13 +446,18 @@ impl Run for Inspect {
         let env = super::hotpaths::env_map(cx)?;
         let script_raw: String = args.req(0)?;
         let script = resolve_path(&cwd, &script_raw);
+        let specs: Vec<PathBuf> = args
+            .get_flag_strings("spec")?
+            .into_iter()
+            .map(|p| resolve_path(&cwd, &p))
+            .collect();
         let context_json = args.get_flag::<String>("context-json")?;
         let mut context =
             crate::cli::facts(context_json.as_deref()).map_err(|e| err_at(e, span))?;
         if context.usage_env.is_none() {
             context.usage_env = Some(env.clone());
         }
-        let inspection = crate::inspect::with_context_in(&script, &context, Some(&env))
+        let inspection = crate::inspect::with_context_in(&script, &context, &specs, Some(&env))
             .map_err(|e| err_at(e.to_string(), span))?;
         Ok(PipelineData::value(
             value::from_json(inspection, span),

@@ -555,6 +555,7 @@ pub(crate) fn host_record(working_set: &mut StateWorkingSet<'_>, name: &str) -> 
 }
 
 /// What a wrapper needs to supply when it runs a script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScriptBindings {
     pub has_main: bool,
     pub main_takes_arg: bool,

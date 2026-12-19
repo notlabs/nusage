@@ -5,14 +5,80 @@
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use nusage_model::Command;
 pub use nusage_model::usage_type;
 use nusage_nu::{Def, Item, Module};
 use nusage_spec::{Diagnostic, SpecContext, Texts};
 
-use crate::calls::{self, Calls, Paths};
+use crate::calls::{self, Calls, CallsCache, Paths};
 use crate::modules;
+
+/// Reusable memoization cache across static analysis runs (primarily for `nus lsp`).
+///
+/// Caches parsed sibling script specs/bindings by `(path, content_hash)` and loaded `--spec` error catalogs.
+#[derive(Default)]
+pub struct AnalysisCache {
+    pub(crate) calls: CallsCache,
+    catalog_key: Vec<(PathBuf, u64)>,
+    catalog: Option<Arc<nusage_nu::plan::EffectCatalog>>,
+}
+
+impl AnalysisCache {
+    /// Drop all memoized specs, bindings, and loaded catalogs.
+    pub fn invalidate(&mut self) {
+        self.calls.invalidate();
+        self.catalog_key.clear();
+        self.catalog = None;
+    }
+
+    /// Invalidate cache entries potentially affected by a file change at `path`.
+    pub fn invalidate_path(&mut self, path: &Path) {
+        self.calls.invalidate_path(path);
+        let is_nu = path.extension().and_then(|e| e.to_str()) == Some("nu");
+        if !is_nu {
+            self.catalog_key.clear();
+            self.catalog = None;
+        }
+    }
+
+    fn base_catalog(&mut self, specs: &[PathBuf]) -> nusage_nu::plan::EffectCatalog {
+        if specs.is_empty() {
+            return nusage_nu::plan::EffectCatalog::with_defaults();
+        }
+        let key: Vec<(PathBuf, u64)> = specs
+            .iter()
+            .map(|p| {
+                let abs = std::path::absolute(p).unwrap_or_else(|_| p.clone());
+                let hash = std::fs::read(&abs)
+                    .map(|bytes| fnv1a_u64(&bytes))
+                    .unwrap_or(0);
+                (abs, hash)
+            })
+            .collect();
+        if key == self.catalog_key
+            && let Some(cached) = &self.catalog
+        {
+            return (**cached).clone();
+        }
+        let mut cat = nusage_nu::plan::EffectCatalog::with_defaults();
+        for spec_path in specs {
+            cat.load_spec_file(spec_path);
+        }
+        self.catalog_key = key;
+        self.catalog = Some(Arc::new(cat.clone()));
+        cat
+    }
+}
+
+fn fnv1a_u64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
 
 /// The same dependencies for execution and checking, including each called script's imports inside its definition.
 /// A package failure anywhere stops preparation.
@@ -29,11 +95,23 @@ fn prepare(
     texts: &Texts,
     facts: Option<&SpecContext>,
     caller_env: Option<&std::collections::BTreeMap<String, String>>,
+    nu_lib_dirs: Option<&[PathBuf]>,
+    cache: Option<&mut CallsCache>,
 ) -> Result<Prepared, Diagnostic> {
     let mut host = crate::mise_host::Resolver::default();
-    prepare_with_host(script, source, texts, facts, &mut host, caller_env)
+    prepare_with_host(
+        script,
+        source,
+        texts,
+        facts,
+        &mut host,
+        caller_env,
+        nu_lib_dirs,
+        cache,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_with_host(
     script: &Path,
     source: &str,
@@ -41,6 +119,8 @@ fn prepare_with_host(
     facts: Option<&SpecContext>,
     host: &mut crate::mise_host::Resolver,
     caller_env: Option<&std::collections::BTreeMap<String, String>>,
+    nu_lib_dirs: Option<&[PathBuf]>,
+    mut cache: Option<&mut CallsCache>,
 ) -> Result<Prepared, Diagnostic> {
     let context = match caller_env {
         Some(env) => modules::Context::from_env_map(env),
@@ -50,7 +130,10 @@ fn prepare_with_host(
     let wants_modules = context.has_modules();
     let wants_nu_calls = source.contains(".nu");
     let parsed_calls = if wants_modules || wants_nu_calls {
-        nusage_nu::script_calls(source, script)
+        match nu_lib_dirs {
+            Some(dirs) => nusage_nu::plan::script_calls_with_lib_dirs(source, script, dirs),
+            None => nusage_nu::script_calls(source, script),
+        }
     } else {
         Vec::new()
     };
@@ -62,12 +145,19 @@ fn prepare_with_host(
         Vec::new()
     };
     let mut calls = if wants_nu_calls {
-        calls::scan_from_calls(script, &parsed_calls, texts, facts, host)
+        calls::scan_from_calls_with_cache(
+            script,
+            &parsed_calls,
+            texts,
+            facts,
+            host,
+            cache.as_deref_mut(),
+        )
     } else {
         Calls::default()
     };
     let mut needs_mise_output = calls::script_may_invoke_mise(source) || !modules.is_empty();
-    let definitions = calls::definitions_with_host(
+    let definitions = calls::definitions_with_host_and_options(
         script,
         &mut calls,
         Paths::Absolute,
@@ -76,6 +166,8 @@ fn prepare_with_host(
         facts,
         host,
         &mut needs_mise_output,
+        nu_lib_dirs,
+        cache,
     )?;
     Ok(Prepared {
         modules,
@@ -90,6 +182,10 @@ fn prepare_with_host(
 pub struct Analysis {
     /// Signature and source mappings for each resolved public export.
     pub handlers: Vec<nusage_model::HandlerView>,
+    /// Resolved commands backed by this script file (for hover metadata and output checking).
+    pub commands: Vec<Command>,
+    /// Whether this script backs a single command directly (closed `$usage` type).
+    pub alone: bool,
     pub line: String,
     /// Only this declaration on the generated line originates in the script's Usage header.
     pub usage_span: Range<usize>,
@@ -101,19 +197,20 @@ pub struct Analysis {
     pub header: Option<Diagnostic>,
     /// Why the script cannot have a module its calls name ([`crate::modules`]), which the interpreter would refuse it for.
     pub modules: Option<String>,
+    /// Static Nu syntax, type, and closed `$usage` field diagnostics from the shared parse pass.
+    pub syntax_errors: Vec<nusage_nu::ScriptCheckError>,
     /// Static typed-error (`nusage-error`) match exhaustiveness and propagation diagnostics.
     pub error_diagnostics: Vec<nusage_nu::plan::PlanDiagnostic>,
-    /// Extra `$usage` fields valid for the resolved command (hidden flags, ancestor bindings, and `external` when `external_subcommand` is enabled).
-    pub usage_check_fields: nusage_nu::UsageCheckFields,
 }
 
 /// The analysis of the script at `script` as `source` has it, with the other scripts it reads as `texts` has them: an editor's, saved or not.
 /// The script must be one nusage runs: its shebang names it.
+#[cfg(test)]
 pub fn analyze(script: &Path, source: &str, texts: &Texts) -> Result<Analysis, Diagnostic> {
     analyze_with_context(script, source, texts, &[], None, None)
 }
 
-/// [`analyze`], with optional explicit error-catalog specs, `NU_LIB_DIRS`, and [`SpecContext`] facts.
+/// Analyzes a script with optional explicit error-catalog specs, `NU_LIB_DIRS`, and [`SpecContext`] facts.
 /// Never privately discovers unactivated `.config/mise/conf.d` files.
 pub fn analyze_with_context(
     script: &Path,
@@ -123,13 +220,14 @@ pub fn analyze_with_context(
     explicit_nu_lib_dirs: Option<&[PathBuf]>,
     spec_context: Option<&SpecContext>,
 ) -> Result<Analysis, Diagnostic> {
-    analyze_with_context_in_env(
+    analyze_with_cache_in_env(
         script,
         source,
         texts,
         specs,
         explicit_nu_lib_dirs,
         spec_context,
+        None,
         None,
     )
 }
@@ -143,6 +241,51 @@ pub(crate) fn analyze_with_context_in_env(
     spec_context: Option<&SpecContext>,
     caller_env: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<Analysis, Diagnostic> {
+    analyze_with_cache_in_env(
+        script,
+        source,
+        texts,
+        specs,
+        explicit_nu_lib_dirs,
+        spec_context,
+        caller_env,
+        None,
+    )
+}
+
+/// [`analyze_with_context`], reusing an [`AnalysisCache`] for sibling script specs/bindings and loaded error catalogs.
+pub fn analyze_with_cache(
+    script: &Path,
+    source: &str,
+    texts: &Texts,
+    specs: &[PathBuf],
+    explicit_nu_lib_dirs: Option<&[PathBuf]>,
+    spec_context: Option<&SpecContext>,
+    cache: Option<&mut AnalysisCache>,
+) -> Result<Analysis, Diagnostic> {
+    analyze_with_cache_in_env(
+        script,
+        source,
+        texts,
+        specs,
+        explicit_nu_lib_dirs,
+        spec_context,
+        None,
+        cache,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn analyze_with_cache_in_env(
+    script: &Path,
+    source: &str,
+    texts: &Texts,
+    specs: &[PathBuf],
+    explicit_nu_lib_dirs: Option<&[PathBuf]>,
+    spec_context: Option<&SpecContext>,
+    caller_env: Option<&std::collections::BTreeMap<String, String>>,
+    mut cache: Option<&mut AnalysisCache>,
+) -> Result<Analysis, Diagnostic> {
     if !calls::names_nusage(source) {
         return Err(Diagnostic::new(
             script,
@@ -152,30 +295,54 @@ pub(crate) fn analyze_with_context_in_env(
     }
     let mut texts = texts.clone();
     texts.insert(script.to_path_buf(), source.to_string());
+    let mut nu_lib_dirs = Vec::new();
+    match explicit_nu_lib_dirs {
+        Some(dirs) => nu_lib_dirs.extend(dirs.iter().cloned()),
+        None => {
+            let raw_dirs = match caller_env {
+                Some(env) => env.get("NU_LIB_DIRS").map(std::ffi::OsString::from),
+                None => std::env::var_os("NU_LIB_DIRS"),
+            };
+            if let Some(raw_dirs) = raw_dirs {
+                for dir in std::env::split_paths(&raw_dirs) {
+                    if !dir.as_os_str().is_empty() && !nu_lib_dirs.contains(&dir) {
+                        nu_lib_dirs.push(dir);
+                    }
+                }
+            }
+        }
+    }
     // What a checker needs is the type. Run as it is, the line binds the record `NUS_USAGE`
     // holds as NUON, so a harness can hold a record to the type, as the fixtures' does.
     let value = "($env.NUS_USAGE? | default \"{}\" | from nuon)";
     // The modules the script's calls get come first, as the interpreter gives them.
     let empty = SpecContext::default();
     let facts = spec_context.unwrap_or(&empty);
-    let (mut line, calls, defs, modules) =
-        match prepare(script, source, &texts, Some(facts), caller_env) {
-            Ok(prepared) => (
-                modules::uses(&prepared.modules)
-                    .into_iter()
-                    .map(|line| line + "; ")
-                    .collect::<String>(),
-                prepared.calls,
-                prepared.definitions,
-                None,
-            ),
-            Err(why) => (
-                String::new(),
-                Calls::default(),
-                Vec::new(),
-                Some(why.to_string()),
-            ),
-        };
+    let (mut line, calls, defs, modules) = match prepare(
+        script,
+        source,
+        &texts,
+        Some(facts),
+        caller_env,
+        Some(&nu_lib_dirs),
+        cache.as_deref_mut().map(|c| &mut c.calls),
+    ) {
+        Ok(prepared) => (
+            modules::uses(&prepared.modules)
+                .into_iter()
+                .map(|line| line + "; ")
+                .collect::<String>(),
+            prepared.calls,
+            prepared.definitions,
+            None,
+        ),
+        Err(why) => (
+            String::new(),
+            Calls::default(),
+            Vec::new(),
+            Some(why.to_string()),
+        ),
+    };
     let usage_start = line.len();
     let mut handlers = Vec::new();
     let (resolved_commands, header) = match command_of(script, &texts, facts, &mut handlers) {
@@ -208,12 +375,18 @@ pub(crate) fn analyze_with_context_in_env(
         line.push_str(&nusage_nu::print_line(def));
         shadows.push((start..line.len(), shadow.target.clone()));
     }
-    let mut error_catalog = nusage_nu::plan::EffectCatalog::with_defaults();
-    for spec_path in specs {
-        error_catalog.load_spec_file(spec_path);
-    }
+    let mut error_catalog = match cache {
+        Some(c) => c.base_catalog(specs),
+        None => {
+            let mut cat = nusage_nu::plan::EffectCatalog::with_defaults();
+            for spec_path in specs {
+                cat.load_spec_file(spec_path);
+            }
+            cat
+        }
+    };
     for shadow in &calls.shadows {
-        let words: Vec<&str> = shadow.name.split_whitespace().collect();
+        let words: Vec<&str> = shadow.words.iter().map(String::as_str).collect();
         let tags: Vec<&str> = shadow
             .command
             .errors
@@ -224,34 +397,10 @@ pub(crate) fn analyze_with_context_in_env(
             error_catalog.set_errors(&words, &tags);
         }
     }
-    let mut nu_lib_dirs = Vec::new();
-    match explicit_nu_lib_dirs {
-        Some(dirs) => nu_lib_dirs.extend(dirs.iter().cloned()),
-        None => {
-            let raw_dirs = match caller_env {
-                Some(env) => env.get("NU_LIB_DIRS").map(std::ffi::OsString::from),
-                None => std::env::var_os("NU_LIB_DIRS"),
-            };
-            if let Some(raw_dirs) = raw_dirs {
-                for dir in std::env::split_paths(&raw_dirs) {
-                    if !dir.as_os_str().is_empty() && !nu_lib_dirs.contains(&dir) {
-                        nu_lib_dirs.push(dir);
-                    }
-                }
-            }
-        }
-    }
     let check_src = match source.split_once('\n') {
         Some((_, rest)) => format!("{line}\n{rest}"),
         None => line.clone(),
     };
-    let mut error_diagnostics = nusage_nu::plan::check_script_errors_with_header(
-        &check_src,
-        source,
-        Some(script),
-        &nu_lib_dirs,
-        &error_catalog,
-    );
     let usage_check_fields = if let Some((primary, alone, owned)) = &resolved_commands {
         let allow_external = if *alone {
             primary.usage.external_subcommand
@@ -280,38 +429,62 @@ pub(crate) fn analyze_with_context_in_env(
     } else {
         nusage_nu::UsageCheckFields::default()
     };
-    if let Some((primary, alone, owned)) = resolved_commands {
-        let targets: Vec<Command> = if alone {
-            vec![primary]
-        } else {
-            owned
-                .into_iter()
-                .filter(|c| c.execution.handler().is_some())
-                .collect()
+    let script_abs = std::path::absolute(script).unwrap_or_else(|_| script.to_path_buf());
+    let (alone, commands, output_targets): (bool, Vec<Command>, Vec<Command>) =
+        match resolved_commands {
+            Some((primary, alone, owned)) => {
+                let targets: Vec<Command> = if alone {
+                    vec![primary.clone()]
+                } else {
+                    owned
+                        .iter()
+                        .filter(|c| {
+                            c.execution.handler().is_some()
+                                && c.execution.script() == Some(script_abs.as_path())
+                        })
+                        .cloned()
+                        .collect()
+                };
+                (alone, owned, targets)
+            }
+            None => (false, Vec::new(), Vec::new()),
         };
-        for cmd in &targets {
-            let exits = nusage_nu::plan::collect_exit_returns(
-                &check_src,
-                source,
-                Some(script),
-                cmd.execution.handler(),
-                &nu_lib_dirs,
-            );
-            error_diagnostics.extend(crate::script_contract::check_static_outputs(
-                cmd, None, &exits,
-            ));
-        }
+    let check_closed_usage = header.is_none() && line[usage_span.clone()].contains("args: record<");
+    let output_handlers: Vec<Option<String>> = output_targets
+        .iter()
+        .map(|cmd| cmd.execution.handler().map(str::to_owned))
+        .collect();
+    let static_analysis =
+        nusage_nu::plan::analyze_script_static(&nusage_nu::plan::StaticScriptCheck {
+            parse_source: &check_src,
+            header_source: source,
+            file: Some(script),
+            nu_lib_dirs: &nu_lib_dirs,
+            catalog: &error_catalog,
+            has_synthetic_prelude: true,
+            check_closed_usage,
+            extra_usage: &usage_check_fields,
+            output_handlers,
+            collect_calls: false,
+        });
+    let mut error_diagnostics = static_analysis.error_diagnostics;
+    for (cmd, (_, exits)) in output_targets.iter().zip(&static_analysis.handler_exits) {
+        error_diagnostics.extend(crate::script_contract::check_static_outputs(
+            cmd, None, exits,
+        ));
     }
     Ok(Analysis {
         handlers,
+        commands,
+        alone,
         line,
         usage_span,
         shadows,
         calls,
         header,
         modules,
+        syntax_errors: static_analysis.syntax_errors,
         error_diagnostics,
-        usage_check_fields,
     })
 }
 
@@ -338,7 +511,7 @@ pub(crate) fn runtime_with(
     texts: &Texts,
     host: &mut crate::mise_host::Resolver,
 ) -> Result<RuntimePrepared, Diagnostic> {
-    let prepared = prepare_with_host(script, source, texts, None, host, None)?;
+    let prepared = prepare_with_host(script, source, texts, None, host, None, None, None)?;
     let definitions = if prepared.modules.is_empty() && prepared.definitions.is_empty() {
         String::new()
     } else {
@@ -363,7 +536,7 @@ fn definitions_of(
     source: &str,
     facts: Option<&SpecContext>,
 ) -> Result<String, Diagnostic> {
-    let prepared = prepare(script, source, &Texts::new(), facts, None)?;
+    let prepared = prepare(script, source, &Texts::new(), facts, None, None, None)?;
     if facts.is_some()
         && let Some(finding) = prepared.calls.findings.first()
     {
@@ -404,11 +577,20 @@ fn command_of(
             )
         })?;
     let runs = |other: &Command| other.execution == command.execution;
-    let alone = commands.iter().filter(|other| runs(other)).count() == 1;
-    let script_path = command.execution.script().map(Path::to_path_buf);
+    let alone = !matches!(command.execution, nusage_model::Execution::Group)
+        && commands.iter().filter(|other| runs(other)).count() == 1;
+    let script_abs = std::path::absolute(script).unwrap_or_else(|_| script.to_path_buf());
+    let script_path = command
+        .execution
+        .script()
+        .map(Path::to_path_buf)
+        .unwrap_or(script_abs);
     let owned = commands
         .into_iter()
-        .filter(|other| other.execution.script() == script_path.as_deref())
+        .filter(|other| {
+            other.execution.script() == Some(script_path.as_path())
+                || views.iter().any(|view| view.command == other.path)
+        })
         .collect();
     Ok((command, alone, owned))
 }

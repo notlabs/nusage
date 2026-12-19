@@ -22,7 +22,7 @@ use nusage_spec::errors::{
 
 use super::analyze::static_literal_string;
 use super::catalog::EffectCatalog;
-use super::{ParsedProgram, PlanDiagnostic, build_engine, parse_program};
+use super::{ParsedProgram, PlanDiagnostic, build_engine, parse_program_with_header};
 
 /// A `Result` value flowing through expressions or bound to a variable.
 #[derive(Debug, Clone)]
@@ -262,7 +262,7 @@ pub fn check_script_errors_with_header(
     catalog: &EffectCatalog,
 ) -> Vec<PlanDiagnostic> {
     let engine = build_engine(file, nu_lib_dirs);
-    let program = parse_program(&engine, parse_source, file);
+    let program = parse_program_with_header(&engine, parse_source, header_source, file);
     check_program_errors_with_header(&program, header_source, catalog, file)
 }
 

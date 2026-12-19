@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use nusage_spec::effect::parse_catalog_kdl;
 use nusage_spec::errors::{effective_errors, parse_catalog_kdl as parse_errors_catalog_kdl};
@@ -660,15 +661,24 @@ pub struct EffectCatalog {
     authoritative_errors: std::collections::BTreeSet<CommandPath>,
 }
 
+static DEFAULT_CATALOG: LazyLock<EffectCatalog> = LazyLock::new(|| {
+    let mut cat = EffectCatalog::default();
+    let _ = cat.load_kdl(
+        DEFAULT_CATALOG_KDL,
+        Path::new("<builtin-catalog.usage.kdl>"),
+    );
+    cat
+});
+
 impl EffectCatalog {
     /// Create a catalog pre-seeded with standard workspace & core CLI effects.
     pub fn with_defaults() -> Self {
-        let mut cat = Self::default();
-        let _ = cat.load_kdl(
-            DEFAULT_CATALOG_KDL,
-            Path::new("<builtin-catalog.usage.kdl>"),
-        );
-        cat
+        DEFAULT_CATALOG.clone()
+    }
+
+    /// Borrow the cached built-in default effect catalog without cloning.
+    pub fn defaults() -> &'static Self {
+        &DEFAULT_CATALOG
     }
 
     /// Merge `nusage-effect`, `nusage-require`, and `nusage-error` declarations from a KDL string (either a multi-tool catalog or a single binary's `.usage.kdl`).
@@ -2107,5 +2117,18 @@ cmd "custom" effect="read" {
         assert_eq!(cat.resolve("mounted", &s(&["ok"])).kind, EffectKind::Read);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_catalog_is_cached_in_lazylock() {
+        assert!(std::ptr::eq(
+            EffectCatalog::defaults(),
+            EffectCatalog::defaults()
+        ));
+        let cloned = EffectCatalog::with_defaults();
+        assert_eq!(
+            EffectCatalog::defaults().resolve("git", &s(&["status"])),
+            cloned.resolve("git", &s(&["status"]))
+        );
     }
 }

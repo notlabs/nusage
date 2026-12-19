@@ -109,6 +109,125 @@
         "null"
       ],
       "description": "Package or module resolution failure, including tool version mismatches in nested callees. Null when preparation succeeds."
+    },
+    "error_diagnostics": {
+      "type": "array",
+      "description": "Static typed-error (nusage-error) match exhaustiveness, propagation, and output-contract diagnostics.",
+      "items": {
+        "type": "object",
+        "required": [
+          "level",
+          "code",
+          "message",
+          "line"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "level": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "handlers": {
+      "type": "array",
+      "description": "Resolved static subcommand handlers backed by exported Nu definitions.",
+      "items": {
+        "type": "object",
+        "required": [
+          "command",
+          "file",
+          "definition",
+          "line",
+          "span",
+          "usage_type",
+          "declaration"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "file": {
+            "type": "string"
+          },
+          "definition": {
+            "type": "string"
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "span": {
+            "type": "object",
+            "required": [
+              "start",
+              "end"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "start": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "end": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          },
+          "usage_type": {
+            "type": "string"
+          },
+          "declaration": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "file",
+              "span"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "file": {
+                "type": "string"
+              },
+              "span": {
+                "type": "object",
+                "required": [
+                  "start",
+                  "end"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "start": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "end": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "$defs": {
