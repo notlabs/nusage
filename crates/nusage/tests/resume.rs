@@ -209,23 +209,35 @@ fn single_task_previews_plans_and_observation_reject_mise_task_lists() {
         "catalog",
     ]);
     assert_eq!(edited["valid"], false);
-    for flags in [
-        vec!["plan", "--context-json", &ctx],
-        vec!["observe", "--mise"],
-    ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_nus"))
-            .env("PATH", "")
-            .args(flags)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
-        assert!(output.stdout.is_empty());
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("starts another task"),
-            "{output:?}"
-        );
-    }
+    let plan_output = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .env("PATH", "")
+        .args(["plan", "--context-json", &ctx])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(!plan_output.status.success());
+    assert!(plan_output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&plan_output.stderr).contains("starts another task"),
+        "{plan_output:?}"
+    );
+    let obs_output = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .env("PATH", "")
+        .args(["observe", "--mise"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(!obs_output.status.success());
+    let event: Value = serde_json::from_slice(&obs_output.stdout).unwrap();
+    assert_eq!(event["event"], "finished");
+    assert_eq!(event["failure"]["kind"], "validation");
+    assert!(
+        event["failure"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("starts another task"),
+        "{event}"
+    );
 }
 
 #[test]

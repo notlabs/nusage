@@ -53,20 +53,52 @@ const SPEC: &str = include_str!("nu.usage.kdl");
 
 /// Whether `nu` is asked to serve its language server, and then the rest of its arguments: `--lsp` among Nushell's own flags, before a script or a command takes the rest. usage reads the arguments by Nushell's spec; arguments it cannot read are Nushell's to refuse.
 fn lsp_requested(args: &[String]) -> Option<Vec<String>> {
-    let spec: usage::Spec = SPEC.parse().expect("Nushell's spec reads");
+    if !args.iter().any(|word| word == "--lsp") {
+        return None;
+    }
+    static PARSED_SPEC: std::sync::OnceLock<usage::Spec> = std::sync::OnceLock::new();
+    let spec = PARSED_SPEC.get_or_init(|| {
+        let mut spec: usage::Spec = SPEC.parse().expect("Nushell's spec reads");
+        // Nushell's own CLI parser takes the next word as a valued flag's argument even
+        // when it starts with `-` (e.g. `nu -c "--lsp" --lsp`).
+        for flag in &mut spec.cmd.flags {
+            if let Some(arg) = &mut flag.arg {
+                arg.double_dash = usage::SpecDoubleDashChoices::Automatic;
+            }
+        }
+        spec
+    });
     let argv: Vec<String> = std::iter::once("nu".to_string())
         .chain(args.iter().cloned())
         .collect();
-    let parsed = usage::parse::Parser::new(&spec)
+    let parsed = usage::parse::Parser::new(spec)
         .without_running_commands()
         .parse(&argv)
         .ok()?;
-    if !parsed.flags.keys().any(|flag| flag.name == "lsp") {
+    let lsp_indices: Vec<usize> = parsed
+        .tokens
+        .iter()
+        .filter(|token| {
+            !token.synthesized
+                && token.index > 0
+                && token.roles.iter().any(|role| {
+                    matches!(
+                        role,
+                        usage::parse::TokenRole::Flag { flag, .. } if flag.name == "lsp"
+                    )
+                })
+        })
+        .map(|token| token.index - 1)
+        .collect();
+    if lsp_indices.is_empty() {
         return None;
     }
-    let at = args.iter().position(|word| word == "--lsp")?;
-    let mut rest = args.to_vec();
-    rest.remove(at);
+    let rest = args
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !lsp_indices.contains(i))
+        .map(|(_, word)| word.clone())
+        .collect();
     Some(rest)
 }
 
@@ -211,6 +243,23 @@ mod tests {
         // A flag's value that reads as `--lsp` is the value, and a repeated flag takes its
         // value each time.
         assert_eq!(lsp_requested(&words("-c --lsp")), None);
+        assert_eq!(lsp_requested(&words("--config --lsp")), None);
+        assert_eq!(
+            lsp_requested(&words("-c --lsp --lsp")),
+            Some(words("-c --lsp"))
+        );
+        assert_eq!(
+            lsp_requested(&words("--lsp -c --lsp")),
+            Some(words("-c --lsp"))
+        );
+        assert_eq!(
+            lsp_requested(&words("--config --lsp --lsp -n")),
+            Some(words("--config --lsp -n"))
+        );
+        assert_eq!(
+            lsp_requested(&words("--lsp -- script.nu --lsp")),
+            Some(words("-- script.nu --lsp"))
+        );
         assert_eq!(
             lsp_requested(&words("--plugins a --plugins b --lsp")),
             Some(words("--plugins a --plugins b"))
