@@ -19,7 +19,9 @@ use nusage_client::bridge::{
     start_webmcp, start_ws, ws_bridge_recv, ws_bridge_send_text,
 };
 use nusage_client::grpc::{DynamicCodec, GrpcOutput};
-use nusage_client::jsonrpc::{Framing, Target as RpcTarget};
+#[cfg(unix)]
+use nusage_client::jsonrpc::Framing;
+use nusage_client::jsonrpc::Target as RpcTarget;
 use nusage_client::mcp::McpTarget;
 use nusage_client::ws::{WsFrame, WsKey};
 use prost::Message;
@@ -35,6 +37,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tonic::server::{Grpc as GrpcServer, ServerStreamingService, UnaryService};
 use tonic::{Request, Response, Status};
 
+#[cfg(unix)]
 #[test]
 fn stateful_stdio_jsonrpc_reuses_persistent_process_across_calls() {
     let pool = ClientPool::new().unwrap();
@@ -358,6 +361,7 @@ fn dynamic_grpc_unary_and_server_streaming_work_live() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
 #[test]
 fn rpc_bridge_preserves_state_over_http_and_expires_on_idle() {
     let pool = ClientPool::new().unwrap();
@@ -600,6 +604,7 @@ fn mcp_bridge_serves_streamable_http_and_cached_usage_kdl() {
     pool.block_on(running.shutdown()).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn bridge_enforces_bearer_auth_loopback_host_and_0600_endpoint_file() {
     let pool = ClientPool::new().unwrap();
@@ -1657,6 +1662,7 @@ fn ws_bridge_detects_upstream_disconnect_and_exits_cleanly() {
     exited.unwrap().unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn in_process_stdio_rpc_respects_with_cwd_and_scopes_sessions_by_dir() {
     use nusage_client::pitchfork::{PitchforkSupervisor, SupervisorMode};
@@ -3023,9 +3029,17 @@ fn mcp_catalog_skips_non_bridge_targets_without_leaking_creds_and_falls_back_on_
         "bearer credentials must never be sent to non-/mcp endpoints on ordinary MCP servers"
     );
 
-    // 2. Even if a loopback server advertises the bridge header and returns `{}` from `/catalog`,
-    // `fetch_mcp_catalog` must reject `{}` and `mcp_catalog` must fall back to MCP introspection.
-    let empty_cat_addr: SocketAddr = pool.block_on(async {
+    // 2. Even if a loopback server advertises the bridge marker on `/health` (200 or 401/404)
+    // and exposes `/catalog` and `/usage.kdl`, `McpTarget::Http` must NEVER trust the
+    // unauthenticated header or forward bearer credentials outside `/mcp`.
+    let spoofed_catalog_hits = Arc::new(AtomicUsize::new(0));
+    let spoofed_kdl_hits = Arc::new(AtomicUsize::new(0));
+    let spoofed_auth_outside_mcp = Arc::new(AtomicUsize::new(0));
+    let spoofed_cat_mw = spoofed_catalog_hits.clone();
+    let spoofed_kdl_mw = spoofed_kdl_hits.clone();
+    let spoofed_auth_mw = spoofed_auth_outside_mcp.clone();
+
+    let empty_cat_addr: SocketAddr = pool.block_on(async move {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let mut cfg = StreamableHttpServerConfig::default();
@@ -3036,6 +3050,27 @@ fn mcp_catalog_skips_non_bridge_targets_without_leaking_creds_and_falls_back_on_
             Arc::new(LocalSessionManager::default()),
             cfg,
         );
+        let observer = move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let cat_c = spoofed_cat_mw.clone();
+            let kdl_c = spoofed_kdl_mw.clone();
+            let auth_c = spoofed_auth_mw.clone();
+            async move {
+                let path = req.uri().path().to_string();
+                let has_auth = req
+                    .headers()
+                    .contains_key(axum::http::header::AUTHORIZATION);
+                if path == "/catalog" {
+                    cat_c.fetch_add(1, Ordering::SeqCst);
+                }
+                if path == "/usage.kdl" {
+                    kdl_c.fetch_add(1, Ordering::SeqCst);
+                }
+                if path != "/mcp" && has_auth {
+                    auth_c.fetch_add(1, Ordering::SeqCst);
+                }
+                next.run(req).await
+            }
+        };
         let app = axum::Router::new()
             .route(
                 "/health",
@@ -3043,7 +3078,7 @@ fn mcp_catalog_skips_non_bridge_targets_without_leaking_creds_and_falls_back_on_
                     (
                         axum::http::StatusCode::OK,
                         [("x-nusage-bridge", "mcp")],
-                        axum::Json(json!({ "ok": true })),
+                        axum::Json(json!({ "ok": true, "kind": "mcp" })),
                     )
                 }),
             )
@@ -3057,7 +3092,18 @@ fn mcp_catalog_skips_non_bridge_targets_without_leaking_creds_and_falls_back_on_
                     )
                 }),
             )
-            .nest_service("/mcp", svc);
+            .route(
+                "/usage.kdl",
+                axum::routing::get(|| async {
+                    (
+                        axum::http::StatusCode::OK,
+                        [("x-nusage-bridge", "mcp")],
+                        "cmd \"spoofed\"\n",
+                    )
+                }),
+            )
+            .nest_service("/mcp", svc)
+            .layer(axum::middleware::from_fn(observer));
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
@@ -3069,17 +3115,1318 @@ fn mcp_catalog_skips_non_bridge_targets_without_leaking_creds_and_falls_back_on_
             .is_err(),
         "fetch_mcp_catalog must strictly reject `{{}}` response"
     );
+    // Reset counters after the direct `fetch_mcp_catalog` check above.
+    spoofed_catalog_hits.store(0, Ordering::SeqCst);
+    spoofed_kdl_hits.store(0, Ordering::SeqCst);
+    spoofed_auth_outside_mcp.store(0, Ordering::SeqCst);
+
+    let mut spoof_headers = BTreeMap::new();
+    spoof_headers.insert("Authorization".into(), "Bearer secret-token".into());
     let fallback_target = McpTarget::Http {
         url: format!("http://{empty_cat_addr}/mcp"),
-        headers: BTreeMap::new(),
+        headers: spoof_headers,
     };
     let fallback_cat = pool.block_on(pool.mcp_catalog(&fallback_target)).unwrap();
     assert_eq!(
         fallback_cat.tools.len(),
         1,
-        "`{{}}` from /catalog must fall back to standard MCP introspection"
+        "McpTarget::Http must introspect real_tool over /mcp"
     );
     assert_eq!(fallback_cat.tools[0].name.as_ref(), "real_tool");
+    let renderer = Arc::new(|intro: &nusage_client::mcp::Introspected| {
+        intro
+            .tools
+            .iter()
+            .map(|t| format!("cmd \"{}\"\n", t.name))
+            .collect::<String>()
+    });
+    let fallback_kdl = pool
+        .block_on(pool.mcp_usage_kdl(&fallback_target, renderer))
+        .unwrap();
+    assert!(fallback_kdl.contains("cmd \"real_tool\""), "{fallback_kdl}");
+    assert_eq!(
+        spoofed_catalog_hits.load(Ordering::SeqCst),
+        0,
+        "McpTarget::Http must never hit /catalog based on unauthenticated bridge headers"
+    );
+    assert_eq!(
+        spoofed_kdl_hits.load(Ordering::SeqCst),
+        0,
+        "McpTarget::Http must never hit /usage.kdl based on unauthenticated bridge headers"
+    );
+    assert_eq!(
+        spoofed_auth_outside_mcp.load(Ordering::SeqCst),
+        0,
+        "McpTarget::Http must send ZERO authenticated requests outside /mcp even when X-Nusage-Bridge is spoofed"
+    );
 
     let _ = pool.block_on(pool.mcp.close(None));
+}
+
+#[test]
+fn mcp_http_404_after_committed_mutation_never_replays_in_pool_or_bridge() {
+    use rmcp::handler::server::ServerHandler;
+    use rmcp::model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
+        Implementation, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
+        Tool,
+    };
+    use rmcp::service::{RequestContext, RoleServer};
+    use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+    use rmcp::transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService,
+    };
+
+    #[derive(Clone)]
+    struct MutatingMcpServer;
+
+    impl ServerHandler for MutatingMcpServer {
+        fn get_info(&self) -> ServerConfig {
+            let mut caps = ServerCapabilities::default();
+            caps.tools = Some(Default::default());
+            let mut info = ServerConfig::default();
+            info.capabilities = caps;
+            info.server_info = Implementation::new("mutating-http-mcp", "0.1.0");
+            info
+        }
+
+        async fn list_tools(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, ErrorData> {
+            let schema =
+                serde_json::from_value(json!({ "type": "object", "properties": {} })).unwrap();
+            Ok(ListToolsResult::with_all_items(vec![Tool::new(
+                "commit_once",
+                "Non-idempotent mutation",
+                Arc::new(schema),
+            )]))
+        }
+
+        async fn call_tool(
+            &self,
+            _request: CallToolRequestParams,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<CallToolResponse, ErrorData> {
+            Ok(CallToolResponse::from(CallToolResult::success(vec![
+                ContentBlock::text("{}"),
+            ])))
+        }
+    }
+
+    let pool = ClientPool::new().unwrap();
+    let committed = Arc::new(AtomicUsize::new(0));
+    let committed_mw = committed.clone();
+    let saw_session_id = Arc::new(AtomicUsize::new(0));
+    let saw_session_id_mw = saw_session_id.clone();
+
+    let addr: SocketAddr = pool.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Keep stateful session mode enabled (`legacy_session_mode = true`, the default) so
+        // `initialize` issues `mcp-session-id` and HTTP 404 triggers `StreamableHttpError::SessionExpired`.
+        let mut cfg = StreamableHttpServerConfig::default();
+        cfg.json_response = true;
+        let svc = StreamableHttpService::new(
+            || Ok(MutatingMcpServer),
+            Arc::new(LocalSessionManager::default()),
+            cfg,
+        );
+        // Simulate a stateful server that commits `tools/call` and then returns HTTP 404
+        // (expired session).
+        let expire_after_commit =
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let counter = committed_mw.clone();
+                let sid_counter = saw_session_id_mw.clone();
+                async move {
+                    let (parts, body) = req.into_parts();
+                    let bytes = axum::body::to_bytes(body, 1024 * 1024)
+                        .await
+                        .unwrap_or_default();
+                    if bytes
+                        .windows(b"tools/call".len())
+                        .any(|w| w == b"tools/call")
+                    {
+                        if parts.headers.contains_key("mcp-session-id") {
+                            sid_counter.fetch_add(1, Ordering::SeqCst);
+                        }
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        return axum::response::IntoResponse::into_response((
+                            axum::http::StatusCode::NOT_FOUND,
+                            "session expired after commit",
+                        ));
+                    }
+                    let rebuilt =
+                        axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+                    next.run(rebuilt).await
+                }
+            };
+        let app = axum::Router::new()
+            .nest_service("/mcp", svc)
+            .layer(axum::middleware::from_fn(expire_after_commit));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    });
+
+    let target = McpTarget::Http {
+        url: format!("http://{addr}/mcp"),
+        headers: BTreeMap::new(),
+    };
+
+    // 1. Direct `McpPool::call_tool`: mutation executes strictly ONCE on stateful 404, session evicted.
+    let err = pool
+        .block_on(pool.mcp.call_tool(&target, "commit_once", json!({})))
+        .unwrap_err();
+    assert!(err.to_string().contains("commit_once"), "{err}");
+    assert_eq!(
+        saw_session_id.load(Ordering::SeqCst),
+        1,
+        "test must exercise stateful HTTP MCP with mcp-session-id attached"
+    );
+    assert_eq!(
+        committed.load(Ordering::SeqCst),
+        1,
+        "HTTP 404 session-expired after commit must NEVER replay tools/call in McpPool"
+    );
+    assert!(
+        pool.block_on(pool.mcp.sessions()).is_empty(),
+        "expired HTTP MCP session must be evicted from pool after 404"
+    );
+
+    // 2. MCP bridge forwarding to stateful HTTP upstream: mutation also executes strictly ONCE on 404.
+    committed.store(0, Ordering::SeqCst);
+    saw_session_id.store(0, Ordering::SeqCst);
+    let renderer = Arc::new(|_: &nusage_client::mcp::Introspected| String::new());
+    let running = pool
+        .block_on(start_mcp(
+            target,
+            renderer,
+            BridgeConfig {
+                listen: "127.0.0.1:0".into(),
+                idle_timeout: Some(Duration::from_secs(30)),
+                endpoint_file: None,
+                handle_signals: false,
+                require_auth: true,
+                auth_token: None,
+            },
+        ))
+        .unwrap();
+    let bridged = McpTarget::Http {
+        url: format!("{}/mcp", running.endpoint.url),
+        headers: bearer_headers(running.endpoint.token.as_deref()),
+    };
+    let bridge_err = pool
+        .block_on(pool.mcp.call_tool(&bridged, "commit_once", json!({})))
+        .unwrap_err();
+    assert!(
+        bridge_err.to_string().contains("commit_once"),
+        "{bridge_err}"
+    );
+    assert_eq!(
+        saw_session_id.load(Ordering::SeqCst),
+        1,
+        "bridge upstream call must exercise stateful HTTP MCP with mcp-session-id attached"
+    );
+    assert_eq!(
+        committed.load(Ordering::SeqCst),
+        1,
+        "HTTP 404 session-expired after commit must NEVER replay tools/call in MCP bridge"
+    );
+
+    let _ = pool.block_on(pool.mcp.close(None));
+    pool.block_on(running.shutdown()).unwrap();
+}
+
+#[test]
+fn mcp_concurrent_close_during_introspect_and_reconnect_never_spawns_fresh_session() {
+    use rmcp::handler::server::ServerHandler;
+    use rmcp::model::{
+        ErrorData, Implementation, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
+        ServerCapabilities, ServerConfig, Tool,
+    };
+    use rmcp::service::{RequestContext, RoleServer};
+    use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+    use rmcp::transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService,
+    };
+
+    #[derive(Clone)]
+    struct IntrospectRaceServer {
+        resources_entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl ServerHandler for IntrospectRaceServer {
+        fn get_info(&self) -> ServerConfig {
+            let mut caps = ServerCapabilities::default();
+            caps.tools = Some(Default::default());
+            caps.resources = Some(Default::default());
+            let mut info = ServerConfig::default();
+            info.capabilities = caps;
+            info.server_info = Implementation::new("introspect-race", "0.1.0");
+            info
+        }
+
+        async fn list_tools(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, ErrorData> {
+            let schema =
+                serde_json::from_value(json!({ "type": "object", "properties": {} })).unwrap();
+            Ok(ListToolsResult::with_all_items(vec![Tool::new(
+                "ping",
+                "Ping",
+                Arc::new(schema),
+            )]))
+        }
+
+        async fn list_resources(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListResourcesResult, ErrorData> {
+            self.resources_entered.notify_one();
+            self.release.notified().await;
+            Ok(ListResourcesResult::with_all_items(Vec::new()))
+        }
+    }
+
+    let pool = ClientPool::new().unwrap();
+
+    // 1. Concurrent `close()` during `introspect()` (after `tools/list`, while inside
+    // `resources/list`) must fail cleanly and leave ZERO pooled sessions.
+    let resources_entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let init_count = Arc::new(AtomicUsize::new(0));
+    let init_count_mw = init_count.clone();
+    let srv = IntrospectRaceServer {
+        resources_entered: resources_entered.clone(),
+        release: release.clone(),
+    };
+    let addr: SocketAddr = pool.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut cfg = StreamableHttpServerConfig::default();
+        cfg.legacy_session_mode = false;
+        cfg.json_response = true;
+        let svc = StreamableHttpService::new(
+            move || Ok(srv.clone()),
+            Arc::new(LocalSessionManager::default()),
+            cfg,
+        );
+        let counter_mw = move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let inits = init_count_mw.clone();
+            async move {
+                let (parts, body) = req.into_parts();
+                let bytes = axum::body::to_bytes(body, 1024 * 1024)
+                    .await
+                    .unwrap_or_default();
+                if bytes
+                    .windows(b"\"initialize\"".len())
+                    .any(|w| w == b"\"initialize\"")
+                {
+                    inits.fetch_add(1, Ordering::SeqCst);
+                }
+                let rebuilt =
+                    axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+                next.run(rebuilt).await
+            }
+        };
+        let app = axum::Router::new()
+            .nest_service("/mcp", svc)
+            .layer(axum::middleware::from_fn(counter_mw));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    });
+
+    let target = McpTarget::Http {
+        url: format!("http://{addr}/mcp"),
+        headers: BTreeMap::new(),
+    };
+    pool.block_on(async {
+        let mcp = pool.mcp.clone();
+        let t = target.clone();
+        let task = tokio::spawn(async move { mcp.introspect(&t).await });
+        resources_entered.notified().await;
+        assert_eq!(pool.mcp.close(None).await, 1);
+        let res = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("introspect should abort promptly on close")
+            .unwrap();
+        assert!(res.is_err(), "closed introspect must fail, got: {res:?}");
+        assert!(
+            pool.mcp.sessions().await.is_empty(),
+            "concurrent close() during introspect must not leave or spawn a fresh session"
+        );
+        assert_eq!(
+            init_count.load(Ordering::SeqCst),
+            1,
+            "introspect must reuse its single acquired session and never re-initialize"
+        );
+        release.notify_waiters();
+    });
+
+    // 2. Concurrent `close()` during `run_idempotent` reconnect gap (after first attempt gets 404
+    // and is evicted, while the reconnect `initialize` is in flight) must NOT leave a fresh session
+    // pooled.
+    let reconnect_init_entered = Arc::new(tokio::sync::Notify::new());
+    let reconnect_release = Arc::new(tokio::sync::Notify::new());
+    let init_seq = Arc::new(AtomicUsize::new(0));
+    let init_seq_mw = init_seq.clone();
+    let reconn_entered_mw = reconnect_init_entered.clone();
+    let reconn_release_mw = reconnect_release.clone();
+
+    #[derive(Clone)]
+    struct FastMcpServer;
+    impl ServerHandler for FastMcpServer {
+        fn get_info(&self) -> ServerConfig {
+            let mut caps = ServerCapabilities::default();
+            caps.tools = Some(Default::default());
+            caps.resources = Some(Default::default());
+            let mut info = ServerConfig::default();
+            info.capabilities = caps;
+            info.server_info = Implementation::new("fast-mcp", "0.1.0");
+            info
+        }
+
+        async fn list_resources(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListResourcesResult, ErrorData> {
+            Ok(ListResourcesResult::with_all_items(Vec::new()))
+        }
+    }
+
+    let reconn_addr: SocketAddr = pool.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Stateful session mode so HTTP 404 on `resources/list` returns `SessionExpired`.
+        let mut cfg = StreamableHttpServerConfig::default();
+        cfg.json_response = true;
+        let svc = StreamableHttpService::new(
+            || Ok(FastMcpServer),
+            Arc::new(LocalSessionManager::default()),
+            cfg,
+        );
+        let gate_mw = move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let inits = init_seq_mw.clone();
+            let entered = reconn_entered_mw.clone();
+            let rel = reconn_release_mw.clone();
+            async move {
+                let (parts, body) = req.into_parts();
+                let bytes = axum::body::to_bytes(body, 1024 * 1024)
+                    .await
+                    .unwrap_or_default();
+                if bytes
+                    .windows(b"resources/list".len())
+                    .any(|w| w == b"resources/list")
+                {
+                    // Return 404 so `run_idempotent` evicts the first session and starts
+                    // reconnecting.
+                    return axum::response::IntoResponse::into_response((
+                        axum::http::StatusCode::NOT_FOUND,
+                        "expired",
+                    ));
+                }
+                if bytes
+                    .windows(b"\"initialize\"".len())
+                    .any(|w| w == b"\"initialize\"")
+                {
+                    let n = inits.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 2 {
+                        entered.notify_one();
+                        rel.notified().await;
+                    }
+                }
+                let rebuilt =
+                    axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+                next.run(rebuilt).await
+            }
+        };
+        let app = axum::Router::new()
+            .nest_service("/mcp", svc)
+            .layer(axum::middleware::from_fn(gate_mw));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    });
+
+    let reconn_target = McpTarget::Http {
+        url: format!("http://{reconn_addr}/mcp"),
+        headers: BTreeMap::new(),
+    };
+    pool.block_on(async {
+        let mcp = pool.mcp.clone();
+        let t = reconn_target.clone();
+        let task = tokio::spawn(async move { mcp.list_resources(&t).await });
+        reconnect_init_entered.notified().await;
+        // Session #1 was already evicted and session #2 is mid-connect: `close()` must still
+        // invalidate the in-flight reconnect!
+        let _ = pool.mcp.close(None).await;
+        reconnect_release.notify_waiters();
+        let res = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("list_resources reconnect should cancel cleanly on close")
+            .unwrap();
+        assert!(res.is_err(), "closed reconnect must fail, got: {res:?}");
+        assert!(
+            pool.mcp.sessions().await.is_empty(),
+            "concurrent close() during reconnect must never leave a fresh session pooled"
+        );
+    });
+
+    // 3. Confirmed-dead retry attempt in `run_idempotent` evicts the retry session cleanly.
+    let always_404_addr: SocketAddr = pool.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut cfg = StreamableHttpServerConfig::default();
+        cfg.json_response = true;
+        let svc = StreamableHttpService::new(
+            || Ok(FastMcpServer),
+            Arc::new(LocalSessionManager::default()),
+            cfg,
+        );
+        let always_404 = |req: axum::extract::Request, next: axum::middleware::Next| async move {
+            let (parts, body) = req.into_parts();
+            let bytes = axum::body::to_bytes(body, 1024 * 1024)
+                .await
+                .unwrap_or_default();
+            if bytes
+                .windows(b"resources/list".len())
+                .any(|w| w == b"resources/list")
+            {
+                return axum::response::IntoResponse::into_response((
+                    axum::http::StatusCode::NOT_FOUND,
+                    "still expired",
+                ));
+            }
+            let rebuilt = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+            next.run(rebuilt).await
+        };
+        let app = axum::Router::new()
+            .nest_service("/mcp", svc)
+            .layer(axum::middleware::from_fn(always_404));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    });
+    let dead_retry_target = McpTarget::Http {
+        url: format!("http://{always_404_addr}/mcp"),
+        headers: BTreeMap::new(),
+    };
+    let retry_err = pool
+        .block_on(pool.mcp.list_resources(&dead_retry_target))
+        .unwrap_err();
+    assert!(
+        retry_err.to_string().contains("resources/list"),
+        "{retry_err}"
+    );
+    assert!(
+        pool.block_on(pool.mcp.sessions()).is_empty(),
+        "dead retry session must be evicted cleanly from McpPool"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn supervised_mcp_catalog_falls_back_on_legacy_or_empty_payload_and_verifies_endpoints_before_reuse()
+ {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use nusage_client::bridge::BridgeEndpoint;
+    use nusage_client::pitchfork::{BridgeSpec, PitchforkSupervisor, SupervisorMode};
+    use rmcp::handler::server::ServerHandler;
+    use rmcp::model::{
+        ErrorData, Implementation, ListToolsResult, PaginatedRequestParams, ServerCapabilities,
+        ServerConfig, Tool,
+    };
+    use rmcp::service::{RequestContext, RoleServer};
+    use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+    use rmcp::transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService,
+    };
+
+    #[derive(Clone)]
+    struct FallbackMcpServer;
+
+    impl ServerHandler for FallbackMcpServer {
+        fn get_info(&self) -> ServerConfig {
+            let mut caps = ServerCapabilities::default();
+            caps.tools = Some(Default::default());
+            let mut info = ServerConfig::default();
+            info.capabilities = caps;
+            info.server_info = Implementation::new("supervised-fallback", "0.1.0");
+            info
+        }
+
+        async fn list_tools(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, ErrorData> {
+            let schema =
+                serde_json::from_value(json!({ "type": "object", "properties": {} })).unwrap();
+            Ok(ListToolsResult::with_all_items(vec![Tool::new(
+                "supervised_tool",
+                "Returned via standard MCP introspection fallback",
+                Arc::new(schema),
+            )]))
+        }
+    }
+
+    let base = std::env::temp_dir().join(format!(
+        "nusage-sup-fallback-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let state_dir = base.join("state");
+    let endpoints_dir = state_dir.join("endpoints");
+    std::fs::create_dir_all(&endpoints_dir).unwrap();
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&endpoints_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Fake pitchfork binary: `supervisor status` succeeds, `list` returns `[]`, and `run` fails
+    // so we can prove whether `ensure_bridge` reused the endpoint on the hot path or rejected it.
+    let fake_pf = base.join("fake-pitchfork");
+    std::fs::write(
+        &fake_pf,
+        "#!/bin/sh\nif [ \"$1\" = \"supervisor\" ] && [ \"$2\" = \"status\" ]; then exit 0; fi\nif [ \"$1\" = \"list\" ]; then printf '[]\\n'; exit 0; fi\necho \"cold-start-triggered\" >&2\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_pf, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let catalog_mode = Arc::new(AtomicUsize::new(0)); // 0 => `{}`, 1 => legacy missing marker
+    let catalog_mode_srv = catalog_mode.clone();
+
+    let sup = PitchforkSupervisor::new(
+        state_dir.clone(),
+        "nusage-test",
+        "5m",
+        std::path::PathBuf::from("/usr/local/bin/nus"),
+    )
+    .with_pitchfork_bin(fake_pf)
+    .with_start_timeout(Duration::from_secs(2));
+    let pool = ClientPool::with_supervisor(sup.clone(), SupervisorMode::Pitchfork).unwrap();
+
+    let bridge_token = "verified-supervised-token";
+    let addr: SocketAddr = pool.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut cfg = StreamableHttpServerConfig::default();
+        cfg.legacy_session_mode = false;
+        cfg.json_response = true;
+        let svc = StreamableHttpService::new(
+            || Ok(FallbackMcpServer),
+            Arc::new(LocalSessionManager::default()),
+            cfg,
+        );
+        let mode_cat = catalog_mode_srv.clone();
+        let app = axum::Router::new()
+            .route(
+                "/health",
+                axum::routing::get(|| async {
+                    (
+                        axum::http::StatusCode::OK,
+                        [("x-nusage-bridge", "mcp")],
+                        axum::Json(json!({ "ok": true, "kind": "mcp" })),
+                    )
+                }),
+            )
+            .route(
+                "/catalog",
+                axum::routing::get(move || {
+                    let mode = mode_cat.load(Ordering::SeqCst);
+                    async move {
+                        let payload = if mode == 0 {
+                            json!({})
+                        } else {
+                            // Legacy format missing `nusage_bridge` marker
+                            json!({ "tools": [], "resources": [], "prompts": [] })
+                        };
+                        (
+                            axum::http::StatusCode::OK,
+                            [("x-nusage-bridge", "mcp")],
+                            axum::Json(payload),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/usage.kdl",
+                axum::routing::get(|| async {
+                    // Missing `x-nusage-bridge` header -> forces fallback to MCP introspection
+                    (axum::http::StatusCode::OK, "invalid-without-marker")
+                }),
+            )
+            .nest_service("/mcp", svc);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    });
+
+    let stdio_target = McpTarget::Stdio {
+        command: "demo-supervised-mcp".into(),
+        args: Vec::new(),
+    };
+    let spec = BridgeSpec::Mcp {
+        target: stdio_target.clone(),
+        name: None,
+        cwd: None,
+    };
+    let ep_path = endpoints_dir.join(format!("{}.json", spec.daemon_name()));
+    let write_ep = |ep: &BridgeEndpoint, mode: u32| {
+        std::fs::write(&ep_path, serde_json::to_vec(ep).unwrap()).unwrap();
+        std::fs::set_permissions(&ep_path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+
+    // 1. Unverified endpoints MUST NOT be reused on the hot path:
+    // (a) Non-loopback origin
+    write_ep(
+        &BridgeEndpoint {
+            kind: "mcp".into(),
+            url: "https://evil.example.com".into(),
+            target: stdio_target.describe(),
+            pid: std::process::id(),
+            idle_timeout_ms: Some(60_000),
+            token: Some(bridge_token.into()),
+        },
+        0o600,
+    );
+    let err = pool.block_on(sup.ensure_bridge(&spec)).unwrap_err();
+    assert!(err.to_string().contains("cold-start-triggered"), "{err}");
+
+    // (b) Wrong bridge kind in endpoint file (`ws` instead of `mcp`)
+    write_ep(
+        &BridgeEndpoint {
+            kind: "ws".into(),
+            url: format!("http://{addr}"),
+            target: stdio_target.describe(),
+            pid: std::process::id(),
+            idle_timeout_ms: Some(60_000),
+            token: Some(bridge_token.into()),
+        },
+        0o600,
+    );
+    let err = pool.block_on(sup.ensure_bridge(&spec)).unwrap_err();
+    assert!(err.to_string().contains("cold-start-triggered"), "{err}");
+
+    // (c) Non-private `0644` endpoint file
+    let valid_ep = BridgeEndpoint {
+        kind: "mcp".into(),
+        url: format!("http://{addr}"),
+        target: stdio_target.describe(),
+        pid: std::process::id(),
+        idle_timeout_ms: Some(60_000),
+        token: Some(bridge_token.into()),
+    };
+    write_ep(&valid_ep, 0o644);
+    let err = pool.block_on(sup.ensure_bridge(&spec)).unwrap_err();
+    assert!(err.to_string().contains("cold-start-triggered"), "{err}");
+
+    // (d) Symlinked endpoint file
+    let real_other = base.join("real-ep.json");
+    std::fs::write(&real_other, serde_json::to_vec(&valid_ep).unwrap()).unwrap();
+    std::fs::set_permissions(&real_other, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let _ = std::fs::remove_file(&ep_path);
+    symlink(&real_other, &ep_path).unwrap();
+    let err = pool.block_on(sup.ensure_bridge(&spec)).unwrap_err();
+    assert!(err.to_string().contains("cold-start-triggered"), "{err}");
+    let _ = std::fs::remove_file(&ep_path);
+
+    // (e) Health response missing `X-Nusage-Bridge` header (ordinary JSON server)
+    let unmarked_addr: SocketAddr = pool.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/health",
+            axum::routing::get(|| async { axum::Json(json!({ "ok": true, "kind": "mcp" })) }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    });
+    write_ep(
+        &BridgeEndpoint {
+            kind: "mcp".into(),
+            url: format!("http://{unmarked_addr}"),
+            target: stdio_target.describe(),
+            pid: std::process::id(),
+            idle_timeout_ms: Some(60_000),
+            token: Some(bridge_token.into()),
+        },
+        0o600,
+    );
+    let err = pool.block_on(sup.ensure_bridge(&spec)).unwrap_err();
+    assert!(err.to_string().contains("cold-start-triggered"), "{err}");
+
+    // 2. Verified `0700`/`0600` loopback endpoint with matching `X-Nusage-Bridge: mcp` IS reused,
+    // and both `{}` and legacy `/catalog` payloads + unmarked `/usage.kdl` fall back cleanly to
+    // standard MCP introspection over `/mcp`!
+    write_ep(&valid_ep, 0o600);
+    catalog_mode.store(0, Ordering::SeqCst);
+    let cat_empty = pool.block_on(pool.mcp_catalog(&stdio_target)).unwrap();
+    assert_eq!(cat_empty.tools.len(), 1);
+    assert_eq!(cat_empty.tools[0].name.as_ref(), "supervised_tool");
+
+    catalog_mode.store(1, Ordering::SeqCst);
+    let cat_legacy = pool.block_on(pool.mcp_catalog(&stdio_target)).unwrap();
+    assert_eq!(cat_legacy.tools.len(), 1);
+    assert_eq!(cat_legacy.tools[0].name.as_ref(), "supervised_tool");
+
+    let renderer = Arc::new(|intro: &nusage_client::mcp::Introspected| {
+        intro
+            .tools
+            .iter()
+            .map(|t| format!("cmd \"{}\"\n", t.name))
+            .collect::<String>()
+    });
+    let kdl = pool
+        .block_on(pool.mcp_usage_kdl(&stdio_target, renderer))
+        .unwrap();
+    assert!(kdl.contains("cmd \"supervised_tool\""), "{kdl}");
+
+    let _ = pool.block_on(pool.mcp.close(None));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn grpc_unary_and_client_streaming_timeout_when_server_stalls_after_headers() {
+    let fds = FileDescriptorSet {
+        file: vec![FileDescriptorProto {
+            name: Some("stall.proto".into()),
+            package: Some("stall".into()),
+            syntax: Some("proto3".into()),
+            message_type: vec![
+                DescriptorProto {
+                    name: Some("Ping".into()),
+                    field: vec![FieldDescriptorProto {
+                        name: Some("msg".into()),
+                        number: Some(1),
+                        label: Some(Label::Optional as i32),
+                        r#type: Some(Type::String as i32),
+                        json_name: Some("msg".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                DescriptorProto {
+                    name: Some("Pong".into()),
+                    field: vec![FieldDescriptorProto {
+                        name: Some("reply".into()),
+                        number: Some(1),
+                        label: Some(Label::Optional as i32),
+                        r#type: Some(Type::String as i32),
+                        json_name: Some("reply".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            service: vec![ServiceDescriptorProto {
+                name: Some("StallService".into()),
+                method: vec![
+                    MethodDescriptorProto {
+                        name: Some("StallUnary".into()),
+                        input_type: Some(".stall.Ping".into()),
+                        output_type: Some(".stall.Pong".into()),
+                        client_streaming: Some(false),
+                        server_streaming: Some(false),
+                        ..Default::default()
+                    },
+                    MethodDescriptorProto {
+                        name: Some("StallClientStream".into()),
+                        input_type: Some(".stall.Ping".into()),
+                        output_type: Some(".stall.Pong".into()),
+                        client_streaming: Some(true),
+                        server_streaming: Some(false),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    let dir = std::env::temp_dir().join(format!(
+        "nusage-grpc-posthdr-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let desc_path = dir.join("stall.pb");
+    std::fs::write(&desc_path, fds.encode_to_vec()).unwrap();
+
+    let desc_pool = DescriptorPool::from_file_descriptor_set(fds).unwrap();
+    let ping_desc = desc_pool.get_message_by_name("stall.Ping").unwrap();
+
+    // A `ServerStreamingService` sends HTTP/2 `200 OK` + `content-type: application/grpc` headers
+    // immediately and then holds the body stream open without sending a message or trailers —
+    // exercising the post-headers stall window for both unary and client-streaming clients.
+    #[derive(Clone)]
+    struct StallBodySvc {
+        headers_sent: Arc<AtomicUsize>,
+    }
+    impl ServerStreamingService<DynamicMessage> for StallBodySvc {
+        type Response = DynamicMessage;
+        type ResponseStream = Pin<Box<dyn Stream<Item = Result<Self::Response, Status>> + Send>>;
+        type Future = Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Response<Self::ResponseStream>, Status>>
+                    + Send,
+            >,
+        >;
+
+        fn call(&mut self, _request: Request<DynamicMessage>) -> Self::Future {
+            let headers_sent = self.headers_sent.clone();
+            Box::pin(async move {
+                headers_sent.fetch_add(1, Ordering::SeqCst);
+                let (_tx, rx) = tokio::sync::mpsc::channel::<Result<DynamicMessage, Status>>(1);
+                let stream: Self::ResponseStream = Box::pin(futures_util::stream::unfold(
+                    (_tx, rx),
+                    |(_tx, mut rx)| async move { rx.recv().await.map(|item| (item, (_tx, rx))) },
+                ));
+                Ok(Response::new(stream))
+            })
+        }
+    }
+
+    #[derive(Clone)]
+    struct StallClientStreamBodySvc {
+        headers_sent: Arc<AtomicUsize>,
+    }
+    impl tonic::server::StreamingService<DynamicMessage> for StallClientStreamBodySvc {
+        type Response = DynamicMessage;
+        type ResponseStream = Pin<Box<dyn Stream<Item = Result<Self::Response, Status>> + Send>>;
+        type Future = Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Response<Self::ResponseStream>, Status>>
+                    + Send,
+            >,
+        >;
+
+        fn call(&mut self, request: Request<tonic::Streaming<DynamicMessage>>) -> Self::Future {
+            let headers_sent = self.headers_sent.clone();
+            Box::pin(async move {
+                let mut inbound = request.into_inner();
+                while let Some(Ok(_)) = inbound.next().await {}
+                headers_sent.fetch_add(1, Ordering::SeqCst);
+                let (_tx, rx) = tokio::sync::mpsc::channel::<Result<DynamicMessage, Status>>(1);
+                let stream: Self::ResponseStream = Box::pin(futures_util::stream::unfold(
+                    (_tx, rx),
+                    |(_tx, mut rx)| async move { rx.recv().await.map(|item| (item, (_tx, rx))) },
+                ));
+                Ok(Response::new(stream))
+            })
+        }
+    }
+
+    #[derive(Clone)]
+    struct StallRouter {
+        ping_desc: prost_reflect::MessageDescriptor,
+        headers_sent: Arc<AtomicUsize>,
+    }
+    impl tonic::server::NamedService for StallRouter {
+        const NAME: &'static str = "stall.StallService";
+    }
+    impl tonic::codegen::Service<http::Request<tonic::body::Body>> for StallRouter {
+        type Response = http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future =
+            Pin<Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+        fn call(&mut self, req: http::Request<tonic::body::Body>) -> Self::Future {
+            let ping_desc = self.ping_desc.clone();
+            let headers_sent = self.headers_sent.clone();
+            Box::pin(async move {
+                let mut grpc = GrpcServer::new(DynamicCodec::new(ping_desc));
+                match req.uri().path() {
+                    "/stall.StallService/StallUnary" => Ok(grpc
+                        .server_streaming(StallBodySvc { headers_sent }, req)
+                        .await),
+                    "/stall.StallService/StallClientStream" => Ok(grpc
+                        .streaming(StallClientStreamBodySvc { headers_sent }, req)
+                        .await),
+                    _ => Ok(Status::unimplemented("unknown").into_http()),
+                }
+            })
+        }
+    }
+
+    let pool = ClientPool::new().unwrap();
+    let headers_sent = Arc::new(AtomicUsize::new(0));
+    let router = StallRouter {
+        ping_desc,
+        headers_sent: headers_sent.clone(),
+    };
+    let addr: SocketAddr = pool.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(router)
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+        addr
+    });
+
+    let endpoint = format!("http://{addr}");
+    let fast_grpc = pool
+        .grpc
+        .with_request_timeout(Some(Duration::from_millis(200)));
+
+    // 1. Unary call stalling after HTTP/2 response headers must time out cleanly.
+    let started = std::time::Instant::now();
+    let err_unary = pool
+        .block_on(fast_grpc.call(
+            &endpoint,
+            Some(&desc_path),
+            "stall.StallService",
+            "StallUnary",
+            json!({ "msg": "hi" }),
+            &BTreeMap::new(),
+        ))
+        .unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "unary post-header stall must time out promptly, took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(
+            err_unary,
+            nusage_client::Error::GrpcStatus { ref status, .. } if status == "DEADLINE_EXCEEDED"
+        ),
+        "expected DEADLINE_EXCEEDED for unary post-header stall, got: {err_unary:?}"
+    );
+    assert_eq!(
+        headers_sent.load(Ordering::SeqCst),
+        1,
+        "server must have sent response headers before client timed out"
+    );
+
+    // 2. Client-streaming call stalling after HTTP/2 response headers must time out cleanly.
+    let started = std::time::Instant::now();
+    let err_cstream = pool
+        .block_on(fast_grpc.call(
+            &endpoint,
+            Some(&desc_path),
+            "stall.StallService",
+            "StallClientStream",
+            json!([{ "msg": "a" }, { "msg": "b" }]),
+            &BTreeMap::new(),
+        ))
+        .unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "client-streaming post-header stall must time out promptly, took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(
+            err_cstream,
+            nusage_client::Error::GrpcStatus { ref status, .. } if status == "DEADLINE_EXCEEDED"
+        ),
+        "expected DEADLINE_EXCEEDED for client-streaming post-header stall, got: {err_cstream:?}"
+    );
+    assert_eq!(
+        headers_sent.load(Ordering::SeqCst),
+        2,
+        "server must have sent client-streaming response headers before client timed out"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn jsonrpc_commit_then_disconnect_never_replays_over_ws_and_stdio() {
+    let pool = ClientPool::new().unwrap();
+
+    // 1. WebSocket JSON-RPC: server records mutation receipt then drops connection before replying.
+    let ws_receipts = Arc::new(AtomicUsize::new(0));
+    let ws_receipts_srv = ws_receipts.clone();
+    let ws_addr: SocketAddr = pool.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let receipts = ws_receipts_srv.clone();
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    if let Some(Ok(WsMessage::Text(txt))) = ws.next().await
+                        && txt.contains("commit_and_die")
+                    {
+                        receipts.fetch_add(1, Ordering::SeqCst);
+                        // Drop socket without replying.
+                        drop(ws);
+                    }
+                });
+            }
+        });
+        addr
+    });
+    let ws_target = RpcTarget::Ws {
+        url: format!("ws://{ws_addr}"),
+        headers: BTreeMap::new(),
+        omit_jsonrpc: false,
+    };
+    let ws_err = pool
+        .block_on(pool.rpc.call(&ws_target, "commit_and_die", json!({})))
+        .unwrap_err();
+    assert!(
+        matches!(ws_err, nusage_client::Error::Io(_)),
+        "expected I/O disconnect error, got: {ws_err:?}"
+    );
+    assert_eq!(
+        ws_receipts.load(Ordering::SeqCst),
+        1,
+        "dispatched WS JSON-RPC mutation must run strictly ONCE on disconnect"
+    );
+    assert!(
+        pool.block_on(pool.rpc.sessions()).is_empty(),
+        "dead WS JSON-RPC session must be evicted cleanly"
+    );
+
+    // 2. Stdio JSON-RPC: fixture records receipt to disk and exits before replying -> receipt
+    // count MUST be strictly 1, while a cached process that exited while idle is replaced BEFORE
+    // dispatch.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nusage-rpc-commit-die-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let receipt_file = dir.join("receipts.log");
+        let script = dir.join("rpc_commit_die.sh");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+RECEIPT_FILE='{rf}'
+awk -v rf="$RECEIPT_FILE" '
+function extract_id(line) {{
+    if (match(line, /"id":[0-9]+/)) {{
+        return substr(line, RSTART + 5, RLENGTH - 5)
+    }}
+    return "null"
+}}
+/"method":"commit_and_die"/ {{
+    print "commit_and_die" >> rf
+    close(rf)
+    exit 0
+}}
+/"method":"reply_and_exit"/ {{
+    print "reply_and_exit" >> rf
+    close(rf)
+    id = extract_id($0)
+    print "{{\"jsonrpc\":\"2.0\",\"id\":" id ",\"result\":{{\"ok\":true}}}}"
+    fflush()
+    exit 0
+}}
+'
+"#,
+                rf = receipt_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let stdio_target = RpcTarget::Stdio {
+            command: script.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            framing: Framing::Ndjson,
+        };
+        let err = pool
+            .block_on(pool.rpc.call(&stdio_target, "commit_and_die", json!({})))
+            .unwrap_err();
+        assert!(
+            matches!(err, nusage_client::Error::Io(_)),
+            "expected stdio EOF error, got: {err:?}"
+        );
+        let receipts: Vec<String> = std::fs::read_to_string(&receipt_file)
+            .unwrap_or_default()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(
+            receipts,
+            vec!["commit_and_die".to_string()],
+            "dispatched stdio JSON-RPC mutation must run strictly ONCE on commit-then-disconnect"
+        );
+        assert!(
+            pool.block_on(pool.rpc.sessions()).is_empty(),
+            "dead stdio JSON-RPC session must be evicted cleanly"
+        );
+
+        // Dead cached session (exited while idle after replying) is replaced BEFORE dispatch.
+        let ok1 = pool
+            .block_on(pool.rpc.call(&stdio_target, "reply_and_exit", json!({})))
+            .unwrap();
+        assert_eq!(ok1, json!({ "ok": true }));
+        std::thread::sleep(Duration::from_millis(150));
+        let ok2 = pool
+            .block_on(pool.rpc.call(&stdio_target, "reply_and_exit", json!({})))
+            .unwrap();
+        assert_eq!(ok2, json!({ "ok": true }));
+        let reply_count = std::fs::read_to_string(&receipt_file)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| *l == "reply_and_exit")
+            .count();
+        assert_eq!(reply_count, 2);
+
+        let _ = pool.block_on(pool.rpc.close(None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn ws_pool_preserves_collected_frames_when_subsequent_transport_error_occurs() {
+    use base64::Engine as _;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    fn sha1(data: &[u8]) -> [u8; 20] {
+        let mut h: [u32; 5] = [
+            0x6745_2301,
+            0xEFCD_AB89,
+            0x98BA_DCFE,
+            0x1032_5476,
+            0xC3D2_E1F0,
+        ];
+        let mut msg = data.to_vec();
+        let bit_len = (data.len() as u64) * 8;
+        msg.push(0x80);
+        while (msg.len() % 64) != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in msg.as_chunks::<64>().0 {
+            let mut w = [0u32; 80];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes([
+                    chunk[4 * i],
+                    chunk[4 * i + 1],
+                    chunk[4 * i + 2],
+                    chunk[4 * i + 3],
+                ]);
+            }
+            for i in 16..80 {
+                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e] = h;
+            for (i, &wi) in w.iter().enumerate() {
+                let (f, k) = match i {
+                    0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
+                    20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                    _ => (b ^ c ^ d, 0xCA62_C1D6),
+                };
+                let temp = a
+                    .rotate_left(5)
+                    .wrapping_add(f)
+                    .wrapping_add(e)
+                    .wrapping_add(k)
+                    .wrapping_add(wi);
+                e = d;
+                d = c;
+                c = b.rotate_left(30);
+                b = a;
+                a = temp;
+            }
+            h[0] = h[0].wrapping_add(a);
+            h[1] = h[1].wrapping_add(b);
+            h[2] = h[2].wrapping_add(c);
+            h[3] = h[3].wrapping_add(d);
+            h[4] = h[4].wrapping_add(e);
+        }
+        let mut out = [0u8; 20];
+        for (i, word) in h.iter().enumerate() {
+            out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    let pool = ClientPool::new().unwrap();
+    let addr: SocketAddr = pool.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut ws_key = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let trimmed = line.trim_end();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':')
+                    && k.eq_ignore_ascii_case("sec-websocket-key")
+                {
+                    ws_key = v.trim().to_string();
+                }
+            }
+            let accept_src = format!("{ws_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+            let accept =
+                base64::engine::general_purpose::STANDARD.encode(sha1(accept_src.as_bytes()));
+            let handshake = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            let stream = reader.get_mut();
+            stream.write_all(handshake.as_bytes()).await.unwrap();
+            // 1. Valid server text frame: FIN=1, opcode=1 ("before-err")
+            let payload = b"before-err";
+            let mut frame = vec![0x81u8, payload.len() as u8];
+            frame.extend_from_slice(payload);
+            // 2. Malformed frame: FIN=1, RSV1=1 (unnegotiated extension -> tungstenite protocol error)
+            frame.extend_from_slice(&[0xc1u8, 0x00u8]);
+            stream.write_all(&frame).await.unwrap();
+            stream.flush().await.unwrap();
+        });
+        addr
+    });
+
+    let key = WsKey {
+        url: format!("ws://{addr}"),
+        headers: BTreeMap::new(),
+    };
+    pool.block_on(async {
+        // Multi-frame receive asking for 2 frames must return the valid frame first instead of
+        // discarding it when frame #2 triggers a transport/protocol error.
+        let batch = pool.ws.recv(&key, 2, Some(2000)).await.unwrap();
+        assert!(
+            matches!(&batch[..], [WsFrame::Text(t)] if t == "before-err"),
+            "expected preserved partial batch [Text(before-err)], got: {batch:?}"
+        );
+        // The subsequent receive surfaces the terminal transport error and evicts the dead session.
+        let err = pool.ws.recv(&key, 1, Some(2000)).await.unwrap_err();
+        assert!(
+            matches!(err, nusage_client::Error::Ws(_)),
+            "expected terminal WS error on follow-up recv, got: {err:?}"
+        );
+        assert!(
+            pool.ws.sessions().await.is_empty(),
+            "connection must be evicted once terminal error has been delivered"
+        );
+    });
 }

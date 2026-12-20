@@ -23,9 +23,8 @@ use serde_json::Value;
 use tokio::runtime::Runtime;
 
 use crate::bridge::{
-    KdlRenderer, bearer_headers, bridge_base_url_if_loopback_mcp, fetch_mcp_catalog,
-    fetch_usage_kdl, is_nusage_mcp_bridge, ws_bridge_recv, ws_bridge_send_binary,
-    ws_bridge_send_text,
+    KdlRenderer, bearer_headers, fetch_mcp_catalog, fetch_usage_kdl, ws_bridge_recv,
+    ws_bridge_send_binary, ws_bridge_send_text,
 };
 use crate::jsonrpc::{RpcEvent, StreamedCall, Target as RpcTarget};
 use crate::mcp::{Introspected, McpTarget};
@@ -574,7 +573,7 @@ impl ClientPool {
         self.mcp.introspect(&eff).await
     }
 
-    /// Fetch the MCP server catalog (`tools`, `resources`, `prompts`), taking the fast cached bridge `GET /catalog` path whenever backed by a `nus bridge --kind mcp` or `--kind webmcp`, and falling back to live 3-RPC `mcp_introspect` otherwise.
+    /// Fetch the MCP server catalog (`tools`, `resources`, `prompts`), taking the fast cached bridge `GET /catalog` path only for verified Pitchfork-supervised bridges and falling back cleanly to standard MCP introspection (`McpPool::introspect`) otherwise or when `/catalog` is invalid/legacy.
     pub async fn mcp_catalog(&self, target: &McpTarget) -> Result<Introspected, Error> {
         match target {
             McpTarget::Stdio { .. } if self.uses_pitchfork_async().await? => {
@@ -586,7 +585,14 @@ impl ClientPool {
                         cwd: self.cwd.clone(),
                     })
                     .await?;
-                fetch_mcp_catalog(&ep.url, ep.token.as_deref()).await
+                if let Ok(cat) = fetch_mcp_catalog(&ep.url, ep.token.as_deref()).await {
+                    return Ok(cat);
+                }
+                let eff = McpTarget::Http {
+                    url: format!("{}/mcp", ep.url.trim_end_matches('/')),
+                    headers: bearer_headers(ep.token.as_deref()),
+                };
+                self.mcp.introspect(&eff).await
             }
             McpTarget::WebMcp {
                 cdp_url,
@@ -602,24 +608,14 @@ impl ClientPool {
                         name: None,
                     })
                     .await?;
-                fetch_mcp_catalog(&ep.url, ep.token.as_deref()).await
-            }
-            McpTarget::Http { url, headers } => {
-                if let Some(base) = bridge_base_url_if_loopback_mcp(url)
-                    && is_nusage_mcp_bridge(&base).await
-                {
-                    let token = headers
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-                        .and_then(|(_, v)| {
-                            v.strip_prefix("Bearer ")
-                                .or_else(|| v.strip_prefix("bearer "))
-                        });
-                    if let Ok(cat) = fetch_mcp_catalog(&base, token).await {
-                        return Ok(cat);
-                    }
+                if let Ok(cat) = fetch_mcp_catalog(&ep.url, ep.token.as_deref()).await {
+                    return Ok(cat);
                 }
-                self.mcp.introspect(target).await
+                let eff = McpTarget::Http {
+                    url: format!("{}/mcp", ep.url.trim_end_matches('/')),
+                    headers: bearer_headers(ep.token.as_deref()),
+                };
+                self.mcp.introspect(&eff).await
             }
             other => self.mcp.introspect(other).await,
         }
@@ -674,7 +670,7 @@ impl ClientPool {
             .await
     }
 
-    /// Fetch self-contained Usage KDL for an MCP server — taking the fast cached `/usage.kdl` path whenever backed by a `nus bridge --kind mcp` or `--kind webmcp`, and falling back to live introspection.
+    /// Fetch self-contained Usage KDL for an MCP server — taking the fast cached `/usage.kdl` path only for verified Pitchfork-supervised bridges and falling back cleanly to live MCP introspection otherwise or when `/usage.kdl` is unavailable.
     pub async fn mcp_usage_kdl(
         &self,
         target: &McpTarget,
@@ -690,7 +686,15 @@ impl ClientPool {
                         cwd: self.cwd.clone(),
                     })
                     .await?;
-                fetch_usage_kdl(&ep.url, ep.token.as_deref()).await
+                if let Ok(kdl) = fetch_usage_kdl(&ep.url, ep.token.as_deref()).await {
+                    return Ok(kdl);
+                }
+                let eff = McpTarget::Http {
+                    url: format!("{}/mcp", ep.url.trim_end_matches('/')),
+                    headers: bearer_headers(ep.token.as_deref()),
+                };
+                let intro = self.mcp.introspect(&eff).await?;
+                Ok(renderer(&intro))
             }
             McpTarget::WebMcp {
                 cdp_url,
@@ -706,24 +710,14 @@ impl ClientPool {
                         name: None,
                     })
                     .await?;
-                fetch_usage_kdl(&ep.url, ep.token.as_deref()).await
-            }
-            McpTarget::Http { url, headers } => {
-                if let Some(base) = bridge_base_url_if_loopback_mcp(url)
-                    && is_nusage_mcp_bridge(&base).await
-                {
-                    let token = headers
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-                        .and_then(|(_, v)| {
-                            v.strip_prefix("Bearer ")
-                                .or_else(|| v.strip_prefix("bearer "))
-                        });
-                    if let Ok(kdl) = fetch_usage_kdl(&base, token).await {
-                        return Ok(kdl);
-                    }
+                if let Ok(kdl) = fetch_usage_kdl(&ep.url, ep.token.as_deref()).await {
+                    return Ok(kdl);
                 }
-                let intro = self.mcp.introspect(target).await?;
+                let eff = McpTarget::Http {
+                    url: format!("{}/mcp", ep.url.trim_end_matches('/')),
+                    headers: bearer_headers(ep.token.as_deref()),
+                };
+                let intro = self.mcp.introspect(&eff).await?;
                 Ok(renderer(&intro))
             }
             other => {

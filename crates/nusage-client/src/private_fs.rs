@@ -1,4 +1,4 @@
-//! Secure private directory and credential file helpers (symlink rejection, owner/`0700`+`0600` verification on Unix, and RAII cleanup guards on error).
+//! Secure private directory and credential file helpers (symlink rejection, owner/`0700`+`0600` verification on Unix, explicit fail-closed behavior on non-Unix, and RAII cleanup guards on error).
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -14,6 +14,7 @@ pub(crate) struct TempFileGuard {
 }
 
 impl TempFileGuard {
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn new(path: PathBuf) -> Self {
         Self { path: Some(path) }
     }
@@ -46,7 +47,10 @@ mod imp {
     use std::os::unix::fs::DirBuilderExt;
     use std::path::Path;
 
-    use rustix::fs::{FileType, Mode, OFlags, fchmod, fstat, mkdirat, open, openat, renameat};
+    use rustix::fs::{
+        AtFlags, FileType, Mode, OFlags, fchmod, fstat, mkdirat, open, openat, renameat, statat,
+        unlinkat,
+    };
     use rustix::io::Errno;
     use rustix::process::{Uid, geteuid};
 
@@ -60,6 +64,45 @@ mod imp {
 
     fn io_err(kind: ErrorKind, msg: impl Into<String>) -> Error {
         Error::Io(std::io::Error::new(kind, msg.into()))
+    }
+
+    fn verify_dir_fd_strict<Fd: AsFd>(fd: Fd, path: &Path) -> Result<(), Error> {
+        let stat = fstat(&fd).map_err(|e| {
+            io_err(
+                std::io::Error::from(e).kind(),
+                format!("stat private directory `{}`: {e}", path.display()),
+            )
+        })?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+            return Err(io_err(
+                ErrorKind::InvalidInput,
+                format!("expected private directory `{}`", path.display()),
+            ));
+        }
+        let me = geteuid();
+        if Uid::from_raw(stat.st_uid) != me {
+            return Err(io_err(
+                ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to use directory `{}` owned by uid {} (expected {})",
+                    path.display(),
+                    stat.st_uid,
+                    me.as_raw()
+                ),
+            ));
+        }
+        let current = Mode::from_raw_mode(stat.st_mode).intersection(ALL_PERM_BITS);
+        if !current.intersection(GROUP_OTHER_BITS).is_empty() {
+            return Err(io_err(
+                ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to use private directory `{}` with non-private mode {:o}",
+                    path.display(),
+                    current.bits()
+                ),
+            ));
+        }
+        Ok(())
     }
 
     fn verify_and_tighten_dir_fd<Fd: AsFd>(fd: Fd, path: &Path) -> Result<(), Error> {
@@ -116,6 +159,48 @@ mod imp {
         Ok(())
     }
 
+    fn verify_private_file_fd_readonly<Fd: AsFd>(fd: Fd, path: &Path) -> Result<(), Error> {
+        let stat = fstat(&fd).map_err(|e| {
+            let io = std::io::Error::from(e);
+            io_err(
+                io.kind(),
+                format!("stat private file `{}`: {io}", path.display()),
+            )
+        })?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            return Err(io_err(
+                ErrorKind::InvalidInput,
+                format!("refusing to read non-regular file `{}`", path.display()),
+            ));
+        }
+        let me = geteuid();
+        if Uid::from_raw(stat.st_uid) != me {
+            return Err(io_err(
+                ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to read private file `{}` owned by uid {} (expected {})",
+                    path.display(),
+                    stat.st_uid,
+                    me.as_raw()
+                ),
+            ));
+        }
+        let group_other = Mode::from_raw_mode(stat.st_mode).intersection(GROUP_OTHER_BITS);
+        if !group_other.is_empty() {
+            return Err(io_err(
+                ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to read private file `{}` with non-private mode {:o}",
+                    path.display(),
+                    Mode::from_raw_mode(stat.st_mode)
+                        .intersection(ALL_PERM_BITS)
+                        .bits()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     fn verify_and_tighten_file_fd<Fd: AsFd>(fd: Fd, path: &Path) -> Result<(), Error> {
         let stat = fstat(&fd).map_err(|e| {
             io_err(
@@ -168,6 +253,62 @@ mod imp {
             }
         }
         Ok(())
+    }
+
+    /// Open a caller-selected parent directory without changing permissions on any existing directory, rejecting symlinks and non-directories.
+    fn open_caller_parent_dir(path: &Path, create_if_missing: bool) -> Result<OwnedFd, Error> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(io_err(
+                        ErrorKind::PermissionDenied,
+                        format!("refusing to use symlinked directory `{}`", path.display()),
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(io_err(
+                        ErrorKind::InvalidInput,
+                        format!("expected directory `{}`", path.display()),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound && create_if_missing => {
+                std::fs::create_dir_all(path)?;
+            }
+            Err(err) => return Err(Error::Io(err)),
+        }
+
+        let fd = open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(|e| match e {
+            Errno::LOOP => io_err(
+                ErrorKind::PermissionDenied,
+                format!("refusing to use symlinked directory `{}`", path.display()),
+            ),
+            other => {
+                let io = std::io::Error::from(other);
+                io_err(
+                    io.kind(),
+                    format!("open directory `{}`: {io}", path.display()),
+                )
+            }
+        })?;
+        let stat = fstat(&fd).map_err(|e| {
+            io_err(
+                std::io::Error::from(e).kind(),
+                format!("stat directory `{}`: {e}", path.display()),
+            )
+        })?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+            return Err(io_err(
+                ErrorKind::InvalidInput,
+                format!("expected directory `{}`", path.display()),
+            ));
+        }
+        Ok(fd)
     }
 
     pub(super) fn open_verified_private_dir(path: &Path) -> Result<OwnedFd, Error> {
@@ -322,14 +463,48 @@ mod imp {
                 format!("invalid private file path `{}`", path.display()),
             )
         })?;
-        let dir_fd = open_verified_private_dir(parent)?;
-        if let Ok(meta) = std::fs::symlink_metadata(path)
-            && meta.file_type().is_symlink()
-        {
-            return Err(io_err(
-                ErrorKind::PermissionDenied,
-                format!("refusing to overwrite symlink `{}`", path.display()),
-            ));
+        // Preserve permissions on caller-selected existing parent directories (such as CWD or
+        // `/tmp`), while still rejecting symlinks and creating the endpoint file itself `0600`.
+        let dir_fd = open_caller_parent_dir(parent, true)?;
+        match statat(&dir_fd, file_name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => {
+                let kind = FileType::from_raw_mode(st.st_mode);
+                if kind == FileType::Symlink {
+                    return Err(io_err(
+                        ErrorKind::PermissionDenied,
+                        format!("refusing to overwrite symlink `{}`", path.display()),
+                    ));
+                }
+                if kind != FileType::RegularFile {
+                    return Err(io_err(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to overwrite non-regular file `{}`",
+                            path.display()
+                        ),
+                    ));
+                }
+                let me = geteuid();
+                if Uid::from_raw(st.st_uid) != me {
+                    return Err(io_err(
+                        ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing to overwrite file `{}` owned by uid {} (expected {})",
+                            path.display(),
+                            st.st_uid,
+                            me.as_raw()
+                        ),
+                    ));
+                }
+            }
+            Err(Errno::NOENT) => {}
+            Err(e) => {
+                let io = std::io::Error::from(e);
+                return Err(io_err(
+                    io.kind(),
+                    format!("stat target file `{}`: {io}", path.display()),
+                ));
+            }
         }
         let tmp_name = format!(".{file_name}.tmp.{}", uuid::Uuid::new_v4().simple());
         let guard = write_private_file_in_fd(&dir_fd, parent, &tmp_name, |f| {
@@ -348,208 +523,211 @@ mod imp {
     }
 
     pub(super) fn read_and_unlink_private_file(path: &Path) -> Result<String, Error> {
-        let fd =
-            open(path, OFlags::RDONLY | OFlags::NOFOLLOW, Mode::empty()).map_err(|e| match e {
-                Errno::LOOP => io_err(
-                    ErrorKind::PermissionDenied,
-                    format!(
-                        "refusing to read symlinked credential file `{}`",
-                        path.display()
-                    ),
-                ),
-                other => {
-                    let io = std::io::Error::from(other);
-                    io_err(
-                        io.kind(),
-                        format!("open credential file `{}`: {io}", path.display()),
-                    )
-                }
-            })?;
-        let stat = fstat(&fd).map_err(|e| {
-            let io = std::io::Error::from(e);
-            io_err(
-                io.kind(),
-                format!("stat credential file `{}`: {io}", path.display()),
-            )
-        })?;
-        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-            return Err(io_err(
-                ErrorKind::InvalidInput,
-                format!("refusing to read non-regular file `{}`", path.display()),
-            ));
-        }
-        let me = geteuid();
-        if Uid::from_raw(stat.st_uid) != me {
-            return Err(io_err(
-                ErrorKind::PermissionDenied,
-                format!(
-                    "refusing to read credential file `{}` owned by uid {} (expected {})",
-                    path.display(),
-                    stat.st_uid,
-                    me.as_raw()
-                ),
-            ));
-        }
-        let group_other = Mode::from_raw_mode(stat.st_mode).intersection(GROUP_OTHER_BITS);
-        if !group_other.is_empty() {
-            return Err(io_err(
-                ErrorKind::PermissionDenied,
-                format!(
-                    "refusing to read credential file `{}` with non-private mode {:o}",
-                    path.display(),
-                    Mode::from_raw_mode(stat.st_mode)
-                        .intersection(ALL_PERM_BITS)
-                        .bits()
-                ),
-            ));
-        }
-        // Only unlink after ownership, file type, symlink, and mode checks succeed.
-        let _unlink_guard = TempFileGuard::new(path.to_path_buf());
-        let mut file = File::from(fd);
-        let mut raw = String::new();
-        file.read_to_string(&mut raw)?;
-        Ok(raw)
-    }
-}
-
-#[cfg(not(unix))]
-mod imp {
-    use std::fs::{File, OpenOptions};
-    use std::io::{ErrorKind, Read as _, Write as _};
-    use std::path::Path;
-
-    use super::TempFileGuard;
-    use crate::Error;
-
-    fn io_err(kind: ErrorKind, msg: impl Into<String>) -> Error {
-        Error::Io(std::io::Error::new(kind, msg.into()))
-    }
-
-    pub(super) fn ensure_dir_no_symlink(path: &Path) -> Result<(), Error> {
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(io_err(
-                        ErrorKind::PermissionDenied,
-                        format!(
-                            "refusing to use symlinked private directory `{}`",
-                            path.display()
-                        ),
-                    ));
-                }
-                if !meta.is_dir() {
-                    return Err(io_err(
-                        ErrorKind::InvalidInput,
-                        format!("expected private directory `{}`", path.display()),
-                    ));
-                }
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                if let Some(parent) = path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    match std::fs::symlink_metadata(parent) {
-                        Ok(_) => {}
-                        Err(pe) if pe.kind() == ErrorKind::NotFound => {
-                            std::fs::create_dir_all(parent)?;
-                        }
-                        Err(pe) => return Err(Error::Io(pe)),
-                    }
-                }
-                match std::fs::create_dir(path) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-                    Err(e) => return Err(Error::Io(e)),
-                }
-                let meta = std::fs::symlink_metadata(path)?;
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(io_err(
-                        ErrorKind::PermissionDenied,
-                        format!("refusing to use non-directory `{}`", path.display()),
-                    ));
-                }
-            }
-            Err(err) => return Err(Error::Io(err)),
-        }
-        Ok(())
-    }
-
-    pub(super) fn write_private_file_in_path<F>(
-        dir_path: &Path,
-        file_name: &str,
-        write_fn: F,
-    ) -> Result<TempFileGuard, Error>
-    where
-        F: FnOnce(&mut File) -> Result<(), Error>,
-    {
-        ensure_dir_no_symlink(dir_path)?;
-        let full_path = dir_path.join(file_name);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&full_path)?;
-        let guard = TempFileGuard::new(full_path);
-        write_fn(&mut file)?;
-        file.sync_all()?;
-        Ok(guard)
-    }
-
-    pub(super) fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), Error> {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let file_name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        let file_name = path.file_name().ok_or_else(|| {
             io_err(
                 ErrorKind::InvalidInput,
-                format!("invalid private file path `{}`", path.display()),
+                format!("invalid credential file path `{}`", path.display()),
             )
         })?;
-        ensure_dir_no_symlink(parent)?;
-        if let Ok(meta) = std::fs::symlink_metadata(path)
-            && meta.file_type().is_symlink()
-        {
-            return Err(io_err(
-                ErrorKind::PermissionDenied,
-                format!("refusing to overwrite symlink `{}`", path.display()),
-            ));
-        }
-        let tmp_name = format!(".{file_name}.tmp.{}", uuid::Uuid::new_v4().simple());
-        let guard = write_private_file_in_path(parent, &tmp_name, |f| {
-            f.write_all(bytes)?;
-            Ok(())
-        })?;
-        std::fs::rename(guard.path(), path)?;
-        let _ = guard.disarm();
-        Ok(())
-    }
-
-    pub(super) fn read_and_unlink_private_file(path: &Path) -> Result<String, Error> {
-        let meta = std::fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() {
-            return Err(io_err(
+        let parent_fd = open_caller_parent_dir(parent, false)?;
+        let fd = openat(
+            &parent_fd,
+            file_name,
+            OFlags::RDONLY | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(|e| match e {
+            Errno::LOOP => io_err(
                 ErrorKind::PermissionDenied,
                 format!(
                     "refusing to read symlinked credential file `{}`",
                     path.display()
                 ),
-            ));
-        }
-        if !meta.is_file() {
-            return Err(io_err(
-                ErrorKind::InvalidInput,
-                format!("refusing to read non-regular file `{}`", path.display()),
-            ));
-        }
-        let mut file = File::open(path)?;
-        let _unlink_guard = TempFileGuard::new(path.to_path_buf());
+            ),
+            other => {
+                let io = std::io::Error::from(other);
+                io_err(
+                    io.kind(),
+                    format!("open credential file `{}`: {io}", path.display()),
+                )
+            }
+        })?;
+        verify_private_file_fd_readonly(&fd, path)?;
+        // Secondary RAII cleanup guard handles early I/O errors during read; successful reads
+        // explicitly unlink via `unlinkat` on the verified parent directory fd and propagate any
+        // unlink failure before accepting the credentials.
+        let unlink_guard = TempFileGuard::new(path.to_path_buf());
+        let mut file = File::from(fd);
         let mut raw = String::new();
         file.read_to_string(&mut raw)?;
+        let unlink_res = unlinkat(&parent_fd, file_name, AtFlags::empty());
+        let _ = unlink_guard.disarm();
+        unlink_res.map_err(|e| {
+            let io = std::io::Error::from(e);
+            io_err(
+                io.kind(),
+                format!("unlink credential file `{}`: {io}", path.display()),
+            )
+        })?;
         Ok(raw)
+    }
+
+    pub(super) fn read_verified_private_file_in_subdir(
+        state_dir: &Path,
+        subdir: &str,
+        file_name: &str,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let state_fd = match open(
+            state_dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(Errno::LOOP) => {
+                return Err(io_err(
+                    ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to use symlinked private directory `{}`",
+                        state_dir.display()
+                    ),
+                ));
+            }
+            Err(other) => {
+                let io = std::io::Error::from(other);
+                return Err(io_err(
+                    io.kind(),
+                    format!("open private directory `{}`: {io}", state_dir.display()),
+                ));
+            }
+        };
+        verify_dir_fd_strict(&state_fd, state_dir)?;
+
+        let sub_path = state_dir.join(subdir);
+        let sub_fd = match openat(
+            &state_fd,
+            subdir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(Errno::LOOP) => {
+                return Err(io_err(
+                    ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to use symlinked private directory `{}`",
+                        sub_path.display()
+                    ),
+                ));
+            }
+            Err(other) => {
+                let io = std::io::Error::from(other);
+                return Err(io_err(
+                    io.kind(),
+                    format!("open private directory `{}`: {io}", sub_path.display()),
+                ));
+            }
+        };
+        verify_dir_fd_strict(&sub_fd, &sub_path)?;
+
+        let full_path = sub_path.join(file_name);
+        let file_fd = match openat(
+            &sub_fd,
+            file_name,
+            OFlags::RDONLY | OFlags::NOFOLLOW,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(Errno::LOOP) => {
+                return Err(io_err(
+                    ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to read symlinked private file `{}`",
+                        full_path.display()
+                    ),
+                ));
+            }
+            Err(other) => {
+                let io = std::io::Error::from(other);
+                return Err(io_err(
+                    io.kind(),
+                    format!("open private file `{}`: {io}", full_path.display()),
+                ));
+            }
+        };
+        verify_private_file_fd_readonly(&file_fd, &full_path)?;
+        let mut file = File::from(file_fd);
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(Some(bytes))
     }
 }
 
-/// Ensure `dir` exists as a verified private directory (no symlinks, owner-only `0700` on Unix).
+#[cfg(not(unix))]
+mod imp {
+    use std::fs::File;
+    use std::io::ErrorKind;
+    use std::path::Path;
+
+    use super::TempFileGuard;
+    use crate::Error;
+
+    fn unsupported_private_fs(op: &str, path: &Path) -> Error {
+        Error::Io(std::io::Error::new(
+            ErrorKind::Unsupported,
+            format!(
+                "refusing to {op} `{}` without OS-enforced private owner/ACL verification on this platform (use `NUSAGE_SUPERVISOR=inprocess` or run without credential/endpoint files)",
+                path.display()
+            ),
+        ))
+    }
+
+    pub(super) fn ensure_private_dir(path: &Path) -> Result<(), Error> {
+        Err(unsupported_private_fs("initialize private directory", path))
+    }
+
+    pub(super) fn create_private_file_in_subdir<F>(
+        state_dir: &Path,
+        subdir: &str,
+        file_name: &str,
+        _write_fn: F,
+    ) -> Result<TempFileGuard, Error>
+    where
+        F: FnOnce(&mut File) -> Result<(), Error>,
+    {
+        Err(unsupported_private_fs(
+            "create private file",
+            &state_dir.join(subdir).join(file_name),
+        ))
+    }
+
+    pub(super) fn write_private_file_atomic(path: &Path, _bytes: &[u8]) -> Result<(), Error> {
+        Err(unsupported_private_fs("write private file", path))
+    }
+
+    pub(super) fn read_and_unlink_private_file(path: &Path) -> Result<String, Error> {
+        Err(unsupported_private_fs("read private credential file", path))
+    }
+
+    pub(super) fn read_verified_private_file_in_subdir(
+        state_dir: &Path,
+        subdir: &str,
+        file_name: &str,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        Err(unsupported_private_fs(
+            "read verified private file",
+            &state_dir.join(subdir).join(file_name),
+        ))
+    }
+}
+
+/// Ensure `dir` exists as a verified private managed directory (no symlinks, owner-only `0700` on Unix; fails closed on unsupported platforms).
 pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), Error> {
     #[cfg(unix)]
     {
@@ -558,7 +736,7 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), Error> {
     }
     #[cfg(not(unix))]
     {
-        imp::ensure_dir_no_symlink(dir)
+        imp::ensure_private_dir(dir)
     }
 }
 
@@ -572,28 +750,36 @@ pub(crate) fn create_private_file_in_subdir<F>(
 where
     F: FnOnce(&mut File) -> Result<(), Error>,
 {
-    let sub_path = state_dir.join(subdir);
     #[cfg(unix)]
     {
+        let sub_path = state_dir.join(subdir);
         let state_fd = imp::open_verified_private_dir(state_dir)?;
         let sub_fd = imp::open_verified_private_subdir(&state_fd, subdir, &sub_path)?;
         imp::write_private_file_in_fd(&sub_fd, &sub_path, file_name, write_fn)
     }
     #[cfg(not(unix))]
     {
-        imp::ensure_dir_no_symlink(state_dir)?;
-        imp::write_private_file_in_path(&sub_path, file_name, write_fn)
+        imp::create_private_file_in_subdir(state_dir, subdir, file_name, write_fn)
     }
 }
 
-/// Atomically write a private `0600` file inside a verified private parent directory.
+/// Atomically write a private `0600` file without altering permissions on an existing caller-selected parent directory (still rejecting symlinks).
 pub(crate) fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     imp::write_private_file_atomic(path, bytes)
 }
 
-/// Verify that `path` is a private regular file (not a symlink, owned by current user, no group/other permissions on Unix), read its contents from the verified descriptor, and unlink it immediately afterward.
+/// Verify that `path` is a private regular file (not a symlink, owned by current user, no group/other permissions on Unix), read its contents from the verified descriptor, and unlink it — propagating any unlink failure before returning credentials.
 pub(crate) fn read_and_unlink_private_file(path: &Path) -> Result<String, Error> {
     imp::read_and_unlink_private_file(path)
+}
+
+/// Read `state_dir/subdir/file_name` only after verifying that `state_dir`, `subdir`, and the target file are non-symlink, owner-matched, and private (no group/other bits on Unix).
+pub(crate) fn read_verified_private_file_in_subdir(
+    state_dir: &Path,
+    subdir: &str,
+    file_name: &str,
+) -> Result<Option<Vec<u8>>, Error> {
+    imp::read_verified_private_file_in_subdir(state_dir, subdir, file_name)
 }
 
 /// Verify that a directory is not a symlink before scanning/cleaning files inside it.
@@ -608,8 +794,6 @@ pub(crate) fn unique_json_name(prefix: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
-
     use super::*;
 
     fn test_temp_dir(label: &str) -> PathBuf {
@@ -620,8 +804,11 @@ mod tests {
         ))
     }
 
+    #[cfg(unix)]
     #[test]
     fn write_failure_after_creation_cleans_up_file_via_raii_guard() {
+        use std::io::Write as _;
+
         let base = test_temp_dir("write-fail");
         let name = unique_json_name("hdr");
         let expected = base.join("headers").join(&name);
@@ -643,6 +830,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn rejects_symlinked_dirs_symlinked_files_and_world_readable_files() {
+        use std::io::Write as _;
         use std::os::unix::fs::{PermissionsExt, symlink};
 
         let base = test_temp_dir("symlinks");
@@ -698,5 +886,132 @@ mod tests {
         assert!(!valid.exists(), "valid credential file must be unlinked");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_file_atomic_preserves_existing_0755_parent_dir_mode() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let base = test_temp_dir("preserve-0755");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ep = base.join("ep.json");
+        write_private_file_atomic(&ep, br#"{"token":"secret"}"#).unwrap();
+
+        let parent_mode = std::fs::metadata(&base).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            parent_mode, 0o755,
+            "write_private_file_atomic must preserve existing caller directory permissions"
+        );
+        let file_mode = std::fs::metadata(&ep).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "endpoint file itself must be 0600");
+
+        // Symlinked target file is still rejected.
+        let sym_target = base.join("sym-ep.json");
+        symlink(&ep, &sym_target).unwrap();
+        let err = write_private_file_atomic(&sym_target, b"{}").unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+
+        // Symlinked parent directory is still rejected.
+        let sym_parent = base.join("sym-parent");
+        symlink(&base, &sym_parent).unwrap();
+        let err = write_private_file_atomic(&sym_parent.join("ep2.json"), b"{}").unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_and_unlink_rejects_unremovable_file_in_0500_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = test_temp_dir("readonly-dir");
+        let ro_dir = base.join("ro");
+        std::fs::create_dir_all(&ro_dir).unwrap();
+        let cred = ro_dir.join("headers.json");
+        std::fs::write(&cred, r#"{"Authorization":"Bearer stuck"}"#).unwrap();
+        std::fs::set_permissions(&cred, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let res = read_and_unlink_private_file(&cred);
+
+        // Restore write bit before assertions/cleanup so temp dir can always be removed.
+        let _ = std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o700));
+        let err = res.expect_err("must reject credential file when unlink fails in 0500 dir");
+        assert!(
+            err.to_string().contains("unlink credential file"),
+            "expected unlink error, got: {err}"
+        );
+        assert!(cred.exists(), "file could not be unlinked in 0500 dir");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_verified_private_file_in_subdir_enforces_dir_and_file_privacy() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let base = test_temp_dir("read-verified");
+        let state = base.join("state");
+        let endpoints = state.join("endpoints");
+        std::fs::create_dir_all(&endpoints).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&endpoints, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let ep = endpoints.join("mcp-demo.json");
+        std::fs::write(&ep, br#"{"ok":true}"#).unwrap();
+        std::fs::set_permissions(&ep, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Valid 0700/0700/0600 succeeds.
+        let bytes = read_verified_private_file_in_subdir(&state, "endpoints", "mcp-demo.json")
+            .unwrap()
+            .expect("verified bytes");
+        assert_eq!(bytes, br#"{"ok":true}"#);
+
+        // Non-private file (0644) is rejected.
+        std::fs::set_permissions(&ep, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            read_verified_private_file_in_subdir(&state, "endpoints", "mcp-demo.json").is_err()
+        );
+        std::fs::set_permissions(&ep, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Non-private endpoints dir (0755) is rejected.
+        std::fs::set_permissions(&endpoints, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            read_verified_private_file_in_subdir(&state, "endpoints", "mcp-demo.json").is_err()
+        );
+        std::fs::set_permissions(&endpoints, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Symlinked file is rejected.
+        let sym = endpoints.join("mcp-sym.json");
+        symlink(&ep, &sym).unwrap();
+        assert!(read_verified_private_file_in_subdir(&state, "endpoints", "mcp-sym.json").is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn non_unix_private_fs_fails_closed() {
+        let base = test_temp_dir("non-unix-fail-closed");
+        for err in [
+            ensure_private_dir(&base).unwrap_err(),
+            create_private_file_in_subdir(&base, "headers", "h.json", |_| Ok(())).unwrap_err(),
+            write_private_file_atomic(&base.join("ep.json"), b"{}").unwrap_err(),
+            read_and_unlink_private_file(&base.join("headers.json")).unwrap_err(),
+            read_verified_private_file_in_subdir(&base, "endpoints", "ep.json").unwrap_err(),
+        ] {
+            assert!(
+                matches!(err, Error::Io(ref io) if io.kind() == std::io::ErrorKind::Unsupported),
+                "expected Unsupported fail-closed error, got: {err:?}"
+            );
+        }
+        assert!(
+            !base.exists(),
+            "fail-closed non-Unix operations must not create directories or files"
+        );
     }
 }

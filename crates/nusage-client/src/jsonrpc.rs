@@ -148,7 +148,8 @@ impl RpcConnection {
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
@@ -823,6 +824,9 @@ impl RpcPool {
         {
             return Ok(existing.clone());
         }
+        if let Some(stale) = map.remove(&key) {
+            stale.close().await;
+        }
         let conn = match target {
             Target::Stdio {
                 command,
@@ -859,6 +863,34 @@ impl RpcPool {
         Ok(conn)
     }
 
+    async fn evict_if_same(&self, target: &Target, conn: &RpcConnection) {
+        let key = self.conn_key(target);
+        let removed = {
+            let mut map = self.conns.lock().await;
+            if map
+                .get(&key)
+                .is_some_and(|cur| Arc::ptr_eq(&cur.alive, &conn.alive))
+            {
+                map.remove(&key)
+            } else {
+                None
+            }
+        };
+        if let Some(stale) = removed {
+            stale.close().await;
+        }
+    }
+
+    /// Ensure a pooled connection is alive before dispatching request bytes, replacing a cached connection that died externally while idle without ever replaying dispatched calls.
+    async fn connect_live_before_dispatch(&self, target: &Target) -> Result<RpcConnection, Error> {
+        let conn = self.connect(target).await?;
+        if !conn.is_alive() {
+            self.evict_if_same(target, &conn).await;
+            return self.connect(target).await;
+        }
+        Ok(conn)
+    }
+
     /// Check whether a pooled stdio/WS connection for `target` exists and is currently alive.
     pub async fn is_connected_alive(&self, target: &Target) -> bool {
         let key = self.conn_key(target);
@@ -875,6 +907,8 @@ impl RpcPool {
     }
 
     /// Invoke a JSON-RPC 2.0 method with an optional top-level `sessionId` (flat-session CDP).
+    ///
+    /// Replaces a dead cached session before dispatch and evicts dead sessions on disconnect, but never replays an already-dispatched request because the server may have already committed a non-idempotent mutation before closing the transport.
     pub async fn call_with_session(
         &self,
         target: &Target,
@@ -901,22 +935,14 @@ impl RpcPool {
                 extract_result(val)
             }
             Target::Stdio { .. } | Target::Ws { .. } => {
-                let conn = self.connect(target).await?;
-                match conn
-                    .request_with_timeout(method, params.clone(), session_id, self.request_timeout)
-                    .await
-                {
-                    Ok(v) => Ok(v),
-                    Err(Error::Io(_)) | Err(Error::Ws(_)) if !conn.is_alive() => {
-                        let key = self.conn_key(target);
-                        self.conns.lock().await.remove(&key);
-                        let fresh = self.connect(target).await?;
-                        fresh
-                            .request_with_timeout(method, params, session_id, self.request_timeout)
-                            .await
-                    }
-                    Err(other) => Err(other),
+                let conn = self.connect_live_before_dispatch(target).await?;
+                let res = conn
+                    .request_with_timeout(method, params, session_id, self.request_timeout)
+                    .await;
+                if res.is_err() && !conn.is_alive() {
+                    self.evict_if_same(target, &conn).await;
                 }
+                res
             }
         }
     }
@@ -973,14 +999,19 @@ impl RpcPool {
                 Ok(StreamedCall { events, result })
             }
             Target::Stdio { .. } | Target::Ws { .. } => {
-                let conn = self.connect(target).await?;
-                conn.request_streaming_with_timeout(
-                    method,
-                    params,
-                    session_id,
-                    self.request_timeout,
-                )
-                .await
+                let conn = self.connect_live_before_dispatch(target).await?;
+                let res = conn
+                    .request_streaming_with_timeout(
+                        method,
+                        params,
+                        session_id,
+                        self.request_timeout,
+                    )
+                    .await;
+                if res.is_err() && !conn.is_alive() {
+                    self.evict_if_same(target, &conn).await;
+                }
+                res
             }
         }
     }
@@ -1015,8 +1046,12 @@ impl RpcPool {
                 Ok(())
             }
             Target::Stdio { .. } | Target::Ws { .. } => {
-                let conn = self.connect(target).await?;
-                conn.notify(method, params, session_id).await
+                let conn = self.connect_live_before_dispatch(target).await?;
+                let res = conn.notify(method, params, session_id).await;
+                if res.is_err() && !conn.is_alive() {
+                    self.evict_if_same(target, &conn).await;
+                }
+                res
             }
         }
     }
@@ -1110,9 +1145,14 @@ impl RpcPool {
                 Ok(serde_json::from_str(&text)?)
             }
             Target::Stdio { .. } | Target::Ws { .. } => {
-                let conn = self.connect(target).await?;
-                conn.wait_event(method, after_seq, session_id, timeout)
-                    .await
+                let conn = self.connect_live_before_dispatch(target).await?;
+                let res = conn
+                    .wait_event(method, after_seq, session_id, timeout)
+                    .await;
+                if res.is_err() && !conn.is_alive() {
+                    self.evict_if_same(target, &conn).await;
+                }
+                res
             }
         }
     }

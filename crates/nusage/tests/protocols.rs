@@ -300,6 +300,7 @@ fn cli_spec_exposes_bridge_headers_file_ws_binary_and_mcp_webmcp_session_id() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn cli_rpc_call_honors_raw_flag_compact_vs_pretty() {
     use std::io::Write;
@@ -357,6 +358,7 @@ fn cli_rpc_call_honors_raw_flag_compact_vs_pretty() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn cli_bridge_reads_0600_headers_file_and_unlinks_it() {
     use std::io::{BufRead, BufReader, Read, Write};
@@ -546,11 +548,93 @@ fn cli_bridge_reads_0600_headers_file_and_unlinks_it() {
             target_file.exists(),
             "rejected symlink target must not be deleted"
         );
+
+        // Existing `0755` parent directory for `--endpoint-file` must stay `0755` while the
+        // endpoint file itself is created `0600`.
+        let pub_dir = dir.join("pub-0755");
+        std::fs::create_dir_all(&pub_dir).unwrap();
+        std::fs::set_permissions(&pub_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let pub_ep = pub_dir.join("ep.json");
+        let mut pub_bridge = Command::new(nus)
+            .args([
+                "bridge",
+                "--kind",
+                "rpc",
+                "--transport",
+                "http",
+                "--target",
+                "http://127.0.0.1:1",
+                "--listen",
+                "127.0.0.1:0",
+                "--endpoint-file",
+            ])
+            .arg(&pub_ep)
+            .args(["--idle", "10s"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pub_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < pub_deadline && !pub_ep.is_file() {
+            if pub_bridge.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(pub_ep.is_file(), "endpoint file must be created");
+        let dir_mode = std::fs::metadata(&pub_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            dir_mode, 0o755,
+            "bridge --endpoint-file must not tighten existing 0755 parent directory"
+        );
+        let ep_mode = std::fs::metadata(&pub_ep).unwrap().permissions().mode() & 0o777;
+        assert_eq!(ep_mode, 0o600, "endpoint file itself must remain 0600");
+        let _ = pub_bridge.kill();
+        let _ = pub_bridge.wait();
+
+        // Readable `0600` `--headers-file` inside a `0500` non-writable directory must be
+        // rejected because the bridge cannot unlink the credentials file.
+        let ro_dir = dir.join("ro-0500");
+        std::fs::create_dir_all(&ro_dir).unwrap();
+        let ro_headers = ro_dir.join("headers.json");
+        std::fs::write(&ro_headers, r#"{"Authorization":"Bearer stuck-secret"}"#).unwrap();
+        std::fs::set_permissions(&ro_headers, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let ro_out = Command::new(nus)
+            .args([
+                "bridge",
+                "--kind",
+                "rpc",
+                "--transport",
+                "http",
+                "--target",
+                "http://127.0.0.1:1",
+                "--listen",
+                "127.0.0.1:0",
+                "--headers-file",
+            ])
+            .arg(&ro_headers)
+            .output()
+            .unwrap();
+
+        // Restore write bit before assertions/cleanup.
+        let _ = std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o700));
+        assert!(
+            !ro_out.status.success(),
+            "bridge must fail when --headers-file cannot be unlinked from a 0500 directory"
+        );
+        let ro_stderr = String::from_utf8_lossy(&ro_out.stderr);
+        assert!(
+            ro_stderr.contains("unlink credential file"),
+            "expected unlink failure in stderr, got: {ro_stderr}"
+        );
     }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
 #[test]
 fn cli_mcp_exec_supports_complex_params_stdin_body_and_cached_bridge_catalog() {
     use std::io::Write;

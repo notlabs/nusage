@@ -36,12 +36,18 @@ pub enum WsFrame {
 
 type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
 
+struct InboundState {
+    rx: mpsc::Receiver<Result<WsFrame, String>>,
+    pending_error: Option<String>,
+}
+
 struct WsConnection {
     sink: Arc<Mutex<WsSink>>,
-    inbound: Mutex<mpsc::Receiver<Result<WsFrame, String>>>,
+    inbound: Mutex<InboundState>,
     transport_alive: Arc<AtomicBool>,
     reader_done: Arc<AtomicBool>,
     pending_data_frames: Arc<AtomicUsize>,
+    pending_error_queued: Arc<AtomicBool>,
     drained: Arc<AtomicBool>,
     reader_abort: AbortHandle,
 }
@@ -85,12 +91,14 @@ impl WsConnection {
         let transport_alive = Arc::new(AtomicBool::new(true));
         let reader_done = Arc::new(AtomicBool::new(false));
         let pending_data_frames = Arc::new(AtomicUsize::new(0));
+        let pending_error_queued = Arc::new(AtomicBool::new(false));
         let drained = Arc::new(AtomicBool::new(false));
 
         let sink_r = sink.clone();
         let transport_alive_r = transport_alive.clone();
         let reader_done_r = reader_done.clone();
         let pending_data_r = pending_data_frames.clone();
+        let pending_error_r = pending_error_queued.clone();
         let reader_handle = tokio::spawn(async move {
             let mut sent_terminal = false;
             while let Some(frame) = source.next().await {
@@ -114,6 +122,7 @@ impl WsConnection {
                         if let Err(err) = guard.send(Message::Pong(p)).await {
                             transport_alive_r.store(false, Ordering::SeqCst);
                             if let Ok(permit) = inbound_tx.reserve().await {
+                                pending_error_r.store(true, Ordering::SeqCst);
                                 permit.send(Err(err.to_string()));
                             }
                             sent_terminal = true;
@@ -132,6 +141,7 @@ impl WsConnection {
                     Err(err) => {
                         transport_alive_r.store(false, Ordering::SeqCst);
                         if let Ok(permit) = inbound_tx.reserve().await {
+                            pending_error_r.store(true, Ordering::SeqCst);
                             permit.send(Err(err.to_string()));
                         }
                         sent_terminal = true;
@@ -148,10 +158,14 @@ impl WsConnection {
 
         Ok(Self {
             sink,
-            inbound: Mutex::new(inbound_rx),
+            inbound: Mutex::new(InboundState {
+                rx: inbound_rx,
+                pending_error: None,
+            }),
             transport_alive,
             reader_done,
             pending_data_frames,
+            pending_error_queued,
             drained,
             reader_abort: reader_handle.abort_handle(),
         })
@@ -169,12 +183,13 @@ impl WsConnection {
         self.pending_data_count() > 0
     }
 
-    /// Whether the connection is both closed at the transport layer and has no remaining unread data frames to deliver (or has been explicitly drained/closed).
+    /// Whether the connection is both closed at the transport layer and has no remaining unread data frames or terminal errors to deliver (or has been explicitly drained/closed).
     fn is_exhausted(&self) -> bool {
         self.drained.load(Ordering::SeqCst)
             || (!self.is_transport_alive()
                 && self.reader_done.load(Ordering::SeqCst)
-                && !self.has_pending_frames())
+                && !self.has_pending_frames()
+                && !self.pending_error_queued.load(Ordering::SeqCst))
     }
 
     async fn send(&self, msg: Message) -> Result<(), Error> {
@@ -191,18 +206,24 @@ impl WsConnection {
         max_frames: usize,
         timeout_ms: Option<u64>,
     ) -> Result<(Vec<WsFrame>, bool), Error> {
-        let mut rx = self.inbound.lock().await;
+        let mut inbound = self.inbound.lock().await;
+        if let Some(err) = inbound.pending_error.take() {
+            self.pending_error_queued.store(false, Ordering::SeqCst);
+            self.transport_alive.store(false, Ordering::SeqCst);
+            self.drained.store(true, Ordering::SeqCst);
+            return Err(Error::Ws(err));
+        }
         let mut out = Vec::new();
         let mut saw_closed = false;
         while out.len() < max_frames {
             let next = match timeout_ms {
                 Some(ms) => {
-                    match tokio::time::timeout(Duration::from_millis(ms), rx.recv()).await {
+                    match tokio::time::timeout(Duration::from_millis(ms), inbound.rx.recv()).await {
                         Ok(v) => v,
                         Err(_) => break,
                     }
                 }
-                None => rx.recv().await,
+                None => inbound.rx.recv().await,
             };
             let Some(item) = next else {
                 self.transport_alive.store(false, Ordering::SeqCst);
@@ -225,8 +246,16 @@ impl WsConnection {
                 }
                 Err(err) => {
                     self.transport_alive.store(false, Ordering::SeqCst);
-                    self.drained.store(true, Ordering::SeqCst);
-                    return Err(Error::Ws(err));
+                    if out.is_empty() {
+                        self.pending_error_queued.store(false, Ordering::SeqCst);
+                        self.drained.store(true, Ordering::SeqCst);
+                        return Err(Error::Ws(err));
+                    }
+                    // Preserve already-collected frames in this batch and surface the terminal
+                    // transport error on the next `recv()` call.
+                    inbound.pending_error = Some(err);
+                    self.pending_error_queued.store(true, Ordering::SeqCst);
+                    break;
                 }
             }
         }
@@ -235,6 +264,7 @@ impl WsConnection {
 
     async fn close(&self) {
         self.transport_alive.store(false, Ordering::SeqCst);
+        self.pending_error_queued.store(false, Ordering::SeqCst);
         self.drained.store(true, Ordering::SeqCst);
         self.reader_done.store(true, Ordering::SeqCst);
         self.reader_abort.abort();

@@ -23,12 +23,12 @@ use tokio::time::Instant as TokioInstant;
 use uuid::Uuid;
 
 use crate::Error;
-use crate::bridge::BridgeEndpoint;
+use crate::bridge::{BRIDGE_MARKER_HEADER, BridgeEndpoint, is_loopback_http_origin};
 use crate::jsonrpc::{Framing, Target as RpcTarget};
 use crate::mcp::McpTarget;
 use crate::private_fs::{
     TempFileGuard, create_private_file_in_subdir, ensure_private_dir, is_verified_non_symlink_dir,
-    unique_json_name,
+    read_verified_private_file_in_subdir, unique_json_name,
 };
 use crate::ws::WsKey;
 
@@ -371,14 +371,36 @@ impl PitchforkSupervisor {
         }
     }
 
+    fn read_verified_endpoint(
+        &self,
+        daemon_name: &str,
+        expected_kind: Option<&str>,
+    ) -> Option<BridgeEndpoint> {
+        let file_name = format!("{daemon_name}.json");
+        let bytes = read_verified_private_file_in_subdir(&self.state_dir, "endpoints", &file_name)
+            .ok()
+            .flatten()?;
+        let ep: BridgeEndpoint = serde_json::from_slice(&bytes).ok()?;
+        if !is_loopback_http_origin(&ep.url) {
+            return None;
+        }
+        if expected_kind.is_some_and(|kind| ep.kind != kind) {
+            return None;
+        }
+        Some(ep)
+    }
+
     /// Ensure a dynamic Pitchfork-supervised bridge daemon is running via `pitchfork run`.
     pub async fn ensure_bridge(&self, spec: &BridgeSpec) -> Result<BridgeEndpoint, Error> {
         let name = spec.daemon_name();
+        let expected_kind = spec.kind();
         let ep_file = self.endpoint_file(&name);
 
-        // Lock-free hot path: endpoint file exists and authenticated `/health` returns 200 OK.
-        if let Some(ep) = read_endpoint(&ep_file)
-            && probe_health(&ep.url, ep.token.as_deref()).await
+        // Lock-free hot path: verified private endpoint file exists, points to a loopback origin
+        // of the expected bridge kind, and authenticated `/health` returns 200 OK with matching
+        // `X-Nusage-Bridge` marker and JSON kind.
+        if let Some(ep) = self.read_verified_endpoint(&name, Some(expected_kind))
+            && probe_health(&ep.url, ep.token.as_deref(), Some(expected_kind)).await
         {
             return Ok(ep);
         }
@@ -393,8 +415,8 @@ impl PitchforkSupervisor {
             .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))??;
 
         // Re-check after acquiring lock in case a concurrent caller just finished starting it.
-        if let Some(ep) = read_endpoint(&ep_file)
-            && probe_health(&ep.url, ep.token.as_deref()).await
+        if let Some(ep) = self.read_verified_endpoint(&name, Some(expected_kind))
+            && probe_health(&ep.url, ep.token.as_deref(), Some(expected_kind)).await
         {
             return Ok(ep);
         }
@@ -451,10 +473,13 @@ impl PitchforkSupervisor {
 
         // Cross-platform readiness poll directly in Rust (avoids POSIX `test -s` shell command).
         while TokioInstant::now() < deadline {
-            if let Some(ep) = read_endpoint(&ep_file)
-                && tokio::time::timeout_at(deadline, probe_health(&ep.url, ep.token.as_deref()))
-                    .await
-                    .unwrap_or(false)
+            if let Some(ep) = self.read_verified_endpoint(&name, Some(expected_kind))
+                && tokio::time::timeout_at(
+                    deadline,
+                    probe_health(&ep.url, ep.token.as_deref(), Some(expected_kind)),
+                )
+                .await
+                .unwrap_or(false)
             {
                 if let Some(guard) = headers_guard {
                     let _ = guard.disarm();
@@ -488,12 +513,13 @@ impl PitchforkSupervisor {
             {
                 continue;
             }
-            let ep = read_endpoint(&self.endpoint_file(&entry.name));
+            let ep = self.read_verified_endpoint(&entry.name, Some(&entry_kind));
             let mut idle_ms = None;
             let mut idle_timeout_ms = ep.as_ref().and_then(|e| e.idle_timeout_ms);
             if entry.status == "running"
                 && let Some(ref endpoint) = ep
-                && let Some(health) = fetch_health(&endpoint.url, endpoint.token.as_deref()).await
+                && let Some(health) =
+                    fetch_health(&endpoint.url, endpoint.token.as_deref(), Some(&entry_kind)).await
             {
                 idle_ms = health.get("idle_ms").and_then(|v| v.as_u64());
                 if let Some(t) = health.get("idle_timeout_ms").and_then(|v| v.as_u64()) {
@@ -530,7 +556,7 @@ impl PitchforkSupervisor {
                 continue;
             }
             let ep_file = self.endpoint_file(&entry.name);
-            let ep = read_endpoint(&ep_file);
+            let ep = self.read_verified_endpoint(&entry.name, Some(entry_kind));
             if let Some(f) = filter {
                 let target_matches = ep
                     .as_ref()
@@ -799,17 +825,35 @@ fn acquire_lock(path: &Path) -> Result<std::fs::File, Error> {
     Ok(file)
 }
 
-fn read_endpoint(path: &Path) -> Option<BridgeEndpoint> {
-    let bytes = std::fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
+async fn probe_health(base_url: &str, token: Option<&str>, expected_kind: Option<&str>) -> bool {
+    fetch_health(base_url, token, expected_kind).await.is_some()
 }
 
-async fn probe_health(base_url: &str, token: Option<&str>) -> bool {
-    fetch_health(base_url, token).await.is_some()
+fn header_matches_bridge_kind(
+    headers: &reqwest::header::HeaderMap,
+    expected_kind: Option<&str>,
+) -> bool {
+    let Some(actual) = headers
+        .get(BRIDGE_MARKER_HEADER)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    match expected_kind {
+        Some(kind) => actual == kind,
+        None => matches!(actual, "mcp" | "webmcp" | "rpc" | "ws"),
+    }
 }
 
-async fn fetch_health(base_url: &str, token: Option<&str>) -> Option<serde_json::Value> {
-    let mut req = crate::shared_http_client()
+async fn fetch_health(
+    base_url: &str,
+    token: Option<&str>,
+    expected_kind: Option<&str>,
+) -> Option<serde_json::Value> {
+    if !is_loopback_http_origin(base_url) {
+        return None;
+    }
+    let mut req = crate::bridge_http_client()
         .get(format!("{}/health", base_url.trim_end_matches('/')))
         .timeout(Duration::from_millis(800));
     if let Some(t) = token
@@ -821,7 +865,19 @@ async fn fetch_health(base_url: &str, token: Option<&str>) -> Option<serde_json:
     if !resp.status().is_success() {
         return None;
     }
-    resp.json().await.ok()
+    if !header_matches_bridge_kind(resp.headers(), expected_kind) {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().await.ok()?;
+    if body.get("ok") != Some(&serde_json::Value::Bool(true)) {
+        return None;
+    }
+    if let Some(kind) = expected_kind
+        && body.get("kind").and_then(|v| v.as_str()) != Some(kind)
+    {
+        return None;
+    }
+    Some(body)
 }
 
 fn default_state_dir_from(
@@ -956,6 +1012,7 @@ mod tests {
         assert!(!argv.contains(&"--headers-json".to_string()));
     }
 
+    #[cfg(unix)]
     #[test]
     fn bridge_headers_are_written_to_0600_file_never_passed_on_argv() {
         let dir = std::env::temp_dir().join(format!(
@@ -1070,6 +1127,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn ensure_bridge_startup_deadline_includes_pitchfork_run_and_cleans_headers_file() {
         let dir = std::env::temp_dir().join(format!(

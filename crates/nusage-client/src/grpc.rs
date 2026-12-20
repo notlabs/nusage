@@ -487,11 +487,6 @@ impl GrpcPool {
 
         let channel = self.channel(endpoint).await?;
         let mut client = Grpc::new(channel);
-        client
-            .ready()
-            .await
-            .map_err(|e| Error::Grpc(format!("channel not ready: {e}")))?;
-
         let codec = DynamicCodec::new(method.output());
 
         match (method.is_client_streaming(), method.is_server_streaming()) {
@@ -502,11 +497,18 @@ impl GrpcPool {
                 if let Some(t) = self.request_timeout {
                     req.set_timeout(t);
                 }
-                let resp = client
-                    .unary(req, path, codec)
-                    .await
-                    .map_err(|s| grpc_status_error(&s, Some(&pool)))?;
-                Ok(GrpcOutput::Unary(dynamic_to_json(&resp.into_inner())?))
+                with_grpc_timeout(self.request_timeout, async {
+                    client
+                        .ready()
+                        .await
+                        .map_err(|e| Error::Grpc(format!("channel not ready: {e}")))?;
+                    let resp = client
+                        .unary(req, path, codec)
+                        .await
+                        .map_err(|s| grpc_status_error(&s, Some(&pool)))?;
+                    Ok(GrpcOutput::Unary(dynamic_to_json(&resp.into_inner())?))
+                })
+                .await
             }
             (false, true) => {
                 let msg = json_to_dynamic(&method.input(), &payload)?;
@@ -515,13 +517,20 @@ impl GrpcPool {
                 if let Some(t) = self.request_timeout {
                     req.set_timeout(t);
                 }
-                let mut stream = client
-                    .server_streaming(req, path, codec)
-                    .await
-                    .map_err(|s| grpc_status_error(&s, Some(&pool)))?
-                    .into_inner();
-                let items = drain_response_stream(&mut stream, &pool, self.request_timeout).await?;
-                Ok(GrpcOutput::Stream(items))
+                with_grpc_timeout(self.request_timeout, async {
+                    client
+                        .ready()
+                        .await
+                        .map_err(|e| Error::Grpc(format!("channel not ready: {e}")))?;
+                    let mut stream = client
+                        .server_streaming(req, path, codec)
+                        .await
+                        .map_err(|s| grpc_status_error(&s, Some(&pool)))?
+                        .into_inner();
+                    let items = drain_response_stream(&mut stream, &pool).await?;
+                    Ok(GrpcOutput::Stream(items))
+                })
+                .await
             }
             (true, false) => {
                 let msgs = json_to_dynamic_list(&method.input(), &payload)?;
@@ -530,11 +539,18 @@ impl GrpcPool {
                 if let Some(t) = self.request_timeout {
                     req.set_timeout(t);
                 }
-                let resp = client
-                    .client_streaming(req, path, codec)
-                    .await
-                    .map_err(|s| grpc_status_error(&s, Some(&pool)))?;
-                Ok(GrpcOutput::Unary(dynamic_to_json(&resp.into_inner())?))
+                with_grpc_timeout(self.request_timeout, async {
+                    client
+                        .ready()
+                        .await
+                        .map_err(|e| Error::Grpc(format!("channel not ready: {e}")))?;
+                    let resp = client
+                        .client_streaming(req, path, codec)
+                        .await
+                        .map_err(|s| grpc_status_error(&s, Some(&pool)))?;
+                    Ok(GrpcOutput::Unary(dynamic_to_json(&resp.into_inner())?))
+                })
+                .await
             }
             (true, true) => {
                 let msgs = json_to_dynamic_list(&method.input(), &payload)?;
@@ -543,41 +559,51 @@ impl GrpcPool {
                 if let Some(t) = self.request_timeout {
                     req.set_timeout(t);
                 }
-                let mut stream = client
-                    .streaming(req, path, codec)
-                    .await
-                    .map_err(|s| grpc_status_error(&s, Some(&pool)))?
-                    .into_inner();
-                let items = drain_response_stream(&mut stream, &pool, self.request_timeout).await?;
-                Ok(GrpcOutput::Stream(items))
+                with_grpc_timeout(self.request_timeout, async {
+                    client
+                        .ready()
+                        .await
+                        .map_err(|e| Error::Grpc(format!("channel not ready: {e}")))?;
+                    let mut stream = client
+                        .streaming(req, path, codec)
+                        .await
+                        .map_err(|s| grpc_status_error(&s, Some(&pool)))?
+                        .into_inner();
+                    let items = drain_response_stream(&mut stream, &pool).await?;
+                    Ok(GrpcOutput::Stream(items))
+                })
+                .await
             }
         }
+    }
+}
+
+async fn with_grpc_timeout<T, F>(timeout: Option<Duration>, fut: F) -> Result<T, Error>
+where
+    F: std::future::Future<Output = Result<T, Error>>,
+{
+    match timeout {
+        Some(dur) => tokio::time::timeout(dur, fut)
+            .await
+            .map_err(|_| Error::GrpcStatus {
+                status: "DEADLINE_EXCEEDED".to_string(),
+                message: format!("gRPC request timed out after {dur:?}"),
+                details: Vec::new(),
+            })?,
+        None => fut.await,
     }
 }
 
 async fn drain_response_stream(
     stream: &mut tonic::Streaming<DynamicMessage>,
     pool: &DescriptorPool,
-    timeout: Option<Duration>,
 ) -> Result<Vec<Value>, Error> {
-    let drain = async {
-        let mut items = Vec::new();
-        while let Some(item) = stream.next().await {
-            let msg = item.map_err(|s| grpc_status_error(&s, Some(pool)))?;
-            items.push(dynamic_to_json(&msg)?);
-        }
-        Ok(items)
-    };
-    match timeout {
-        Some(dur) => tokio::time::timeout(dur, drain)
-            .await
-            .map_err(|_| Error::GrpcStatus {
-                status: "DEADLINE_EXCEEDED".to_string(),
-                message: format!("gRPC stream timed out after {dur:?}"),
-                details: Vec::new(),
-            })?,
-        None => drain.await,
+    let mut items = Vec::new();
+    while let Some(item) = stream.next().await {
+        let msg = item.map_err(|s| grpc_status_error(&s, Some(pool)))?;
+        items.push(dynamic_to_json(&msg)?);
     }
+    Ok(items)
 }
 
 fn grpc_status_error(s: &Status, pool: Option<&DescriptorPool>) -> Error {

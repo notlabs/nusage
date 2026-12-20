@@ -205,7 +205,7 @@ impl ActivityTracker {
 // Security middleware: loopback Host validation + constant-time Bearer auth
 // ============================================================================
 
-const BRIDGE_MARKER_HEADER: &str = "x-nusage-bridge";
+pub(crate) const BRIDGE_MARKER_HEADER: &str = "x-nusage-bridge";
 
 #[derive(Clone)]
 struct AuthGuard {
@@ -439,6 +439,14 @@ impl ServerHandler for McpProxyHandler {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         self.state.tracker.touch();
+        if request.as_ref().and_then(|p| p.cursor.as_ref()).is_none() {
+            let cat = self
+                .state
+                .introspected()
+                .await
+                .map_err(|e| ErrorData::new(ErrorCode::INTERNAL_ERROR, e.to_string(), None))?;
+            return Ok(ListToolsResult::with_all_items(cat.tools));
+        }
         self.state
             .upstream
             .list_tools(request)
@@ -465,6 +473,14 @@ impl ServerHandler for McpProxyHandler {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
         self.state.tracker.touch();
+        if request.as_ref().and_then(|p| p.cursor.as_ref()).is_none() {
+            let cat = self
+                .state
+                .introspected()
+                .await
+                .map_err(|e| ErrorData::new(ErrorCode::INTERNAL_ERROR, e.to_string(), None))?;
+            return Ok(ListResourcesResult::with_all_items(cat.resources));
+        }
         self.state
             .upstream
             .list_resources(request)
@@ -504,6 +520,14 @@ impl ServerHandler for McpProxyHandler {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, ErrorData> {
         self.state.tracker.touch();
+        if request.as_ref().and_then(|p| p.cursor.as_ref()).is_none() {
+            let cat = self
+                .state
+                .introspected()
+                .await
+                .map_err(|e| ErrorData::new(ErrorCode::INTERNAL_ERROR, e.to_string(), None))?;
+            return Ok(ListPromptsResult::with_all_items(cat.prompts));
+        }
         self.state
             .upstream
             .list_prompts(request)
@@ -548,6 +572,7 @@ async fn connect_mcp_upstream(
         McpTarget::Stdio { command, args } => {
             let mut cmd = Command::new(command);
             cmd.args(args);
+            cmd.kill_on_drop(true);
             let transport = TokioChildProcess::new(cmd)
                 .map_err(|e| Error::Mcp(format!("spawn `{command}`: {e}")))?;
             handler
@@ -556,7 +581,8 @@ async fn connect_mcp_upstream(
                 .map_err(|e| Error::Mcp(format!("MCP stdio initialize failed: {e}")))
         }
         McpTarget::Http { url, headers } => {
-            let mut cfg = StreamableHttpClientTransportConfig::with_uri(url.as_str());
+            let mut cfg = StreamableHttpClientTransportConfig::with_uri(url.as_str())
+                .reinit_on_expired_session(false);
             let mut custom = HashMap::new();
             for (k, v) in headers {
                 if k.eq_ignore_ascii_case("authorization")
@@ -1827,10 +1853,30 @@ async fn ws_health(State(state): State<WsBridgeState>) -> Response {
 async fn ws_send(State(state): State<WsBridgeState>, Json(req): Json<WsSendRequest>) -> Response {
     state.tracker.touch();
     let res = if let Some(text) = req.text {
-        state.pool.send_text(&state.key, text).await
+        tokio::select! {
+            res = state.pool.send_text(&state.key, text) => res,
+            _ = state.tracker.cancel.cancelled() => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": "WebSocket bridge shutting down" })),
+                )
+                    .into_response();
+            }
+        }
     } else if let Some(b64) = req.binary_base64 {
         match base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
-            Ok(bytes) => state.pool.send_binary(&state.key, bytes).await,
+            Ok(bytes) => {
+                tokio::select! {
+                    res = state.pool.send_binary(&state.key, bytes) => res,
+                    _ = state.tracker.cancel.cancelled() => {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({ "error": "WebSocket bridge shutting down" })),
+                        )
+                            .into_response();
+                    }
+                }
+            }
             Err(e) => Err(Error::Invalid(format!("invalid binary_base64: {e}"))),
         }
     } else {
@@ -2137,47 +2183,33 @@ fn has_mcp_bridge_marker(headers: &reqwest::header::HeaderMap) -> bool {
         .is_some_and(|kind| kind == "mcp" || kind == "webmcp")
 }
 
-/// Extract a loopback bridge origin (`http://127.0.0.1:<port>`, `http://[::1]:<port>`, or `http://localhost:<port>`) only when `url` is a plain-HTTP loopback URL whose exact path is `/mcp` (with optional trailing slash) and no credentials, query, or fragment.
-pub(crate) fn bridge_base_url_if_loopback_mcp(url: &str) -> Option<String> {
-    let parsed = reqwest::Url::parse(url).ok()?;
+/// Return `true` only when `url` is a plain-HTTP loopback origin (`http://127.0.0.1:<port>`, `http://[::1]:<port>`, or `http://localhost:<port>`) with no credentials, subpath, query, or fragment.
+pub(crate) fn is_loopback_http_origin(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
     if parsed.scheme() != "http" {
-        return None;
+        return false;
     }
     if !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.query().is_some()
         || parsed.fragment().is_some()
     {
-        return None;
+        return false;
     }
-    let host = parsed.host_str()?;
-    let is_loopback = host.eq_ignore_ascii_case("localhost")
+    if parsed.path() != "" && parsed.path() != "/" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("localhost")
         || host
             .trim_start_matches('[')
             .trim_end_matches(']')
             .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    if !is_loopback {
-        return None;
-    }
-    if parsed.path() != "/mcp" && parsed.path() != "/mcp/" {
-        return None;
-    }
-    Some(parsed.origin().ascii_serialization())
-}
-
-/// Probe a loopback base URL without sending any credentials (`HEAD /health`) to verify that it explicitly identifies itself as a `nus bridge --kind mcp|webmcp` instance.
-pub(crate) async fn is_nusage_mcp_bridge(base_url: &str) -> bool {
-    let client = crate::bridge_http_client();
-    let Ok(resp) = client
-        .head(format!("{}/health", base_url.trim_end_matches('/')))
-        .timeout(Duration::from_millis(500))
-        .send()
-        .await
-    else {
-        return false;
-    };
-    has_mcp_bridge_marker(resp.headers())
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Fetch cached self-contained Usage KDL from a running MCP/WebMCP bridge (`GET <url>/usage.kdl`).
@@ -2311,42 +2343,17 @@ mod tests {
     }
 
     #[test]
-    fn loopback_mcp_bridge_url_matcher_rejects_remote_https_and_subpaths() {
-        assert_eq!(
-            bridge_base_url_if_loopback_mcp("http://127.0.0.1:9126/mcp").as_deref(),
-            Some("http://127.0.0.1:9126")
-        );
-        assert_eq!(
-            bridge_base_url_if_loopback_mcp("http://[::1]:9126/mcp/").as_deref(),
-            Some("http://[::1]:9126")
-        );
-        assert_eq!(
-            bridge_base_url_if_loopback_mcp("http://localhost:9126/mcp").as_deref(),
-            Some("http://localhost:9126")
-        );
-        assert_eq!(
-            bridge_base_url_if_loopback_mcp("https://api.example.com/mcp"),
-            None
-        );
-        assert_eq!(
-            bridge_base_url_if_loopback_mcp("http://api.example.com/mcp"),
-            None
-        );
-        assert_eq!(
-            bridge_base_url_if_loopback_mcp("http://10.0.0.5:8080/mcp"),
-            None
-        );
-        assert_eq!(
-            bridge_base_url_if_loopback_mcp("https://127.0.0.1:9126/mcp"),
-            None
-        );
-        assert_eq!(
-            bridge_base_url_if_loopback_mcp("http://127.0.0.1:9126/v1/mcp"),
-            None
-        );
-        assert_eq!(
-            bridge_base_url_if_loopback_mcp("http://127.0.0.1:9126/mcp?foo=bar"),
-            None
-        );
+    fn loopback_http_origin_matcher_rejects_remote_https_and_subpaths() {
+        assert!(is_loopback_http_origin("http://127.0.0.1:9126"));
+        assert!(is_loopback_http_origin("http://127.0.0.1:9126/"));
+        assert!(is_loopback_http_origin("http://[::1]:9126"));
+        assert!(is_loopback_http_origin("http://localhost:9126"));
+        assert!(!is_loopback_http_origin("https://api.example.com"));
+        assert!(!is_loopback_http_origin("http://api.example.com"));
+        assert!(!is_loopback_http_origin("http://10.0.0.5:8080"));
+        assert!(!is_loopback_http_origin("https://127.0.0.1:9126"));
+        assert!(!is_loopback_http_origin("http://127.0.0.1:9126/v1"));
+        assert!(!is_loopback_http_origin("http://127.0.0.1:9126?foo=bar"));
+        assert!(!is_loopback_http_origin("http://user:pass@127.0.0.1:9126"));
     }
 }
