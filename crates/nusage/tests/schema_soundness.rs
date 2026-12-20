@@ -24,12 +24,12 @@ fn write_fake_bin(dir: &Path, name: &str) {
 #[cfg(not(unix))]
 fn write_fake_bin(_dir: &Path, _name: &str) {}
 
-fn run_module_cmd(
+fn run_module_cmd_raw(
     bin_dir: &Path,
     module_path: &Path,
     invoke: &str,
     fake_stdout: &str,
-) -> nu_protocol::Value {
+) -> std::process::Output {
     let path_env = format!(
         "{}:{}",
         bin_dir.display(),
@@ -39,12 +39,21 @@ fn run_module_cmd(
         "use {:?} *; {invoke} | to nuon",
         module_path.to_string_lossy()
     );
-    let out = Command::new("nu")
+    Command::new("nu")
         .args(["-n", "-c", &code])
         .env("PATH", path_env)
         .env("FAKE_STDOUT", fake_stdout)
         .output()
-        .expect("nu runs");
+        .expect("nu runs")
+}
+
+fn run_module_cmd(
+    bin_dir: &Path,
+    module_path: &Path,
+    invoke: &str,
+    fake_stdout: &str,
+) -> nu_protocol::Value {
+    let out = run_module_cmd_raw(bin_dir, module_path, invoke, fake_stdout);
     assert!(
         out.status.success(),
         "invoke `{invoke}` on stdout `{fake_stdout}` failed:\nstdout: {}\nstderr: {}",
@@ -296,6 +305,158 @@ cmd "ref-siblings" {
 """#
     }
 }
+
+cmd "nullable-rows" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "object",
+  "required": ["outer"],
+  "properties": {
+    "outer": {
+      "type": "array",
+      "items": {
+        "type": ["object", "null"],
+        "required": ["at"],
+        "properties": {
+          "at": {"type": "string", "format": "date-time"},
+          "meta": {
+            "type": "object",
+            "required": ["tag"],
+            "properties": {
+              "tag": {"type": "string"},
+              "opt": {"type": "integer"},
+              "when": {"type": "string", "format": "date-time"}
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""#
+    }
+}
+
+cmd "nullable-table-nested-fills" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "object",
+  "properties": {
+    "outer": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "object",
+        "required": ["id"],
+        "properties": {
+          "id": {"type": "integer"},
+          "meta": {
+            "type": "object",
+            "required": ["tag"],
+            "properties": {
+              "tag": {"type": "string"},
+              "opt": {"type": "integer"}
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""#
+    }
+}
+
+cmd "allof-scoped-array" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "array",
+  "allOf": [
+    {"items": {"type": "string", "format": "date-time"}},
+    {"prefixItems": [{"type": "string"}]}
+  ]
+}
+"""#
+    }
+}
+
+cmd "allof-scoped-object" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "object",
+  "allOf": [
+    {"required": ["a"], "properties": {"a": {"type": "string"}}},
+    {"additionalProperties": {"type": "string", "format": "date-time"}}
+  ]
+}
+"""#
+    }
+}
+
+cmd "disc-mapping-sibling" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "$defs": {
+    "Event": {
+      "type": "object",
+      "required": ["kind", "at"],
+      "properties": {
+        "kind": {"type": "string"},
+        "at": {"type": "string", "format": "date-time"}
+      }
+    },
+    "Count": {
+      "type": "object",
+      "required": ["kind", "n"],
+      "properties": {
+        "kind": {"type": "string"},
+        "n": {"type": "integer"}
+      }
+    }
+  },
+  "type": "object",
+  "discriminator": {
+    "propertyName": "kind",
+    "mapping": {
+      "evt": "#/$defs/Event",
+      "cnt": "#/$defs/Count"
+    }
+  },
+  "oneOf": [
+    {"$ref": "#/$defs/Event"},
+    {"$ref": "#/$defs/Count"}
+  ]
+}
+"""#
+    }
+}
+
+cmd "jsonl-nullable-duration" {
+    output "jsonl" framing="jsonl" default=#true {
+        schema #"""
+{
+  "type": ["integer", "null"],
+  "x-nu": {"type": "duration", "unit": "ms"}
+}
+"""#
+    }
+}
+
+cmd "custom-non-jsonl-decoder" {
+    output ("record<at: datetime>")"custom" framing="text" default=#true {
+        nusage-decode #"do { let _ = "--objects"; $in | from json }"#
+    }
+}
+
+cmd "custom-jsonl-decoder" {
+    output ("table<at: datetime, id: int>")"custom" framing="jsonl" default=#true {
+        nusage-decode #"lines | each { from json }"#
+    }
+}
 "#####;
 
     let spec_path = dir.path().join("demo.usage.kdl");
@@ -488,4 +649,147 @@ cmd "ref-siblings" {
     assert_eq!(rec["id"].as_int().unwrap(), 9);
     assert_eq!(rec["took"].as_duration().unwrap(), 40_000_000);
     assert!(rec["note"].is_nothing());
+
+    // 12. Blocker 3: Nullable row objects preserve `null` elements and convert non-null rows
+    // without failing on `into datetime at` or `column_not_found`.
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo nullable-rows",
+        r#"{"outer":[null,{"at":"2026-03-22T01:02:03Z"}]}"#,
+    );
+    let outer = v.as_record().unwrap()["outer"].as_list().unwrap();
+    assert_eq!(outer.len(), 2);
+    assert!(outer[0].is_nothing());
+    assert!(outer[1].as_record().unwrap()["at"].as_date().is_ok());
+
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo nullable-rows",
+        r#"{"outer":[null,{"at":"2026-03-22T01:02:03Z","meta":{"tag":"a","when":"2026-03-23T01:02:03Z"}}]}"#,
+    );
+    let outer = v.as_record().unwrap()["outer"].as_list().unwrap();
+    assert!(outer[0].is_nothing());
+    assert!(
+        outer[1].as_record().unwrap()["meta"].as_record().unwrap()["when"]
+            .as_date()
+            .is_ok()
+    );
+
+    // Nullable outer table with nested optional fills handles missing, null, empty, and mixed rows.
+    for (input, expect_null, expect_len) in [
+        ("{}", true, 0),
+        (r#"{"outer": null}"#, true, 0),
+        (r#"{"outer": []}"#, false, 0),
+        (
+            r#"{"outer": [{"id": 1}, {"id": 2, "meta": {"tag": "a"}}]}"#,
+            false,
+            2,
+        ),
+    ] {
+        let v = run_module_cmd(
+            &bin_dir,
+            &module_path,
+            "demo nullable-table-nested-fills",
+            input,
+        );
+        let field = &v.as_record().unwrap()["outer"];
+        if expect_null {
+            assert!(field.is_nothing(), "{input} => {v:?}");
+        } else {
+            let rows = field.as_list().unwrap();
+            assert_eq!(rows.len(), expect_len, "{input} => {v:?}");
+            if expect_len == 2 {
+                assert!(rows[0].as_record().unwrap()["meta"].is_nothing());
+                assert!(
+                    rows[1].as_record().unwrap()["meta"].as_record().unwrap()["opt"].is_nothing()
+                );
+            }
+        }
+    }
+
+    // 13. Blocker 4: `allOf` branch-local `items`+`prefixItems` and `properties`+`additionalProperties`.
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo allof-scoped-array",
+        r#"["2026-03-22T01:02:03Z", "2026-03-23T01:02:03Z"]"#,
+    );
+    let items = v.as_list().unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(items[0].as_date().is_ok());
+    assert!(items[1].as_date().is_ok());
+
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo allof-scoped-object",
+        r#"{"a": "2026-03-22T01:02:03Z", "b": "2026-03-23T01:02:03Z"}"#,
+    );
+    let rec = v.as_record().unwrap();
+    assert!(rec["a"].as_date().is_ok());
+    assert!(rec["b"].as_date().is_ok());
+
+    // 14. Blocker 5: OpenAPI `discriminator.mapping` survives `"type": "object"` sibling constraint.
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo disc-mapping-sibling",
+        r#"{"kind": "evt", "at": "2026-03-22T01:02:03Z"}"#,
+    );
+    assert!(v.as_record().unwrap()["at"].as_date().is_ok());
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo disc-mapping-sibling",
+        r#"{"kind": "cnt", "n": 42}"#,
+    );
+    assert_eq!(v.as_record().unwrap()["n"].as_int().unwrap(), 42);
+
+    // 15. Blocker 6: JSONL nullable scalar duration and custom decoders (not sniffed by `--objects`).
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo jsonl-nullable-duration",
+        "1\nnull\n2\n",
+    );
+    let rows = v.as_list().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].as_duration().unwrap(), 1_000_000);
+    assert!(rows[1].is_nothing());
+    assert_eq!(rows[2].as_duration().unwrap(), 2_000_000);
+
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo custom-non-jsonl-decoder",
+        r#"{"at": "2026-03-22T01:02:03Z"}"#,
+    );
+    assert!(v.as_record().unwrap()["at"].as_date().is_ok());
+
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo custom-jsonl-decoder",
+        "{\"id\": 1, \"at\": \"2026-03-22T01:02:03Z\"}\n{\"id\": 2, \"at\": \"2026-03-23T01:02:03Z\"}\n",
+    );
+    let rows = v.as_list().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].as_record().unwrap()["at"].as_date().is_ok());
+    assert!(rows[1].as_record().unwrap()["at"].as_date().is_ok());
+
+    // 16. Non-blocking 2: Malformed base64url padding is rejected in Nu rather than over-stripped.
+    for bad in [
+        r#"{"ttl": "PT1S", "padded": "-_8===", "unpadded": "-_8"}"#,
+        r#"{"ttl": "PT1S", "padded": "AQID=", "unpadded": "-_8"}"#,
+        r#"{"ttl": "PT1S", "padded": "AQ=", "unpadded": "-_8"}"#,
+    ] {
+        let out = run_module_cmd_raw(&bin_dir, &module_path, "demo iso-and-b64url", bad);
+        assert!(
+            !out.status.success(),
+            "malformed base64url padding should fail, but succeeded on {bad}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
 }

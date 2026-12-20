@@ -4080,6 +4080,7 @@ dependencies = [
  "nu-protocol",
  "nusage-model",
  "nusage-spec",
+ "nushell-schema",
  "serde_json",
 ]
 

@@ -714,6 +714,7 @@ pub(crate) fn err_value_expr(raw: Expr, variant: &ErrorVariant) -> Result<Expr, 
         structured.framing,
         decode_pipeline(
             &structured.decoder,
+            structured.framing,
             &structured.fills,
             &structured.conversions,
         )?,
@@ -749,6 +750,7 @@ fn decode_with_optional_schema(
 pub(crate) fn decode_stages(structured: &Structured) -> Result<Vec<Expr>, SyntaxError> {
     decode_pipeline(
         &structured.decoder,
+        structured.framing,
         &structured.fills,
         &structured.conversions,
     )
@@ -756,13 +758,11 @@ pub(crate) fn decode_stages(structured: &Structured) -> Result<Vec<Expr>, Syntax
 
 pub(crate) fn decode_pipeline(
     decoder: &Decoder,
+    framing: Framing,
     fills: &[Fill],
     conversions: &[Conversion],
 ) -> Result<Vec<Expr>, SyntaxError> {
-    let is_objects = match decoder {
-        Decoder::From { objects, .. } => *objects,
-        Decoder::Pipeline(pipeline) => pipeline.contains("--objects"),
-    };
+    let is_jsonl = framing == Framing::Jsonl;
     let mut stages = vec![match decoder {
         Decoder::From { format, objects } => {
             let args = if *objects {
@@ -777,11 +777,10 @@ pub(crate) fn decode_pipeline(
     // A value that may itself be null, with fields to fill or convert under it: asked
     // once, and everything under it runs on anything else.
     let under_null = |nullable: &[usize]| nullable.first() == Some(&0);
-    let nullable_value = !is_objects
-        && (fills.iter().any(|f| under_null(&f.nullable))
-            || conversions
-                .iter()
-                .any(|c| under_null(&c.nullable) && !c.path.is_empty()));
+    let nullable_value = fills.iter().any(|f| under_null(&f.nullable))
+        || conversions
+            .iter()
+            .any(|c| under_null(&c.nullable) && !c.path.is_empty());
     let within = |nullable: &[usize]| -> Vec<usize> {
         if nullable_value {
             nullable.iter().copied().filter(|&n| n != 0).collect()
@@ -800,9 +799,7 @@ pub(crate) fn decode_pipeline(
     for conversion in conversions {
         if !conversion.steps.is_empty() {
             let mut steps = conversion.steps.clone();
-            if is_objects {
-                steps.insert(0, Step::Each { from: 0 });
-            } else if nullable_value && steps.first() == Some(&Step::IfNotNull) {
+            if nullable_value && steps.first() == Some(&Step::IfNotNull) {
                 steps.remove(0);
             }
             under.push(step_stage(&steps, conversion)?);
@@ -813,10 +810,26 @@ pub(crate) fn decode_pipeline(
             })?);
         }
     }
-    if nullable_value {
-        stages.push(unless_null(&[], under)?);
+    let per_doc = if nullable_value {
+        vec![unless_null(&[], under)?]
     } else {
-        stages.extend(under);
+        under
+    };
+    if is_jsonl && !per_doc.is_empty() {
+        let body = if per_doc.len() == 1 {
+            per_doc.into_iter().next().unwrap()
+        } else {
+            Expr::Pipeline(per_doc)
+        };
+        stages.push(call(
+            "each",
+            vec![
+                Expr::Str("--keep-empty".into()),
+                Expr::Closure(Box::new(body)),
+            ],
+        )?);
+    } else {
+        stages.extend(per_doc);
     }
     Ok(stages)
 }
@@ -1041,23 +1054,15 @@ fn conversion_stage(conversion: &Conversion) -> Result<Expr, SyntaxError> {
 /// Inline Nushell expression converting an ISO 8601 duration string on `$in` into a Nu `duration`.
 const ISO_DURATION_CONVERT: &str = r#"do { let __s = $in; let __m = ($__s | parse --regex '^(?<sign>[+-])?P(?:(?<wk>\d+)W|(?:(?<y>\d+)Y)?(?:(?<mo>\d+)M)?(?:(?<day>\d+)D)?(?:T(?:(?<hr>\d+)H)?(?:(?<min>\d+)M)?(?:(?<sec>\d+)(?:\.(?<frac>\d+))?S)?)?)$'); if ($__m | is-empty) or ($__s in [P PT +P +PT -P -PT]) or ($__s | str ends-with "T") { error make --unspanned {msg: $"invalid ISO 8601 duration: ($__s)"} }; let __g = $__m.0; if (($__g.y | is-not-empty) and ($__g.y | into int) != 0) or (($__g.mo | is-not-empty) and ($__g.mo | into int) != 0) { error make --unspanned {msg: $"ISO 8601 duration with years or months has no fixed Nushell duration: ($__s)"} }; let __ns = ((if ($__g.wk | is-not-empty) { ($__g.wk | into int) * 604800000000000 } else { 0 }) + (if ($__g.day | is-not-empty) { ($__g.day | into int) * 86400000000000 } else { 0 }) + (if ($__g.hr | is-not-empty) { ($__g.hr | into int) * 3600000000000 } else { 0 }) + (if ($__g.min | is-not-empty) { ($__g.min | into int) * 60000000000 } else { 0 }) + (if ($__g.sec | is-not-empty) { ($__g.sec | into int) * 1000000000 } else { 0 }) + (if ($__g.frac | is-not-empty) { ($__g.frac | fill --alignment left --character 0 --width 9 | str substring 0..<9 | into int) } else { 0 })); (if $__g.sign == "-" { -$__ns } else { $__ns }) | into duration }"#;
 
+/// Inline Nushell expression decoding a base64url string on `$in`, accepting valid RFC 4648 padded or unpadded forms while rejecting malformed padding.
+const BASE64URL_DECODE: &str = r#"do { let __b = $in; if ($__b | str contains "=") { $__b | decode base64 --url } else { $__b | decode base64 --url --nopad } }"#;
+
 fn leaf_conversion_expr(value: Expr, ty: &str, unit: Option<&str>) -> Result<Expr, SyntaxError> {
     match (ty, unit) {
         ("base64", _) => Ok(Expr::Pipeline(vec![value, call("decode base64", vec![])?])),
         ("base64url", _) => Ok(Expr::Pipeline(vec![
             value,
-            call(
-                "str trim",
-                vec![
-                    Expr::Str("--right".into()),
-                    Expr::Str("--char".into()),
-                    Expr::Literal(Value::string("=", Span::unknown())),
-                ],
-            )?,
-            call(
-                "decode base64",
-                vec![Expr::Str("--url".into()), Expr::Str("--nopad".into())],
-            )?,
+            Expr::Raw(BASE64URL_DECODE.to_string()),
         ])),
         ("iso-duration", None) => Ok(Expr::Pipeline(vec![
             value,

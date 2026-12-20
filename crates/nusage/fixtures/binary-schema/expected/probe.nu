@@ -129,7 +129,7 @@ export def "probe status" []: nothing -> record<ok: bool, took: duration, at: da
     }'
 export def "probe events" []: nothing -> table<at: datetime, kind: string, detail: oneof<string, nothing>> {
     let text = ^probe events --json ...(nus argv [] {})
-    nus decoded $text "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\",\"required\":[\"at\",\"kind\"],\"properties\":{\"at\":{\"type\":\"integer\",\"x-nu\":{\"type\":\"datetime\",\"unit\":\"sec\"}},\"kind\":{\"enum\":[\"start\",\"stop\"]},\"detail\":{\"type\":[\"string\",\"null\"]}}}" { from json --objects | default null detail | update at {|row| (1970-01-01T00:00:00Z) + ($row.at | into duration --unit sec) } } --lines
+    nus decoded $text "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\",\"required\":[\"at\",\"kind\"],\"properties\":{\"at\":{\"type\":\"integer\",\"x-nu\":{\"type\":\"datetime\",\"unit\":\"sec\"}},\"kind\":{\"enum\":[\"start\",\"stop\"]},\"detail\":{\"type\":[\"string\",\"null\"]}}}" { from json --objects | each --keep-empty { default null detail | update at {|row| (1970-01-01T00:00:00Z) + ($row.at | into duration --unit sec) } } } --lines
 }
 
 # Describe the project

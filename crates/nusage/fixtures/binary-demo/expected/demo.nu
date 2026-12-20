@@ -276,7 +276,7 @@ export def "demo status" [
 export def "demo events" [
     --verbose (-v): int,  # Say more
 ]: nothing -> table<at: datetime, kind: string> {
-    ^demo events --json ...(nus argv [] {--verbose: $verbose}) | from json --objects | into datetime at
+    ^demo events --json ...(nus argv [] {--verbose: $verbose}) | from json --objects | each --keep-empty { into datetime at }
 }
 
 # Tag items

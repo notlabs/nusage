@@ -546,6 +546,7 @@ fn emit_input_boundary(
         };
         let stages = crate::binary::decode_pipeline(
             &nusage_model::Decoder::Pipeline(value.into()),
+            nusage_model::Framing::Json,
             &shape.fills,
             &shape.conversions,
         )

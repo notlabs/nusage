@@ -2,6 +2,7 @@
 //!
 //! A `format` is asserted, not only annotated as draft 2020-12 has it by default: a reader converts a `date-time` string to a datetime after decoding, so a string that is not one would fail the conversion, and a check that let it through would hold the document to less than the reader relies on.
 
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use jsonschema::{Registry, Resource, Validator};
@@ -104,6 +105,85 @@ impl Schema {
     /// Whether the document conforms.
     pub fn is_valid(&self, document: &Value) -> bool {
         self.validator.is_valid(document)
+    }
+}
+
+const FALLBACK_ROOT_URI: &str = "https://nusage.invalid/root.schema.json";
+
+/// Evaluates whether JSON instances satisfy individual subschemas inside a root schema document, addressed by JSON Pointer.
+pub struct SubschemaValidator {
+    base_uri: String,
+    meta_schema: Option<Value>,
+    root: Value,
+    registry: Registry<'static>,
+    cache: HashMap<String, Option<Validator>>,
+}
+
+impl SubschemaValidator {
+    /// Prepare a validator registry anchored at `root` so any subschema pointer (including `$ref`s into `root`'s `$defs`) can be validated directly.
+    pub fn new(root: &Value) -> Option<Self> {
+        let base_uri = match root.get("$id").and_then(Value::as_str) {
+            Some(id) => {
+                let without_frag = id.split('#').next().unwrap_or("");
+                if without_frag.contains("://") {
+                    without_frag.to_string()
+                } else if let Some(rest) = without_frag.strip_prefix('/') {
+                    format!("https://nusage.invalid/{rest}")
+                } else if !without_frag.is_empty() {
+                    format!("https://nusage.invalid/{without_frag}")
+                } else {
+                    FALLBACK_ROOT_URI.to_string()
+                }
+            }
+            None => FALLBACK_ROOT_URI.to_string(),
+        };
+        let vocabulary: Value =
+            serde_json::from_str(VOCABULARY_SCHEMA).expect("the vocabulary is JSON");
+        let dialect: Value = serde_json::from_str(DIALECT_SCHEMA).expect("the dialect is JSON");
+        let registry = Registry::new()
+            .add(VOCABULARY_META_ID, Resource::from_contents(vocabulary))
+            .ok()?
+            .add(DIALECT_ID, Resource::from_contents(dialect))
+            .ok()?
+            .add(base_uri.as_str(), Resource::from_contents(root.clone()))
+            .ok()?
+            .prepare()
+            .ok()?;
+        Some(Self {
+            base_uri,
+            meta_schema: root.get("$schema").cloned(),
+            root: root.clone(),
+            registry,
+            cache: HashMap::new(),
+        })
+    }
+
+    /// Whether `instance` satisfies the subschema at JSON Pointer `pointer` inside the root schema.
+    pub fn is_valid(&mut self, pointer: &str, instance: &Value) -> Option<bool> {
+        if let Some(Value::Bool(b)) = self.root.pointer(pointer) {
+            return Some(*b);
+        }
+        if !self.cache.contains_key(pointer) {
+            let mut wrapper = serde_json::Map::new();
+            if let Some(meta) = &self.meta_schema {
+                wrapper.insert("$schema".into(), meta.clone());
+            }
+            wrapper.insert(
+                "$ref".into(),
+                Value::String(format!("{}#{pointer}", self.base_uri)),
+            );
+            let compiled = jsonschema::options()
+                .with_registry(&self.registry)
+                .with_vocabulary(VOCABULARY_ID)
+                .should_validate_formats(true)
+                .build(&Value::Object(wrapper))
+                .ok();
+            self.cache.insert(pointer.to_string(), compiled);
+        }
+        self.cache
+            .get(pointer)
+            .and_then(Option::as_ref)
+            .map(|validator| validator.is_valid(instance))
     }
 }
 
@@ -238,5 +318,34 @@ mod tests {
                 other => panic!("{bad}: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn subschema_validator_evaluates_union_branches_with_refs_and_dialect_id() {
+        let root = json!({
+            "$schema": DIALECT_ID,
+            "$id": "https://example.com/schemas/union.json",
+            "$defs": {
+                "HasN": {
+                    "type": "object",
+                    "required": ["n"],
+                    "properties": {"n": {"type": "integer"}}
+                },
+                "Empty": {
+                    "type": "object",
+                    "additionalProperties": false
+                }
+            },
+            "oneOf": [
+                {"$ref": "#/$defs/HasN"},
+                {"$ref": "#/$defs/Empty"},
+                false
+            ]
+        });
+        let mut eval = SubschemaValidator::new(&root).unwrap();
+        assert_eq!(eval.is_valid("/oneOf/0", &json!({"n": 1})), Some(true));
+        assert_eq!(eval.is_valid("/oneOf/1", &json!({"n": 1})), Some(false));
+        assert_eq!(eval.is_valid("/oneOf/1", &json!({})), Some(true));
+        assert_eq!(eval.is_valid("/oneOf/2", &json!({})), Some(false));
     }
 }
