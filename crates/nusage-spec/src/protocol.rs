@@ -40,9 +40,14 @@ impl Protocol {
                 .get(path)
                 .map(|req| EffectSpec::from_http_method(&req.method)),
             Protocol::Graphql(gql) => gql.commands.get(path).map(|op| {
-                let kind = match op.operation.as_str() {
-                    "mutation" => EffectKind::Mutate,
-                    _ => EffectKind::Observe,
+                let kind = if op.raw {
+                    EffectKind::Unknown
+                } else {
+                    match op.operation.as_str() {
+                        "mutation" => EffectKind::Mutate,
+                        "query" => EffectKind::Observe,
+                        _ => EffectKind::Unknown,
+                    }
                 };
                 EffectSpec {
                     kind,

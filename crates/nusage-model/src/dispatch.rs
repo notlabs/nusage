@@ -163,8 +163,7 @@ fn check_fields(command: &Command, view: &HandlerView) -> Result<(), Diagnostic>
     }
     for (field, span) in handler.fields.iter().zip(&handler.field_spans) {
         let valid = view.field_type(&field.members).is_some()
-            || (command.usage.external_subcommand
-                && matches!(field.members.as_slice(), [PathMember::String { val, .. }] if val == "external"));
+            || permits_extra_usage_field(command, &field.members);
         if !valid {
             let mut error = Diagnostic::new(
                 &handler.file,
@@ -179,6 +178,38 @@ fn check_fields(command: &Command, view: &HandlerView) -> Result<(), Diagnostic>
         }
     }
     Ok(())
+}
+
+/// Optional fields preserved on `$usage` at runtime beyond the typed columns in [`usage_type`]: hidden flags, ancestor-only bindings, and `$usage.external` when `external_subcommand` is set.
+fn permits_extra_usage_field(command: &Command, members: &[PathMember]) -> bool {
+    match members {
+        [PathMember::String { val, .. }] if val == "external" => command.usage.external_subcommand,
+        [
+            PathMember::String { val: section, .. },
+            PathMember::String { val: key, .. },
+        ] if section == "args" => command
+            .usage
+            .ancestors
+            .iter()
+            .flat_map(|ancestor| &ancestor.args)
+            .any(|arg| crate::identifier(&arg.name).key == *key),
+        [
+            PathMember::String { val: section, .. },
+            PathMember::String { val: key, .. },
+        ] if section == "flags" => command
+            .usage
+            .hidden_flags
+            .iter()
+            .chain(
+                command
+                    .usage
+                    .ancestors
+                    .iter()
+                    .flat_map(|ancestor| &ancestor.flags),
+            )
+            .any(|flag| crate::identifier(&flag.name).key == *key),
+        _ => false,
+    }
 }
 
 impl Param {

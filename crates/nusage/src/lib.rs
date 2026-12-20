@@ -250,8 +250,12 @@ fn collect_tree_scripts(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Diagno
     out.push(dir.join("mod.nu"));
     let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
         .map_err(|err| Diagnostic::new(dir, format!("cannot list: {err}")))?
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .collect();
+        .map(|entry| {
+            entry
+                .map(|e| e.path())
+                .map_err(|err| Diagnostic::new(dir, format!("cannot read directory entry: {err}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     entries.sort();
     for entry in entries {
         if entry.is_file() {
@@ -305,17 +309,14 @@ fn check_script_file(
             Some((_, rest)) => format!("{}\n{rest}", analysis.line),
             None => analysis.line.clone(),
         };
-        let check_closed_usage =
-            !header_failed && analysis.line[analysis.usage_span.clone()].contains("args: record<");
-        let allow_external_field = source.contains("external_subcommand");
-        for syntax_err in nusage_nu::check_script_syntax(
-            &check_src,
-            Some(abs),
-            nu_lib_dirs,
-            true,
-            check_closed_usage,
-            allow_external_field,
-        ) {
+        let usage_policy = if header_failed {
+            nusage_nu::UsageCheckPolicy::default()
+        } else {
+            analysis.usage_policy
+        };
+        for syntax_err in
+            nusage_nu::check_script_syntax(&check_src, Some(abs), nu_lib_dirs, true, &usage_policy)
+        {
             if syntax_err.line == 1 && (header_failed || modules_failed) {
                 continue;
             }
@@ -336,9 +337,13 @@ fn check_script_file(
                 &mut Vec::new(),
             )?;
         }
-        for syntax_err in
-            nusage_nu::check_script_syntax(&source, Some(abs), nu_lib_dirs, false, false, false)
-        {
+        for syntax_err in nusage_nu::check_script_syntax(
+            &source,
+            Some(abs),
+            nu_lib_dirs,
+            false,
+            &nusage_nu::UsageCheckPolicy::default(),
+        ) {
             findings.push(format!(
                 "line {} [{}]: {}",
                 syntax_err.line, syntax_err.code, syntax_err.message
@@ -346,7 +351,7 @@ fn check_script_file(
         }
         let mut catalog = nusage_nu::plan::EffectCatalog::with_defaults();
         for spec_path in specs {
-            catalog.load_spec_file(spec_path);
+            catalog.load_spec_file(spec_path)?;
         }
         nusage_nu::plan::check_script_errors_with_header(
             &source,

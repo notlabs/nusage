@@ -14,7 +14,10 @@ use nusage_spec::{EffectKind, InputSpec};
 use serde_json::Value as JVal;
 
 use super::analyze::static_literal_string;
-use super::catalog::{EffectCatalog, classify_effects, lookup_builtin_effect_paths};
+use super::catalog::{
+    EffectCatalog, FsNamedFlag, accepts_optional_closure_callback, classify_effects,
+    classify_fs_named_flag, lookup_builtin_effect_io,
+};
 use super::{
     ConcreteCall, ParsedProgram, PartialEval, PipelineInput, PlanDiagnostic, RequirementEntry,
     build_engine, parse_program, push_requirement, resolve_run_script,
@@ -50,17 +53,29 @@ impl AbsVal {
         }
     }
 
-    fn push_external_arg(&self, concrete: &mut Vec<String>, residual: &mut Vec<String>) {
+    fn push_external_arg(
+        &self,
+        concrete: &mut Vec<String>,
+        residual: &mut Vec<String>,
+        state: &mut PevalState,
+    ) {
         if let Some(text) = self.as_string_val() {
             residual.push(format_ext_arg(&text));
             concrete.push(text);
         } else {
             concrete.push("<unknown>".into());
-            // A bare NUON unit literal would become text in an external call.
-            residual.push(match self {
-                Self::Known(_) => format!("({})", self.to_nu_expr()),
-                _ => self.to_nu_expr(),
-            });
+            match self.try_to_nu_expr() {
+                Ok(expr_text) => {
+                    // A bare NUON unit literal would become text in an external call.
+                    residual.push(match self {
+                        Self::Known(_) => format!("({expr_text})"),
+                        _ => expr_text,
+                    });
+                }
+                Err(reason) => {
+                    state.push_unsupported(reason);
+                }
+            }
         }
     }
 
@@ -71,12 +86,15 @@ impl AbsVal {
         }
     }
 
-    fn to_nu_expr(&self) -> String {
+    fn try_to_nu_expr(&self) -> Result<String, String> {
         match self {
-            Self::Known(v) => crate::try_default_text(v).unwrap_or_else(|_| "null".to_string()),
-            Self::Unknown(Some(s)) if !s.is_empty() => s.clone(),
-            Self::Unknown(_) => "null".to_string(),
-            Self::Closure { source, .. } => source.clone(),
+            Self::Known(v) => crate::try_default_text(v)
+                .map_err(|err| format!("runtime value cannot be serialized as NUON: {err}")),
+            Self::Unknown(Some(s)) if !s.is_empty() => Ok(s.clone()),
+            Self::Unknown(_) => {
+                Err("unresolved runtime expression has no replayable residual".into())
+            }
+            Self::Closure { source, .. } => Ok(source.clone()),
         }
     }
 }
@@ -549,10 +567,13 @@ fn eval_block_ref(
     if local && state.statements.len() > start {
         let mut pipelines = state.statements.split_off(start);
         if !last_emitted {
-            if matches!(last, AbsVal::Unknown(None)) {
-                state.push_unsupported("the final expression has no replayable value".into());
+            match last.try_to_nu_expr() {
+                Ok(text) => pipelines.push(text),
+                Err(reason) => {
+                    state.push_unsupported(reason);
+                    return (AbsVal::Unknown(None), false);
+                }
             }
-            pipelines.push(last.to_nu_expr());
         }
         return (
             AbsVal::Unknown(Some(format!("({})", pipelines.join("; ")))),
@@ -672,7 +693,10 @@ fn eval_pipeline(
                     && idx > 0
                     && let Some(prev) = &pipe_in
                 {
-                    residual_stages.push(prev.to_nu_expr());
+                    match prev.try_to_nu_expr() {
+                        Ok(text) => residual_stages.push(text),
+                        Err(reason) => state.push_unsupported(reason),
+                    }
                 }
                 if let Some(t) = res_txt
                     && !t.is_empty()
@@ -714,6 +738,7 @@ fn residual_composite(
     prog: &ParsedProgram<'_>,
     expr: &Expression,
     parts: Vec<(&Expression, AbsVal)>,
+    state: &mut PevalState,
 ) -> AbsVal {
     let mut source = prog.span_text(expr.span);
     for (part, value) in parts.into_iter().rev() {
@@ -722,7 +747,13 @@ fn residual_composite(
         }
         let range = part.span.start - expr.span.start..part.span.end - expr.span.start;
         let original = &source[range.clone()];
-        let mut text = value.to_nu_expr();
+        let mut text = match value.try_to_nu_expr() {
+            Ok(text) => text,
+            Err(reason) => {
+                state.push_unsupported(reason);
+                return AbsVal::Unknown(None);
+            }
+        };
         if original == text {
             continue;
         }
@@ -811,7 +842,7 @@ fn eval_expr(
             if all_known {
                 AbsVal::Known(Value::string(out, expr.span))
             } else {
-                residual_composite(ctx.prog, expr, evaluated)
+                residual_composite(ctx.prog, expr, evaluated, state)
             }
         }
         Expr::List(items) => {
@@ -843,7 +874,7 @@ fn eval_expr(
             if all_known {
                 AbsVal::Known(Value::list(out, expr.span))
             } else {
-                residual_composite(ctx.prog, expr, evaluated)
+                residual_composite(ctx.prog, expr, evaluated, state)
             }
         }
         Expr::Record(items) => {
@@ -879,7 +910,7 @@ fn eval_expr(
             if all_known {
                 AbsVal::Known(Value::record(map, expr.span))
             } else {
-                residual_composite(ctx.prog, expr, evaluated)
+                residual_composite(ctx.prog, expr, evaluated, state)
             }
         }
         Expr::UnaryNot(inner) => {
@@ -887,7 +918,13 @@ fn eval_expr(
             if let Some(b) = v.as_bool() {
                 AbsVal::Known(Value::bool(!b, Span::unknown()))
             } else {
-                AbsVal::Unknown(Some(format!("not ({})", v.to_nu_expr())))
+                match v.try_to_nu_expr() {
+                    Ok(text) => AbsVal::Unknown(Some(format!("not ({text})"))),
+                    Err(reason) => {
+                        state.push_unsupported(reason);
+                        AbsVal::Unknown(None)
+                    }
+                }
             }
         }
         Expr::BinaryOp(lhs, op_expr, rhs) => {
@@ -910,14 +947,14 @@ fn eval_expr(
             }
             // Substitute within the original AST spans so a nested pipeline or
             // lower-precedence operation still forms a single operand.
-            residual_composite(ctx.prog, expr, vec![(lhs, left), (rhs, right)])
+            residual_composite(ctx.prog, expr, vec![(lhs, left), (rhs, right)], state)
         }
         Expr::Subexpression(bid) => {
             let block = ctx.prog.working_set.get_block(*bid).clone();
             eval_block_ref(ctx, &block, scope, pipe_in, guard, state, false, false).0
         }
         Expr::Block(bid) => eval_block(ctx, *bid, scope, guard, state, false, emit_stmt),
-        Expr::Closure(bid) => AbsVal::Closure {
+        Expr::Closure(bid) | Expr::RowCondition(bid) => AbsVal::Closure {
             bid: *bid,
             source: ctx.prog.span_text(expr.span),
         },
@@ -991,7 +1028,7 @@ fn eval_full_cell_path(
             }
         };
     }
-    residual_composite(ctx.prog, expr, vec![(&fcp.head, head_val)])
+    residual_composite(ctx.prog, expr, vec![(&fcp.head, head_val)], state)
 }
 
 fn apply_cell_path(base: &Value, tail: &[PathMember]) -> Option<Value> {
@@ -1039,29 +1076,61 @@ fn eval_external_call(
 
     let mut concrete_args = Vec::new();
     let mut residual_args = Vec::new();
+    let mut closure_bids = Vec::new();
     for arg in args {
         match arg {
             ExternalArgument::Regular(e) => {
                 let v = eval_expr(ctx, e, None, scope, guard, state, false);
-                v.push_external_arg(&mut concrete_args, &mut residual_args);
+                if let AbsVal::Closure { bid, .. } = &v {
+                    closure_bids.push(*bid);
+                }
+                v.push_external_arg(&mut concrete_args, &mut residual_args, state);
             }
             ExternalArgument::Spread(e) => {
                 let v = eval_expr(ctx, e, None, scope, guard, state, false);
                 if let Some(arr) = v.as_known().and_then(|v| v.as_list().ok()) {
                     for item in arr {
-                        AbsVal::Known(item.clone())
-                            .push_external_arg(&mut concrete_args, &mut residual_args);
+                        AbsVal::Known(item.clone()).push_external_arg(
+                            &mut concrete_args,
+                            &mut residual_args,
+                            state,
+                        );
                     }
                 } else {
-                    residual_args.push(format!("...{}", v.to_nu_expr()));
+                    match v.try_to_nu_expr() {
+                        Ok(text) => residual_args.push(format!("...{text}")),
+                        Err(reason) => state.push_unsupported(reason),
+                    }
                     concrete_args.push("<unknown>".into());
                 }
             }
         }
     }
+    for bid in closure_bids {
+        let cb_guard = join_guard(
+            guard,
+            head_val.as_string_val().as_deref().unwrap_or("external"),
+        );
+        let mut closure_scope = scope.clone();
+        let _ = eval_def_body(
+            ctx,
+            bid,
+            &mut closure_scope,
+            None,
+            Some(&cb_guard),
+            state,
+            false,
+        );
+    }
 
     let Some(bin) = head_val.as_string_val() else {
-        let head_src = head_val.to_nu_expr();
+        let head_src = match head_val.try_to_nu_expr() {
+            Ok(text) => text,
+            Err(reason) => {
+                state.push_unsupported(reason);
+                "<unknown>".into()
+            }
+        };
         let residual = format!(
             "{}{} {}",
             if escaped { "^" } else { "" },
@@ -1131,7 +1200,9 @@ fn record_concrete_cli(
         state.mise_tasks.insert(task.clone());
     }
 
-    let resolved = ctx.catalog.resolve(bin, &concrete_args);
+    let resolved = ctx
+        .catalog
+        .resolve_in(bin, &concrete_args, ctx.workspace_root);
     for r in &resolved.reads {
         state.reads.insert(r.clone());
     }
@@ -1188,13 +1259,15 @@ fn eval_call(
         "for" => return eval_for(ctx, call, scope, guard, state, emit_stmt),
         "try" => return eval_try(ctx, call, scope, guard, state, emit_stmt),
         "while" | "loop" => {
-            let body = if name == "while" {
-                call.positional_iter().nth(1)
-            } else {
-                call.positional_iter().next()
-            };
             let loop_guard = join_guard(guard, &name);
-            if let Some(b) = body {
+            if name == "while" {
+                if let Some(cond) = call.positional_iter().next() {
+                    eval_expr(ctx, cond, None, scope, guard, state, false);
+                }
+                if let Some(b) = call.positional_iter().nth(1) {
+                    eval_expr(ctx, b, None, scope, Some(&loop_guard), state, emit_stmt);
+                }
+            } else if let Some(b) = call.positional_iter().next() {
                 eval_expr(ctx, b, None, scope, Some(&loop_guard), state, emit_stmt);
             }
             return AbsVal::Unknown(Some(ctx.prog.span_text(expr.span)));
@@ -1256,7 +1329,7 @@ fn eval_call(
             let mut residual_args: Vec<String> =
                 subwords.iter().map(|s| (*s).to_string()).collect();
             for v in &pos_vals {
-                v.push_external_arg(&mut concrete_args, &mut residual_args);
+                v.push_external_arg(&mut concrete_args, &mut residual_args, state);
             }
             for (k, v_opt) in &named_vals {
                 let flag = if k.len() == 1 {
@@ -1285,14 +1358,17 @@ fn eval_call(
                             for item in arr {
                                 concrete_args.push(flag.clone());
                                 residual_args.push(flag.clone());
-                                AbsVal::Known(item.clone())
-                                    .push_external_arg(&mut concrete_args, &mut residual_args);
+                                AbsVal::Known(item.clone()).push_external_arg(
+                                    &mut concrete_args,
+                                    &mut residual_args,
+                                    state,
+                                );
                             }
                             continue;
                         }
                         concrete_args.push(flag.clone());
                         residual_args.push(flag);
-                        v.push_external_arg(&mut concrete_args, &mut residual_args);
+                        v.push_external_arg(&mut concrete_args, &mut residual_args, state);
                     }
                 }
             }
@@ -1412,7 +1488,7 @@ fn eval_call(
             state.push_unsupported(format!(
                 "`run {raw_path}` executes another script whose runtime result cannot be folded into a self-contained residual"
             ));
-            return AbsVal::Unknown(Some(format_builtin_call(&name, &pos_vals, &named_vals)));
+            return AbsVal::Unknown(format_builtin_call(&name, &pos_vals, &named_vals, state));
         }
         let target_label = raw_target.unwrap_or_else(|| "<unknown>".into());
         state.calls.push(ConcreteCall {
@@ -1428,7 +1504,7 @@ fn eval_call(
         state.push_unsupported(format!(
             "`run {target_label}` target could not be statically resolved"
         ));
-        return AbsVal::Unknown(Some(format_builtin_call(&name, &pos_vals, &named_vals)));
+        return AbsVal::Unknown(format_builtin_call(&name, &pos_vals, &named_vals, state));
     }
 
     // 2c. Handle dynamic closure invocation (`do`).
@@ -1454,7 +1530,7 @@ fn eval_call(
             "dynamic closure invocation `do` cannot be reduced into a self-contained residual"
                 .into(),
         );
-        return AbsVal::Unknown(Some(format_builtin_call(&name, &pos_vals, &named_vals)));
+        return AbsVal::Unknown(format_builtin_call(&name, &pos_vals, &named_vals, state));
     }
 
     // 3. Try folding pure Nushell builtins when inputs & args are concrete.
@@ -1462,7 +1538,42 @@ fn eval_call(
         return AbsVal::Known(folded);
     }
 
-    // 4. Builtin effect lookup (FS reads/writes, `http *`, `date now`, `random *`, etc.).
+    // 4. Builtin effect lookup (FS reads/writes, named path flags, `http *`, `date now`, higher-order callbacks, etc.).
+    let mut closure_bids: Vec<BlockId> = Vec::new();
+    for val in pos_vals
+        .iter()
+        .chain(named_vals.values().filter_map(|v| v.as_ref()))
+    {
+        if let AbsVal::Closure { bid, .. } = val
+            && !closure_bids.contains(bid)
+        {
+            closure_bids.push(*bid);
+        }
+    }
+    for arg in &call.arguments {
+        match arg {
+            Argument::Positional(e)
+            | Argument::Unknown(e)
+            | Argument::Spread(e)
+            | Argument::Named((_, _, Some(e))) => collect_nested_block_ids(e, &mut closure_bids),
+            Argument::Named((_, _, None)) => {}
+        }
+    }
+    for &bid in &closure_bids {
+        let cb_guard = join_guard(guard, &name);
+        let mut closure_scope = scope.clone();
+        let _ = eval_def_body(
+            ctx,
+            bid,
+            &mut closure_scope,
+            None,
+            Some(&cb_guard),
+            state,
+            false,
+        );
+    }
+
+    let sig = decl.signature();
     let pos_paths: Vec<Option<String>> =
         if matches!(name.as_str(), "path exists" | "path type" | "path expand")
             && pos_vals.is_empty()
@@ -1471,9 +1582,45 @@ fn eval_call(
         } else {
             pos_vals.iter().map(|v| v.as_string_val()).collect()
         };
+    let mut extra_reads: Vec<Option<String>> = Vec::new();
+    let mut extra_writes: Vec<Option<String>> = Vec::new();
+    for (k, v_opt) in &named_vals {
+        let short = (k.len() == 1).then_some(k.as_str());
+        if let Some(flag_kind) = classify_fs_named_flag(&name, &sig, k, short) {
+            let path = v_opt.as_ref().and_then(AbsVal::as_string_val);
+            match flag_kind {
+                FsNamedFlag::Read => extra_reads.push(path),
+                FsNamedFlag::Write => extra_writes.push(path),
+            }
+        }
+    }
     let path_refs: Vec<Option<&str>> = pos_paths.iter().map(|p| p.as_deref()).collect();
-    let eff = lookup_builtin_effect_paths(&name, &path_refs, ctx.workspace_root);
-    let residual_call = format_builtin_call(&name, &pos_vals, &named_vals);
+    let read_refs: Vec<Option<&str>> = extra_reads.iter().map(|p| p.as_deref()).collect();
+    let write_refs: Vec<Option<&str>> = extra_writes.iter().map(|p| p.as_deref()).collect();
+    let mut eff = lookup_builtin_effect_io(
+        &name,
+        &path_refs,
+        &read_refs,
+        &write_refs,
+        ctx.workspace_root,
+    );
+
+    let has_closure_val = !closure_bids.is_empty()
+        || pos_vals
+            .iter()
+            .chain(named_vals.values().filter_map(|v| v.as_ref()))
+            .any(|v| matches!(v, AbsVal::Known(Value::Closure { .. })));
+    let has_unknown_cb = accepts_optional_closure_callback(&name)
+        && pos_vals
+            .iter()
+            .chain(named_vals.values().filter_map(|v| v.as_ref()))
+            .any(|v| matches!(v, AbsVal::Unknown(_)));
+    if (has_closure_val || has_unknown_cb) && eff.kind == EffectKind::Pure {
+        eff.kind = EffectKind::Unknown;
+        eff.authority = format!("nu:higher-order:{name}");
+    }
+
+    let residual_call = format_builtin_call(&name, &pos_vals, &named_vals, state);
 
     if eff.kind == EffectKind::Unknown && eff.authority == "nu:dynamic" {
         state.push_unsupported(format!(
@@ -1501,12 +1648,41 @@ fn eval_call(
             guard: guard.map(str::to_string),
             line,
         });
-        if emit_stmt {
-            state.statements.push(residual_call.clone());
+        if emit_stmt && let Some(ref text) = residual_call {
+            state.statements.push(text.clone());
         }
     }
 
-    AbsVal::Unknown(Some(residual_call))
+    AbsVal::Unknown(residual_call)
+}
+
+fn collect_nested_block_ids(expr: &Expression, out: &mut Vec<BlockId>) {
+    match &expr.expr {
+        Expr::Closure(bid) | Expr::RowCondition(bid) => {
+            if !out.contains(bid) {
+                out.push(*bid);
+            }
+        }
+        Expr::Keyword(kw) => collect_nested_block_ids(&kw.expr, out),
+        Expr::AttributeBlock(ab) => collect_nested_block_ids(&ab.item, out),
+        Expr::List(items) => {
+            for item in items {
+                collect_nested_block_ids(item.expr(), out);
+            }
+        }
+        Expr::Record(items) => {
+            for item in items {
+                match item {
+                    RecordItem::Pair(k, v) => {
+                        collect_nested_block_ids(k, out);
+                        collect_nested_block_ids(v, out);
+                    }
+                    RecordItem::Spread(_, e) => collect_nested_block_ids(e, out),
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn eval_if(
@@ -1532,26 +1708,52 @@ fn eval_if(
 
     // Each arm is an expression. Its block keeps any preceding statements
     // together with the value of its last pipeline, even inside another call.
-    let cond = cond.to_nu_expr();
-    let mut arm = |expr: &Expression, guard: &str| {
-        eval_expr(
-            ctx,
-            expr,
-            None,
-            &mut scope.clone(),
-            Some(guard),
-            state,
-            false,
-        )
-        .to_nu_expr()
+    let cond = match cond.try_to_nu_expr() {
+        Ok(text) => text,
+        Err(reason) => {
+            state.push_unsupported(reason);
+            return AbsVal::Unknown(None);
+        }
     };
     let Some(then) = then else {
         return AbsVal::Unknown(None);
     };
-    let yes = arm(then, &join_guard(guard, &cond));
+    let yes_val = eval_expr(
+        ctx,
+        then,
+        None,
+        &mut scope.clone(),
+        Some(&join_guard(guard, &cond)),
+        state,
+        false,
+    );
+    let no_val = otherwise.map(|other| {
+        eval_expr(
+            ctx,
+            other,
+            None,
+            &mut scope.clone(),
+            Some(&join_guard(guard, &format!("not ({cond})"))),
+            state,
+            false,
+        )
+    });
+    let yes = match yes_val.try_to_nu_expr() {
+        Ok(text) => text,
+        Err(reason) => {
+            state.push_unsupported(reason);
+            return AbsVal::Unknown(None);
+        }
+    };
     let mut source = format!("if ({cond}) {{ {yes} }}");
-    if let Some(otherwise) = otherwise {
-        let no = arm(otherwise, &join_guard(guard, &format!("not ({cond})")));
+    if let Some(no_val) = no_val {
+        let no = match no_val.try_to_nu_expr() {
+            Ok(text) => text,
+            Err(reason) => {
+                state.push_unsupported(reason);
+                return AbsVal::Unknown(None);
+            }
+        };
         source.push_str(&format!(" else {{ {no} }}"));
     }
     AbsVal::Unknown(Some(source))
@@ -1655,7 +1857,15 @@ fn eval_for(
         return AbsVal::Known(Value::nothing(Span::unknown()));
     }
 
-    let loop_guard = join_guard(guard, &format!("for {}", iter_val.to_nu_expr()));
+    let loop_guard = join_guard(
+        guard,
+        &format!(
+            "for {}",
+            iter_val
+                .try_to_nu_expr()
+                .unwrap_or_else(|_| "<unknown>".into())
+        ),
+    );
     let mut loop_scope = scope.clone();
     loop_scope.set(
         vid,
@@ -1690,17 +1900,41 @@ fn eval_try(
     if let Some(catch_e) = call.positional_iter().nth(1) {
         let catch_guard = join_guard(guard, "catch");
         let mut catch_scope = scope.clone();
-        eval_expr(
+        eval_try_clause(ctx, catch_e, &mut catch_scope, Some(&catch_guard), state);
+    }
+    if let Some(finally_e) = call.positional_iter().nth(2) {
+        let finally_guard = join_guard(guard, "finally");
+        let mut finally_scope = scope.clone();
+        eval_try_clause(
             ctx,
-            catch_e,
-            None,
-            &mut catch_scope,
-            Some(&catch_guard),
+            finally_e,
+            &mut finally_scope,
+            Some(&finally_guard),
             state,
-            false,
         );
     }
     res
+}
+
+fn eval_try_clause(
+    ctx: &mut PevalCtx<'_>,
+    expr: &Expression,
+    scope: &mut EnvScope,
+    guard: Option<&str>,
+    state: &mut PevalState,
+) {
+    let inner = match &expr.expr {
+        Expr::Keyword(kw) => &kw.expr,
+        _ => expr,
+    };
+    match &inner.expr {
+        Expr::Closure(bid) | Expr::Block(bid) => {
+            let _ = eval_def_body(ctx, *bid, scope, None, guard, state, false);
+        }
+        _ => {
+            let _ = eval_expr(ctx, inner, None, scope, guard, state, false);
+        }
+    }
 }
 
 fn try_fold_builtin(
@@ -1717,8 +1951,12 @@ fn try_fold_builtin(
     };
     if name == "default" && named_vals.is_empty() {
         let v = input?;
+        let fallback = pos_vals.first()?.as_known()?;
+        if matches!(fallback, Value::Closure { .. }) {
+            return None;
+        }
         return if v.is_nothing() {
-            pos_vals.first()?.as_known().cloned()
+            Some(fallback.clone())
         } else {
             Some(v.clone())
         };
@@ -1820,7 +2058,8 @@ fn format_builtin_call(
     name: &str,
     pos_vals: &[AbsVal],
     named_vals: &BTreeMap<String, Option<AbsVal>>,
-) -> String {
+    state: &mut PevalState,
+) -> Option<String> {
     let mut parts = vec![name.to_string()];
     for (k, v_opt) in named_vals {
         let flag = if k.len() == 1 {
@@ -1830,13 +2069,25 @@ fn format_builtin_call(
         };
         match v_opt {
             None => parts.push(flag),
-            Some(v) => parts.push(format!("{flag}={}", v.to_nu_expr())),
+            Some(v) => match v.try_to_nu_expr() {
+                Ok(text) => parts.push(format!("{flag}={text}")),
+                Err(reason) => {
+                    state.push_unsupported(reason);
+                    return None;
+                }
+            },
         }
     }
     for v in pos_vals {
-        parts.push(v.to_nu_expr());
+        match v.try_to_nu_expr() {
+            Ok(text) => parts.push(text),
+            Err(reason) => {
+                state.push_unsupported(reason);
+                return None;
+            }
+        }
     }
-    parts.join(" ")
+    Some(parts.join(" "))
 }
 
 fn var_decl_info(ctx: &PevalCtx<'_>, expr: &Expression) -> (Option<VarId>, Option<String>) {
@@ -2523,5 +2774,240 @@ def main [] {
         assert_eq!(report.partial_eval.verdict, "unknown");
         assert_eq!(report.analysis.effect_status, EffectStatus::Unknown);
         assert!(!report.analysis.pure);
+    }
+
+    #[test]
+    fn clock_dependent_builtins_never_certify_pure() {
+        for src in [
+            "\"2026-01-01\" | into datetime",
+            "\"tomorrow\" | into datetime",
+            "seq date -n 3",
+        ] {
+            let report = plan_script(&PlanInput {
+                source: src.into(),
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert!(!report.analysis.pure, "expected {src} NOT to be pure");
+            assert_eq!(
+                report.static_audit.verdict, "observe",
+                "static verdict for {src}"
+            );
+            assert_eq!(
+                report.partial_eval.verdict, "observe",
+                "partial_eval verdict for {src}"
+            );
+            assert_eq!(
+                report.analysis.effect_status,
+                EffectStatus::Effectful,
+                "effect_status for {src}"
+            );
+        }
+    }
+
+    #[test]
+    fn effectful_closures_and_higher_order_builtins_never_certify_pure() {
+        for src in [
+            "[1] | each {|| touch marker } | length",
+            "[1] | filter {|x| touch marker; true }",
+            "[1] | where {|x| touch marker; true }",
+            "[{a: 1}] | where a == (touch marker; 1)",
+            "do { touch marker }",
+            "{a: 1} | update a {|r| touch marker; 2 }",
+            "[{a: 1}] | sort-by {|x| touch marker; $x.a }",
+            "null | default {|| touch marker; 1 }",
+            "try { 1 } catch { touch marker }",
+            "try { 1 } finally { touch marker }",
+            "while (touch marker; false) { 1 }",
+        ] {
+            let report = plan_script(&PlanInput {
+                source: src.into(),
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert!(
+                !report.analysis.pure,
+                "expected effectful closure script to NOT certify pure: {src}\nreport: {report:?}"
+            );
+            assert!(
+                report
+                    .partial_eval
+                    .concrete_writes
+                    .contains(&"marker".to_string()),
+                "expected partial_eval to capture `touch marker` write for `{src}`, got writes={:?}, calls={:?}",
+                report.partial_eval.concrete_writes,
+                report.partial_eval.concrete_calls
+            );
+        }
+
+        // Dynamic unknown callback passed to an optionally higher-order builtin never certifies pure.
+        let dyn_cb = plan_script(&PlanInput {
+            source: "let cb = $mise.cb\n{a: 1} | update a $cb".into(),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert!(!dyn_cb.analysis.pure);
+        assert_eq!(dyn_cb.analysis.effect_status, EffectStatus::Unknown);
+    }
+
+    #[test]
+    fn multidot_and_named_path_flags_escape_in_both_phases() {
+        for src in ["open .../probe", "open foo/.../bar"] {
+            let report = plan_script(&PlanInput {
+                source: src.into(),
+                workspace_root: Some(PathBuf::from("/repo")),
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert_eq!(
+                report.static_audit.verdict, "observe",
+                "Phase A multidot escape failed for `{src}`"
+            );
+            assert_eq!(
+                report.partial_eval.verdict, "observe",
+                "Phase B multidot escape failed for `{src}`"
+            );
+            assert!(
+                report
+                    .partial_eval
+                    .concrete_calls
+                    .iter()
+                    .any(|c| c.authority == "external-fs"),
+                "expected external-fs authority for `{src}`"
+            );
+        }
+
+        for src in [
+            "\"hi\" | save -r local --stderr /tmp/errors",
+            "\"hi\" | save -r local -e /tmp/errors",
+            "touch local --reference /etc/passwd",
+        ] {
+            let report = plan_script(&PlanInput {
+                source: src.into(),
+                workspace_root: Some(PathBuf::from("/repo")),
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert_eq!(
+                report.static_audit.verdict, "mutate",
+                "Phase A named path flag escape failed for `{src}`"
+            );
+            assert_eq!(
+                report.partial_eval.verdict, "mutate",
+                "Phase B named path flag escape failed for `{src}`"
+            );
+            assert!(
+                report
+                    .partial_eval
+                    .concrete_calls
+                    .iter()
+                    .any(|c| c.authority == "external-fs"),
+                "expected external-fs authority for `{src}`"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_catalog_git_branch_and_workspace_containment_in_both_phases() {
+        let git_create = plan_script(&PlanInput {
+            source: "^git branch new-name".into(),
+            workspace_root: Some(PathBuf::from("/repo")),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(
+            git_create.static_audit.must_effects[0].kind,
+            EffectKind::Write
+        );
+        assert_eq!(
+            git_create.partial_eval.concrete_calls[0].kind,
+            EffectKind::Write
+        );
+
+        let git_delete = plan_script(&PlanInput {
+            source: "^git branch -D old-name".into(),
+            workspace_root: Some(PathBuf::from("/repo")),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(
+            git_delete.static_audit.must_effects[0].kind,
+            EffectKind::Write
+        );
+        assert_eq!(
+            git_delete.partial_eval.concrete_calls[0].kind,
+            EffectKind::Write
+        );
+
+        let git_list = plan_script(&PlanInput {
+            source: "^git branch --list".into(),
+            workspace_root: Some(PathBuf::from("/repo")),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(git_list.static_audit.must_effects[0].kind, EffectKind::Read);
+        assert_eq!(
+            git_list.partial_eval.concrete_calls[0].kind,
+            EffectKind::Read
+        );
+
+        let nus_gen_ext = plan_script(&PlanInput {
+            source: "^nus generate input.kdl -o /tmp/out.nu".into(),
+            workspace_root: Some(PathBuf::from("/repo")),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(nus_gen_ext.static_audit.verdict, "mutate");
+        assert_eq!(nus_gen_ext.partial_eval.verdict, "mutate");
+        assert_eq!(
+            nus_gen_ext.partial_eval.concrete_calls[0].authority,
+            "external-fs"
+        );
+    }
+
+    #[test]
+    fn unserializable_known_value_marks_plan_unsupported_without_null_substitution() {
+        let mut usage_rec = Record::new();
+        let mut args_rec = Record::new();
+        args_rec.push(
+            "bad",
+            Value::closure(
+                nu_protocol::engine::Closure {
+                    block_id: BlockId::new(0),
+                    captures: Vec::new(),
+                },
+                Span::unknown(),
+            ),
+        );
+        usage_rec.push("args", Value::record(args_rec, Span::unknown()));
+        let usage = Value::record(usage_rec, Span::unknown());
+
+        let report = plan_script(&PlanInput {
+            source: "[$usage.args.bad $mise.task.name]".into(),
+            invocation: Some(super::super::Invocation {
+                usage: Some(usage),
+                handler: None,
+                input: None,
+                requirements: vec![],
+                pipeline: None,
+            }),
+            ..Default::default()
+        });
+        assert_eq!(report.analysis.kind, AnalysisKind::Unsupported);
+        assert!(!report.analysis.pure);
+        assert!(
+            report
+                .analysis
+                .unsupported_reasons
+                .iter()
+                .any(|r| r.contains("NUON")),
+            "expected NUON serialization unsupported reason, got: {:?}",
+            report.analysis.unsupported_reasons
+        );
+        assert!(
+            !report.partial_eval.residual_script.contains("[null"),
+            "must not silently substitute `null` for unserializable value: {}",
+            report.partial_eval.residual_script
+        );
     }
 }

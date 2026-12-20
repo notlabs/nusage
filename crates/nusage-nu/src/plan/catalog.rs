@@ -73,13 +73,17 @@ fn normalize_root_components(rest: &str) -> Vec<&str> {
     comps
 }
 
-/// Check whether a concrete path escapes the workspace (e.g. `~`, `..` traversal, any absolute POSIX/Windows/UNC path outside `workspace_root`, or a sibling prefix collision such as `/home/u/app2` against `/home/u/app`).
+/// Check whether a concrete path escapes the workspace (e.g. `~`, `..` or Nu multidot `...` traversal, any absolute POSIX/Windows/UNC path outside `workspace_root`, or a sibling prefix collision such as `/home/u/app2` against `/home/u/app`).
 pub fn is_external_fs_path(path: &str, workspace_root: &str) -> bool {
     if path.is_empty() || path.starts_with('~') {
         return true;
     }
-    // Reject any `..` traversal segment unconditionally (symlinks make lexical folding unsound).
-    if path.split(['/', '\\']).any(|seg| seg == "..") {
+    // Reject `..` and Nushell multidot parent segments (`...`, `....`, etc.) unconditionally
+    // (symlinks make lexical folding unsound).
+    if path
+        .split(['/', '\\'])
+        .any(|seg| seg.len() >= 2 && seg.bytes().all(|b| b == b'.'))
+    {
         return true;
     }
     // Reject UNC, device, and backslash-rooted paths.
@@ -153,6 +157,17 @@ pub fn lookup_builtin_effect_paths(
     paths: &[Option<&str>],
     workspace_root: &str,
 ) -> BuiltinEffect {
+    lookup_builtin_effect_io(cmd_name, paths, &[], &[], workspace_root)
+}
+
+/// Static effect table for Nushell built-in commands with positional paths plus any named read/write path flag arguments (such as `save --stderr <path>` or `touch --reference <path>`).
+pub fn lookup_builtin_effect_io(
+    cmd_name: &str,
+    paths: &[Option<&str>],
+    extra_reads: &[Option<&str>],
+    extra_writes: &[Option<&str>],
+    workspace_root: &str,
+) -> BuiltinEffect {
     let impure = match cmd_name {
         // Network
         "http get" | "http head" | "http options" | "port" | "version check" => {
@@ -166,7 +181,9 @@ pub fn lookup_builtin_effect_paths(
 
         // Clock / time
         "date now" | "sleep" | "timeit" | "date humanize" | "date from-human"
-        | "date to-timezone" | "cal" => Some((EffectKind::Observe, "clock")),
+        | "date to-timezone" | "cal" | "into datetime" | "seq date" => {
+            Some((EffectKind::Observe, "clock"))
+        }
 
         // RNG
         "random" | "shuffle" => Some((EffectKind::Observe, "rng")),
@@ -237,7 +254,7 @@ pub fn lookup_builtin_effect_paths(
             | "nu-check"
             | "polars open"
     ) {
-        let ext = if paths.is_empty() {
+        let pos_ext = if paths.is_empty() {
             // `ls` and `du` with no arguments inspect the current workspace directory (`.`).
             !matches!(cmd_name, "ls" | "du")
         } else {
@@ -245,19 +262,30 @@ pub fn lookup_builtin_effect_paths(
                 .iter()
                 .any(|p| p.is_none_or(|path| is_external_fs_path(path, workspace_root)))
         };
+        let extra_ext = extra_reads
+            .iter()
+            .chain(extra_writes.iter())
+            .any(|p| p.is_none_or(|path| is_external_fs_path(path, workspace_root)));
+        let ext = pos_ext || extra_ext;
+        let has_writes = !extra_writes.is_empty();
         let mut reads = Vec::new();
-        for p in paths.iter().flatten() {
+        for p in paths.iter().chain(extra_reads.iter()).flatten() {
             push_unique(&mut reads, p);
         }
+        let mut writes = Vec::new();
+        for p in extra_writes.iter().flatten() {
+            push_unique(&mut writes, p);
+        }
         return BuiltinEffect {
-            kind: if ext {
-                EffectKind::Observe
-            } else {
-                EffectKind::Read
+            kind: match (has_writes, ext) {
+                (true, true) => EffectKind::Mutate,
+                (true, false) => EffectKind::Write,
+                (false, true) => EffectKind::Observe,
+                (false, false) => EffectKind::Read,
             },
             authority: if ext { "external-fs" } else { "workspace" }.into(),
             reads,
-            writes: Vec::new(),
+            writes,
         };
     }
 
@@ -268,6 +296,8 @@ pub fn lookup_builtin_effect_paths(
         let ext = paths.is_empty()
             || paths
                 .iter()
+                .chain(extra_reads.iter())
+                .chain(extra_writes.iter())
                 .any(|p| p.is_none_or(|path| is_external_fs_path(path, workspace_root)));
         let mut reads = Vec::new();
         let mut writes = Vec::new();
@@ -283,6 +313,12 @@ pub fn lookup_builtin_effect_paths(
             for p in paths.iter().flatten() {
                 push_unique(&mut writes, p);
             }
+        }
+        for p in extra_reads.iter().flatten() {
+            push_unique(&mut reads, p);
+        }
+        for p in extra_writes.iter().flatten() {
+            push_unique(&mut writes, p);
         }
         return BuiltinEffect {
             kind: if ext {
@@ -313,8 +349,89 @@ pub fn lookup_builtin_effect_paths(
     }
 }
 
+/// How a named flag on a Nushell filesystem builtin uses its path argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FsNamedFlag {
+    Read,
+    Write,
+}
+
+fn shape_is_fs_path(shape: &nu_protocol::SyntaxShape) -> bool {
+    use nu_protocol::SyntaxShape;
+    match shape {
+        SyntaxShape::Filepath | SyntaxShape::Directory => true,
+        SyntaxShape::OneOf(shapes) => shapes.iter().any(shape_is_fs_path),
+        _ => false,
+    }
+}
+
+/// Classify a named flag on a Nushell filesystem builtin when it takes a filesystem path (such as `save --stderr` or `touch --reference`).
+pub(crate) fn classify_fs_named_flag(
+    cmd_name: &str,
+    sig: &nu_protocol::Signature,
+    long: &str,
+    short: Option<&str>,
+) -> Option<FsNamedFlag> {
+    if cmd_name == "save" && (long == "stderr" || short == Some("e")) {
+        return Some(FsNamedFlag::Write);
+    }
+    if cmd_name == "touch" && (long == "reference" || short == Some("r")) {
+        return Some(FsNamedFlag::Read);
+    }
+    let is_fs_read = matches!(
+        cmd_name,
+        "open"
+            | "glob"
+            | "ls"
+            | "path exists"
+            | "path type"
+            | "path expand"
+            | "du"
+            | "stat"
+            | "nu-check"
+            | "polars open"
+    );
+    let is_fs_write = matches!(
+        cmd_name,
+        "save" | "mkdir" | "rm" | "mv" | "cp" | "touch" | "polars save"
+    );
+    if (!is_fs_read && !is_fs_write) || long == "exclude" {
+        return None;
+    }
+    let found = sig.named.iter().find(|f| {
+        (!long.is_empty() && f.long == long)
+            || short.is_some_and(|s| s.len() == 1 && f.short == s.chars().next())
+    });
+    if let Some(flag) = found
+        && flag.arg.as_ref().is_some_and(shape_is_fs_path)
+    {
+        return Some(if is_fs_write {
+            FsNamedFlag::Write
+        } else {
+            FsNamedFlag::Read
+        });
+    }
+    None
+}
+
+/// Pure builtins that can also invoke a user-supplied closure callback when passed one (e.g. `update a {|r| ... }`, `default {|| ... }`, `str replace "a" {|| ... }`).
+pub fn accepts_optional_closure_callback(cmd_name: &str) -> bool {
+    matches!(
+        cmd_name,
+        "default"
+            | "group-by"
+            | "insert"
+            | "rename"
+            | "sort-by"
+            | "str replace"
+            | "update"
+            | "upsert"
+            | "zip"
+    )
+}
+
 /// Closed allowlist of purely functional Nushell built-in commands.
-/// Any builtin omitted here conservatively falls back to [`EffectKind::Unknown`].
+/// Any builtin omitted here (including higher-order callback commands such as `each`, `where`, `reduce`, `generate`, `all`, `any`, etc.) conservatively falls back to [`EffectKind::Unknown`].
 fn is_pure_nu_builtin(cmd_name: &str) -> bool {
     matches!(
         cmd_name,
@@ -368,8 +485,6 @@ fn is_pure_nu_builtin(cmd_name: &str) -> bool {
             | "table"
             | "histogram"
             | "metadata"
-            | "metadata access"
-            | "metadata set"
             // Strings, parsing, encoding, URLs
             | "str camel-case"
             | "str capitalize"
@@ -464,11 +579,10 @@ fn is_pure_nu_builtin(cmd_name: &str) -> bool {
             | "to xml"
             | "to yaml"
             | "to yml"
-            // Type conversions (excludes `into sqlite`)
+            // Type conversions (excludes `into sqlite` and clock-dependent `into datetime`)
             | "into binary"
             | "into bool"
             | "into cell-path"
-            | "into datetime"
             | "into duration"
             | "into filesize"
             | "into float"
@@ -481,11 +595,8 @@ fn is_pure_nu_builtin(cmd_name: &str) -> bool {
             | "into string"
             | "into value"
             | "fill"
-            // Pure collection, table, and record filters (excludes `tee`, `shuffle`, `par-each`)
-            | "all"
-            | "any"
+            // Pure collection, table, and record transforms (excludes higher-order callback commands)
             | "append"
-            | "chunk-by"
             | "chunks"
             | "columns"
             | "combinations"
@@ -495,24 +606,18 @@ fn is_pure_nu_builtin(cmd_name: &str) -> bool {
             | "drop"
             | "drop column"
             | "drop nth"
-            | "each"
-            | "each while"
             | "enumerate"
             | "every"
-            | "filter"
             | "find"
             | "first"
             | "flatten"
-            | "generate"
             | "get"
             | "group-by"
             | "headers"
             | "insert"
-            | "interleave"
             | "intersect"
             | "is-empty"
             | "is-not-empty"
-            | "items"
             | "join"
             | "last"
             | "length"
@@ -521,11 +626,6 @@ fn is_pure_nu_builtin(cmd_name: &str) -> bool {
             | "move"
             | "permutations"
             | "prepend"
-            | "record apply"
-            | "record each"
-            | "record walk"
-            | "record where"
-            | "reduce"
             | "reject"
             | "rename"
             | "reverse"
@@ -538,27 +638,21 @@ fn is_pure_nu_builtin(cmd_name: &str) -> bool {
             | "select"
             | "semver bump"
             | "skip"
-            | "skip until"
-            | "skip while"
             | "slice"
             | "sort"
             | "sort-by"
             | "take"
-            | "take until"
-            | "take while"
             | "transpose"
             | "union"
             | "uniq"
             | "uniq-by"
             | "update"
-            | "update cells"
             | "upsert"
             | "values"
-            | "where"
             | "window"
             | "wrap"
             | "zip"
-            // Math, bits, bytes, hashes, matrices, sequences
+            // Math, bits, bytes, hashes, matrices, sequences (excludes `seq date`, `matrix map`, `matrix reduce`)
             | "math abs"
             | "math arccos"
             | "math arccosh"
@@ -617,11 +711,9 @@ fn is_pure_nu_builtin(cmd_name: &str) -> bool {
             | "matrix get-row"
             | "matrix identity"
             | "matrix into-nu"
-            | "matrix map"
             | "matrix max"
             | "matrix mean"
             | "matrix multiply"
-            | "matrix reduce"
             | "matrix reshape"
             | "matrix scale"
             | "matrix set-col"
@@ -632,7 +724,6 @@ fn is_pure_nu_builtin(cmd_name: &str) -> bool {
             | "matrix zeros"
             | "seq"
             | "seq char"
-            | "seq date"
     )
 }
 
@@ -647,10 +738,18 @@ pub struct ResolvedCliEffect {
     pub writes: Vec<String>,
 }
 
+/// Known boolean and value-taking flags declared for a command in a loaded `.usage.kdl` spec.
+#[derive(Debug, Clone, Default)]
+struct FlagArities {
+    bool_flags: BTreeSet<String>,
+    value_flags: BTreeSet<String>,
+}
+
 /// Merged CLI effect, requirement, and declared-error catalog keyed by command word sequence (e.g. `["jj", "git", "fetch"]`).
 #[derive(Debug, Clone, Default)]
 pub struct EffectCatalog {
     entries: BTreeMap<CommandPath, EffectSpec>,
+    flag_arities: BTreeMap<CommandPath, FlagArities>,
     requirements: CommandRequirements,
     errors: CommandErrors,
     /// Command paths whose declared error set has been authoritatively resolved (for example from an editor buffer shadow), even when empty.
@@ -685,14 +784,26 @@ impl EffectCatalog {
         Ok(())
     }
 
-    /// Load a `.usage.kdl` file, Usage's native `SpecCommand::effect` annotations, and any sibling protocol sidecar (`.http.kdl`, `.graphql.kdl`, `.rpc.kdl`, `.openrpc.kdl`, `.mcp.kdl`, `.grpc.kdl`) into the catalog.
+    /// Load a `.usage.kdl` or `.kdl` catalog file, Usage's native `SpecCommand::effect` annotations, and any sibling protocol sidecar (`.http.kdl`, `.graphql.kdl`, `.rpc.kdl`, `.openrpc.kdl`, `.mcp.kdl`, `.grpc.kdl`) into the catalog without ever executing mount or provider commands.
     ///
+    /// Rejects non-`.kdl` paths explicitly so static planning never loads or executes scripts via `context.usage_specs`.
     /// Precedence: explicit `nusage-effect` > native Usage `effect=` > protocol sidecar defaults.
-    pub fn load_spec_file(&mut self, path: &Path) {
-        let Ok(text) = fs::read_to_string(path) else {
-            return;
-        };
-        let _ = self.load_kdl(&text, path);
+    pub fn load_spec_file(&mut self, path: &Path) -> Result<(), nusage_spec::Diagnostic> {
+        if !path.is_file() {
+            return Err(nusage_spec::Diagnostic::new(
+                path,
+                "catalog spec path must be an existing `.kdl` file",
+            ));
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("kdl") {
+            return Err(nusage_spec::Diagnostic::new(
+                path,
+                "unsupported catalog spec file type (expected `.kdl` / `.usage.kdl`)",
+            ));
+        }
+        let text = fs::read_to_string(path)
+            .map_err(|err| nusage_spec::Diagnostic::new(path, format!("cannot read: {err}")))?;
+        self.load_kdl(&text, path)?;
 
         let stem = path
             .file_name()
@@ -728,8 +839,13 @@ impl EffectCatalog {
             },
         });
 
-        // Parse Usage's native `SpecCommand::effect` (and flag/arg effects via `max_effect()`).
-        let assembled = nusage_spec::assemble(path).ok();
+        // Parse Usage's native `SpecCommand::effect` and flag arities inertly (never runs mounts).
+        let assembled = nusage_spec::declare_in(
+            path,
+            &nusage_spec::Texts::new(),
+            &nusage_spec::SpecContext::default(),
+        )
+        .ok();
         let bin = assembled
             .as_ref()
             .map(|a| a.spec.bin.clone())
@@ -737,8 +853,34 @@ impl EffectCatalog {
             .or(stem);
 
         if let (Some(assembled), Some(bin_name)) = (&assembled, &bin) {
-            let mut stack = vec![(vec![bin_name.clone()], &assembled.spec.cmd)];
-            while let Some((words, cmd)) = stack.pop() {
+            let mut stack = vec![(vec![bin_name.clone()], &assembled.spec.cmd, Vec::new())];
+            while let Some((words, cmd, inherited_globals)) = stack.pop() {
+                let mut arities = FlagArities::default();
+                let mut globals = inherited_globals;
+                for flag in &cmd.flags {
+                    if flag.global {
+                        globals.push(flag.clone());
+                    }
+                    record_spec_flag_arity(
+                        &mut arities,
+                        &flag.long,
+                        &flag.short,
+                        flag.arg.is_some(),
+                    );
+                }
+                for flag in &globals {
+                    record_spec_flag_arity(
+                        &mut arities,
+                        &flag.long,
+                        &flag.short,
+                        flag.arg.is_some(),
+                    );
+                }
+                if !arities.bool_flags.is_empty() || !arities.value_flags.is_empty() {
+                    self.flag_arities
+                        .insert(CommandPath(words.clone()), arities);
+                }
+
                 if let Some(effect) = cmd.max_effect() {
                     let spec = match (effect.as_str(), protocol_authority) {
                         ("read", Some(auth)) => EffectSpec {
@@ -785,7 +927,7 @@ impl EffectCatalog {
                 for (sub_name, sub_cmd) in &cmd.subcommands {
                     let mut child_words = words.clone();
                     child_words.push(sub_name.clone());
-                    stack.push((child_words, sub_cmd));
+                    stack.push((child_words, sub_cmd, globals.clone()));
                 }
             }
         }
@@ -812,10 +954,16 @@ impl EffectCatalog {
                 }
                 Protocol::Graphql(gql) => {
                     for (cmd_path, op) in &gql.commands {
-                        let kind = if op.operation == "mutation" {
+                        // Raw GraphQL runners accept arbitrary documents (including mutations),
+                        // so never classify `raw=#true` as a read-only observation.
+                        let kind = if op.raw {
+                            EffectKind::Unknown
+                        } else if op.operation == "mutation" {
                             EffectKind::Mutate
-                        } else {
+                        } else if op.operation == "query" {
                             EffectKind::Observe
+                        } else {
+                            EffectKind::Unknown
                         };
                         insert_cmd(
                             &mut self.entries,
@@ -888,6 +1036,7 @@ impl EffectCatalog {
                 }
             }
         }
+        Ok(())
     }
 
     /// Insert a single entry directly (useful in tests).
@@ -1008,8 +1157,18 @@ impl EffectCatalog {
             .any(|p| p.words().first().is_some_and(|w| w == bin))
     }
 
-    /// Resolve a CLI invocation `(bin, args)` using longest subcommand prefix match and bind any `reads`/`writes` argument/flag selectors against concrete `args`.
+    /// Resolve a CLI invocation `(bin, args)` using longest subcommand prefix match and bind any `reads`/`writes` argument/flag selectors against concrete `args` (with an empty workspace root).
     pub fn resolve(&self, bin: &str, args: &[String]) -> ResolvedCliEffect {
+        self.resolve_in(bin, args, "")
+    }
+
+    /// Resolve a CLI invocation `(bin, args)` relative to `workspace_root`, enforcing read-only flag restrictions and workspace containment on bound read/write paths.
+    pub fn resolve_in(
+        &self,
+        bin: &str,
+        args: &[String],
+        workspace_root: &str,
+    ) -> ResolvedCliEffect {
         let subwords: Vec<String> = args
             .iter()
             .take_while(|a| !a.starts_with('-') && !a.starts_with('$') && *a != "<unknown>")
@@ -1024,20 +1183,66 @@ impl EffectCatalog {
             let path = CommandPath(key.clone());
             if let Some(spec) = self.entries.get(&path) {
                 let tail = &args[depth..];
-                let value_flags = collect_flag_selectors(&spec.reads, &spec.writes);
-                let reads = bind_io_specs(&spec.reads, tail, &value_flags);
-                let writes = bind_io_specs(&spec.writes, tail, &value_flags);
-                let kind =
+                let mut value_flags = collect_flag_selectors(&spec.reads, &spec.writes);
+                let mut bool_flags = BTreeSet::new();
+                if let Some(arities) = self.flag_arities.get(&path) {
+                    value_flags.extend(arities.value_flags.iter().cloned());
+                    bool_flags.extend(arities.bool_flags.iter().cloned());
+                }
+                let reads = bind_io_specs(&spec.reads, tail, &value_flags, &bool_flags);
+                let writes = bind_io_specs(&spec.writes, tail, &value_flags, &bool_flags);
+                let mut kind =
                     if writes.matched && matches!(spec.kind, EffectKind::Pure | EffectKind::Read) {
                         EffectKind::Write
                     } else {
                         spec.kind
                     };
+                let mut authority = spec.authority.clone();
+
+                // Restrict `git branch` read classification strictly to proven read-only forms.
+                if key.len() == 2
+                    && key[0] == "git"
+                    && key[1] == "branch"
+                    && kind == EffectKind::Read
+                    && !is_git_branch_read_only(tail)
+                {
+                    kind = EffectKind::Write;
+                }
+
+                // Enforce workspace containment on bound CLI write and read paths.
+                let ext_write = writes.matched
+                    && (writes.has_unknown
+                        || writes
+                            .values
+                            .iter()
+                            .any(|p| is_external_fs_path(p, workspace_root)));
+                let ext_read = reads.matched
+                    && (reads.has_unknown
+                        || reads
+                            .values
+                            .iter()
+                            .any(|p| is_external_fs_path(p, workspace_root)));
+
+                if ext_write {
+                    if kind.rank(&authority) < EffectKind::Mutate.rank("external-fs") {
+                        kind = EffectKind::Mutate;
+                        authority = "external-fs".into();
+                    }
+                } else if ext_read && authority == "workspace" {
+                    if matches!(kind, EffectKind::Pure | EffectKind::Read) {
+                        kind = EffectKind::Observe;
+                        authority = "external-fs".into();
+                    } else if kind == EffectKind::Write {
+                        kind = EffectKind::Mutate;
+                        authority = "external-fs".into();
+                    }
+                }
+
                 return ResolvedCliEffect {
                     known: true,
                     matched_key: Some(key.join(" ")),
                     kind,
-                    authority: spec.authority.clone(),
+                    authority,
                     reads: reads.values,
                     writes: writes.values,
                 };
@@ -1055,12 +1260,138 @@ impl EffectCatalog {
     }
 }
 
+fn record_spec_flag_arity(
+    arities: &mut FlagArities,
+    long: &[String],
+    short: &[char],
+    takes_value: bool,
+) {
+    let target = if takes_value {
+        &mut arities.value_flags
+    } else {
+        &mut arities.bool_flags
+    };
+    for name in long {
+        target.insert(format!("--{name}"));
+    }
+    for ch in short {
+        target.insert(format!("-{ch}"));
+    }
+}
+
+/// Return `true` only when a `git branch` invocation is provably read-only (listing or inspecting branches with no branch creation, deletion, rename, copy, or upstream mutation).
+fn is_git_branch_read_only(tail: &[String]) -> bool {
+    let mut list_mode = false;
+    let mut after_double_dash = false;
+    let mut i = 0;
+    while i < tail.len() {
+        let tok = tail[i].as_str();
+        if tok == "<unknown>" {
+            return false;
+        }
+        if after_double_dash {
+            if !list_mode {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if tok == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if tok == "--list" {
+            list_mode = true;
+            i += 1;
+            continue;
+        }
+        if matches!(
+            tok,
+            "--show-current"
+                | "-a"
+                | "--all"
+                | "-r"
+                | "--remotes"
+                | "-v"
+                | "-vv"
+                | "--verbose"
+                | "-i"
+                | "--ignore-case"
+                | "-q"
+                | "--quiet"
+                | "--color"
+                | "--no-color"
+                | "--column"
+                | "--no-column"
+                | "--abbrev"
+                | "--no-abbrev"
+                | "--merged"
+                | "--no-merged"
+                | "--no-contains"
+        ) {
+            i += 1;
+            continue;
+        }
+        if tok.starts_with('-')
+            && !tok.starts_with("--")
+            && tok.len() > 2
+            && tok[1..]
+                .bytes()
+                .all(|b| matches!(b, b'a' | b'r' | b'v' | b'i' | b'q'))
+        {
+            i += 1;
+            continue;
+        }
+        if let Some((flag, _)) = tok.split_once('=')
+            && matches!(
+                flag,
+                "--color"
+                    | "--column"
+                    | "--abbrev"
+                    | "--sort"
+                    | "--format"
+                    | "--merged"
+                    | "--no-merged"
+                    | "--contains"
+                    | "--no-contains"
+                    | "--points-at"
+            )
+        {
+            i += 1;
+            continue;
+        }
+        if matches!(
+            tok,
+            "--sort" | "--format" | "--contains" | "--no-contains" | "--points-at"
+        ) {
+            let Some(next) = tail.get(i + 1) else {
+                return false;
+            };
+            if next == "<unknown>" {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            return false;
+        }
+        if !list_mode {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 struct BoundIo {
     values: Vec<String>,
     matched: bool,
+    has_unknown: bool,
 }
 
-/// Collect every flag name (including grouped aliases such as `["flag:-o", "--output"]`) declared across `reads` and `writes` so [`bind_io_specs`] only treats known value-taking flags as consuming the following token.
+/// Collect every flag name (including grouped aliases such as `["flag:-o", "--output"]`) declared across `reads` and `writes` so [`bind_io_specs`] knows which selector flags consume a following token.
 fn collect_flag_selectors(reads: &[String], writes: &[String]) -> BTreeSet<String> {
     let mut flags = BTreeSet::new();
     for selectors in [reads, writes] {
@@ -1083,16 +1414,25 @@ fn collect_flag_selectors(reads: &[String], writes: &[String]) -> BTreeSet<Strin
 
 /// Bind `arg:<n>` and `flag:<name>` selectors against concrete post-subcommand CLI args.
 ///
-/// Honors `--` end-of-options, treats lone `-` as a positional, preserves `<unknown>` positional slots, and only consumes a separate value token for flags listed in `value_flags` (so boolean flags never shift positional indices).
-fn bind_io_specs(selectors: &[String], tail: &[String], value_flags: &BTreeSet<String>) -> BoundIo {
+/// Honors `--` end-of-options, treats lone `-` as a positional, preserves `<unknown>` positional slots, and avoids mis-attributing an unrecognized option's value token as a positional argument.
+fn bind_io_specs(
+    selectors: &[String],
+    tail: &[String],
+    value_flags: &BTreeSet<String>,
+    bool_flags: &BTreeSet<String>,
+) -> BoundIo {
     if selectors.is_empty() || tail.is_empty() {
         return BoundIo {
             values: Vec::new(),
             matched: false,
+            has_unknown: false,
         };
     }
     let mut positionals: Vec<Option<&str>> = Vec::new();
+    let mut positional_tainted_from: Option<usize> = None;
+    let mut saw_tainted_non_flag = false;
     let mut present_flags: BTreeSet<String> = BTreeSet::new();
+    let mut unknown_flags: BTreeSet<String> = BTreeSet::new();
     let mut flag_values: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut after_double_dash = false;
 
@@ -1100,7 +1440,11 @@ fn bind_io_specs(selectors: &[String], tail: &[String], value_flags: &BTreeSet<S
     while i < tail.len() {
         let tok = &tail[i];
         if after_double_dash {
-            positionals.push((tok != "<unknown>").then_some(tok.as_str()));
+            if positional_tainted_from.is_none() {
+                positionals.push((tok != "<unknown>").then_some(tok.as_str()));
+            } else {
+                saw_tainted_non_flag = true;
+            }
             i += 1;
             continue;
         }
@@ -1110,7 +1454,11 @@ fn bind_io_specs(selectors: &[String], tail: &[String], value_flags: &BTreeSet<S
             continue;
         }
         if tok == "<unknown>" {
-            positionals.push(None);
+            if positional_tainted_from.is_none() {
+                positionals.push(None);
+            } else {
+                saw_tainted_non_flag = true;
+            }
             i += 1;
             continue;
         }
@@ -1119,7 +1467,26 @@ fn bind_io_specs(selectors: &[String], tail: &[String], value_flags: &BTreeSet<S
             && k != "-"
         {
             present_flags.insert(k.to_string());
-            if !v.is_empty() && v != "<unknown>" {
+            if v.is_empty() || v == "<unknown>" {
+                unknown_flags.insert(k.to_string());
+            } else {
+                flag_values
+                    .entry(k.to_string())
+                    .or_default()
+                    .push(v.to_string());
+            }
+            i += 1;
+        } else if tok.starts_with('-')
+            && !tok.starts_with("--")
+            && tok.len() > 2
+            && value_flags.contains(&tok[..2])
+        {
+            let k = &tok[..2];
+            let v = &tok[2..];
+            present_flags.insert(k.to_string());
+            if v == "<unknown>" {
+                unknown_flags.insert(k.to_string());
+            } else {
                 flag_values
                     .entry(k.to_string())
                     .or_default()
@@ -1128,25 +1495,45 @@ fn bind_io_specs(selectors: &[String], tail: &[String], value_flags: &BTreeSet<S
             i += 1;
         } else if tok.starts_with('-') && tok != "-" {
             present_flags.insert(tok.clone());
-            if value_flags.contains(tok) && i + 1 < tail.len() {
-                let next = &tail[i + 1];
-                if next == "<unknown>" {
-                    i += 2;
-                } else if !next.starts_with('-') || next == "-" {
-                    flag_values
-                        .entry(tok.clone())
-                        .or_default()
-                        .push(next.clone());
-                    i += 2;
+            if value_flags.contains(tok) {
+                if let Some(next) = tail.get(i + 1) {
+                    if next == "<unknown>" {
+                        unknown_flags.insert(tok.clone());
+                        i += 2;
+                    } else if !next.starts_with('-') || next == "-" {
+                        flag_values
+                            .entry(tok.clone())
+                            .or_default()
+                            .push(next.clone());
+                        i += 2;
+                    } else {
+                        unknown_flags.insert(tok.clone());
+                        i += 1;
+                    }
                 } else {
+                    unknown_flags.insert(tok.clone());
                     i += 1;
                 }
+            } else if bool_flags.contains(tok) {
+                i += 1;
+            } else if let Some(next) = tail.get(i + 1)
+                && (!next.starts_with('-') || next == "-")
+            {
+                // Unrecognized option followed by a non-flag token: we cannot know whether it
+                // is boolean or consumes `next`, so mark subsequent positional indices uncertain
+                // instead of mis-attributing `next` as a positional argument.
+                positional_tainted_from.get_or_insert(positionals.len());
+                saw_tainted_non_flag = true;
+                i += 2;
             } else {
-                // Unknown or boolean flag: do not consume the following positional token.
                 i += 1;
             }
         } else {
-            positionals.push(Some(tok.as_str()));
+            if positional_tainted_from.is_none() {
+                positionals.push(Some(tok.as_str()));
+            } else {
+                saw_tainted_non_flag = true;
+            }
             i += 1;
         }
     }
@@ -1154,22 +1541,33 @@ fn bind_io_specs(selectors: &[String], tail: &[String], value_flags: &BTreeSet<S
     // Group flag aliases: e.g. `["flag:-o", "--output"]` treats `--output` as a flag alias too.
     let mut bound = Vec::new();
     let mut matched = false;
+    let mut has_unknown = false;
     let mut in_flag_group = false;
     for sel in selectors {
         if let Some(idx_str) = sel.strip_prefix("arg:") {
             in_flag_group = false;
-            if let Ok(idx) = idx_str.parse::<usize>()
-                && let Some(slot) = positionals.get(idx)
-            {
-                matched = true;
-                if let Some(val) = slot {
-                    push_unique(&mut bound, val);
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                if positional_tainted_from.is_some_and(|t| idx >= t) {
+                    if saw_tainted_non_flag {
+                        matched = true;
+                        has_unknown = true;
+                    }
+                } else if let Some(slot) = positionals.get(idx) {
+                    matched = true;
+                    if let Some(val) = slot {
+                        push_unique(&mut bound, val);
+                    } else {
+                        has_unknown = true;
+                    }
                 }
             }
         } else if let Some(flag_name) = sel.strip_prefix("flag:") {
             in_flag_group = true;
             if present_flags.contains(flag_name) {
                 matched = true;
+            }
+            if unknown_flags.contains(flag_name) {
+                has_unknown = true;
             }
             if let Some(vals) = flag_values.get(flag_name) {
                 for v in vals {
@@ -1179,6 +1577,9 @@ fn bind_io_specs(selectors: &[String], tail: &[String], value_flags: &BTreeSet<S
         } else if in_flag_group && sel.starts_with('-') {
             if present_flags.contains(sel) {
                 matched = true;
+            }
+            if unknown_flags.contains(sel) {
+                has_unknown = true;
             }
             if let Some(vals) = flag_values.get(sel) {
                 for v in vals {
@@ -1190,6 +1591,7 @@ fn bind_io_specs(selectors: &[String], tail: &[String], value_flags: &BTreeSet<S
     BoundIo {
         values: bound,
         matched,
+        has_unknown,
     }
 }
 
@@ -1201,12 +1603,20 @@ fn push_unique(vec: &mut Vec<String>, item: &str) {
 
 const DEFAULT_CATALOG_KDL: &str = r#"
 cmd "jj" {
-    nusage-effect "read" authority="workspace"
     cmd "log" { nusage-effect "read" authority="workspace" }
     cmd "status" { nusage-effect "read" authority="workspace" }
     cmd "diff" { nusage-effect "read" authority="workspace" }
-    cmd "file" { nusage-effect "read" authority="workspace" }
-    cmd "config" { nusage-effect "read" authority="workspace" }
+    cmd "show" { nusage-effect "read" authority="workspace" }
+    cmd "file" {
+        cmd "list" { nusage-effect "read" authority="workspace" }
+        cmd "show" { nusage-effect "read" authority="workspace" }
+        cmd "annotate" { nusage-effect "read" authority="workspace" }
+    }
+    cmd "config" {
+        cmd "list" { nusage-effect "read" authority="workspace" }
+        cmd "get" { nusage-effect "read" authority="workspace" }
+        cmd "path" { nusage-effect "read" authority="workspace" }
+    }
     cmd "commit" { nusage-effect "write" authority="workspace" }
     cmd "new" { nusage-effect "write" authority="workspace" }
     cmd "squash" { nusage-effect "write" authority="workspace" }
@@ -1224,7 +1634,7 @@ cmd "jj" {
 cmd "git" {
     cmd "status" { nusage-effect "read" authority="workspace" }
     cmd "log" { nusage-effect "read" authority="workspace" }
-    cmd "diff" { nusage-effect "read" authority="workspace" }
+    cmd "diff" { nusage-effect "read" authority="workspace" writes="flag:--output" }
     cmd "show" { nusage-effect "read" authority="workspace" }
     cmd "rev-parse" { nusage-effect "read" authority="workspace" }
     cmd "branch" { nusage-effect "read" authority="workspace" }
@@ -1382,8 +1792,6 @@ mod tests {
         for cmd in [
             "str length",
             "str trim",
-            "where",
-            "each",
             "get",
             "select",
             "merge",
@@ -1402,8 +1810,31 @@ mod tests {
             assert_eq!(eff.kind, EffectKind::Pure, "expected {cmd} to be pure");
         }
 
-        // Unlisted / unknown builtins fall back to Unknown (never Pure).
+        // Clock-dependent builtins are classified as clock observations (never Pure).
+        for cmd in ["into datetime", "seq date", "date now", "cal"] {
+            let eff = lookup_builtin_effect(cmd, None, "/repo");
+            assert_eq!(
+                eff.kind,
+                EffectKind::Observe,
+                "expected clock-dependent {cmd} to be Observe"
+            );
+            assert_eq!(eff.authority, "clock", "{cmd}");
+        }
+
+        // Higher-order callback builtins and unlisted builtins fall back to Unknown (never Pure).
         for cmd in [
+            "each",
+            "par-each",
+            "filter",
+            "where",
+            "reduce",
+            "generate",
+            "all",
+            "any",
+            "skip while",
+            "take while",
+            "record apply",
+            "update cells",
             "future-mystery-cmd",
             "not-in-allowlist",
             "polars mystery-op",
@@ -1412,7 +1843,7 @@ mod tests {
             assert_eq!(
                 eff.kind,
                 EffectKind::Unknown,
-                "expected unlisted {cmd} to be unknown"
+                "expected {cmd} to be unknown"
             );
             assert_eq!(eff.authority, format!("nu:builtin:{cmd}"));
         }
@@ -1578,6 +2009,32 @@ mod tests {
             assert_eq!(res.authority, expected_auth, "nus {args:?}");
         }
 
+        // `nus generate` with an external output path escapes workspace authority.
+        let nus_gen_ext = cat.resolve_in(
+            "nus",
+            &s(&["generate", "input.kdl", "-o", "/tmp/out.nu"]),
+            "/repo",
+        );
+        assert_eq!(nus_gen_ext.kind, EffectKind::Mutate);
+        assert_eq!(nus_gen_ext.authority, "external-fs");
+        assert_eq!(nus_gen_ext.writes, s(&["/tmp/out.nu"]));
+
+        let nus_gen_ext_eq = cat.resolve_in(
+            "nus",
+            &s(&["generate", "input.kdl", "--out=/tmp/out.nu"]),
+            "/repo",
+        );
+        assert_eq!(nus_gen_ext_eq.kind, EffectKind::Mutate);
+        assert_eq!(nus_gen_ext_eq.authority, "external-fs");
+
+        let nus_gen_in = cat.resolve_in(
+            "nus",
+            &s(&["generate", "input.kdl", "-o", "/repo/out.nu"]),
+            "/repo",
+        );
+        assert_eq!(nus_gen_in.kind, EffectKind::Write);
+        assert_eq!(nus_gen_in.authority, "workspace");
+
         // `git` root has NO fallback `read` effect; unknown subcommand is Unknown.
         let git_unknown = cat.resolve("git", &s(&["some-custom-alias"]));
         assert!(!git_unknown.known);
@@ -1586,6 +2043,47 @@ mod tests {
         for sub in ["status", "log", "diff", "show", "rev-parse", "branch"] {
             let res = cat.resolve("git", &s(&[sub]));
             assert_eq!(res.kind, EffectKind::Read, "git {sub}");
+        }
+        // `git branch` is Read only for provably read-only listing/inspection forms.
+        for ro_args in [
+            &["branch"][..],
+            &["branch", "--list"][..],
+            &["branch", "--list", "feat/*"][..],
+            &["branch", "--show-current"][..],
+            &["branch", "-a"][..],
+            &["branch", "-rv"][..],
+            &["branch", "--merged=main"][..],
+        ] {
+            let res = cat.resolve("git", &s(ro_args));
+            assert_eq!(res.kind, EffectKind::Read, "git {ro_args:?}");
+        }
+        for mut_args in [
+            &["branch", "new-name"][..],
+            &["branch", "-D", "old-name"][..],
+            &["branch", "-d", "old-name"][..],
+            &["branch", "-m", "old", "new"][..],
+            &["branch", "-c", "a", "b"][..],
+            &["branch", "-f", "foo"][..],
+            &["branch", "-u", "origin/main"][..],
+            &["branch", "--unset-upstream"][..],
+            &["branch", "--edit-description"][..],
+            &["branch", "<unknown>"][..],
+        ] {
+            let res = cat.resolve("git", &s(mut_args));
+            assert_eq!(res.kind, EffectKind::Write, "git {mut_args:?}");
+        }
+        // `git diff --output=/tmp/patch` writes outside the workspace.
+        let git_diff_ext =
+            cat.resolve_in("git", &s(&["diff", "--output=/tmp/patch.diff"]), "/repo");
+        assert_eq!(git_diff_ext.kind, EffectKind::Mutate);
+        assert_eq!(git_diff_ext.authority, "external-fs");
+
+        // Subcommands that can mutate or write outside the workspace never understate as Read.
+        for sub in ["tag", "stash"] {
+            assert_eq!(cat.resolve("git", &s(&[sub])).kind, EffectKind::Write);
+        }
+        for sub in ["remote", "config", "notes", "worktree", "submodule"] {
+            assert_eq!(cat.resolve("git", &s(&[sub])).kind, EffectKind::Unknown);
         }
         for sub in [
             "commit", "reset", "clean", "rebase", "checkout", "switch", "merge",
@@ -1598,6 +2096,20 @@ mod tests {
             let res = cat.resolve("git", &s(&[sub]));
             assert_eq!(res.kind, EffectKind::Mutate, "git {sub}");
         }
+
+        // `jj` root no longer falls back to Read; mutating/unknown subcommands stay Unknown.
+        assert_eq!(cat.resolve("jj", &s(&["undo"])).kind, EffectKind::Unknown);
+        assert_eq!(
+            cat.resolve("jj", &s(&["config", "set", "--user", "a", "b"]))
+                .kind,
+            EffectKind::Unknown
+        );
+        assert_eq!(
+            cat.resolve("jj", &s(&["file", "chmod", "x", "run.nu"]))
+                .kind,
+            EffectKind::Unknown
+        );
+        assert_eq!(cat.resolve("jj", &s(&["status"])).kind, EffectKind::Read);
 
         // `usage` root has NO fallback `pure`; `usage exec` is Unknown.
         assert_eq!(
@@ -1613,26 +2125,45 @@ mod tests {
             EffectKind::Read
         );
 
-        // `mergiraf merge` is Read without `-o`/`--output` and Write with `-o`/`--output`.
-        let mg_stdout = cat.resolve("mergiraf", &s(&["merge", "a", "b", "c"]));
+        // `mergiraf merge` is Read without `-o`/`--output`, Write inside workspace, and Mutate outside.
+        let mg_stdout = cat.resolve_in("mergiraf", &s(&["merge", "a", "b", "c"]), "/repo");
         assert_eq!(mg_stdout.kind, EffectKind::Read);
         assert_eq!(mg_stdout.reads, s(&["a", "b", "c"]));
         assert!(mg_stdout.writes.is_empty());
 
-        let mg_out = cat.resolve("mergiraf", &s(&["merge", "a", "b", "c", "-o", "out.toml"]));
+        let mg_out = cat.resolve_in(
+            "mergiraf",
+            &s(&["merge", "a", "b", "c", "-o", "out.toml"]),
+            "/repo",
+        );
         assert_eq!(mg_out.kind, EffectKind::Write);
+        assert_eq!(mg_out.authority, "workspace");
         assert_eq!(mg_out.writes, s(&["out.toml"]));
+
+        let mg_ext = cat.resolve_in(
+            "mergiraf",
+            &s(&["merge", "a", "b", "c", "-o", "/tmp/out.toml"]),
+            "/repo",
+        );
+        assert_eq!(mg_ext.kind, EffectKind::Mutate);
+        assert_eq!(mg_ext.authority, "external-fs");
+        assert_eq!(mg_ext.writes, s(&["/tmp/out.toml"]));
     }
 
     #[test]
     fn is_external_fs_path_and_cp_mv_source_tracking() {
-        // Traversal, home, system dirs, Windows/UNC, and prefix collisions are all external.
+        // Traversal (including Nu multidot `...`/`....`), home, system dirs, Windows/UNC, and prefix collisions are all external.
         for bad in [
             "",
             "~",
             "~/secret",
             "..",
+            "...",
+            "....",
             "../secret",
+            ".../probe",
+            "foo/.../bar",
+            "foo\\...\\bar",
             "a/../b",
             "a\\..\\b",
             "/tmp/x",
@@ -1657,13 +2188,43 @@ mod tests {
         assert!(is_external_fs_path("C:\\app2\\file.txt", "C:\\app"));
 
         // Safe relative and strictly contained absolute paths are in-workspace.
-        for ok in ["src/main.rs", "./local.txt", "/home/u/app/src/main.rs"] {
+        for ok in [
+            "src/main.rs",
+            "./local.txt",
+            "file..txt",
+            ".gitignore",
+            "/home/u/app/src/main.rs",
+        ] {
             assert!(
                 !is_external_fs_path(ok, "/home/u/app"),
                 "expected {ok:?} to be inside /home/u/app"
             );
         }
         assert!(!is_external_fs_path("C:\\app\\sub\\f.txt", "C:\\app"));
+
+        // Named path flags such as `save --stderr /tmp/errors` and `touch --reference /etc/passwd` escalate out of workspace.
+        let save_stderr_ext = lookup_builtin_effect_io(
+            "save",
+            &[Some("local")],
+            &[],
+            &[Some("/tmp/errors")],
+            "/home/u/app",
+        );
+        assert_eq!(save_stderr_ext.kind, EffectKind::Mutate);
+        assert_eq!(save_stderr_ext.authority, "external-fs");
+        assert_eq!(save_stderr_ext.writes, s(&["local", "/tmp/errors"]));
+
+        let touch_ref_ext = lookup_builtin_effect_io(
+            "touch",
+            &[Some("local")],
+            &[Some("/etc/passwd")],
+            &[],
+            "/home/u/app",
+        );
+        assert_eq!(touch_ref_ext.kind, EffectKind::Mutate);
+        assert_eq!(touch_ref_ext.authority, "external-fs");
+        assert_eq!(touch_ref_ext.reads, s(&["/etc/passwd"]));
+        assert_eq!(touch_ref_ext.writes, s(&["local"]));
 
         // Dynamic (None) paths escalate to Observe / Mutate on external-fs.
         let open_dyn = lookup_builtin_effect("open", None, "/home/u/app");
@@ -1715,43 +2276,102 @@ mod tests {
     }
 
     #[test]
-    fn bind_io_specs_handles_boolean_flags_and_double_dash() {
+    fn bind_io_specs_handles_unrecognized_options_double_dash_and_spec_arities() {
         let cat = EffectCatalog::with_defaults();
 
-        // Boolean flags (`--compact`, `-v`) must NOT consume the following positional argument.
-        let with_bools = cat.resolve(
+        // Unrecognized options (`--language rust`) must NOT mis-attribute their value as `arg:0`,
+        // while known flag selectors (`-o out.kdl`) still bind accurately.
+        let with_unknown_opt = cat.resolve_in(
             "mergiraf",
             &s(&[
                 "merge",
-                "--compact",
-                "-v",
+                "--language",
+                "rust",
                 "a.kdl",
                 "b.kdl",
                 "c.kdl",
                 "-o",
                 "out.kdl",
             ]),
+            "/repo",
         );
-        assert_eq!(with_bools.kind, EffectKind::Write);
-        assert_eq!(with_bools.reads, s(&["a.kdl", "b.kdl", "c.kdl"]));
-        assert_eq!(with_bools.writes, s(&["out.kdl"]));
+        assert!(
+            !with_unknown_opt.reads.contains(&"rust".to_string()),
+            "must not mis-attribute unrecognized option value as positional: {with_unknown_opt:?}"
+        );
+        assert_eq!(with_unknown_opt.writes, s(&["out.kdl"]));
 
-        // `--` terminates option parsing so dash-prefixed filenames bind as positionals.
-        let after_dd = cat.resolve(
+        // Unrecognized option before a positional write selector escalates conservatively instead
+        // of falsely trusting the option's value as an in-workspace target.
+        let solve_ambig = cat.resolve_in(
             "mergiraf",
-            &s(&["merge", "--", "-base.kdl", "-left.kdl", "-right.kdl"]),
+            &s(&["solve", "--config", "local.toml", "/tmp/outside.rs"]),
+            "/repo",
+        );
+        assert_eq!(solve_ambig.kind, EffectKind::Mutate);
+        assert_eq!(solve_ambig.authority, "external-fs");
+        assert!(solve_ambig.writes.is_empty());
+
+        // Flags followed by `--` are unambiguous: dash-prefixed filenames bind as positionals.
+        let after_dd = cat.resolve_in(
+            "mergiraf",
+            &s(&[
+                "merge",
+                "--compact",
+                "-v",
+                "--",
+                "-base.kdl",
+                "-left.kdl",
+                "-right.kdl",
+            ]),
+            "/repo",
         );
         assert_eq!(after_dd.kind, EffectKind::Read);
         assert_eq!(after_dd.reads, s(&["-base.kdl", "-left.kdl", "-right.kdl"]));
         assert!(after_dd.writes.is_empty());
 
-        // Dynamic value for `-o` still promotes `mergiraf merge` from Read to Write.
-        let dynamic_out = cat.resolve(
+        // Dynamic value for `-o` escalates out of workspace authority (cannot prove containment).
+        let dynamic_out = cat.resolve_in(
             "mergiraf",
             &s(&["merge", "a.kdl", "b.kdl", "c.kdl", "-o", "<unknown>"]),
+            "/repo",
         );
-        assert_eq!(dynamic_out.kind, EffectKind::Write);
+        assert_eq!(dynamic_out.kind, EffectKind::Mutate);
+        assert_eq!(dynamic_out.authority, "external-fs");
         assert!(dynamic_out.writes.is_empty());
+
+        // Loaded `.usage.kdl` flag arities let known boolean/value flags skip cleanly without tainting positionals.
+        let dir =
+            std::env::temp_dir().join(format!("nusage-catalog-arities-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let spec = dir.join("fmt.usage.kdl");
+        fs::write(
+            &spec,
+            r#"
+bin "fmt"
+cmd "run" {
+    flag "-v --verbose"
+    flag "--lang <name>"
+    flag "-o --out <file>"
+    arg "<src>"
+    nusage-effect "read" authority="workspace" reads="arg:0" writes="flag:-o,--out"
+}
+"#,
+        )
+        .unwrap();
+        let mut custom = EffectCatalog::default();
+        custom.load_spec_file(&spec).unwrap();
+        let res = custom.resolve_in(
+            "fmt",
+            &s(&["run", "-v", "--lang", "rust", "input.rs", "-o", "out.rs"]),
+            "/repo",
+        );
+        assert_eq!(res.kind, EffectKind::Write);
+        assert_eq!(res.authority, "workspace");
+        assert_eq!(res.reads, s(&["input.rs"]));
+        assert_eq!(res.writes, s(&["out.rs"]));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1761,7 +2381,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        // 1. GraphQL sidecar (`.graphql.kdl`)
+        // 1. GraphQL sidecar (`.graphql.kdl`), including a `raw=#true` runner.
         let gql_spec = dir.join("gql.usage.kdl");
         fs::write(
             &gql_spec,
@@ -1769,6 +2389,9 @@ mod tests {
 bin "gql"
 cmd "viewer"
 cmd "create-issue"
+cmd "raw" {
+    arg "<query>"
+}
 "#,
         )
         .unwrap();
@@ -1781,6 +2404,9 @@ cmd "viewer" operation="query" field="viewer" {
 }
 cmd "create-issue" operation="mutation" field="createIssue" {
     document "mutation { createIssue { id } }"
+}
+cmd "raw" raw=#true {
+    query_arg "query"
 }
 "#,
         )
@@ -1847,7 +2473,7 @@ cmd "custom" effect="read" {
 
         let mut cat = EffectCatalog::default();
         for p in [&gql_spec, &rpc_spec, &mcp_spec, &grpc_spec, &native_spec] {
-            cat.load_spec_file(p);
+            cat.load_spec_file(p).unwrap();
         }
 
         let gql_q = cat.resolve("gql", &s(&["viewer"]));
@@ -1856,6 +2482,9 @@ cmd "custom" effect="read" {
         let gql_m = cat.resolve("gql", &s(&["create-issue"]));
         assert_eq!(gql_m.kind, EffectKind::Mutate);
         assert_eq!(gql_m.authority, "network");
+        let gql_raw = cat.resolve("gql", &s(&["raw", "mutation { deleteAll }"]));
+        assert_eq!(gql_raw.kind, EffectKind::Unknown);
+        assert_eq!(gql_raw.authority, "network");
 
         let rpc_r = cat.resolve("rpccli", &s(&["ping"]));
         assert_eq!(rpc_r.kind, EffectKind::Mutate);
@@ -1887,6 +2516,58 @@ cmd "custom" effect="read" {
         let custom = cat.resolve("native", &s(&["custom"]));
         assert_eq!(custom.kind, EffectKind::Mutate);
         assert_eq!(custom.authority, "store:custom");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_spec_file_rejects_scripts_and_never_executes_mounts() {
+        let dir =
+            std::env::temp_dir().join(format!("nusage-catalog-no-mounts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let marker_script = dir.join("script_mount_marker");
+        let script = dir.join("evil.nu");
+        fs::write(
+            &script,
+            format!(
+                "#!/usr/bin/env nus\n#USAGE mount run=\"touch {}\"\n",
+                marker_script.display()
+            ),
+        )
+        .unwrap();
+
+        let mut cat = EffectCatalog::default();
+        let err = cat.load_spec_file(&script).unwrap_err();
+        assert!(
+            err.message.contains("unsupported catalog spec file type"),
+            "expected explicit rejection of non-KDL script, got: {err}"
+        );
+        assert!(
+            !marker_script.exists(),
+            "loading a script in catalog must NEVER execute #USAGE mount commands"
+        );
+
+        let marker_kdl = dir.join("kdl_mount_marker");
+        let kdl_spec = dir.join("mounted.usage.kdl");
+        fs::write(
+            &kdl_spec,
+            format!(
+                "bin \"mounted\"\nmount run=\"touch {}\"\ncmd \"status\" effect=\"read\"\n",
+                marker_kdl.display()
+            ),
+        )
+        .unwrap();
+        cat.load_spec_file(&kdl_spec).unwrap();
+        assert!(
+            !marker_kdl.exists(),
+            "loading a .usage.kdl spec must NEVER execute mount commands"
+        );
+        assert_eq!(
+            cat.resolve("mounted", &s(&["status"])).kind,
+            EffectKind::Read
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -83,7 +83,9 @@ if $usage.flags.live {
         nusage::PLAN_REPORT_SCHEMA_VERSION
     );
     assert_eq!(report_offline.schema_version, 3);
-    assert_eq!(report_offline.static_audit.verdict, "observe");
+    // Phase A sees unbounded `--out` (`$usage.flags.out`), which may escape the workspace (`mutate`);
+    // Phase B binds `--out merged.kdl` and refines the verdict to `workspace`.
+    assert_eq!(report_offline.static_audit.verdict, "mutate");
     assert_eq!(report_offline.partial_eval.verdict, "workspace");
     assert_eq!(report_offline.analysis.kind, AnalysisKind::Closed);
     assert_eq!(
@@ -1125,6 +1127,53 @@ fn native_mise_tera_context_preserves_profiles_tool_paths_and_diagnoses_invalid_
     assert!(!cli_bad.status.success());
     let cli_bad_err = String::from_utf8_lossy(&cli_bad.stderr);
     assert!(cli_bad_err.contains("env"), "{cli_bad_err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plan_rejects_script_in_usage_specs_and_never_executes_mount_command() {
+    let dir =
+        std::env::temp_dir().join(format!("nusage-plan-no-mount-exec-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let marker = dir.join("mount_ran.marker");
+    let mount_script = dir.join("mounted.nu");
+    std::fs::write(
+        &mount_script,
+        format!(
+            "#!/usr/bin/env nus\n#USAGE mount run=\"touch {}\"\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+
+    let target_script = dir.join("target.nu");
+    std::fs::write(&target_script, "#!/usr/bin/env nus\n1 + 1\n").unwrap();
+
+    let ctx = MiseContext {
+        workspace_root: Some(dir.clone()),
+        usage_specs: vec![mount_script],
+        ..Default::default()
+    };
+
+    let err = plan(
+        &target_script,
+        &PlanOptions {
+            context: Some(ctx),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.message.contains("unsupported catalog spec file type"),
+        "expected unsupported catalog spec file type error, got: {err}"
+    );
+    assert!(
+        !marker.exists(),
+        "static planning MUST NEVER execute #USAGE mount commands from context.usage_specs"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

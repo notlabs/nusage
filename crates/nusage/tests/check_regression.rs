@@ -251,3 +251,151 @@ cmd "verify" {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn nus_check_permits_hidden_flags_ancestor_bindings_and_model_external_subcommand() {
+    let dir = temp_dir("usage-fields-model");
+    let nus = env!("CARGO_BIN_EXE_nus");
+
+    // 1. Hidden flag (`hide=#true`) accessed via `$usage.flags.secret?` and `$usage.flags.secret`.
+    let hidden_script = dir.join("hidden.nu");
+    fs::write(
+        &hidden_script,
+        r#"#!/usr/bin/env nus
+#USAGE flag "--visible"
+#USAGE flag "--secret <token>" hide=#true
+[$usage.flags.visible $usage.flags.secret? $usage.flags.secret]
+"#,
+    )
+    .unwrap();
+    let out = Command::new(nus)
+        .args(["check"])
+        .arg(&hidden_script)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "expected hidden flag access to pass nus check:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 2. Ancestor-only non-global flag & positional arg accessed in child subcommand script.
+    let tree = dir.join("tree");
+    fs::create_dir_all(&tree).unwrap();
+    fs::write(
+        tree.join("mod.nu"),
+        r#"#!/usr/bin/env nus
+#USAGE flag "--root-only <v>"
+#USAGE arg "<root-arg>"
+#USAGE subcommand_required #true
+"#,
+    )
+    .unwrap();
+    let child = tree.join("sub.nu");
+    fs::write(
+        &child,
+        r#"#!/usr/bin/env nus
+#USAGE flag "--local"
+[$usage.flags.local $usage.flags.root_only? $usage.args.root_arg?]
+"#,
+    )
+    .unwrap();
+    let out = Command::new(nus)
+        .args(["check"])
+        .arg(&child)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "expected ancestor-only bindings in child script to pass nus check:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // A genuine typo in the child script still fails nus check.
+    let child_typo = tree.join("typo.nu");
+    fs::write(
+        &child_typo,
+        r#"#!/usr/bin/env nus
+#USAGE flag "--local"
+$usage.flags.does_not_exist?
+"#,
+    )
+    .unwrap();
+    let out = Command::new(nus)
+        .args(["check"])
+        .arg(&child_typo)
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "expected undeclared flag typo in child script to fail nus check"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("$usage.flags.does_not_exist"), "{stderr}");
+
+    // 3. Sidecar-declared `external_subcommand #true` (NO `external_subcommand` text in `.nu`!) passes.
+    let sidecar_script = dir.join("ext_sidecar.nu");
+    fs::write(&sidecar_script, "#!/usr/bin/env nus\n$usage.external?\n").unwrap();
+    fs::write(
+        dir.join(".ext_sidecar.nu.usage.kdl"),
+        "external_subcommand #true\n",
+    )
+    .unwrap();
+    let out = Command::new(nus)
+        .args(["check"])
+        .arg(&sidecar_script)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "expected sidecar-declared external_subcommand to allow $usage.external:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 4. Plain comment mentioning `external_subcommand` MUST NOT allow `$usage.external`.
+    let comment_only = dir.join("comment_external.nu");
+    fs::write(
+        &comment_only,
+        "#!/usr/bin/env nus\n# external_subcommand #true (comment only!)\n#USAGE flag \"--ok\"\n$usage.external?\n",
+    )
+    .unwrap();
+    let out = Command::new(nus)
+        .args(["check"])
+        .arg(&comment_only)
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "comment mentioning external_subcommand must NOT allow $usage.external"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("$usage.external"), "{stderr}");
+
+    // 5. Multi-command handler module accessing hidden flag passes nus check.
+    let handler_mod = dir.join("handler_hidden.nu");
+    fs::write(
+        &handler_mod,
+        r#"#!/usr/bin/env nus
+#USAGE subcommand_required #true
+#USAGE cmd "apply" {
+#USAGE   flag "--secret <v>" hide=#true
+#USAGE }
+export def apply [usage] {
+    $usage.flags.secret?
+}
+"#,
+    )
+    .unwrap();
+    let out = Command::new(nus)
+        .args(["check"])
+        .arg(&handler_mod)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "expected handler module accessing hidden flag to pass nus check:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

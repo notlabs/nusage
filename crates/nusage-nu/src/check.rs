@@ -629,14 +629,44 @@ pub struct ScriptCheckError {
     pub message: String,
 }
 
-/// Parse a script with `nu_parser` (configuring `PWD`, `NU_LIB_DIRS`, `path self`, and attribute aliases) and report every Nu parse/type error, plus undeclared literal `$usage` field accesses when `check_closed_usage` is true.
+/// Model-derived `$usage` field permissions for checking a single command script.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageCheckPolicy {
+    /// Whether `$usage` is closed to a single resolved command's fields.
+    pub closed: bool,
+    /// Whether `$usage.external` is permitted (`command.usage.external_subcommand`).
+    pub allow_external: bool,
+    /// Additional optional `$usage.args.<key>` names preserved at runtime (ancestor-only positional args).
+    pub extra_args: BTreeSet<String>,
+    /// Additional optional `$usage.flags.<key>` names preserved at runtime (hidden flags and ancestor-only flags).
+    pub extra_flags: BTreeSet<String>,
+}
+
+impl UsageCheckPolicy {
+    /// Whether a literal `$usage.<field>` path is permitted beyond the guaranteed `usage_ty` record columns.
+    pub fn permits_extra(&self, members: &[PathMember]) -> bool {
+        match members {
+            [PathMember::String { val, .. }] if val == "external" => self.allow_external,
+            [
+                PathMember::String { val: section, .. },
+                PathMember::String { val: key, .. },
+            ] if section == "args" => self.extra_args.contains(key),
+            [
+                PathMember::String { val: section, .. },
+                PathMember::String { val: key, .. },
+            ] if section == "flags" => self.extra_flags.contains(key),
+            _ => false,
+        }
+    }
+}
+
+/// Parse a script with `nu_parser` (configuring `PWD`, `NU_LIB_DIRS`, `path self`, and attribute aliases) and report every Nu parse/type error, plus undeclared literal `$usage` field accesses when `usage_policy.closed` is true.
 pub fn check_script_syntax(
     source: &str,
     file: Option<&Path>,
     nu_lib_dirs: &[PathBuf],
     has_synthetic_prelude: bool,
-    check_closed_usage: bool,
-    allow_external_field: bool,
+    usage_policy: &UsageCheckPolicy,
 ) -> Vec<ScriptCheckError> {
     let mut engine_state = ENGINE.clone();
     let dir = file
@@ -710,7 +740,7 @@ pub fn check_script_syntax(
         }
     }
 
-    if has_synthetic_prelude && check_closed_usage {
+    if has_synthetic_prelude && usage_policy.closed {
         // Scripts referencing top-level `$in` are wrapped by `nu_parser` in `Expr::Collect(_, Expr::Block(inner))`.
         let effective_block: &Block = if let [pipe] = root_block.pipelines.as_slice()
             && let [elem] = pipe.elements.as_slice()
@@ -780,8 +810,7 @@ pub fn check_script_syntax(
             let mut seen = BTreeSet::new();
             for (field, span) in reads {
                 let valid = usage_ty.follow_cell_path(&field.members).is_some()
-                    || (allow_external_field
-                        && matches!(field.members.as_slice(), [PathMember::String { val, .. }] if val == "external"));
+                    || usage_policy.permits_extra(&field.members);
                 if !valid {
                     let line = line_of(span);
                     let col = field.to_column_name();
@@ -1054,8 +1083,14 @@ export def "repo list" [request] {
 
     #[test]
     fn check_script_syntax_catches_parse_type_and_usage_typo_errors() {
+        let open_policy = UsageCheckPolicy::default();
+        let closed_policy = UsageCheckPolicy {
+            closed: true,
+            ..Default::default()
+        };
+
         // Broken Nu syntax
-        let syntax_errs = check_script_syntax("let x = (\n", None, &[], false, false, false);
+        let syntax_errs = check_script_syntax("let x = (\n", None, &[], false, &open_policy);
         assert!(
             !syntax_errs.is_empty(),
             "expected parse error on broken Nu syntax"
@@ -1067,15 +1102,14 @@ export def "repo list" [request] {
             None,
             &[],
             false,
-            false,
-            false,
+            &open_policy,
         );
         assert!(!type_errs.is_empty(), "expected Nu type mismatch error");
 
         // Closed `$usage` field typo (both direct and via immutable alias)
         let prelude = "let usage: record<cmd: list<string>, args: record<name: string>, flags: record<verbose: bool>> = ($env.NUS_USAGE? | default \"{}\" | from nuon); let mise: record = {}; let __nus_mise = $mise";
         let bad_direct = format!("{prelude}\n$usage.args.typo\n");
-        let errs = check_script_syntax(&bad_direct, None, &[], true, true, false);
+        let errs = check_script_syntax(&bad_direct, None, &[], true, &closed_policy);
         assert!(
             errs.iter().any(|e| e.code == "undeclared_usage_field"
                 && e.message.contains("$usage.args.typo")
@@ -1084,7 +1118,7 @@ export def "repo list" [request] {
         );
 
         let bad_alias = format!("{prelude}\nlet a = $usage.args\n$a.missing\n");
-        let errs_alias = check_script_syntax(&bad_alias, None, &[], true, true, false);
+        let errs_alias = check_script_syntax(&bad_alias, None, &[], true, &closed_policy);
         assert!(
             errs_alias.iter().any(|e| e.code == "undeclared_usage_field"
                 && e.message.contains("$usage.args.missing")
@@ -1094,7 +1128,23 @@ export def "repo list" [request] {
 
         // Valid `$usage` field access passes cleanly.
         let good = format!("{prelude}\n[$usage.args.name $usage.flags.verbose]\n");
-        let ok_errs = check_script_syntax(&good, None, &[], true, true, false);
+        let ok_errs = check_script_syntax(&good, None, &[], true, &closed_policy);
         assert!(ok_errs.is_empty(), "expected no errors, got: {ok_errs:?}");
+
+        // Hidden flags, ancestor bindings, and external_subcommand permitted via policy pass.
+        let extended_policy = UsageCheckPolicy {
+            closed: true,
+            allow_external: true,
+            extra_args: BTreeSet::from(["parent_arg".into()]),
+            extra_flags: BTreeSet::from(["secret".into(), "parent_flag".into()]),
+        };
+        let extended = format!(
+            "{prelude}\n[$usage.args.parent_arg? $usage.flags.secret? $usage.flags.parent_flag? $usage.external?]\n"
+        );
+        let ext_errs = check_script_syntax(&extended, None, &[], true, &extended_policy);
+        assert!(
+            ext_errs.is_empty(),
+            "expected permitted hidden/ancestor/external fields to pass, got: {ext_errs:?}"
+        );
     }
 }

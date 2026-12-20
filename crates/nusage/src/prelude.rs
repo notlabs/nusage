@@ -60,6 +60,8 @@ pub struct Analysis {
     pub modules: Option<String>,
     /// Static typed-error (`nusage-error`) match exhaustiveness and propagation diagnostics.
     pub error_diagnostics: Vec<nusage_nu::plan::PlanDiagnostic>,
+    /// Model-derived `$usage` field permissions (closedness, hidden flags, ancestor bindings, and `external_subcommand`).
+    pub usage_policy: nusage_nu::UsageCheckPolicy,
 }
 
 /// The analysis of the script at `script` as `source` has it, with the other scripts it reads as `texts` has them: an editor's, saved or not.
@@ -112,23 +114,46 @@ pub fn analyze_with_context(
     };
     let usage_start = line.len();
     let mut handlers = Vec::new();
-    let (resolved_commands, header) = match command_of(script, &texts, facts, &mut handlers) {
-        Ok((command, alone, owned)) => {
-            // A script that runs commands its spec declares below its own reads a different
-            // `$usage` for each, which `cmd` says: no one command's arguments are its type.
-            let ty = if alone {
-                usage_type(&command)
-            } else {
-                "record<cmd: list<string>, args: record, flags: record>".to_string()
-            };
-            line.push_str(&format!("let usage: {ty} = {value}"));
-            (Some((command, alone, owned)), None)
-        }
-        Err(err) => {
-            line.push_str(&format!("let usage = {value}"));
-            (None, Some(err))
-        }
-    };
+    let (resolved_commands, usage_policy, header) =
+        match command_of(script, &texts, facts, &mut handlers) {
+            Ok((command, alone, owned)) => {
+                // A script that runs commands its spec declares below its own reads a different
+                // `$usage` for each, which `cmd` says: no one command's arguments are its type.
+                let ty = if alone {
+                    usage_type(&command)
+                } else {
+                    "record<cmd: list<string>, args: record, flags: record>".to_string()
+                };
+                let policy = if alone {
+                    nusage_nu::UsageCheckPolicy {
+                        closed: true,
+                        allow_external: command.usage.external_subcommand,
+                        extra_args: command
+                            .usage
+                            .ancestors
+                            .iter()
+                            .flat_map(|a| &a.args)
+                            .map(|a| nusage_model::identifier(&a.name).key)
+                            .collect(),
+                        extra_flags: command
+                            .usage
+                            .hidden_flags
+                            .iter()
+                            .chain(command.usage.ancestors.iter().flat_map(|a| &a.flags))
+                            .map(|f| nusage_model::identifier(&f.name).key)
+                            .collect(),
+                    }
+                } else {
+                    nusage_nu::UsageCheckPolicy::default()
+                };
+                line.push_str(&format!("let usage: {ty} = {value}"));
+                (Some((command, alone, owned)), policy, None)
+            }
+            Err(err) => {
+                line.push_str(&format!("let usage = {value}"));
+                (None, nusage_nu::UsageCheckPolicy::default(), Some(err))
+            }
+        };
     let usage_span = usage_start..line.len();
     // Checking a file needs the lexical name alone. Never embed live host data in the editor.
     line.push_str("; let mise: record = {}; let __nus_mise = $mise");
@@ -142,7 +167,7 @@ pub fn analyze_with_context(
     }
     let mut error_catalog = nusage_nu::plan::EffectCatalog::with_defaults();
     for spec_path in specs {
-        error_catalog.load_spec_file(spec_path);
+        error_catalog.load_spec_file(spec_path)?;
     }
     for shadow in &calls.shadows {
         let words: Vec<&str> = shadow.name.split_whitespace().collect();
@@ -211,6 +236,7 @@ pub fn analyze_with_context(
         header,
         modules,
         error_diagnostics,
+        usage_policy,
     })
 }
 

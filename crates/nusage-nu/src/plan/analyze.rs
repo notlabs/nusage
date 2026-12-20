@@ -6,10 +6,13 @@ use std::path::{Path, PathBuf};
 use nu_protocol::ast::{
     Argument, Block, Call, Expr, Expression, ExternalArgument, ListItem, PathMember, RecordItem,
 };
-use nu_protocol::{BlockId, DeclId, VarId};
+use nu_protocol::{BlockId, DeclId, Type, VarId};
 use nusage_spec::EffectKind;
 
-use super::catalog::{EffectCatalog, classify_effects, lookup_builtin_effect_paths};
+use super::catalog::{
+    EffectCatalog, FsNamedFlag, accepts_optional_closure_callback, classify_effects,
+    classify_fs_named_flag, lookup_builtin_effect_io,
+};
 use super::{
     ConstFunction, EffectEntry, EnvRead, Gate, MiseTaskCall, ParsedProgram, PlanDiagnostic,
     RequirementEntry, StaticAudit, ToolAudit, build_engine, parse_program, push_requirement,
@@ -578,7 +581,7 @@ fn record_cli_invocation(
         });
     }
 
-    let resolved = ctx.catalog.resolve(bin, arg_strings);
+    let resolved = ctx.catalog.resolve_in(bin, arg_strings, ctx.workspace_root);
     let command_label = resolved.matched_key.unwrap_or_else(|| bin.to_string());
 
     for req in ctx.catalog.resolve_requirements(bin, arg_strings) {
@@ -701,6 +704,10 @@ fn walk_call(
             if let Some(catch_e) = call.positional_iter().nth(1) {
                 let catch_guard = join_guard(guard, "catch");
                 walk_expr(ctx, catch_e, Some(&catch_guard), state);
+            }
+            if let Some(finally_e) = call.positional_iter().nth(2) {
+                let finally_guard = join_guard(guard, "finally");
+                walk_expr(ctx, finally_e, Some(&finally_guard), state);
             }
             return;
         }
@@ -920,11 +927,71 @@ fn walk_call(
         return;
     }
 
-    // Otherwise Nushell builtin: look up static builtin effect table.
-    let pos_paths: Vec<Option<String>> =
-        call.positional_iter().map(static_literal_string).collect();
+    // Otherwise Nushell builtin: look up static builtin effect table including positional spreads and named path flags (such as `save --stderr` or `touch --reference`).
+    let sig = decl.signature();
+    let mut pos_paths: Vec<Option<String>> = Vec::new();
+    let mut extra_reads: Vec<Option<String>> = Vec::new();
+    let mut extra_writes: Vec<Option<String>> = Vec::new();
+    let mut has_callable_arg = false;
+    let mut may_have_callable_arg = false;
+    for arg in &call.arguments {
+        match arg {
+            Argument::Positional(e) | Argument::Unknown(e) => {
+                pos_paths.push(static_literal_string(e));
+                if expr_contains_callable(e) {
+                    has_callable_arg = true;
+                }
+                if expr_may_be_callable(e) {
+                    may_have_callable_arg = true;
+                }
+            }
+            Argument::Spread(e) => {
+                pos_paths.push(None);
+                if expr_contains_callable(e) {
+                    has_callable_arg = true;
+                }
+                may_have_callable_arg = true;
+            }
+            Argument::Named((long, short, val)) => {
+                if let Some(e) = val {
+                    if expr_contains_callable(e) {
+                        has_callable_arg = true;
+                    }
+                    if expr_may_be_callable(e) {
+                        may_have_callable_arg = true;
+                    }
+                }
+                if let Some(flag_kind) = classify_fs_named_flag(
+                    &name,
+                    &sig,
+                    &long.item,
+                    short.as_ref().map(|s| s.item.as_str()),
+                ) {
+                    let path = val.as_ref().and_then(static_literal_string);
+                    match flag_kind {
+                        FsNamedFlag::Read => extra_reads.push(path),
+                        FsNamedFlag::Write => extra_writes.push(path),
+                    }
+                }
+            }
+        }
+    }
     let path_refs: Vec<Option<&str>> = pos_paths.iter().map(|p| p.as_deref()).collect();
-    let eff = lookup_builtin_effect_paths(&name, &path_refs, ctx.workspace_root);
+    let read_refs: Vec<Option<&str>> = extra_reads.iter().map(|p| p.as_deref()).collect();
+    let write_refs: Vec<Option<&str>> = extra_writes.iter().map(|p| p.as_deref()).collect();
+    let mut eff = lookup_builtin_effect_io(
+        &name,
+        &path_refs,
+        &read_refs,
+        &write_refs,
+        ctx.workspace_root,
+    );
+    if (has_callable_arg || (accepts_optional_closure_callback(&name) && may_have_callable_arg))
+        && eff.kind == EffectKind::Pure
+    {
+        eff.kind = EffectKind::Unknown;
+        eff.authority = format!("nu:higher-order:{name}");
+    }
     let args_summary = if matches!(name.as_str(), "mv" | "cp") {
         pos_paths.last().and_then(|p| p.clone())
     } else {
@@ -951,6 +1018,58 @@ fn walk_call(
             guard,
         );
     }
+}
+
+fn expr_contains_callable(expr: &Expression) -> bool {
+    match &expr.expr {
+        Expr::Closure(_) | Expr::Block(_) | Expr::RowCondition(_) => true,
+        Expr::Keyword(kw) => expr_contains_callable(&kw.expr),
+        Expr::AttributeBlock(ab) => expr_contains_callable(&ab.item),
+        Expr::List(items) => items.iter().any(|i| expr_contains_callable(i.expr())),
+        Expr::Record(items) => items.iter().any(|item| match item {
+            RecordItem::Pair(k, v) => expr_contains_callable(k) || expr_contains_callable(v),
+            RecordItem::Spread(_, e) => expr_contains_callable(e),
+        }),
+        _ => matches!(expr.ty, Type::Closure | Type::Block),
+    }
+}
+
+fn expr_may_be_callable(expr: &Expression) -> bool {
+    if expr_contains_callable(expr) {
+        return true;
+    }
+    if matches!(
+        expr.expr,
+        Expr::String(_)
+            | Expr::RawString(_)
+            | Expr::Int(_)
+            | Expr::Float(_)
+            | Expr::Bool(_)
+            | Expr::Nothing
+            | Expr::CellPath(_)
+            | Expr::DateTime(_)
+            | Expr::Binary(_)
+            | Expr::ValueWithUnit(_)
+            | Expr::Filepath(..)
+            | Expr::Directory(..)
+            | Expr::GlobPattern(..)
+    ) {
+        return false;
+    }
+    !matches!(
+        expr.ty,
+        Type::String
+            | Type::Int
+            | Type::Float
+            | Type::Bool
+            | Type::CellPath
+            | Type::Number
+            | Type::Filesize
+            | Type::Duration
+            | Type::Date
+            | Type::Binary
+            | Type::Nothing
+    )
 }
 
 fn audit_run_child(

@@ -443,7 +443,49 @@ fn is_record_literal(braced: &str) -> bool {
         .is_some_and(|e| matches!(e.expr.expr, nu_protocol::ast::Expr::Record(_)))
 }
 
-/// Split a delimited token (`{...}`, `(...)`, `[...]`) plus any trailing cell-path suffix (e.g. `({...}).a`).
+/// Return the exclusive byte offset after a Nushell raw string (`r#*'...'#*`) starting at `start`, when it begins at a valid token boundary.
+fn scan_raw_string_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'r') {
+        return None;
+    }
+    if start > 0 {
+        let prev = bytes[start - 1];
+        if prev.is_ascii_alphanumeric() || prev == b'_' {
+            return None;
+        }
+    }
+    let mut hashes = 0usize;
+    while bytes.get(start + 1 + hashes) == Some(&b'#') {
+        hashes += 1;
+    }
+    if hashes == 0 || bytes.get(start + 1 + hashes) != Some(&b'\'') {
+        return None;
+    }
+    let mut j = start + 1 + hashes + 1;
+    while j < bytes.len() {
+        if bytes[j] == b'\''
+            && j + 1 + hashes <= bytes.len()
+            && bytes[j + 1..j + 1 + hashes].iter().all(|&b| b == b'#')
+        {
+            return Some(j + 1 + hashes);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Return whether `#` at `idx` starts a Nushell line comment outside string literals.
+fn is_comment_hash(bytes: &[u8], idx: usize) -> bool {
+    if idx == 0 {
+        return true;
+    }
+    matches!(
+        bytes[idx - 1],
+        b' ' | b'\t' | b'\n' | b'\r' | b'(' | b'[' | b'{' | b';' | b',' | b'|'
+    )
+}
+
+/// Split a delimited token (`{...}`, `(...)`, `[...]`) plus any trailing cell-path suffix (e.g. `({...}).a`), honoring Nushell raw strings (`r#*'...'#*`), backtick strings, interpolated strings, and comments.
 fn split_delimited_token(raw: &str) -> Option<(char, &str, &str)> {
     let open = raw.chars().next()?;
     let close = match open {
@@ -452,11 +494,34 @@ fn split_delimited_token(raw: &str) -> Option<(char, &str, &str)> {
         '[' => ']',
         _ => return None,
     };
+    // First ask `nu_parser::lex` on the interior `&raw[1..]`: Nushell's own lexer handles nested
+    // raw strings, interpolated strings, backticks, comments, and balanced delimiters natively,
+    // stopping with an `ExtraClosingDelimiter` or a bare closing token at the matching `close`.
+    let inner_bytes = &raw.as_bytes()[1..];
+    let (tokens, err) = nu_parser::lex(inner_bytes, 1, &[], &[close as u8], false);
+    if let Some(tok) = tokens
+        .iter()
+        .find(|t| raw.as_bytes().get(t.span.start..t.span.end) == Some(&[close as u8]))
+    {
+        return Some((open, &raw[1..tok.span.start], &raw[tok.span.end..]));
+    }
+    if let Some(err) = err {
+        let span = err.span();
+        if span.start >= 1
+            && span.end <= raw.len()
+            && raw.as_bytes().get(span.start..span.end) == Some(&[close as u8])
+        {
+            return Some((open, &raw[1..span.start], &raw[span.end..]));
+        }
+    }
+
+    // Fallback scanner for incomplete/unusual fragments that `nu_parser::lex` could not delimit.
     let bytes = raw.as_bytes();
     let mut depth = 0usize;
     let mut i = 0usize;
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_backtick = false;
     let mut escaped = false;
     while i < bytes.len() {
         let b = bytes[i];
@@ -472,15 +537,23 @@ fn split_delimited_token(raw: &str) -> Option<(char, &str, &str)> {
             if b == b'\'' {
                 in_single = false;
             }
+        } else if in_backtick {
+            if b == b'`' {
+                in_backtick = false;
+            }
+        } else if let Some(end) = scan_raw_string_end(bytes, i) {
+            i = end;
+            continue;
         } else {
             match b {
-                b'#' => {
+                b'#' if is_comment_hash(bytes, i) => {
                     while i < bytes.len() && bytes[i] != b'\n' {
                         i += 1;
                     }
                 }
                 b'"' => in_double = true,
                 b'\'' => in_single = true,
+                b'`' => in_backtick = true,
                 _ if b == open as u8 => depth += 1,
                 _ if b == close as u8 => {
                     depth = depth.saturating_sub(1);
@@ -537,34 +610,47 @@ fn flatten_interpolated(inner: &str, was_double_quoted: bool) -> String {
 fn fallback_flatten_raw(text: &str) -> String {
     text.lines()
         .map(|line| {
+            let bytes = line.as_bytes();
             let mut in_single = false;
             let mut in_double = false;
+            let mut in_backtick = false;
             let mut escaped = false;
             let mut cut = line.len();
-            for (idx, ch) in line.char_indices() {
+            let mut i = 0usize;
+            while i < bytes.len() {
+                let b = bytes[i];
                 if in_double {
                     if escaped {
                         escaped = false;
-                    } else if ch == '\\' {
+                    } else if b == b'\\' {
                         escaped = true;
-                    } else if ch == '"' {
+                    } else if b == b'"' {
                         in_double = false;
                     }
                 } else if in_single {
-                    if ch == '\'' {
+                    if b == b'\'' {
                         in_single = false;
                     }
+                } else if in_backtick {
+                    if b == b'`' {
+                        in_backtick = false;
+                    }
+                } else if let Some(end) = scan_raw_string_end(bytes, i) {
+                    i = end;
+                    continue;
                 } else {
-                    match ch {
-                        '"' => in_double = true,
-                        '\'' => in_single = true,
-                        '#' => {
-                            cut = idx;
+                    match b {
+                        b'"' => in_double = true,
+                        b'\'' => in_single = true,
+                        b'`' => in_backtick = true,
+                        b'#' if is_comment_hash(bytes, i) => {
+                            cut = i;
                             break;
                         }
                         _ => {}
                     }
                 }
+                i += 1;
             }
             line[..cut].trim()
         })
@@ -1182,5 +1268,46 @@ export def "demo status" [
         );
         crate::check_module("sample_mod", &full, None)
             .unwrap_or_else(|err| panic!("full print failed nu_parser:\n{full}\n{err}"));
+    }
+
+    #[test]
+    fn print_line_preserves_nested_raw_strings_and_strips_trailing_comments() {
+        let cases = [
+            ("(r#'a#b'#)", "(r#'a#b'#)"),
+            ("(r##'a'#b'##)", "(r##'a'#b'##)"),
+            ("(r#'a#b'# # trailing comment\n)", "(r#'a#b'#)"),
+            ("r#'a#b'# # trailing comment", "r#'a#b'#"),
+            (r#"($"val=(r#'a#b'#)")"#, r#"($"val=(r#'a#b'#)")"#),
+            ("(r#'line1\nline2'# # comment\n)", r#"("line1\nline2")"#),
+            ("(`a#b`)", "(`a#b`)"),
+        ];
+
+        for (raw_expr, expected_fragment) in cases {
+            let def = Def {
+                export: true,
+                doc: vec![],
+                attrs: vec![],
+                name: CommandName::new("raw_test").unwrap(),
+                params: Params::new(vec![]).unwrap(),
+                io: None,
+                body: vec![Stmt::Pipeline(vec![Expr::Raw(raw_expr.into())])],
+            };
+            let one_line = print_line(&def);
+            assert!(
+                !one_line.contains('\n') && !one_line.contains('\r'),
+                "expected single line for `{raw_expr}`, got:\n{one_line}"
+            );
+            assert!(
+                one_line.contains(expected_fragment),
+                "expected `{expected_fragment}` in `{one_line}` for input `{raw_expr}`"
+            );
+            assert!(
+                !one_line.contains("trailing comment"),
+                "expected trailing comment to be stripped from `{one_line}`"
+            );
+            crate::check_module("raw_mod", &one_line, None).unwrap_or_else(|err| {
+                panic!("print_line output for `{raw_expr}` failed nu_parser:\n{one_line}\n{err}")
+            });
+        }
     }
 }
