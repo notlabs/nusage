@@ -125,12 +125,12 @@ pub fn extract_nusage_lines(path: &Path, source: &str) -> Result<Vec<(usize, Str
         if index == 0 && trimmed.starts_with("#!") {
             continue;
         }
-        if let Some(rest) = nusage_header_line(line) {
+        if let Some(rest) = nusage_header_line(trimmed) {
             if seen_usage {
                 seen_nusage_after_usage = true;
             }
             lines.push((index + 1, rest.trim().to_string()));
-        } else if header_line(line).is_some() {
+        } else if header_line(trimmed).is_some() {
             if seen_nusage_after_usage {
                 return Err(Diagnostic::new(
                     path,
@@ -211,10 +211,14 @@ fn reject_nusage_nodes_in_usage_header(
     Ok(())
 }
 
-/// The header lines of a script, each with its 1-based line number, as usage reads them: a shebang first, then `#USAGE` lines, blank comment lines allowed between them, stopping at the first other line.
+/// The header lines of a script, each with its 1-based line number, as usage reads them: a shebang first (when `require_shebang` is true), then `#USAGE` lines, blank comment lines allowed between them, stopping at the first other line.
 /// Another tool's directives belong before the first `#USAGE` line, where usage passes over them too.
-fn extract<'a>(path: &Path, source: &'a str) -> Result<Vec<(usize, &'a str)>, Diagnostic> {
-    if !source.starts_with("#!") {
+fn extract<'a>(
+    path: &Path,
+    source: &'a str,
+    require_shebang: bool,
+) -> Result<Vec<(usize, &'a str)>, Diagnostic> {
+    if require_shebang && !source.starts_with("#!") {
         return Err(Diagnostic::new(
             path,
             "a script's usage header is only read after a shebang line; add `#!/usr/bin/env nus`",
@@ -224,13 +228,24 @@ fn extract<'a>(path: &Path, source: &'a str) -> Result<Vec<(usize, &'a str)>, Di
     let mut lines = Vec::new();
     let mut started = false;
     for (index, line) in source.lines().enumerate() {
-        if let Some(rest) = header_line(line) {
+        let trimmed = line.trim();
+        if !require_shebang && index == 0 && trimmed.starts_with("#!") {
+            continue;
+        }
+        let candidate = if require_shebang {
+            line
+        } else {
+            line.trim_start()
+        };
+        if let Some(rest) = header_line(candidate) {
             started = true;
             lines.push((index + 1, rest.trim()));
         } else if started {
-            if blank_comment(line) {
+            if blank_comment(candidate) {
                 continue;
             }
+            break;
+        } else if !require_shebang && !trimmed.is_empty() && !trimmed.starts_with('#') {
             break;
         }
     }
@@ -371,14 +386,27 @@ pub(crate) fn read_subcommand_header_in(
     {
         return Ok(None);
     }
-    read_source(path, Some(name), texts, context, source, true).map(Some)
+    read_source(
+        path,
+        Some(name),
+        texts,
+        context,
+        source,
+        ReadOptions {
+            require_shebang: true,
+            allow_sidecar: true,
+            base_dir: None,
+            allow_missing: true,
+        },
+    )
+    .map(Some)
 }
 
 /// Read the script's own declared `#USAGE output (<type>)` annotation directly without resolving `#MISE extends`.
 /// Prefers the output marked `default=#true` when multiple outputs are declared.
 pub fn own_output_type(path: &Path) -> Option<String> {
     let source = fs::read_to_string(path).ok()?;
-    let lines = extract(path, &source).ok()?;
+    let lines = extract(path, &source, true).ok()?;
     let mut kdl = String::new();
     for (_, text) in lines {
         kdl.push_str(text);
@@ -424,8 +452,11 @@ pub fn sidecar(script: &Path, texts: &Texts) -> Option<(PathBuf, String)> {
 pub fn script_mise_extends(source: &str) -> Option<(String, usize)> {
     let mut mise_toml = String::new();
     let mut extends_line = None;
-    for (idx, line) in source.lines().enumerate().skip(1) {
+    for (idx, line) in source.lines().enumerate() {
         let trimmed = line.trim();
+        if idx == 0 && trimmed.starts_with("#!") {
+            continue;
+        }
         if let Some(rest) = trimmed
             .strip_prefix("#MISE")
             .or_else(|| trimmed.strip_prefix("#[MISE]"))
@@ -451,7 +482,7 @@ pub fn script_mise_extends(source: &str) -> Option<(String, usize)> {
         .and_then(|v| {
             v.get("extends")
                 .and_then(|e| e.as_str())
-                .map(|name| (name.to_string(), extends_line.unwrap_or(2)))
+                .map(|name| (name.to_string(), extends_line.unwrap_or(1)))
         })
 }
 
@@ -565,6 +596,13 @@ pub(crate) fn script_text(path: &Path, texts: &Texts) -> Result<String, Diagnost
     }
 }
 
+struct ReadOptions<'a> {
+    require_shebang: bool,
+    allow_sidecar: bool,
+    base_dir: Option<&'a Path>,
+    allow_missing: bool,
+}
+
 fn read(
     path: &Path,
     subcommand: Option<&str>,
@@ -577,7 +615,12 @@ fn read(
         texts,
         context,
         script_text(path, texts)?,
-        false,
+        ReadOptions {
+            require_shebang: true,
+            allow_sidecar: true,
+            base_dir: None,
+            allow_missing: false,
+        },
     )
 }
 
@@ -586,7 +629,41 @@ pub(crate) fn declaration_header(
     texts: &Texts,
     context: Option<&SpecContext>,
 ) -> Result<ScriptHeader, Diagnostic> {
-    read_source(path, None, texts, context, script_text(path, texts)?, true)
+    read_source(
+        path,
+        None,
+        texts,
+        context,
+        script_text(path, texts)?,
+        ReadOptions {
+            require_shebang: true,
+            allow_sidecar: true,
+            base_dir: None,
+            allow_missing: true,
+        },
+    )
+}
+
+pub(crate) fn declaration_inline_header(
+    path: &Path,
+    source: &str,
+    base_dir: &Path,
+    texts: &Texts,
+    context: Option<&SpecContext>,
+) -> Result<ScriptHeader, Diagnostic> {
+    read_source(
+        path,
+        None,
+        texts,
+        context,
+        source.to_string(),
+        ReadOptions {
+            require_shebang: false,
+            allow_sidecar: false,
+            base_dir: Some(base_dir),
+            allow_missing: true,
+        },
+    )
 }
 
 fn read_source(
@@ -595,14 +672,17 @@ fn read_source(
     texts: &Texts,
     context: Option<&SpecContext>,
     source: String,
-    allow_missing: bool,
+    options: ReadOptions<'_>,
 ) -> Result<ScriptHeader, Diagnostic> {
-    let header = extract(path, &source)?;
+    let header = extract(path, &source, options.require_shebang)?;
     let nusage_lines = extract_nusage_lines(path, &source)?;
     // As usage reads a script: the hidden spec beside it when there is one, in place of its
     // header, else its header. Either is read with its own path, which a relative `include`
     // is relative to.
-    let used_sidecar = sidecar(path, texts);
+    let used_sidecar = options
+        .allow_sidecar
+        .then(|| sidecar(path, texts))
+        .flatten();
     let (spec_path_ref, spec_source, lines) = match &used_sidecar {
         Some((file, text)) => {
             let lines = text
@@ -651,7 +731,9 @@ fn read_source(
     if let Ok(abs) = std::path::absolute(spec_path_ref) {
         visited.insert(abs);
     }
-    let spec_dir = spec_path_ref.parent().unwrap_or(Path::new("."));
+    let spec_dir = options
+        .base_dir
+        .unwrap_or_else(|| spec_path_ref.parent().unwrap_or(Path::new(".")));
     expand_included_nodes(&own_doc, spec_dir, texts, &mut visited, &mut extra_nodes);
 
     // If the script has `#MISE extends="<template>"`, require explicitly supplied template facts
@@ -659,7 +741,7 @@ fn read_source(
     let mut kdl = String::new();
     let mut missing_template = None;
     let extends = script_mise_extends(&source);
-    if allow_missing
+    if options.allow_missing
         && extends
             .as_ref()
             .is_some_and(|(name, _)| !context.is_some_and(|ctx| ctx.templates.contains_key(name)))
@@ -1146,6 +1228,38 @@ mod tests {
         .unwrap();
         let ok = read_header(&standalone).unwrap();
         assert_eq!(ok.cmd.flags.len(), 1);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn inline_script_headers_work_without_shebang_or_sidecar() {
+        let dir = dir_of("inline-header");
+        let sidecar = dir.join(".<inline>.usage.kdl");
+        fs::write(&sidecar, "flag \"--from-sidecar\"\n").unwrap();
+
+        // Line 1 `#MISE extends` without a shebang is detected.
+        assert_eq!(
+            script_mise_extends("#MISE extends=\"base\"\nprint ok\n"),
+            Some(("base".into(), 1))
+        );
+
+        let src = "#USAGE arg \"<name>\"\n#NUSAGE nusage-error \"Oops\"\nprint $usage.args.name\n";
+        let assembled = crate::declare_inline_script(src, &dir, &SpecContext::default()).unwrap();
+        assert_eq!(assembled.spec.bin, "nus");
+        assert_eq!(assembled.spec.cmd.args.len(), 1);
+        assert_eq!(assembled.spec.cmd.args[0].name, "name");
+        assert!(assembled.spec.cmd.flags.is_empty());
+        assert_eq!(
+            assembled.errors(&crate::CommandPath::root()).unwrap().len(),
+            1
+        );
+
+        // Plain inline script with `#USAGE` after code does not treat it as a header.
+        let plain = "let x = 1\n#USAGE flag \"--ignored\"\n$x\n";
+        let assembled_plain =
+            crate::declare_inline_script(plain, &dir, &SpecContext::default()).unwrap();
+        assert!(assembled_plain.spec.cmd.flags.is_empty());
 
         fs::remove_dir_all(dir).unwrap();
     }

@@ -468,6 +468,7 @@ pub(crate) fn host_record(working_set: &mut StateWorkingSet<'_>, name: &str) -> 
 
 /// What a wrapper needs to supply when it runs a script.
 pub struct ScriptBindings {
+    pub has_main: bool,
     pub main_takes_arg: bool,
     pub captures_mise: bool,
 }
@@ -500,13 +501,16 @@ fn parse_bindings(
     host_record(working_set, "usage");
     let mise = host_record(working_set, "mise");
     let block = nu_parser::parse(working_set, file, source.as_bytes(), false);
-    let main_takes_arg = working_set.find_decl(b"main").is_some_and(|id| {
+    let main_decl = working_set.find_decl(b"main");
+    let has_main = main_decl.is_some();
+    let main_takes_arg = main_decl.is_some_and(|id| {
         let sig = working_set.get_decl(id).signature();
         !sig.required_positional.is_empty() || !sig.optional_positional.is_empty()
     });
     let captures_mise =
         |block: &nu_protocol::ast::Block| block.captures.iter().any(|(id, _)| *id == mise);
     ScriptBindings {
+        has_main,
         main_takes_arg,
         captures_mise: captures_mise(&block)
             || working_set.delta.blocks.iter().any(|b| captures_mise(b)),

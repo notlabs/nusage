@@ -6,7 +6,7 @@ use std::path::Path;
 use nusage_model::{CommandTree, model_with_context};
 use nusage_spec::{
     Assembled, CommandPath, DependencyKind, Diagnostic, ProviderKind, SpecContext, Texts,
-    declare_in,
+    declare_in, declare_inline_script,
 };
 use usage::parse::{ParseOutput, ParseValue, Parser, TokenRole};
 
@@ -164,13 +164,44 @@ pub(crate) fn select(
     explicit: Option<&SpecContext>,
     live: bool,
 ) -> Result<Route, Diagnostic> {
+    select_with(root, path, args, explicit, live, |facts| {
+        declare_in(root, texts, facts)
+    })
+}
+
+/// [`select`] for an inline Nushell script anchored at `base_dir`.
+pub(crate) fn select_inline(
+    source: &str,
+    base_dir: &Path,
+    args: &[String],
+    explicit: Option<&SpecContext>,
+    live: bool,
+) -> Result<Route, Diagnostic> {
+    select_with(
+        base_dir,
+        &CommandPath::root(),
+        args,
+        explicit,
+        live,
+        |facts| declare_inline_script(source, base_dir, facts),
+    )
+}
+
+fn select_with(
+    root: &Path,
+    path: &CommandPath,
+    args: &[String],
+    explicit: Option<&SpecContext>,
+    live: bool,
+    declare: impl Fn(&SpecContext) -> Result<Assembled, Diagnostic>,
+) -> Result<Route, Diagnostic> {
     let live = live && explicit.is_none();
     let mut facts = explicit.cloned().unwrap_or_default();
     let mounts = std::mem::take(&mut facts.mount_outputs);
     let mut host = crate::mise_host::Resolver::default();
     let mut selected = path.clone();
     loop {
-        let assembled = declare_in(root, texts, &facts)?;
+        let assembled = declare(&facts)?;
         let mut argv = vec![assembled.spec.bin.clone()];
         argv.extend_from_slice(path.words());
         argv.extend_from_slice(args);

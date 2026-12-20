@@ -83,13 +83,60 @@ fn route_with(
             format!("the tree at {} has no command `{path}`", root.display()),
         )
     })?;
-    let parsed = match route.parser().parse(&route.argv) {
-        Ok(parsed) => parsed,
+    route_parsed(script, &mut route, run_choices)
+}
+
+fn route_inline(
+    source: &str,
+    base_dir: &Path,
+    args: &[String],
+    run_choices: bool,
+    context: Option<&SpecContext>,
+) -> Result<(Parsed, PathBuf, Option<Selected>), Diagnostic> {
+    let mut route =
+        crate::route::select_inline(source, base_dir, args, context, run_choices)?.for_binding();
+    let anchor = route
+        .assembled
+        .body(&nusage_spec::CommandPath::root())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| base_dir.join("<inline>"));
+    route_parsed(&anchor, &mut route, run_choices)
+}
+
+fn route_parsed(
+    script: &Path,
+    route: &mut crate::route::Route,
+    run_choices: bool,
+) -> Result<(Parsed, PathBuf, Option<Selected>), Diagnostic> {
+    let parsed = match route.parser().explain(&route.argv) {
+        Ok(parsed) => {
+            if let Some(err) = parsed.errors.iter().find(|err| {
+                matches!(
+                    err,
+                    usage::error::UsageErr::Help(_) | usage::error::UsageErr::Version(_)
+                )
+            }) {
+                return Ok((Parsed::Help(err.to_string()), script.to_path_buf(), None));
+            }
+            if !parsed.errors.is_empty() {
+                let why = parsed
+                    .errors
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return Ok((Parsed::Rejected(why), script.to_path_buf(), None));
+            }
+            parsed
+        }
         Err(err) => {
             if let Some(usage::error::UsageErr::MissingMountOutput(run)) = err.downcast_ref() {
                 return Err(route.missing_mount(run));
             }
-            if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+            if matches!(
+                err.downcast_ref::<usage::error::UsageErr>(),
+                Some(usage::error::UsageErr::Help(_) | usage::error::UsageErr::Version(_))
+            ) {
                 return Ok((Parsed::Help(err.to_string()), script.to_path_buf(), None));
             }
             return Ok((
@@ -126,9 +173,97 @@ fn route_with(
     Ok((Parsed::Record(record), run, Some(selected)))
 }
 
+enum Target<'a> {
+    File { diagnostic: &'a Path, run: PathBuf },
+    Inline { anchor: &'a Path, source: &'a str },
+}
+
+impl Target<'_> {
+    fn diagnostic_path(&self) -> &Path {
+        match self {
+            Self::File { diagnostic, .. } => diagnostic,
+            Self::Inline { anchor, .. } => anchor,
+        }
+    }
+
+    fn definitions(&self) -> Result<String, Diagnostic> {
+        match self {
+            Self::File { run, .. } => crate::prelude::runtime(run),
+            Self::Inline { anchor, source } => crate::prelude::runtime_inline(anchor, source),
+        }
+    }
+
+    fn invocation_parts(
+        &self,
+        handler: Option<&str>,
+        stdin_var: Option<&str>,
+    ) -> Result<(Vec<nusage_nu::Stmt>, nusage_nu::Expr), Diagnostic> {
+        let diag = self.diagnostic_path();
+        match self {
+            Self::File { run, .. } => {
+                let source = std::fs::read_to_string(run)
+                    .map_err(|err| Diagnostic::new(diag, err.to_string()))?;
+                let takes_arg = nusage_nu::script_bindings_at(run, &source)
+                    .map_err(|err| Diagnostic::new(diag, err.to_string()))?
+                    .main_takes_arg;
+                crate::calls::invocation_parts(
+                    run.to_string_lossy().into_owned(),
+                    handler,
+                    takes_arg,
+                    stdin_var,
+                )
+                .map_err(|why| Diagnostic::new(diag, why.to_string()))
+            }
+            Self::Inline { source, .. } => {
+                let bindings = nusage_nu::script_bindings(source);
+                inline_invocation_parts(
+                    source,
+                    handler,
+                    bindings.has_main,
+                    bindings.main_takes_arg,
+                    stdin_var,
+                )
+                .map_err(|why| Diagnostic::new(diag, why.to_string()))
+            }
+        }
+    }
+}
+
 /// Run the script with the arguments; the exit code is the script's, or 0 after printing help, or 2 when usage rejects the arguments.
 pub fn interpret(script: &Path, args: &[String]) -> Result<i32, Diagnostic> {
     let (parsed, run, selected) = route_with(script, args, true, None)?;
+    let path = std::path::absolute(&run)
+        .map_err(|err| Diagnostic::new(script, format!("cannot resolve: {err}")))?;
+    execute(
+        Target::File {
+            diagnostic: script,
+            run: path,
+        },
+        parsed,
+        selected,
+    )
+}
+
+/// Run an inline Nushell script with the arguments; exit codes and contract enforcement match [`interpret`].
+pub fn interpret_inline(script: &str, args: &[String]) -> Result<i32, Diagnostic> {
+    let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let (parsed, anchor, selected) = route_inline(script, &base_dir, args, true, None)?;
+    execute(
+        Target::Inline {
+            anchor: &anchor,
+            source: script,
+        },
+        parsed,
+        selected,
+    )
+}
+
+fn execute(
+    target: Target<'_>,
+    parsed: Parsed,
+    selected: Option<Selected>,
+) -> Result<i32, Diagnostic> {
+    let diag = target.diagnostic_path();
     let (command, output_contract) = match selected {
         Some(sel) => (Some(sel.command), sel.output),
         None => (None, None),
@@ -155,10 +290,8 @@ pub fn interpret(script: &Path, args: &[String]) -> Result<i32, Diagnostic> {
         );
         return Ok(2);
     }
-    let path = std::path::absolute(&run)
-        .map_err(|err| Diagnostic::new(script, format!("cannot resolve: {err}")))?;
     let mut nu = Process::new(crate::nu::real_nu());
-    let mise = crate::mise_host::task_binding().map_err(|msg| Diagnostic::new(script, msg))?;
+    let mise = crate::mise_host::task_binding().map_err(|msg| Diagnostic::new(diag, msg))?;
     let mut code = String::new();
     if let Some(binding) = mise {
         // Keep values out of the command line and the content-addressed definitions file.
@@ -167,7 +300,7 @@ pub fn interpret(script: &Path, args: &[String]) -> Result<i32, Diagnostic> {
         code.push_str("let __nus_mise = ($env.__NUS_MISE | from json --strict)\nhide-env __NUS_MISE\nlet mise = $__nus_mise\n");
     }
     code.push_str(&program(
-        &path,
+        &target,
         &record,
         command.as_ref(),
         output_contract.as_ref(),
@@ -178,13 +311,51 @@ pub fn interpret(script: &Path, args: &[String]) -> Result<i32, Diagnostic> {
     if has_stdin {
         nu.arg("--stdin");
     }
-    nu.arg("-c").arg(code);
+    nu.arg("-n").arg("-c").arg(code);
     crate::nu::replace_with(&mut nu).map_err(|err| {
         Diagnostic::new(
-            script,
+            diag,
             format!("cannot run the `nu` on PATH, which nusage runs scripts in: {err}"),
         )
     })
+}
+
+fn inline_invocation_parts(
+    source: &str,
+    handler: Option<&str>,
+    has_main: bool,
+    main_takes_arg: bool,
+    input: Option<&str>,
+) -> Result<(Vec<nusage_nu::Stmt>, nusage_nu::Expr), nusage_nu::SyntaxError> {
+    let mut body = source.to_string();
+    if !body.is_empty() && !body.ends_with('\n') {
+        body.push('\n');
+    }
+    let call_target = match handler {
+        Some(name) => Some((name, true)),
+        None if has_main => Some(("main", main_takes_arg)),
+        None => None,
+    };
+    if let Some((name, pass_usage)) = call_target {
+        let cmd_name = nusage_nu::CommandName::new(name)?;
+        if input.is_some() {
+            body.push_str("$in | ");
+        }
+        body.push_str(cmd_name.as_str());
+        if pass_usage {
+            body.push_str(" $usage");
+        }
+        body.push('\n');
+    }
+    let do_expr = nusage_nu::Expr::Raw(format!("do {{\n{body}}}"));
+    let expr = match input {
+        Some(var) => nusage_nu::Expr::Pipeline(vec![
+            nusage_nu::Expr::Var(nusage_nu::Ident::new(var)?),
+            do_expr,
+        ]),
+        None => do_expr,
+    };
+    Ok((Vec::new(), expr))
 }
 
 fn task_call(tt: &TaskType, export: &str, value: &str) -> String {
@@ -317,22 +488,22 @@ pub(crate) fn task_resolutions(command: &Command) -> Vec<String> {
     statements
 }
 
-/// What the interpreter hands `nu` for the script at `script` with `record` as its `$usage`: the modules its calls get ([`crate::modules`]), the definitions of the scripts it calls, `source`d from a file named by its contents, then the record (with task-backed KDL types resolved in-process) and the script `run` with the input.
+/// What the interpreter hands `nu` for `target` with `record` as its `$usage`: the modules its calls get ([`crate::modules`]), the definitions of the scripts it calls, `source`d from a file named by its contents, then the record (with task-backed KDL types resolved in-process) and the script executed with the input.
 fn program(
-    script: &Path,
+    target: &Target<'_>,
     record: &Value,
     command: Option<&Command>,
     output_contract: Option<&OutputContract>,
     has_stdin: bool,
 ) -> Result<String, Diagnostic> {
+    let diag = target.diagnostic_path();
     let mut code = String::new();
-    let exe = std::env::current_exe().map_err(|why| Diagnostic::new(script, why.to_string()))?;
+    let exe = std::env::current_exe().map_err(|why| Diagnostic::new(diag, why.to_string()))?;
     code.push_str(&crate::mise_output::module(&exe));
-    let definitions = crate::prelude::runtime(script)?;
+    let definitions = target.definitions()?;
     if !definitions.is_empty() {
-        let file = written(&definitions).map_err(|err| {
-            Diagnostic::new(script, format!("cannot keep its definitions: {err}"))
-        })?;
+        let file = written(&definitions)
+            .map_err(|err| Diagnostic::new(diag, format!("cannot keep its definitions: {err}")))?;
         code.push_str(&format!(
             "source {}\n",
             nusage_nu::word(&file.to_string_lossy())
@@ -350,21 +521,11 @@ fn program(
         && let Some(cmd) = command
         && let Some(input) = cmd.input.as_ref()
     {
-        emit_input_boundary(&mut code, script, cmd, input)?;
+        emit_input_boundary(&mut code, diag, cmd, input)?;
         stdin_var = Some("__nusage_in");
     }
-    let source =
-        std::fs::read_to_string(script).map_err(|err| Diagnostic::new(script, err.to_string()))?;
-    let takes_arg = nusage_nu::script_bindings_at(script, &source)
-        .map_err(|err| Diagnostic::new(script, err.to_string()))?
-        .main_takes_arg;
-    let (mut stmts, run_expr) = crate::calls::invocation_parts(
-        script.to_string_lossy().into_owned(),
-        command.and_then(|cmd| cmd.execution.handler()),
-        takes_arg,
-        stdin_var,
-    )
-    .map_err(|why| Diagnostic::new(script, why.to_string()))?;
+    let (mut stmts, run_expr) =
+        target.invocation_parts(command.and_then(|cmd| cmd.execution.handler()), stdin_var)?;
     if let Some(cmd) = command {
         let runner = crate::script_contract::SchemaRunner::runtime();
         let enforced = crate::script_contract::output_stmts(
@@ -374,7 +535,7 @@ fn program(
             output_contract,
             &runner,
         )
-        .map_err(|why| Diagnostic::new(script, why.to_string()))?;
+        .map_err(|why| Diagnostic::new(diag, why.to_string()))?;
         stmts.extend(enforced);
     } else {
         stmts.push(nusage_nu::Stmt::Pipeline(vec![run_expr]));
@@ -768,4 +929,153 @@ fn flag_value(param: &Param, found: Option<&ParseValue>) -> Result<Value, String
         }
         (kind, _) => return Err(format!("`{}` is a {kind:?}, not a flag", param.usage_name)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn route_inline_handles_plain_scripts_and_ignores_usage_inside_code() {
+        let dir = std::env::temp_dir();
+        let plain = "1 + 2";
+        let (parsed, _, selected) = route_inline(plain, &dir, &[], false, None).unwrap();
+        assert!(matches!(parsed, Parsed::Record(_)));
+        assert!(selected.is_some());
+
+        let with_embedded_string = "let text = \"\n#USAGE arg \\\"<not-a-header>\\\"\n\"\n$text";
+        let (parsed, _, selected) =
+            route_inline(with_embedded_string, &dir, &[], false, None).unwrap();
+        let Parsed::Record(record) = parsed else {
+            panic!("expected Record for plain script with #USAGE inside string literal");
+        };
+        assert_eq!(
+            record
+                .get_data_by_key("args")
+                .unwrap()
+                .as_record()
+                .unwrap()
+                .len(),
+            0
+        );
+        assert!(selected.unwrap().command.positionals.is_empty());
+    }
+
+    #[test]
+    fn route_inline_parses_headers_without_shebang_including_help_and_version() {
+        let dir = std::env::temp_dir();
+        let script = r#"
+#USAGE about "Inline greeter"
+#USAGE version "2.3.4"
+#USAGE arg "<name>"
+#USAGE flag (int)"--count <n>" default="3"
+#USAGE output ("record<name: string, count: int>")"json" default=#true
+#NUSAGE nusage-input ("record<x: int>")"payload" framing="json" required=#true
+#NUSAGE nusage-error "BadName"
+{_tag: "Ok", value: {name: $usage.args.name, count: $usage.flags.count}}
+"#;
+
+        let (parsed, anchor, selected) =
+            route_inline(script, &dir, &words(&["ada", "--count", "5"]), false, None).unwrap();
+        let Parsed::Record(record) = parsed else {
+            panic!("expected parsed Record");
+        };
+        let args = record.get_data_by_key("args").unwrap();
+        let flags = record.get_data_by_key("flags").unwrap();
+        assert_eq!(
+            args.get_data_by_key("name").unwrap().as_str().unwrap(),
+            "ada"
+        );
+        assert_eq!(flags.get_data_by_key("count").unwrap().as_int().unwrap(), 5);
+
+        let sel = selected.unwrap();
+        assert!(sel.input.as_ref().is_some_and(|i| i.required));
+        assert!(sel.output.is_some());
+        assert_eq!(sel.command.errors.len(), 1);
+        assert_eq!(sel.command.errors[0].tag, "BadName");
+
+        let code = program(
+            &Target::Inline {
+                anchor: &anchor,
+                source: script,
+            },
+            &record,
+            Some(&sel.command),
+            sel.output.as_ref(),
+            true,
+        )
+        .unwrap();
+        assert!(code.contains("let usage = "), "{code}");
+        assert!(code.contains("let __nusage_in ="), "{code}");
+        assert!(code.contains("do {"), "{code}");
+        assert!(code.contains("BadName"), "{code}");
+
+        let (help, _, _) = route_inline(script, &dir, &words(&["--help"]), false, None).unwrap();
+        match help {
+            Parsed::Help(page) => {
+                assert!(page.contains("Inline greeter"), "{page}");
+                assert!(page.contains("--count"), "{page}");
+            }
+            _ => panic!("expected Parsed::Help for --help"),
+        }
+
+        let (version, _, _) =
+            route_inline(script, &dir, &words(&["--version"]), false, None).unwrap();
+        match version {
+            Parsed::Help(text) => assert!(text.contains("2.3.4"), "{text}"),
+            _ => panic!("expected Parsed::Help for --version"),
+        }
+
+        let (rejected, _, _) = route_inline(script, &dir, &[], false, None).unwrap();
+        assert!(matches!(rejected, Parsed::Rejected(_)));
+    }
+
+    #[test]
+    fn inline_program_dispatches_main_and_subcommand_handlers() {
+        let dir = std::env::temp_dir();
+
+        let with_main = "#USAGE arg \"<who>\"\ndef main [usage] { $usage.args.who }";
+        let (Parsed::Record(record), anchor, selected) =
+            route_inline(with_main, &dir, &words(&["world"]), false, None).unwrap()
+        else {
+            panic!("expected Record");
+        };
+        let sel = selected.unwrap();
+        let code = program(
+            &Target::Inline {
+                anchor: &anchor,
+                source: with_main,
+            },
+            &record,
+            Some(&sel.command),
+            sel.output.as_ref(),
+            false,
+        )
+        .unwrap();
+        assert!(code.contains("main $usage"), "{code}");
+
+        let with_sub = "#USAGE subcommand_required #true\n#USAGE cmd \"hi\" { arg \"<who>\" }\nexport def hi [usage] { $usage.args.who }";
+        let (Parsed::Record(record), anchor, selected) =
+            route_inline(with_sub, &dir, &words(&["hi", "ada"]), false, None).unwrap()
+        else {
+            panic!("expected Record");
+        };
+        let sel = selected.unwrap();
+        let code = program(
+            &Target::Inline {
+                anchor: &anchor,
+                source: with_sub,
+            },
+            &record,
+            Some(&sel.command),
+            sel.output.as_ref(),
+            false,
+        )
+        .unwrap();
+        assert!(code.contains("hi $usage"), "{code}");
+    }
 }

@@ -230,9 +230,22 @@ pub fn runtime(script: &Path) -> Result<String, Diagnostic> {
     definitions(script, None)
 }
 
+/// [`runtime`] for an inline script anchored at `anchor` without reading it from disk.
+pub(crate) fn runtime_inline(anchor: &Path, source: &str) -> Result<String, Diagnostic> {
+    definitions_of(anchor, source, None)
+}
+
 pub fn definitions(script: &Path, facts: Option<&SpecContext>) -> Result<String, Diagnostic> {
     let source = read(script)?;
-    let prepared = prepare(script, &source, &Texts::new(), facts)?;
+    definitions_of(script, &source, facts)
+}
+
+fn definitions_of(
+    script: &Path,
+    source: &str,
+    facts: Option<&SpecContext>,
+) -> Result<String, Diagnostic> {
+    let prepared = prepare(script, source, &Texts::new(), facts)?;
     if facts.is_some()
         && let Some(finding) = prepared.calls.findings.first()
     {
