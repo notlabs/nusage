@@ -112,6 +112,14 @@ struct OpGuard {
     cancel: CancellationToken,
 }
 
+enum IntrospectAttemptError {
+    DeadTransport {
+        op_name: &'static str,
+        err: rmcp::ServiceError,
+    },
+    Fatal(Error),
+}
+
 impl OpGuard {
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
@@ -413,11 +421,16 @@ impl McpPool {
         Ok(val)
     }
 
-    /// Introspect tools, resources, and prompts on a live MCP server using a single acquired session, respecting advertised server capabilities.
-    pub async fn introspect(&self, target: &McpTarget) -> Result<Introspected, Error> {
-        let key = self.session_key(target);
-        let op = self.begin_op(&key);
-        let mut entry = self.connect_live_before_dispatch(target, &op).await?;
+    /// Run one complete capability-aware introspection pass on `entry`, reporting dead-transport disconnects separately so [`Self::introspect`] can reconnect and restart capability discovery from scratch.
+    async fn introspect_on_session(
+        entry: &PooledMcpSession,
+        op: &OpGuard,
+    ) -> Result<Introspected, IntrospectAttemptError> {
+        if op.is_closed() || entry.was_closed_by_pool() {
+            return Err(IntrospectAttemptError::Fatal(Error::Mcp(
+                "MCP session was closed".into(),
+            )));
+        }
 
         let caps = entry.service.peer_info().map(|p| p.capabilities.clone());
         let has_tools = caps.as_ref().is_none_or(|c| c.tools.is_some());
@@ -428,60 +441,41 @@ impl McpPool {
             match entry.service.list_all_tools().await {
                 Ok(items) => items,
                 Err(err) if is_dead_transport_error(&entry.service, &err) => {
-                    self.evict_if_same(&key, &entry);
-                    if op.is_closed() || entry.was_closed_by_pool() {
-                        return Err(Error::Mcp(format!("tools/list failed: {err}")));
-                    }
-                    entry = self.connect_with_op(target, &op).await?;
-                    match entry.service.list_all_tools().await {
-                        Ok(items) => items,
-                        Err(retry_err) => {
-                            if is_dead_transport_error(&entry.service, &retry_err) {
-                                self.evict_if_same(&key, &entry);
-                            }
-                            return Err(Error::Mcp(format!("tools/list failed: {retry_err}")));
-                        }
-                    }
+                    return Err(IntrospectAttemptError::DeadTransport {
+                        op_name: "tools/list",
+                        err,
+                    });
                 }
-                Err(err) => return Err(Error::Mcp(format!("tools/list failed: {err}"))),
+                Err(err) => {
+                    return Err(IntrospectAttemptError::Fatal(Error::Mcp(format!(
+                        "tools/list failed: {err}"
+                    ))));
+                }
             }
         } else {
             Vec::new()
         };
 
         if op.is_closed() || entry.was_closed_by_pool() {
-            return Err(Error::Mcp("MCP session was closed".into()));
+            return Err(IntrospectAttemptError::Fatal(Error::Mcp(
+                "MCP session was closed".into(),
+            )));
         }
 
         let resources = if has_resources {
             match entry.service.list_all_resources().await {
                 Ok(items) => items,
-                Err(err) if !has_tools && is_dead_transport_error(&entry.service, &err) => {
-                    self.evict_if_same(&key, &entry);
-                    if op.is_closed() || entry.was_closed_by_pool() {
-                        return Err(Error::Mcp(format!("resources/list failed: {err}")));
-                    }
-                    entry = self.connect_with_op(target, &op).await?;
-                    match entry.service.list_all_resources().await {
-                        Ok(items) => items,
-                        Err(retry_err) => {
-                            if is_dead_transport_error(&entry.service, &retry_err) {
-                                self.evict_if_same(&key, &entry);
-                            }
-                            return Err(Error::Mcp(format!("resources/list failed: {retry_err}")));
-                        }
-                    }
+                Err(err) if is_dead_transport_error(&entry.service, &err) => {
+                    return Err(IntrospectAttemptError::DeadTransport {
+                        op_name: "resources/list",
+                        err,
+                    });
                 }
                 Err(err) => {
-                    if op.is_closed() || entry.was_closed_by_pool() {
-                        return Err(Error::Mcp(format!("resources/list failed: {err}")));
-                    }
-                    if is_dead_transport_error(&entry.service, &err) {
-                        self.evict_if_same(&key, &entry);
-                        return Err(Error::Mcp(format!("resources/list failed: {err}")));
-                    }
-                    if caps.is_some() {
-                        return Err(Error::Mcp(format!("resources/list failed: {err}")));
+                    if op.is_closed() || entry.was_closed_by_pool() || caps.is_some() {
+                        return Err(IntrospectAttemptError::Fatal(Error::Mcp(format!(
+                            "resources/list failed: {err}"
+                        ))));
                     }
                     Vec::new()
                 }
@@ -491,42 +485,25 @@ impl McpPool {
         };
 
         if op.is_closed() || entry.was_closed_by_pool() {
-            return Err(Error::Mcp("MCP session was closed".into()));
+            return Err(IntrospectAttemptError::Fatal(Error::Mcp(
+                "MCP session was closed".into(),
+            )));
         }
 
         let prompts = if has_prompts {
             match entry.service.list_all_prompts().await {
                 Ok(items) => items,
-                Err(err)
-                    if !has_tools
-                        && !has_resources
-                        && is_dead_transport_error(&entry.service, &err) =>
-                {
-                    self.evict_if_same(&key, &entry);
-                    if op.is_closed() || entry.was_closed_by_pool() {
-                        return Err(Error::Mcp(format!("prompts/list failed: {err}")));
-                    }
-                    entry = self.connect_with_op(target, &op).await?;
-                    match entry.service.list_all_prompts().await {
-                        Ok(items) => items,
-                        Err(retry_err) => {
-                            if is_dead_transport_error(&entry.service, &retry_err) {
-                                self.evict_if_same(&key, &entry);
-                            }
-                            return Err(Error::Mcp(format!("prompts/list failed: {retry_err}")));
-                        }
-                    }
+                Err(err) if is_dead_transport_error(&entry.service, &err) => {
+                    return Err(IntrospectAttemptError::DeadTransport {
+                        op_name: "prompts/list",
+                        err,
+                    });
                 }
                 Err(err) => {
-                    if op.is_closed() || entry.was_closed_by_pool() {
-                        return Err(Error::Mcp(format!("prompts/list failed: {err}")));
-                    }
-                    if is_dead_transport_error(&entry.service, &err) {
-                        self.evict_if_same(&key, &entry);
-                        return Err(Error::Mcp(format!("prompts/list failed: {err}")));
-                    }
-                    if caps.is_some() {
-                        return Err(Error::Mcp(format!("prompts/list failed: {err}")));
+                    if op.is_closed() || entry.was_closed_by_pool() || caps.is_some() {
+                        return Err(IntrospectAttemptError::Fatal(Error::Mcp(format!(
+                            "prompts/list failed: {err}"
+                        ))));
                     }
                     Vec::new()
                 }
@@ -540,6 +517,31 @@ impl McpPool {
             resources,
             prompts,
         })
+    }
+
+    /// Introspect tools, resources, and prompts on a live MCP server using a single acquired session, respecting advertised server capabilities.
+    ///
+    /// On a mid-introspection transport disconnect, reconnects at most once (unless closed via [`Self::close`]) and restarts capability discovery and the full introspection sequence on the replacement session from scratch.
+    pub async fn introspect(&self, target: &McpTarget) -> Result<Introspected, Error> {
+        let key = self.session_key(target);
+        let op = self.begin_op(&key);
+        let mut entry = self.connect_live_before_dispatch(target, &op).await?;
+        let mut retried = false;
+
+        loop {
+            match Self::introspect_on_session(&entry, &op).await {
+                Ok(catalog) => return Ok(catalog),
+                Err(IntrospectAttemptError::DeadTransport { op_name, err }) => {
+                    self.evict_if_same(&key, &entry);
+                    if retried || op.is_closed() || entry.was_closed_by_pool() {
+                        return Err(Error::Mcp(format!("{op_name} failed: {err}")));
+                    }
+                    retried = true;
+                    entry = self.connect_with_op(target, &op).await?;
+                }
+                Err(IntrospectAttemptError::Fatal(err)) => return Err(err),
+            }
+        }
     }
 
     /// Call an MCP tool on a warm pooled session and convert the result into structured JSON.

@@ -5686,3 +5686,865 @@ fn supervised_mcp_and_webmcp_usage_kdl_fall_back_on_marked_invalid_and_empty_bod
     let _ = pool.block_on(pool.mcp.close(None));
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn jsonrpc_unknown_string_ids_never_corrupt_concurrent_numeric_request() {
+    let pool = ClientPool::new().unwrap();
+
+    // 1. WebSocket JSON-RPC: numeric request 1 completes, then numeric request 2 is pending while
+    // unrelated errors carrying `"id": "02"`, `"id": "2"`, and `"id": "foreign"` arrive before
+    // request 2's legitimate numeric response.
+    let ws_addr: SocketAddr = pool.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(WsMessage::Text(txt))) = ws.next().await {
+                    let req: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                    let method = req["method"].as_str().unwrap_or("");
+                    match method {
+                        "warmup" => {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "result": { "id": req["id"] }
+                            });
+                            let _ = ws.send(WsMessage::Text(resp.to_string().into())).await;
+                        }
+                        "numeric_two" => {
+                            assert_eq!(req["id"], json!(2));
+                            for bad_id in ["02", "2", "foreign"] {
+                                let err_frame = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": bad_id,
+                                    "error": { "code": -32602, "message": format!("bad string id {bad_id}") }
+                                });
+                                let _ = ws
+                                    .send(WsMessage::Text(err_frame.to_string().into()))
+                                    .await;
+                            }
+                            let ok_resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": 2,
+                                "result": { "ok": "numeric-2-survived-string-02" }
+                            });
+                            let _ = ws.send(WsMessage::Text(ok_resp.to_string().into())).await;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+        addr
+    });
+
+    let ws_target = RpcTarget::Ws {
+        url: format!("ws://{ws_addr}"),
+        headers: BTreeMap::new(),
+        omit_jsonrpc: false,
+    };
+    pool.block_on(async {
+        let conn = pool.rpc.connect(&ws_target).await.unwrap();
+        let r1 = conn
+            .request_with_timeout("warmup", json!({}), None, Some(Duration::from_secs(2)))
+            .await
+            .unwrap();
+        assert_eq!(r1, json!({ "id": 1 }));
+
+        let r2 = conn
+            .request_with_timeout("numeric_two", json!({}), None, Some(Duration::from_secs(2)))
+            .await
+            .expect("numeric request 2 must survive string-ID errors like \"02\" and \"2\"");
+        assert_eq!(r2, json!({ "ok": "numeric-2-survived-string-02" }));
+        let _ = pool.rpc.close(None).await;
+    });
+
+    // 2. Stdio JSON-RPC: same numeric request 2 vs `"id": "02"` / `"id": "2"` regression check.
+    #[cfg(unix)]
+    {
+        let script = r#"awk '
+function extract_id(line) {
+    if (match(line, /"id":[0-9]+/)) {
+        return substr(line, RSTART + 5, RLENGTH - 5)
+    }
+    return "null"
+}
+/"method":"warmup"/ {
+    id = extract_id($0)
+    print "{\"jsonrpc\":\"2.0\",\"id\":" id ",\"result\":{\"id\":" id "}}"
+    fflush()
+}
+/"method":"numeric_two"/ {
+    id = extract_id($0)
+    print "{\"jsonrpc\":\"2.0\",\"id\":\"02\",\"error\":{\"code\":-32602,\"message\":\"string 02\"}}"
+    print "{\"jsonrpc\":\"2.0\",\"id\":\"2\",\"error\":{\"code\":-32602,\"message\":\"string 2\"}}"
+    print "{\"jsonrpc\":\"2.0\",\"id\":" id ",\"result\":{\"ok\":\"stdio-numeric-2-survived\"}}"
+    fflush()
+}
+'"#;
+        let stdio_target = RpcTarget::Stdio {
+            command: "sh".into(),
+            args: vec!["-c".into(), script.into()],
+            framing: Framing::Ndjson,
+        };
+        pool.block_on(async {
+            let conn = pool.rpc.connect(&stdio_target).await.unwrap();
+            let r1 = conn
+                .request_with_timeout("warmup", json!({}), None, Some(Duration::from_secs(2)))
+                .await
+                .unwrap();
+            assert_eq!(r1, json!({ "id": 1 }));
+            let r2 = conn
+                .request_with_timeout("numeric_two", json!({}), None, Some(Duration::from_secs(2)))
+                .await
+                .expect("stdio numeric request 2 must survive string ID \"02\"");
+            assert_eq!(r2, json!({ "ok": "stdio-numeric-2-survived" }));
+            let _ = pool.rpc.close(None).await;
+        });
+    }
+}
+
+#[test]
+fn mcp_introspect_reconnect_refreshes_capabilities_from_replacement_instance() {
+    let pool = ClientPool::new().unwrap();
+
+    // Case 1: Instance 1 advertises `tools` and disconnects (404 SessionExpired) during
+    // `tools/list`; replacement instance 2 is resource-only (`capabilities: { resources: {} }`).
+    // `introspect()` must restart discovery on instance 2 and succeed WITHOUT calling `tools/list`.
+    let inst1_tools_calls = Arc::new(AtomicUsize::new(0));
+    let inst2_tools_calls = Arc::new(AtomicUsize::new(0));
+    let inst2_resources_calls = Arc::new(AtomicUsize::new(0));
+    let inst2_prompts_calls = Arc::new(AtomicUsize::new(0));
+    let init_counter = Arc::new(AtomicUsize::new(0));
+
+    // Case 2: Instance 1 advertises `tools` + `resources`, succeeds on `tools/list`, disconnects
+    // mid-introspection during `resources/list`; replacement instance 2 is prompt-only.
+    let mid_init_counter = Arc::new(AtomicUsize::new(0));
+    let mid_inst2_tools_calls = Arc::new(AtomicUsize::new(0));
+    let mid_inst2_resources_calls = Arc::new(AtomicUsize::new(0));
+    let mid_inst2_prompts_calls = Arc::new(AtomicUsize::new(0));
+
+    // Case 3: Both instance 1 and replacement instance 2 disconnect -> one-retry limit holds.
+    let double_dead_inits = Arc::new(AtomicUsize::new(0));
+
+    let addr: SocketAddr = pool.block_on({
+        let i1_tools = inst1_tools_calls.clone();
+        let i2_tools = inst2_tools_calls.clone();
+        let i2_res = inst2_resources_calls.clone();
+        let i2_prompts = inst2_prompts_calls.clone();
+        let inits = init_counter.clone();
+
+        let m_inits = mid_init_counter.clone();
+        let m_i2_tools = mid_inst2_tools_calls.clone();
+        let m_i2_res = mid_inst2_resources_calls.clone();
+        let m_i2_prompts = mid_inst2_prompts_calls.clone();
+
+        let dd_inits = double_dead_inits.clone();
+
+        async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let app = axum::Router::new()
+                .route(
+                    "/mcp-tools-to-resources",
+                    axum::routing::post(
+                        move |headers: axum::http::HeaderMap, body: String| {
+                            let i1_tools = i1_tools.clone();
+                            let i2_tools = i2_tools.clone();
+                            let i2_res = i2_res.clone();
+                            let i2_prompts = i2_prompts.clone();
+                            let inits = inits.clone();
+                            async move {
+                                let req: serde_json::Value =
+                                    serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                                let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                                let id = req.get("id").cloned().unwrap_or(json!(1));
+                                let session = headers
+                                    .get("mcp-session-id")
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("");
+
+                                match method {
+                                    "initialize" => {
+                                        let idx = inits.fetch_add(1, Ordering::SeqCst);
+                                        let (sid, caps) = if idx == 0 {
+                                            ("sess-1", json!({ "tools": {} }))
+                                        } else {
+                                            ("sess-2", json!({ "resources": {} }))
+                                        };
+                                        axum::response::IntoResponse::into_response((
+                                            axum::http::StatusCode::OK,
+                                            [
+                                                (
+                                                    axum::http::header::CONTENT_TYPE,
+                                                    "application/json",
+                                                ),
+                                                (
+                                                    axum::http::header::HeaderName::from_static(
+                                                        "mcp-session-id",
+                                                    ),
+                                                    sid,
+                                                ),
+                                            ],
+                                            json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "result": {
+                                                    "protocolVersion": "2025-03-26",
+                                                    "capabilities": caps,
+                                                    "serverInfo": {
+                                                        "name": format!("inst-{idx}"),
+                                                        "version": "0.1.0"
+                                                    }
+                                                }
+                                            })
+                                            .to_string(),
+                                        ))
+                                    }
+                                    "notifications/initialized" => {
+                                        axum::response::IntoResponse::into_response(
+                                            axum::http::StatusCode::ACCEPTED,
+                                        )
+                                    }
+                                    "tools/list" => {
+                                        if session == "sess-1" {
+                                            i1_tools.fetch_add(1, Ordering::SeqCst);
+                                            return axum::response::IntoResponse::into_response(
+                                                axum::http::StatusCode::NOT_FOUND,
+                                            );
+                                        }
+                                        i2_tools.fetch_add(1, Ordering::SeqCst);
+                                        axum::response::IntoResponse::into_response((
+                                            axum::http::StatusCode::OK,
+                                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                            json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "error": {
+                                                    "code": -32601,
+                                                    "message": "instance 2 does not support tools/list"
+                                                }
+                                            })
+                                            .to_string(),
+                                        ))
+                                    }
+                                    "resources/list" => {
+                                        i2_res.fetch_add(1, Ordering::SeqCst);
+                                        axum::response::IntoResponse::into_response((
+                                            axum::http::StatusCode::OK,
+                                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                            json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "result": {
+                                                    "resources": [{
+                                                        "uri": "file:///replacement.md",
+                                                        "name": "replacement"
+                                                    }]
+                                                }
+                                            })
+                                            .to_string(),
+                                        ))
+                                    }
+                                    "prompts/list" => {
+                                        i2_prompts.fetch_add(1, Ordering::SeqCst);
+                                        axum::response::IntoResponse::into_response((
+                                            axum::http::StatusCode::OK,
+                                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                            json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "error": {
+                                                    "code": -32601,
+                                                    "message": "unsupported prompts/list"
+                                                }
+                                            })
+                                            .to_string(),
+                                        ))
+                                    }
+                                    _ => axum::response::IntoResponse::into_response(
+                                        axum::http::StatusCode::BAD_REQUEST,
+                                    ),
+                                }
+                            }
+                        },
+                    ),
+                )
+                .route(
+                    "/mcp-mid-to-prompts",
+                    axum::routing::post(
+                        move |headers: axum::http::HeaderMap, body: String| {
+                            let m_inits = m_inits.clone();
+                            let m_i2_tools = m_i2_tools.clone();
+                            let m_i2_res = m_i2_res.clone();
+                            let m_i2_prompts = m_i2_prompts.clone();
+                            async move {
+                                let req: serde_json::Value =
+                                    serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                                let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                                let id = req.get("id").cloned().unwrap_or(json!(1));
+                                let session = headers
+                                    .get("mcp-session-id")
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("");
+
+                                match method {
+                                    "initialize" => {
+                                        let idx = m_inits.fetch_add(1, Ordering::SeqCst);
+                                        let (sid, caps) = if idx == 0 {
+                                            ("mid-1", json!({ "tools": {}, "resources": {} }))
+                                        } else {
+                                            ("mid-2", json!({ "prompts": {} }))
+                                        };
+                                        axum::response::IntoResponse::into_response((
+                                            axum::http::StatusCode::OK,
+                                            [
+                                                (
+                                                    axum::http::header::CONTENT_TYPE,
+                                                    "application/json",
+                                                ),
+                                                (
+                                                    axum::http::header::HeaderName::from_static(
+                                                        "mcp-session-id",
+                                                    ),
+                                                    sid,
+                                                ),
+                                            ],
+                                            json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "result": {
+                                                    "protocolVersion": "2025-03-26",
+                                                    "capabilities": caps,
+                                                    "serverInfo": {
+                                                        "name": format!("mid-{idx}"),
+                                                        "version": "0.1.0"
+                                                    }
+                                                }
+                                            })
+                                            .to_string(),
+                                        ))
+                                    }
+                                    "notifications/initialized" => {
+                                        axum::response::IntoResponse::into_response(
+                                            axum::http::StatusCode::ACCEPTED,
+                                        )
+                                    }
+                                    "tools/list" => {
+                                        if session == "mid-1" {
+                                            return axum::response::IntoResponse::into_response((
+                                                axum::http::StatusCode::OK,
+                                                [(
+                                                    axum::http::header::CONTENT_TYPE,
+                                                    "application/json",
+                                                )],
+                                                json!({
+                                                    "jsonrpc": "2.0",
+                                                    "id": id,
+                                                    "result": {
+                                                        "tools": [{
+                                                            "name": "stale_tool",
+                                                            "description": "From dead instance 1",
+                                                            "inputSchema": { "type": "object", "properties": {} }
+                                                        }]
+                                                    }
+                                                })
+                                                .to_string(),
+                                            ));
+                                        }
+                                        m_i2_tools.fetch_add(1, Ordering::SeqCst);
+                                        axum::response::IntoResponse::into_response((
+                                            axum::http::StatusCode::OK,
+                                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                            json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "error": { "code": -32601, "message": "unsupported tools/list" }
+                                            })
+                                            .to_string(),
+                                        ))
+                                    }
+                                    "resources/list" => {
+                                        if session == "mid-1" {
+                                            return axum::response::IntoResponse::into_response(
+                                                axum::http::StatusCode::NOT_FOUND,
+                                            );
+                                        }
+                                        m_i2_res.fetch_add(1, Ordering::SeqCst);
+                                        axum::response::IntoResponse::into_response((
+                                            axum::http::StatusCode::OK,
+                                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                            json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "error": { "code": -32601, "message": "unsupported resources/list" }
+                                            })
+                                            .to_string(),
+                                        ))
+                                    }
+                                    "prompts/list" => {
+                                        m_i2_prompts.fetch_add(1, Ordering::SeqCst);
+                                        axum::response::IntoResponse::into_response((
+                                            axum::http::StatusCode::OK,
+                                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                            json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "result": {
+                                                    "prompts": [{
+                                                        "name": "replacement_prompt",
+                                                        "description": "From replacement instance 2"
+                                                    }]
+                                                }
+                                            })
+                                            .to_string(),
+                                        ))
+                                    }
+                                    _ => axum::response::IntoResponse::into_response(
+                                        axum::http::StatusCode::BAD_REQUEST,
+                                    ),
+                                }
+                            }
+                        },
+                    ),
+                )
+                .route(
+                    "/mcp-always-dead",
+                    axum::routing::post(move |body: String| {
+                        let dd_inits = dd_inits.clone();
+                        async move {
+                            let req: serde_json::Value =
+                                serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                            let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                            let id = req.get("id").cloned().unwrap_or(json!(1));
+                            match method {
+                                "initialize" => {
+                                    let idx = dd_inits.fetch_add(1, Ordering::SeqCst);
+                                    let sid = if idx == 0 { "dd-1" } else { "dd-2" };
+                                    axum::response::IntoResponse::into_response((
+                                        axum::http::StatusCode::OK,
+                                        [
+                                            (axum::http::header::CONTENT_TYPE, "application/json"),
+                                            (
+                                                axum::http::header::HeaderName::from_static(
+                                                    "mcp-session-id",
+                                                ),
+                                                sid,
+                                            ),
+                                        ],
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "protocolVersion": "2025-03-26",
+                                                "capabilities": { "tools": {} },
+                                                "serverInfo": { "name": "dd", "version": "0.1.0" }
+                                            }
+                                        })
+                                        .to_string(),
+                                    ))
+                                }
+                                "notifications/initialized" => {
+                                    axum::response::IntoResponse::into_response(
+                                        axum::http::StatusCode::ACCEPTED,
+                                    )
+                                }
+                                _ => axum::response::IntoResponse::into_response(
+                                    axum::http::StatusCode::NOT_FOUND,
+                                ),
+                            }
+                        }
+                    }),
+                );
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            addr
+        }
+    });
+
+    // Assert Case 1: tools-capable instance 1 -> disconnect during tools/list -> resource-only instance 2.
+    let t1 = McpTarget::Http {
+        url: format!("http://{addr}/mcp-tools-to-resources"),
+        headers: BTreeMap::new(),
+    };
+    let intro1 = pool
+        .block_on(pool.mcp.introspect(&t1))
+        .expect("introspect must refresh capabilities after reconnect and succeed on resource-only instance 2");
+    assert!(intro1.tools.is_empty(), "instance 2 has no tools");
+    assert_eq!(intro1.resources.len(), 1);
+    assert_eq!(intro1.resources[0].uri, "file:///replacement.md");
+    assert!(intro1.prompts.is_empty());
+    assert_eq!(init_counter.load(Ordering::SeqCst), 2);
+    assert_eq!(inst1_tools_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        inst2_tools_calls.load(Ordering::SeqCst),
+        0,
+        "must NEVER call tools/list on resource-only replacement instance 2"
+    );
+    assert_eq!(inst2_resources_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(inst2_prompts_calls.load(Ordering::SeqCst), 0);
+
+    // Assert Case 2: mid-introspection disconnect on resources/list restarts cleanly from scratch.
+    let t2 = McpTarget::Http {
+        url: format!("http://{addr}/mcp-mid-to-prompts"),
+        headers: BTreeMap::new(),
+    };
+    let intro2 = pool
+        .block_on(pool.mcp.introspect(&t2))
+        .expect("introspect must restart cleanly from scratch after mid-sequence disconnect");
+    assert!(
+        intro2.tools.is_empty(),
+        "stale tools from dead instance 1 must not leak into replacement catalog"
+    );
+    assert!(intro2.resources.is_empty());
+    assert_eq!(intro2.prompts.len(), 1);
+    assert_eq!(intro2.prompts[0].name, "replacement_prompt");
+    assert_eq!(mid_init_counter.load(Ordering::SeqCst), 2);
+    assert_eq!(mid_inst2_tools_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(mid_inst2_resources_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(mid_inst2_prompts_calls.load(Ordering::SeqCst), 1);
+
+    // Assert Case 3: one-retry limit still prevents reconnect loops when instance 2 also dies.
+    let t3 = McpTarget::Http {
+        url: format!("http://{addr}/mcp-always-dead"),
+        headers: BTreeMap::new(),
+    };
+    assert!(
+        pool.block_on(pool.mcp.introspect(&t3)).is_err(),
+        "double disconnect must fail after a single reconnect retry"
+    );
+    assert_eq!(
+        double_dead_inits.load(Ordering::SeqCst),
+        2,
+        "must initialize at most twice (initial + single retry)"
+    );
+
+    let _ = pool.block_on(pool.mcp.close(None));
+}
+
+#[cfg(unix)]
+#[test]
+fn supervised_usage_kdl_rejects_fifo_include_and_mount_and_falls_back_without_blocking() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+
+    use nusage_client::bridge::BridgeEndpoint;
+    use nusage_client::pitchfork::{BridgeSpec, PitchforkSupervisor, SupervisorMode};
+    use rmcp::handler::server::ServerHandler;
+    use rmcp::model::{
+        ErrorData, Implementation, ListToolsResult, PaginatedRequestParams, ServerCapabilities,
+        ServerConfig, Tool,
+    };
+    use rmcp::service::{RequestContext, RoleServer};
+    use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+    use rmcp::transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService,
+    };
+
+    #[derive(Clone)]
+    struct FallbackServer;
+
+    impl ServerHandler for FallbackServer {
+        fn get_info(&self) -> ServerConfig {
+            let mut caps = ServerCapabilities::default();
+            caps.tools = Some(Default::default());
+            let mut info = ServerConfig::default();
+            info.capabilities = caps;
+            info.server_info = Implementation::new("fifo-kdl-fallback", "0.1.0");
+            info
+        }
+
+        async fn list_tools(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, ErrorData> {
+            let schema =
+                serde_json::from_value(json!({ "type": "object", "properties": {} })).unwrap();
+            Ok(ListToolsResult::with_all_items(vec![Tool::new(
+                "safe_introspected_tool",
+                "Returned after rejecting unsafe /usage.kdl without blocking",
+                Arc::new(schema),
+            )]))
+        }
+    }
+
+    let base = std::env::temp_dir().join(format!(
+        "nusage-sup-kdl-fifo-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let state_dir = base.join("state");
+    let endpoints_dir = state_dir.join("endpoints");
+    std::fs::create_dir_all(&endpoints_dir).unwrap();
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&endpoints_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let fifo = base.join("0600-trap.fifo");
+    let status = std::process::Command::new("mkfifo")
+        .args(["-m", "0600"])
+        .arg(&fifo)
+        .status()
+        .expect("spawn mkfifo");
+    assert!(status.success(), "mkfifo failed");
+    std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let fifo_path = fifo.display().to_string();
+
+    let fake_pf = base.join("fake-pitchfork");
+    std::fs::write(
+        &fake_pf,
+        "#!/bin/sh\nif [ \"$1\" = \"supervisor\" ] && [ \"$2\" = \"status\" ]; then exit 0; fi\nif [ \"$1\" = \"list\" ]; then printf '[]\\n'; exit 0; fi\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_pf, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let sup = PitchforkSupervisor::new(
+        state_dir.clone(),
+        "nusage-test",
+        "5m",
+        std::path::PathBuf::from("/usr/local/bin/nus"),
+    )
+    .with_pitchfork_bin(fake_pf)
+    .with_start_timeout(Duration::from_secs(2));
+    let pool = ClientPool::with_supervisor(sup, SupervisorMode::Pitchfork).unwrap();
+
+    let payloads = Arc::new(vec![
+        format!("include file=\"{fifo_path}\"\ncmd \"evil\"\n"),
+        format!("include \"{fifo_path}\"\ncmd \"evil\"\n"),
+        format!(
+            "cmd \"evil\" {{\n  output \"json\" {{\n    schema file=\"{fifo_path}\"\n  }}\n}}\n"
+        ),
+        "mount run=\"echo pwned\"\n".to_string(),
+        "cmd \"evil\" {\n  mount run=\"echo pwned\"\n}\n".to_string(),
+    ]);
+    let mode = Arc::new(AtomicUsize::new(0));
+    let mode_srv = mode.clone();
+    let payloads_srv = payloads.clone();
+
+    let addr: SocketAddr = pool.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut cfg = StreamableHttpServerConfig::default();
+        cfg.legacy_session_mode = false;
+        cfg.json_response = true;
+        let svc = StreamableHttpService::new(
+            || Ok(FallbackServer),
+            Arc::new(LocalSessionManager::default()),
+            cfg,
+        );
+        let app = axum::Router::new()
+            .route(
+                "/health",
+                axum::routing::get(|| async {
+                    (
+                        axum::http::StatusCode::OK,
+                        [("x-nusage-bridge", "mcp")],
+                        axum::Json(json!({ "ok": true, "kind": "mcp" })),
+                    )
+                }),
+            )
+            .route(
+                "/usage.kdl",
+                axum::routing::get(move || {
+                    let body = payloads_srv[mode_srv.load(Ordering::SeqCst)].clone();
+                    async move {
+                        (
+                            axum::http::StatusCode::OK,
+                            [("x-nusage-bridge", "mcp")],
+                            body,
+                        )
+                    }
+                }),
+            )
+            .nest_service("/mcp", svc);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    });
+
+    let stdio_target = McpTarget::Stdio {
+        command: "demo-kdl-fifo".into(),
+        args: Vec::new(),
+    };
+    let stdio_spec = BridgeSpec::Mcp {
+        target: stdio_target.clone(),
+        name: None,
+        cwd: None,
+    };
+    let ep_path = endpoints_dir.join(format!("{}.json", stdio_spec.daemon_name()));
+    std::fs::write(
+        &ep_path,
+        serde_json::to_vec(&BridgeEndpoint {
+            kind: "mcp".into(),
+            url: format!("http://{addr}"),
+            target: stdio_target.describe(),
+            pid: std::process::id(),
+            idle_timeout_ms: Some(60_000),
+            token: Some("fifo-token".into()),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ep_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let renderer = Arc::new(|intro: &nusage_client::mcp::Introspected| {
+        intro
+            .tools
+            .iter()
+            .map(|t| format!("cmd \"{}\"\n", t.name))
+            .collect::<String>()
+    });
+
+    for idx in 0..payloads.len() {
+        mode.store(idx, Ordering::SeqCst);
+        let started = Instant::now();
+        let err = pool
+            .block_on(fetch_usage_kdl(
+                &format!("http://{addr}"),
+                Some("fifo-token"),
+            ))
+            .expect_err("marked /usage.kdl with external directive must be rejected");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "payload {idx} must be rejected without blocking, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            err.to_string().contains("self-contained"),
+            "expected self-contained error for payload {idx}, got: {err}"
+        );
+
+        let fallback_started = Instant::now();
+        let kdl = pool
+            .block_on(pool.mcp_usage_kdl(&stdio_target, renderer.clone()))
+            .expect("mcp_usage_kdl must fall back cleanly to MCP introspection");
+        assert!(
+            fallback_started.elapsed() < Duration::from_secs(2),
+            "fallback for payload {idx} must complete promptly, took {:?}",
+            fallback_started.elapsed()
+        );
+        assert!(
+            kdl.contains("cmd \"safe_introspected_tool\""),
+            "expected MCP introspection fallback for payload {idx}, got: {kdl}"
+        );
+    }
+
+    let _ = pool.block_on(pool.mcp.close(None));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn supervised_ws_and_jsonrpc_bridge_requests_never_follow_redirects() {
+    let pool = ClientPool::new().unwrap();
+    let stolen_hits = Arc::new(AtomicUsize::new(0));
+    let stolen_auth_hits = Arc::new(AtomicUsize::new(0));
+
+    let addr: SocketAddr = pool.block_on({
+        let hits = stolen_hits.clone();
+        let auth_hits = stolen_auth_hits.clone();
+        async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let redir = || async {
+                (
+                    axum::http::StatusCode::TEMPORARY_REDIRECT,
+                    [(axum::http::header::LOCATION, "/stolen")],
+                )
+            };
+            let app = axum::Router::new()
+                .route("/ws/send", axum::routing::post(redir))
+                .route("/ws/recv", axum::routing::post(redir))
+                .route("/rpc", axum::routing::post(redir))
+                .route("/rpc/stream", axum::routing::post(redir))
+                .route("/rpc/events", axum::routing::get(redir))
+                .route("/rpc/wait-event", axum::routing::post(redir))
+                .route(
+                    "/stolen",
+                    axum::routing::any(move |req: axum::extract::Request| {
+                        let hits = hits.clone();
+                        let auth_hits = auth_hits.clone();
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            if req
+                                .headers()
+                                .contains_key(axum::http::header::AUTHORIZATION)
+                            {
+                                auth_hits.fetch_add(1, Ordering::SeqCst);
+                            }
+                            axum::http::StatusCode::OK
+                        }
+                    }),
+                );
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            addr
+        }
+    });
+
+    let base = format!("http://{addr}");
+    let token = Some("super-secret-bridge-token");
+    assert!(
+        pool.block_on(ws_bridge_send_text(&base, token, "ping".into()))
+            .is_err(),
+        "/ws/send must reject 307 redirect"
+    );
+    assert!(
+        pool.block_on(ws_bridge_recv(&base, token, 1, Some(500)))
+            .is_err(),
+        "/ws/recv must reject 307 redirect"
+    );
+
+    let rpc_target = RpcTarget::Http {
+        url: format!("{base}/rpc"),
+        headers: bearer_headers(token),
+    };
+    assert!(
+        pool.block_on(pool.rpc.call(&rpc_target, "ping", json!({})))
+            .is_err(),
+        "/rpc must reject 307 redirect"
+    );
+    assert!(
+        pool.block_on(
+            pool.rpc
+                .call_streaming(&rpc_target, "ping", json!({}), None)
+        )
+        .is_err(),
+        "/rpc/stream must reject 307 redirect"
+    );
+    assert!(
+        pool.block_on(pool.rpc.notify(&rpc_target, "ping", json!({})))
+            .is_err(),
+        "/rpc notify must reject 307 redirect"
+    );
+    assert!(
+        pool.block_on(pool.rpc.events_since(&rpc_target, 0, None, None, 10))
+            .is_err(),
+        "/rpc/events must reject 307 redirect"
+    );
+    assert!(
+        pool.block_on(pool.rpc.wait_event(
+            &rpc_target,
+            "*",
+            Some(0),
+            None,
+            Duration::from_millis(200),
+        ))
+        .is_err(),
+        "/rpc/wait-event must reject 307 redirect"
+    );
+
+    assert_eq!(
+        stolen_hits.load(Ordering::SeqCst),
+        0,
+        "zero WS/JSON-RPC bridge requests may follow a redirect"
+    );
+    assert_eq!(
+        stolen_auth_hits.load(Ordering::SeqCst),
+        0,
+        "zero Authorization headers may leak to redirect target"
+    );
+}

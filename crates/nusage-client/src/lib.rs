@@ -35,22 +35,11 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_PITCHFORK_PROBE_TTL: Duration = Duration::from_secs(5);
 
-static SHARED_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 static BRIDGE_NO_REDIRECT_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
-/// Shared process-wide `reqwest::Client` with connection pooling and connect timeout.
+/// Shared process-wide no-redirect `reqwest::Client` with connection pooling and connect timeout for local bridge endpoints and authenticated HTTP JSON-RPC requests.
 ///
 /// Per-request timeouts should be applied on individual `RequestBuilder`s so tight health probes and long-running streaming/wait-event calls do not interfere with each other.
-pub(crate) fn shared_http_client() -> &'static reqwest::Client {
-    SHARED_HTTP_CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .connect_timeout(default_connect_timeout())
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
-}
-
-/// Shared no-redirect `reqwest::Client` for local bridge probes and bridge-only endpoints.
 pub(crate) fn bridge_http_client() -> &'static reqwest::Client {
     BRIDGE_NO_REDIRECT_CLIENT.get_or_init(|| {
         reqwest::Client::builder()

@@ -687,11 +687,12 @@ async fn dispatch_incoming(
         let _ = event_tx.send(event);
         return;
     }
-    // Any response carrying a non-null `id` belongs strictly to that request: deliver if still
-    // pending, otherwise ignore (e.g. a delayed error after timeout). Never fall through to the
-    // id-less fail-all error path.
+    // Any response carrying a non-null `id` belongs strictly to that request: correlate only JSON
+    // number IDs (matching our strictly numeric outgoing `u64` IDs) and ignore unmatched or
+    // non-numeric IDs (such as string IDs like `"02"` or delayed errors after timeout). Never fall
+    // through to the id-less fail-all error path.
     if msg.get("id").is_some_and(|id| !id.is_null()) {
-        if let Some(id) = extract_id(&msg)
+        if let Some(id) = extract_numeric_id(&msg)
             && let Some(tx) = pending.lock().await.remove(&id)
         {
             let _ = tx.send(extract_result(msg));
@@ -756,7 +757,7 @@ impl Default for RpcPool {
 impl RpcPool {
     pub fn new() -> Self {
         Self {
-            http: crate::shared_http_client().clone(),
+            http: crate::bridge_http_client().clone(),
             http_id: Arc::new(AtomicU64::new(1)),
             conns: Arc::new(Mutex::new(HashMap::new())),
             cwd: None,
@@ -1233,10 +1234,10 @@ fn build_request(
     Value::Object(obj)
 }
 
-fn extract_id(msg: &Value) -> Option<u64> {
+/// Extract a JSON-RPC numeric (`u64`) response ID without coercing string IDs (e.g. `"02"` must never collide with numeric `2`).
+fn extract_numeric_id(msg: &Value) -> Option<u64> {
     match msg.get("id") {
         Some(Value::Number(n)) => n.as_u64(),
-        Some(Value::String(s)) => s.parse::<u64>().ok(),
         _ => None,
     }
 }
@@ -1259,4 +1260,69 @@ fn extract_result(msg: Value) -> Result<Value, Error> {
         });
     }
     Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_numeric_id_never_coerces_string_ids() {
+        assert_eq!(extract_numeric_id(&json!({ "id": 2 })), Some(2));
+        assert_eq!(extract_numeric_id(&json!({ "id": "02" })), None);
+        assert_eq!(extract_numeric_id(&json!({ "id": "2" })), None);
+        assert_eq!(extract_numeric_id(&json!({ "id": "req-2" })), None);
+        assert_eq!(extract_numeric_id(&json!({ "id": null })), None);
+        assert_eq!(extract_numeric_id(&json!({})), None);
+    }
+
+    #[tokio::test]
+    async fn dispatch_incoming_ignores_string_id_errors_without_corrupting_numeric_request() {
+        let pending = Mutex::new(HashMap::new());
+        let events = Mutex::new(VecDeque::new());
+        let next_seq = AtomicU64::new(1);
+        let (event_tx, _) = broadcast::channel(16);
+
+        let (tx2, mut rx2) = oneshot::channel();
+        pending.lock().await.insert(2, tx2);
+
+        for foreign_id in [json!("02"), json!("2"), json!("foreign-id")] {
+            dispatch_incoming(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": foreign_id,
+                    "error": { "code": -32602, "message": "unrelated string-id error" }
+                }),
+                &pending,
+                &events,
+                &next_seq,
+                &event_tx,
+            )
+            .await;
+            assert!(
+                rx2.try_recv().is_err(),
+                "string ID error must neither match numeric ID 2 nor fail-all pending requests"
+            );
+            assert!(pending.lock().await.contains_key(&2));
+        }
+
+        dispatch_incoming(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": { "ok": "legitimate-numeric-2" }
+            }),
+            &pending,
+            &events,
+            &next_seq,
+            &event_tx,
+        )
+        .await;
+
+        let result = rx2
+            .await
+            .expect("numeric request 2 channel must resolve")
+            .expect("numeric request 2 must receive legitimate result");
+        assert_eq!(result, json!({ "ok": "legitimate-numeric-2" }));
+    }
 }

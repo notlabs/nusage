@@ -59,7 +59,12 @@ mod imp {
 
     const DIR_MODE_0700: Mode = Mode::RWXU;
     const FILE_MODE_0600: Mode = Mode::RUSR.union(Mode::WUSR);
-    const ALL_PERM_BITS: Mode = Mode::RWXU.union(Mode::RWXG).union(Mode::RWXO);
+    const ALL_MODE_BITS: Mode = Mode::SUID
+        .union(Mode::SGID)
+        .union(Mode::SVTX)
+        .union(Mode::RWXU)
+        .union(Mode::RWXG)
+        .union(Mode::RWXO);
 
     fn io_err(kind: ErrorKind, msg: impl Into<String>) -> Error {
         Error::Io(std::io::Error::new(kind, msg.into()))
@@ -90,7 +95,7 @@ mod imp {
                 ),
             ));
         }
-        let current = Mode::from_raw_mode(stat.st_mode).intersection(ALL_PERM_BITS);
+        let current = Mode::from_raw_mode(stat.st_mode).intersection(ALL_MODE_BITS);
         if current != DIR_MODE_0700 {
             return Err(io_err(
                 ErrorKind::PermissionDenied,
@@ -129,7 +134,7 @@ mod imp {
                 ),
             ));
         }
-        let current = Mode::from_raw_mode(stat.st_mode).intersection(ALL_PERM_BITS);
+        let current = Mode::from_raw_mode(stat.st_mode).intersection(ALL_MODE_BITS);
         if current != DIR_MODE_0700 {
             fchmod(&fd, DIR_MODE_0700).map_err(|e| {
                 io_err(
@@ -143,7 +148,7 @@ mod imp {
                     format!("re-stat private directory `{}`: {e}", path.display()),
                 )
             })?;
-            let verified = Mode::from_raw_mode(after.st_mode).intersection(ALL_PERM_BITS);
+            let verified = Mode::from_raw_mode(after.st_mode).intersection(ALL_MODE_BITS);
             if verified != DIR_MODE_0700 {
                 return Err(io_err(
                     ErrorKind::PermissionDenied,
@@ -184,7 +189,7 @@ mod imp {
                 ),
             ));
         }
-        let current = Mode::from_raw_mode(stat.st_mode).intersection(ALL_PERM_BITS);
+        let current = Mode::from_raw_mode(stat.st_mode).intersection(ALL_MODE_BITS);
         if current != FILE_MODE_0600 {
             return Err(io_err(
                 ErrorKind::PermissionDenied,
@@ -223,7 +228,7 @@ mod imp {
                 ),
             ));
         }
-        let current = Mode::from_raw_mode(stat.st_mode).intersection(ALL_PERM_BITS);
+        let current = Mode::from_raw_mode(stat.st_mode).intersection(ALL_MODE_BITS);
         if current != FILE_MODE_0600 {
             fchmod(&fd, FILE_MODE_0600).map_err(|e| {
                 io_err(
@@ -237,7 +242,7 @@ mod imp {
                     format!("re-stat private file `{}`: {e}", path.display()),
                 )
             })?;
-            let verified = Mode::from_raw_mode(after.st_mode).intersection(ALL_PERM_BITS);
+            let verified = Mode::from_raw_mode(after.st_mode).intersection(ALL_MODE_BITS);
             if verified != FILE_MODE_0600 {
                 return Err(io_err(
                     ErrorKind::PermissionDenied,
@@ -1012,6 +1017,65 @@ mod tests {
         let sym = endpoints.join("mcp-sym.json");
         symlink(&ep, &sym).unwrap();
         assert!(read_verified_private_file_in_subdir(&state, "endpoints", "mcp-sym.json").is_err());
+
+        // Special mode bits (sticky/setgid/setuid) are rejected on both directories and files.
+        let mut checked_file_modes = 0usize;
+        for special_file_mode in [0o1600, 0o2600, 0o4600] {
+            std::fs::set_permissions(&ep, std::fs::Permissions::from_mode(special_file_mode))
+                .unwrap();
+            let actual_bits = std::fs::metadata(&ep).unwrap().permissions().mode() & 0o7777;
+            if actual_bits == special_file_mode {
+                checked_file_modes += 1;
+                assert!(
+                    read_verified_private_file_in_subdir(&state, "endpoints", "mcp-demo.json")
+                        .is_err(),
+                    "file mode {special_file_mode:o} must be rejected"
+                );
+                assert!(
+                    read_and_unlink_private_file(&ep).is_err(),
+                    "credential file mode {special_file_mode:o} must be rejected"
+                );
+                assert!(
+                    ep.exists(),
+                    "rejected {special_file_mode:o} file must not be unlinked"
+                );
+            }
+        }
+        assert!(
+            checked_file_modes > 0,
+            "at least one special file mode bit should be testable"
+        );
+        std::fs::set_permissions(&ep, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut checked_dir_modes = 0usize;
+        for special_dir_mode in [0o1700, 0o2700, 0o4700] {
+            std::fs::set_permissions(
+                &endpoints,
+                std::fs::Permissions::from_mode(special_dir_mode),
+            )
+            .unwrap();
+            let actual_bits = std::fs::metadata(&endpoints).unwrap().permissions().mode() & 0o7777;
+            if actual_bits == special_dir_mode {
+                checked_dir_modes += 1;
+                let res =
+                    read_verified_private_file_in_subdir(&state, "endpoints", "mcp-demo.json");
+                assert!(
+                    res.is_err(),
+                    "directory mode {special_dir_mode:o} must be rejected"
+                );
+                ensure_private_dir(&endpoints).unwrap();
+                let tightened =
+                    std::fs::metadata(&endpoints).unwrap().permissions().mode() & 0o7777;
+                assert_eq!(
+                    tightened, 0o700,
+                    "ensure_private_dir must strip special bits from {special_dir_mode:o} to exact 0700"
+                );
+            }
+        }
+        assert!(
+            checked_dir_modes > 0,
+            "at least one special directory mode bit should be testable"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

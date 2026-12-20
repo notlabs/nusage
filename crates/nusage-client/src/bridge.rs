@@ -2215,7 +2215,7 @@ async fn ws_bridge_send(
     token: Option<&str>,
     req: WsSendRequest,
 ) -> Result<(), Error> {
-    let client = crate::shared_http_client();
+    let client = crate::bridge_http_client();
     let resp = with_request_timeout(
         with_bearer(
             client
@@ -2254,7 +2254,7 @@ pub async fn ws_bridge_recv(
     count: usize,
     timeout_ms: Option<u64>,
 ) -> Result<Vec<WsFrame>, Error> {
-    let client = crate::shared_http_client();
+    let client = crate::bridge_http_client();
     let http_timeout = ws_bridge_recv_http_timeout(count, timeout_ms);
     let resp = with_request_timeout(
         with_bearer(
@@ -2329,12 +2329,69 @@ pub(crate) fn is_loopback_http_origin(url: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
+fn looks_like_inline_json_schema(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    matches!(
+        serde_json::from_str::<serde_json::Value>(trimmed),
+        Ok(serde_json::Value::Object(_) | serde_json::Value::Bool(_))
+    )
+}
+
+fn reject_external_usage_kdl_nodes(doc: &usage::kdl::KdlDocument) -> Result<(), Error> {
+    for node in doc.nodes() {
+        match node.name().value() {
+            "include" => {
+                return Err(Error::Http(
+                    "bridge /usage.kdl must be self-contained (`include` directives are not allowed)"
+                        .into(),
+                ));
+            }
+            "mount" => {
+                return Err(Error::Http(
+                    "bridge /usage.kdl must be self-contained (`mount` directives are not allowed)"
+                        .into(),
+                ));
+            }
+            "schema" => {
+                let has_any_prop = node.entries().iter().any(|entry| entry.name().is_some());
+                let has_non_inline_arg = node.entries().iter().any(|entry| {
+                    entry.name().is_none()
+                        && entry
+                            .value()
+                            .as_string()
+                            .is_none_or(|s| !looks_like_inline_json_schema(s))
+                });
+                if has_any_prop || has_non_inline_arg {
+                    return Err(Error::Http(
+                        "bridge /usage.kdl must be self-contained (external `schema` references are not allowed)"
+                            .into(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+        if let Some(children) = node.children() {
+            reject_external_usage_kdl_nodes(children)?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_usage_kdl(body: &str) -> Result<(), Error> {
     if body.trim().is_empty() {
         return Err(Error::Http(
             "bridge /usage.kdl returned an empty body".into(),
         ));
     }
+    // Parse purely in-memory first using `usage`'s own KDL parser and reject any external or
+    // file-loading directives BEFORE `usage::Spec::parse` can ever touch the filesystem.
+    let doc: usage::kdl::KdlDocument = body
+        .parse()
+        .map_err(|e| Error::Http(format!("bridge /usage.kdl is not valid KDL: {e}")))?;
+    reject_external_usage_kdl_nodes(&doc)?;
     let spec: usage::Spec = body
         .parse()
         .map_err(|e| Error::Http(format!("bridge /usage.kdl is not valid Usage KDL: {e}")))?;
@@ -2502,5 +2559,77 @@ mod tests {
         assert!(validate_usage_kdl("// comment only\n").is_err());
         assert!(validate_usage_kdl("unknown_node \"foo\"\n").is_err());
         assert!(validate_usage_kdl("cmd \"greet_user\"\n").is_ok());
+        assert!(
+            validate_usage_kdl(
+                "cmd \"greet_user\" {\n  output \"json\" {\n    schema \"{\\\"type\\\":\\\"object\\\"}\"\n  }\n}\n"
+            )
+            .is_ok(),
+            "inline JSON schema on output should still be accepted"
+        );
+    }
+
+    #[test]
+    fn validate_usage_kdl_rejects_external_include_mount_and_schema_directives() {
+        for forbidden in [
+            "include file=\"/etc/passwd\"\ncmd \"a\"\n",
+            "include \"/etc/passwd\"\ncmd \"a\"\n",
+            "cmd \"a\" {\n  include file=\"/etc/passwd\"\n}\n",
+            "mount run=\"echo pwned\"\n",
+            "cmd \"a\" {\n  mount run=\"echo pwned\"\n}\n",
+            "cmd \"a\" {\n  output \"json\" {\n    schema file=\"/etc/passwd\"\n  }\n}\n",
+            "cmd \"a\" {\n  output \"json\" {\n    schema path=\"/etc/passwd\"\n  }\n}\n",
+            "cmd \"a\" {\n  output \"json\" {\n    schema \"/etc/passwd\"\n  }\n}\n",
+        ] {
+            let err = validate_usage_kdl(forbidden)
+                .expect_err(&format!("must reject external directive: {forbidden}"));
+            assert!(
+                err.to_string().contains("self-contained"),
+                "expected self-contained rejection for {forbidden:?}, got: {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_usage_kdl_rejects_fifo_include_and_schema_file_immediately_without_blocking() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nusage-kdl-fifo-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("block.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .args(["-m", "0600"])
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let fifo_str = fifo.display().to_string();
+        for payload in [
+            format!("include file=\"{fifo_str}\"\ncmd \"ok\"\n"),
+            format!("include \"{fifo_str}\"\ncmd \"ok\"\n"),
+            format!(
+                "cmd \"ok\" {{\n  output \"json\" {{\n    schema file=\"{fifo_str}\"\n  }}\n}}\n"
+            ),
+        ] {
+            let started = Instant::now();
+            let err = validate_usage_kdl(&payload).unwrap_err();
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "FIFO directive must be rejected without blocking, took {:?}",
+                started.elapsed()
+            );
+            assert!(
+                err.to_string().contains("self-contained"),
+                "expected self-contained rejection, got: {err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

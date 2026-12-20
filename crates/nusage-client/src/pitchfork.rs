@@ -405,6 +405,17 @@ impl PitchforkSupervisor {
             return Ok(ep);
         }
 
+        let qualified = format!("{}/{name}", self.namespace);
+        let timed_out = |stage: &str| {
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "timed out {stage} for Pitchfork bridge `{qualified}` after {:?}",
+                    self.start_timeout
+                ),
+            ))
+        };
+
         // Cold path: start the startup deadline BEFORE acquiring the advisory lock so a stalled
         // lock holder cannot exceed the configured startup timeout budget.
         let deadline = TokioInstant::now() + self.start_timeout;
@@ -414,24 +425,45 @@ impl PitchforkSupervisor {
         let lock_path = self.lock_file(&name);
         let _lock_guard = acquire_lock_before(&lock_path, deadline, self.start_timeout).await?;
 
+        if TokioInstant::now() >= deadline {
+            return Err(timed_out("after acquiring cold-start lock"));
+        }
+
         // Re-check after acquiring lock in case a concurrent caller just finished starting it.
-        if let Some(ep) = self.read_verified_endpoint(&name, Some(expected_kind))
-            && tokio::time::timeout_at(
+        // Distinguish deadline expiry from an actually unhealthy endpoint so an expired budget
+        // never deletes a healthy endpoint file or forces a replacement daemon.
+        if let Some(ep) = self.read_verified_endpoint(&name, Some(expected_kind)) {
+            match tokio::time::timeout_at(
                 deadline,
                 probe_health(&ep.url, ep.token.as_deref(), Some(expected_kind)),
             )
             .await
-            .unwrap_or(false)
-        {
-            return Ok(ep);
+            {
+                Ok(true) => return Ok(ep),
+                Ok(false) => {}
+                Err(_) => return Err(timed_out("while verifying existing bridge health")),
+            }
+        }
+
+        if TokioInstant::now() >= deadline {
+            return Err(timed_out("before replacing stale bridge endpoint"));
         }
 
         let _ = std::fs::remove_file(&ep_file);
 
-        let _ = tokio::time::timeout_at(deadline, self.sweep_stopped()).await;
+        if tokio::time::timeout_at(deadline, self.sweep_stopped())
+            .await
+            .is_err()
+            || TokioInstant::now() >= deadline
+        {
+            return Err(timed_out("while sweeping stopped bridges"));
+        }
 
-        let qualified = format!("{}/{name}", self.namespace);
         let (bridge_argv, headers_guard) = self.prepare_bridge_argv(spec, &name, &ep_file)?;
+
+        if TokioInstant::now() >= deadline {
+            return Err(timed_out("before spawning `pitchfork run`"));
+        }
 
         let mut cmd = AsyncCommand::new(&self.pitchfork_bin);
         cmd.kill_on_drop(true);
@@ -475,18 +507,22 @@ impl PitchforkSupervisor {
 
         // Cross-platform readiness poll directly in Rust (avoids POSIX `test -s` shell command).
         while TokioInstant::now() < deadline {
-            if let Some(ep) = self.read_verified_endpoint(&name, Some(expected_kind))
-                && tokio::time::timeout_at(
+            if let Some(ep) = self.read_verified_endpoint(&name, Some(expected_kind)) {
+                match tokio::time::timeout_at(
                     deadline,
                     probe_health(&ep.url, ep.token.as_deref(), Some(expected_kind)),
                 )
                 .await
-                .unwrap_or(false)
-            {
-                if let Some(guard) = headers_guard {
-                    let _ = guard.disarm();
+                {
+                    Ok(true) => {
+                        if let Some(guard) = headers_guard {
+                            let _ = guard.disarm();
+                        }
+                        return Ok(ep);
+                    }
+                    Ok(false) => {}
+                    Err(_) => break,
                 }
-                return Ok(ep);
             }
             let remaining = deadline.saturating_duration_since(TokioInstant::now());
             if remaining.is_zero() {
@@ -821,21 +857,66 @@ async fn acquire_lock_before(
     deadline: TokioInstant,
     timeout: Duration,
 ) -> Result<std::fs::File, Error> {
+    if TokioInstant::now() >= deadline {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "timed out before opening Pitchfork cold-start lock `{}` after {timeout:?}",
+                path.display()
+            ),
+        )));
+    }
     let open_path = path.to_path_buf();
-    let file = tokio::task::spawn_blocking(move || {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&open_path)
-    })
+    let file = match tokio::time::timeout_at(
+        deadline,
+        tokio::task::spawn_blocking(move || {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&open_path)
+        }),
+    )
     .await
-    .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))??;
+    {
+        Ok(Ok(Ok(file))) => file,
+        Ok(Ok(Err(err))) => return Err(Error::Io(err)),
+        Ok(Err(join_err)) => return Err(Error::Io(std::io::Error::other(join_err.to_string()))),
+        Err(_) => {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "timed out opening Pitchfork cold-start lock `{}` after {timeout:?}",
+                    path.display()
+                ),
+            )));
+        }
+    };
 
     loop {
+        if TokioInstant::now() >= deadline {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "timed out waiting for Pitchfork cold-start lock `{}` after {timeout:?}",
+                    path.display()
+                ),
+            )));
+        }
         match file.try_lock() {
-            Ok(()) => return Ok(file),
+            Ok(()) => {
+                if TokioInstant::now() >= deadline {
+                    return Err(Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "timed out after acquiring Pitchfork cold-start lock `{}` after {timeout:?}",
+                            path.display()
+                        ),
+                    )));
+                }
+                return Ok(file);
+            }
             Err(std::fs::TryLockError::WouldBlock) => {
                 let remaining = deadline.saturating_duration_since(TokioInstant::now());
                 if remaining.is_zero() {
@@ -1289,6 +1370,191 @@ mod tests {
         );
 
         drop(holder);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ensure_bridge_deadline_expiry_during_health_recheck_preserves_endpoint_and_skips_spawn()
+     {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nusage-pf-health-deadline-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let state_dir = dir.join("state");
+        let spawn_marker = dir.join("pitchfork-was-spawned");
+        let fake_pf = dir.join("fake-pitchfork");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            &fake_pf,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"list\" ]; then printf '[]\\n'; exit 0; fi\ntouch \"{}\"\nexit 1\n",
+                spawn_marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_pf, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let health_entered = Arc::new(Notify::new());
+        let health_release = Arc::new(Notify::new());
+        let health_stall = Arc::new(AtomicBool::new(true));
+
+        let entered_srv = health_entered.clone();
+        let release_srv = health_release.clone();
+        let stall_srv = health_stall.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/health",
+            axum::routing::get(move || {
+                let entered = entered_srv.clone();
+                let release = release_srv.clone();
+                let stall = stall_srv.clone();
+                async move {
+                    if stall.load(Ordering::SeqCst) {
+                        entered.notify_waiters();
+                        release.notified().await;
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        [(BRIDGE_MARKER_HEADER, "ws")],
+                        axum::Json(serde_json::json!({ "ok": true, "kind": "ws" })),
+                    )
+                }
+            }),
+        );
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let spec = BridgeSpec::Ws {
+            key: WsKey {
+                url: "ws://127.0.0.1:9999/ws-health-deadline".into(),
+                headers: BTreeMap::new(),
+            },
+        };
+        let sup = PitchforkSupervisor::new(
+            state_dir.clone(),
+            "nusage-pool",
+            "5m",
+            PathBuf::from("/usr/local/bin/nus"),
+        )
+        .with_pitchfork_bin(fake_pf)
+        .with_start_timeout(Duration::from_millis(220));
+
+        ensure_private_dir(&state_dir).unwrap();
+        ensure_private_dir(&sup.endpoints_dir()).unwrap();
+        ensure_private_dir(&sup.locks_dir()).unwrap();
+
+        let daemon_name = spec.daemon_name();
+        let ep_file = sup.endpoint_file(&daemon_name);
+        let lock_path = sup.lock_file(&daemon_name);
+        let holder = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        holder.lock().unwrap();
+
+        let ep_bytes = serde_json::to_vec(&BridgeEndpoint {
+            kind: "ws".into(),
+            url: format!("http://{addr}"),
+            target: "ws://127.0.0.1:9999/ws-health-deadline".into(),
+            pid: std::process::id(),
+            idle_timeout_ms: Some(60_000),
+            token: Some("healthy-token".into()),
+        })
+        .unwrap();
+
+        // Caller 2 starts cold while caller 1 holds the lock (no endpoint file yet).
+        let sup_caller2 = sup.clone();
+        let spec_caller2 = spec.clone();
+        let entered_wait = health_entered.notified();
+        tokio::pin!(entered_wait);
+        let caller2 = tokio::spawn(async move { sup_caller2.ensure_bridge(&spec_caller2).await });
+
+        // Caller 1 publishes the healthy endpoint and releases the lock before caller 2's deadline.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        std::fs::write(&ep_file, &ep_bytes).unwrap();
+        std::fs::set_permissions(&ep_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        drop(holder);
+
+        // Confirm caller 2 acquired the lock and entered the post-lock health recheck.
+        tokio::time::timeout(Duration::from_secs(2), entered_wait)
+            .await
+            .expect("caller 2 should enter post-lock health recheck");
+
+        // Keep `/health` stalled until caller 2 hits its startup deadline.
+        let err = tokio::time::timeout(Duration::from_secs(2), caller2)
+            .await
+            .expect("caller 2 must finish promptly at deadline")
+            .unwrap()
+            .expect_err("caller 2 must time out when health recheck hits deadline");
+        assert!(
+            matches!(err, Error::Io(ref io) if io.kind() == std::io::ErrorKind::TimedOut),
+            "expected TimedOut on deadline expiry during health recheck, got: {err:?}"
+        );
+        assert!(
+            ep_file.exists(),
+            "expired health recheck must NEVER delete a healthy endpoint file"
+        );
+        assert_eq!(
+            std::fs::read(&ep_file).unwrap(),
+            ep_bytes,
+            "healthy endpoint file contents must remain untouched"
+        );
+        assert!(
+            !spawn_marker.exists(),
+            "expired health recheck must NEVER invoke `pitchfork run --force`"
+        );
+
+        // Once `/health` responds normally, a subsequent caller reuses the preserved endpoint.
+        health_stall.store(false, Ordering::SeqCst);
+        health_release.notify_waiters();
+        let reused = sup
+            .with_start_timeout(Duration::from_secs(2))
+            .ensure_bridge(&spec)
+            .await
+            .expect("preserved healthy endpoint should be reused");
+        assert_eq!(reused.url, format!("http://{addr}"));
+        assert!(!spawn_marker.exists());
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acquire_lock_before_rejects_already_expired_deadline_immediately() {
+        let dir = std::env::temp_dir().join(format!(
+            "nusage-pf-expired-lock-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join("expired.lock");
+
+        let err = acquire_lock_before(&lock_path, TokioInstant::now(), Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Io(ref io) if io.kind() == std::io::ErrorKind::TimedOut),
+            "expected TimedOut for already-expired deadline, got: {err:?}"
+        );
+        assert!(
+            !lock_path.exists(),
+            "expired deadline must not open/create the lock file"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
