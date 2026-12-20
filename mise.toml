@@ -45,8 +45,9 @@ docker-compose = "5.8.1"
 [env]
 _.path = ["{{config_root}}/target/install/bin"]
 _.nusage-graph = {}
-# Keep managed target links inside the discovery boundary; the object store remains shared.
-MBX_TARGET_ROOT = "{{config_root}}/.cache/mbx-targets"
+# Keep managed target links inside the discovery boundary by default, while preserving
+# machine-level MBX_TARGET_ROOT (e.g. a dedicated build-cache disk across git worktrees).
+MBX_TARGET_ROOT = { default = "{{config_root}}/.cache/mbx-targets" }
 # Carry `.miserc.toml`'s exclusions into nested mise invocations: the variable replaces the
 # file's list wherever it is set.
 MISE_IGNORED_CONFIG_PATHS = "{{env.MBX_TARGET_ROOT}}{% if os() == 'windows' %};{% else %}:{% endif %}{{config_root}}/target"
