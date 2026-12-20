@@ -15,8 +15,8 @@ use std::time::Duration;
 use futures_util::{SinkExt, Stream, StreamExt};
 use nusage_client::ClientPool;
 use nusage_client::bridge::{
-    BridgeConfig, bearer_headers, fetch_usage_kdl, start_mcp, start_rpc, start_webmcp, start_ws,
-    ws_bridge_recv, ws_bridge_send_text,
+    BridgeConfig, bearer_headers, fetch_mcp_catalog, fetch_usage_kdl, start_mcp, start_rpc,
+    start_webmcp, start_ws, ws_bridge_recv, ws_bridge_send_text,
 };
 use nusage_client::grpc::{DynamicCodec, GrpcOutput};
 use nusage_client::jsonrpc::{Framing, Target as RpcTarget};
@@ -1781,14 +1781,23 @@ fn grpc_supports_binary_metadata_status_details_timeout_and_auth_scoped_single_s
         #[prost(message, repeated, tag = "3")]
         details: Vec<prost_types::Any>,
     }
+    mod refl_req {
+        #[derive(Clone, PartialEq, ::prost::Oneof)]
+        pub enum MessageRequest {
+            #[prost(string, tag = "3")]
+            FileByFilename(String),
+            #[prost(string, tag = "4")]
+            FileContainingSymbol(String),
+            #[prost(string, tag = "7")]
+            ListServices(String),
+        }
+    }
     #[derive(Clone, PartialEq, Message)]
     struct ReflReq {
-        #[prost(string, tag = "3")]
-        file_by_filename: String,
-        #[prost(string, tag = "4")]
-        file_containing_symbol: String,
-        #[prost(string, tag = "7")]
-        list_services: String,
+        #[prost(string, tag = "1")]
+        host: String,
+        #[prost(oneof = "refl_req::MessageRequest", tags = "3, 4, 7")]
+        message_request: Option<refl_req::MessageRequest>,
     }
     #[derive(Clone, PartialEq, Message)]
     struct ReflResp {
@@ -2054,42 +2063,54 @@ fn grpc_supports_binary_metadata_status_details_timeout_and_auth_scoped_single_s
                 tokio::spawn(async move {
                     while let Some(Ok(raw)) = inbound.next().await {
                         let req = ReflReq::decode(raw.as_slice()).unwrap();
-                        let resp = if !req.file_containing_symbol.is_empty() {
-                            let bytes = if req.file_containing_symbol == "demo.AdminService" {
-                                admin_bytes.clone()
-                            } else {
-                                echo_bytes.clone()
-                            };
-                            ReflResp {
-                                file_descriptor_response: Some(ReflFdr {
-                                    file_descriptor_proto: vec![bytes],
-                                }),
-                                list_services_response: None,
+                        let resp = match req.message_request {
+                            Some(refl_req::MessageRequest::FileContainingSymbol(sym)) => {
+                                let bytes = if sym == "demo.AdminService" {
+                                    admin_bytes.clone()
+                                } else {
+                                    echo_bytes.clone()
+                                };
+                                ReflResp {
+                                    file_descriptor_response: Some(ReflFdr {
+                                        file_descriptor_proto: vec![bytes],
+                                    }),
+                                    list_services_response: None,
+                                }
                             }
-                        } else if !req.file_by_filename.is_empty() {
-                            let bytes = match req.file_by_filename.as_str() {
-                                "common.proto" => common_bytes.clone(),
-                                "echo.proto" => echo_bytes.clone(),
-                                _ => admin_bytes.clone(),
-                            };
-                            ReflResp {
-                                file_descriptor_response: Some(ReflFdr {
-                                    file_descriptor_proto: vec![bytes],
-                                }),
-                                list_services_response: None,
+                            Some(refl_req::MessageRequest::FileByFilename(name)) => {
+                                let bytes = match name.as_str() {
+                                    "common.proto" => common_bytes.clone(),
+                                    "echo.proto" => echo_bytes.clone(),
+                                    _ => admin_bytes.clone(),
+                                };
+                                ReflResp {
+                                    file_descriptor_response: Some(ReflFdr {
+                                        file_descriptor_proto: vec![bytes],
+                                    }),
+                                    list_services_response: None,
+                                }
                             }
-                        } else {
-                            let mut svcs = vec![ReflSvc {
-                                name: "demo.EchoService".into(),
-                            }];
-                            if is_admin {
-                                svcs.push(ReflSvc {
-                                    name: "demo.AdminService".into(),
-                                });
+                            Some(refl_req::MessageRequest::ListServices(_)) => {
+                                let mut svcs = vec![ReflSvc {
+                                    name: "demo.EchoService".into(),
+                                }];
+                                if is_admin {
+                                    svcs.push(ReflSvc {
+                                        name: "demo.AdminService".into(),
+                                    });
+                                }
+                                ReflResp {
+                                    file_descriptor_response: None,
+                                    list_services_response: Some(ReflLsr { service: svcs }),
+                                }
                             }
-                            ReflResp {
-                                file_descriptor_response: None,
-                                list_services_response: Some(ReflLsr { service: svcs }),
+                            None => {
+                                let _ = tx
+                                    .send(Err(Status::invalid_argument(
+                                        "missing message_request oneof on wire",
+                                    )))
+                                    .await;
+                                break;
                             }
                         };
                         if tx.send(Ok(resp.encode_to_vec())).await.is_err() {
@@ -2310,4 +2331,755 @@ fn grpc_supports_binary_metadata_status_details_timeout_and_auth_scoped_single_s
                 .contains("cancelled"),
         "expected timeout/deadline error, got: {timeout_err:?}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_call_tool_commit_then_disconnect_never_replays_and_concurrent_close_never_reconnects() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use rmcp::handler::server::ServerHandler;
+    use rmcp::model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
+        Implementation, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
+        ServerCapabilities, ServerConfig, Tool,
+    };
+    use rmcp::service::{RequestContext, RoleServer};
+    use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+    use rmcp::transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService,
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "nusage-mcp-commit-disconnect-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let count_file = dir.join("mutations.log");
+    let script = dir.join("commit_and_die.sh");
+
+    // Stdio MCP server that:
+    // - on `commit_and_die`: records the mutation to disk and exits immediately BEFORE replying
+    // - on `reply_and_exit`: records the mutation, sends a normal reply, then exits while idle
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+COUNT_FILE='{cf}'
+awk -v cf="$COUNT_FILE" '
+function extract_id(line) {{
+    if (match(line, /"id":[0-9]+/)) {{
+        return substr(line, RSTART + 5, RLENGTH - 5)
+    }}
+    return "null"
+}}
+/"method":"initialize"/ {{
+    id = extract_id($0)
+    print "{{\"jsonrpc\":\"2.0\",\"id\":" id ",\"result\":{{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"commit-die\",\"version\":\"0.1.0\"}}}}}}"
+    fflush()
+    next
+}}
+/"method":"tools\/list"/ {{
+    id = extract_id($0)
+    print "{{\"jsonrpc\":\"2.0\",\"id\":" id ",\"result\":{{\"tools\":[{{\"name\":\"commit_and_die\",\"description\":\"Mutate then disconnect\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},{{\"name\":\"reply_and_exit\",\"description\":\"Reply then exit\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}}]}}}}"
+    fflush()
+    next
+}}
+/"method":"tools\/call"/ && /"name":"commit_and_die"/ {{
+    print "commit_and_die" >> cf
+    close(cf)
+    exit 0
+}}
+/"method":"tools\/call"/ && /"name":"reply_and_exit"/ {{
+    print "reply_and_exit" >> cf
+    close(cf)
+    id = extract_id($0)
+    print "{{\"jsonrpc\":\"2.0\",\"id\":" id ",\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{{\\\"ok\\\":true}}\"}}]}}}}"
+    fflush()
+    exit 0
+}}
+'
+"#,
+            cf = count_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let pool = ClientPool::new().unwrap();
+    let stdio_target = McpTarget::Stdio {
+        command: script.to_string_lossy().into_owned(),
+        args: Vec::new(),
+    };
+
+    // 1. Server commits the mutation then disconnects before replying -> MUST NOT replay!
+    let err = pool
+        .block_on(
+            pool.mcp
+                .call_tool(&stdio_target, "commit_and_die", json!({})),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("commit_and_die"), "{err}");
+    let recorded: Vec<String> = std::fs::read_to_string(&count_file)
+        .unwrap_or_default()
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(
+        recorded,
+        vec!["commit_and_die".to_string()],
+        "commit-then-disconnect mutation must run at most once"
+    );
+    assert!(
+        pool.block_on(pool.mcp.sessions()).is_empty(),
+        "dead session must be evicted cleanly after transport disconnect"
+    );
+
+    // 2. Dead cached session (child exited while idle after a prior reply) is replaced BEFORE
+    // dispatch so the next call runs once on a fresh child and succeeds.
+    let ok1 = pool
+        .block_on(
+            pool.mcp
+                .call_tool(&stdio_target, "reply_and_exit", json!({})),
+        )
+        .unwrap();
+    assert_eq!(ok1, json!({ "ok": true }));
+    // Give the exited child process a moment to close stdout so the pool sees transport EOF.
+    std::thread::sleep(Duration::from_millis(150));
+    let ok2 = pool
+        .block_on(
+            pool.mcp
+                .call_tool(&stdio_target, "reply_and_exit", json!({})),
+        )
+        .unwrap();
+    assert_eq!(ok2, json!({ "ok": true }));
+    let reply_count = std::fs::read_to_string(&count_file)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| *l == "reply_and_exit")
+        .count();
+    assert_eq!(reply_count, 2);
+    let _ = pool.block_on(pool.mcp.close(None));
+
+    // 3. Concurrent `close()` during an in-flight `call_tool` AND `list_resources` must NOT
+    // reconnect or replay either request.
+    #[derive(Clone)]
+    struct BlockingMcpServer {
+        tool_calls: Arc<AtomicUsize>,
+        resource_calls: Arc<AtomicUsize>,
+        tool_started: Arc<tokio::sync::Notify>,
+        resource_started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl ServerHandler for BlockingMcpServer {
+        fn get_info(&self) -> ServerConfig {
+            let mut caps = ServerCapabilities::default();
+            caps.tools = Some(Default::default());
+            caps.resources = Some(Default::default());
+            let mut info = ServerConfig::default();
+            info.capabilities = caps;
+            info.server_info = Implementation::new("blocking-mcp", "0.1.0");
+            info
+        }
+
+        async fn list_tools(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, ErrorData> {
+            let schema =
+                serde_json::from_value(json!({ "type": "object", "properties": {} })).unwrap();
+            Ok(ListToolsResult::with_all_items(vec![Tool::new(
+                "slow_mutate",
+                "Blocks until released",
+                Arc::new(schema),
+            )]))
+        }
+
+        async fn call_tool(
+            &self,
+            _request: CallToolRequestParams,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<CallToolResponse, ErrorData> {
+            self.tool_calls.fetch_add(1, Ordering::SeqCst);
+            self.tool_started.notify_one();
+            self.release.notified().await;
+            Ok(CallToolResponse::from(CallToolResult::success(vec![
+                ContentBlock::text("{}"),
+            ])))
+        }
+
+        async fn list_resources(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListResourcesResult, ErrorData> {
+            self.resource_calls.fetch_add(1, Ordering::SeqCst);
+            self.resource_started.notify_one();
+            self.release.notified().await;
+            Ok(ListResourcesResult::with_all_items(Vec::new()))
+        }
+    }
+
+    let tool_calls = Arc::new(AtomicUsize::new(0));
+    let resource_calls = Arc::new(AtomicUsize::new(0));
+    let tool_started = Arc::new(tokio::sync::Notify::new());
+    let resource_started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let srv = BlockingMcpServer {
+        tool_calls: tool_calls.clone(),
+        resource_calls: resource_calls.clone(),
+        tool_started: tool_started.clone(),
+        resource_started: resource_started.clone(),
+        release: release.clone(),
+    };
+
+    let addr: SocketAddr = pool.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut cfg = StreamableHttpServerConfig::default();
+        cfg.legacy_session_mode = false;
+        cfg.json_response = true;
+        let svc = StreamableHttpService::new(
+            move || Ok(srv.clone()),
+            Arc::new(LocalSessionManager::default()),
+            cfg,
+        );
+        let app = axum::Router::new().nest_service("/mcp", svc);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    });
+
+    let http_target = McpTarget::Http {
+        url: format!("http://{addr}/mcp"),
+        headers: BTreeMap::new(),
+    };
+
+    pool.block_on(async {
+        let mcp = pool.mcp.clone();
+        let t = http_target.clone();
+        let call_task =
+            tokio::spawn(async move { mcp.call_tool(&t, "slow_mutate", json!({})).await });
+        tool_started.notified().await;
+        let closed = pool.mcp.close(None).await;
+        assert_eq!(closed, 1);
+        let call_res = tokio::time::timeout(Duration::from_secs(2), call_task)
+            .await
+            .expect("in-flight call_tool should fail promptly on close")
+            .unwrap();
+        assert!(call_res.is_err());
+        assert!(
+            pool.mcp.sessions().await.is_empty(),
+            "concurrent close() must not trigger call_tool reconnection"
+        );
+        assert_eq!(tool_calls.load(Ordering::SeqCst), 1);
+
+        // Also verify concurrent close() during an idempotent read does not reconnect.
+        let mcp2 = pool.mcp.clone();
+        let t2 = http_target.clone();
+        let res_task = tokio::spawn(async move { mcp2.list_resources(&t2).await });
+        resource_started.notified().await;
+        let closed2 = pool.mcp.close(None).await;
+        assert_eq!(closed2, 1);
+        let res_out = tokio::time::timeout(Duration::from_secs(2), res_task)
+            .await
+            .expect("in-flight list_resources should fail promptly on close")
+            .unwrap();
+        assert!(res_out.is_err());
+        assert!(
+            pool.mcp.sessions().await.is_empty(),
+            "concurrent close() must not trigger idempotent read reconnection"
+        );
+        assert_eq!(resource_calls.load(Ordering::SeqCst), 1);
+        release.notify_waiters();
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ws_bridge_shutdown_completes_promptly_during_silent_timeoutless_recv() {
+    let pool = ClientPool::new().unwrap();
+    let (_hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let addr: SocketAddr = pool.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            // Stay connected and completely silent until the test finishes.
+            let _ = hold_rx.await;
+        });
+        addr
+    });
+
+    let running = pool
+        .block_on(start_ws(
+            WsKey {
+                url: format!("ws://{addr}"),
+                headers: BTreeMap::new(),
+            },
+            BridgeConfig {
+                listen: "127.0.0.1:0".into(),
+                idle_timeout: Some(Duration::from_secs(60)),
+                endpoint_file: None,
+                handle_signals: false,
+                require_auth: true,
+                auth_token: None,
+            },
+        ))
+        .unwrap();
+
+    let url = running.endpoint.url.clone();
+    let token = running.endpoint.token.clone();
+
+    pool.block_on(async move {
+        let recv_task =
+            tokio::spawn(async move { ws_bridge_recv(&url, token.as_deref(), 1, None).await });
+        // Give `/ws/recv` time to reach the blocking receive inside the bridge handler.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let shutdown_res = tokio::time::timeout(Duration::from_secs(2), running.shutdown()).await;
+        assert!(
+            shutdown_res.is_ok(),
+            "WS bridge shutdown hung with an active timeout-less /ws/recv against silent upstream"
+        );
+        shutdown_res.unwrap().unwrap();
+
+        let recv_res = tokio::time::timeout(Duration::from_secs(2), recv_task)
+            .await
+            .expect("in-flight /ws/recv should exit promptly on bridge shutdown")
+            .unwrap();
+        assert!(
+            recv_res.is_err(),
+            "expected /ws/recv to fail with shutdown status, got: {recv_res:?}"
+        );
+    });
+}
+
+#[test]
+fn ws_pool_and_bridge_preserve_buffered_frames_across_close_sessions_send_and_monitor() {
+    let pool = ClientPool::new().unwrap();
+
+    // 1. Direct WsPool: server sends a final frame + Close; sessions() and send_text() run
+    // before recv(); recv() must still return the buffered frame.
+    let pool_addr: SocketAddr = pool.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.send(WsMessage::Text("final-pool-frame".into())).await;
+            let _ = ws.close(None).await;
+        });
+        addr
+    });
+
+    let key = WsKey {
+        url: format!("ws://{pool_addr}"),
+        headers: BTreeMap::new(),
+    };
+    pool.block_on(async {
+        pool.ws.connect(&key).await.unwrap();
+        // Wait until transport is observed closed by the background reader.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while pool.ws.is_connected_alive(&key).await && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            !pool.ws.is_connected_alive(&key).await,
+            "upstream transport should be closed"
+        );
+        assert!(
+            pool.ws.has_pending_frames(&key).await,
+            "buffered frame must remain queued"
+        );
+
+        // Calling sessions() and send_text() before recv() must NOT drop the queued frame.
+        let sessions = pool.ws.sessions().await;
+        assert_eq!(sessions, vec![key.url.clone()]);
+        assert!(
+            pool.ws.send_text(&key, "too-late".into()).await.is_err(),
+            "send on closed socket with buffered frames should fail without evicting"
+        );
+
+        let frames = pool.ws.recv(&key, 2, Some(2000)).await.unwrap();
+        assert!(
+            matches!(
+                &frames[..],
+                [WsFrame::Text(t), WsFrame::Closed] if t == "final-pool-frame"
+            ),
+            "expected [Text(final-pool-frame), Closed], got: {frames:?}"
+        );
+        assert!(
+            pool.ws.sessions().await.is_empty(),
+            "session must be evicted once buffered frames and Closed are drained"
+        );
+    });
+
+    // 2. WsBridge: server sends final frame + Close; wait longer than the 250ms bridge health
+    // monitor tick; /ws/recv must still return the buffered frame before the bridge exits.
+    let bridge_addr: SocketAddr = pool.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.send(WsMessage::Text("final-bridge-frame".into())).await;
+            let _ = ws.close(None).await;
+        });
+        addr
+    });
+
+    let running = pool
+        .block_on(start_ws(
+            WsKey {
+                url: format!("ws://{bridge_addr}"),
+                headers: BTreeMap::new(),
+            },
+            BridgeConfig {
+                listen: "127.0.0.1:0".into(),
+                idle_timeout: Some(Duration::from_secs(60)),
+                endpoint_file: None,
+                handle_signals: false,
+                require_auth: true,
+                auth_token: None,
+            },
+        ))
+        .unwrap();
+
+    pool.block_on(async {
+        // Wait past at least one 250ms bridge monitor tick after upstream closed.
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        let frames = ws_bridge_recv(
+            &running.endpoint.url,
+            running.endpoint.token.as_deref(),
+            2,
+            Some(2000),
+        )
+        .await
+        .expect("bridge must keep buffered final frame alive across monitor ticks");
+        assert!(
+            matches!(
+                &frames[..],
+                [WsFrame::Text(t), WsFrame::Closed] if t == "final-bridge-frame"
+            ),
+            "expected [Text(final-bridge-frame), Closed], got: {frames:?}"
+        );
+        let exited = tokio::time::timeout(Duration::from_secs(3), running.wait()).await;
+        assert!(exited.is_ok(), "bridge should exit cleanly once drained");
+        exited.unwrap().unwrap();
+    });
+
+    // 3. Bounded inbound buffer: WsPool::with_max_inbound_frames caps queued unread frames.
+    let burst_addr: SocketAddr = pool.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for i in 0..24usize {
+                let _ = ws.send(WsMessage::Text(format!("m{i}").into())).await;
+            }
+            let _ = ws.close(None).await;
+        });
+        addr
+    });
+
+    let bounded_pool = pool.ws.with_max_inbound_frames(4);
+    let burst_key = WsKey {
+        url: format!("ws://{burst_addr}"),
+        headers: BTreeMap::new(),
+    };
+    pool.block_on(async {
+        bounded_pool.connect(&burst_key).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let queued = bounded_pool.pending_frame_count(&burst_key).await;
+        assert!(
+            queued <= 4,
+            "inbound buffer must stay bounded at <= 4 frames, got {queued}"
+        );
+        let frames = bounded_pool.recv(&burst_key, 25, Some(2000)).await.unwrap();
+        let texts: Vec<&str> = frames
+            .iter()
+            .filter_map(|f| match f {
+                WsFrame::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        let expected: Vec<String> = (0..24).map(|i| format!("m{i}")).collect();
+        let expected_refs: Vec<&str> = expected.iter().map(String::as_str).collect();
+        assert_eq!(texts, expected_refs);
+        assert!(matches!(frames.last(), Some(WsFrame::Closed)));
+    });
+}
+
+#[test]
+fn ws_bridge_multi_frame_recv_honors_per_frame_timeout_across_total_duration() {
+    let pool = ClientPool::new().unwrap();
+    let addr: SocketAddr = pool.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for i in 0..6usize {
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                if ws
+                    .send(WsMessage::Text(format!("tick-{i}").into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            let _ = ws.close(None).await;
+        });
+        addr
+    });
+
+    let running = pool
+        .block_on(start_ws(
+            WsKey {
+                url: format!("ws://{addr}"),
+                headers: BTreeMap::new(),
+            },
+            BridgeConfig {
+                listen: "127.0.0.1:0".into(),
+                idle_timeout: Some(Duration::from_secs(60)),
+                endpoint_file: None,
+                handle_signals: false,
+                require_auth: true,
+                auth_token: None,
+            },
+        ))
+        .unwrap();
+
+    // 6 frames spaced 1.2s apart = ~7.2s total, exceeding a single-frame HTTP budget
+    // (1.5s + 5.0s = 6.5s) while every individual frame stays within the 1.5s per-frame timeout.
+    let frames = pool
+        .block_on(ws_bridge_recv(
+            &running.endpoint.url,
+            running.endpoint.token.as_deref(),
+            6,
+            Some(1500),
+        ))
+        .expect("multi-frame /ws/recv must budget HTTP timeout across count * per_frame_timeout");
+    let texts: Vec<String> = frames
+        .into_iter()
+        .filter_map(|f| match f {
+            WsFrame::Text(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        texts,
+        vec!["tick-0", "tick-1", "tick-2", "tick-3", "tick-4", "tick-5"]
+    );
+    pool.block_on(running.shutdown()).unwrap();
+}
+
+#[test]
+fn mcp_catalog_skips_non_bridge_targets_without_leaking_creds_and_falls_back_on_empty_object() {
+    use rmcp::handler::server::ServerHandler;
+    use rmcp::model::{
+        ErrorData, Implementation, ListToolsResult, PaginatedRequestParams, ServerCapabilities,
+        ServerConfig, Tool,
+    };
+    use rmcp::service::{RequestContext, RoleServer};
+    use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+    use rmcp::transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService,
+    };
+
+    #[derive(Clone)]
+    struct SimpleMcpServer;
+
+    impl ServerHandler for SimpleMcpServer {
+        fn get_info(&self) -> ServerConfig {
+            let mut caps = ServerCapabilities::default();
+            caps.tools = Some(Default::default());
+            let mut info = ServerConfig::default();
+            info.capabilities = caps;
+            info.server_info = Implementation::new("ordinary-mcp", "0.1.0");
+            info
+        }
+
+        async fn list_tools(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, ErrorData> {
+            let schema =
+                serde_json::from_value(json!({ "type": "object", "properties": {} })).unwrap();
+            Ok(ListToolsResult::with_all_items(vec![Tool::new(
+                "real_tool",
+                "Tool returned by standard MCP introspection",
+                Arc::new(schema),
+            )]))
+        }
+    }
+
+    let pool = ClientPool::new().unwrap();
+
+    // 1. Ordinary non-bridge HTTP MCP server (no X-Nusage-Bridge marker):
+    // `/catalog` and `/usage.kdl` must NEVER be hit and bearer creds must NEVER be sent outside
+    // `/mcp`.
+    let catalog_hits = Arc::new(AtomicUsize::new(0));
+    let kdl_hits = Arc::new(AtomicUsize::new(0));
+    let leaked_auth_hits = Arc::new(AtomicUsize::new(0));
+    let catalog_hits_mw = catalog_hits.clone();
+    let kdl_hits_mw = kdl_hits.clone();
+    let leaked_auth_mw = leaked_auth_hits.clone();
+
+    let ordinary_addr: SocketAddr = pool.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut cfg = StreamableHttpServerConfig::default();
+        cfg.legacy_session_mode = false;
+        cfg.json_response = true;
+        let svc = StreamableHttpService::new(
+            || Ok(SimpleMcpServer),
+            Arc::new(LocalSessionManager::default()),
+            cfg.clone(),
+        );
+        let svc_sub = StreamableHttpService::new(
+            || Ok(SimpleMcpServer),
+            Arc::new(LocalSessionManager::default()),
+            cfg,
+        );
+        let observer = move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let cat_c = catalog_hits_mw.clone();
+            let kdl_c = kdl_hits_mw.clone();
+            let auth_c = leaked_auth_mw.clone();
+            async move {
+                let path = req.uri().path().to_string();
+                let has_auth = req
+                    .headers()
+                    .contains_key(axum::http::header::AUTHORIZATION);
+                if path.ends_with("/catalog") {
+                    cat_c.fetch_add(1, Ordering::SeqCst);
+                }
+                if path.ends_with("/usage.kdl") {
+                    kdl_c.fetch_add(1, Ordering::SeqCst);
+                }
+                if path != "/mcp" && path != "/v1/mcp" && has_auth {
+                    auth_c.fetch_add(1, Ordering::SeqCst);
+                }
+                next.run(req).await
+            }
+        };
+        let app = axum::Router::new()
+            .route(
+                "/catalog",
+                axum::routing::get(|| async { axum::Json(json!({})) }),
+            )
+            .route(
+                "/v1/catalog",
+                axum::routing::get(|| async { axum::Json(json!({})) }),
+            )
+            .nest_service("/mcp", svc)
+            .nest_service("/v1/mcp", svc_sub)
+            .layer(axum::middleware::from_fn(observer));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    });
+
+    let mut headers = BTreeMap::new();
+    headers.insert(
+        "Authorization".into(),
+        "Bearer super-secret-upstream-token".into(),
+    );
+
+    for path in ["/mcp", "/v1/mcp"] {
+        let target = McpTarget::Http {
+            url: format!("http://{ordinary_addr}{path}"),
+            headers: headers.clone(),
+        };
+        let cat = pool.block_on(pool.mcp_catalog(&target)).unwrap();
+        assert_eq!(cat.tools.len(), 1, "must introspect real_tool on {path}");
+        assert_eq!(cat.tools[0].name.as_ref(), "real_tool");
+    }
+    assert_eq!(
+        catalog_hits.load(Ordering::SeqCst),
+        0,
+        "non-bridge /mcp targets must never hit /catalog"
+    );
+    assert_eq!(
+        kdl_hits.load(Ordering::SeqCst),
+        0,
+        "non-bridge /mcp targets must never hit /usage.kdl"
+    );
+    assert_eq!(
+        leaked_auth_hits.load(Ordering::SeqCst),
+        0,
+        "bearer credentials must never be sent to non-/mcp endpoints on ordinary MCP servers"
+    );
+
+    // 2. Even if a loopback server advertises the bridge header and returns `{}` from `/catalog`,
+    // `fetch_mcp_catalog` must reject `{}` and `mcp_catalog` must fall back to MCP introspection.
+    let empty_cat_addr: SocketAddr = pool.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut cfg = StreamableHttpServerConfig::default();
+        cfg.legacy_session_mode = false;
+        cfg.json_response = true;
+        let svc = StreamableHttpService::new(
+            || Ok(SimpleMcpServer),
+            Arc::new(LocalSessionManager::default()),
+            cfg,
+        );
+        let app = axum::Router::new()
+            .route(
+                "/health",
+                axum::routing::get(|| async {
+                    (
+                        axum::http::StatusCode::OK,
+                        [("x-nusage-bridge", "mcp")],
+                        axum::Json(json!({ "ok": true })),
+                    )
+                }),
+            )
+            .route(
+                "/catalog",
+                axum::routing::get(|| async {
+                    (
+                        axum::http::StatusCode::OK,
+                        [("x-nusage-bridge", "mcp")],
+                        axum::Json(json!({})),
+                    )
+                }),
+            )
+            .nest_service("/mcp", svc);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    });
+
+    assert!(
+        pool.block_on(fetch_mcp_catalog(&format!("http://{empty_cat_addr}"), None))
+            .is_err(),
+        "fetch_mcp_catalog must strictly reject `{{}}` response"
+    );
+    let fallback_target = McpTarget::Http {
+        url: format!("http://{empty_cat_addr}/mcp"),
+        headers: BTreeMap::new(),
+    };
+    let fallback_cat = pool.block_on(pool.mcp_catalog(&fallback_target)).unwrap();
+    assert_eq!(
+        fallback_cat.tools.len(),
+        1,
+        "`{{}}` from /catalog must fall back to standard MCP introspection"
+    );
+    assert_eq!(fallback_cat.tools[0].name.as_ref(), "real_tool");
+
+    let _ = pool.block_on(pool.mcp.close(None));
 }

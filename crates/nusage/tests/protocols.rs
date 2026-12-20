@@ -505,6 +505,49 @@ fn cli_bridge_reads_0600_headers_file_and_unlinks_it() {
         parsed,
         serde_json::json!({ "auth": "Bearer secret-from-file" })
     );
+
+    // Symlinked `--headers-file` must be rejected without reading or deleting the target.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let target_file = dir.join("secret-target.json");
+        std::fs::write(&target_file, r#"{"Authorization":"Bearer do-not-read"}"#).unwrap();
+        std::fs::set_permissions(&target_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let sym_headers = dir.join("headers-link.json");
+        symlink(&target_file, &sym_headers).unwrap();
+
+        let sym_out = Command::new(nus)
+            .args([
+                "bridge",
+                "--kind",
+                "rpc",
+                "--transport",
+                "http",
+                "--target",
+                "http://127.0.0.1:1",
+                "--listen",
+                "127.0.0.1:0",
+                "--headers-file",
+            ])
+            .arg(&sym_headers)
+            .output()
+            .unwrap();
+        assert!(
+            !sym_out.status.success(),
+            "symlinked --headers-file must be rejected"
+        );
+        let stderr = String::from_utf8_lossy(&sym_out.stderr);
+        assert!(
+            stderr.to_ascii_lowercase().contains("symlink"),
+            "expected symlink error, got: {stderr}"
+        );
+        assert!(
+            target_file.exists(),
+            "rejected symlink target must not be deleted"
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

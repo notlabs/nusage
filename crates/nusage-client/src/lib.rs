@@ -11,6 +11,7 @@ pub mod grpc;
 pub mod jsonrpc;
 pub mod mcp;
 pub mod pitchfork;
+pub(crate) mod private_fs;
 pub mod proto;
 pub mod ws;
 
@@ -22,8 +23,9 @@ use serde_json::Value;
 use tokio::runtime::Runtime;
 
 use crate::bridge::{
-    KdlRenderer, bearer_headers, fetch_mcp_catalog, fetch_usage_kdl, ws_bridge_recv,
-    ws_bridge_send_binary, ws_bridge_send_text,
+    KdlRenderer, bearer_headers, bridge_base_url_if_loopback_mcp, fetch_mcp_catalog,
+    fetch_usage_kdl, is_nusage_mcp_bridge, ws_bridge_recv, ws_bridge_send_binary,
+    ws_bridge_send_text,
 };
 use crate::jsonrpc::{RpcEvent, StreamedCall, Target as RpcTarget};
 use crate::mcp::{Introspected, McpTarget};
@@ -35,6 +37,7 @@ const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_PITCHFORK_PROBE_TTL: Duration = Duration::from_secs(5);
 
 static SHARED_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static BRIDGE_NO_REDIRECT_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
 /// Shared process-wide `reqwest::Client` with connection pooling and connect timeout.
 ///
@@ -43,6 +46,17 @@ pub(crate) fn shared_http_client() -> &'static reqwest::Client {
     SHARED_HTTP_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .connect_timeout(default_connect_timeout())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+/// Shared no-redirect `reqwest::Client` for local bridge probes and bridge-only endpoints.
+pub(crate) fn bridge_http_client() -> &'static reqwest::Client {
+    BRIDGE_NO_REDIRECT_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(default_connect_timeout())
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
@@ -591,7 +605,9 @@ impl ClientPool {
                 fetch_mcp_catalog(&ep.url, ep.token.as_deref()).await
             }
             McpTarget::Http { url, headers } => {
-                if let Some(base) = url.trim_end_matches('/').strip_suffix("/mcp") {
+                if let Some(base) = bridge_base_url_if_loopback_mcp(url)
+                    && is_nusage_mcp_bridge(&base).await
+                {
                     let token = headers
                         .iter()
                         .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
@@ -599,7 +615,7 @@ impl ClientPool {
                             v.strip_prefix("Bearer ")
                                 .or_else(|| v.strip_prefix("bearer "))
                         });
-                    if let Ok(cat) = fetch_mcp_catalog(base, token).await {
+                    if let Ok(cat) = fetch_mcp_catalog(&base, token).await {
                         return Ok(cat);
                     }
                 }
@@ -693,7 +709,9 @@ impl ClientPool {
                 fetch_usage_kdl(&ep.url, ep.token.as_deref()).await
             }
             McpTarget::Http { url, headers } => {
-                if let Some(base) = url.trim_end_matches('/').strip_suffix("/mcp") {
+                if let Some(base) = bridge_base_url_if_loopback_mcp(url)
+                    && is_nusage_mcp_bridge(&base).await
+                {
                     let token = headers
                         .iter()
                         .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
@@ -701,7 +719,7 @@ impl ClientPool {
                             v.strip_prefix("Bearer ")
                                 .or_else(|| v.strip_prefix("bearer "))
                         });
-                    if let Ok(kdl) = fetch_usage_kdl(base, token).await {
+                    if let Ok(kdl) = fetch_usage_kdl(&base, token).await {
                         return Ok(kdl);
                     }
                 }

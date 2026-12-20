@@ -30,6 +30,9 @@ tokio-util = "0.7"
 tonic = { version = "0.14", default-features = false, features = ["transport", "channel", "tls-webpki-roots"] }
 uuid = { version = "1", features = ["v4"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
 [dev-dependencies]
 tonic = { version = "0.14", features = ["server", "router"] }
 

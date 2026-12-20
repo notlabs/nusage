@@ -14,16 +14,22 @@ use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::process::Command as AsyncCommand;
+use tokio::time::Instant as TokioInstant;
 use uuid::Uuid;
 
 use crate::Error;
 use crate::bridge::BridgeEndpoint;
 use crate::jsonrpc::{Framing, Target as RpcTarget};
 use crate::mcp::McpTarget;
+use crate::private_fs::{
+    TempFileGuard, create_private_file_in_subdir, ensure_private_dir, is_verified_non_symlink_dir,
+    unique_json_name,
+};
 use crate::ws::WsKey;
 
 const DEFAULT_BRIDGE_START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -233,6 +239,7 @@ pub struct PitchforkSupervisor {
     namespace: String,
     idle: String,
     nus_bin: PathBuf,
+    pitchfork_bin: PathBuf,
     start_timeout: Duration,
 }
 
@@ -240,6 +247,7 @@ impl PitchforkSupervisor {
     /// Construct from environment overrides or standard XDG state paths.
     pub fn from_env() -> Self {
         let state_dir = std::env::var_os("NUSAGE_BRIDGE_DIR")
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(default_state_dir);
         let namespace = std::env::var("NUSAGE_BRIDGE_NAMESPACE")
@@ -259,6 +267,7 @@ impl PitchforkSupervisor {
             namespace,
             idle,
             nus_bin,
+            pitchfork_bin: PathBuf::from("pitchfork"),
             start_timeout,
         }
     }
@@ -275,8 +284,15 @@ impl PitchforkSupervisor {
             namespace: namespace.into(),
             idle: idle.into(),
             nus_bin,
+            pitchfork_bin: PathBuf::from("pitchfork"),
             start_timeout: default_bridge_start_timeout(),
         }
+    }
+
+    /// Override the `pitchfork` executable path (useful for isolated tests).
+    pub fn with_pitchfork_bin(mut self, pitchfork_bin: PathBuf) -> Self {
+        self.pitchfork_bin = pitchfork_bin;
+        self
     }
 
     /// Override the cold-start readiness timeout (defaults to `NUSAGE_BRIDGE_START_TIMEOUT` or 10s).
@@ -319,7 +335,7 @@ impl PitchforkSupervisor {
 
     /// Check whether `pitchfork` is installed and its supervisor is currently running.
     pub fn is_available(&self) -> bool {
-        Command::new("pitchfork")
+        Command::new(&self.pitchfork_bin)
             .args(["supervisor", "status"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -329,7 +345,7 @@ impl PitchforkSupervisor {
 
     /// Non-blocking async check for whether `pitchfork` is installed and its supervisor is running.
     pub async fn is_available_async(&self) -> bool {
-        AsyncCommand::new("pitchfork")
+        AsyncCommand::new(&self.pitchfork_bin)
             .args(["supervisor", "status"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -368,8 +384,9 @@ impl PitchforkSupervisor {
         }
 
         // Cold path: serialize concurrent cold starts for the same daemon via advisory file lock.
-        std::fs::create_dir_all(self.endpoints_dir())?;
-        std::fs::create_dir_all(self.locks_dir())?;
+        ensure_private_dir(&self.state_dir)?;
+        ensure_private_dir(&self.endpoints_dir())?;
+        ensure_private_dir(&self.locks_dir())?;
         let lock_path = self.lock_file(&name);
         let _lock_guard = tokio::task::spawn_blocking(move || acquire_lock(&lock_path))
             .await
@@ -383,38 +400,48 @@ impl PitchforkSupervisor {
         }
 
         let _ = std::fs::remove_file(&ep_file);
-        self.sweep_stopped().await;
+
+        // Start the startup deadline BEFORE sweeping/spawning `pitchfork run` so the entire cold
+        // start shares one bounded timeout budget.
+        let deadline = TokioInstant::now() + self.start_timeout;
+        let _ = tokio::time::timeout_at(deadline, self.sweep_stopped()).await;
 
         let qualified = format!("{}/{name}", self.namespace);
-        let (bridge_argv, headers_file) = self.prepare_bridge_argv(spec, &name, &ep_file)?;
+        let (bridge_argv, headers_guard) = self.prepare_bridge_argv(spec, &name, &ep_file)?;
 
-        let mut cmd = AsyncCommand::new("pitchfork");
+        let mut cmd = AsyncCommand::new(&self.pitchfork_bin);
+        cmd.kill_on_drop(true);
         if let Some(cwd) = spec.effective_stdio_cwd() {
             cmd.current_dir(cwd);
         }
-        let output = match cmd
-            .args([
+        let output = match tokio::time::timeout_at(
+            deadline,
+            cmd.args([
                 "run", &qualified, "--force", "--retry", "0", "--delay", "0", "--quiet", "--",
             ])
             .args(&bridge_argv)
-            .output()
-            .await
+            .output(),
+        )
+        .await
         {
-            Ok(out) => out,
-            Err(e) => {
-                if let Some(path) = headers_file {
-                    let _ = std::fs::remove_file(path);
-                }
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => {
                 return Err(Error::Io(std::io::Error::new(
                     e.kind(),
                     format!("pitchfork run: {e}"),
                 )));
             }
+            Err(_) => {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "timed out waiting for `pitchfork run {qualified}` after {:?}",
+                        self.start_timeout
+                    ),
+                )));
+            }
         };
         if !output.status.success() {
-            if let Some(path) = headers_file {
-                let _ = std::fs::remove_file(path);
-            }
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);
             return Err(Error::Io(std::io::Error::other(format!(
@@ -423,17 +450,22 @@ impl PitchforkSupervisor {
         }
 
         // Cross-platform readiness poll directly in Rust (avoids POSIX `test -s` shell command).
-        let deadline = Instant::now() + self.start_timeout;
-        while Instant::now() < deadline {
+        while TokioInstant::now() < deadline {
             if let Some(ep) = read_endpoint(&ep_file)
-                && probe_health(&ep.url, ep.token.as_deref()).await
+                && tokio::time::timeout_at(deadline, probe_health(&ep.url, ep.token.as_deref()))
+                    .await
+                    .unwrap_or(false)
             {
+                if let Some(guard) = headers_guard {
+                    let _ = guard.disarm();
+                }
                 return Ok(ep);
             }
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-        if let Some(path) = headers_file {
-            let _ = std::fs::remove_file(path);
+            let remaining = deadline.saturating_duration_since(TokioInstant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            tokio::time::sleep(remaining.min(Duration::from_millis(30))).await;
         }
         Err(Error::Io(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
@@ -508,13 +540,13 @@ impl PitchforkSupervisor {
                 }
             }
 
-            let _ = AsyncCommand::new("pitchfork")
+            let _ = AsyncCommand::new(&self.pitchfork_bin)
                 .args(["stop", &entry.id])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status()
                 .await;
-            let _ = AsyncCommand::new("pitchfork")
+            let _ = AsyncCommand::new(&self.pitchfork_bin)
                 .args(["clean", "--daemon", &entry.id])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -534,7 +566,7 @@ impl PitchforkSupervisor {
         };
         for entry in entries {
             if entry.namespace == self.namespace && entry.status != "running" {
-                let _ = AsyncCommand::new("pitchfork")
+                let _ = AsyncCommand::new(&self.pitchfork_bin)
                     .args(["clean", "--daemon", &entry.id])
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
@@ -547,16 +579,14 @@ impl PitchforkSupervisor {
     }
 
     async fn pitchfork_list(&self) -> Result<Vec<PitchforkListEntry>, Error> {
-        let out = AsyncCommand::new("pitchfork")
-            .args(["list", "--json"])
-            .output()
-            .await
-            .map_err(|e| {
-                Error::Io(std::io::Error::new(
-                    e.kind(),
-                    format!("pitchfork list: {e}"),
-                ))
-            })?;
+        let mut cmd = AsyncCommand::new(&self.pitchfork_bin);
+        cmd.kill_on_drop(true);
+        let out = cmd.args(["list", "--json"]).output().await.map_err(|e| {
+            Error::Io(std::io::Error::new(
+                e.kind(),
+                format!("pitchfork list: {e}"),
+            ))
+        })?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             return Err(Error::Io(std::io::Error::other(format!(
@@ -570,39 +600,33 @@ impl PitchforkSupervisor {
         &self,
         daemon_name: &str,
         headers: &BTreeMap<String, String>,
-    ) -> Result<PathBuf, Error> {
-        let dir = self.headers_dir();
-        std::fs::create_dir_all(&dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        }
-        let path = dir.join(format!("{daemon_name}-{}.json", Uuid::new_v4().simple()));
+    ) -> Result<TempFileGuard, Error> {
         let bytes = serde_json::to_vec(headers)?;
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&path)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        Ok(path)
+        let file_name = unique_json_name(daemon_name);
+        create_private_file_in_subdir(&self.state_dir, "headers", &file_name, |file| {
+            file.write_all(&bytes)?;
+            Ok(())
+        })
     }
 
     fn cleanup_headers_files(&self, daemon_name: &str) {
+        let dir = self.headers_dir();
+        if !is_verified_non_symlink_dir(&dir) {
+            return;
+        }
         let prefix = format!("{daemon_name}-");
-        let Ok(entries) = std::fs::read_dir(self.headers_dir()) else {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
             return;
         };
         for entry in entries.flatten() {
+            let path = entry.path();
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+                continue;
+            }
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
             if name_str.starts_with(&prefix) && name_str.ends_with(".json") {
-                let _ = std::fs::remove_file(entry.path());
+                let _ = std::fs::remove_file(&path);
             }
         }
     }
@@ -612,12 +636,16 @@ impl PitchforkSupervisor {
         spec: &BridgeSpec,
         daemon_name: &str,
         ep_file: &Path,
-    ) -> Result<(Vec<String>, Option<PathBuf>), Error> {
+    ) -> Result<(Vec<String>, Option<TempFileGuard>), Error> {
         let headers_file = match spec.headers() {
             Some(headers) => Some(self.write_headers_file(daemon_name, headers)?),
             None => None,
         };
-        let argv = self.bridge_argv(spec, ep_file, headers_file.as_deref());
+        let argv = self.bridge_argv(
+            spec,
+            ep_file,
+            headers_file.as_ref().map(TempFileGuard::path),
+        );
         Ok((argv, headers_file))
     }
 
@@ -796,18 +824,51 @@ async fn fetch_health(base_url: &str, token: Option<&str>) -> Option<serde_json:
     resp.json().await.ok()
 }
 
-fn default_state_dir() -> PathBuf {
-    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME") {
+fn default_state_dir_from(
+    xdg_state: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    xdg_runtime: Option<std::ffi::OsString>,
+    local_app_data: Option<std::ffi::OsString>,
+) -> PathBuf {
+    if let Some(xdg) = xdg_state.filter(|v| !v.is_empty()) {
         return PathBuf::from(xdg).join("nusage").join("bridges");
     }
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(home) = home.filter(|v| !v.is_empty()) {
         return PathBuf::from(home)
             .join(".local")
             .join("state")
             .join("nusage")
             .join("bridges");
     }
-    std::env::temp_dir().join("nusage-bridges")
+    if let Some(runtime) = xdg_runtime.filter(|v| !v.is_empty()) {
+        return PathBuf::from(runtime).join("nusage").join("bridges");
+    }
+    if let Some(local) = local_app_data.filter(|v| !v.is_empty()) {
+        return PathBuf::from(local).join("nusage").join("bridges");
+    }
+    static FALLBACK_DIR: OnceLock<PathBuf> = OnceLock::new();
+    FALLBACK_DIR
+        .get_or_init(|| {
+            std::env::temp_dir().join(format!("nusage-bridges-{}", Uuid::new_v4().simple()))
+        })
+        .clone()
+}
+
+fn default_state_dir() -> PathBuf {
+    default_state_dir_from(
+        std::env::var_os("XDG_STATE_HOME"),
+        std::env::var_os("HOME"),
+        if cfg!(unix) {
+            std::env::var_os("XDG_RUNTIME_DIR")
+        } else {
+            None
+        },
+        if cfg!(windows) {
+            std::env::var_os("LOCALAPPDATA")
+        } else {
+            None
+        },
+    )
 }
 
 fn resolve_nus_bin() -> PathBuf {
@@ -964,19 +1025,129 @@ mod tests {
                     .any(|a| a.contains("top-secret-token-123") || a.contains("super-secret-key")),
                 "credentials leaked onto argv: {argv:?}"
             );
-            let hpath = hfile.expect("headers file created");
+            let hguard = hfile.expect("headers file created");
+            let hpath = hguard.path();
             assert!(argv.contains(&"--headers-file".to_string()));
             assert!(argv.contains(&hpath.to_string_lossy().into_owned()));
 
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let mode = std::fs::metadata(&hpath).unwrap().permissions().mode() & 0o777;
+                let dir_mode = std::fs::metadata(sup.headers_dir())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(dir_mode, 0o700, "headers dir must be 0700");
+                let mode = std::fs::metadata(hpath).unwrap().permissions().mode() & 0o777;
                 assert_eq!(mode, 0o600, "headers file must be 0600");
             }
             let parsed: BTreeMap<String, String> =
-                serde_json::from_slice(&std::fs::read(&hpath).unwrap()).unwrap();
+                serde_json::from_slice(&std::fs::read(hpath).unwrap()).unwrap();
             assert_eq!(parsed, headers);
+            let removed_path = hpath.to_path_buf();
+            drop(hguard);
+            assert!(
+                !removed_path.exists(),
+                "dropping RAII headers guard must unlink credential file"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fallback_state_dir_is_unpredictable() {
+        let fallback = default_state_dir_from(None, None, None, None);
+        let name = fallback
+            .file_name()
+            .and_then(|s| s.to_str())
+            .expect("dir name");
+        assert!(
+            name.starts_with("nusage-bridges-") && name.len() > "nusage-bridges-".len() + 16,
+            "fallback state dir must include random suffix, got: {}",
+            fallback.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_bridge_startup_deadline_includes_pitchfork_run_and_cleans_headers_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "nusage-pf-deadline-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut headers = BTreeMap::new();
+        headers.insert("Authorization".to_string(), "Bearer secret-cleanup".into());
+        let spec = BridgeSpec::Ws {
+            key: WsKey {
+                url: "ws://127.0.0.1:9999/ws".into(),
+                headers,
+            },
+        };
+
+        // 1. Spawn error (missing pitchfork binary) cleans up the headers file via RAII guard.
+        let sup_missing = PitchforkSupervisor::new(
+            dir.join("state-missing"),
+            "nusage-pool",
+            "5m",
+            PathBuf::from("/usr/local/bin/nus"),
+        )
+        .with_pitchfork_bin(dir.join("definitely-missing-pitchfork"))
+        .with_start_timeout(Duration::from_millis(500));
+        let err = sup_missing.ensure_bridge(&spec).await.unwrap_err();
+        assert!(err.to_string().contains("pitchfork run"), "{err}");
+        let leftover: Vec<_> = std::fs::read_dir(sup_missing.headers_dir())
+            .unwrap()
+            .flatten()
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "headers file must be cleaned up on spawn failure: {leftover:?}"
+        );
+
+        // 2. Slow `pitchfork run` is bounded by start_timeout started BEFORE spawn and cleans up.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let fake_pf = dir.join("fake-pitchfork");
+            std::fs::write(
+                &fake_pf,
+                "#!/bin/sh\nif [ \"$1\" = \"list\" ]; then printf '[]\\n'; exit 0; fi\nsleep 5\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake_pf, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let sup_slow = PitchforkSupervisor::new(
+                dir.join("state-slow"),
+                "nusage-pool",
+                "5m",
+                PathBuf::from("/usr/local/bin/nus"),
+            )
+            .with_pitchfork_bin(fake_pf)
+            .with_start_timeout(Duration::from_millis(250));
+
+            let started = std::time::Instant::now();
+            let err = sup_slow.ensure_bridge(&spec).await.unwrap_err();
+            let elapsed = started.elapsed();
+            assert!(
+                matches!(err, Error::Io(ref io) if io.kind() == std::io::ErrorKind::TimedOut),
+                "expected TimedOut, got: {err:?}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "deadline must bound pitchfork run itself, took {elapsed:?}"
+            );
+            let leftover: Vec<_> = std::fs::read_dir(sup_slow.headers_dir())
+                .unwrap()
+                .flatten()
+                .collect();
+            assert!(
+                leftover.is_empty(),
+                "headers file must be cleaned up on startup timeout: {leftover:?}"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&dir);

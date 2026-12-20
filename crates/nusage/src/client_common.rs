@@ -28,18 +28,15 @@ pub(crate) fn parse_headers_json(raw: Option<&str>) -> Result<BTreeMap<String, S
     }
 }
 
-/// Load bridge upstream headers from `--headers-file` (unlinked immediately after reading so credentials do not linger on disk) and optional `--headers-json` (merged on top).
+/// Load bridge upstream headers from `--headers-file` (verified private and unlinked immediately after reading so credentials do not linger on disk) and optional `--headers-json` (merged on top).
 pub(crate) fn load_bridge_headers(
     headers_file: Option<&Path>,
     headers_json: Option<&str>,
 ) -> Result<BTreeMap<String, String>, String> {
     let mut headers = BTreeMap::new();
     if let Some(path) = headers_file {
-        let raw_result = std::fs::read_to_string(path);
-        // Always unlink the one-shot headers file immediately after reading, even on parse errors.
-        let _ = std::fs::remove_file(path);
-        let raw =
-            raw_result.map_err(|e| format!("read --headers-file `{}`: {e}", path.display()))?;
+        let raw = nusage_client::bridge::read_and_unlink_headers_file(path)
+            .map_err(|e| format!("read --headers-file `{}`: {e}", path.display()))?;
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             let file_headers: BTreeMap<String, String> = serde_json::from_str(trimmed)
@@ -573,6 +570,27 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("headers.json");
         std::fs::write(&file, r#"{"Authorization":"Bearer secret","X-A":"1"}"#).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+
+            // Non-private mode (0644) must fail closed.
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let err = load_bridge_headers(Some(&file), None).unwrap_err();
+            assert!(err.contains("non-private mode"), "{err}");
+            assert!(file.exists(), "rejected 0644 file must not be unlinked");
+
+            // Tighten to 0600, then verify symlinked headers file is rejected without deleting target.
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let link = dir.join("headers-link.json");
+            let _ = std::fs::remove_file(&link);
+            symlink(&file, &link).unwrap();
+            let sym_err = load_bridge_headers(Some(&link), None).unwrap_err();
+            assert!(sym_err.contains("symlink"), "{sym_err}");
+            assert!(file.exists(), "symlink target must not be deleted");
+            let _ = std::fs::remove_file(&link);
+        }
 
         let headers = load_bridge_headers(Some(&file), Some(r#"{"X-B":"2"}"#)).unwrap();
         assert!(!file.exists(), "headers file must be unlinked after read");

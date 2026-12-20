@@ -9,12 +9,21 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use nusage::{PlanOptions, check_script, generate_with, plan, spec};
 use serde_json::json;
+
+fn make_executable(_path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(_path, perms).unwrap();
+    }
+}
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir =
@@ -107,6 +116,7 @@ fn serve_http(replies: Vec<(u16, String)>) -> (String, std::thread::JoinHandle<(
     (url, handle)
 }
 
+#[cfg(unix)]
 #[test]
 fn binary_typed_errors_and_static_checks_end_to_end() {
     if find_nu().is_none() {
@@ -167,9 +177,7 @@ exit 99
 "#,
     )
     .unwrap();
-    let mut perms = std::fs::metadata(&fake_bin).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&fake_bin, perms).unwrap();
+    make_executable(&fake_bin);
 
     std::fs::write(
         dir.join("schemas/review.ok.schema.json"),
@@ -792,9 +800,7 @@ match $usage.flags.mode {
 "#,
     )
     .unwrap();
-    let mut perms = std::fs::metadata(&callee).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&callee, perms).unwrap();
+    make_executable(&callee);
 
     // Also a `mod.nu` subcommand tree with `#NUSAGE nusage-error` on a subcommand.
     std::fs::create_dir_all(dir.join("tree")).unwrap();
@@ -1219,6 +1225,7 @@ match (./query.nu --mode $usage.flags.mode) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
 #[test]
 fn grpc_server_streaming_typed_errors_validate_jsonl_envelopes() {
     if find_nu().is_none() {
@@ -1302,9 +1309,7 @@ exec "{real_nus}" "$@"
         ),
     )
     .unwrap();
-    let mut perms = std::fs::metadata(&shim).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&shim, perms).unwrap();
+    make_executable(&shim);
 
     let script = format!(
         r#"use {mod_lit:?} *

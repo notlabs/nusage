@@ -144,12 +144,20 @@ impl Codec for RawBytesCodec {
 struct ServerReflectionRequest {
     #[prost(string, tag = "1")]
     host: String,
-    #[prost(string, tag = "3")]
-    file_by_filename: String,
-    #[prost(string, tag = "4")]
-    file_containing_symbol: String,
-    #[prost(string, tag = "7")]
-    list_services: String,
+    #[prost(oneof = "server_reflection_request::MessageRequest", tags = "3, 4, 7")]
+    message_request: Option<server_reflection_request::MessageRequest>,
+}
+
+mod server_reflection_request {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum MessageRequest {
+        #[prost(string, tag = "3")]
+        FileByFilename(String),
+        #[prost(string, tag = "4")]
+        FileContainingSymbol(String),
+        #[prost(string, tag = "7")]
+        ListServices(String),
+    }
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -894,8 +902,10 @@ async fn reflect_with_path(
     // immediately so the server receives the initial request before flushing response headers.
     let (tx, rx) = mpsc::channel::<Vec<u8>>(16);
     let list_req = ServerReflectionRequest {
-        list_services: String::new(),
-        ..Default::default()
+        host: String::new(),
+        message_request: Some(server_reflection_request::MessageRequest::ListServices(
+            String::new(),
+        )),
     };
     tx.send(list_req.encode_to_vec())
         .await
@@ -936,8 +946,10 @@ async fn reflect_with_path(
             continue;
         }
         let req = ServerReflectionRequest {
-            file_containing_symbol: svc,
-            ..Default::default()
+            host: String::new(),
+            message_request: Some(
+                server_reflection_request::MessageRequest::FileContainingSymbol(svc),
+            ),
         };
         tx.send(req.encode_to_vec())
             .await
@@ -964,8 +976,10 @@ async fn reflect_with_path(
             continue;
         }
         let req = ServerReflectionRequest {
-            file_by_filename: dep.clone(),
-            ..Default::default()
+            host: String::new(),
+            message_request: Some(server_reflection_request::MessageRequest::FileByFilename(
+                dep.clone(),
+            )),
         };
         if tx.send(req.encode_to_vec()).await.is_err() {
             break;
@@ -1016,4 +1030,32 @@ async fn recv_reflection_response(
         )));
     }
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reflection_list_services_encodes_oneof_tag_even_for_empty_string() {
+        let req = ServerReflectionRequest {
+            host: String::new(),
+            message_request: Some(server_reflection_request::MessageRequest::ListServices(
+                String::new(),
+            )),
+        };
+        let wire = req.encode_to_vec();
+        // Field 7, wire type 2 (length-delimited) => (7 << 3) | 2 = 0x3a, length 0 => 0x00.
+        assert_eq!(wire, vec![0x3a, 0x00]);
+        let decoded = ServerReflectionRequest::decode(wire.as_slice()).unwrap();
+        assert_eq!(
+            decoded.message_request,
+            Some(server_reflection_request::MessageRequest::ListServices(
+                String::new()
+            ))
+        );
+
+        let empty = ServerReflectionRequest::decode(&[][..]).unwrap();
+        assert_eq!(empty.message_request, None);
+    }
 }
