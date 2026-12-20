@@ -267,7 +267,12 @@ pub fn shape_of(schema: &Json) -> Result<Shape, Error> {
         fills: Vec::new(),
         conversions: Vec::new(),
     };
-    let root_expr = SchemaExpr::single(schema.clone(), vec!["#".to_string()]);
+    let root_expr = SchemaExpr::single(
+        schema.clone(),
+        String::new(),
+        String::new(),
+        vec![String::new()],
+    );
     let ty = reader.eval_expr(&root_expr, &Place::top())?;
     Ok(Shape {
         ty: NuType(ty),
@@ -276,10 +281,12 @@ pub fn shape_of(schema: &Json) -> Result<Shape, Error> {
     })
 }
 
-/// A JSON Schema node paired with the `$ref` ancestry active along the path that produced it.
+/// A JSON Schema node paired with its document pointer, active `$id` resource pointer, and `$ref` ancestry along the path that produced it.
 #[derive(Clone, PartialEq)]
 struct ScopedSchema {
     schema: Json,
+    pointer: String,
+    resource_ptr: String,
     refs: Vec<String>,
 }
 
@@ -288,14 +295,21 @@ struct ScopedSchema {
 struct SchemaExpr(Vec<ScopedSchema>);
 
 impl SchemaExpr {
-    fn single(schema: Json, refs: Vec<String>) -> Self {
-        Self(vec![ScopedSchema { schema, refs }])
+    fn single(schema: Json, pointer: String, resource_ptr: String, refs: Vec<String>) -> Self {
+        Self(vec![ScopedSchema {
+            schema,
+            pointer,
+            resource_ptr,
+            refs,
+        }])
     }
 }
 
 #[derive(Clone)]
 struct ScopedBranch {
     object: serde_json::Map<String, Json>,
+    pointer: String,
+    resource_ptr: String,
     refs: Vec<String>,
 }
 
@@ -582,8 +596,75 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+fn embedded_resource_id(object: &serde_json::Map<String, Json>) -> Option<&str> {
+    let id = object.get("$id")?.as_str()?;
+    let base = id.split('#').next().unwrap_or("");
+    if base.is_empty() { None } else { Some(base) }
+}
+
+fn escape_json_pointer_segment(segment: &str) -> String {
+    segment.replace('~', "~0").replace('/', "~1")
+}
+
+fn unescape_json_pointer_segment(segment: &str) -> String {
+    segment.replace("~1", "/").replace("~0", "~")
+}
+
+/// Resolve a local JSON Pointer fragment relative to `resource_ptr`, updating the active resource pointer if traversal crosses an embedded `$id`.
+fn resolve_local_ref<'a>(
+    root: &'a Json,
+    resource_ptr: &str,
+    local_pointer: &str,
+) -> Option<(&'a Json, String, String)> {
+    let mut cur_val = root.pointer(resource_ptr)?;
+    let mut cur_ptr = resource_ptr.to_string();
+    let mut cur_res = resource_ptr.to_string();
+    if local_pointer.is_empty() {
+        return Some((cur_val, cur_ptr, cur_res));
+    }
+    let rest = local_pointer.strip_prefix('/')?;
+    for raw_seg in rest.split('/') {
+        let seg = unescape_json_pointer_segment(raw_seg);
+        cur_val = match cur_val {
+            Json::Object(map) => map.get(&seg)?,
+            Json::Array(arr) => arr.get(seg.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+        cur_ptr.push('/');
+        cur_ptr.push_str(&escape_json_pointer_segment(&seg));
+        if cur_val.as_object().and_then(embedded_resource_id).is_some() {
+            cur_res = cur_ptr.clone();
+        }
+    }
+    Some((cur_val, cur_ptr, cur_res))
+}
+
+/// Translate an ECMA-262 regex pattern into an equivalent Rust `fancy-regex` pattern and verify compilation.
+pub fn translate_ecma_regex(pattern: &str) -> Result<String, String> {
+    let translated = jsonschema_regex::to_rust_regex(pattern)
+        .map_err(|()| format!("invalid ECMA-262 regex `{pattern}`"))?;
+    fancy_regex::Regex::new(&translated)
+        .map_err(|err| format!("invalid regex `{pattern}`: {err}"))?;
+    Ok(translated.into_owned())
+}
+
+/// Test whether `text` matches an ECMA-262 regex pattern using the same translation and `fancy-regex` engine as `jsonschema` and Nushell `=~`.
+pub fn ecma_regex_is_match(pattern: &str, text: &str) -> Result<bool, String> {
+    let translated = jsonschema_regex::to_rust_regex(pattern)
+        .map_err(|()| format!("invalid ECMA-262 regex `{pattern}`"))?;
+    let re = fancy_regex::Regex::new(&translated)
+        .map_err(|err| format!("invalid regex `{pattern}`: {err}"))?;
+    re.is_match(text)
+        .map_err(|err| format!("failed matching regex `{pattern}`: {err}"))
+}
+
 fn compile_pattern(pattern: &str, place: &Place) -> Result<fancy_regex::Regex, Error> {
-    fancy_regex::Regex::new(pattern).map_err(|err| Error::InvalidPattern {
+    let translated = translate_ecma_regex(pattern).map_err(|why| Error::InvalidPattern {
+        place: place.describe(),
+        pattern: pattern.to_string(),
+        why,
+    })?;
+    fancy_regex::Regex::new(&translated).map_err(|err| Error::InvalidPattern {
         place: place.describe(),
         pattern: pattern.to_string(),
         why: err.to_string(),
@@ -599,21 +680,19 @@ fn pattern_matches(pattern: &str, text: &str, place: &Place) -> Result<bool, Err
     })
 }
 
-/// Validate that a schema object carrying `x-nu` declares a local numeric `type`, matching the dialect meta-schema (`vocab.schema.json`).
-fn validate_local_x_nu_type(
-    object: &serde_json::Map<String, Json>,
-    place: &Place,
-) -> Result<(), Error> {
-    if !object.contains_key("x-nu") {
+/// Validate that a schema object carrying `x-nu` declares a valid local numeric `type` and recognized `x-nu` kind/unit, matching `vocab.schema.json`.
+fn validate_local_x_nu(object: &serde_json::Map<String, Json>, place: &Place) -> Result<(), Error> {
+    let Some(nu) = object.get("x-nu") else {
         return Ok(());
-    }
-    let not_a_number = |what: String| Error::Counted {
-        place: place.describe(),
-        why: CountedError::NotANumber(what),
     };
+    let counted = |why| Error::Counted {
+        place: place.describe(),
+        why,
+    };
+    let not_a_number = |what: String| counted(CountedError::NotANumber(what));
     match object.get("type") {
-        Some(Json::String(s)) if matches!(s.as_str(), "integer" | "number") => Ok(()),
-        Some(Json::String(other)) => Err(not_a_number(other.clone())),
+        Some(Json::String(s)) if matches!(s.as_str(), "integer" | "number") => {}
+        Some(Json::String(other)) => return Err(not_a_number(other.clone())),
         Some(Json::Array(arr)) => {
             let mut has_numeric = false;
             for item in arr {
@@ -624,16 +703,37 @@ fn validate_local_x_nu_type(
                     None => return Err(not_a_number("untyped".to_string())),
                 }
             }
-            if has_numeric {
-                Ok(())
-            } else if arr.iter().any(|v| v.as_str() == Some("null")) {
-                Err(not_a_number("null".to_string()))
-            } else {
-                Err(not_a_number("untyped".to_string()))
+            if !has_numeric {
+                if arr.iter().any(|v| v.as_str() == Some("null")) {
+                    return Err(not_a_number("null".to_string()));
+                }
+                return Err(not_a_number("untyped".to_string()));
             }
         }
-        _ => Err(not_a_number("untyped".to_string())),
+        _ => return Err(not_a_number("untyped".to_string())),
     }
+    let kind = nu
+        .get("type")
+        .and_then(Json::as_str)
+        .ok_or_else(|| counted(CountedError::NoType))?;
+    let unit = nu
+        .get("unit")
+        .and_then(Json::as_str)
+        .ok_or_else(|| counted(CountedError::NoUnit))?;
+    let units = match kind {
+        "duration" => UNITS_OF_DURATION,
+        "datetime" => UNITS_OF_DATETIME,
+        "filesize" => UNITS_OF_FILESIZE,
+        other => return Err(counted(CountedError::UnknownKind(other.to_string()))),
+    };
+    if !units.contains(&unit) {
+        return Err(counted(CountedError::UnknownUnit {
+            kind: kind.to_string(),
+            unit: unit.to_string(),
+            units: units.iter().map(|u| u.to_string()).collect(),
+        }));
+    }
+    Ok(())
 }
 
 impl Reader<'_> {
@@ -692,9 +792,13 @@ impl Reader<'_> {
                 None => values.iter().collect(),
             };
             if matched.is_empty() {
-                return Err(Error::EmptyEnum {
+                return Err(Error::Unsatisfiable {
                     place: place.describe(),
+                    keyword: "enum".to_string(),
                 });
+            }
+            if matched.iter().all(|val| val.is_null()) {
+                return Ok("nothing".to_string());
             }
             if let Some(nu) = &merged.x_nu {
                 return self.counted(nu, ty, place);
@@ -715,6 +819,9 @@ impl Reader<'_> {
                     keyword: "const".to_string(),
                 });
             }
+            if value.is_null() {
+                return Ok("nothing".to_string());
+            }
             if let Some(nu) = &merged.x_nu {
                 return self.counted(nu, ty, place);
             }
@@ -726,6 +833,9 @@ impl Reader<'_> {
             return Ok(literal_type(value));
         }
         if let Some(nu) = &merged.x_nu {
+            if ty == Some("null") {
+                return Ok("nothing".to_string());
+            }
             return self.counted(nu, ty, place);
         }
         match ty {
@@ -796,8 +906,9 @@ impl Reader<'_> {
                 .filter(|t| values.iter().any(|v| value_matches_json_type(v, t)))
                 .collect();
             if kept.is_empty() {
-                return Err(Error::EmptyEnum {
+                return Err(Error::Unsatisfiable {
                     place: place.describe(),
+                    keyword: "enum".to_string(),
                 });
             }
             kept
@@ -964,7 +1075,14 @@ impl Reader<'_> {
     ) -> Result<Option<Vec<ScopedBranch>>, Error> {
         let mut branches = Vec::new();
         for item in &expr.0 {
-            if !self.collect_scoped_branches(&item.schema, &item.refs, place, &mut branches)? {
+            if !self.collect_scoped_branches(
+                &item.schema,
+                &item.pointer,
+                &item.resource_ptr,
+                &item.refs,
+                place,
+                &mut branches,
+            )? {
                 return Ok(None);
             }
         }
@@ -974,6 +1092,8 @@ impl Reader<'_> {
     fn collect_scoped_branches(
         &self,
         schema: &Json,
+        pointer: &str,
+        resource_ptr: &str,
         refs: &[String],
         place: &Place,
         branches: &mut Vec<ScopedBranch>,
@@ -982,6 +1102,11 @@ impl Reader<'_> {
             Json::Bool(false) => Ok(false),
             Json::Bool(true) => Ok(true),
             Json::Object(object) => {
+                let active_resource_ptr = if embedded_resource_id(object).is_some() {
+                    pointer
+                } else {
+                    resource_ptr
+                };
                 if let Some(reference) = object.get("$ref").and_then(Json::as_str) {
                     let Some(raw_frag) = reference.strip_prefix('#') else {
                         return Err(Error::ForeignReference {
@@ -989,24 +1114,42 @@ impl Reader<'_> {
                             reference: reference.to_string(),
                         });
                     };
-                    if !refs.iter().any(|visited| visited == reference) {
-                        let pointer = decode_uri_fragment(raw_frag);
-                        let target = self.root.pointer(&pointer).ok_or_else(|| {
-                            Error::DanglingReference {
+                    let local_pointer = decode_uri_fragment(raw_frag);
+                    let (target, target_ptr, target_res_ptr) =
+                        resolve_local_ref(self.root, active_resource_ptr, &local_pointer)
+                            .ok_or_else(|| Error::DanglingReference {
                                 place: place.describe(),
                                 reference: reference.to_string(),
-                            }
-                        })?;
+                            })?;
+                    if target_ptr != pointer && !refs.iter().any(|visited| visited == &target_ptr) {
                         let mut child_refs = refs.to_vec();
-                        child_refs.push(reference.to_string());
-                        if !self.collect_scoped_branches(target, &child_refs, place, branches)? {
+                        if !child_refs.iter().any(|visited| visited == pointer) {
+                            child_refs.push(pointer.to_string());
+                        }
+                        child_refs.push(target_ptr.clone());
+                        if !self.collect_scoped_branches(
+                            target,
+                            &target_ptr,
+                            &target_res_ptr,
+                            &child_refs,
+                            place,
+                            branches,
+                        )? {
                             return Ok(false);
                         }
                     }
                 }
                 if let Some(sub_branches) = object.get("allOf").and_then(Json::as_array) {
-                    for branch in sub_branches {
-                        if !self.collect_scoped_branches(branch, refs, place, branches)? {
+                    for (i, branch) in sub_branches.iter().enumerate() {
+                        let child_ptr = format!("{pointer}/allOf/{i}");
+                        if !self.collect_scoped_branches(
+                            branch,
+                            &child_ptr,
+                            active_resource_ptr,
+                            refs,
+                            place,
+                            branches,
+                        )? {
                             return Ok(false);
                         }
                     }
@@ -1014,6 +1157,8 @@ impl Reader<'_> {
                 if object.keys().any(|k| k != "$ref" && k != "allOf") {
                     branches.push(ScopedBranch {
                         object: object.clone(),
+                        pointer: pointer.to_string(),
+                        resource_ptr: active_resource_ptr.to_string(),
                         refs: refs.to_vec(),
                     });
                 }
@@ -1047,7 +1192,7 @@ impl Reader<'_> {
         let mut one_of: Option<(Json, Vec<ScopedSchema>)> = None;
 
         for branch in branches {
-            validate_local_x_nu_type(&branch.object, place)?;
+            validate_local_x_nu(&branch.object, place)?;
             if let Some(patterns) = branch
                 .object
                 .get("patternProperties")
@@ -1186,8 +1331,11 @@ impl Reader<'_> {
                                 None => {
                                     let scoped = arr
                                         .iter()
-                                        .map(|m| ScopedSchema {
+                                        .enumerate()
+                                        .map(|(i, m)| ScopedSchema {
                                             schema: m.clone(),
+                                            pointer: format!("{}/anyOf/{i}", branch.pointer),
+                                            resource_ptr: branch.resource_ptr.clone(),
                                             refs: branch.refs.clone(),
                                         })
                                         .collect();
@@ -1204,8 +1352,11 @@ impl Reader<'_> {
                                 None => {
                                     let scoped = arr
                                         .iter()
-                                        .map(|m| ScopedSchema {
+                                        .enumerate()
+                                        .map(|(i, m)| ScopedSchema {
                                             schema: m.clone(),
+                                            pointer: format!("{}/oneOf/{i}", branch.pointer),
+                                            resource_ptr: branch.resource_ptr.clone(),
                                             refs: branch.refs.clone(),
                                         })
                                         .collect();
@@ -1291,7 +1442,13 @@ impl Reader<'_> {
             if let Some(addl) = b.object.get("additionalProperties")
                 && addl.is_object()
             {
-                push_unique_scoped(&mut addl_schemas, addl.clone(), &b.refs);
+                push_unique_scoped(
+                    &mut addl_schemas,
+                    addl.clone(),
+                    format!("{}/additionalProperties", b.pointer),
+                    &b.resource_ptr,
+                    &b.refs,
+                );
                 if let Some(patterns) = b.object.get("patternProperties").and_then(Json::as_object)
                 {
                     for pat in patterns.keys() {
@@ -1357,7 +1514,17 @@ impl Reader<'_> {
                         if prop == &Json::Bool(false) {
                             prop_false = true;
                         } else if prop != &Json::Bool(true) {
-                            push_unique_scoped(&mut constraints, prop.clone(), &b.refs);
+                            push_unique_scoped(
+                                &mut constraints,
+                                prop.clone(),
+                                format!(
+                                    "{}/properties/{}",
+                                    b.pointer,
+                                    escape_json_pointer_segment(&name)
+                                ),
+                                &b.resource_ptr,
+                                &b.refs,
+                            );
                         }
                     }
                     if let Some(patterns) =
@@ -1372,6 +1539,12 @@ impl Reader<'_> {
                                     push_unique_scoped(
                                         &mut constraints,
                                         pat_schema.clone(),
+                                        format!(
+                                            "{}/patternProperties/{}",
+                                            b.pointer,
+                                            escape_json_pointer_segment(pat)
+                                        ),
+                                        &b.resource_ptr,
                                         &b.refs,
                                     );
                                 }
@@ -1382,7 +1555,13 @@ impl Reader<'_> {
                         && let Some(addl) = b.object.get("additionalProperties")
                         && addl.is_object()
                     {
-                        push_unique_scoped(&mut constraints, addl.clone(), &b.refs);
+                        push_unique_scoped(
+                            &mut constraints,
+                            addl.clone(),
+                            format!("{}/additionalProperties", b.pointer),
+                            &b.resource_ptr,
+                            &b.refs,
+                        );
                     }
                 }
                 if prop_false {
@@ -1419,7 +1598,17 @@ impl Reader<'_> {
                 }
                 let mut constraints: Vec<ScopedSchema> = Vec::new();
                 if pat_schema != &Json::Bool(true) {
-                    push_unique_scoped(&mut constraints, pat_schema.clone(), &b.refs);
+                    push_unique_scoped(
+                        &mut constraints,
+                        pat_schema.clone(),
+                        format!(
+                            "{}/patternProperties/{}",
+                            b.pointer,
+                            escape_json_pointer_segment(pat)
+                        ),
+                        &b.resource_ptr,
+                        &b.refs,
+                    );
                 }
                 let excluded_from_addl = any_addl_false || addl_exclude_patterns.contains(pat);
                 if excluded_from_addl {
@@ -1445,7 +1634,13 @@ impl Reader<'_> {
                         if let Some(addl) = other.object.get("additionalProperties")
                             && addl.is_object()
                         {
-                            push_unique_scoped(&mut constraints, addl.clone(), &other.refs);
+                            push_unique_scoped(
+                                &mut constraints,
+                                addl.clone(),
+                                format!("{}/additionalProperties", other.pointer),
+                                &other.resource_ptr,
+                                &other.refs,
+                            );
                         }
                     }
                     if forbidden_by_other {
@@ -1477,7 +1672,13 @@ impl Reader<'_> {
             if let Some(items) = b.object.get("items")
                 && items.is_object()
             {
-                push_unique_scoped(&mut tail_schemas, items.clone(), &b.refs);
+                push_unique_scoped(
+                    &mut tail_schemas,
+                    items.clone(),
+                    format!("{}/items", b.pointer),
+                    &b.resource_ptr,
+                    &b.refs,
+                );
             }
         }
         let prefix_items = if has_any_prefix {
@@ -1487,9 +1688,11 @@ impl Reader<'_> {
                 let mut forbidden = false;
                 for b in branches {
                     let b_prefix = b.object.get("prefixItems").and_then(Json::as_array);
-                    let constraint = match b_prefix {
-                        Some(arr) if idx < arr.len() => arr.get(idx),
-                        _ => b.object.get("items"),
+                    let (constraint, child_ptr) = match b_prefix {
+                        Some(arr) if idx < arr.len() => {
+                            (arr.get(idx), format!("{}/prefixItems/{idx}", b.pointer))
+                        }
+                        _ => (b.object.get("items"), format!("{}/items", b.pointer)),
                     };
                     match constraint {
                         Some(Json::Bool(false)) => {
@@ -1497,9 +1700,13 @@ impl Reader<'_> {
                             break;
                         }
                         Some(Json::Bool(true)) | None => {}
-                        Some(schema) => {
-                            push_unique_scoped(&mut idx_schemas, schema.clone(), &b.refs)
-                        }
+                        Some(schema) => push_unique_scoped(
+                            &mut idx_schemas,
+                            schema.clone(),
+                            child_ptr,
+                            &b.resource_ptr,
+                            &b.refs,
+                        ),
                     }
                 }
                 if forbidden {
@@ -1571,6 +1778,8 @@ impl Reader<'_> {
             if !stripped.is_empty() {
                 sibling_branches.push(ScopedBranch {
                     object: stripped,
+                    pointer: b.pointer.clone(),
+                    resource_ptr: b.resource_ptr.clone(),
                     refs: b.refs.clone(),
                 });
             }
@@ -1584,7 +1793,14 @@ impl Reader<'_> {
                 .and_then(Json::as_str)
                 .map(str::to_string);
             let mut combined = sibling_branches.clone();
-            if !self.collect_scoped_branches(&member.schema, &member.refs, place, &mut combined)? {
+            if !self.collect_scoped_branches(
+                &member.schema,
+                &member.pointer,
+                &member.resource_ptr,
+                &member.refs,
+                place,
+                &mut combined,
+            )? {
                 continue;
             }
             if combined.is_empty() {
@@ -2257,13 +2473,23 @@ fn intersect_types(before: &[&str], allowed: &[&str]) -> Vec<Json> {
     kept.into_iter().map(|s| Json::String(s.into())).collect()
 }
 
-fn push_unique_scoped(out: &mut Vec<ScopedSchema>, schema: Json, refs: &[String]) {
-    if !out
-        .iter()
-        .any(|existing| existing.schema == schema && existing.refs == refs)
-    {
+fn push_unique_scoped(
+    out: &mut Vec<ScopedSchema>,
+    schema: Json,
+    pointer: String,
+    resource_ptr: &str,
+    refs: &[String],
+) {
+    if !out.iter().any(|existing| {
+        existing.schema == schema
+            && existing.pointer == pointer
+            && existing.resource_ptr == resource_ptr
+            && existing.refs == refs
+    }) {
         out.push(ScopedSchema {
             schema,
+            pointer,
+            resource_ptr: resource_ptr.to_string(),
             refs: refs.to_vec(),
         });
     }
@@ -2796,7 +3022,7 @@ mod tests {
         ));
         assert!(matches!(
             shape(r#"{"type": "string", "enum": [1, 2]}"#),
-            Err(Error::EmptyEnum { .. })
+            Err(Error::Unsatisfiable { .. })
         ));
         assert!(
             shape(
@@ -3571,5 +3797,201 @@ mod tests {
                 exclude_patterns: vec![],
             }]
         );
+    }
+
+    #[test]
+    fn ecma_regex_translation_matches_ascii_digits_only() {
+        // Re-review #2 blocker 3: `\d` in ECMA-262 matches ASCII `[0-9]` only,
+        // never Arabic-Indic `٢` (U+0662).
+        assert_eq!(translate_ecma_regex(r"^\d+$").unwrap(), "^[0-9]+$");
+        assert!(ecma_regex_is_match(r"^\d+$", "42").unwrap());
+        assert!(!ecma_regex_is_match(r"^\d+$", "٢").unwrap());
+
+        // Cross-branch `allOf`: `"٢"` is NOT matched by branch 1's `^\d+$`,
+        // so it receives branch 1's `additionalProperties` date-time conversion,
+        // whereas ASCII `"7"` IS matched by `^\d+$` and stays a plain string.
+        let schema = r#"{
+            "type": "object",
+            "allOf": [
+                {"properties": {"٢": {"type": "string"}, "7": {"type": "string"}}},
+                {
+                    "patternProperties": {"^\\d+$": true},
+                    "additionalProperties": {"type": "string", "format": "date-time"}
+                }
+            ]
+        }"#;
+        let s = shape(schema).unwrap();
+        assert_eq!(
+            s.ty.0,
+            "record<\"٢\": oneof<datetime, nothing>, \"7\": oneof<string, nothing>>"
+        );
+        assert_eq!(s.conversions.len(), 2);
+    }
+
+    #[test]
+    fn nested_id_resolves_local_refs_against_embedded_resource() {
+        // Re-review #2 blocker 4: `#/$defs/N` inside `sub` resolves against
+        // `sub`'s embedded `$id` resource, not the outer document root.
+        let schema = r##"{
+            "$id": "https://example.test/outer",
+            "$defs": {"N": true},
+            "type": "object",
+            "properties": {
+                "sub": {
+                    "$id": "https://example.test/inner",
+                    "$defs": {"N": {"type": "integer"}},
+                    "$ref": "#/$defs/N"
+                }
+            }
+        }"##;
+        let s = shape(schema).unwrap();
+        assert_eq!(s.ty.0, "record<sub: oneof<int, nothing>>");
+
+        // Embedded `$id` self-reference terminates cleanly.
+        let self_ref = r##"{
+            "type": "object",
+            "properties": {
+                "sub": {
+                    "$id": "https://example.test/inner",
+                    "$ref": "#"
+                }
+            }
+        }"##;
+        assert_eq!(shape(self_ref).unwrap().ty.0, "record<sub: any>");
+
+        // Relative nested `$id` with an `x-nu` definition resolves locally too.
+        let rel_id = r##"{
+            "$defs": {"N": {"type": "string"}},
+            "type": "object",
+            "required": ["sub"],
+            "properties": {
+                "sub": {
+                    "$id": "inner.json",
+                    "$defs": {"N": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}},
+                    "$ref": "#/$defs/N"
+                }
+            }
+        }"##;
+        let rel = shape(rel_id).unwrap();
+        assert_eq!(rel.ty.0, "record<sub: duration>");
+        assert_eq!(rel.conversions.len(), 1);
+    }
+
+    #[test]
+    fn nullable_x_nu_narrowed_to_null_by_oneof_or_allof_succeeds() {
+        // Re-review #2 blocker 5: narrowing a nullable numeric `x-nu` to `null`
+        // suppresses numeric conversion on the null branch.
+        let oneof_schema = r#"{
+            "type": ["integer", "null"],
+            "x-nu": {"type": "duration", "unit": "ms"},
+            "oneOf": [{"type": "integer"}, {"type": "null"}]
+        }"#;
+        let s = shape(oneof_schema).unwrap();
+        assert_eq!(s.ty.0, "oneof<duration, nothing>");
+        assert_eq!(s.conversions.len(), 1);
+        assert_eq!(s.conversions[0].ty, "duration");
+        assert_eq!(s.conversions[0].unit.as_deref(), Some("ms"));
+        assert_eq!(s.conversions[0].nullable, vec![0]);
+
+        let allof_schema = r#"{
+            "allOf": [
+                {"type": ["integer", "null"], "x-nu": {"type": "duration", "unit": "ms"}},
+                {"type": "null"}
+            ]
+        }"#;
+        let s2 = shape(allof_schema).unwrap();
+        assert_eq!(s2.ty.0, "nothing");
+        assert!(s2.conversions.is_empty());
+
+        let const_null = r#"{
+            "type": ["integer", "null"],
+            "x-nu": {"type": "duration", "unit": "ms"},
+            "const": null
+        }"#;
+        let s3 = shape(const_null).unwrap();
+        assert_eq!(s3.ty.0, "nothing");
+        assert!(s3.conversions.is_empty());
+
+        // Still reject invalid local `x-nu` even when narrowed to `null`.
+        let bad_unit = r#"{
+            "allOf": [
+                {"type": ["integer", "null"], "x-nu": {"type": "duration", "unit": "parsecs"}},
+                {"type": "null"}
+            ]
+        }"#;
+        assert!(matches!(
+            shape(bad_unit),
+            Err(Error::Counted {
+                why: CountedError::UnknownUnit { .. },
+                ..
+            })
+        ));
+        let pure_null = r#"{"type": "null", "x-nu": {"type": "duration", "unit": "ms"}}"#;
+        assert!(matches!(
+            shape(pure_null),
+            Err(Error::Counted {
+                why: CountedError::NotANumber(_),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn incompatible_nonempty_enum_is_unsatisfiable_for_optional_containers() {
+        // Re-review #2 blocker 8: non-empty enum with zero values matching `type`
+        // is `Unsatisfiable`, not `EmptyEnum`, so optional containers still succeed.
+        let opt_prop = r#"{
+            "type": "object",
+            "properties": {"x": {"type": "integer", "enum": ["hello"]}}
+        }"#;
+        let s = shape(opt_prop).unwrap();
+        assert_eq!(s.ty.0, "record");
+        assert!(s.fills.is_empty());
+
+        // Required incompatible enum still propagates `Unsatisfiable`.
+        let req_prop = r#"{
+            "type": "object",
+            "required": ["x"],
+            "properties": {"x": {"type": "integer", "enum": ["hello"]}}
+        }"#;
+        assert!(matches!(shape(req_prop), Err(Error::Unsatisfiable { .. })));
+
+        // Optional `prefixItems` and `items` with incompatible non-empty enum allow `[]`.
+        let prefix = r#"{
+            "type": "array",
+            "prefixItems": [{"type": "integer", "enum": ["hello"]}]
+        }"#;
+        assert_eq!(shape(prefix).unwrap().ty.0, "list<any>");
+        let prefix_req = r#"{
+            "type": "array",
+            "minItems": 1,
+            "prefixItems": [{"type": "integer", "enum": ["hello"]}]
+        }"#;
+        assert!(matches!(
+            shape(prefix_req),
+            Err(Error::Unsatisfiable { .. })
+        ));
+
+        let items = r#"{
+            "type": "array",
+            "items": {"type": ["integer", "boolean"], "enum": ["hello"]}
+        }"#;
+        assert_eq!(shape(items).unwrap().ty.0, "list<any>");
+        let items_req = r#"{
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": ["integer", "boolean"], "enum": ["hello"]}
+        }"#;
+        assert!(matches!(shape(items_req), Err(Error::Unsatisfiable { .. })));
+
+        // Explicitly empty `"enum": []` still returns `Error::EmptyEnum`.
+        let empty_enum_opt = r#"{
+            "type": "object",
+            "properties": {"x": {"type": "integer", "enum": []}}
+        }"#;
+        assert!(matches!(
+            shape(empty_enum_opt),
+            Err(Error::EmptyEnum { .. })
+        ));
     }
 }

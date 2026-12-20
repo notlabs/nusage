@@ -4102,6 +4102,7 @@ version = "0.2.0"
 dependencies = [
  "fancy-regex",
  "jsonschema",
+ "jsonschema-regex",
  "nu-utils",
  "serde",
  "serde_json",

@@ -51,6 +51,7 @@ nu-plugin = "0.117.0"
 nu-plugin-test-support = "0.117.0"
 # Output schemas, and the corpus test's vectors. A schema's properties keep their order.
 jsonschema = { version = "0.65", default-features = false }
+jsonschema-regex = "0.65"
 fancy-regex = "0.20"
 serde_json = { version = "1", features = ["preserve_order"] }
 # The printer's templates. 0.20 is the first release whose `quote!` sees line breaks on stable.

@@ -1189,7 +1189,9 @@ fn step_stage(steps: &[Step], conversion: &Conversion) -> Result<Expr, SyntaxErr
                     guards.push(format!("($__k in [{excl}])"));
                 }
                 for pat in exclude_patterns {
-                    guards.push(format!("($__k =~ {})", nuon_str(pat)));
+                    let translated =
+                        nushell_schema::translate_ecma_regex(pat).map_err(SyntaxError)?;
+                    guards.push(format!("($__k =~ {})", nuon_str(&translated)));
                 }
                 format!(
                     "(if {} {{ $__v }} else {{ $__v | {inner_line} }})",

@@ -550,6 +550,41 @@ cmd "plain-tag-with-converted-kind" {
 """#
     }
 }
+
+cmd "ascii-digit-pattern" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "object",
+  "patternProperties": {"^\\d+$": true},
+  "additionalProperties": {"type": "string", "format": "date-time"}
+}
+"""#
+    }
+}
+
+cmd "nullable-x-nu-oneof" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": ["integer", "null"],
+  "x-nu": {"type": "duration", "unit": "ms"},
+  "oneOf": [{"type": "integer"}, {"type": "null"}]
+}
+"""#
+    }
+}
+
+cmd "incompat-enum-opt" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "object",
+  "properties": {"x": {"type": "integer", "enum": ["hello"]}}
+}
+"""#
+    }
+}
 "#####;
 
     let spec_path = dir.path().join("demo.usage.kdl");
@@ -940,6 +975,28 @@ cmd "plain-tag-with-converted-kind" {
     let rec = v.as_record().unwrap();
     assert_eq!(rec["kind"].as_duration().unwrap(), 1_000_000);
     assert!(rec["val"].as_date().is_ok());
+
+    // 21. Re-review #2 blocker 3: ECMA-262 `\d` excludes ASCII `"7"` only; Arabic-Indic `"٢"`
+    // converts via `additionalProperties` to datetime in Nu 0.117.
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo ascii-digit-pattern",
+        r#"{"٢": "2026-03-22T01:02:03Z", "7": 9}"#,
+    );
+    let rec = v.as_record().unwrap();
+    assert!(rec["٢"].as_date().is_ok());
+    assert_eq!(rec["7"].as_int().unwrap(), 9);
+
+    // 22. Re-review #2 blocker 5: nullable `x-nu` narrowed by `oneOf` decodes both `5` and `null`.
+    let v = run_module_cmd(&bin_dir, &module_path, "demo nullable-x-nu-oneof", "5");
+    assert_eq!(v.as_duration().unwrap(), 5_000_000);
+    let v = run_module_cmd(&bin_dir, &module_path, "demo nullable-x-nu-oneof", "null");
+    assert!(v.is_nothing());
+
+    // 23. Re-review #2 blocker 8: optional property with incompatible non-empty enum allows `{}`.
+    let v = run_module_cmd(&bin_dir, &module_path, "demo incompat-enum-opt", "{}");
+    assert!(v.as_record().unwrap().is_empty());
 }
 
 fn run_schema_value(schema: &str, nuon_input: &str) -> std::process::Output {
@@ -1218,4 +1275,148 @@ fn schema_value_cli_enforces_all_soundness_boundaries() {
             .code(),
         Some(2)
     );
+
+    // Re-review #2 blocker 1: recursive union and conditional terminate cleanly without stack overflow.
+    let rec_union = r##"{"anyOf":[{"$ref":"#"},{"type":"integer"}]}"##;
+    let ok_rec = run_schema_value(rec_union, "1");
+    assert!(
+        ok_rec.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_rec.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ok_rec.stdout).trim(), "1");
+    assert_eq!(run_schema_value(rec_union, "1ms").status.code(), Some(1));
+
+    let rec_cond = r##"{"type":"object","if":true,"then":{"$ref":"#"}}"##;
+    let ok_cond = run_schema_value(rec_cond, "{}");
+    assert!(
+        ok_cond.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_cond.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ok_cond.stdout).trim(), "{}");
+
+    // Re-review #2 blocker 2: 40 nested `allOf` wrappers still reject `1ms`.
+    let mut deep = serde_json::json!({"type": "integer"});
+    for _ in 0..40 {
+        deep = serde_json::json!({"allOf": [deep]});
+    }
+    let deep_str = deep.to_string();
+    assert!(run_schema_value(&deep_str, "7").status.success());
+    assert_eq!(run_schema_value(&deep_str, "1ms").status.code(), Some(1));
+
+    // Re-review #2 blocker 3: ECMA-262 `\d` matches ASCII digits only, so `"٢"` hits
+    // `additionalProperties`.
+    let arabic_int = r#"{"type":"object","patternProperties":{"^\\d+$":true},"additionalProperties":{"type":"integer"}}"#;
+    assert_eq!(
+        run_schema_value(arabic_int, r#"{"٢": 1ms}"#).status.code(),
+        Some(1)
+    );
+    assert!(
+        run_schema_value(arabic_int, r#"{"٢": 42}"#)
+            .status
+            .success()
+    );
+
+    let arabic_dt = r#"{"type":"object","patternProperties":{"^\\d+$":true},"additionalProperties":{"type":"string","format":"date-time"}}"#;
+    let ok_arabic_dt = run_schema_value(arabic_dt, r#"{"٢": 2026-03-22T01:02:03Z, "7": 9}"#);
+    assert!(
+        ok_arabic_dt.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_arabic_dt.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_arabic_dt.stdout).unwrap(),
+        serde_json::json!({"٢": "2026-03-22T01:02:03+00:00", "7": 9})
+    );
+
+    // Re-review #2 blocker 4: nested `$id` resolves `#/$defs/N` locally against inner resource.
+    let nested_id = r##"{
+        "$id":"https://example.test/outer",
+        "$defs":{"N":true},
+        "type":"object",
+        "properties":{
+            "sub":{
+                "$id":"https://example.test/inner",
+                "$defs":{"N":{"type":"integer"}},
+                "$ref":"#/$defs/N"
+            }
+        }
+    }"##;
+    assert_eq!(
+        run_schema_value(nested_id, "{sub: 1ms}").status.code(),
+        Some(1)
+    );
+    let ok_id = run_schema_value(nested_id, "{sub: 42}");
+    assert!(
+        ok_id.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_id.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_id.stdout).unwrap(),
+        serde_json::json!({"sub": 42})
+    );
+
+    // Re-review #2 blocker 5: nullable `x-nu` narrowed to null by `oneOf` or `allOf`.
+    let nullable_oneof = r#"{"type":["integer","null"],"x-nu":{"type":"duration","unit":"ms"},"oneOf":[{"type":"integer"},{"type":"null"}]}"#;
+    let ok_ms = run_schema_value(nullable_oneof, "5ms");
+    assert!(
+        ok_ms.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_ms.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ok_ms.stdout).trim(), "5");
+    let ok_null = run_schema_value(nullable_oneof, "null");
+    assert!(
+        ok_null.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_null.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ok_null.stdout).trim(), "null");
+
+    // Re-review #2 blocker 6: double-nested `oneOf` restores padded base64url `const: "AQ=="`.
+    let nested_b64url = r#"{"oneOf":[{"oneOf":[{"type":"object","required":["data"],"properties":{"data":{"type":"string","contentEncoding":"base64url","const":"AQ=="}}}]}]}"#;
+    let ok_b64 = run_schema_value(nested_b64url, "{data: 0x[01]}");
+    assert!(
+        ok_b64.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_b64.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_b64.stdout).unwrap(),
+        serde_json::json!({"data": "AQ=="})
+    );
+
+    // Re-review #2 blocker 7: sibling `oneOf` conversion authorizes child `anyOf` leaf.
+    let sibling_auth = r#"{
+        "type":"object",
+        "properties":{"n":{"anyOf":[{"type":"integer"},{"type":"null"}]}},
+        "oneOf":[{"properties":{"n":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}}}]
+    }"#;
+    let ok_auth = run_schema_value(sibling_auth, "{n: 1ms}");
+    assert!(
+        ok_auth.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_auth.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_auth.stdout).unwrap(),
+        serde_json::json!({"n": 1})
+    );
+
+    // Re-review #2 blocker 8: incompatible non-empty enum on optional property allows `{}`.
+    let opt_incompat =
+        r#"{"type":"object","properties":{"x":{"type":"integer","enum":["hello"]}}}"#;
+    let ok_empty = run_schema_value(opt_incompat, "{}");
+    assert!(
+        ok_empty.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_empty.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ok_empty.stdout).trim(), "{}");
+
+    // Non-blocking RFC 3339 `format: "duration"` rejects fractional and negative durations.
+    assert_eq!(run_schema_value(iso_dur, "500ms").status.code(), Some(1));
+    assert_eq!(run_schema_value(iso_dur, "-1sec").status.code(), Some(1));
 }

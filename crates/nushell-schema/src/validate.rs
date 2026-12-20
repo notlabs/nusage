@@ -468,4 +468,42 @@ mod tests {
             })
         ));
     }
+
+    #[test]
+    fn subschema_validator_resolves_nested_id_resources_locally() {
+        let root = json!({
+            "$id": "https://example.test/outer",
+            "$defs": {"N": true},
+            "type": "object",
+            "properties": {
+                "sub": {
+                    "$id": "https://example.test/inner",
+                    "$defs": {"N": {"type": "integer"}},
+                    "$ref": "#/$defs/N",
+                    "oneOf": [
+                        {"$ref": "#/$defs/N"},
+                        {"type": "null"}
+                    ]
+                },
+                "rel": {
+                    "$id": "rel-inner.json",
+                    "$defs": {"N": {"type": "string"}},
+                    "$ref": "#/$defs/N"
+                }
+            }
+        });
+        let mut eval = SubschemaValidator::new(&root).unwrap();
+        assert_eq!(eval.is_valid("/properties/sub", &json!(42)), Ok(true));
+        assert_eq!(eval.is_valid("/properties/sub", &json!("bad")), Ok(false));
+        assert_eq!(
+            eval.is_valid("/properties/sub/oneOf/0", &json!(42)),
+            Ok(true)
+        );
+        assert_eq!(
+            eval.is_valid("/properties/sub/oneOf/0", &json!("bad")),
+            Ok(false)
+        );
+        assert_eq!(eval.is_valid("/properties/rel", &json!("ok")), Ok(true));
+        assert_eq!(eval.is_valid("/properties/rel", &json!(42)), Ok(false));
+    }
 }
