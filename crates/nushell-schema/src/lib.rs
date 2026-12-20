@@ -7,7 +7,8 @@
 //! A string with `format: date-time` becomes a datetime, one with `format: duration` becomes a duration, one with `contentEncoding: base64` or `base64url` becomes binary, and a number with `x-nu` becomes what it counts.
 //! `anyOf`, `oneOf` and a list of types are `oneof<…>`; `enum` and `const` take the type of their values (after any format, encoding or `x-nu` conversion); a local `$ref` is followed together with any sibling keywords.
 //! `allOf` is read as the one schema its branches describe together: their properties and required names combined, as OpenAPI writes inheritance, and an error where they cannot all hold.
-//! What the reader does not read is `any`: `not`, conditionals, `patternProperties`.
+//! What the reader does not read is `any`: `not` and conditionals.
+//! `patternProperties` excludes matching keys from sibling `additionalProperties` and rejects conversions inside pattern schemas.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

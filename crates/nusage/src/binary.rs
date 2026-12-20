@@ -1165,16 +1165,36 @@ fn step_stage(steps: &[Step], conversion: &Conversion) -> Result<Expr, SyntaxErr
         Step::Index { index } => Ok(Expr::Raw(format!(
             "do {{ let __v = $in; if ($__v | length) > {index} {{ $__v | update {index} {{ {inner_line} }} }} else {{ $__v }} }}"
         ))),
-        Step::Values { exclude } => {
-            let val_expr = if exclude.is_empty() {
+        Step::Values {
+            exclude,
+            exclude_patterns,
+        } => {
+            let val_expr = if exclude.is_empty() && exclude_patterns.is_empty() {
                 format!("($__v | {inner_line})")
-            } else {
+            } else if exclude_patterns.is_empty() {
                 let excl = exclude
                     .iter()
                     .map(|k| nuon_str(k))
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!("(if $__k in [{excl}] {{ $__v }} else {{ $__v | {inner_line} }})")
+            } else {
+                let mut guards = Vec::new();
+                if !exclude.is_empty() {
+                    let excl = exclude
+                        .iter()
+                        .map(|k| nuon_str(k))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    guards.push(format!("($__k in [{excl}])"));
+                }
+                for pat in exclude_patterns {
+                    guards.push(format!("($__k =~ {})", nuon_str(pat)));
+                }
+                format!(
+                    "(if {} {{ $__v }} else {{ $__v | {inner_line} }})",
+                    guards.join(" or ")
+                )
             };
             Ok(Expr::Raw(format!(
                 "items {{|__k, __v| [$__k {val_expr}] }} | into record"

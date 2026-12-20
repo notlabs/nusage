@@ -54,11 +54,14 @@ pub enum Step {
         /// The zero-based element index.
         index: usize,
     },
-    /// Every dynamic property value of an object (`additionalProperties`), skipping fixed `properties`.
+    /// Every dynamic property value of an object (`additionalProperties`), skipping fixed `properties` and sibling `patternProperties`.
     Values {
         /// Fixed property names excluded from `additionalProperties`.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         exclude: Vec<String>,
+        /// Regex patterns (from sibling `patternProperties`) excluded from `additionalProperties`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        exclude_patterns: Vec<String>,
     },
     /// Stop and leave `null` untouched when the current value is `null`.
     IfNotNull,
@@ -181,6 +184,29 @@ pub enum Error {
         /// The union keyword.
         keyword: String,
     },
+    /// A conversion inside `patternProperties`, where overlapping regexes can disagree on how to convert a property.
+    #[error(
+        "{place}: a {what} inside `patternProperties` `{pattern}` cannot be converted after \
+         decoding"
+    )]
+    ConvertedInPattern {
+        /// Where in the value.
+        place: String,
+        /// The regex pattern.
+        pattern: String,
+        /// The conversion's type.
+        what: String,
+    },
+    /// A `patternProperties` key that is not a valid regular expression.
+    #[error("{place}: invalid `patternProperties` regex `{pattern}`: {why}")]
+    InvalidPattern {
+        /// Where in the value.
+        place: String,
+        /// The invalid regex pattern.
+        pattern: String,
+        /// Why compilation failed.
+        why: String,
+    },
     /// An `x-nu` the vocabulary does not allow.
     #[error("{place}: {why}")]
     Counted {
@@ -240,9 +266,9 @@ pub fn shape_of(schema: &Json) -> Result<Shape, Error> {
         root: schema,
         fills: Vec::new(),
         conversions: Vec::new(),
-        refs: vec!["#".to_string()],
     };
-    let ty = reader.node(schema, &Place::top())?;
+    let root_expr = SchemaExpr::single(schema.clone(), vec!["#".to_string()]);
+    let ty = reader.eval_expr(&root_expr, &Place::top())?;
     Ok(Shape {
         ty: NuType(ty),
         fills: reader.fills,
@@ -250,23 +276,68 @@ pub fn shape_of(schema: &Json) -> Result<Shape, Error> {
     })
 }
 
-struct Merged {
+/// A JSON Schema node paired with the `$ref` ancestry active along the path that produced it.
+#[derive(Clone, PartialEq)]
+struct ScopedSchema {
     schema: Json,
     refs: Vec<String>,
 }
 
+/// One or more independently scoped schema nodes that must all hold simultaneously (`allOf`).
+#[derive(Clone)]
+struct SchemaExpr(Vec<ScopedSchema>);
+
+impl SchemaExpr {
+    fn single(schema: Json, refs: Vec<String>) -> Self {
+        Self(vec![ScopedSchema { schema, refs }])
+    }
+}
+
+#[derive(Clone)]
+struct ScopedBranch {
+    object: serde_json::Map<String, Json>,
+    refs: Vec<String>,
+}
+
+#[derive(Clone)]
+enum MergedItems {
+    False,
+    Schema(SchemaExpr),
+}
+
+#[derive(Clone)]
+struct MergedNode {
+    branches: Vec<ScopedBranch>,
+    ty: Option<Json>,
+    required: Vec<String>,
+    min_items: Option<u64>,
+    max_items: Option<u64>,
+    enum_values: Option<Vec<Json>>,
+    const_value: Option<Json>,
+    x_nu: Option<Json>,
+    format: Option<String>,
+    content_encoding: Option<String>,
+    discriminator: Option<Json>,
+    any_of: Option<(Json, Vec<ScopedSchema>)>,
+    one_of: Option<(Json, Vec<ScopedSchema>)>,
+    properties: Option<Vec<(String, SchemaExpr)>>,
+    has_additional_properties: bool,
+    additional_properties: Option<(SchemaExpr, Vec<String>)>,
+    has_pattern_properties: bool,
+    pattern_checks: Vec<(String, SchemaExpr)>,
+    prefix_items: Option<Vec<SchemaExpr>>,
+    items: Option<MergedItems>,
+}
+
 struct UnionMember {
-    schema: Json,
+    merged: MergedNode,
     raw_ref: Option<String>,
-    expanded_refs: Vec<String>,
 }
 
 struct Reader<'a> {
     root: &'a Json,
     fills: Vec<Fill>,
     conversions: Vec<Conversion>,
-    /// The `$ref`s being followed, to stop at a cycle.
-    refs: Vec<String>,
 }
 
 /// Where in the value a schema node sits: its cell path, whether a list or a union of several shapes stands between it and the top (where no fill reaches), whether an undiscriminated union stands above it (where conversions cannot run), the prefixes of its path that may be null or are tables, and the full navigation steps when crossing lists, tuples, dynamic maps, or discriminated unions.
@@ -382,9 +453,12 @@ impl Place {
         }
     }
 
-    fn map_values(&self, exclude: Vec<String>) -> Self {
+    fn map_values(&self, exclude: Vec<String>, exclude_patterns: Vec<String>) -> Self {
         let mut steps = self.steps.clone();
-        steps.push(Step::Values { exclude });
+        steps.push(Step::Values {
+            exclude,
+            exclude_patterns,
+        });
         Place {
             path: self.path.clone(),
             in_list: true,
@@ -464,10 +538,12 @@ fn is_constraining_keyword(key: &str) -> bool {
             | "oneOf"
             | "type"
             | "properties"
+            | "patternProperties"
             | "required"
             | "additionalProperties"
             | "items"
             | "prefixItems"
+            | "minItems"
             | "maxItems"
             | "enum"
             | "const"
@@ -478,33 +554,112 @@ fn is_constraining_keyword(key: &str) -> bool {
     )
 }
 
+fn decode_uri_fragment(fragment: &str) -> String {
+    let bytes = fragment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| fragment.to_string())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn compile_pattern(pattern: &str, place: &Place) -> Result<fancy_regex::Regex, Error> {
+    fancy_regex::Regex::new(pattern).map_err(|err| Error::InvalidPattern {
+        place: place.describe(),
+        pattern: pattern.to_string(),
+        why: err.to_string(),
+    })
+}
+
+fn pattern_matches(pattern: &str, text: &str, place: &Place) -> Result<bool, Error> {
+    let re = compile_pattern(pattern, place)?;
+    re.is_match(text).map_err(|err| Error::InvalidPattern {
+        place: place.describe(),
+        pattern: pattern.to_string(),
+        why: err.to_string(),
+    })
+}
+
+/// Validate that a schema object carrying `x-nu` declares a local numeric `type`, matching the dialect meta-schema (`vocab.schema.json`).
+fn validate_local_x_nu_type(
+    object: &serde_json::Map<String, Json>,
+    place: &Place,
+) -> Result<(), Error> {
+    if !object.contains_key("x-nu") {
+        return Ok(());
+    }
+    let not_a_number = |what: String| Error::Counted {
+        place: place.describe(),
+        why: CountedError::NotANumber(what),
+    };
+    match object.get("type") {
+        Some(Json::String(s)) if matches!(s.as_str(), "integer" | "number") => Ok(()),
+        Some(Json::String(other)) => Err(not_a_number(other.clone())),
+        Some(Json::Array(arr)) => {
+            let mut has_numeric = false;
+            for item in arr {
+                match item.as_str() {
+                    Some("integer" | "number") => has_numeric = true,
+                    Some("null") => {}
+                    Some(other) => return Err(not_a_number(other.to_string())),
+                    None => return Err(not_a_number("untyped".to_string())),
+                }
+            }
+            if has_numeric {
+                Ok(())
+            } else if arr.iter().any(|v| v.as_str() == Some("null")) {
+                Err(not_a_number("null".to_string()))
+            } else {
+                Err(not_a_number("untyped".to_string()))
+            }
+        }
+        _ => Err(not_a_number("untyped".to_string())),
+    }
+}
+
 impl Reader<'_> {
-    fn node(&mut self, schema: &Json, place: &Place) -> Result<String, Error> {
-        let Some(object) = schema.as_object() else {
-            // `true` and `false` schemas, or nonsense.
-            return Ok("any".to_string());
+    fn eval_expr(&mut self, expr: &SchemaExpr, place: &Place) -> Result<String, Error> {
+        let Some(branches) = self.collect_expr_branches(expr, place)? else {
+            return Err(Error::Unsatisfiable {
+                place: place.describe(),
+                keyword: "false".to_string(),
+            });
         };
-        if object.contains_key("allOf") {
-            let merged = self.merged(object, place)?;
-            return self.with_refs(&merged.refs, |this| this.node(&merged.schema, place));
+        if branches.is_empty() {
+            return Ok("any".to_string());
         }
-        if let Some(reference) = object.get("$ref").and_then(Json::as_str) {
-            let has_siblings = object
-                .keys()
-                .any(|key| key != "$ref" && is_constraining_keyword(key));
-            if has_siblings {
-                let merged = self.merged(object, place)?;
-                return self.with_refs(&merged.refs, |this| this.node(&merged.schema, place));
-            }
-            return self.reference(reference, place);
+        let merged = self.merge_branches(&branches, place)?;
+        self.eval_merged(&merged, place)
+    }
+
+    fn eval_merged(&mut self, merged: &MergedNode, place: &Place) -> Result<String, Error> {
+        if let Some((_, members)) = &merged.any_of {
+            return self.union("anyOf", members, merged, place);
         }
-        for union in ["anyOf", "oneOf"] {
-            if let Some(members) = object.get(union).and_then(Json::as_array) {
-                return self.union(union, members, object, place);
-            }
+        if let Some((_, members)) = &merged.one_of {
+            return self.union("oneOf", members, merged, place);
         }
         let mut types: Vec<&str> = Vec::new();
-        match object.get("type") {
+        match merged.ty.as_ref() {
             Some(Json::String(one)) => types.push(one.as_str()),
             Some(Json::Array(many)) => {
                 for ty in many.iter().filter_map(Json::as_str) {
@@ -520,10 +675,10 @@ impl Reader<'_> {
             types.retain(|ty| *ty != "integer");
         }
         if types.len() > 1 {
-            return self.multi_type(object, &types, place);
+            return self.multi_type(merged, &types, place);
         }
         let ty = types.first().copied();
-        if let Some(values) = object.get("enum").and_then(Json::as_array) {
+        if let Some(values) = &merged.enum_values {
             if values.is_empty() {
                 return Err(Error::EmptyEnum {
                     place: place.describe(),
@@ -541,17 +696,17 @@ impl Reader<'_> {
                     place: place.describe(),
                 });
             }
-            if let Some(nu) = object.get("x-nu") {
+            if let Some(nu) = &merged.x_nu {
                 return self.counted(nu, ty, place);
             }
             if let Some(converted) =
-                self.string_conversion_for_literals(object, ty, &matched, place)?
+                self.string_conversion_for_literals(merged, ty, &matched, place)?
             {
                 return Ok(converted);
             }
             return Ok(oneof(matched.into_iter().map(literal_type).collect()));
         }
-        if let Some(value) = object.get("const") {
+        if let Some(value) = &merged.const_value {
             if let Some(t) = ty
                 && !value_matches_json_type(value, t)
             {
@@ -560,23 +715,23 @@ impl Reader<'_> {
                     keyword: "const".to_string(),
                 });
             }
-            if let Some(nu) = object.get("x-nu") {
+            if let Some(nu) = &merged.x_nu {
                 return self.counted(nu, ty, place);
             }
             if let Some(converted) =
-                self.string_conversion_for_literals(object, ty, &[value], place)?
+                self.string_conversion_for_literals(merged, ty, &[value], place)?
             {
                 return Ok(converted);
             }
             return Ok(literal_type(value));
         }
-        if let Some(nu) = object.get("x-nu") {
+        if let Some(nu) = &merged.x_nu {
             return self.counted(nu, ty, place);
         }
         match ty {
-            Some("object") => self.object(object, place),
-            Some("array") => self.array(object, place),
-            Some("string") => Ok(self.string_type(object, place)),
+            Some("object") => self.object(merged, place),
+            Some("array") => self.array(merged, place),
+            Some("string") => Ok(self.string_type(merged, place)),
             Some("integer") => Ok("int".to_string()),
             Some("number") => Ok("number".to_string()),
             Some("boolean") => Ok("bool".to_string()),
@@ -585,41 +740,26 @@ impl Reader<'_> {
                 place: place.describe(),
                 ty: other.to_string(),
             }),
-            None if object.contains_key("properties")
-                || object.contains_key("additionalProperties") =>
+            None if merged.properties.is_some()
+                || merged.has_additional_properties
+                || merged.has_pattern_properties =>
             {
-                self.object(object, place)
+                self.object(merged, place)
             }
-            None if object.contains_key("items") || object.contains_key("prefixItems") => {
-                self.array(object, place)
+            None if merged.items.is_some() || merged.prefix_items.is_some() => {
+                self.array(merged, place)
             }
             None => Ok("any".to_string()),
         }
     }
 
-    fn with_refs<T>(
-        &mut self,
-        extra: &[String],
-        f: impl FnOnce(&mut Self) -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        let prev_len = self.refs.len();
-        for r in extra {
-            if !self.refs.iter().any(|seen| seen == r) {
-                self.refs.push(r.clone());
-            }
-        }
-        let res = f(self);
-        self.refs.truncate(prev_len);
-        res
-    }
-
     fn multi_type(
         &mut self,
-        object: &serde_json::Map<String, Json>,
+        merged: &MergedNode,
         types: &[&str],
         place: &Place,
     ) -> Result<String, Error> {
-        if let Some(values) = object.get("enum").and_then(Json::as_array)
+        if let Some(values) = &merged.enum_values
             && values.is_empty()
         {
             return Err(Error::EmptyEnum {
@@ -627,7 +767,7 @@ impl Reader<'_> {
             });
         }
         // Validate `x-nu` before splitting branches: every non-null type must be numeric.
-        if object.contains_key("x-nu") {
+        if merged.x_nu.is_some() {
             let mut has_numeric = false;
             for &ty in types {
                 match ty {
@@ -649,91 +789,116 @@ impl Reader<'_> {
             }
         }
         // Filter branches when `enum` or `const` narrows the active JSON types.
-        let active_types: Vec<&str> =
-            if let Some(values) = object.get("enum").and_then(Json::as_array) {
-                let kept: Vec<&str> = types
-                    .iter()
-                    .copied()
-                    .filter(|t| values.iter().any(|v| value_matches_json_type(v, t)))
-                    .collect();
-                if kept.is_empty() {
-                    return Err(Error::EmptyEnum {
-                        place: place.describe(),
-                    });
-                }
-                kept
-            } else if let Some(val) = object.get("const") {
-                let kept: Vec<&str> = types
-                    .iter()
-                    .copied()
-                    .filter(|t| value_matches_json_type(val, t))
-                    .collect();
-                if kept.is_empty() {
-                    return Err(Error::Unsatisfiable {
-                        place: place.describe(),
-                        keyword: "const".to_string(),
-                    });
-                }
-                kept
-            } else {
-                types.to_vec()
-            };
+        let active_types: Vec<&str> = if let Some(values) = &merged.enum_values {
+            let kept: Vec<&str> = types
+                .iter()
+                .copied()
+                .filter(|t| values.iter().any(|v| value_matches_json_type(v, t)))
+                .collect();
+            if kept.is_empty() {
+                return Err(Error::EmptyEnum {
+                    place: place.describe(),
+                });
+            }
+            kept
+        } else if let Some(val) = &merged.const_value {
+            let kept: Vec<&str> = types
+                .iter()
+                .copied()
+                .filter(|t| value_matches_json_type(val, t))
+                .collect();
+            if kept.is_empty() {
+                return Err(Error::Unsatisfiable {
+                    place: place.describe(),
+                    keyword: "const".to_string(),
+                });
+            }
+            kept
+        } else {
+            types.to_vec()
+        };
 
         let nullable = active_types.contains(&"null");
-        let place = place.or_null(nullable);
+        let base_place = place.or_null(nullable);
         let non_null_count = active_types.iter().filter(|ty| **ty != "null").count();
-        let place = if non_null_count > 1 {
-            place.undiscriminated_member()
+        let member_place = if non_null_count > 1 {
+            base_place.undiscriminated_member()
         } else {
-            place
+            base_place.clone()
         };
         let before = self.conversions.len();
         let mut members = Vec::new();
+        let mut first_unsat = None;
         for &ty in &active_types {
             if ty == "null" {
                 members.push("nothing".to_string());
                 continue;
             }
-            let mut one = object.clone();
-            one.insert("type".into(), Json::String(ty.to_string()));
-            if let Some(Json::Array(values)) = one.get("enum").cloned() {
-                let filtered: Vec<Json> = values
-                    .into_iter()
-                    .filter(|v| value_matches_json_type(v, ty))
-                    .collect();
-                one.insert("enum".into(), Json::Array(filtered));
+            let mut one = merged.clone();
+            one.ty = Some(Json::String(ty.to_string()));
+            if let Some(values) = &mut one.enum_values {
+                values.retain(|v| value_matches_json_type(v, ty));
             }
             if ty != "string" {
-                one.remove("format");
-                one.remove("contentEncoding");
+                one.format = None;
+                one.content_encoding = None;
             }
             if ty != "object" {
-                one.remove("properties");
-                one.remove("required");
-                one.remove("additionalProperties");
+                one.properties = None;
+                one.required.clear();
+                one.has_additional_properties = false;
+                one.additional_properties = None;
+                one.has_pattern_properties = false;
+                one.pattern_checks.clear();
             }
             if ty != "array" {
-                one.remove("items");
-                one.remove("prefixItems");
-                one.remove("maxItems");
+                one.items = None;
+                one.prefix_items = None;
+                one.min_items = None;
+                one.max_items = None;
             }
-            members.push(self.node(&Json::Object(one), &place)?);
+            let fills_len = self.fills.len();
+            let convs_len = self.conversions.len();
+            match self.eval_merged(&one, &member_place) {
+                Ok(t) => members.push(t),
+                Err(err @ Error::Unsatisfiable { .. }) => {
+                    self.fills.truncate(fills_len);
+                    self.conversions.truncate(convs_len);
+                    if first_unsat.is_none() {
+                        first_unsat = Some(err);
+                    }
+                }
+                Err(other) => return Err(other),
+            }
         }
-        self.converted_in_union(&place, before)?;
+        if members.is_empty() {
+            return Err(first_unsat.unwrap_or_else(|| Error::Unsatisfiable {
+                place: place.describe(),
+                keyword: "type".to_string(),
+            }));
+        }
+        let surviving_non_null = members.iter().filter(|m| m.as_str() != "nothing").count();
+        if (place.in_undiscriminated_union || surviving_non_null > 1)
+            && self.conversions.len() > before
+        {
+            let what = self.conversions[before].ty.clone();
+            return Err(Error::ConvertedInUnion {
+                place: member_place.describe(),
+                what,
+            });
+        }
         Ok(oneof(members))
     }
 
-    fn string_conversion_kind(
-        object: &serde_json::Map<String, Json>,
-    ) -> Option<(&'static str, &'static str)> {
-        if let Some(format) = object.get("format").and_then(Json::as_str) {
+    fn string_conversion_kind(merged: &MergedNode) -> Option<(&'static str, &'static str)> {
+        if let Some(format) = merged.format.as_deref() {
             match format {
                 "date-time" => return Some(("datetime", "datetime")),
                 "duration" => return Some(("iso-duration", "duration")),
                 _ => {}
             }
         }
-        if let Some(encoding) = object.get("contentEncoding").and_then(Json::as_str) {
+        if let Some(encoding) = merged.content_encoding.as_deref() {
             match encoding {
                 "base64" => return Some(("base64", "binary")),
                 "base64url" => return Some(("base64url", "binary")),
@@ -743,8 +908,8 @@ impl Reader<'_> {
         None
     }
 
-    fn string_type(&mut self, object: &serde_json::Map<String, Json>, place: &Place) -> String {
-        if let Some((conv_ty, nu_ty)) = Self::string_conversion_kind(object) {
+    fn string_type(&mut self, merged: &MergedNode, place: &Place) -> String {
+        if let Some((conv_ty, nu_ty)) = Self::string_conversion_kind(merged) {
             self.convert(place, conv_ty, None);
             nu_ty.to_string()
         } else {
@@ -755,12 +920,12 @@ impl Reader<'_> {
     /// Apply string `format` / `contentEncoding` conversions to an `enum` or `const` schema when its allowed values include strings.
     fn string_conversion_for_literals(
         &mut self,
-        object: &serde_json::Map<String, Json>,
+        merged: &MergedNode,
         ty: Option<&str>,
         values: &[&Json],
         place: &Place,
     ) -> Result<Option<String>, Error> {
-        let Some((conv_ty, nu_ty)) = Self::string_conversion_kind(object) else {
+        let Some((conv_ty, nu_ty)) = Self::string_conversion_kind(merged) else {
             return Ok(None);
         };
         if let Some(t) = ty
@@ -790,123 +955,114 @@ impl Reader<'_> {
         }
     }
 
-    fn reference(&mut self, reference: &str, place: &Place) -> Result<String, Error> {
-        let Some(pointer) = reference.strip_prefix('#') else {
-            return Err(Error::ForeignReference {
-                place: place.describe(),
-                reference: reference.to_string(),
-            });
-        };
-        if self.refs.iter().any(|seen| seen == reference) {
-            // A recursive schema: the value has no finite type.
-            return Ok("any".to_string());
-        }
-        let target = self
-            .root
-            .pointer(pointer)
-            .ok_or_else(|| Error::DanglingReference {
-                place: place.describe(),
-                reference: reference.to_string(),
-            })?
-            .clone();
-        self.refs.push(reference.to_string());
-        let ty = self.node(&target, place);
-        self.refs.pop();
-        ty
-    }
-
-    /// The one schema an `allOf` (or `$ref` with siblings) and the keywords beside it describe together: every branch holds, so branch-local `properties`/`additionalProperties` and `prefixItems`/`items` are intersected per property and per index, required names are combined, and the type is what every branch allows.
-    /// A keyword the reader reads that two branches set differently is an error: no value has two formats.
-    /// What the reader does not read is left out, a branch that refers to itself adds nothing on the second visit, and every expanded `$ref` is returned so callers retain cycle tracking through merged traversal.
-    fn merged<'a>(
-        &'a self,
-        object: &'a serde_json::Map<String, Json>,
+    /// Collect all object branches from `expr`, expanding local `$ref` and `allOf` with strictly per-branch cycle ancestry.
+    /// Returns `Ok(None)` when any branch is literal `false` (unsatisfiable).
+    fn collect_expr_branches(
+        &self,
+        expr: &SchemaExpr,
         place: &Place,
-    ) -> Result<Merged, Error> {
-        let mut seen = self.refs.clone();
-        let mut expanded = Vec::new();
+    ) -> Result<Option<Vec<ScopedBranch>>, Error> {
         let mut branches = Vec::new();
-        self.collect_object_branches(object, place, &mut seen, &mut expanded, &mut branches)?;
-        let schema = self.merge_branches(&branches, place)?;
-        Ok(Merged {
-            schema,
-            refs: expanded,
-        })
+        for item in &expr.0 {
+            if !self.collect_scoped_branches(&item.schema, &item.refs, place, &mut branches)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(branches))
     }
 
-    fn collect_branches<'a>(
-        &'a self,
-        schema: &'a Json,
+    fn collect_scoped_branches(
+        &self,
+        schema: &Json,
+        refs: &[String],
         place: &Place,
-        seen: &mut Vec<String>,
-        expanded: &mut Vec<String>,
-        branches: &mut Vec<&'a serde_json::Map<String, Json>>,
-    ) -> Result<(), Error> {
-        let Some(object) = schema.as_object() else {
-            // `true` constrains nothing; `false` is read as nothing too.
-            return Ok(());
-        };
-        self.collect_object_branches(object, place, seen, expanded, branches)
-    }
-
-    fn collect_object_branches<'a>(
-        &'a self,
-        object: &'a serde_json::Map<String, Json>,
-        place: &Place,
-        seen: &mut Vec<String>,
-        expanded: &mut Vec<String>,
-        branches: &mut Vec<&'a serde_json::Map<String, Json>>,
-    ) -> Result<(), Error> {
-        if let Some(reference) = object.get("$ref").and_then(Json::as_str) {
-            let Some(pointer) = reference.strip_prefix('#') else {
-                return Err(Error::ForeignReference {
-                    place: place.describe(),
-                    reference: reference.to_string(),
-                });
-            };
-            if !seen.iter().any(|visited| visited == reference) {
-                let target =
-                    self.root
-                        .pointer(pointer)
-                        .ok_or_else(|| Error::DanglingReference {
+        branches: &mut Vec<ScopedBranch>,
+    ) -> Result<bool, Error> {
+        match schema {
+            Json::Bool(false) => Ok(false),
+            Json::Bool(true) => Ok(true),
+            Json::Object(object) => {
+                if let Some(reference) = object.get("$ref").and_then(Json::as_str) {
+                    let Some(raw_frag) = reference.strip_prefix('#') else {
+                        return Err(Error::ForeignReference {
                             place: place.describe(),
                             reference: reference.to_string(),
+                        });
+                    };
+                    if !refs.iter().any(|visited| visited == reference) {
+                        let pointer = decode_uri_fragment(raw_frag);
+                        let target = self.root.pointer(&pointer).ok_or_else(|| {
+                            Error::DanglingReference {
+                                place: place.describe(),
+                                reference: reference.to_string(),
+                            }
                         })?;
-                seen.push(reference.to_string());
-                if !expanded.iter().any(|r| r == reference) {
-                    expanded.push(reference.to_string());
+                        let mut child_refs = refs.to_vec();
+                        child_refs.push(reference.to_string());
+                        if !self.collect_scoped_branches(target, &child_refs, place, branches)? {
+                            return Ok(false);
+                        }
+                    }
                 }
-                self.collect_branches(target, place, seen, expanded, branches)?;
+                if let Some(sub_branches) = object.get("allOf").and_then(Json::as_array) {
+                    for branch in sub_branches {
+                        if !self.collect_scoped_branches(branch, refs, place, branches)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                if object.keys().any(|k| k != "$ref" && k != "allOf") {
+                    branches.push(ScopedBranch {
+                        object: object.clone(),
+                        refs: refs.to_vec(),
+                    });
+                }
+                Ok(true)
             }
+            _ => Ok(true),
         }
-        if let Some(sub_branches) = object.get("allOf").and_then(Json::as_array) {
-            for branch in sub_branches {
-                self.collect_branches(branch, place, seen, expanded, branches)?;
-            }
-        }
-        if object.keys().any(|k| k != "$ref" && k != "allOf") {
-            branches.push(object);
-        }
-        Ok(())
     }
 
     fn merge_branches(
         &self,
-        branches: &[&serde_json::Map<String, Json>],
+        branches: &[ScopedBranch],
         place: &Place,
-    ) -> Result<Json, Error> {
-        let mut into = serde_json::Map::new();
+    ) -> Result<MergedNode, Error> {
         let unsatisfiable = |keyword: &str| Error::Unsatisfiable {
             place: place.describe(),
             keyword: keyword.to_string(),
         };
 
-        for object in branches {
-            for (keyword, value) in *object {
+        let mut ty: Option<Json> = None;
+        let mut required: Vec<String> = Vec::new();
+        let mut min_items: Option<u64> = None;
+        let mut max_items: Option<u64> = None;
+        let mut enum_values: Option<Vec<Json>> = None;
+        let mut const_value: Option<Json> = None;
+        let mut x_nu: Option<Json> = None;
+        let mut format: Option<String> = None;
+        let mut content_encoding: Option<String> = None;
+        let mut discriminator: Option<Json> = None;
+        let mut any_of: Option<(Json, Vec<ScopedSchema>)> = None;
+        let mut one_of: Option<(Json, Vec<ScopedSchema>)> = None;
+
+        for branch in branches {
+            validate_local_x_nu_type(&branch.object, place)?;
+            if let Some(patterns) = branch
+                .object
+                .get("patternProperties")
+                .and_then(Json::as_object)
+            {
+                for pat in patterns.keys() {
+                    let _ = compile_pattern(pat, place)?;
+                }
+            }
+            for (keyword, value) in &branch.object {
                 match keyword.as_str() {
                     "$ref"
                     | "allOf"
                     | "properties"
+                    | "patternProperties"
                     | "additionalProperties"
                     | "items"
                     | "prefixItems" => {}
@@ -914,14 +1070,9 @@ impl Reader<'_> {
                         let Some(names) = value.as_array() else {
                             continue;
                         };
-                        let known = into
-                            .entry("required")
-                            .or_insert_with(|| Json::Array(Vec::new()));
-                        if let Some(known) = known.as_array_mut() {
-                            for name in names {
-                                if !known.contains(name) {
-                                    known.push(name.clone());
-                                }
+                        for name in names.iter().filter_map(Json::as_str) {
+                            if !required.iter().any(|r| r == name) {
+                                required.push(name.to_string());
                             }
                         }
                     }
@@ -931,7 +1082,7 @@ impl Reader<'_> {
                             Json::Array(many) => many.iter().filter_map(Json::as_str).collect(),
                             _ => continue,
                         };
-                        let kept: Vec<Json> = match into.get("type") {
+                        let kept: Vec<Json> = match &ty {
                             None => allowed
                                 .into_iter()
                                 .map(|s| Json::String(s.into()))
@@ -947,20 +1098,20 @@ impl Reader<'_> {
                                 .map(|s| Json::String(s.into()))
                                 .collect(),
                         };
-                        let ty = match kept.len() {
+                        ty = Some(match kept.len() {
                             0 => return Err(unsatisfiable("type")),
                             1 => kept.into_iter().next().unwrap(),
                             _ => Json::Array(kept),
-                        };
-                        into.insert("type".into(), ty);
+                        });
+                    }
+                    "minItems" => {
+                        if let Some(n) = value.as_u64() {
+                            min_items = Some(min_items.map_or(n, |prev| prev.max(n)));
+                        }
                     }
                     "maxItems" => {
                         if let Some(n) = value.as_u64() {
-                            let merged_max = match into.get("maxItems").and_then(Json::as_u64) {
-                                Some(prev) => prev.min(n),
-                                None => n,
-                            };
-                            into.insert("maxItems".into(), Json::from(merged_max));
+                            max_items = Some(max_items.map_or(n, |prev| prev.min(n)));
                         }
                     }
                     "enum" => {
@@ -972,49 +1123,97 @@ impl Reader<'_> {
                                 place: place.describe(),
                             });
                         }
-                        if let Some(c) = into.get("const")
+                        if let Some(c) = &const_value
                             && !incoming.iter().any(|v| json_values_equal(v, c))
                         {
                             return Err(unsatisfiable("enum"));
                         }
-                        match into.get("enum").and_then(Json::as_array) {
+                        match &mut enum_values {
                             None => {
-                                into.insert("enum".into(), Json::Array(incoming.clone()));
+                                enum_values = Some(incoming.clone());
                             }
                             Some(before) => {
-                                let kept: Vec<Json> = before
-                                    .iter()
-                                    .filter(|a| incoming.iter().any(|b| json_values_equal(a, b)))
-                                    .cloned()
-                                    .collect();
-                                if kept.is_empty() {
+                                before.retain(|a| incoming.iter().any(|b| json_values_equal(a, b)));
+                                if before.is_empty() {
                                     return Err(unsatisfiable("enum"));
                                 }
-                                into.insert("enum".into(), Json::Array(kept));
                             }
                         }
                     }
                     "const" => {
-                        if let Some(en) = into.get("enum").and_then(Json::as_array)
+                        if let Some(en) = &enum_values
                             && !en.iter().any(|v| json_values_equal(v, value))
                         {
                             return Err(unsatisfiable("const"));
                         }
-                        match into.get("const") {
-                            None => {
-                                into.insert("const".into(), value.clone());
-                            }
+                        match &const_value {
+                            None => const_value = Some(value.clone()),
                             Some(before) if json_values_equal(before, value) => {}
                             Some(_) => return Err(unsatisfiable("const")),
                         }
                     }
-                    "anyOf" | "oneOf" | "x-nu" | "format" | "contentEncoding" | "discriminator" => {
-                        match into.get(keyword) {
-                            None => {
-                                into.insert(keyword.clone(), value.clone());
+                    "x-nu" => match &x_nu {
+                        None => x_nu = Some(value.clone()),
+                        Some(before) if before == value => {}
+                        Some(_) => return Err(unsatisfiable("x-nu")),
+                    },
+                    "format" => {
+                        if let Some(s) = value.as_str() {
+                            match &format {
+                                None => format = Some(s.to_string()),
+                                Some(before) if before == s => {}
+                                Some(_) => return Err(unsatisfiable("format")),
                             }
-                            Some(before) if before == value => {}
-                            Some(_) => return Err(unsatisfiable(keyword)),
+                        }
+                    }
+                    "contentEncoding" => {
+                        if let Some(s) = value.as_str() {
+                            match &content_encoding {
+                                None => content_encoding = Some(s.to_string()),
+                                Some(before) if before == s => {}
+                                Some(_) => return Err(unsatisfiable("contentEncoding")),
+                            }
+                        }
+                    }
+                    "discriminator" => match &discriminator {
+                        None => discriminator = Some(value.clone()),
+                        Some(before) if before == value => {}
+                        Some(_) => return Err(unsatisfiable("discriminator")),
+                    },
+                    "anyOf" => {
+                        if let Some(arr) = value.as_array() {
+                            match &any_of {
+                                None => {
+                                    let scoped = arr
+                                        .iter()
+                                        .map(|m| ScopedSchema {
+                                            schema: m.clone(),
+                                            refs: branch.refs.clone(),
+                                        })
+                                        .collect();
+                                    any_of = Some((value.clone(), scoped));
+                                }
+                                Some((before, _)) if before == value => {}
+                                Some(_) => return Err(unsatisfiable("anyOf")),
+                            }
+                        }
+                    }
+                    "oneOf" => {
+                        if let Some(arr) = value.as_array() {
+                            match &one_of {
+                                None => {
+                                    let scoped = arr
+                                        .iter()
+                                        .map(|m| ScopedSchema {
+                                            schema: m.clone(),
+                                            refs: branch.refs.clone(),
+                                        })
+                                        .collect();
+                                    one_of = Some((value.clone(), scoped));
+                                }
+                                Some((before, _)) if before == value => {}
+                                Some(_) => return Err(unsatisfiable("oneOf")),
+                            }
                         }
                     }
                     // Not read: a description, a numeric bound, etc.
@@ -1023,15 +1222,42 @@ impl Reader<'_> {
             }
         }
 
-        // Intersect `properties` and `additionalProperties` respecting each branch's own
-        // `properties` exclusions: a property declared in one branch still receives another
-        // branch's `additionalProperties` when that branch does not declare the property itself.
+        // Across multiple merged branches, if `type` and `enum` disagree completely, the conjunction is unsatisfiable.
+        if branches.len() > 1
+            && let (Some(ty_val), Some(en)) = (&ty, &enum_values)
+        {
+            let allowed: Vec<&str> = match ty_val {
+                Json::String(s) => vec![s.as_str()],
+                Json::Array(arr) => arr.iter().filter_map(Json::as_str).collect(),
+                _ => Vec::new(),
+            };
+            if !allowed.is_empty()
+                && !en
+                    .iter()
+                    .any(|v| allowed.iter().any(|t| value_matches_json_type(v, t)))
+            {
+                return Err(unsatisfiable("enum"));
+            }
+        }
+
+        // Intersect `properties`, `patternProperties`, and `additionalProperties` respecting each
+        // branch's own exclusions: a property declared in one branch still receives another
+        // branch's `additionalProperties` unless that branch declares it in `properties` or
+        // matches it via `patternProperties`.
         let has_any_props = branches
             .iter()
-            .any(|b| b.get("properties").is_some_and(Json::is_object));
+            .any(|b| b.object.get("properties").is_some_and(Json::is_object));
+        let has_pattern_properties = branches.iter().any(|b| {
+            b.object
+                .get("patternProperties")
+                .is_some_and(Json::is_object)
+        });
+        let has_additional_properties = branches
+            .iter()
+            .any(|b| b.object.contains_key("additionalProperties"));
         let mut prop_names: Vec<String> = Vec::new();
         for b in branches {
-            if let Some(props) = b.get("properties").and_then(Json::as_object) {
+            if let Some(props) = b.object.get("properties").and_then(Json::as_object) {
                 for name in props.keys() {
                     if !prop_names.contains(name) {
                         prop_names.push(name.clone());
@@ -1039,26 +1265,44 @@ impl Reader<'_> {
                 }
             }
         }
-        let branch_has_prop = |b: &serde_json::Map<String, Json>, name: &str| -> bool {
-            b.get("properties")
+        let branch_has_prop = |b: &ScopedBranch, name: &str| -> bool {
+            b.object
+                .get("properties")
                 .and_then(Json::as_object)
                 .is_some_and(|props| props.contains_key(name))
         };
+        let branch_matches_pattern = |b: &ScopedBranch, name: &str| -> Result<bool, Error> {
+            let Some(patterns) = b.object.get("patternProperties").and_then(Json::as_object) else {
+                return Ok(false);
+            };
+            for pat in patterns.keys() {
+                if pattern_matches(pat, name, place)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
         let any_addl_false = branches
             .iter()
-            .any(|b| b.get("additionalProperties") == Some(&Json::Bool(false)));
-        let any_addl_true = branches
-            .iter()
-            .any(|b| b.get("additionalProperties") == Some(&Json::Bool(true)));
-        let mut addl_schemas: Vec<Json> = Vec::new();
+            .any(|b| b.object.get("additionalProperties") == Some(&Json::Bool(false)));
+        let mut addl_schemas: Vec<ScopedSchema> = Vec::new();
+        let mut addl_exclude_patterns: Vec<String> = Vec::new();
         for b in branches {
-            if let Some(addl) = b.get("additionalProperties")
+            if let Some(addl) = b.object.get("additionalProperties")
                 && addl.is_object()
             {
-                push_unique_schema(&mut addl_schemas, addl);
+                push_unique_scoped(&mut addl_schemas, addl.clone(), &b.refs);
+                if let Some(patterns) = b.object.get("patternProperties").and_then(Json::as_object)
+                {
+                    for pat in patterns.keys() {
+                        if !addl_exclude_patterns.contains(pat) {
+                            addl_exclude_patterns.push(pat.clone());
+                        }
+                    }
+                }
             }
         }
-        let strictly_object = match into.get("type") {
+        let strictly_object = match &ty {
             None => true,
             Some(Json::String(s)) => s == "object",
             Some(Json::Array(arr)) => {
@@ -1066,69 +1310,150 @@ impl Reader<'_> {
             }
             _ => false,
         };
-        if any_addl_false
-            && strictly_object
-            && let Some(reqs) = into.get("required").and_then(Json::as_array)
-        {
-            for req in reqs.iter().filter_map(Json::as_str) {
-                let forbidden = branches.iter().any(|b| {
-                    b.get("additionalProperties") == Some(&Json::Bool(false))
+        if any_addl_false && strictly_object {
+            for req in &required {
+                let mut forbidden = false;
+                for b in branches {
+                    if b.object.get("additionalProperties") == Some(&Json::Bool(false))
                         && !branch_has_prop(b, req)
-                });
+                        && !branch_matches_pattern(b, req)?
+                    {
+                        forbidden = true;
+                        break;
+                    }
+                }
                 if forbidden {
                     return Err(unsatisfiable("additionalProperties"));
                 }
             }
         }
-        if has_any_props {
-            let mut merged_props = serde_json::Map::new();
+        let properties = if has_any_props {
+            let mut merged_props = Vec::new();
             for name in prop_names {
-                let forbidden_by_addl = branches.iter().any(|b| {
-                    b.get("additionalProperties") == Some(&Json::Bool(false))
+                let mut forbidden_by_addl = false;
+                for b in branches {
+                    if b.object.get("additionalProperties") == Some(&Json::Bool(false))
                         && !branch_has_prop(b, &name)
-                });
+                        && !branch_matches_pattern(b, &name)?
+                    {
+                        forbidden_by_addl = true;
+                        break;
+                    }
+                }
                 if forbidden_by_addl {
                     continue;
                 }
-                let mut constraints: Vec<Json> = Vec::new();
+                let mut constraints: Vec<ScopedSchema> = Vec::new();
                 let mut prop_false = false;
                 for b in branches {
+                    let mut matched_local = false;
                     if let Some(prop) = b
+                        .object
                         .get("properties")
                         .and_then(Json::as_object)
                         .and_then(|props| props.get(&name))
                     {
+                        matched_local = true;
                         if prop == &Json::Bool(false) {
                             prop_false = true;
                         } else if prop != &Json::Bool(true) {
-                            push_unique_schema(&mut constraints, prop);
+                            push_unique_scoped(&mut constraints, prop.clone(), &b.refs);
                         }
-                    } else if let Some(addl) = b.get("additionalProperties")
+                    }
+                    if let Some(patterns) =
+                        b.object.get("patternProperties").and_then(Json::as_object)
+                    {
+                        for (pat, pat_schema) in patterns {
+                            if pattern_matches(pat, &name, place)? {
+                                matched_local = true;
+                                if pat_schema == &Json::Bool(false) {
+                                    prop_false = true;
+                                } else if pat_schema != &Json::Bool(true) {
+                                    push_unique_scoped(
+                                        &mut constraints,
+                                        pat_schema.clone(),
+                                        &b.refs,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if !matched_local
+                        && let Some(addl) = b.object.get("additionalProperties")
                         && addl.is_object()
                     {
-                        push_unique_schema(&mut constraints, addl);
+                        push_unique_scoped(&mut constraints, addl.clone(), &b.refs);
                     }
                 }
                 if prop_false {
-                    let is_req = into
-                        .get("required")
-                        .and_then(Json::as_array)
-                        .is_some_and(|reqs| reqs.iter().any(|r| r.as_str() == Some(name.as_str())));
+                    let is_req = required.iter().any(|r| r == &name);
                     if is_req && strictly_object {
                         return Err(unsatisfiable("properties"));
                     }
                     continue;
                 }
-                merged_props.insert(name, combine_schemas(constraints));
+                merged_props.push((name, SchemaExpr(constraints)));
             }
-            into.insert("properties".into(), Json::Object(merged_props));
-        }
-        if any_addl_false {
-            into.insert("additionalProperties".into(), Json::Bool(false));
-        } else if !addl_schemas.is_empty() {
-            into.insert("additionalProperties".into(), combine_schemas(addl_schemas));
-        } else if any_addl_true {
-            into.insert("additionalProperties".into(), Json::Bool(true));
+            Some(merged_props)
+        } else {
+            None
+        };
+
+        let additional_properties = if any_addl_false || addl_schemas.is_empty() {
+            None
+        } else {
+            Some((SchemaExpr(addl_schemas), addl_exclude_patterns.clone()))
+        };
+
+        // Collect `patternProperties` subschemas to check for unsupported conversions (including
+        // sibling-branch `additionalProperties` that would apply to keys excluded from the merged
+        // `additionalProperties` pass).
+        let mut pattern_checks = Vec::new();
+        for (bi, b) in branches.iter().enumerate() {
+            let Some(patterns) = b.object.get("patternProperties").and_then(Json::as_object) else {
+                continue;
+            };
+            for (pat, pat_schema) in patterns {
+                if pat_schema == &Json::Bool(false) {
+                    continue;
+                }
+                let mut constraints: Vec<ScopedSchema> = Vec::new();
+                if pat_schema != &Json::Bool(true) {
+                    push_unique_scoped(&mut constraints, pat_schema.clone(), &b.refs);
+                }
+                let excluded_from_addl = any_addl_false || addl_exclude_patterns.contains(pat);
+                if excluded_from_addl {
+                    let mut forbidden_by_other = false;
+                    for (other_i, other) in branches.iter().enumerate() {
+                        if other_i == bi {
+                            continue;
+                        }
+                        let other_has_same_pat = other
+                            .object
+                            .get("patternProperties")
+                            .and_then(Json::as_object)
+                            .is_some_and(|p| p.contains_key(pat));
+                        if other_has_same_pat {
+                            continue;
+                        }
+                        if other.object.get("additionalProperties") == Some(&Json::Bool(false))
+                            && !other.object.contains_key("patternProperties")
+                        {
+                            forbidden_by_other = true;
+                            break;
+                        }
+                        if let Some(addl) = other.object.get("additionalProperties")
+                            && addl.is_object()
+                        {
+                            push_unique_scoped(&mut constraints, addl.clone(), &other.refs);
+                        }
+                    }
+                    if forbidden_by_other {
+                        continue;
+                    }
+                }
+                pattern_checks.push((pat.clone(), SchemaExpr(constraints)));
+            }
         }
 
         // Intersect `prefixItems` and `items` respecting each branch's own prefix length: a
@@ -1137,37 +1462,34 @@ impl Reader<'_> {
         // `prefixItems`.
         let has_any_prefix = branches
             .iter()
-            .any(|b| b.get("prefixItems").is_some_and(Json::is_array));
+            .any(|b| b.object.get("prefixItems").is_some_and(Json::is_array));
         let max_prefix_len = branches
             .iter()
-            .filter_map(|b| b.get("prefixItems").and_then(Json::as_array))
+            .filter_map(|b| b.object.get("prefixItems").and_then(Json::as_array))
             .map(Vec::len)
             .max()
             .unwrap_or(0);
         let tail_false = branches
             .iter()
-            .any(|b| b.get("items") == Some(&Json::Bool(false)));
-        let tail_true = branches
-            .iter()
-            .any(|b| b.get("items") == Some(&Json::Bool(true)));
-        let mut tail_schemas: Vec<Json> = Vec::new();
+            .any(|b| b.object.get("items") == Some(&Json::Bool(false)));
+        let mut tail_schemas: Vec<ScopedSchema> = Vec::new();
         for b in branches {
-            if let Some(items) = b.get("items")
+            if let Some(items) = b.object.get("items")
                 && items.is_object()
             {
-                push_unique_schema(&mut tail_schemas, items);
+                push_unique_scoped(&mut tail_schemas, items.clone(), &b.refs);
             }
         }
-        if has_any_prefix {
+        let prefix_items = if has_any_prefix {
             let mut merged_prefix = Vec::new();
             for idx in 0..max_prefix_len {
-                let mut idx_schemas: Vec<Json> = Vec::new();
+                let mut idx_schemas: Vec<ScopedSchema> = Vec::new();
                 let mut forbidden = false;
                 for b in branches {
-                    let b_prefix = b.get("prefixItems").and_then(Json::as_array);
+                    let b_prefix = b.object.get("prefixItems").and_then(Json::as_array);
                     let constraint = match b_prefix {
                         Some(arr) if idx < arr.len() => arr.get(idx),
-                        _ => b.get("items"),
+                        _ => b.object.get("items"),
                     };
                     match constraint {
                         Some(Json::Bool(false)) => {
@@ -1175,38 +1497,59 @@ impl Reader<'_> {
                             break;
                         }
                         Some(Json::Bool(true)) | None => {}
-                        Some(schema) => push_unique_schema(&mut idx_schemas, schema),
+                        Some(schema) => {
+                            push_unique_scoped(&mut idx_schemas, schema.clone(), &b.refs)
+                        }
                     }
                 }
                 if forbidden {
                     let limit = idx as u64;
-                    let merged_max = match into.get("maxItems").and_then(Json::as_u64) {
-                        Some(prev) => prev.min(limit),
-                        None => limit,
-                    };
-                    into.insert("maxItems".into(), Json::from(merged_max));
+                    max_items = Some(max_items.map_or(limit, |prev| prev.min(limit)));
                     break;
                 }
-                merged_prefix.push(combine_schemas(idx_schemas));
+                merged_prefix.push(SchemaExpr(idx_schemas));
             }
-            into.insert("prefixItems".into(), Json::Array(merged_prefix));
-        }
-        if tail_false {
-            into.insert("items".into(), Json::Bool(false));
+            Some(merged_prefix)
+        } else {
+            None
+        };
+        let items = if tail_false {
+            Some(MergedItems::False)
         } else if !tail_schemas.is_empty() {
-            into.insert("items".into(), combine_schemas(tail_schemas));
-        } else if tail_true {
-            into.insert("items".into(), Json::Bool(true));
-        }
+            Some(MergedItems::Schema(SchemaExpr(tail_schemas)))
+        } else {
+            None
+        };
 
-        Ok(Json::Object(into))
+        Ok(MergedNode {
+            branches: branches.to_vec(),
+            ty,
+            required,
+            min_items,
+            max_items,
+            enum_values,
+            const_value,
+            x_nu,
+            format,
+            content_encoding,
+            discriminator,
+            any_of,
+            one_of,
+            properties,
+            has_additional_properties,
+            additional_properties,
+            has_pattern_properties,
+            pattern_checks,
+            prefix_items,
+            items,
+        })
     }
 
     fn union(
         &mut self,
         keyword: &str,
-        members: &[Json],
-        object: &serde_json::Map<String, Json>,
+        members: &[ScopedSchema],
+        merged: &MergedNode,
         place: &Place,
     ) -> Result<String, Error> {
         if members.is_empty() {
@@ -1215,64 +1558,87 @@ impl Reader<'_> {
                 keyword: keyword.to_string(),
             });
         }
-        // If constraining sibling keywords sit beside `anyOf`/`oneOf` (e.g. shared `properties`/`required`/`type`), apply them to each branch while retaining original `$ref` identities and expanded ref cycle tracking.
-        let mut siblings = serde_json::Map::new();
-        for (k, v) in object {
-            if k != keyword && k != "discriminator" && is_constraining_keyword(k) {
-                siblings.insert(k.clone(), v.clone());
-            }
-        }
-        let effective: Vec<UnionMember> = if siblings.is_empty() {
-            members
-                .iter()
-                .map(|member| UnionMember {
-                    schema: member.clone(),
-                    raw_ref: member
-                        .get("$ref")
-                        .and_then(Json::as_str)
-                        .map(str::to_string),
-                    expanded_refs: Vec::new(),
-                })
-                .collect()
-        } else {
-            let mut surviving = Vec::new();
-            for member in members {
-                let raw_ref = member
-                    .get("$ref")
-                    .and_then(Json::as_str)
-                    .map(str::to_string);
-                let combined =
-                    serde_json::json!({"allOf": [Json::Object(siblings.clone()), member]});
-                match self.merged(combined.as_object().unwrap(), place) {
-                    Ok(merged) => surviving.push(UnionMember {
-                        schema: merged.schema,
-                        raw_ref,
-                        expanded_refs: merged.refs,
-                    }),
-                    Err(Error::Unsatisfiable { .. }) => {}
-                    Err(other) => return Err(other),
+        // Apply constraining sibling keywords sitting beside `anyOf`/`oneOf` to each member while
+        // preserving each member's original `$ref` identity and per-branch ref ancestry.
+        let mut sibling_branches: Vec<ScopedBranch> = Vec::new();
+        for b in &merged.branches {
+            let mut stripped = serde_json::Map::new();
+            for (k, v) in &b.object {
+                if k != keyword && k != "discriminator" && is_constraining_keyword(k) {
+                    stripped.insert(k.clone(), v.clone());
                 }
             }
-            if surviving.is_empty() {
-                return Err(Error::Unsatisfiable {
-                    place: place.describe(),
-                    keyword: keyword.to_string(),
+            if !stripped.is_empty() {
+                sibling_branches.push(ScopedBranch {
+                    object: stripped,
+                    refs: b.refs.clone(),
                 });
             }
-            if surviving.len() == 1 {
-                let only = &surviving[0];
-                return self.with_refs(&only.expanded_refs, |this| this.node(&only.schema, place));
+        }
+
+        let mut effective = Vec::new();
+        for member in members {
+            let raw_ref = member
+                .schema
+                .get("$ref")
+                .and_then(Json::as_str)
+                .map(str::to_string);
+            let mut combined = sibling_branches.clone();
+            if !self.collect_scoped_branches(&member.schema, &member.refs, place, &mut combined)? {
+                continue;
             }
-            surviving
-        };
+            if combined.is_empty() {
+                // `true` / `{}` / recursive cycle member with no sibling constraints.
+                effective.push(UnionMember {
+                    merged: MergedNode {
+                        branches: Vec::new(),
+                        ty: None,
+                        required: Vec::new(),
+                        min_items: None,
+                        max_items: None,
+                        enum_values: None,
+                        const_value: None,
+                        x_nu: None,
+                        format: None,
+                        content_encoding: None,
+                        discriminator: None,
+                        any_of: None,
+                        one_of: None,
+                        properties: None,
+                        has_additional_properties: false,
+                        additional_properties: None,
+                        has_pattern_properties: false,
+                        pattern_checks: Vec::new(),
+                        prefix_items: None,
+                        items: None,
+                    },
+                    raw_ref,
+                });
+                continue;
+            }
+            match self.merge_branches(&combined, place) {
+                Ok(m) => effective.push(UnionMember { merged: m, raw_ref }),
+                Err(Error::Unsatisfiable { .. }) => {}
+                Err(other) => return Err(other),
+            }
+        }
+        if effective.is_empty() {
+            return Err(Error::Unsatisfiable {
+                place: place.describe(),
+                keyword: keyword.to_string(),
+            });
+        }
+        if effective.len() == 1 {
+            return self.eval_merged(&effective[0].merged, place);
+        }
 
         let nullable = effective
             .iter()
-            .any(|member| self.is_null_schema(&member.schema));
+            .any(|member| is_null_merged(&member.merged));
         let non_null_indices: Vec<usize> = effective
             .iter()
             .enumerate()
-            .filter(|(_, member)| !self.is_null_schema(&member.schema))
+            .filter(|(_, member)| !is_null_merged(&member.merged))
             .map(|(i, _)| i)
             .collect();
         let base_place = place.or_null(nullable);
@@ -1280,27 +1646,61 @@ impl Reader<'_> {
         // A value or null is one shape; several shapes need a discriminator for conversions.
         if non_null_indices.len() <= 1 {
             let mut types = Vec::new();
+            let mut first_unsat = None;
             for member in &effective {
-                types.push(self.with_refs(&member.expanded_refs, |this| {
-                    this.node(&member.schema, &base_place)
-                })?);
+                let fills_len = self.fills.len();
+                let convs_len = self.conversions.len();
+                match self.eval_merged(&member.merged, &base_place) {
+                    Ok(t) => types.push(t),
+                    Err(err @ Error::Unsatisfiable { .. }) => {
+                        self.fills.truncate(fills_len);
+                        self.conversions.truncate(convs_len);
+                        if first_unsat.is_none() {
+                            first_unsat = Some(err);
+                        }
+                    }
+                    Err(other) => return Err(other),
+                }
+            }
+            if types.is_empty() {
+                return Err(first_unsat.unwrap_or_else(|| Error::Unsatisfiable {
+                    place: place.describe(),
+                    keyword: keyword.to_string(),
+                }));
             }
             return Ok(oneof(types));
         }
 
         if let Some((disc_field, branch_tags)) =
-            self.detect_discriminator(object, &effective, &non_null_indices)
+            self.detect_discriminator(merged.discriminator.as_ref(), &effective, &non_null_indices)
         {
             let mut types = Vec::new();
+            let mut first_unsat = None;
             for (idx, member) in effective.iter().enumerate() {
                 if let Some(tags) = &branch_tags[idx] {
                     let branch_place = base_place.discriminated(disc_field.clone(), tags.clone());
-                    types.push(self.with_refs(&member.expanded_refs, |this| {
-                        this.node(&member.schema, &branch_place)
-                    })?);
+                    let fills_len = self.fills.len();
+                    let convs_len = self.conversions.len();
+                    match self.eval_merged(&member.merged, &branch_place) {
+                        Ok(t) => types.push(t),
+                        Err(err @ Error::Unsatisfiable { .. }) => {
+                            self.fills.truncate(fills_len);
+                            self.conversions.truncate(convs_len);
+                            if first_unsat.is_none() {
+                                first_unsat = Some(err);
+                            }
+                        }
+                        Err(other) => return Err(other),
+                    }
                 } else {
                     types.push("nothing".to_string());
                 }
+            }
+            if types.is_empty() {
+                return Err(first_unsat.unwrap_or_else(|| Error::Unsatisfiable {
+                    place: place.describe(),
+                    keyword: keyword.to_string(),
+                }));
             }
             return Ok(oneof(types));
         }
@@ -1308,39 +1708,95 @@ impl Reader<'_> {
         let member_place = base_place.undiscriminated_member();
         let before = self.conversions.len();
         let mut types = Vec::new();
+        let mut first_unsat = None;
         for member in &effective {
-            types.push(self.with_refs(&member.expanded_refs, |this| {
-                this.node(&member.schema, &member_place)
-            })?);
+            let fills_len = self.fills.len();
+            let convs_len = self.conversions.len();
+            match self.eval_merged(&member.merged, &member_place) {
+                Ok(t) => types.push(t),
+                Err(err @ Error::Unsatisfiable { .. }) => {
+                    self.fills.truncate(fills_len);
+                    self.conversions.truncate(convs_len);
+                    if first_unsat.is_none() {
+                        first_unsat = Some(err);
+                    }
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        if types.is_empty() {
+            return Err(first_unsat.unwrap_or_else(|| Error::Unsatisfiable {
+                place: place.describe(),
+                keyword: keyword.to_string(),
+            }));
         }
         self.converted_in_union(&member_place, before)?;
         Ok(oneof(types))
     }
 
-    /// Detect whether all non-null branches of a union are object schemas discriminated by a single property with pairwise-disjoint literal values (either via an explicit OpenAPI `discriminator` or via a common required property constrained by `const`/`enum`).
+    /// Whether `expr` emits any post-decode conversion (probed in isolation).
+    fn expr_has_conversions(&self, expr: &SchemaExpr) -> bool {
+        let mut probe = Reader {
+            root: self.root,
+            fills: Vec::new(),
+            conversions: Vec::new(),
+        };
+        match probe.eval_expr(expr, &Place::top()) {
+            Ok(_) => !probe.conversions.is_empty(),
+            Err(_) => true,
+        }
+    }
+
+    /// Whether `prop_name` is converted in `branch` (via `properties`, `patternProperties`, or `additionalProperties`).
+    fn branch_converts_property(&self, branch: &MergedNode, prop_name: &str) -> bool {
+        if let Some(props) = &branch.properties
+            && let Some((_, expr)) = props.iter().find(|(k, _)| k == prop_name)
+        {
+            return self.expr_has_conversions(expr);
+        }
+        let mut matched_pattern = false;
+        for (pat, expr) in &branch.pattern_checks {
+            if pattern_matches(pat, prop_name, &Place::top()).unwrap_or(true) {
+                matched_pattern = true;
+                if self.expr_has_conversions(expr) {
+                    return true;
+                }
+            }
+        }
+        if !matched_pattern
+            && let Some((addl_expr, exclude_patterns)) = &branch.additional_properties
+            && !exclude_patterns
+                .iter()
+                .any(|pat| pattern_matches(pat, prop_name, &Place::top()).unwrap_or(true))
+            && self.expr_has_conversions(addl_expr)
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Detect whether all non-null branches of a union are object schemas discriminated by a single unconverted property with pairwise-disjoint literal values (either via an explicit OpenAPI `discriminator` or via a common required property constrained by `const`/`enum`).
     fn detect_discriminator(
         &self,
-        object: &serde_json::Map<String, Json>,
+        discriminator: Option<&Json>,
         members: &[UnionMember],
         non_null_indices: &[usize],
     ) -> Option<(String, Vec<Option<Vec<Json>>>)> {
-        let mut resolved_branches: Vec<Option<serde_json::Map<String, Json>>> =
-            vec![None; members.len()];
         for &idx in non_null_indices {
-            let branch = members[idx].schema.as_object()?;
-            let merged = self.merged(branch, &Place::top()).ok()?;
-            let obj = merged.schema.as_object()?.clone();
-            let is_obj = obj.get("type").and_then(Json::as_str) == Some("object")
-                || obj.contains_key("properties");
+            let m = &members[idx].merged;
+            let is_obj =
+                m.ty.as_ref().and_then(Json::as_str) == Some("object") || m.properties.is_some();
             if !is_obj {
                 return None;
             }
-            resolved_branches[idx] = Some(obj);
         }
 
         // 1. Explicit OpenAPI `discriminator: { propertyName, mapping? }`.
-        if let Some(disc) = object.get("discriminator").and_then(Json::as_object)
+        if let Some(disc) = discriminator.and_then(Json::as_object)
             && let Some(prop_name) = disc.get("propertyName").and_then(Json::as_str)
+            && !non_null_indices
+                .iter()
+                .any(|&idx| self.branch_converts_property(&members[idx].merged, prop_name))
         {
             let mapping = disc.get("mapping").and_then(Json::as_object);
             let mut tags: Vec<Option<Vec<Json>>> = vec![None; members.len()];
@@ -1362,12 +1818,9 @@ impl Reader<'_> {
                     }
                 }
                 if branch_vals.is_empty()
-                    && let Some(obj) = &resolved_branches[idx]
-                    && let Some(prop) = obj
-                        .get("properties")
-                        .and_then(Json::as_object)
-                        .and_then(|props| props.get(prop_name))
-                    && let Some(lits) = self.extract_literal_values(prop)
+                    && let Some(props) = &members[idx].merged.properties
+                    && let Some((_, prop_expr)) = props.iter().find(|(k, _)| k == prop_name)
+                    && let Some(lits) = self.extract_literal_values(prop_expr)
                 {
                     branch_vals = lits;
                 }
@@ -1389,94 +1842,63 @@ impl Reader<'_> {
             }
         }
 
-        // 2. Implicit discriminator: a property required by every non-null branch whose schema in each branch constrains it to pairwise-disjoint literal values via `const` or `enum`.
-        let first = resolved_branches[non_null_indices[0]].as_ref()?;
-        let first_req: Vec<&str> = first
-            .get("required")
-            .and_then(Json::as_array)?
-            .iter()
-            .filter_map(Json::as_str)
-            .collect();
-        for candidate in first_req {
+        // 2. Implicit discriminator: an unconverted property required by every non-null branch
+        // whose schema in each branch constrains it to pairwise-disjoint literal values via `const`
+        // or `enum`.
+        let first = &members[non_null_indices[0]].merged;
+        for candidate in &first.required {
+            if non_null_indices
+                .iter()
+                .any(|&idx| self.branch_converts_property(&members[idx].merged, candidate))
+            {
+                continue;
+            }
             let mut tags: Vec<Option<Vec<Json>>> = vec![None; members.len()];
             let mut ok = true;
             for &idx in non_null_indices {
-                let obj = resolved_branches[idx].as_ref()?;
-                let is_req = obj
-                    .get("required")
-                    .and_then(Json::as_array)
-                    .is_some_and(|arr| arr.iter().any(|r| r.as_str() == Some(candidate)));
-                if !is_req {
+                let m = &members[idx].merged;
+                if !m.required.iter().any(|r| r == candidate) {
                     ok = false;
                     break;
                 }
-                let Some(prop) = obj
-                    .get("properties")
-                    .and_then(Json::as_object)
-                    .and_then(|props| props.get(candidate))
+                let Some(prop_expr) = m
+                    .properties
+                    .as_ref()
+                    .and_then(|props| props.iter().find(|(k, _)| k == candidate))
+                    .map(|(_, expr)| expr)
                 else {
                     ok = false;
                     break;
                 };
-                let Some(lits) = self.extract_literal_values(prop) else {
+                let Some(lits) = self.extract_literal_values(prop_expr) else {
                     ok = false;
                     break;
                 };
                 tags[idx] = Some(lits);
             }
             if ok && tag_sets_disjoint(&tags) {
-                return Some((candidate.to_string(), tags));
+                return Some((candidate.clone(), tags));
             }
         }
         None
     }
 
-    fn extract_literal_values(&self, schema: &Json) -> Option<Vec<Json>> {
-        let obj = schema.as_object()?;
-        let merged = self.merged(obj, &Place::top()).ok()?;
-        let obj = merged.schema.as_object()?;
-        if let Some(c) = obj.get("const") {
-            if is_primitive_json(c) {
-                return Some(vec![c.clone()]);
+    fn extract_literal_values(&self, expr: &SchemaExpr) -> Option<Vec<Json>> {
+        let branches = self.collect_expr_branches(expr, &Place::top()).ok()??;
+        let merged = self.merge_branches(&branches, &Place::top()).ok()?;
+        if let Some(c) = merged.const_value {
+            if is_primitive_json(&c) {
+                return Some(vec![c]);
             }
             return None;
         }
-        if let Some(arr) = obj.get("enum").and_then(Json::as_array)
+        if let Some(arr) = merged.enum_values
             && !arr.is_empty()
             && arr.iter().all(is_primitive_json)
         {
-            return Some(arr.clone());
+            return Some(arr);
         }
         None
-    }
-
-    fn is_null_schema(&self, schema: &Json) -> bool {
-        self.is_null_schema_within(schema, 0)
-    }
-
-    fn is_null_schema_within(&self, schema: &Json, depth: usize) -> bool {
-        if depth > 32 {
-            return false;
-        }
-        let Some(obj) = schema.as_object() else {
-            return false;
-        };
-        if let Some(reference) = obj.get("$ref").and_then(Json::as_str)
-            && !obj
-                .keys()
-                .any(|k| k != "$ref" && is_constraining_keyword(k))
-        {
-            return reference
-                .strip_prefix('#')
-                .and_then(|pointer| self.root.pointer(pointer))
-                .is_some_and(|target| self.is_null_schema_within(target, depth + 1));
-        }
-        obj.get("type").and_then(Json::as_str) == Some("null")
-            || obj.get("const").is_some_and(Json::is_null)
-            || obj
-                .get("enum")
-                .and_then(Json::as_array)
-                .is_some_and(|arr| !arr.is_empty() && arr.iter().all(Json::is_null))
     }
 
     /// A conversion inside an undiscriminated union of several shapes would run on every member.
@@ -1527,24 +1949,17 @@ impl Reader<'_> {
         Ok(kind.to_string())
     }
 
-    fn object(
-        &mut self,
-        object: &serde_json::Map<String, Json>,
-        place: &Place,
-    ) -> Result<String, Error> {
+    fn object(&mut self, merged: &MergedNode, place: &Place) -> Result<String, Error> {
         let mut columns = Vec::new();
         let mut fixed_names = Vec::new();
-        if let Some(properties) = object.get("properties").and_then(Json::as_object) {
-            let required: Vec<&str> = object
-                .get("required")
-                .and_then(Json::as_array)
-                .map(|names| names.iter().filter_map(Json::as_str).collect())
-                .unwrap_or_default();
-            for (name, property) in properties {
+        if let Some(properties) = &merged.properties {
+            for (name, prop_expr) in properties {
                 fixed_names.push(name.clone());
-                let optional = !required.contains(&name.as_str());
+                let optional = !merged.required.iter().any(|r| r == name);
                 let filled = optional && place.reached();
                 let field = place.field(name, optional, filled);
+                let fills_len = self.fills.len();
+                let convs_len = self.conversions.len();
                 if filled {
                     // Before anything under it, so the field is there when its own are filled;
                     // and only where the record is one: a `null` on the way, the record itself
@@ -1555,7 +1970,16 @@ impl Reader<'_> {
                         tables: place.tables.clone(),
                     });
                 }
-                let ty = self.node(property, &field)?;
+                let ty = match self.eval_expr(prop_expr, &field) {
+                    Ok(ty) => ty,
+                    Err(Error::Unsatisfiable { .. }) if optional => {
+                        // An unsatisfiable optional property is forbidden rather than invalidating the enclosing object.
+                        self.fills.truncate(fills_len);
+                        self.conversions.truncate(convs_len);
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
                 if !optional {
                     columns.push(format!("{}: {ty}", column(name)));
                 } else if filled {
@@ -1566,11 +1990,44 @@ impl Reader<'_> {
                 // its type does not name, and must carry the ones it does.
             }
         }
-        if let Some(addl) = object.get("additionalProperties")
-            && addl.is_object()
-        {
-            let map_place = place.map_values(fixed_names);
-            let _ = self.node(addl, &map_place)?;
+        for (pat, pat_expr) in &merged.pattern_checks {
+            let fills_len = self.fills.len();
+            let convs_len = self.conversions.len();
+            let probe_place = place.list_item(0);
+            match self.eval_expr(pat_expr, &probe_place) {
+                Ok(_) => {
+                    if self.conversions.len() > convs_len {
+                        let what = self.conversions[convs_len].ty.clone();
+                        self.fills.truncate(fills_len);
+                        self.conversions.truncate(convs_len);
+                        return Err(Error::ConvertedInPattern {
+                            place: place.describe(),
+                            pattern: pat.clone(),
+                            what,
+                        });
+                    }
+                    self.fills.truncate(fills_len);
+                }
+                Err(Error::Unsatisfiable { .. }) => {
+                    self.fills.truncate(fills_len);
+                    self.conversions.truncate(convs_len);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if let Some((addl_expr, exclude_patterns)) = &merged.additional_properties {
+            let fills_len = self.fills.len();
+            let convs_len = self.conversions.len();
+            let map_place = place.map_values(fixed_names, exclude_patterns.clone());
+            match self.eval_expr(addl_expr, &map_place) {
+                Ok(_) => {}
+                Err(Error::Unsatisfiable { .. }) => {
+                    // Unsatisfiable `additionalProperties` forbids extra keys without invalidating `{}`.
+                    self.fills.truncate(fills_len);
+                    self.conversions.truncate(convs_len);
+                }
+                Err(err) => return Err(err),
+            }
         }
         if columns.is_empty() {
             Ok("record".to_string())
@@ -1579,96 +2036,174 @@ impl Reader<'_> {
         }
     }
 
-    fn array(
-        &mut self,
-        object: &serde_json::Map<String, Json>,
-        place: &Place,
-    ) -> Result<String, Error> {
-        if let Some(prefix) = object.get("prefixItems").and_then(Json::as_array) {
-            let max_items = object
-                .get("maxItems")
-                .and_then(Json::as_u64)
-                .map(|n| n as usize);
-            let limit = max_items.map_or(prefix.len(), |m| prefix.len().min(m));
+    fn array(&mut self, merged: &MergedNode, place: &Place) -> Result<String, Error> {
+        if let (Some(min), Some(max)) = (merged.min_items, merged.max_items)
+            && min > max
+        {
+            return Err(Error::Unsatisfiable {
+                place: place.describe(),
+                keyword: "minItems".to_string(),
+            });
+        }
+        if let Some(prefix) = &merged.prefix_items {
+            let mut effective_max = merged.max_items.map(|n| n as usize);
+            let limit = effective_max.map_or(prefix.len(), |m| prefix.len().min(m));
             let mut elem_types = Vec::new();
-            for (idx, item_schema) in prefix.iter().take(limit).enumerate() {
+            for (idx, item_expr) in prefix.iter().take(limit).enumerate() {
                 let elem_place = place.tuple_item(idx);
-                elem_types.push(self.node(item_schema, &elem_place)?);
+                let fills_len = self.fills.len();
+                let convs_len = self.conversions.len();
+                match self.eval_expr(item_expr, &elem_place) {
+                    Ok(ty) => elem_types.push(ty),
+                    Err(Error::Unsatisfiable { .. }) => {
+                        self.fills.truncate(fills_len);
+                        self.conversions.truncate(convs_len);
+                        if merged.min_items.is_some_and(|min| min > idx as u64) {
+                            return Err(Error::Unsatisfiable {
+                                place: place.describe(),
+                                keyword: "prefixItems".to_string(),
+                            });
+                        }
+                        effective_max = Some(effective_max.map_or(idx, |m| m.min(idx)));
+                        break;
+                    }
+                    Err(err) => return Err(err),
+                }
             }
-            let tail_forbidden = object.get("items") == Some(&Json::Bool(false))
-                || max_items.is_some_and(|m| m <= prefix.len());
+            let tail_forbidden = matches!(merged.items, Some(MergedItems::False))
+                || effective_max.is_some_and(|m| m <= prefix.len());
             if tail_forbidden {
+                let cap = effective_max.unwrap_or(prefix.len());
+                if merged.min_items.is_some_and(|min| min > cap as u64) {
+                    return Err(Error::Unsatisfiable {
+                        place: place.describe(),
+                        keyword: "minItems".to_string(),
+                    });
+                }
                 return Ok(if elem_types.is_empty() {
                     "list<any>".to_string()
                 } else {
                     format!("list<{}>", oneof(elem_types))
                 });
             }
-            if let Some(tail) = object.get("items")
-                && tail.is_object()
-            {
+            if let Some(MergedItems::Schema(tail_expr)) = &merged.items {
                 let tail_place = place.list_item(prefix.len());
-                elem_types.push(self.node(tail, &tail_place)?);
-                return Ok(format!("list<{}>", oneof(elem_types)));
+                let fills_len = self.fills.len();
+                let convs_len = self.conversions.len();
+                match self.eval_expr(tail_expr, &tail_place) {
+                    Ok(ty) => {
+                        elem_types.push(ty);
+                        return Ok(format!("list<{}>", oneof(elem_types)));
+                    }
+                    Err(Error::Unsatisfiable { .. }) => {
+                        self.fills.truncate(fills_len);
+                        self.conversions.truncate(convs_len);
+                        if merged
+                            .min_items
+                            .is_some_and(|min| min > prefix.len() as u64)
+                        {
+                            return Err(Error::Unsatisfiable {
+                                place: place.describe(),
+                                keyword: "items".to_string(),
+                            });
+                        }
+                        return Ok(if elem_types.is_empty() {
+                            "list<any>".to_string()
+                        } else {
+                            format!("list<{}>", oneof(elem_types))
+                        });
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             return Ok("list<any>".to_string());
         }
 
-        let Some(items) = object.get("items") else {
+        let Some(items) = &merged.items else {
             return Ok("list<any>".to_string());
         };
-        // A column of a table is a cell path, as a record's field is, where the table is
-        // reached; the items of any other list use explicit `Step::Each` navigation.
-        let rows = self.is_structured_object(items);
-        let item_place = if rows {
-            place.field_less()
-        } else {
-            place.list_item(0)
-        };
-        let ty = self.node(items, &item_place)?;
-        Ok(if rows {
-            match ty.strip_prefix("record<") {
-                Some(rest) => format!("table<{rest}"),
-                None => format!("list<{ty}>"),
+        match items {
+            MergedItems::False => {
+                if merged.min_items.is_some_and(|min| min > 0) {
+                    return Err(Error::Unsatisfiable {
+                        place: place.describe(),
+                        keyword: "items".to_string(),
+                    });
+                }
+                Ok("list<any>".to_string())
             }
-        } else {
-            format!("list<{ty}>")
-        })
+            MergedItems::Schema(items_expr) => {
+                if merged.max_items == Some(0) {
+                    return Ok("list<any>".to_string());
+                }
+                // A column of a table is a cell path, as a record's field is, where the table is
+                // reached; the items of any other list use explicit `Step::Each` navigation.
+                let rows = self.is_structured_object(items_expr);
+                let item_place = if rows {
+                    place.field_less()
+                } else {
+                    place.list_item(0)
+                };
+                let fills_len = self.fills.len();
+                let convs_len = self.conversions.len();
+                let ty = match self.eval_expr(items_expr, &item_place) {
+                    Ok(ty) => ty,
+                    Err(Error::Unsatisfiable { .. }) => {
+                        self.fills.truncate(fills_len);
+                        self.conversions.truncate(convs_len);
+                        if merged.min_items.is_some_and(|min| min > 0) {
+                            return Err(Error::Unsatisfiable {
+                                place: place.describe(),
+                                keyword: "items".to_string(),
+                            });
+                        }
+                        return Ok("list<any>".to_string());
+                    }
+                    Err(err) => return Err(err),
+                };
+                Ok(if rows {
+                    match ty.strip_prefix("record<") {
+                        Some(rest) => format!("table<{rest}"),
+                        None => format!("list<{ty}>"),
+                    }
+                } else {
+                    format!("list<{ty}>")
+                })
+            }
+        }
     }
 
-    /// Whether every valid item of `schema` is a non-null structured object with named `properties`, following local `$ref`, siblings, and `allOf`.
-    fn is_structured_object(&self, schema: &Json) -> bool {
-        let Some(obj) = schema.as_object() else {
+    /// Whether every valid item of `expr` is a non-null structured object with named `properties`, following local `$ref`, siblings, and `allOf`.
+    fn is_structured_object(&self, expr: &SchemaExpr) -> bool {
+        let Ok(Some(branches)) = self.collect_expr_branches(expr, &Place::top()) else {
             return false;
         };
-        let Ok(merged) = self.merged(obj, &Place::top()) else {
+        let Ok(merged) = self.merge_branches(&branches, &Place::top()) else {
             return false;
         };
-        let Some(obj) = merged.schema.as_object() else {
-            return false;
-        };
-        if obj.contains_key("anyOf") || obj.contains_key("oneOf") {
+        if merged.any_of.is_some() || merged.one_of.is_some() {
             return false;
         }
-        match obj.get("type") {
+        match &merged.ty {
             None => {}
             Some(Json::String(s)) if s == "object" => {}
             Some(Json::Array(arr))
                 if !arr.is_empty() && arr.iter().all(|v| v.as_str() == Some("object")) => {}
             _ => return false,
         }
-        if let Some(en) = obj.get("enum").and_then(Json::as_array)
+        if let Some(en) = &merged.enum_values
             && (en.is_empty() || !en.iter().all(Json::is_object))
         {
             return false;
         }
-        if let Some(c) = obj.get("const")
+        if let Some(c) = &merged.const_value
             && !c.is_object()
         {
             return false;
         }
-        obj.get("properties")
-            .and_then(Json::as_object)
+        merged
+            .properties
+            .as_ref()
             .is_some_and(|props| !props.is_empty())
     }
 
@@ -1686,6 +2221,14 @@ impl Reader<'_> {
             },
         });
     }
+}
+
+fn is_null_merged(m: &MergedNode) -> bool {
+    m.ty.as_ref().and_then(Json::as_str) == Some("null")
+        || m.const_value.as_ref().is_some_and(Json::is_null)
+        || m.enum_values
+            .as_ref()
+            .is_some_and(|arr| !arr.is_empty() && arr.iter().all(Json::is_null))
 }
 
 /// JSON Schema type intersection: `integer` is a subtype of `number`, so `number` ∩ `integer` = `integer`.
@@ -1714,17 +2257,15 @@ fn intersect_types(before: &[&str], allowed: &[&str]) -> Vec<Json> {
     kept.into_iter().map(|s| Json::String(s.into())).collect()
 }
 
-fn push_unique_schema(out: &mut Vec<Json>, schema: &Json) {
-    if !out.iter().any(|existing| existing == schema) {
-        out.push(schema.clone());
-    }
-}
-
-fn combine_schemas(mut schemas: Vec<Json>) -> Json {
-    match schemas.len() {
-        0 => Json::Bool(true),
-        1 => schemas.pop().unwrap(),
-        _ => serde_json::json!({"allOf": schemas}),
+fn push_unique_scoped(out: &mut Vec<ScopedSchema>, schema: Json, refs: &[String]) {
+    if !out
+        .iter()
+        .any(|existing| existing.schema == schema && existing.refs == refs)
+    {
+        out.push(ScopedSchema {
+            schema,
+            refs: refs.to_vec(),
+        });
     }
 }
 
@@ -2178,12 +2719,16 @@ mod tests {
                     "required": ["id"],
                     "properties": {"id": {"type": "integer"}}
                 },
-                "Millis": {"type": "integer"}
+                "Millis": {"type": "integer", "minimum": 0}
             },
             "$ref": "#/$defs/Base",
             "required": ["took"],
             "properties": {
-                "took": {"$ref": "#/$defs/Millis", "x-nu": {"type": "duration", "unit": "ms"}},
+                "took": {
+                    "$ref": "#/$defs/Millis",
+                    "type": "integer",
+                    "x-nu": {"type": "duration", "unit": "ms"}
+                },
                 "note": {"type": "string"}
             }
         }"##;
@@ -2197,6 +2742,21 @@ mod tests {
         assert_eq!(s.conversions[0].path, ["took"]);
         assert_eq!(s.conversions[0].ty, "duration");
         assert_eq!(s.conversions[0].unit.as_deref(), Some("ms"));
+
+        // Dialect boundary: `x-nu` without a local numeric `type` alongside `$ref` is rejected by
+        // both `shape_of` and `Schema::new`.
+        let missing_local_type = r##"{
+            "$defs": {"Millis": {"type": "integer"}},
+            "$ref": "#/$defs/Millis",
+            "x-nu": {"type": "duration", "unit": "ms"}
+        }"##;
+        assert!(matches!(
+            shape(missing_local_type),
+            Err(Error::Counted {
+                why: CountedError::NotANumber(_),
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -2388,7 +2948,8 @@ mod tests {
         assert_eq!(
             map.conversions[0].steps,
             vec![Step::Values {
-                exclude: vec!["label".into()]
+                exclude: vec!["label".into()],
+                exclude_patterns: vec![],
             }]
         );
 
@@ -2619,6 +3180,7 @@ mod tests {
             obj.conversions[1].steps,
             vec![Step::Values {
                 exclude: vec!["a".into()],
+                exclude_patterns: vec![],
             }]
         );
         assert_eq!(obj.conversions[1].ty, "datetime");
@@ -2644,6 +3206,7 @@ mod tests {
             mixed.conversions[1].steps,
             vec![Step::Values {
                 exclude: vec!["a".into(), "b".into()],
+                exclude_patterns: vec![],
             }]
         );
 
@@ -2748,5 +3311,265 @@ mod tests {
             shape(diff_float),
             Err(Error::Unsatisfiable { .. })
         ));
+    }
+
+    #[test]
+    fn repeated_sibling_refs_in_all_of_keep_conversions_without_false_cycle() {
+        // Re-review blocker 1: expanding `#/$defs/Base` in branch 0 must NOT suppress an
+        // independent `#/$defs/Base` reference in sibling branch 1's property `nested`.
+        let schema = r##"{
+            "$defs": {
+                "Base": {
+                    "type": "object",
+                    "required": ["at"],
+                    "properties": {"at": {"type": "string", "format": "date-time"}}
+                }
+            },
+            "allOf": [
+                {"$ref": "#/$defs/Base"},
+                {
+                    "type": "object",
+                    "required": ["nested"],
+                    "properties": {"nested": {"$ref": "#/$defs/Base"}}
+                }
+            ]
+        }"##;
+        let s = shape(schema).unwrap();
+        assert_eq!(s.ty.0, "record<at: datetime, nested: record<at: datetime>>");
+        let paths: Vec<Vec<String>> = s.conversions.iter().map(|c| c.path.clone()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                vec!["at".to_string()],
+                vec!["nested".to_string(), "at".to_string()]
+            ]
+        );
+    }
+
+    #[test]
+    fn unsatisfiable_optional_properties_and_tuple_positions_do_not_invalidate_satisfiable_schemas()
+    {
+        // Re-review blocker 4a: optional `x` is impossible (`integer` ∩ `date-time`), so `{}`
+        // and `{"y": "..."}` are still valid; `x` is omitted with no fill.
+        let opt_obj = r#"{
+            "type": "object",
+            "allOf": [
+                {"properties": {"x": {"type": "integer"}}},
+                {"additionalProperties": {"type": "string", "format": "date-time"}}
+            ]
+        }"#;
+        let s = shape(opt_obj).unwrap();
+        assert_eq!(s.ty.0, "record");
+        assert!(s.fills.is_empty(), "{:?}", s.fills);
+        assert_eq!(s.conversions.len(), 1);
+        assert_eq!(
+            s.conversions[0].steps,
+            vec![Step::Values {
+                exclude: vec!["x".into()],
+                exclude_patterns: vec![],
+            }]
+        );
+
+        // Requiring `x` makes the object genuinely unsatisfiable.
+        let req_obj = r#"{
+            "type": "object",
+            "required": ["x"],
+            "allOf": [
+                {"properties": {"x": {"type": "integer"}}},
+                {"additionalProperties": {"type": "string", "format": "date-time"}}
+            ]
+        }"#;
+        assert!(matches!(shape(req_obj), Err(Error::Unsatisfiable { .. })));
+
+        // Re-review blocker 4b: index 0 is impossible (`integer` ∩ `date-time`), so `[]` is
+        // still valid with length capped at 0 and no tail conversions.
+        let opt_arr = r#"{
+            "type": "array",
+            "allOf": [
+                {"prefixItems": [{"type": "integer"}]},
+                {"items": {"type": "string", "format": "date-time"}}
+            ]
+        }"#;
+        let s = shape(opt_arr).unwrap();
+        assert_eq!(s.ty.0, "list<any>");
+        assert!(s.conversions.is_empty(), "{:?}", s.conversions);
+
+        // Requiring `minItems: 1` makes the array genuinely unsatisfiable.
+        let req_arr = r#"{
+            "type": "array",
+            "minItems": 1,
+            "allOf": [
+                {"prefixItems": [{"type": "integer"}]},
+                {"items": {"type": "string", "format": "date-time"}}
+            ]
+        }"#;
+        assert!(matches!(shape(req_arr), Err(Error::Unsatisfiable { .. })));
+
+        // Tuple where index 0 succeeds (`date-time`) and index 1 is unsatisfiable caps at length 1.
+        let partial_tuple = r#"{
+            "type": "array",
+            "minItems": 1,
+            "allOf": [
+                {"prefixItems": [{"type": "string", "format": "date-time"}, {"type": "integer"}]},
+                {"prefixItems": [{"type": "string"}], "items": {"type": "string"}}
+            ]
+        }"#;
+        let s = shape(partial_tuple).unwrap();
+        assert_eq!(s.ty.0, "list<datetime>");
+        assert_eq!(s.conversions.len(), 1);
+        assert_eq!(s.conversions[0].steps, vec![Step::Index { index: 0 }]);
+
+        let impossible_partial = r#"{
+            "type": "array",
+            "minItems": 2,
+            "allOf": [
+                {"prefixItems": [{"type": "string", "format": "date-time"}, {"type": "integer"}]},
+                {"prefixItems": [{"type": "string"}], "items": {"type": "string"}}
+            ]
+        }"#;
+        assert!(matches!(
+            shape(impossible_partial),
+            Err(Error::Unsatisfiable { .. })
+        ));
+    }
+
+    #[test]
+    fn converted_discriminator_fields_are_rejected_unless_another_plain_discriminator_exists() {
+        // Re-review blocker 5: `kind` is converted (`x-nu: ms`), so it cannot serve as a
+        // discriminator for subsequent `Step::When` checks or reverse encoding.
+        let converted_disc = r#"{
+            "oneOf": [
+                {
+                    "type": "object",
+                    "required": ["kind", "val"],
+                    "properties": {
+                        "kind": {"type": "integer", "const": 1, "x-nu": {"type": "duration", "unit": "ms"}},
+                        "val": {"type": "string", "format": "date-time"}
+                    }
+                },
+                {
+                    "type": "object",
+                    "required": ["kind", "val"],
+                    "properties": {
+                        "kind": {"type": "integer", "const": 2},
+                        "val": {"type": "integer"}
+                    }
+                }
+            ]
+        }"#;
+        assert!(matches!(
+            shape(converted_disc),
+            Err(Error::ConvertedInUnion { .. })
+        ));
+
+        // Explicit OpenAPI `discriminator` naming a converted field is rejected too.
+        let explicit_converted = r##"{
+            "$defs": {
+                "A": {
+                    "type": "object",
+                    "required": ["kind", "val"],
+                    "properties": {
+                        "kind": {"type": "string", "format": "date-time"},
+                        "val": {"type": "integer"}
+                    }
+                },
+                "B": {
+                    "type": "object",
+                    "required": ["kind", "val"],
+                    "properties": {
+                        "kind": {"type": "string"},
+                        "val": {"type": "integer"}
+                    }
+                }
+            },
+            "discriminator": {
+                "propertyName": "kind",
+                "mapping": {"2026-01-01T00:00:00Z": "#/$defs/A", "other": "#/$defs/B"}
+            },
+            "oneOf": [{"$ref": "#/$defs/A"}, {"$ref": "#/$defs/B"}]
+        }"##;
+        assert!(matches!(
+            shape(explicit_converted),
+            Err(Error::ConvertedInUnion { .. })
+        ));
+
+        // If another unconverted required discriminator (`tag`) is present, it is selected instead.
+        let with_plain_tag = r#"{
+            "oneOf": [
+                {
+                    "type": "object",
+                    "required": ["kind", "tag", "val"],
+                    "properties": {
+                        "kind": {"type": "integer", "const": 1, "x-nu": {"type": "duration", "unit": "ms"}},
+                        "tag": {"const": "a"},
+                        "val": {"type": "string", "format": "date-time"}
+                    }
+                },
+                {
+                    "type": "object",
+                    "required": ["kind", "tag", "val"],
+                    "properties": {
+                        "kind": {"type": "integer", "const": 2},
+                        "tag": {"const": "b"},
+                        "val": {"type": "integer"}
+                    }
+                }
+            ]
+        }"#;
+        let s = shape(with_plain_tag).unwrap();
+        assert_eq!(s.conversions.len(), 2);
+        assert!(s.conversions.iter().all(|c| matches!(
+            c.steps.first(),
+            Some(Step::When { field, .. }) if field == "tag"
+        )));
+    }
+
+    #[test]
+    fn pattern_properties_exclude_matching_keys_from_additional_properties() {
+        // Re-review blocker 8: `patternProperties` excludes `^x` from sibling `additionalProperties`.
+        let schema = r#"{
+            "type": "object",
+            "patternProperties": {"^x": {"type": "integer"}},
+            "additionalProperties": {"type": "string", "format": "date-time"}
+        }"#;
+        let s = shape(schema).unwrap();
+        assert_eq!(s.ty.0, "record");
+        assert_eq!(s.conversions.len(), 1);
+        assert_eq!(
+            s.conversions[0].steps,
+            vec![Step::Values {
+                exclude: vec![],
+                exclude_patterns: vec!["^x".into()],
+            }]
+        );
+
+        // Conversions inside `patternProperties` are rejected explicitly rather than silently dropped.
+        let converted_pat = r#"{
+            "type": "object",
+            "patternProperties": {"^at_": {"type": "string", "format": "date-time"}}
+        }"#;
+        assert!(matches!(
+            shape(converted_pat),
+            Err(Error::ConvertedInPattern { .. })
+        ));
+
+        // Branch-local `allOf`: branch 1's `additionalProperties` has no sibling `patternProperties`,
+        // so branch 0's compatible `^x` pattern still receives branch 1's `date-time` conversion.
+        let cross_branch = r#"{
+            "type": "object",
+            "allOf": [
+                {"patternProperties": {"^x": {"type": "string"}}},
+                {"additionalProperties": {"type": "string", "format": "date-time"}}
+            ]
+        }"#;
+        let s2 = shape(cross_branch).unwrap();
+        assert_eq!(s2.conversions.len(), 1);
+        assert_eq!(
+            s2.conversions[0].steps,
+            vec![Step::Values {
+                exclude: vec![],
+                exclude_patterns: vec![],
+            }]
+        );
     }
 }

@@ -1,7 +1,7 @@
 //! Values across the boundary: a JSON document as the value a command returns, and a value as the JSON document a schema is held to.
 //! JSON is what the CLI reads and writes, so a plugin that answers as the CLI does meets it here.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use nu_protocol::{CompareTypes, FromValue, IntoValue, LabeledError, Span, Type, Unit, Value};
 use nusage_model::{Conversion, Step};
@@ -151,16 +151,20 @@ fn format_concrete_path(path: &[ConcreteSegment]) -> String {
     out
 }
 
+type ConvertedLeaves = HashMap<Vec<ConcreteSegment>, (String, Option<String>)>;
+
 /// Encode a native Nushell value back into the JSON wire document a schema validates.
 ///
-/// Reverses [`decode_document`]: converts `datetime`, `duration`, `filesize`, and `binary` leaves according to `shape.conversions` (snapping to matching schema `enum`/`const` literals and rejecting mismatched Nu value types), omits `null` entries for optional non-nullable properties in `shape.fills`, and rejects non-JSON Nu leaf types against the exact schema branches that validate the encoded JSON document.
+/// Reverses [`decode_document`]: converts `datetime`, `duration`, `filesize`, and `binary` leaves according to `shape.conversions` (snapping to matching schema `enum`/`const` literals validated against sibling constraints and rejecting mismatched Nu value types), omits `null` entries for optional non-nullable properties in `shape.fills`, and rejects non-JSON Nu leaf types unless authorized by the exact schema branches that validate the encoded JSON document.
 pub fn encode_document(
     value: &Value,
     shape: &nusage_model::Shape,
     schema: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    let mut validator = nushell_schema::validate::SubschemaValidator::new(schema)
+        .map_err(|e| format!("failed to compile schema validator: {e}"))?;
     let mut doc = to_json(value).map_err(|e| e.to_string())?;
-    let mut converted_leaves: HashSet<Vec<ConcreteSegment>> = HashSet::new();
+    let mut converted_leaves: ConvertedLeaves = HashMap::new();
     let mut cur_path = Vec::new();
     for conversion in &shape.conversions {
         cur_path.clear();
@@ -175,6 +179,7 @@ pub fn encode_document(
                 &conversion.tables,
                 &mut cur_path,
                 &mut converted_leaves,
+                &mut validator,
             )?;
         } else {
             encode_steps(
@@ -187,16 +192,17 @@ pub fn encode_document(
                 conversion.unit.as_deref(),
                 &mut cur_path,
                 &mut converted_leaves,
+                &mut validator,
             )?;
         }
     }
     for fill in shape.fills.iter().rev() {
-        if !subschema_allows_null(schema, schema, &fill.path) {
+        if !subschema_allows_null(schema, schema, &fill.path)? {
             strip_null(&mut doc, &fill.path);
         }
     }
-    let mut validator = nushell_schema::validate::SubschemaValidator::new(schema);
     cur_path.clear();
+    let mut audit = LeafAudit::default();
     check_unconverted_leaves(
         value,
         &doc,
@@ -204,8 +210,23 @@ pub fn encode_document(
         &[SchemaNode::root(schema)],
         &converted_leaves,
         &mut cur_path,
-        validator.as_mut(),
+        &mut audit,
+        &mut validator,
     )?;
+    if let Some(err) = audit.first_unauthorized_under(&[]) {
+        return Err(err);
+    }
+    let mut unauthorized_conversions: Vec<String> = converted_leaves
+        .keys()
+        .filter(|path| !audit.authorized.contains(*path))
+        .map(|path| format_concrete_path(path))
+        .collect();
+    unauthorized_conversions.sort();
+    if let Some(first) = unauthorized_conversions.into_iter().next() {
+        return Err(format!(
+            "{first}: conversion does not match any validating schema branch"
+        ));
+    }
     Ok(doc)
 }
 
@@ -219,7 +240,8 @@ fn encode_conversion(
     depth: usize,
     rows: &[usize],
     cur_path: &mut Vec<ConcreteSegment>,
-    converted: &mut HashSet<Vec<ConcreteSegment>>,
+    converted: &mut ConvertedLeaves,
+    validator: &mut nushell_schema::validate::SubschemaValidator,
 ) -> Result<(), String> {
     if nu_val.is_nothing() {
         *json_val = serde_json::Value::Null;
@@ -238,8 +260,9 @@ fn encode_conversion(
                 cur_path,
                 &c.ty,
                 c.unit.as_deref(),
+                validator,
             )?;
-            converted.insert(cur_path.clone());
+            converted.insert(cur_path.clone(), (c.ty.clone(), c.unit.clone()));
             return Ok(());
         };
         if let serde_json::Value::Array(items) = json_val {
@@ -255,6 +278,7 @@ fn encode_conversion(
                     next,
                     cur_path,
                     converted,
+                    validator,
                 );
                 cur_path.pop();
                 res.map_err(|e| format!("[{i}]: {e}"))?;
@@ -277,6 +301,7 @@ fn encode_conversion(
                 rows,
                 cur_path,
                 converted,
+                validator,
             );
             cur_path.pop();
             res.map_err(|e| format!("{key}: {e}"))?;
@@ -289,8 +314,9 @@ fn encode_conversion(
             cur_path,
             &c.ty,
             c.unit.as_deref(),
+            validator,
         )?;
-        converted.insert(cur_path.clone());
+        converted.insert(cur_path.clone(), (c.ty.clone(), c.unit.clone()));
     }
     Ok(())
 }
@@ -305,15 +331,17 @@ fn encode_steps(
     ty: &str,
     unit: Option<&str>,
     cur_path: &mut Vec<ConcreteSegment>,
-    converted: &mut HashSet<Vec<ConcreteSegment>>,
+    converted: &mut ConvertedLeaves,
+    validator: &mut nushell_schema::validate::SubschemaValidator,
 ) -> Result<(), String> {
     let Some((step, rest)) = steps.split_first() else {
         if nu_val.is_nothing() {
             *json_val = serde_json::Value::Null;
             return Ok(());
         }
-        *json_val = encode_leaf_for_schema(nu_val, root_nu, root_schema, cur_path, ty, unit)?;
-        converted.insert(cur_path.clone());
+        *json_val =
+            encode_leaf_for_schema(nu_val, root_nu, root_schema, cur_path, ty, unit, validator)?;
+        converted.insert(cur_path.clone(), (ty.to_string(), unit.map(str::to_string)));
         return Ok(());
     };
     if nu_val.is_nothing() {
@@ -331,6 +359,7 @@ fn encode_steps(
             unit,
             cur_path,
             converted,
+            validator,
         ),
         Step::Field { name, .. } => {
             if let Value::Record { val, .. } = nu_val
@@ -349,6 +378,7 @@ fn encode_steps(
                     unit,
                     cur_path,
                     converted,
+                    validator,
                 );
                 cur_path.pop();
                 res.map_err(|e| format!("{name}: {e}"))?;
@@ -371,6 +401,7 @@ fn encode_steps(
                         unit,
                         cur_path,
                         converted,
+                        validator,
                     );
                     cur_path.pop();
                     res.map_err(|e| format!("[{i}]: {e}"))?;
@@ -394,18 +425,32 @@ fn encode_steps(
                     unit,
                     cur_path,
                     converted,
+                    validator,
                 );
                 cur_path.pop();
                 res.map_err(|e| format!("[{index}]: {e}"))?;
             }
             Ok(())
         }
-        Step::Values { exclude } => {
+        Step::Values {
+            exclude,
+            exclude_patterns,
+        } => {
             if let Value::Record { val, .. } = nu_val
                 && let serde_json::Value::Object(fields) = json_val
             {
                 for (key, field) in val.iter() {
                     if exclude.iter().any(|fixed| fixed == key) {
+                        continue;
+                    }
+                    let mut excluded_by_pat = false;
+                    for pat in exclude_patterns {
+                        if pattern_matches(pat, key)? {
+                            excluded_by_pat = true;
+                            break;
+                        }
+                    }
+                    if excluded_by_pat {
                         continue;
                     }
                     if let Some(json_field) = fields.get_mut(key) {
@@ -420,6 +465,7 @@ fn encode_steps(
                             unit,
                             cur_path,
                             converted,
+                            validator,
                         );
                         cur_path.pop();
                         res.map_err(|e| format!("{key}: {e}"))?;
@@ -445,6 +491,7 @@ fn encode_steps(
                     unit,
                     cur_path,
                     converted,
+                    validator,
                 )?;
             }
             Ok(())
@@ -452,7 +499,7 @@ fn encode_steps(
     }
 }
 
-/// Encode a converted native leaf, selecting an allowed `enum`/`const` literal from the schema when one decodes to the same native value (preserving e.g. `"Z"` UTC timestamps, padded `base64url`, or non-canonical ISO 8601 durations).
+/// Encode a converted native leaf, selecting an allowed `enum`/`const` literal from the schema when one decodes to the same native value and satisfies all sibling constraints (preserving e.g. `"Z"` UTC timestamps, padded `base64url`, or non-canonical ISO 8601 durations).
 fn encode_leaf_for_schema(
     value: &Value,
     root_nu: &Value,
@@ -460,6 +507,7 @@ fn encode_leaf_for_schema(
     cur_path: &[ConcreteSegment],
     ty: &str,
     unit: Option<&str>,
+    validator: &mut nushell_schema::validate::SubschemaValidator,
 ) -> Result<serde_json::Value, String> {
     let default_encoded = encode_leaf(value, ty, unit)?;
     if value.is_nothing() {
@@ -467,73 +515,150 @@ fn encode_leaf_for_schema(
     }
     if let Some(literal) = select_allowed_literal(
         root_schema,
-        &[root_schema],
+        &[SchemaNode::root(root_schema)],
         root_nu,
         cur_path,
         value,
         ty,
         unit,
-    ) {
+        validator,
+    )? {
         return Ok(literal);
     }
     Ok(default_encoded)
 }
 
-fn select_allowed_literal(
-    root: &serde_json::Value,
-    nodes: &[&serde_json::Value],
+#[allow(clippy::too_many_arguments)]
+fn select_allowed_literal<'a>(
+    root: &'a serde_json::Value,
+    nodes: &[SchemaNode<'a>],
     cur_nu: &Value,
     path: &[ConcreteSegment],
     leaf_nu: &Value,
     ty: &str,
     unit: Option<&str>,
-) -> Option<serde_json::Value> {
+    validator: &mut nushell_schema::validate::SubschemaValidator,
+) -> Result<Option<serde_json::Value>, String> {
     if let Some((seg, rest)) = path.split_first() {
-        let objs = effective_objects(root, nodes, true)?;
-        let mut child_nodes: Vec<&serde_json::Value> = match seg {
-            ConcreteSegment::Field(k) => collect_property_subschemas(&objs, k),
-            ConcreteSegment::Index(i) => collect_item_subschemas(&objs, *i),
+        let Some(objs) = effective_nodes_with_nullable(root, nodes, true) else {
+            return Ok(None);
+        };
+        let base_children: Vec<SchemaNode<'a>> = match seg {
+            ConcreteSegment::Field(k) => collect_property_nodes(&objs, k)?,
+            ConcreteSegment::Index(i) => collect_item_nodes(&objs, *i),
+        };
+        let child_nu = match (seg, cur_nu) {
+            (ConcreteSegment::Field(k), Value::Record { val, .. }) => match val.get(k) {
+                Some(v) => v,
+                None => return Ok(None),
+            },
+            (ConcreteSegment::Index(i), Value::List { vals, .. }) => match vals.get(*i) {
+                Some(v) => v,
+                None => return Ok(None),
+            },
+            _ => return Ok(None),
         };
         // Also follow any discriminated or nullable `oneOf`/`anyOf` branch matching `cur_nu`.
-        for obj in &objs {
+        let mut union_branch_children: Vec<Vec<SchemaNode<'a>>> = Vec::new();
+        for eff in &objs {
             for kw in ["oneOf", "anyOf"] {
-                if let Some(branches) = obj.get(kw).and_then(|v| v.as_array()) {
-                    for branch in matching_union_branches_for_nu(root, obj, branches, cur_nu) {
-                        if let Some(b_objs) = effective_objects(root, &[branch], true) {
+                if let Some(branches) = eff.map.get(kw).and_then(|v| v.as_array()) {
+                    let matched = matching_union_branches_for_nu(root, eff.map, branches, cur_nu);
+                    if matched.len() == 1 {
+                        let (idx, branch) = matched[0];
+                        let branch_node = SchemaNode {
+                            value: branch,
+                            pointer: format!("{}/{kw}/{idx}", eff.pointer),
+                        };
+                        if let Some(b_objs) =
+                            effective_nodes_with_nullable(root, &[branch_node], true)
+                        {
                             let more = match seg {
-                                ConcreteSegment::Field(k) => {
-                                    collect_property_subschemas(&b_objs, k)
-                                }
-                                ConcreteSegment::Index(i) => collect_item_subschemas(&b_objs, *i),
+                                ConcreteSegment::Field(k) => collect_property_nodes(&b_objs, k)?,
+                                ConcreteSegment::Index(i) => collect_item_nodes(&b_objs, *i),
                             };
-                            child_nodes.extend(more);
+                            if !more.is_empty() {
+                                union_branch_children.push(more);
+                            }
+                        }
+                    } else if matched.len() > 1 {
+                        for (idx, branch) in matched {
+                            let branch_node = SchemaNode {
+                                value: branch,
+                                pointer: format!("{}/{kw}/{idx}", eff.pointer),
+                            };
+                            if let Some(b_objs) =
+                                effective_nodes_with_nullable(root, &[branch_node], true)
+                            {
+                                let mut combined = base_children.clone();
+                                let more = match seg {
+                                    ConcreteSegment::Field(k) => {
+                                        collect_property_nodes(&b_objs, k)?
+                                    }
+                                    ConcreteSegment::Index(i) => collect_item_nodes(&b_objs, *i),
+                                };
+                                combined.extend(more);
+                                if !combined.is_empty()
+                                    && let Some(lit) = select_allowed_literal(
+                                        root, &combined, child_nu, rest, leaf_nu, ty, unit,
+                                        validator,
+                                    )?
+                                {
+                                    return Ok(Some(lit));
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-        if child_nodes.is_empty() {
-            return None;
+        let mut child_nodes = base_children;
+        for more in union_branch_children {
+            child_nodes.extend(more);
         }
-        let child_nu = match (seg, cur_nu) {
-            (ConcreteSegment::Field(k), Value::Record { val, .. }) => val.get(k)?,
-            (ConcreteSegment::Index(i), Value::List { vals, .. }) => vals.get(*i)?,
-            _ => return None,
-        };
-        return select_allowed_literal(root, &child_nodes, child_nu, rest, leaf_nu, ty, unit);
+        if child_nodes.is_empty() {
+            return Ok(None);
+        }
+        return select_allowed_literal(
+            root,
+            &child_nodes,
+            child_nu,
+            rest,
+            leaf_nu,
+            ty,
+            unit,
+            validator,
+        );
     }
-    let candidates = allowed_literals_for_nodes(root, nodes, 0)?;
+    let raw_nodes: Vec<&serde_json::Value> = nodes.iter().map(|n| n.value).collect();
+    let Some(candidates) = allowed_literals_for_nodes(root, &raw_nodes, 0) else {
+        return Ok(None);
+    };
     let mut instant_match: Option<serde_json::Value> = None;
     for lit in candidates {
-        match literal_matches_native(&lit, leaf_nu, ty, unit) {
-            Some(true) => return Some(lit),
-            Some(false) if instant_match.is_none() => {
-                instant_match = Some(lit);
+        let Some(exact) = literal_matches_native(&lit, leaf_nu, ty, unit) else {
+            continue;
+        };
+        let mut satisfies_all = true;
+        for node in nodes {
+            if !validator.is_valid(&node.pointer, &lit).map_err(|e| {
+                format!("failed to validate literal against `{}`: {e}", node.pointer)
+            })? {
+                satisfies_all = false;
+                break;
             }
-            Some(false) | None => {}
+        }
+        if !satisfies_all {
+            continue;
+        }
+        if exact {
+            return Ok(Some(lit));
+        }
+        if instant_match.is_none() {
+            instant_match = Some(lit);
         }
     }
-    instant_match
+    Ok(instant_match)
 }
 
 fn matching_union_branches_for_nu<'a>(
@@ -541,11 +666,11 @@ fn matching_union_branches_for_nu<'a>(
     parent_obj: &'a serde_json::Map<String, serde_json::Value>,
     branches: &'a [serde_json::Value],
     cur_nu: &Value,
-) -> Vec<&'a serde_json::Value> {
+) -> Vec<(usize, &'a serde_json::Value)> {
     if !cur_nu.is_nothing()
-        && let Some(inner) = single_non_null_branch(root, branches)
+        && let Some((idx, inner)) = single_non_null_branch_indexed(root, branches)
     {
-        return vec![inner];
+        return vec![(idx, inner)];
     }
     let Value::Record { val, .. } = cur_nu else {
         return Vec::new();
@@ -557,7 +682,7 @@ fn matching_union_branches_for_nu<'a>(
     {
         let mapping = disc.get("mapping").and_then(|v| v.as_object());
         let mut matched = Vec::new();
-        for branch in branches {
+        for (idx, branch) in branches.iter().enumerate() {
             let raw_ref = branch.get("$ref").and_then(|v| v.as_str());
             let mut hit = false;
             if let Some(map) = mapping
@@ -575,7 +700,7 @@ fn matching_union_branches_for_nu<'a>(
                 hit = true;
             }
             if hit {
-                matched.push(branch);
+                matched.push((idx, branch));
             }
         }
         if !matched.is_empty() {
@@ -584,7 +709,7 @@ fn matching_union_branches_for_nu<'a>(
     }
     // Implicit discriminator / structural match on `required` and property `const`/`enum`.
     let mut matched = Vec::new();
-    for branch in branches {
+    for (idx, branch) in branches.iter().enumerate() {
         let Some(b_objs) = effective_objects(root, &[branch], false) else {
             continue;
         };
@@ -630,7 +755,7 @@ fn matching_union_branches_for_nu<'a>(
             }
         }
         if ok {
-            matched.push(branch);
+            matched.push((idx, branch));
         }
     }
     matched
@@ -825,7 +950,7 @@ fn format_iso_duration(nanos: i64) -> String {
         if hours > 0 {
             out.push_str(&format!("{hours}H"));
         }
-        if minutes > 0 {
+        if minutes > 0 || (hours > 0 && (seconds > 0 || subsec > 0)) {
             out.push_str(&format!("{minutes}M"));
         }
         if subsec > 0 {
@@ -1140,6 +1265,41 @@ fn nu_value_matches_json(val: &Value, expected: &serde_json::Value) -> bool {
     }
 }
 
+fn decode_uri_fragment(fragment: &str) -> String {
+    let bytes = fragment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| fragment.to_string())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn pattern_matches(pattern: &str, key: &str) -> Result<bool, String> {
+    let re = fancy_regex::Regex::new(pattern)
+        .map_err(|e| format!("invalid patternProperties regex `{pattern}`: {e}"))?;
+    re.is_match(key)
+        .map_err(|e| format!("failed matching patternProperties regex `{pattern}`: {e}"))
+}
+
 /// Collect all effective schema objects applying simultaneously at `node`, preserving Draft 2020-12 `$ref` siblings and `allOf` branches.
 /// Returns `None` if a boolean `false` schema makes the conjunction unsatisfiable.
 fn effective_objects<'a>(
@@ -1172,21 +1332,23 @@ fn collect_effective_objects<'a>(
         serde_json::Value::Object(obj) => {
             out.push(obj);
             if let Some(reference) = obj.get("$ref").and_then(|v| v.as_str())
-                && let Some(pointer) = reference.strip_prefix('#')
+                && let Some(raw_frag) = reference.strip_prefix('#')
                 && !seen_refs.contains(&reference)
-                && let Some(target) = root.pointer(pointer)
             {
-                seen_refs.push(reference);
-                let res = collect_effective_objects(
-                    root,
-                    target,
-                    unwrap_nullable,
-                    depth + 1,
-                    seen_refs,
-                    out,
-                );
-                seen_refs.pop();
-                res?;
+                let pointer = decode_uri_fragment(raw_frag);
+                if let Some(target) = root.pointer(&pointer) {
+                    seen_refs.push(reference);
+                    let res = collect_effective_objects(
+                        root,
+                        target,
+                        unwrap_nullable,
+                        depth + 1,
+                        seen_refs,
+                        out,
+                    );
+                    seen_refs.pop();
+                    res?;
+                }
             }
             if let Some(branches) = obj.get("allOf").and_then(|v| v.as_array()) {
                 for branch in branches {
@@ -1215,23 +1377,31 @@ fn collect_effective_objects<'a>(
     }
 }
 
-/// If `branches` is a nullable union of one or more pure-null arms and exactly one non-null arm, return that non-null arm.
-fn single_non_null_branch<'a>(
+/// If `branches` is a nullable union of one or more pure-null arms and exactly one non-null arm, return its index and schema.
+fn single_non_null_branch_indexed<'a>(
     root: &'a serde_json::Value,
     branches: &'a [serde_json::Value],
-) -> Option<&'a serde_json::Value> {
+) -> Option<(usize, &'a serde_json::Value)> {
     let mut saw_null = false;
-    let mut non_null: Option<&'a serde_json::Value> = None;
-    for branch in branches {
+    let mut non_null: Option<(usize, &'a serde_json::Value)> = None;
+    for (idx, branch) in branches.iter().enumerate() {
         if is_pure_null_schema(root, branch, 0) {
             saw_null = true;
         } else if non_null.is_none() {
-            non_null = Some(branch);
+            non_null = Some((idx, branch));
         } else {
             return None;
         }
     }
     if saw_null { non_null } else { None }
+}
+
+/// If `branches` is a nullable union of one or more pure-null arms and exactly one non-null arm, return that non-null arm.
+fn single_non_null_branch<'a>(
+    root: &'a serde_json::Value,
+    branches: &'a [serde_json::Value],
+) -> Option<&'a serde_json::Value> {
+    single_non_null_branch_indexed(root, branches).map(|(_, branch)| branch)
 }
 
 fn is_pure_null_schema(root: &serde_json::Value, node: &serde_json::Value, depth: usize) -> bool {
@@ -1282,10 +1452,18 @@ fn effective_nodes<'a>(
     root: &'a serde_json::Value,
     nodes: &[SchemaNode<'a>],
 ) -> Option<Vec<EffectiveObj<'a>>> {
+    effective_nodes_with_nullable(root, nodes, false)
+}
+
+fn effective_nodes_with_nullable<'a>(
+    root: &'a serde_json::Value,
+    nodes: &[SchemaNode<'a>],
+    unwrap_nullable: bool,
+) -> Option<Vec<EffectiveObj<'a>>> {
     let mut out = Vec::new();
     let mut seen_refs: Vec<&'a str> = Vec::new();
     for node in nodes {
-        collect_effective_nodes(root, node, 0, &mut seen_refs, &mut out)?;
+        collect_effective_nodes(root, node, unwrap_nullable, 0, &mut seen_refs, &mut out)?;
     }
     Some(out)
 }
@@ -1293,6 +1471,7 @@ fn effective_nodes<'a>(
 fn collect_effective_nodes<'a>(
     root: &'a serde_json::Value,
     node: &SchemaNode<'a>,
+    unwrap_nullable: bool,
     depth: usize,
     seen_refs: &mut Vec<&'a str>,
     out: &mut Vec<EffectiveObj<'a>>,
@@ -1309,18 +1488,27 @@ fn collect_effective_nodes<'a>(
                 pointer: node.pointer.clone(),
             });
             if let Some(reference) = obj.get("$ref").and_then(|v| v.as_str())
-                && let Some(pointer) = reference.strip_prefix('#')
+                && let Some(raw_frag) = reference.strip_prefix('#')
                 && !seen_refs.contains(&reference)
-                && let Some(target) = root.pointer(pointer)
             {
-                seen_refs.push(reference);
-                let target_node = SchemaNode {
-                    value: target,
-                    pointer: pointer.to_string(),
-                };
-                let res = collect_effective_nodes(root, &target_node, depth + 1, seen_refs, out);
-                seen_refs.pop();
-                res?;
+                let pointer = decode_uri_fragment(raw_frag);
+                if let Some(target) = root.pointer(&pointer) {
+                    seen_refs.push(reference);
+                    let target_node = SchemaNode {
+                        value: target,
+                        pointer,
+                    };
+                    let res = collect_effective_nodes(
+                        root,
+                        &target_node,
+                        unwrap_nullable,
+                        depth + 1,
+                        seen_refs,
+                        out,
+                    );
+                    seen_refs.pop();
+                    res?;
+                }
             }
             if let Some(branches) = obj.get("allOf").and_then(|v| v.as_array()) {
                 for (i, branch) in branches.iter().enumerate() {
@@ -1328,7 +1516,34 @@ fn collect_effective_nodes<'a>(
                         value: branch,
                         pointer: format!("{}/allOf/{i}", node.pointer),
                     };
-                    collect_effective_nodes(root, &branch_node, depth + 1, seen_refs, out)?;
+                    collect_effective_nodes(
+                        root,
+                        &branch_node,
+                        unwrap_nullable,
+                        depth + 1,
+                        seen_refs,
+                        out,
+                    )?;
+                }
+            }
+            if unwrap_nullable {
+                for kw in ["oneOf", "anyOf"] {
+                    if let Some(branches) = obj.get(kw).and_then(|v| v.as_array())
+                        && let Some((idx, inner)) = single_non_null_branch_indexed(root, branches)
+                    {
+                        let inner_node = SchemaNode {
+                            value: inner,
+                            pointer: format!("{}/{kw}/{idx}", node.pointer),
+                        };
+                        collect_effective_nodes(
+                            root,
+                            &inner_node,
+                            true,
+                            depth + 1,
+                            seen_refs,
+                            out,
+                        )?;
+                    }
                 }
             }
             Some(())
@@ -1337,21 +1552,43 @@ fn collect_effective_nodes<'a>(
     }
 }
 
-fn collect_property_nodes<'a>(objs: &[EffectiveObj<'a>], key: &str) -> Vec<SchemaNode<'a>> {
+fn collect_property_nodes<'a>(
+    objs: &[EffectiveObj<'a>],
+    key: &str,
+) -> Result<Vec<SchemaNode<'a>>, String> {
     let mut out = Vec::new();
     let escaped = escape_json_pointer(key);
     for eff in objs {
+        let mut matched = false;
         if let Some(prop) = eff
             .map
             .get("properties")
             .and_then(|p| p.as_object())
             .and_then(|p| p.get(key))
         {
+            matched = true;
             out.push(SchemaNode {
                 value: prop,
                 pointer: format!("{}/properties/{escaped}", eff.pointer),
             });
-        } else if let Some(addl) = eff.map.get("additionalProperties")
+        }
+        if let Some(patterns) = eff.map.get("patternProperties").and_then(|p| p.as_object()) {
+            for (pat, pat_schema) in patterns {
+                if pattern_matches(pat, key)? {
+                    matched = true;
+                    out.push(SchemaNode {
+                        value: pat_schema,
+                        pointer: format!(
+                            "{}/patternProperties/{}",
+                            eff.pointer,
+                            escape_json_pointer(pat)
+                        ),
+                    });
+                }
+            }
+        }
+        if !matched
+            && let Some(addl) = eff.map.get("additionalProperties")
             && addl.is_object()
         {
             out.push(SchemaNode {
@@ -1360,7 +1597,7 @@ fn collect_property_nodes<'a>(objs: &[EffectiveObj<'a>], key: &str) -> Vec<Schem
             });
         }
     }
-    out
+    Ok(out)
 }
 
 fn collect_item_nodes<'a>(objs: &[EffectiveObj<'a>], index: usize) -> Vec<SchemaNode<'a>> {
@@ -1392,89 +1629,171 @@ fn collect_item_nodes<'a>(objs: &[EffectiveObj<'a>], index: usize) -> Vec<Schema
     out
 }
 
+#[derive(Default, Clone)]
+struct LeafAudit {
+    /// Concrete paths whose conversion in `converted` is declared by an active validating schema branch.
+    authorized: HashSet<Vec<ConcreteSegment>>,
+    /// Concrete paths where a Nu-only leaf encountered a JSON type, `enum`, or `const` constraint.
+    constrained_nu_leaves: Vec<(Vec<ConcreteSegment>, String)>,
+}
+
+impl LeafAudit {
+    fn first_unauthorized_under(&self, prefix: &[ConcreteSegment]) -> Option<String> {
+        for (leaf_path, nu_ty) in &self.constrained_nu_leaves {
+            if leaf_path.starts_with(prefix) && !self.authorized.contains(leaf_path) {
+                return Some(format!(
+                    "{}: expected plain JSON value, got {nu_ty}",
+                    format_concrete_path(leaf_path)
+                ));
+            }
+        }
+        None
+    }
+
+    fn all_converted_authorized_under(
+        &self,
+        converted: &ConvertedLeaves,
+        prefix: &[ConcreteSegment],
+    ) -> bool {
+        converted
+            .keys()
+            .filter(|p| p.starts_with(prefix))
+            .all(|p| self.authorized.contains(p))
+    }
+}
+
+fn leaf_conversion_from_objs(
+    objs: &[EffectiveObj<'_>],
+    doc_val: &serde_json::Value,
+) -> Option<(String, Option<String>)> {
+    if doc_val.is_number() {
+        for eff in objs {
+            if let Some(nu) = eff.map.get("x-nu")
+                && let Some(kind) = nu.get("type").and_then(|v| v.as_str())
+                && let Some(unit) = nu.get("unit").and_then(|v| v.as_str())
+            {
+                return Some((kind.to_string(), Some(unit.to_string())));
+            }
+        }
+    }
+    if doc_val.is_string() {
+        for eff in objs {
+            if let Some(format) = eff.map.get("format").and_then(|v| v.as_str()) {
+                match format {
+                    "date-time" => return Some(("datetime".to_string(), None)),
+                    "duration" => return Some(("iso-duration".to_string(), None)),
+                    _ => {}
+                }
+            }
+            if let Some(encoding) = eff.map.get("contentEncoding").and_then(|v| v.as_str()) {
+                match encoding {
+                    "base64" => return Some(("base64".to_string(), None)),
+                    "base64url" => return Some(("base64url".to_string(), None)),
+                    _ => {}
+                }
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 fn check_unconverted_leaves<'a>(
     value: &Value,
     doc_val: &serde_json::Value,
     root: &'a serde_json::Value,
     nodes: &[SchemaNode<'a>],
-    converted: &HashSet<Vec<ConcreteSegment>>,
+    converted: &ConvertedLeaves,
     path: &mut Vec<ConcreteSegment>,
-    mut validator: Option<&mut nushell_schema::validate::SubschemaValidator>,
+    audit: &mut LeafAudit,
+    validator: &mut nushell_schema::validate::SubschemaValidator,
 ) -> Result<(), String> {
     let Some(objs) = effective_nodes(root, nodes) else {
         return Ok(());
     };
 
-    // Check `oneOf`/`anyOf` against the exact branches that validate the encoded JSON value,
-    // restoring `path` after each candidate so failed attempts never leak path segments.
-    for eff in &objs {
-        for kw in ["oneOf", "anyOf"] {
-            if let Some(branches) = eff.map.get(kw).and_then(|v| v.as_array()) {
-                let branch_nodes: Vec<SchemaNode<'a>> = branches
-                    .iter()
-                    .enumerate()
-                    .map(|(i, b)| SchemaNode {
-                        value: b,
-                        pointer: format!("{}/{kw}/{i}", eff.pointer),
-                    })
-                    .collect();
-                let valid_branches: Vec<&SchemaNode<'a>> =
-                    if let Some(val) = validator.as_deref_mut() {
-                        branch_nodes
-                            .iter()
-                            .filter(|b| val.is_valid(&b.pointer, doc_val) == Some(true))
-                            .collect()
-                    } else {
-                        branch_nodes.iter().collect()
-                    };
-                if !valid_branches.is_empty() {
-                    let mut first_err = None;
-                    let mut any_ok = false;
-                    for branch in valid_branches {
-                        let saved_len = path.len();
-                        let res = check_unconverted_leaves(
-                            value,
-                            doc_val,
-                            root,
-                            std::slice::from_ref(branch),
-                            converted,
-                            path,
-                            validator.as_deref_mut(),
-                        );
-                        path.truncate(saved_len);
-                        match res {
-                            Ok(()) => {
-                                any_ok = true;
-                                break;
-                            }
-                            Err(err) => {
-                                if first_err.is_none() {
-                                    first_err = Some(err);
-                                }
-                            }
-                        }
-                    }
-                    if !any_ok && let Some(err) = first_err {
-                        return Err(err);
-                    }
-                } else if is_nu_only_leaf(value)
-                    && !converted.contains(path.as_slice())
-                    && branches
-                        .iter()
-                        .any(|b| schema_constrains_json_type(root, b, 0))
-                {
-                    return Err(format!(
-                        "{}: expected plain JSON value, got {}",
-                        format_concrete_path(path),
-                        value.get_type()
-                    ));
+    // 1. Record authorization or type constraints declared directly on this node.
+    if let Some(actual_conv) = converted.get(path.as_slice())
+        && leaf_conversion_from_objs(&objs, doc_val).as_ref() == Some(actual_conv)
+    {
+        audit.authorized.insert(path.clone());
+    }
+    match value {
+        Value::Record { val, .. } => {
+            let doc_obj = doc_val.as_object();
+            for (k, v) in val.iter() {
+                if v.is_nothing() && doc_obj.is_some_and(|obj| !obj.contains_key(k)) {
+                    continue;
+                }
+                let child_nodes = collect_property_nodes(&objs, k)?;
+                if !child_nodes.is_empty() {
+                    let child_doc = doc_obj
+                        .and_then(|obj| obj.get(k))
+                        .unwrap_or(&serde_json::Value::Null);
+                    path.push(ConcreteSegment::Field(k.clone()));
+                    let res = check_unconverted_leaves(
+                        v,
+                        child_doc,
+                        root,
+                        &child_nodes,
+                        converted,
+                        path,
+                        audit,
+                        validator,
+                    );
+                    path.pop();
+                    res?;
                 }
             }
         }
-        if eff.map.contains_key("if")
-            && let Some(val) = validator.as_deref_mut()
-            && let Some(cond) = val.is_valid(&format!("{}/if", eff.pointer), doc_val)
+        Value::List { vals, .. } => {
+            let doc_arr = doc_val.as_array();
+            for (i, v) in vals.iter().enumerate() {
+                let item_nodes = collect_item_nodes(&objs, i);
+                if !item_nodes.is_empty() {
+                    let item_doc = doc_arr
+                        .and_then(|arr| arr.get(i))
+                        .unwrap_or(&serde_json::Value::Null);
+                    path.push(ConcreteSegment::Index(i));
+                    let res = check_unconverted_leaves(
+                        v,
+                        item_doc,
+                        root,
+                        &item_nodes,
+                        converted,
+                        path,
+                        audit,
+                        validator,
+                    );
+                    path.pop();
+                    res?;
+                }
+            }
+        }
+        _ if is_nu_only_leaf(value)
+            && objs.iter().any(|eff| {
+                eff.map.contains_key("type")
+                    || eff.map.contains_key("enum")
+                    || eff.map.contains_key("const")
+            }) =>
         {
+            audit
+                .constrained_nu_leaves
+                .push((path.clone(), value.get_type().to_string()));
+        }
+        _ => {}
+    }
+
+    // 2. Evaluate deterministic conditional subschemas (`if`/`then`/`else`, `dependentSchemas`).
+    for eff in &objs {
+        if eff.map.contains_key("if") {
+            let cond_ptr = format!("{}/if", eff.pointer);
+            let cond = validator.is_valid(&cond_ptr, doc_val).map_err(|e| {
+                format!(
+                    "{}: failed to validate subschema `{cond_ptr}`: {e}",
+                    format_concrete_path(path)
+                )
+            })?;
             let target_kw = if cond { "then" } else { "else" };
             if let Some(target) = eff.map.get(target_kw) {
                 let target_node = SchemaNode {
@@ -1489,7 +1808,8 @@ fn check_unconverted_leaves<'a>(
                     &[target_node],
                     converted,
                     path,
-                    validator.as_deref_mut(),
+                    audit,
+                    validator,
                 );
                 path.truncate(saved_len);
                 res?;
@@ -1516,7 +1836,8 @@ fn check_unconverted_leaves<'a>(
                         &[dep_node],
                         converted,
                         path,
-                        validator.as_deref_mut(),
+                        audit,
+                        validator,
                     );
                     path.truncate(saved_len);
                     res?;
@@ -1525,71 +1846,89 @@ fn check_unconverted_leaves<'a>(
         }
     }
 
-    match value {
-        Value::Record { val, .. } => {
-            let doc_obj = doc_val.as_object();
-            for (k, v) in val.iter() {
-                if v.is_nothing() && doc_obj.is_some_and(|obj| !obj.contains_key(k)) {
-                    continue;
+    // 3. Check `oneOf`/`anyOf` against the exact branches that validate the encoded JSON value,
+    // cloning `audit` and restoring `path` after each candidate so failed branches never leak
+    // path segments, constraints, or conversion authorizations.
+    for eff in &objs {
+        for kw in ["oneOf", "anyOf"] {
+            if let Some(branches) = eff.map.get(kw).and_then(|v| v.as_array()) {
+                let branch_nodes: Vec<SchemaNode<'a>> = branches
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| SchemaNode {
+                        value: b,
+                        pointer: format!("{}/{kw}/{i}", eff.pointer),
+                    })
+                    .collect();
+                let mut valid_branches: Vec<&SchemaNode<'a>> = Vec::new();
+                for b in &branch_nodes {
+                    let ok = validator.is_valid(&b.pointer, doc_val).map_err(|e| {
+                        format!(
+                            "{}: failed to validate subschema `{}`: {e}",
+                            format_concrete_path(path),
+                            b.pointer
+                        )
+                    })?;
+                    if ok {
+                        valid_branches.push(b);
+                    }
                 }
-                let child_nodes = collect_property_nodes(&objs, k);
-                if !child_nodes.is_empty() {
-                    let child_doc = doc_obj
-                        .and_then(|obj| obj.get(k))
-                        .unwrap_or(&serde_json::Value::Null);
-                    path.push(ConcreteSegment::Field(k.clone()));
-                    let res = check_unconverted_leaves(
-                        v,
-                        child_doc,
-                        root,
-                        &child_nodes,
-                        converted,
-                        path,
-                        validator.as_deref_mut(),
-                    );
-                    path.pop();
-                    res?;
+                if !valid_branches.is_empty() {
+                    let mut first_err: Option<String> = None;
+                    let mut fallback_ok: Option<LeafAudit> = None;
+                    let mut chosen: Option<LeafAudit> = None;
+                    for branch in valid_branches {
+                        let saved_len = path.len();
+                        let mut branch_audit = audit.clone();
+                        let res = check_unconverted_leaves(
+                            value,
+                            doc_val,
+                            root,
+                            std::slice::from_ref(branch),
+                            converted,
+                            path,
+                            &mut branch_audit,
+                            validator,
+                        );
+                        path.truncate(saved_len);
+                        match res {
+                            Ok(()) => {
+                                if let Some(err) = branch_audit.first_unauthorized_under(path) {
+                                    if first_err.is_none() {
+                                        first_err = Some(err);
+                                    }
+                                } else if branch_audit
+                                    .all_converted_authorized_under(converted, path)
+                                {
+                                    chosen = Some(branch_audit);
+                                    break;
+                                } else if fallback_ok.is_none() {
+                                    fallback_ok = Some(branch_audit);
+                                }
+                            }
+                            Err(err) => {
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(next_audit) = chosen.or(fallback_ok) {
+                        *audit = next_audit;
+                    } else if let Some(err) = first_err {
+                        return Err(err);
+                    }
+                } else if is_nu_only_leaf(value)
+                    && branches
+                        .iter()
+                        .any(|b| schema_constrains_json_type(root, b, 0))
+                {
+                    audit
+                        .constrained_nu_leaves
+                        .push((path.clone(), value.get_type().to_string()));
                 }
             }
         }
-        Value::List { vals, .. } => {
-            let doc_arr = doc_val.as_array();
-            for (i, v) in vals.iter().enumerate() {
-                let item_nodes = collect_item_nodes(&objs, i);
-                if !item_nodes.is_empty() {
-                    let item_doc = doc_arr
-                        .and_then(|arr| arr.get(i))
-                        .unwrap_or(&serde_json::Value::Null);
-                    path.push(ConcreteSegment::Index(i));
-                    let res = check_unconverted_leaves(
-                        v,
-                        item_doc,
-                        root,
-                        &item_nodes,
-                        converted,
-                        path,
-                        validator.as_deref_mut(),
-                    );
-                    path.pop();
-                    res?;
-                }
-            }
-        }
-        _ if is_nu_only_leaf(value)
-            && !converted.contains(path.as_slice())
-            && objs.iter().any(|eff| {
-                eff.map.contains_key("type")
-                    || eff.map.contains_key("enum")
-                    || eff.map.contains_key("const")
-            }) =>
-        {
-            return Err(format!(
-                "{}: expected plain JSON value, got {}",
-                format_concrete_path(path),
-                value.get_type()
-            ));
-        }
-        _ => {}
     }
     Ok(())
 }
@@ -1604,45 +1943,34 @@ fn is_nu_only_leaf(value: &Value) -> bool {
 fn collect_property_subschemas<'a>(
     objs: &[&'a serde_json::Map<String, serde_json::Value>],
     key: &str,
-) -> Vec<&'a serde_json::Value> {
+) -> Result<Vec<&'a serde_json::Value>, String> {
     let mut out = Vec::new();
     for obj in objs {
+        let mut matched = false;
         if let Some(prop) = obj
             .get("properties")
             .and_then(|p| p.as_object())
             .and_then(|p| p.get(key))
         {
+            matched = true;
             out.push(prop);
-        } else if let Some(addl) = obj.get("additionalProperties")
+        }
+        if let Some(patterns) = obj.get("patternProperties").and_then(|p| p.as_object()) {
+            for (pat, pat_schema) in patterns {
+                if pattern_matches(pat, key)? {
+                    matched = true;
+                    out.push(pat_schema);
+                }
+            }
+        }
+        if !matched
+            && let Some(addl) = obj.get("additionalProperties")
             && addl.is_object()
         {
             out.push(addl);
         }
     }
-    out
-}
-
-fn collect_item_subschemas<'a>(
-    objs: &[&'a serde_json::Map<String, serde_json::Value>],
-    index: usize,
-) -> Vec<&'a serde_json::Value> {
-    let mut out = Vec::new();
-    for obj in objs {
-        if let Some(prefix) = obj.get("prefixItems").and_then(|v| v.as_array()) {
-            if let Some(item) = prefix.get(index) {
-                out.push(item);
-            } else if let Some(items) = obj.get("items")
-                && items.is_object()
-            {
-                out.push(items);
-            }
-        } else if let Some(items) = obj.get("items")
-            && items.is_object()
-        {
-            out.push(items);
-        }
-    }
-    out
+    Ok(out)
 }
 
 fn schema_constrains_json_type(
@@ -1677,7 +2005,7 @@ fn subschema_allows_null(
     root: &serde_json::Value,
     node: &serde_json::Value,
     path: &[String],
-) -> bool {
+) -> Result<bool, String> {
     subschemas_allow_null(root, &[node], path)
 }
 
@@ -1685,12 +2013,12 @@ fn subschemas_allow_null(
     root: &serde_json::Value,
     nodes: &[&serde_json::Value],
     path: &[String],
-) -> bool {
+) -> Result<bool, String> {
     let Some((key, rest)) = path.split_first() else {
-        return nodes.iter().all(|n| node_allows_null(root, n, 0));
+        return Ok(nodes.iter().all(|n| node_allows_null(root, n, 0)));
     };
     let Some(objs) = effective_objects(root, nodes, true) else {
-        return false;
+        return Ok(false);
     };
     let is_array = objs.iter().any(|obj| {
         obj.get("type").and_then(|v| v.as_str()) == Some("array")
@@ -1711,9 +2039,9 @@ fn subschemas_allow_null(
             return subschemas_allow_null(root, &item_nodes, path);
         }
     }
-    let child_nodes = collect_property_subschemas(&objs, key);
+    let child_nodes = collect_property_subschemas(&objs, key)?;
     if child_nodes.is_empty() {
-        return true;
+        return Ok(true);
     }
     subschemas_allow_null(root, &child_nodes, rest)
 }
@@ -1846,13 +2174,27 @@ fn convert_steps(
             }
             Ok(())
         }
-        Step::Values { exclude } => {
+        Step::Values {
+            exclude,
+            exclude_patterns,
+        } => {
             if let Value::Record { val, .. } = value {
-                let keys: Vec<String> = val
-                    .columns()
-                    .filter(|k| !exclude.iter().any(|fixed| fixed == *k))
-                    .cloned()
-                    .collect();
+                let mut keys: Vec<String> = Vec::new();
+                for k in val.columns() {
+                    if exclude.iter().any(|fixed| fixed == k) {
+                        continue;
+                    }
+                    let mut excluded_by_pat = false;
+                    for pat in exclude_patterns {
+                        if pattern_matches(pat, k)? {
+                            excluded_by_pat = true;
+                            break;
+                        }
+                    }
+                    if !excluded_by_pat {
+                        keys.push(k.clone());
+                    }
+                }
                 for key in keys {
                     if let Some(field) = val.to_mut().get_mut(&key) {
                         convert_steps(field, rest, ty, unit).map_err(|e| format!("{key}: {e}"))?;
@@ -2718,5 +3060,354 @@ mod tests {
         let other_instant = Value::date("2026-01-02T00:00:00Z".parse().unwrap(), Span::test_data());
         let encoded_other = encode_document(&other_instant, &dt_shape, &dt_schema).unwrap();
         assert!(!dt_validator.is_valid(&encoded_other));
+    }
+
+    #[test]
+    fn repeated_ref_in_all_of_round_trips_both_root_and_nested() {
+        // Re-review blocker 1: both root `at` and `nested.at` decode and reverse-encode.
+        let schema = json!({
+            "$defs": {
+                "Base": {
+                    "type": "object",
+                    "required": ["at"],
+                    "properties": {"at": {"type": "string", "format": "date-time"}}
+                }
+            },
+            "allOf": [
+                {"$ref": "#/$defs/Base"},
+                {
+                    "type": "object",
+                    "required": ["nested"],
+                    "properties": {"nested": {"$ref": "#/$defs/Base"}}
+                }
+            ]
+        });
+        let validator = nushell_schema::validate::Schema::new(&schema).unwrap();
+        let shape = nushell_schema::shape_of(&schema).unwrap();
+        let wire = json!({
+            "at": "2026-03-22T01:02:03Z",
+            "nested": {"at": "2026-03-23T04:05:06Z"}
+        });
+        let decoded = decode_document(wire, &shape).unwrap();
+        let rec = decoded.as_record().unwrap();
+        assert!(rec["at"].as_date().is_ok());
+        assert!(rec["nested"].as_record().unwrap()["at"].as_date().is_ok());
+        let encoded = encode_document(&decoded, &shape, &schema).unwrap();
+        assert!(validator.is_valid(&encoded), "{encoded}");
+        assert_eq!(
+            encoded,
+            json!({
+                "at": "2026-03-22T01:02:03+00:00",
+                "nested": {"at": "2026-03-23T04:05:06+00:00"}
+            })
+        );
+    }
+
+    #[test]
+    fn uri_unsafe_property_names_do_not_bypass_union_validation() {
+        // Re-review blocker 2: union under URI-unsafe property names must still reject native leaves.
+        let union = json!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "required": ["n"],
+                    "properties": {"n": {"type": "integer"}}
+                },
+                {
+                    "type": "object",
+                    "additionalProperties": false
+                }
+            ]
+        });
+        for key in ["a b", "a#b", "a%b", "a/b~c"] {
+            let schema = json!({
+                "type": "object",
+                "required": [key],
+                "properties": {key: union}
+            });
+            let shape = nushell_schema::shape_of(&schema).unwrap();
+            let validator = nushell_schema::validate::Schema::new(&schema).unwrap();
+
+            let mut bad_rec = nu_protocol::Record::new();
+            bad_rec.push(
+                key,
+                Value::test_record(nu_protocol::record! {
+                    "n" => Value::test_duration(1_000_000),
+                }),
+            );
+            let err = encode_document(&Value::test_record(bad_rec), &shape, &schema).unwrap_err();
+            assert!(
+                err.contains("duration"),
+                "key {key:?} bypassed union validation: {err}"
+            );
+
+            let mut ok_rec = nu_protocol::Record::new();
+            ok_rec.push(
+                key,
+                Value::test_record(nu_protocol::record! {
+                    "n" => Value::test_int(1),
+                }),
+            );
+            let encoded = encode_document(&Value::test_record(ok_rec), &shape, &schema).unwrap();
+            assert!(validator.is_valid(&encoded), "key {key:?}: {encoded}");
+
+            let mut empty_rec = nu_protocol::Record::new();
+            empty_rec.push(key, Value::test_record(nu_protocol::record! {}));
+            let encoded_empty =
+                encode_document(&Value::test_record(empty_rec), &shape, &schema).unwrap();
+            assert!(
+                validator.is_valid(&encoded_empty),
+                "key {key:?}: {encoded_empty}"
+            );
+        }
+    }
+
+    #[test]
+    fn conversion_from_invalid_discriminator_branch_does_not_authorize_native_leaf() {
+        // Re-review blocker 3: branch A converts `n` (ms) but requires `extra`; branch B takes
+        // plain integer `n`. `{kind: a, n: 1ms}` only validates under B, so A's conversion must
+        // NOT authorize `n: 1ms`!
+        let schema = json!({
+            "$defs": {
+                "A": {
+                    "type": "object",
+                    "required": ["kind", "n", "extra"],
+                    "properties": {
+                        "kind": {"type": "string"},
+                        "n": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}},
+                        "extra": {"type": "integer"}
+                    }
+                },
+                "B": {
+                    "type": "object",
+                    "required": ["kind", "n"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "kind": {"type": "string"},
+                        "n": {"type": "integer"}
+                    }
+                }
+            },
+            "discriminator": {
+                "propertyName": "kind",
+                "mapping": {"a": "#/$defs/A", "b": "#/$defs/B"}
+            },
+            "oneOf": [
+                {"$ref": "#/$defs/A"},
+                {"$ref": "#/$defs/B"}
+            ]
+        });
+        let shape = nushell_schema::shape_of(&schema).unwrap();
+        let validator = nushell_schema::validate::Schema::new(&schema).unwrap();
+
+        let forged_a = Value::test_record(nu_protocol::record! {
+            "kind" => Value::test_string("a"),
+            "n" => Value::test_duration(1_000_000),
+        });
+        assert!(
+            encode_document(&forged_a, &shape, &schema).is_err(),
+            "invalid branch A conversion must not authorize native leaf under branch B"
+        );
+
+        let forged_b = Value::test_record(nu_protocol::record! {
+            "kind" => Value::test_string("b"),
+            "n" => Value::test_duration(1_000_000),
+        });
+        assert!(encode_document(&forged_b, &shape, &schema).is_err());
+
+        let valid_a = Value::test_record(nu_protocol::record! {
+            "kind" => Value::test_string("a"),
+            "n" => Value::test_duration(1_000_000),
+            "extra" => Value::test_int(1),
+        });
+        let enc_a = encode_document(&valid_a, &shape, &schema).unwrap();
+        assert_eq!(enc_a, json!({"kind": "a", "n": 1, "extra": 1}));
+        assert!(validator.is_valid(&enc_a));
+
+        let valid_b = Value::test_record(nu_protocol::record! {
+            "kind" => Value::test_string("b"),
+            "n" => Value::test_int(1),
+        });
+        let enc_b = encode_document(&valid_b, &shape, &schema).unwrap();
+        assert_eq!(enc_b, json!({"kind": "b", "n": 1}));
+        assert!(validator.is_valid(&enc_b));
+
+        // Even if branch B is an open object that does not mention `n`, branch A's conversion
+        // must STILL be rejected when only branch B validates.
+        let open_b_schema = json!({
+            "$defs": {
+                "A": {
+                    "type": "object",
+                    "required": ["kind", "n", "extra"],
+                    "properties": {
+                        "kind": {"type": "string"},
+                        "n": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}},
+                        "extra": {"type": "integer"}
+                    }
+                },
+                "B": {
+                    "type": "object",
+                    "required": ["kind"],
+                    "properties": {"kind": {"type": "string"}}
+                }
+            },
+            "discriminator": {
+                "propertyName": "kind",
+                "mapping": {"a": "#/$defs/A", "b": "#/$defs/B"}
+            },
+            "oneOf": [
+                {"$ref": "#/$defs/A"},
+                {"$ref": "#/$defs/B"}
+            ]
+        });
+        let open_b_shape = nushell_schema::shape_of(&open_b_schema).unwrap();
+        assert!(encode_document(&forged_a, &open_b_shape, &open_b_schema).is_err());
+    }
+
+    #[test]
+    fn literal_restoration_checks_sibling_constraints() {
+        // Re-review blocker 6a: `minLength: 4` rejects unpadded `"AQ"` and selects `"AQ=="`.
+        let b64_schema = json!({
+            "type": "string",
+            "contentEncoding": "base64url",
+            "enum": ["AQ", "AQ=="],
+            "minLength": 4
+        });
+        let b64_validator = nushell_schema::validate::Schema::new(&b64_schema).unwrap();
+        let b64_shape = nushell_schema::shape_of(&b64_schema).unwrap();
+        let dec = decode_document(json!("AQ=="), &b64_shape).unwrap();
+        assert_eq!(dec.as_binary().unwrap(), &[1]);
+        let enc = encode_document(&dec, &b64_shape, &b64_schema).unwrap();
+        assert_eq!(enc, json!("AQ=="));
+        assert!(b64_validator.is_valid(&enc));
+
+        // Re-review blocker 6b: `pattern: "Z$"` rejects `+00:00` and selects `Z`.
+        let dt_schema = json!({
+            "type": "string",
+            "format": "date-time",
+            "enum": ["2026-01-01T00:00:00+00:00", "2026-01-01T00:00:00Z"],
+            "pattern": "Z$"
+        });
+        let dt_validator = nushell_schema::validate::Schema::new(&dt_schema).unwrap();
+        let dt_shape = nushell_schema::shape_of(&dt_schema).unwrap();
+        let dec_dt = decode_document(json!("2026-01-01T00:00:00Z"), &dt_shape).unwrap();
+        let enc_dt = encode_document(&dec_dt, &dt_shape, &dt_schema).unwrap();
+        assert_eq!(enc_dt, json!("2026-01-01T00:00:00Z"));
+        assert!(dt_validator.is_valid(&enc_dt));
+
+        // Sibling constraint placed in a separate `allOf` branch is checked too.
+        let allof_schema = json!({
+            "type": "object",
+            "required": ["tok"],
+            "properties": {
+                "tok": {
+                    "type": "string",
+                    "contentEncoding": "base64url",
+                    "enum": ["AQ", "AQ=="]
+                }
+            },
+            "allOf": [
+                {"properties": {"tok": {"minLength": 4}}}
+            ]
+        });
+        let allof_validator = nushell_schema::validate::Schema::new(&allof_schema).unwrap();
+        let allof_shape = nushell_schema::shape_of(&allof_schema).unwrap();
+        let dec_allof = decode_document(json!({"tok": "AQ=="}), &allof_shape).unwrap();
+        let enc_allof = encode_document(&dec_allof, &allof_shape, &allof_schema).unwrap();
+        assert_eq!(enc_allof, json!({"tok": "AQ=="}));
+        assert!(allof_validator.is_valid(&enc_allof));
+    }
+
+    #[test]
+    fn iso_duration_encoding_emits_rfc3339_valid_durations() {
+        // Re-review blocker 7: RFC 3339 `dur-hour` requires `M` between `H` and `S`.
+        let schema = json!({"type": "string", "format": "duration"});
+        let validator = nushell_schema::validate::Schema::new(&schema).unwrap();
+        let shape = nushell_schema::shape_of(&schema).unwrap();
+        const SEC: i64 = 1_000_000_000;
+
+        for (nanos, expected) in [
+            (0, "PT0S"),
+            (SEC, "PT1S"),
+            (60 * SEC, "PT1M"),
+            (3_600 * SEC, "PT1H"),
+            (3_601 * SEC, "PT1H0M1S"),
+            (3_661 * SEC, "PT1H1M1S"),
+            (86_400 * SEC, "P1D"),
+            (86_401 * SEC, "P1DT1S"),
+            (86_461 * SEC, "P1DT1M1S"),
+            (90_000 * SEC, "P1DT1H"),
+            (90_001 * SEC, "P1DT1H0M1S"),
+            (90_061 * SEC, "P1DT1H1M1S"),
+            (7 * 86_400 * SEC, "P1W"),
+            ((7 * 86_400 + 3_601) * SEC, "P7DT1H0M1S"),
+        ] {
+            let val = Value::test_duration(nanos);
+            let encoded = encode_document(&val, &shape, &schema).unwrap();
+            assert_eq!(encoded, json!(expected), "nanos={nanos}");
+            assert!(
+                validator.is_valid(&encoded),
+                "encoded duration {encoded} failed Schema::is_valid"
+            );
+            let decoded = decode_document(encoded, &shape).unwrap();
+            assert_eq!(decoded.as_duration().unwrap(), nanos);
+        }
+
+        // Sub-second durations include `0M` whenever hours and sub-seconds are both present and
+        // round-trip accurately through `decode_document` / `encode_document`.
+        for (nanos, expected) in [
+            (500_000_000, "PT0.5S"),
+            (3_600 * SEC + 500_000_000, "PT1H0M0.5S"),
+            (90_000 * SEC + 250_000_000, "P1DT1H0M0.25S"),
+        ] {
+            let val = Value::test_duration(nanos);
+            let encoded = encode_document(&val, &shape, &schema).unwrap();
+            assert_eq!(encoded, json!(expected), "nanos={nanos}");
+            let decoded = decode_document(encoded, &shape).unwrap();
+            assert_eq!(decoded.as_duration().unwrap(), nanos);
+        }
+    }
+
+    #[test]
+    fn pattern_properties_are_excluded_from_additional_properties_encode_and_decode() {
+        // Re-review blocker 8: `patternProperties` keys stay plain integers while other keys
+        // convert via `additionalProperties`.
+        let schema = json!({
+            "type": "object",
+            "patternProperties": {"^x": {"type": "integer"}},
+            "additionalProperties": {"type": "string", "format": "date-time"}
+        });
+        let validator = nushell_schema::validate::Schema::new(&schema).unwrap();
+        let shape = nushell_schema::shape_of(&schema).unwrap();
+
+        let dec_only_x = decode_document(json!({"x": 42}), &shape).unwrap();
+        assert_eq!(dec_only_x.as_record().unwrap()["x"].as_int().unwrap(), 42);
+        let enc_only_x = encode_document(&dec_only_x, &shape, &schema).unwrap();
+        assert_eq!(enc_only_x, json!({"x": 42}));
+        assert!(validator.is_valid(&enc_only_x));
+
+        let dec_both =
+            decode_document(json!({"x": 42, "at": "2026-03-22T01:02:03Z"}), &shape).unwrap();
+        let rec = dec_both.as_record().unwrap();
+        assert_eq!(rec["x"].as_int().unwrap(), 42);
+        assert!(rec["at"].as_date().is_ok());
+        let enc_both = encode_document(&dec_both, &shape, &schema).unwrap();
+        assert_eq!(
+            enc_both,
+            json!({"x": 42, "at": "2026-03-22T01:02:03+00:00"})
+        );
+        assert!(validator.is_valid(&enc_both));
+
+        // Passing a native duration to pattern-matched plain integer `x` is rejected.
+        let bad_x = Value::test_record(nu_protocol::record! {
+            "x" => Value::test_duration(1_000_000),
+        });
+        assert!(encode_document(&bad_x, &shape, &schema).is_err());
+
+        // Passing a plain string to dynamic `additionalProperties` date-time key is rejected.
+        let bad_at = Value::test_record(nu_protocol::record! {
+            "at" => Value::test_string("2026-03-22T01:02:03Z"),
+        });
+        assert!(encode_document(&bad_at, &shape, &schema).is_err());
     }
 }

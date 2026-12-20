@@ -110,18 +110,32 @@ impl Schema {
 
 const FALLBACK_ROOT_URI: &str = "https://nusage.invalid/root.schema.json";
 
+/// Percent-encode a raw JSON Pointer for use as a URI fragment per RFC 6901 section 6 and RFC 3986 section 3.5.
+fn encode_uri_fragment(pointer: &str) -> String {
+    let mut out = String::with_capacity(pointer.len());
+    for byte in pointer.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(*byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
 /// Evaluates whether JSON instances satisfy individual subschemas inside a root schema document, addressed by JSON Pointer.
 pub struct SubschemaValidator {
     base_uri: String,
     meta_schema: Option<Value>,
     root: Value,
     registry: Registry<'static>,
-    cache: HashMap<String, Option<Validator>>,
+    cache: HashMap<String, Validator>,
 }
 
 impl SubschemaValidator {
     /// Prepare a validator registry anchored at `root` so any subschema pointer (including `$ref`s into `root`'s `$defs`) can be validated directly.
-    pub fn new(root: &Value) -> Option<Self> {
+    pub fn new(root: &Value) -> Result<Self, SchemaError> {
         let base_uri = match root.get("$id").and_then(Value::as_str) {
             Some(id) => {
                 let without_frag = id.split('#').next().unwrap_or("");
@@ -142,14 +156,14 @@ impl SubschemaValidator {
         let dialect: Value = serde_json::from_str(DIALECT_SCHEMA).expect("the dialect is JSON");
         let registry = Registry::new()
             .add(VOCABULARY_META_ID, Resource::from_contents(vocabulary))
-            .ok()?
+            .map_err(|err| SchemaError::Compile(err.to_string()))?
             .add(DIALECT_ID, Resource::from_contents(dialect))
-            .ok()?
+            .map_err(|err| SchemaError::Compile(err.to_string()))?
             .add(base_uri.as_str(), Resource::from_contents(root.clone()))
-            .ok()?
+            .map_err(|err| SchemaError::Compile(err.to_string()))?
             .prepare()
-            .ok()?;
-        Some(Self {
+            .map_err(|err| SchemaError::Compile(err.to_string()))?;
+        Ok(Self {
             base_uri,
             meta_schema: root.get("$schema").cloned(),
             root: root.clone(),
@@ -159,31 +173,37 @@ impl SubschemaValidator {
     }
 
     /// Whether `instance` satisfies the subschema at JSON Pointer `pointer` inside the root schema.
-    pub fn is_valid(&mut self, pointer: &str, instance: &Value) -> Option<bool> {
-        if let Some(Value::Bool(b)) = self.root.pointer(pointer) {
-            return Some(*b);
+    pub fn is_valid(&mut self, pointer: &str, instance: &Value) -> Result<bool, SchemaError> {
+        let target = self.root.pointer(pointer).ok_or_else(|| {
+            SchemaError::Compile(format!("JSON pointer `{pointer}` not found in root schema"))
+        })?;
+        if let Value::Bool(b) = target {
+            return Ok(*b);
         }
         if !self.cache.contains_key(pointer) {
             let mut wrapper = serde_json::Map::new();
             if let Some(meta) = &self.meta_schema {
                 wrapper.insert("$schema".into(), meta.clone());
             }
-            wrapper.insert(
-                "$ref".into(),
-                Value::String(format!("{}#{pointer}", self.base_uri)),
-            );
+            let ref_uri = if pointer.is_empty() {
+                self.base_uri.clone()
+            } else {
+                format!("{}#{}", self.base_uri, encode_uri_fragment(pointer))
+            };
+            wrapper.insert("$ref".into(), Value::String(ref_uri));
             let compiled = jsonschema::options()
                 .with_registry(&self.registry)
                 .with_vocabulary(VOCABULARY_ID)
                 .should_validate_formats(true)
                 .build(&Value::Object(wrapper))
-                .ok();
+                .map_err(|err| SchemaError::Compile(err.to_string()))?;
             self.cache.insert(pointer.to_string(), compiled);
         }
-        self.cache
+        Ok(self
+            .cache
             .get(pointer)
-            .and_then(Option::as_ref)
-            .map(|validator| validator.is_valid(instance))
+            .expect("inserted above")
+            .is_valid(instance))
     }
 }
 
@@ -343,9 +363,109 @@ mod tests {
             ]
         });
         let mut eval = SubschemaValidator::new(&root).unwrap();
-        assert_eq!(eval.is_valid("/oneOf/0", &json!({"n": 1})), Some(true));
-        assert_eq!(eval.is_valid("/oneOf/1", &json!({"n": 1})), Some(false));
-        assert_eq!(eval.is_valid("/oneOf/1", &json!({})), Some(true));
-        assert_eq!(eval.is_valid("/oneOf/2", &json!({})), Some(false));
+        assert_eq!(eval.is_valid("/oneOf/0", &json!({"n": 1})), Ok(true));
+        assert_eq!(eval.is_valid("/oneOf/1", &json!({"n": 1})), Ok(false));
+        assert_eq!(eval.is_valid("/oneOf/1", &json!({})), Ok(true));
+        assert_eq!(eval.is_valid("/oneOf/2", &json!({})), Ok(false));
+        assert_eq!(eval.is_valid("", &json!({"n": 1})), Ok(true));
+        assert_eq!(eval.is_valid("", &json!({"n": "bad"})), Ok(false));
+        assert!(matches!(
+            eval.is_valid("/does/not/exist", &json!({})),
+            Err(SchemaError::Compile(_))
+        ));
+    }
+
+    #[test]
+    fn subschema_validator_percent_encodes_uri_unsafe_json_pointers() {
+        let union = json!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "required": ["n"],
+                    "properties": {"n": {"type": "integer"}}
+                },
+                {
+                    "type": "object",
+                    "additionalProperties": false
+                }
+            ]
+        });
+        let root = json!({
+            "type": "object",
+            "properties": {
+                "a b": union,
+                "a#b": union,
+                "a%b": union,
+                "a%20b": union,
+                "a/b~c": union,
+                "café": union
+            }
+        });
+        let mut eval = SubschemaValidator::new(&root).unwrap();
+        for ptr in [
+            "/properties/a b/oneOf",
+            "/properties/a#b/oneOf",
+            "/properties/a%b/oneOf",
+            "/properties/a%20b/oneOf",
+            "/properties/a~1b~0c/oneOf",
+            "/properties/café/oneOf",
+        ] {
+            assert_eq!(
+                eval.is_valid(&format!("{ptr}/0"), &json!({"n": 1})),
+                Ok(true),
+                "{ptr}"
+            );
+            assert_eq!(
+                eval.is_valid(&format!("{ptr}/1"), &json!({"n": 1})),
+                Ok(false),
+                "{ptr}"
+            );
+            assert_eq!(
+                eval.is_valid(&format!("{ptr}/1"), &json!({})),
+                Ok(true),
+                "{ptr}"
+            );
+        }
+    }
+
+    #[test]
+    fn ref_sibling_x_nu_dialect_matches_shape_of_on_both_boundaries() {
+        let valid = json!({
+            "$defs": {"Num": {"type": "integer", "minimum": 0}},
+            "type": "object",
+            "required": ["took"],
+            "properties": {
+                "took": {
+                    "$ref": "#/$defs/Num",
+                    "type": "integer",
+                    "x-nu": {"type": "duration", "unit": "ms"}
+                }
+            }
+        });
+        assert!(Schema::new(&valid).is_ok());
+        assert!(crate::shape_of(&valid).is_ok());
+
+        let missing_local_type = json!({
+            "$defs": {"Num": {"type": "integer", "minimum": 0}},
+            "type": "object",
+            "required": ["took"],
+            "properties": {
+                "took": {
+                    "$ref": "#/$defs/Num",
+                    "x-nu": {"type": "duration", "unit": "ms"}
+                }
+            }
+        });
+        assert!(matches!(
+            Schema::new(&missing_local_type),
+            Err(SchemaError::Dialect { .. })
+        ));
+        assert!(matches!(
+            crate::shape_of(&missing_local_type),
+            Err(crate::Error::Counted {
+                why: crate::CountedError::NotANumber(_),
+                ..
+            })
+        ));
     }
 }

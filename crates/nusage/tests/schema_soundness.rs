@@ -293,12 +293,12 @@ cmd "ref-siblings" {
       "required": ["id"],
       "properties": {"id": {"type": "integer"}}
     },
-    "Num": {"type": "integer"}
+    "Num": {"type": "integer", "minimum": 0}
   },
   "$ref": "#/$defs/Base",
   "required": ["took"],
   "properties": {
-    "took": {"$ref": "#/$defs/Num", "x-nu": {"type": "duration", "unit": "ms"}},
+    "took": {"$ref": "#/$defs/Num", "type": "integer", "x-nu": {"type": "duration", "unit": "ms"}},
     "note": {"type": "string"}
   }
 }
@@ -455,6 +455,99 @@ cmd "custom-non-jsonl-decoder" {
 cmd "custom-jsonl-decoder" {
     output ("table<at: datetime, id: int>")"custom" framing="jsonl" default=#true {
         nusage-decode #"lines | each { from json }"#
+    }
+}
+
+cmd "repeated-ref-allof" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "$defs": {
+    "Base": {
+      "type": "object",
+      "required": ["at"],
+      "properties": {"at": {"type": "string", "format": "date-time"}}
+    }
+  },
+  "allOf": [
+    {"$ref": "#/$defs/Base"},
+    {
+      "type": "object",
+      "required": ["nested"],
+      "properties": {"nested": {"$ref": "#/$defs/Base"}}
+    }
+  ]
+}
+"""#
+    }
+}
+
+cmd "unsat-opt-prop" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "object",
+  "allOf": [
+    {"properties": {"x": {"type": "integer"}}},
+    {"additionalProperties": {"type": "string", "format": "date-time"}}
+  ]
+}
+"""#
+    }
+}
+
+cmd "unsat-tuple-pos" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "array",
+  "allOf": [
+    {"prefixItems": [{"type": "integer"}]},
+    {"items": {"type": "string", "format": "date-time"}}
+  ]
+}
+"""#
+    }
+}
+
+cmd "pattern-and-addl" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "object",
+  "patternProperties": {"^x": {"type": "integer"}, "^num_\\d+$": {"type": "integer"}},
+  "additionalProperties": {"type": "string", "format": "date-time"}
+}
+"""#
+    }
+}
+
+cmd "plain-tag-with-converted-kind" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "oneOf": [
+    {
+      "type": "object",
+      "required": ["kind", "tag", "val"],
+      "properties": {
+        "kind": {"type": "integer", "const": 1, "x-nu": {"type": "duration", "unit": "ms"}},
+        "tag": {"const": "a"},
+        "val": {"type": "string", "format": "date-time"}
+      }
+    },
+    {
+      "type": "object",
+      "required": ["kind", "tag", "val"],
+      "properties": {
+        "kind": {"type": "integer", "const": 2},
+        "tag": {"const": "b"},
+        "val": {"type": "integer"}
+      }
+    }
+  ]
+}
+"""#
     }
 }
 "#####;
@@ -792,4 +885,337 @@ cmd "custom-jsonl-decoder" {
             String::from_utf8_lossy(&out.stdout)
         );
     }
+
+    // 17. Re-review blocker 1: Repeated `$ref` in `allOf` converts BOTH root `at` and `nested.at`.
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo repeated-ref-allof",
+        r#"{"at": "2026-03-22T01:02:03Z", "nested": {"at": "2026-03-23T04:05:06Z"}}"#,
+    );
+    let rec = v.as_record().unwrap();
+    assert!(rec["at"].as_date().is_ok());
+    assert!(rec["nested"].as_record().unwrap()["at"].as_date().is_ok());
+
+    // 18. Re-review blocker 4: Unsatisfiable optional property and tuple position still decode
+    // satisfiable documents (`{}`, `{"y": "..."}`, `[]`).
+    let v = run_module_cmd(&bin_dir, &module_path, "demo unsat-opt-prop", "{}");
+    assert!(v.as_record().unwrap().is_empty());
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo unsat-opt-prop",
+        r#"{"y": "2026-03-22T01:02:03Z"}"#,
+    );
+    assert!(v.as_record().unwrap()["y"].as_date().is_ok());
+    let v = run_module_cmd(&bin_dir, &module_path, "demo unsat-tuple-pos", "[]");
+    assert!(v.as_list().unwrap().is_empty());
+
+    // 19. Re-review blocker 8: `patternProperties` keys stay integers while other keys convert to datetime.
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo pattern-and-addl",
+        r#"{"x": 42}"#,
+    );
+    assert_eq!(v.as_record().unwrap()["x"].as_int().unwrap(), 42);
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo pattern-and-addl",
+        r#"{"x": 42, "num_7": 9, "at": "2026-03-22T01:02:03Z"}"#,
+    );
+    let rec = v.as_record().unwrap();
+    assert_eq!(rec["x"].as_int().unwrap(), 42);
+    assert_eq!(rec["num_7"].as_int().unwrap(), 9);
+    assert!(rec["at"].as_date().is_ok());
+
+    // 20. Re-review blocker 5: Plain `tag` discriminator converts both `kind` (ms) and `val` (datetime).
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo plain-tag-with-converted-kind",
+        r#"{"kind": 1, "tag": "a", "val": "2026-03-22T01:02:03Z"}"#,
+    );
+    let rec = v.as_record().unwrap();
+    assert_eq!(rec["kind"].as_duration().unwrap(), 1_000_000);
+    assert!(rec["val"].as_date().is_ok());
+}
+
+fn run_schema_value(schema: &str, nuon_input: &str) -> std::process::Output {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let schema_path = dir.path().join("schema.json");
+    fs::write(&schema_path, schema).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "schema-value",
+            "--schema",
+            schema_path.to_str().unwrap(),
+            "--emit",
+            "json",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn nus schema-value");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(nuon_input.as_bytes())
+        .unwrap();
+    child.wait_with_output().expect("wait nus schema-value")
+}
+
+#[test]
+fn schema_value_cli_enforces_all_soundness_boundaries() {
+    // Blocker 1: repeated `$ref` in `allOf` round-trips both root `at` and `nested.at`.
+    let repeated_ref = r##"{
+        "$defs": {
+            "Base": {
+                "type": "object",
+                "required": ["at"],
+                "properties": {"at": {"type": "string", "format": "date-time"}}
+            }
+        },
+        "allOf": [
+            {"$ref": "#/$defs/Base"},
+            {
+                "type": "object",
+                "required": ["nested"],
+                "properties": {"nested": {"$ref": "#/$defs/Base"}}
+            }
+        ]
+    }"##;
+    let out = run_schema_value(
+        repeated_ref,
+        "{at: 2026-03-22T01:02:03Z, nested: {at: 2026-03-23T04:05:06Z}}",
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["at"], "2026-03-22T01:02:03+00:00");
+    assert_eq!(doc["nested"]["at"], "2026-03-23T04:05:06+00:00");
+
+    // Blocker 2: URI-unsafe property names cannot bypass union validation.
+    for (key, nuon_key) in [
+        ("a b", r#""a b""#),
+        ("a#b", r#""a#b""#),
+        ("a%b", r#""a%b""#),
+        ("a/b~c", r#""a/b~c""#),
+    ] {
+        let schema = serde_json::json!({
+            "type": "object",
+            "required": [key],
+            "properties": {
+                key: {
+                    "oneOf": [
+                        {"type": "object", "required": ["n"], "properties": {"n": {"type": "integer"}}},
+                        {"type": "object", "additionalProperties": false}
+                    ]
+                }
+            }
+        })
+        .to_string();
+        let bad = run_schema_value(&schema, &format!("{{{nuon_key}: {{n: 1ms}}}}"));
+        assert_eq!(
+            bad.status.code(),
+            Some(1),
+            "expected violation for key {key:?}, got stdout={} stderr={}",
+            String::from_utf8_lossy(&bad.stdout),
+            String::from_utf8_lossy(&bad.stderr)
+        );
+        let ok = run_schema_value(&schema, &format!("{{{nuon_key}: {{n: 1}}}}"));
+        assert!(
+            ok.status.success(),
+            "key {key:?}: {}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+    }
+
+    // Blocker 3: conversion from invalid discriminator branch A never authorizes native leaf under B.
+    let disc_schema = r##"{
+        "$defs": {
+            "A": {
+                "type": "object",
+                "required": ["kind", "n", "extra"],
+                "properties": {
+                    "kind": {"type": "string"},
+                    "n": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}},
+                    "extra": {"type": "integer"}
+                }
+            },
+            "B": {
+                "type": "object",
+                "required": ["kind", "n"],
+                "additionalProperties": false,
+                "properties": {
+                    "kind": {"type": "string"},
+                    "n": {"type": "integer"}
+                }
+            }
+        },
+        "discriminator": {
+            "propertyName": "kind",
+            "mapping": {"a": "#/$defs/A", "b": "#/$defs/B"}
+        },
+        "oneOf": [{"$ref": "#/$defs/A"}, {"$ref": "#/$defs/B"}]
+    }"##;
+    assert_eq!(
+        run_schema_value(disc_schema, r#"{kind: "a", n: 1ms}"#)
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_eq!(
+        run_schema_value(disc_schema, r#"{kind: "b", n: 1ms}"#)
+            .status
+            .code(),
+        Some(1)
+    );
+    let ok_a = run_schema_value(disc_schema, r#"{kind: "a", n: 1ms, extra: 1}"#);
+    assert!(
+        ok_a.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_a.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_a.stdout).unwrap(),
+        serde_json::json!({"kind": "a", "n": 1, "extra": 1})
+    );
+
+    // Blocker 5: converted discriminator is consistently rejected by both `nusage::generate` and
+    // `nus schema-value`.
+    let converted_disc = r#"{
+        "oneOf": [
+            {
+                "type": "object",
+                "required": ["kind", "val"],
+                "properties": {
+                    "kind": {"type": "integer", "const": 1, "x-nu": {"type": "duration", "unit": "ms"}},
+                    "val": {"type": "string", "format": "date-time"}
+                }
+            },
+            {
+                "type": "object",
+                "required": ["kind", "val"],
+                "properties": {
+                    "kind": {"type": "integer", "const": 2},
+                    "val": {"type": "integer"}
+                }
+            }
+        ]
+    }"#;
+    let dir = tempfile::tempdir().unwrap();
+    let bad_spec = dir.path().join("bad-disc.usage.kdl");
+    fs::write(
+        &bad_spec,
+        format!(
+            "name \"bad\"\nbin \"bad\"\ncmd \"x\" {{\n  output \"json\" framing=\"json\" default=#true {{\n    schema #\"\"\"\n{converted_disc}\n\"\"\"#\n  }}\n}}\n"
+        ),
+    )
+    .unwrap();
+    assert!(nusage::generate(&bad_spec, None).is_err());
+    let bad_sv = run_schema_value(converted_disc, "{kind: 1ms, val: 2026-03-22T01:02:03Z}");
+    assert_eq!(
+        bad_sv.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad_sv.stderr)
+    );
+
+    // Blocker 6: literal restoration validates sibling constraints (`minLength` and `pattern`).
+    let b64_minlen =
+        r#"{"type":"string","contentEncoding":"base64url","enum":["AQ","AQ=="],"minLength":4}"#;
+    let out = run_schema_value(b64_minlen, "0x[01]");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), r#""AQ==""#);
+
+    let dt_pattern = r#"{"type":"string","format":"date-time","enum":["2026-01-01T00:00:00+00:00","2026-01-01T00:00:00Z"],"pattern":"Z$"}"#;
+    let out = run_schema_value(dt_pattern, "2026-01-01T00:00:00Z");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        r#""2026-01-01T00:00:00Z""#
+    );
+
+    // Blocker 7: ISO duration encoding emits RFC 3339-valid `PT1H0M1S` for `3601sec`.
+    let iso_dur = r#"{"type":"string","format":"duration"}"#;
+    let out = run_schema_value(iso_dur, "3601sec");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), r#""PT1H0M1S""#);
+
+    // Blocker 8: `patternProperties` + `additionalProperties` reverse-encodes cleanly and rejects
+    // native leaves on pattern-matched plain integer keys.
+    let pat_addl = r#"{
+        "type": "object",
+        "patternProperties": {"^x": {"type": "integer"}},
+        "additionalProperties": {"type": "string", "format": "date-time"}
+    }"#;
+    let ok = run_schema_value(pat_addl, "{x: 42, at: 2026-03-22T01:02:03Z}");
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok.stdout).unwrap(),
+        serde_json::json!({"x": 42, "at": "2026-03-22T01:02:03+00:00"})
+    );
+    assert_eq!(
+        run_schema_value(pat_addl, "{x: 1ms}").status.code(),
+        Some(1)
+    );
+
+    // Non-blocking dialect alignment: `$ref` sibling with `x-nu` requires local numeric `type`.
+    let ref_with_type = r##"{
+        "$defs": {"Num": {"type": "integer", "minimum": 0}},
+        "type": "object",
+        "required": ["took"],
+        "properties": {
+            "took": {"$ref": "#/$defs/Num", "type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+        }
+    }"##;
+    let ok_ref = run_schema_value(ref_with_type, "{took: 40ms}");
+    assert!(
+        ok_ref.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_ref.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_ref.stdout).unwrap(),
+        serde_json::json!({"took": 40})
+    );
+
+    let ref_missing_type = r##"{
+        "$defs": {"Num": {"type": "integer", "minimum": 0}},
+        "type": "object",
+        "required": ["took"],
+        "properties": {
+            "took": {"$ref": "#/$defs/Num", "x-nu": {"type": "duration", "unit": "ms"}}
+        }
+    }"##;
+    assert_eq!(
+        run_schema_value(ref_missing_type, "{took: 40ms}")
+            .status
+            .code(),
+        Some(2)
+    );
 }

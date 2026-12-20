@@ -3,7 +3,7 @@
   "$id": "https://github.com/notlabs/nusage/schema/nu/meta/vocab",
   "$dynamicAnchor": "meta",
   "title": "The Nushell vocabulary meta-schema",
-  "description": "`x-nu` names what a number counts: `{\"type\": \"duration\", \"unit\": \"ms\"}`, `{\"type\": \"filesize\", \"unit\": \"kB\"}` or `{\"type\": \"datetime\", \"unit\": \"sec\"}`, the unit spelled as a Nushell literal spells it. It goes on an `integer` or a `number` (optionally nullable), and nowhere else.",
+  "description": "`x-nu` names what a number counts: `{\"type\": \"duration\", \"unit\": \"ms\"}`, `{\"type\": \"filesize\", \"unit\": \"kB\"}` or `{\"type\": \"datetime\", \"unit\": \"sec\"}`, the unit spelled as a Nushell literal spells it. It goes on a schema declaring a local `integer` or `number` `type` (optionally nullable), and nowhere else.",
   "type": ["object", "boolean"],
   "properties": {
     "x-nu": {

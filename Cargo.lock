@@ -4074,6 +4074,7 @@ name = "nusage-plugin"
 version = "0.2.0"
 dependencies = [
  "data-encoding",
+ "fancy-regex",
  "nu-json",
  "nu-plugin",
  "nu-plugin-test-support",
@@ -4099,6 +4100,7 @@ dependencies = [
 name = "nushell-schema"
 version = "0.2.0"
 dependencies = [
+ "fancy-regex",
  "jsonschema",
  "nu-utils",
  "serde",
