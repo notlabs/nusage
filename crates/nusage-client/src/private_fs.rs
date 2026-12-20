@@ -60,7 +60,6 @@ mod imp {
     const DIR_MODE_0700: Mode = Mode::RWXU;
     const FILE_MODE_0600: Mode = Mode::RUSR.union(Mode::WUSR);
     const ALL_PERM_BITS: Mode = Mode::RWXU.union(Mode::RWXG).union(Mode::RWXO);
-    const GROUP_OTHER_BITS: Mode = Mode::RWXG.union(Mode::RWXO);
 
     fn io_err(kind: ErrorKind, msg: impl Into<String>) -> Error {
         Error::Io(std::io::Error::new(kind, msg.into()))
@@ -92,11 +91,11 @@ mod imp {
             ));
         }
         let current = Mode::from_raw_mode(stat.st_mode).intersection(ALL_PERM_BITS);
-        if !current.intersection(GROUP_OTHER_BITS).is_empty() {
+        if current != DIR_MODE_0700 {
             return Err(io_err(
                 ErrorKind::PermissionDenied,
                 format!(
-                    "refusing to use private directory `{}` with non-private mode {:o}",
+                    "refusing to use private directory `{}` with non-private mode {:o} (expected 700)",
                     path.display(),
                     current.bits()
                 ),
@@ -185,16 +184,14 @@ mod imp {
                 ),
             ));
         }
-        let group_other = Mode::from_raw_mode(stat.st_mode).intersection(GROUP_OTHER_BITS);
-        if !group_other.is_empty() {
+        let current = Mode::from_raw_mode(stat.st_mode).intersection(ALL_PERM_BITS);
+        if current != FILE_MODE_0600 {
             return Err(io_err(
                 ErrorKind::PermissionDenied,
                 format!(
-                    "refusing to read private file `{}` with non-private mode {:o}",
+                    "refusing to read private file `{}` with non-private mode {:o} (expected 600)",
                     path.display(),
-                    Mode::from_raw_mode(stat.st_mode)
-                        .intersection(ALL_PERM_BITS)
-                        .bits()
+                    current.bits()
                 ),
             ));
         }
@@ -537,7 +534,7 @@ mod imp {
         let fd = openat(
             &parent_fd,
             file_name,
-            OFlags::RDONLY | OFlags::NOFOLLOW,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK,
             Mode::empty(),
         )
         .map_err(|e| match e {
@@ -639,7 +636,7 @@ mod imp {
         let file_fd = match openat(
             &sub_fd,
             file_name,
-            OFlags::RDONLY | OFlags::NOFOLLOW,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK,
             Mode::empty(),
         ) {
             Ok(fd) => fd,
@@ -768,12 +765,12 @@ pub(crate) fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<(),
     imp::write_private_file_atomic(path, bytes)
 }
 
-/// Verify that `path` is a private regular file (not a symlink, owned by current user, no group/other permissions on Unix), read its contents from the verified descriptor, and unlink it — propagating any unlink failure before returning credentials.
+/// Verify that `path` is a private `0600` regular file (not a symlink, owned by current user on Unix), read its contents from the verified descriptor, and unlink it — propagating any unlink failure before returning credentials.
 pub(crate) fn read_and_unlink_private_file(path: &Path) -> Result<String, Error> {
     imp::read_and_unlink_private_file(path)
 }
 
-/// Read `state_dir/subdir/file_name` only after verifying that `state_dir`, `subdir`, and the target file are non-symlink, owner-matched, and private (no group/other bits on Unix).
+/// Read `state_dir/subdir/file_name` only after verifying that `state_dir`, `subdir`, and the target file are non-symlink, owner-matched, and exact `0700`/`0600` on Unix.
 pub(crate) fn read_verified_private_file_in_subdir(
     state_dir: &Path,
     subdir: &str,
@@ -976,19 +973,105 @@ mod tests {
         assert!(
             read_verified_private_file_in_subdir(&state, "endpoints", "mcp-demo.json").is_err()
         );
+        // Exact 0600 is required (0400 and 0700 files must be rejected).
+        std::fs::set_permissions(&ep, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(
+            read_verified_private_file_in_subdir(&state, "endpoints", "mcp-demo.json").is_err()
+        );
+        assert!(read_and_unlink_private_file(&ep).is_err());
+        assert!(ep.exists(), "rejected 0400 file must not be unlinked");
+        std::fs::set_permissions(&ep, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            read_verified_private_file_in_subdir(&state, "endpoints", "mcp-demo.json").is_err()
+        );
+        assert!(read_and_unlink_private_file(&ep).is_err());
+        assert!(ep.exists(), "rejected 0700 file must not be unlinked");
         std::fs::set_permissions(&ep, std::fs::Permissions::from_mode(0o600)).unwrap();
 
-        // Non-private endpoints dir (0755) is rejected.
+        // Non-private endpoints dir (0755) and non-0700 dir (0500) are rejected.
         std::fs::set_permissions(&endpoints, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(
             read_verified_private_file_in_subdir(&state, "endpoints", "mcp-demo.json").is_err()
         );
+        std::fs::set_permissions(&endpoints, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let res_0500 = read_verified_private_file_in_subdir(&state, "endpoints", "mcp-demo.json");
         std::fs::set_permissions(&endpoints, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(res_0500.is_err(), "0500 managed directory must be rejected");
+
+        // Exact 0700 is also required on state_dir itself (0500 rejected).
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let res_state_0500 =
+            read_verified_private_file_in_subdir(&state, "endpoints", "mcp-demo.json");
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            res_state_0500.is_err(),
+            "0500 managed state directory must be rejected"
+        );
 
         // Symlinked file is rejected.
         let sym = endpoints.join("mcp-sym.json");
         symlink(&ep, &sym).unwrap();
         assert!(read_verified_private_file_in_subdir(&state, "endpoints", "mcp-sym.json").is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_0600_fifo_immediately_without_blocking() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let base = test_temp_dir("fifo-nonblock");
+        let state = base.join("state");
+        let endpoints = state.join("endpoints");
+        std::fs::create_dir_all(&endpoints).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&endpoints, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mkfifo = |path: &Path| {
+            let status = std::process::Command::new("mkfifo")
+                .args(["-m", "0600"])
+                .arg(path)
+                .status()
+                .expect("spawn mkfifo");
+            assert!(status.success(), "mkfifo failed for {}", path.display());
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+
+        // 1. `--headers-file` path (`read_and_unlink_private_file`) rejects a 0600 FIFO without
+        // blocking or unlinking it.
+        let hdr_fifo = base.join("headers.fifo");
+        mkfifo(&hdr_fifo);
+        let started = Instant::now();
+        let err = read_and_unlink_private_file(&hdr_fifo).unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "FIFO open must not block, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(err, Error::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidInput),
+            "expected InvalidInput for FIFO, got: {err:?}"
+        );
+        assert!(hdr_fifo.exists(), "rejected FIFO must not be unlinked");
+
+        // 2. Endpoint verification path (`read_verified_private_file_in_subdir`) rejects a 0600
+        // FIFO without blocking.
+        let ep_fifo = endpoints.join("mcp-fifo.json");
+        mkfifo(&ep_fifo);
+        let started = Instant::now();
+        let err =
+            read_verified_private_file_in_subdir(&state, "endpoints", "mcp-fifo.json").unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "endpoint FIFO verification must not block, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(err, Error::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidInput),
+            "expected InvalidInput for endpoint FIFO, got: {err:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

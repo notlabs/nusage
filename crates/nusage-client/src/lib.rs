@@ -57,7 +57,7 @@ pub(crate) fn bridge_http_client() -> &'static reqwest::Client {
             .connect_timeout(default_connect_timeout())
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
+            .expect("failed to build no-redirect reqwest client")
     })
 }
 

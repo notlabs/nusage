@@ -405,27 +405,29 @@ impl PitchforkSupervisor {
             return Ok(ep);
         }
 
-        // Cold path: serialize concurrent cold starts for the same daemon via advisory file lock.
+        // Cold path: start the startup deadline BEFORE acquiring the advisory lock so a stalled
+        // lock holder cannot exceed the configured startup timeout budget.
+        let deadline = TokioInstant::now() + self.start_timeout;
         ensure_private_dir(&self.state_dir)?;
         ensure_private_dir(&self.endpoints_dir())?;
         ensure_private_dir(&self.locks_dir())?;
         let lock_path = self.lock_file(&name);
-        let _lock_guard = tokio::task::spawn_blocking(move || acquire_lock(&lock_path))
-            .await
-            .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))??;
+        let _lock_guard = acquire_lock_before(&lock_path, deadline, self.start_timeout).await?;
 
         // Re-check after acquiring lock in case a concurrent caller just finished starting it.
         if let Some(ep) = self.read_verified_endpoint(&name, Some(expected_kind))
-            && probe_health(&ep.url, ep.token.as_deref(), Some(expected_kind)).await
+            && tokio::time::timeout_at(
+                deadline,
+                probe_health(&ep.url, ep.token.as_deref(), Some(expected_kind)),
+            )
+            .await
+            .unwrap_or(false)
         {
             return Ok(ep);
         }
 
         let _ = std::fs::remove_file(&ep_file);
 
-        // Start the startup deadline BEFORE sweeping/spawning `pitchfork run` so the entire cold
-        // start shares one bounded timeout budget.
-        let deadline = TokioInstant::now() + self.start_timeout;
         let _ = tokio::time::timeout_at(deadline, self.sweep_stopped()).await;
 
         let qualified = format!("{}/{name}", self.namespace);
@@ -814,15 +816,42 @@ fn default_bridge_start_timeout() -> Duration {
     crate::parse_duration_env("NUSAGE_BRIDGE_START_TIMEOUT").unwrap_or(DEFAULT_BRIDGE_START_TIMEOUT)
 }
 
-fn acquire_lock(path: &Path) -> Result<std::fs::File, Error> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
-    file.lock()?;
-    Ok(file)
+async fn acquire_lock_before(
+    path: &Path,
+    deadline: TokioInstant,
+    timeout: Duration,
+) -> Result<std::fs::File, Error> {
+    let open_path = path.to_path_buf();
+    let file = tokio::task::spawn_blocking(move || {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&open_path)
+    })
+    .await
+    .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))??;
+
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(TokioInstant::now());
+                if remaining.is_zero() {
+                    return Err(Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "timed out waiting for Pitchfork cold-start lock `{}` after {timeout:?}",
+                            path.display()
+                        ),
+                    )));
+                }
+                tokio::time::sleep(remaining.min(Duration::from_millis(20))).await;
+            }
+            Err(std::fs::TryLockError::Error(err)) => return Err(Error::Io(err)),
+        }
+    }
 }
 
 async fn probe_health(base_url: &str, token: Option<&str>, expected_kind: Option<&str>) -> bool {
@@ -1208,6 +1237,58 @@ mod tests {
             );
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ensure_bridge_times_out_when_cold_start_lock_is_held() {
+        let dir = std::env::temp_dir().join(format!(
+            "nusage-pf-lock-timeout-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let state_dir = dir.join("state");
+        let spec = BridgeSpec::Ws {
+            key: WsKey {
+                url: "ws://127.0.0.1:9999/ws".into(),
+                headers: BTreeMap::new(),
+            },
+        };
+        let sup = PitchforkSupervisor::new(
+            state_dir.clone(),
+            "nusage-pool",
+            "5m",
+            PathBuf::from("/usr/local/bin/nus"),
+        )
+        .with_start_timeout(Duration::from_millis(200));
+
+        ensure_private_dir(&state_dir).unwrap();
+        ensure_private_dir(&sup.endpoints_dir()).unwrap();
+        ensure_private_dir(&sup.locks_dir()).unwrap();
+        let lock_path = sup.lock_file(&spec.daemon_name());
+        let holder = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        holder.lock().unwrap();
+
+        let started = std::time::Instant::now();
+        let err = sup.ensure_bridge(&spec).await.unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(err, Error::Io(ref io) if io.kind() == std::io::ErrorKind::TimedOut),
+            "expected TimedOut while advisory lock is held, got: {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "lock acquisition must respect start_timeout, took {elapsed:?}"
+        );
+
+        drop(holder);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

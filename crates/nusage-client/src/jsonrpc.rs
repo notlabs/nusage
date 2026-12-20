@@ -667,34 +667,6 @@ async fn dispatch_incoming(
     next_seq: &AtomicU64,
     event_tx: &broadcast::Sender<RpcEvent>,
 ) {
-    if let Some(id) = extract_id(&msg)
-        && let Some(tx) = pending.lock().await.remove(&id)
-    {
-        let _ = tx.send(extract_result(msg));
-        return;
-    }
-    // Per JSON-RPC 2.0 §5 (`"id": null`) and Chrome CDP (id-less `-32600` frames), protocol-level
-    // errors can arrive without a correlatable numeric `id`. Fail pending requests with the wire
-    // error instead of silently dropping the frame and hanging `request()` forever.
-    if msg.get("error").is_some_and(|e| !e.is_null()) && msg.get("method").is_none() {
-        let (code, message, data) = match extract_result(msg) {
-            Err(Error::Rpc {
-                code,
-                message,
-                data,
-            }) => (code, message, data),
-            _ => (-32000, "unknown JSON-RPC error".to_string(), None),
-        };
-        let drained: Vec<_> = pending.lock().await.drain().collect();
-        for (_, tx) in drained {
-            let _ = tx.send(Err(Error::Rpc {
-                code,
-                message: message.clone(),
-                data: data.clone(),
-            }));
-        }
-        return;
-    }
     if let Some(method) = msg.get("method").and_then(Value::as_str) {
         let event = RpcEvent {
             seq: next_seq.fetch_add(1, Ordering::SeqCst),
@@ -713,6 +685,39 @@ async fn dispatch_incoming(
             buf.push_back(event.clone());
         }
         let _ = event_tx.send(event);
+        return;
+    }
+    // Any response carrying a non-null `id` belongs strictly to that request: deliver if still
+    // pending, otherwise ignore (e.g. a delayed error after timeout). Never fall through to the
+    // id-less fail-all error path.
+    if msg.get("id").is_some_and(|id| !id.is_null()) {
+        if let Some(id) = extract_id(&msg)
+            && let Some(tx) = pending.lock().await.remove(&id)
+        {
+            let _ = tx.send(extract_result(msg));
+        }
+        return;
+    }
+    // Per JSON-RPC 2.0 §5 (`"id": null`) and Chrome CDP (id-less `-32600` frames), protocol-level
+    // errors can arrive without a correlatable `id`. Fail pending requests with the wire error
+    // instead of silently dropping the frame and hanging `request()` forever.
+    if msg.get("error").is_some_and(|e| !e.is_null()) {
+        let (code, message, data) = match extract_result(msg) {
+            Err(Error::Rpc {
+                code,
+                message,
+                data,
+            }) => (code, message, data),
+            _ => (-32000, "unknown JSON-RPC error".to_string(), None),
+        };
+        let drained: Vec<_> = pending.lock().await.drain().collect();
+        for (_, tx) in drained {
+            let _ = tx.send(Err(Error::Rpc {
+                code,
+                message: message.clone(),
+                data: data.clone(),
+            }));
+        }
     }
 }
 

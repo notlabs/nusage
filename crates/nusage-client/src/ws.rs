@@ -268,8 +268,11 @@ impl WsConnection {
         self.drained.store(true, Ordering::SeqCst);
         self.reader_done.store(true, Ordering::SeqCst);
         self.reader_abort.abort();
-        let mut guard = self.sink.lock().await;
-        let _ = tokio::time::timeout(Duration::from_secs(1), guard.close()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            let mut guard = self.sink.lock().await;
+            let _ = guard.close().await;
+        })
+        .await;
     }
 }
 
@@ -478,5 +481,43 @@ impl WsPool {
             conn.close().await;
         }
         count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn ws_connection_close_is_bounded_when_sink_mutex_is_held() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let _ws = tokio_tungstenite::accept_async(stream).await;
+                std::future::pending::<()>().await;
+            }
+        });
+
+        let key = WsKey {
+            url: format!("ws://{addr}"),
+            headers: BTreeMap::new(),
+        };
+        let conn = WsConnection::connect(&key, Duration::from_secs(2), 16)
+            .await
+            .unwrap();
+
+        // Hold the sink mutex across `close()` to simulate a blocked writer.
+        let _held_sink = conn.sink.lock().await;
+        let started = std::time::Instant::now();
+        conn.close().await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "WsConnection::close must not hang when sink mutex is held, took {elapsed:?}"
+        );
+        assert!(!conn.is_transport_alive());
+        assert!(conn.is_exhausted());
     }
 }

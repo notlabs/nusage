@@ -135,6 +135,39 @@ fn key_matches_filter(key: &McpSessionKey, filter: Option<&str>) -> bool {
     })
 }
 
+/// Build a Streamable HTTP MCP transport with redirects disabled so bearer tokens and custom headers are never forwarded outside the configured endpoint path.
+pub(crate) fn build_streamable_http_transport(
+    url: &str,
+    headers: &BTreeMap<String, String>,
+) -> Result<StreamableHttpClientTransport<reqwest::Client>, Error> {
+    let mut cfg =
+        StreamableHttpClientTransportConfig::with_uri(url).reinit_on_expired_session(false);
+    let mut custom = HashMap::new();
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("authorization")
+            && let Some(token) = v
+                .strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        {
+            cfg.auth_header = Some(token.to_string());
+        } else {
+            let name = http::header::HeaderName::from_bytes(k.as_bytes())
+                .map_err(|e| Error::Invalid(e.to_string()))?;
+            let val = http::header::HeaderValue::from_str(v)
+                .map_err(|e| Error::Invalid(e.to_string()))?;
+            custom.insert(name, val);
+        }
+    }
+    cfg.custom_headers = custom;
+    let client = reqwest::Client::builder()
+        .connect_timeout(crate::default_connect_timeout())
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| Error::Http(format!("build MCP HTTP client: {e}")))?;
+    Ok(StreamableHttpClientTransport::with_client(client, cfg))
+}
+
 async fn serve_transport(
     target: &McpTarget,
     cwd: Option<&Path>,
@@ -154,26 +187,7 @@ async fn serve_transport(
                 .map_err(|e| Error::Mcp(format!("MCP stdio initialize failed: {e}")))
         }
         McpTarget::Http { url, headers } => {
-            let mut cfg = StreamableHttpClientTransportConfig::with_uri(url.as_str())
-                .reinit_on_expired_session(false);
-            let mut custom = HashMap::new();
-            for (k, v) in headers {
-                if k.eq_ignore_ascii_case("authorization")
-                    && let Some(token) = v
-                        .strip_prefix("Bearer ")
-                        .or_else(|| v.strip_prefix("bearer "))
-                {
-                    cfg.auth_header = Some(token.to_string());
-                } else {
-                    let name = http::header::HeaderName::from_bytes(k.as_bytes())
-                        .map_err(|e| Error::Invalid(e.to_string()))?;
-                    let val = http::header::HeaderValue::from_str(v)
-                        .map_err(|e| Error::Invalid(e.to_string()))?;
-                    custom.insert(name, val);
-                }
-            }
-            cfg.custom_headers = custom;
-            let transport = StreamableHttpClientTransport::from_config(cfg);
+            let transport = build_streamable_http_transport(url, headers)?;
             ().serve(transport)
                 .await
                 .map_err(|e| Error::Mcp(format!("MCP HTTP initialize failed: {e}")))
@@ -399,47 +413,128 @@ impl McpPool {
         Ok(val)
     }
 
-    /// Introspect tools, resources, and prompts on a live MCP server using a single acquired session.
+    /// Introspect tools, resources, and prompts on a live MCP server using a single acquired session, respecting advertised server capabilities.
     pub async fn introspect(&self, target: &McpTarget) -> Result<Introspected, Error> {
         let key = self.session_key(target);
         let op = self.begin_op(&key);
-        let (tools, entry) = self
-            .run_idempotent_with_op(target, &op, "tools/list", |svc| async move {
-                svc.list_all_tools().await
-            })
-            .await?;
+        let mut entry = self.connect_live_before_dispatch(target, &op).await?;
+
+        let caps = entry.service.peer_info().map(|p| p.capabilities.clone());
+        let has_tools = caps.as_ref().is_none_or(|c| c.tools.is_some());
+        let has_resources = caps.as_ref().is_none_or(|c| c.resources.is_some());
+        let has_prompts = caps.as_ref().is_none_or(|c| c.prompts.is_some());
+
+        let tools = if has_tools {
+            match entry.service.list_all_tools().await {
+                Ok(items) => items,
+                Err(err) if is_dead_transport_error(&entry.service, &err) => {
+                    self.evict_if_same(&key, &entry);
+                    if op.is_closed() || entry.was_closed_by_pool() {
+                        return Err(Error::Mcp(format!("tools/list failed: {err}")));
+                    }
+                    entry = self.connect_with_op(target, &op).await?;
+                    match entry.service.list_all_tools().await {
+                        Ok(items) => items,
+                        Err(retry_err) => {
+                            if is_dead_transport_error(&entry.service, &retry_err) {
+                                self.evict_if_same(&key, &entry);
+                            }
+                            return Err(Error::Mcp(format!("tools/list failed: {retry_err}")));
+                        }
+                    }
+                }
+                Err(err) => return Err(Error::Mcp(format!("tools/list failed: {err}"))),
+            }
+        } else {
+            Vec::new()
+        };
+
         if op.is_closed() || entry.was_closed_by_pool() {
             return Err(Error::Mcp("MCP session was closed".into()));
         }
-        let resources = match entry.service.list_all_resources().await {
-            Ok(items) => items,
-            Err(err) => {
-                if op.is_closed() || entry.was_closed_by_pool() {
-                    return Err(Error::Mcp(format!("resources/list failed: {err}")));
-                }
-                if is_dead_transport_error(&entry.service, &err) {
+
+        let resources = if has_resources {
+            match entry.service.list_all_resources().await {
+                Ok(items) => items,
+                Err(err) if !has_tools && is_dead_transport_error(&entry.service, &err) => {
                     self.evict_if_same(&key, &entry);
-                    return Err(Error::Mcp(format!("resources/list failed: {err}")));
+                    if op.is_closed() || entry.was_closed_by_pool() {
+                        return Err(Error::Mcp(format!("resources/list failed: {err}")));
+                    }
+                    entry = self.connect_with_op(target, &op).await?;
+                    match entry.service.list_all_resources().await {
+                        Ok(items) => items,
+                        Err(retry_err) => {
+                            if is_dead_transport_error(&entry.service, &retry_err) {
+                                self.evict_if_same(&key, &entry);
+                            }
+                            return Err(Error::Mcp(format!("resources/list failed: {retry_err}")));
+                        }
+                    }
                 }
-                Vec::new()
+                Err(err) => {
+                    if op.is_closed() || entry.was_closed_by_pool() {
+                        return Err(Error::Mcp(format!("resources/list failed: {err}")));
+                    }
+                    if is_dead_transport_error(&entry.service, &err) {
+                        self.evict_if_same(&key, &entry);
+                        return Err(Error::Mcp(format!("resources/list failed: {err}")));
+                    }
+                    if caps.is_some() {
+                        return Err(Error::Mcp(format!("resources/list failed: {err}")));
+                    }
+                    Vec::new()
+                }
             }
+        } else {
+            Vec::new()
         };
+
         if op.is_closed() || entry.was_closed_by_pool() {
             return Err(Error::Mcp("MCP session was closed".into()));
         }
-        let prompts = match entry.service.list_all_prompts().await {
-            Ok(items) => items,
-            Err(err) => {
-                if op.is_closed() || entry.was_closed_by_pool() {
-                    return Err(Error::Mcp(format!("prompts/list failed: {err}")));
-                }
-                if is_dead_transport_error(&entry.service, &err) {
+
+        let prompts = if has_prompts {
+            match entry.service.list_all_prompts().await {
+                Ok(items) => items,
+                Err(err)
+                    if !has_tools
+                        && !has_resources
+                        && is_dead_transport_error(&entry.service, &err) =>
+                {
                     self.evict_if_same(&key, &entry);
-                    return Err(Error::Mcp(format!("prompts/list failed: {err}")));
+                    if op.is_closed() || entry.was_closed_by_pool() {
+                        return Err(Error::Mcp(format!("prompts/list failed: {err}")));
+                    }
+                    entry = self.connect_with_op(target, &op).await?;
+                    match entry.service.list_all_prompts().await {
+                        Ok(items) => items,
+                        Err(retry_err) => {
+                            if is_dead_transport_error(&entry.service, &retry_err) {
+                                self.evict_if_same(&key, &entry);
+                            }
+                            return Err(Error::Mcp(format!("prompts/list failed: {retry_err}")));
+                        }
+                    }
                 }
-                Vec::new()
+                Err(err) => {
+                    if op.is_closed() || entry.was_closed_by_pool() {
+                        return Err(Error::Mcp(format!("prompts/list failed: {err}")));
+                    }
+                    if is_dead_transport_error(&entry.service, &err) {
+                        self.evict_if_same(&key, &entry);
+                        return Err(Error::Mcp(format!("prompts/list failed: {err}")));
+                    }
+                    if caps.is_some() {
+                        return Err(Error::Mcp(format!("prompts/list failed: {err}")));
+                    }
+                    Vec::new()
+                }
             }
+        } else {
+            Vec::new()
         };
+
         Ok(Introspected {
             tools,
             resources,

@@ -564,33 +564,52 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[cfg(unix)]
     #[test]
     fn load_bridge_headers_reads_and_unlinks_file() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
         let dir = std::env::temp_dir().join(format!("nusage-hdr-load-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("headers.json");
         std::fs::write(&file, r#"{"Authorization":"Bearer secret","X-A":"1"}"#).unwrap();
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{PermissionsExt, symlink};
+        // Non-private mode (0644) must fail closed.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = load_bridge_headers(Some(&file), None).unwrap_err();
+        assert!(err.contains("non-private mode"), "{err}");
+        assert!(file.exists(), "rejected 0644 file must not be unlinked");
 
-            // Non-private mode (0644) must fail closed.
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
-            let err = load_bridge_headers(Some(&file), None).unwrap_err();
-            assert!(err.contains("non-private mode"), "{err}");
-            assert!(file.exists(), "rejected 0644 file must not be unlinked");
+        // Tighten to 0600, then verify symlinked headers file is rejected without deleting target.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("headers-link.json");
+        let _ = std::fs::remove_file(&link);
+        symlink(&file, &link).unwrap();
+        let sym_err = load_bridge_headers(Some(&link), None).unwrap_err();
+        assert!(sym_err.contains("symlink"), "{sym_err}");
+        assert!(file.exists(), "symlink target must not be deleted");
+        let _ = std::fs::remove_file(&link);
 
-            // Tighten to 0600, then verify symlinked headers file is rejected without deleting target.
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-            let link = dir.join("headers-link.json");
-            let _ = std::fs::remove_file(&link);
-            symlink(&file, &link).unwrap();
-            let sym_err = load_bridge_headers(Some(&link), None).unwrap_err();
-            assert!(sym_err.contains("symlink"), "{sym_err}");
-            assert!(file.exists(), "symlink target must not be deleted");
-            let _ = std::fs::remove_file(&link);
-        }
+        // A 0600 FIFO without a writer must fail immediately without blocking.
+        let fifo = dir.join("headers.fifo");
+        let _ = std::fs::remove_file(&fifo);
+        let mkfifo_status = std::process::Command::new("mkfifo")
+            .args(["-m", "0600"])
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(mkfifo_status.success(), "mkfifo failed");
+        std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let started = std::time::Instant::now();
+        let fifo_err = load_bridge_headers(Some(&fifo), None).unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "FIFO rejection must not block, took {:?}",
+            started.elapsed()
+        );
+        assert!(fifo_err.contains("non-regular file"), "{fifo_err}");
+        assert!(fifo.exists(), "rejected FIFO must not be unlinked");
+        let _ = std::fs::remove_file(&fifo);
 
         let headers = load_bridge_headers(Some(&file), Some(r#"{"X-B":"2"}"#)).unwrap();
         assert!(!file.exists(), "headers file must be unlinked after read");
@@ -600,6 +619,32 @@ mod tests {
         );
         assert_eq!(headers.get("X-A").map(String::as_str), Some("1"));
         assert_eq!(headers.get("X-B").map(String::as_str), Some("2"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn load_bridge_headers_fails_closed_with_unsupported_on_non_unix() {
+        let dir = std::env::temp_dir().join(format!("nusage-hdr-nonunix-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("headers.json");
+        std::fs::write(&file, r#"{"Authorization":"Bearer secret"}"#).unwrap();
+
+        let raw_err = nusage_client::bridge::read_and_unlink_headers_file(&file).unwrap_err();
+        assert!(
+            matches!(
+                raw_err,
+                nusage_client::Error::Io(ref io) if io.kind() == std::io::ErrorKind::Unsupported
+            ),
+            "expected Unsupported error, got: {raw_err:?}"
+        );
+        let err = load_bridge_headers(Some(&file), None).unwrap_err();
+        assert!(
+            err.contains("without OS-enforced private owner/ACL verification"),
+            "{err}"
+        );
+        assert!(file.exists(), "rejected non-Unix file must not be unlinked");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

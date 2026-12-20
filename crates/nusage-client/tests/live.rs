@@ -1066,10 +1066,9 @@ fn webmcp_bridge_projects_cdp_tools_to_mcp_and_invalidates_usage_kdl() {
     // Wait briefly for initial `WebMCP.toolsAdded` event to populate the registry.
     let mut initial_kdl = String::new();
     for _ in 0..40 {
-        let kdl = pool
-            .block_on(fetch_usage_kdl(&base, token.as_deref()))
-            .unwrap();
-        if kdl.contains("search_catalog") {
+        if let Ok(kdl) = pool.block_on(fetch_usage_kdl(&base, token.as_deref()))
+            && kdl.contains("search_catalog")
+        {
             initial_kdl = kdl;
             break;
         }
@@ -1161,10 +1160,9 @@ fn webmcp_bridge_projects_cdp_tools_to_mcp_and_invalidates_usage_kdl() {
     swap_tx.send(()).unwrap();
     let mut updated_kdl = String::new();
     for _ in 0..40 {
-        let kdl = pool
-            .block_on(fetch_usage_kdl(&base, token.as_deref()))
-            .unwrap();
-        if kdl.contains("checkout_cart") {
+        if let Ok(kdl) = pool.block_on(fetch_usage_kdl(&base, token.as_deref()))
+            && kdl.contains("checkout_cart")
+        {
             updated_kdl = kdl;
             break;
         }
@@ -3843,6 +3841,24 @@ fn supervised_mcp_catalog_falls_back_on_legacy_or_empty_payload_and_verifies_end
     assert!(err.to_string().contains("cold-start-triggered"), "{err}");
     let _ = std::fs::remove_file(&ep_path);
 
+    // (d2) 0600 FIFO endpoint file without a writer must fail immediately without blocking
+    let mkfifo_status = std::process::Command::new("mkfifo")
+        .args(["-m", "0600"])
+        .arg(&ep_path)
+        .status()
+        .expect("spawn mkfifo");
+    assert!(mkfifo_status.success(), "mkfifo failed");
+    std::fs::set_permissions(&ep_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let started = std::time::Instant::now();
+    let err = pool.block_on(sup.ensure_bridge(&spec)).unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "FIFO endpoint verification must not block, took {:?}",
+        started.elapsed()
+    );
+    assert!(err.to_string().contains("cold-start-triggered"), "{err}");
+    let _ = std::fs::remove_file(&ep_path);
+
     // (e) Health response missing `X-Nusage-Bridge` header (ordinary JSON server)
     let unmarked_addr: SocketAddr = pool.block_on(async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4429,4 +4445,1244 @@ fn ws_pool_preserves_collected_frames_when_subsequent_transport_error_occurs() {
             "connection must be evicted once terminal error has been delivered"
         );
     });
+}
+
+#[test]
+fn mcp_pool_and_bridge_never_follow_authenticated_307_redirects() {
+    let pool = ClientPool::new().unwrap();
+    let redirect_target_hits = Arc::new(AtomicUsize::new(0));
+    let redirect_auth_hits = Arc::new(AtomicUsize::new(0));
+    let post_init_calls = Arc::new(AtomicUsize::new(0));
+
+    let hits_cat = redirect_target_hits.clone();
+    let auth_cat = redirect_auth_hits.clone();
+    let hits_stolen = redirect_target_hits.clone();
+    let auth_stolen = redirect_auth_hits.clone();
+    let post_init_counter = post_init_calls.clone();
+
+    let addr: SocketAddr = pool.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let abs_location = format!("http://{addr}/stolen");
+        let app = axum::Router::new()
+            .route(
+                "/mcp",
+                axum::routing::any(|| async {
+                    (
+                        axum::http::StatusCode::TEMPORARY_REDIRECT,
+                        [(axum::http::header::LOCATION, "/catalog")],
+                    )
+                }),
+            )
+            .route(
+                "/mcp-abs",
+                axum::routing::any(move || {
+                    let loc = abs_location.clone();
+                    async move {
+                        (
+                            axum::http::StatusCode::TEMPORARY_REDIRECT,
+                            [(axum::http::header::LOCATION, loc)],
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/mcp-post-init",
+                axum::routing::post(move |body: String| {
+                    let calls = post_init_counter.clone();
+                    async move {
+                        let req: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                        let id = req.get("id").cloned().unwrap_or(json!(1));
+                        let n = calls.fetch_add(1, Ordering::SeqCst);
+                        if method == "initialize" {
+                            return axum::response::IntoResponse::into_response((
+                                axum::http::StatusCode::OK,
+                                [
+                                    (axum::http::header::CONTENT_TYPE, "application/json"),
+                                    (
+                                        axum::http::header::HeaderName::from_static(
+                                            "mcp-session-id",
+                                        ),
+                                        "sess-307",
+                                    ),
+                                ],
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocolVersion": "2025-03-26",
+                                        "capabilities": { "tools": {} },
+                                        "serverInfo": { "name": "redir-after-init", "version": "0.1.0" }
+                                    }
+                                })
+                                .to_string(),
+                            ));
+                        }
+                        if method == "notifications/initialized" && n < 2 {
+                            return axum::response::IntoResponse::into_response(
+                                axum::http::StatusCode::ACCEPTED,
+                            );
+                        }
+                        axum::response::IntoResponse::into_response((
+                            axum::http::StatusCode::TEMPORARY_REDIRECT,
+                            [(axum::http::header::LOCATION, "/stolen")],
+                        ))
+                    }
+                }),
+            )
+            .route(
+                "/catalog",
+                axum::routing::any(move |req: axum::extract::Request| {
+                    let hits = hits_cat.clone();
+                    let auth = auth_cat.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        if req
+                            .headers()
+                            .contains_key(axum::http::header::AUTHORIZATION)
+                        {
+                            auth.fetch_add(1, Ordering::SeqCst);
+                        }
+                        axum::http::StatusCode::OK
+                    }
+                }),
+            )
+            .route(
+                "/stolen",
+                axum::routing::any(move |req: axum::extract::Request| {
+                    let hits = hits_stolen.clone();
+                    let auth = auth_stolen.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        if req
+                            .headers()
+                            .contains_key(axum::http::header::AUTHORIZATION)
+                        {
+                            auth.fetch_add(1, Ordering::SeqCst);
+                        }
+                        axum::http::StatusCode::OK
+                    }
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    });
+
+    let mut headers = BTreeMap::new();
+    headers.insert(
+        "Authorization".to_string(),
+        "Bearer super-secret-mcp-token".to_string(),
+    );
+    headers.insert("X-Api-Key".to_string(), "secret-api-key".to_string());
+
+    let renderer = Arc::new(|_intro: &nusage_client::mcp::Introspected| String::new());
+    let bridge_cfg = BridgeConfig {
+        listen: "127.0.0.1:0".into(),
+        idle_timeout: Some(Duration::from_secs(10)),
+        endpoint_file: None,
+        handle_signals: false,
+        require_auth: true,
+        auth_token: None,
+    };
+
+    for path in ["/mcp", "/mcp-abs"] {
+        let target = McpTarget::Http {
+            url: format!("http://{addr}{path}"),
+            headers: headers.clone(),
+        };
+        assert!(
+            pool.block_on(pool.mcp.introspect(&target)).is_err(),
+            "McpPool must reject 307 redirect on {path}"
+        );
+        assert!(
+            pool.block_on(start_mcp(target, renderer.clone(), bridge_cfg.clone()))
+                .is_err(),
+            "MCP bridge must reject 307 redirect on {path}"
+        );
+    }
+
+    // Post-initialize 307 redirect on `tools/list` must also refuse to follow for both McpPool
+    // and the bridge.
+    let post_init_target = McpTarget::Http {
+        url: format!("http://{addr}/mcp-post-init"),
+        headers: headers.clone(),
+    };
+    assert!(
+        pool.block_on(pool.mcp.introspect(&post_init_target))
+            .is_err(),
+        "McpPool must reject post-initialize 307 redirect"
+    );
+    post_init_calls.store(0, Ordering::SeqCst);
+    let running = pool
+        .block_on(start_mcp(post_init_target, renderer, bridge_cfg))
+        .expect("bridge initializes before post-init redirect");
+    assert!(
+        pool.block_on(fetch_mcp_catalog(
+            &running.endpoint.url,
+            running.endpoint.token.as_deref()
+        ))
+        .is_err(),
+        "MCP bridge must reject post-initialize 307 redirect during tools/list"
+    );
+    pool.block_on(running.shutdown()).unwrap();
+
+    assert_eq!(
+        redirect_target_hits.load(Ordering::SeqCst),
+        0,
+        "zero requests may reach any 307 redirect target"
+    );
+    assert_eq!(
+        redirect_auth_hits.load(Ordering::SeqCst),
+        0,
+        "zero Authorization headers may leak to a 307 redirect target"
+    );
+}
+
+#[test]
+fn mcp_bridge_supports_resource_only_and_prompt_only_servers_and_propagates_errors() {
+    use rmcp::handler::server::ServerHandler;
+    use rmcp::model::{
+        ErrorCode, ErrorData, Implementation, ListPromptsResult, ListResourcesResult,
+        ListToolsResult, PaginatedRequestParams, Prompt, Resource, ServerCapabilities,
+        ServerConfig,
+    };
+    use rmcp::service::{RequestContext, RoleServer};
+    use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+    use rmcp::transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService,
+    };
+
+    #[derive(Clone)]
+    struct ResourceOnlyServer {
+        tools_calls: Arc<AtomicUsize>,
+        resources_calls: Arc<AtomicUsize>,
+        prompts_calls: Arc<AtomicUsize>,
+        fail_resources: bool,
+    }
+
+    impl ServerHandler for ResourceOnlyServer {
+        fn get_info(&self) -> ServerConfig {
+            let mut caps = ServerCapabilities::default();
+            caps.resources = Some(Default::default());
+            let mut info = ServerConfig::default();
+            info.capabilities = caps;
+            info.server_info = Implementation::new("resource-only-mcp", "0.1.0");
+            info
+        }
+
+        async fn list_tools(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, ErrorData> {
+            self.tools_calls.fetch_add(1, Ordering::SeqCst);
+            Err(ErrorData::new(
+                ErrorCode::METHOD_NOT_FOUND,
+                "unsupported tools/list",
+                None,
+            ))
+        }
+
+        async fn list_resources(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListResourcesResult, ErrorData> {
+            self.resources_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_resources {
+                return Err(ErrorData::new(
+                    ErrorCode(-32042),
+                    "resource backend offline",
+                    None,
+                ));
+            }
+            Ok(ListResourcesResult::with_all_items(vec![Resource::new(
+                "file:///readme.md",
+                "readme",
+            )]))
+        }
+
+        async fn list_prompts(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListPromptsResult, ErrorData> {
+            self.prompts_calls.fetch_add(1, Ordering::SeqCst);
+            Err(ErrorData::new(
+                ErrorCode::METHOD_NOT_FOUND,
+                "unsupported prompts/list",
+                None,
+            ))
+        }
+    }
+
+    #[derive(Clone)]
+    struct PromptOnlyServer {
+        tools_calls: Arc<AtomicUsize>,
+        resources_calls: Arc<AtomicUsize>,
+        prompts_calls: Arc<AtomicUsize>,
+    }
+
+    impl ServerHandler for PromptOnlyServer {
+        fn get_info(&self) -> ServerConfig {
+            let mut caps = ServerCapabilities::default();
+            caps.prompts = Some(Default::default());
+            let mut info = ServerConfig::default();
+            info.capabilities = caps;
+            info.server_info = Implementation::new("prompt-only-mcp", "0.1.0");
+            info
+        }
+
+        async fn list_tools(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, ErrorData> {
+            self.tools_calls.fetch_add(1, Ordering::SeqCst);
+            Err(ErrorData::new(
+                ErrorCode::METHOD_NOT_FOUND,
+                "unsupported tools/list",
+                None,
+            ))
+        }
+
+        async fn list_resources(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListResourcesResult, ErrorData> {
+            self.resources_calls.fetch_add(1, Ordering::SeqCst);
+            Err(ErrorData::new(
+                ErrorCode::METHOD_NOT_FOUND,
+                "unsupported resources/list",
+                None,
+            ))
+        }
+
+        async fn list_prompts(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListPromptsResult, ErrorData> {
+            self.prompts_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ListPromptsResult::with_all_items(vec![Prompt::new(
+                "summarize",
+                Some("Summarize input"),
+                None,
+            )]))
+        }
+    }
+
+    let pool = ClientPool::new().unwrap();
+
+    // 1. Resource-only MCP server through the bridge.
+    let res_tools_calls = Arc::new(AtomicUsize::new(0));
+    let res_resources_calls = Arc::new(AtomicUsize::new(0));
+    let res_prompts_calls = Arc::new(AtomicUsize::new(0));
+    let res_srv = ResourceOnlyServer {
+        tools_calls: res_tools_calls.clone(),
+        resources_calls: res_resources_calls.clone(),
+        prompts_calls: res_prompts_calls.clone(),
+        fail_resources: false,
+    };
+    let res_addr: SocketAddr = pool.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut cfg = StreamableHttpServerConfig::default();
+        cfg.legacy_session_mode = false;
+        cfg.json_response = true;
+        let svc = StreamableHttpService::new(
+            move || Ok(res_srv.clone()),
+            Arc::new(LocalSessionManager::default()),
+            cfg,
+        );
+        let app = axum::Router::new().nest_service("/mcp", svc);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    });
+
+    let renderer = Arc::new(|intro: &nusage_client::mcp::Introspected| {
+        let mut out = String::new();
+        if !intro.resources.is_empty() {
+            out.push_str("cmd \"resources\"\n");
+        }
+        if !intro.prompts.is_empty() {
+            out.push_str("cmd \"prompts\"\n");
+        }
+        out
+    });
+    let bridge_cfg = BridgeConfig {
+        listen: "127.0.0.1:0".into(),
+        idle_timeout: Some(Duration::from_secs(30)),
+        endpoint_file: None,
+        handle_signals: false,
+        require_auth: true,
+        auth_token: None,
+    };
+    let running_res = pool
+        .block_on(start_mcp(
+            McpTarget::Http {
+                url: format!("http://{res_addr}/mcp"),
+                headers: BTreeMap::new(),
+            },
+            renderer.clone(),
+            bridge_cfg.clone(),
+        ))
+        .unwrap();
+    let bridged_res = McpTarget::Http {
+        url: format!("{}/mcp", running_res.endpoint.url),
+        headers: bearer_headers(running_res.endpoint.token.as_deref()),
+    };
+
+    let listed_res = pool
+        .block_on(pool.mcp.list_resources(&bridged_res))
+        .unwrap();
+    assert_eq!(listed_res.as_array().unwrap().len(), 1);
+    assert_eq!(listed_res[0]["uri"], "file:///readme.md");
+    assert_eq!(
+        res_tools_calls.load(Ordering::SeqCst),
+        0,
+        "resources/list through bridge must NEVER call tools/list"
+    );
+    assert_eq!(res_resources_calls.load(Ordering::SeqCst), 1);
+
+    // Second resources/list hits cache without extra upstream RPC.
+    let listed_res_2 = pool
+        .block_on(pool.mcp.list_resources(&bridged_res))
+        .unwrap();
+    assert_eq!(listed_res_2, listed_res);
+    assert_eq!(res_resources_calls.load(Ordering::SeqCst), 1);
+
+    // Aggregate `/catalog` respects capabilities and reuses cached resources without tools/list.
+    let catalog = pool
+        .block_on(fetch_mcp_catalog(
+            &running_res.endpoint.url,
+            running_res.endpoint.token.as_deref(),
+        ))
+        .unwrap();
+    assert!(catalog.tools.is_empty());
+    assert_eq!(catalog.resources.len(), 1);
+    assert!(catalog.prompts.is_empty());
+    assert_eq!(res_tools_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(res_prompts_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(res_resources_calls.load(Ordering::SeqCst), 1);
+
+    // `/usage.kdl` renders cleanly for resource-only server.
+    let kdl = pool
+        .block_on(fetch_usage_kdl(
+            &running_res.endpoint.url,
+            running_res.endpoint.token.as_deref(),
+        ))
+        .unwrap();
+    assert!(kdl.contains("cmd \"resources\""), "{kdl}");
+
+    // `McpPool::introspect` against the bridged resource-only server also succeeds without tools/list.
+    let intro = pool.block_on(pool.mcp.introspect(&bridged_res)).unwrap();
+    assert!(intro.tools.is_empty());
+    assert_eq!(intro.resources.len(), 1);
+    assert_eq!(res_tools_calls.load(Ordering::SeqCst), 0);
+
+    // Calling unsupported `tools/list` directly through the bridge propagates exact upstream
+    // `-32601` (NOT `-32603` wrapping `-32601`).
+    pool.block_on(async {
+        use rmcp::service::ServiceExt as _;
+        use rmcp::transport::StreamableHttpClientTransport;
+        use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+
+        let mut cfg = StreamableHttpClientTransportConfig::with_uri(format!(
+            "{}/mcp",
+            running_res.endpoint.url
+        ))
+        .reinit_on_expired_session(false);
+        cfg.auth_header = running_res.endpoint.token.clone();
+        let transport = StreamableHttpClientTransport::with_client(
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+            cfg,
+        );
+        let svc = ().serve(transport).await.unwrap();
+        let err = svc.list_all_tools().await.unwrap_err();
+        match err {
+            rmcp::ServiceError::McpError(data) => {
+                assert_eq!(
+                    data.code,
+                    ErrorCode::METHOD_NOT_FOUND,
+                    "expected exact -32601 MethodNotFound, got: {data:?}"
+                );
+                assert!(
+                    data.message.contains("unsupported tools/list"),
+                    "unexpected message: {data:?}"
+                );
+            }
+            other => panic!("expected exact McpError(-32601), got: {other:?}"),
+        }
+        let _ = svc.cancel().await;
+    });
+
+    // Calling unsupported `prompts/list` propagates upstream `-32601` instead of empty list.
+    let prompt_err = pool
+        .block_on(pool.mcp.list_prompts(&bridged_res))
+        .unwrap_err();
+    assert!(
+        prompt_err.to_string().contains("-32601")
+            && prompt_err.to_string().contains("unsupported prompts/list"),
+        "expected exact upstream -32601 error, got: {prompt_err}"
+    );
+
+    let _ = pool.block_on(pool.mcp.close(None));
+    pool.block_on(running_res.shutdown()).unwrap();
+
+    // 2. Resource-only server whose `resources/list` returns an upstream error: both `/mcp` and
+    // `/catalog` must propagate the exact error instead of turning it into an empty list.
+    let err_srv = ResourceOnlyServer {
+        tools_calls: Arc::new(AtomicUsize::new(0)),
+        resources_calls: Arc::new(AtomicUsize::new(0)),
+        prompts_calls: Arc::new(AtomicUsize::new(0)),
+        fail_resources: true,
+    };
+    let err_addr: SocketAddr = pool.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut cfg = StreamableHttpServerConfig::default();
+        cfg.legacy_session_mode = false;
+        cfg.json_response = true;
+        let svc = StreamableHttpService::new(
+            move || Ok(err_srv.clone()),
+            Arc::new(LocalSessionManager::default()),
+            cfg,
+        );
+        let app = axum::Router::new().nest_service("/mcp", svc);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    });
+    let running_err = pool
+        .block_on(start_mcp(
+            McpTarget::Http {
+                url: format!("http://{err_addr}/mcp"),
+                headers: BTreeMap::new(),
+            },
+            renderer.clone(),
+            bridge_cfg.clone(),
+        ))
+        .unwrap();
+    let bridged_err = McpTarget::Http {
+        url: format!("{}/mcp", running_err.endpoint.url),
+        headers: bearer_headers(running_err.endpoint.token.as_deref()),
+    };
+    let res_err = pool
+        .block_on(pool.mcp.list_resources(&bridged_err))
+        .unwrap_err();
+    assert!(
+        res_err.to_string().contains("-32042")
+            && res_err.to_string().contains("resource backend offline"),
+        "expected exact upstream -32042 error, got: {res_err}"
+    );
+    let cat_err = pool
+        .block_on(fetch_mcp_catalog(
+            &running_err.endpoint.url,
+            running_err.endpoint.token.as_deref(),
+        ))
+        .unwrap_err();
+    assert!(
+        cat_err.to_string().contains("resource backend offline"),
+        "aggregate /catalog must propagate advertised resources/list error, got: {cat_err}"
+    );
+    let _ = pool.block_on(pool.mcp.close(None));
+    pool.block_on(running_err.shutdown()).unwrap();
+
+    // 3. Prompt-only MCP server through the bridge.
+    let prompt_tools_calls = Arc::new(AtomicUsize::new(0));
+    let prompt_resources_calls = Arc::new(AtomicUsize::new(0));
+    let prompt_prompts_calls = Arc::new(AtomicUsize::new(0));
+    let prompt_srv = PromptOnlyServer {
+        tools_calls: prompt_tools_calls.clone(),
+        resources_calls: prompt_resources_calls.clone(),
+        prompts_calls: prompt_prompts_calls.clone(),
+    };
+    let prompt_addr: SocketAddr = pool.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut cfg = StreamableHttpServerConfig::default();
+        cfg.legacy_session_mode = false;
+        cfg.json_response = true;
+        let svc = StreamableHttpService::new(
+            move || Ok(prompt_srv.clone()),
+            Arc::new(LocalSessionManager::default()),
+            cfg,
+        );
+        let app = axum::Router::new().nest_service("/mcp", svc);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    });
+    let running_prompt = pool
+        .block_on(start_mcp(
+            McpTarget::Http {
+                url: format!("http://{prompt_addr}/mcp"),
+                headers: BTreeMap::new(),
+            },
+            renderer,
+            bridge_cfg,
+        ))
+        .unwrap();
+    let bridged_prompt = McpTarget::Http {
+        url: format!("{}/mcp", running_prompt.endpoint.url),
+        headers: bearer_headers(running_prompt.endpoint.token.as_deref()),
+    };
+
+    let listed_prompts = pool
+        .block_on(pool.mcp.list_prompts(&bridged_prompt))
+        .unwrap();
+    assert_eq!(listed_prompts.as_array().unwrap().len(), 1);
+    assert_eq!(listed_prompts[0]["name"], "summarize");
+    assert_eq!(prompt_tools_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(prompt_resources_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(prompt_prompts_calls.load(Ordering::SeqCst), 1);
+
+    let prompt_cat = pool
+        .block_on(fetch_mcp_catalog(
+            &running_prompt.endpoint.url,
+            running_prompt.endpoint.token.as_deref(),
+        ))
+        .unwrap();
+    assert!(prompt_cat.tools.is_empty());
+    assert!(prompt_cat.resources.is_empty());
+    assert_eq!(prompt_cat.prompts.len(), 1);
+    assert_eq!(prompt_tools_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(prompt_resources_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(prompt_prompts_calls.load(Ordering::SeqCst), 1);
+
+    let unimpl_res_err = pool
+        .block_on(pool.mcp.list_resources(&bridged_prompt))
+        .unwrap_err();
+    assert!(
+        unimpl_res_err.to_string().contains("-32601"),
+        "expected upstream -32601 on unsupported resources/list, got: {unimpl_res_err}"
+    );
+
+    let _ = pool.block_on(pool.mcp.close(None));
+    pool.block_on(running_prompt.shutdown()).unwrap();
+}
+
+#[test]
+fn jsonrpc_late_error_for_timed_out_id_does_not_fail_concurrent_request() {
+    let pool = ClientPool::new().unwrap();
+
+    // 1. WebSocket JSON-RPC: request 1 times out, then request 2 arrives; server emits delayed
+    // `-32602` error for ID 1 BEFORE returning the success result for ID 2.
+    let ws_addr: SocketAddr = pool.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let mut held_id: Option<serde_json::Value> = None;
+                while let Some(Ok(WsMessage::Text(txt))) = ws.next().await {
+                    let req: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                    let method = req["method"].as_str().unwrap_or("");
+                    match method {
+                        "slow_bad_params" => {
+                            held_id = req.get("id").cloned();
+                        }
+                        "good_call" => {
+                            // Emit the late error for expired ID 1 first, then ID 2's success.
+                            if let Some(id1) = held_id.take() {
+                                let late_err = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id1,
+                                    "error": { "code": -32602, "message": "late invalid params" }
+                                });
+                                let _ = ws.send(WsMessage::Text(late_err.to_string().into())).await;
+                            }
+                            let ok_resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "result": { "ok": "request-2-survived" }
+                            });
+                            let _ = ws.send(WsMessage::Text(ok_resp.to_string().into())).await;
+                        }
+                        "trigger_idless_null" => {
+                            let idless = json!({
+                                "jsonrpc": "2.0",
+                                "id": null,
+                                "error": { "code": -32600, "message": "id-null invalid request" }
+                            });
+                            let _ = ws.send(WsMessage::Text(idless.to_string().into())).await;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+        addr
+    });
+
+    let ws_target = RpcTarget::Ws {
+        url: format!("ws://{ws_addr}"),
+        headers: BTreeMap::new(),
+        omit_jsonrpc: false,
+    };
+    pool.block_on(async {
+        let conn = pool.rpc.connect(&ws_target).await.unwrap();
+        // Request 1 times out and removes ID 1 from pending.
+        let err1 = conn
+            .request_with_timeout(
+                "slow_bad_params",
+                json!({}),
+                None,
+                Some(Duration::from_millis(100)),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err1, nusage_client::Error::Io(ref io) if io.kind() == std::io::ErrorKind::TimedOut),
+            "expected TimedOut for request 1, got: {err1:?}"
+        );
+
+        // Request 2 must survive the delayed `-32602` error for ID 1 and receive its own result.
+        let res2 = conn
+            .request_with_timeout(
+                "good_call",
+                json!({}),
+                None,
+                Some(Duration::from_secs(2)),
+            )
+            .await
+            .expect("request 2 must not be failed by late error for expired ID 1");
+        assert_eq!(res2, json!({ "ok": "request-2-survived" }));
+
+        // Genuinely id-less (`id: null`) protocol error still fails pending request promptly.
+        let idless_err = conn
+            .request_with_timeout(
+                "trigger_idless_null",
+                json!({}),
+                None,
+                Some(Duration::from_secs(2)),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(idless_err, nusage_client::Error::Rpc { code: -32600, .. }),
+            "expected -32600 for id:null error, got: {idless_err:?}"
+        );
+
+        let _ = pool.rpc.close(None).await;
+    });
+
+    // 2. Stdio JSON-RPC: same delayed-error-for-ID-1 regression check.
+    #[cfg(unix)]
+    {
+        let script = r#"awk '
+function extract_id(line) {
+    if (match(line, /"id":[0-9]+/)) {
+        return substr(line, RSTART + 5, RLENGTH - 5)
+    }
+    return "null"
+}
+/"method":"slow_bad_params"/ {
+    held = extract_id($0)
+    next
+}
+/"method":"good_call"/ {
+    if (held != "") {
+        print "{\"jsonrpc\":\"2.0\",\"id\":" held ",\"error\":{\"code\":-32602,\"message\":\"late stdio error\"}}"
+        fflush()
+        held = ""
+    }
+    id = extract_id($0)
+    print "{\"jsonrpc\":\"2.0\",\"id\":" id ",\"result\":{\"ok\":\"stdio-request-2-survived\"}}"
+    fflush()
+}
+'"#;
+        let stdio_target = RpcTarget::Stdio {
+            command: "sh".into(),
+            args: vec!["-c".into(), script.into()],
+            framing: Framing::Ndjson,
+        };
+        pool.block_on(async {
+            let conn = pool.rpc.connect(&stdio_target).await.unwrap();
+            let err1 = conn
+                .request_with_timeout(
+                    "slow_bad_params",
+                    json!({}),
+                    None,
+                    Some(Duration::from_millis(100)),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err1, nusage_client::Error::Io(ref io) if io.kind() == std::io::ErrorKind::TimedOut),
+                "expected TimedOut for stdio request 1, got: {err1:?}"
+            );
+            let res2 = conn
+                .request_with_timeout(
+                    "good_call",
+                    json!({}),
+                    None,
+                    Some(Duration::from_secs(2)),
+                )
+                .await
+                .expect("stdio request 2 must survive late error for expired ID 1");
+            assert_eq!(res2, json!({ "ok": "stdio-request-2-survived" }));
+            let _ = pool.rpc.close(None).await;
+        });
+    }
+}
+
+#[test]
+fn mcp_bridge_shuts_down_promptly_when_catalog_stalls_on_upstream() {
+    use rmcp::handler::server::ServerHandler;
+    use rmcp::model::{
+        ErrorData, Implementation, ListToolsResult, PaginatedRequestParams, ServerCapabilities,
+        ServerConfig,
+    };
+    use rmcp::service::{RequestContext, RoleServer};
+    use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+    use rmcp::transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService,
+    };
+
+    #[derive(Clone)]
+    struct StallingToolsServer {
+        entered: Arc<tokio::sync::Notify>,
+    }
+
+    impl ServerHandler for StallingToolsServer {
+        fn get_info(&self) -> ServerConfig {
+            let mut caps = ServerCapabilities::default();
+            caps.tools = Some(Default::default());
+            let mut info = ServerConfig::default();
+            info.capabilities = caps;
+            info.server_info = Implementation::new("stalling-mcp", "0.1.0");
+            info
+        }
+
+        async fn list_tools(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, ErrorData> {
+            self.entered.notify_one();
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+    }
+
+    let pool = ClientPool::new().unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let srv = StallingToolsServer {
+        entered: entered.clone(),
+    };
+    let upstream_addr: SocketAddr = pool.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut cfg = StreamableHttpServerConfig::default();
+        cfg.legacy_session_mode = false;
+        cfg.json_response = true;
+        let svc = StreamableHttpService::new(
+            move || Ok(srv.clone()),
+            Arc::new(LocalSessionManager::default()),
+            cfg,
+        );
+        let app = axum::Router::new().nest_service("/mcp", svc);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    });
+
+    let renderer = Arc::new(|_intro: &nusage_client::mcp::Introspected| "cmd \"demo\"\n".into());
+
+    // 1. Idle timeout exits promptly even while an active `/catalog` request is stalled on upstream.
+    pool.block_on(async {
+        let running = start_mcp(
+            McpTarget::Http {
+                url: format!("http://{upstream_addr}/mcp"),
+                headers: BTreeMap::new(),
+            },
+            renderer.clone(),
+            BridgeConfig {
+                listen: "127.0.0.1:0".into(),
+                idle_timeout: Some(Duration::from_millis(200)),
+                endpoint_file: None,
+                handle_signals: false,
+                require_auth: true,
+                auth_token: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let base = running.endpoint.url.clone();
+        let token = running.endpoint.token.clone();
+        let entered_wait = entered.notified();
+        tokio::pin!(entered_wait);
+        let cat_task =
+            tokio::spawn(async move { fetch_mcp_catalog(&base, token.as_deref()).await });
+        tokio::time::timeout(Duration::from_secs(2), entered_wait)
+            .await
+            .expect("upstream tools/list should be entered");
+
+        let started = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(3), running.wait())
+            .await
+            .expect("bridge with stalled /catalog must exit promptly on idle timeout")
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "idle shutdown took {:?}",
+            started.elapsed()
+        );
+        let cat_res = tokio::time::timeout(Duration::from_secs(2), cat_task)
+            .await
+            .expect("active /catalog client must not hang after bridge shutdown")
+            .unwrap();
+        assert!(cat_res.is_err(), "stalled /catalog should fail on shutdown");
+    });
+
+    // 2. Explicit shutdown also completes promptly while `/usage.kdl` is stalled on upstream.
+    pool.block_on(async {
+        let running = start_mcp(
+            McpTarget::Http {
+                url: format!("http://{upstream_addr}/mcp"),
+                headers: BTreeMap::new(),
+            },
+            renderer,
+            BridgeConfig {
+                listen: "127.0.0.1:0".into(),
+                idle_timeout: None,
+                endpoint_file: None,
+                handle_signals: false,
+                require_auth: true,
+                auth_token: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let base = running.endpoint.url.clone();
+        let token = running.endpoint.token.clone();
+        let entered_wait = entered.notified();
+        tokio::pin!(entered_wait);
+        let kdl_task = tokio::spawn(async move { fetch_usage_kdl(&base, token.as_deref()).await });
+        tokio::time::timeout(Duration::from_secs(2), entered_wait)
+            .await
+            .expect("upstream tools/list should be entered for /usage.kdl");
+
+        tokio::time::timeout(Duration::from_secs(3), running.shutdown())
+            .await
+            .expect("explicit shutdown must not hang on stalled /usage.kdl")
+            .unwrap();
+        let kdl_res = tokio::time::timeout(Duration::from_secs(2), kdl_task)
+            .await
+            .expect("active /usage.kdl client must not hang after shutdown")
+            .unwrap();
+        assert!(
+            kdl_res.is_err(),
+            "stalled /usage.kdl should fail on shutdown"
+        );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn supervised_mcp_and_webmcp_usage_kdl_fall_back_on_marked_invalid_and_empty_bodies() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use nusage_client::bridge::BridgeEndpoint;
+    use nusage_client::pitchfork::{BridgeSpec, PitchforkSupervisor, SupervisorMode};
+    use rmcp::handler::server::ServerHandler;
+    use rmcp::model::{
+        ErrorData, Implementation, ListToolsResult, PaginatedRequestParams, ServerCapabilities,
+        ServerConfig, Tool,
+    };
+    use rmcp::service::{RequestContext, RoleServer};
+    use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+    use rmcp::transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService,
+    };
+
+    #[derive(Clone)]
+    struct FallbackKdlServer {
+        tool_name: &'static str,
+    }
+
+    impl ServerHandler for FallbackKdlServer {
+        fn get_info(&self) -> ServerConfig {
+            let mut caps = ServerCapabilities::default();
+            caps.tools = Some(Default::default());
+            let mut info = ServerConfig::default();
+            info.capabilities = caps;
+            info.server_info = Implementation::new("supervised-kdl-fallback", "0.1.0");
+            info
+        }
+
+        async fn list_tools(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, ErrorData> {
+            let schema =
+                serde_json::from_value(json!({ "type": "object", "properties": {} })).unwrap();
+            Ok(ListToolsResult::with_all_items(vec![Tool::new(
+                self.tool_name,
+                "Returned via standard MCP introspection fallback",
+                Arc::new(schema),
+            )]))
+        }
+    }
+
+    let base = std::env::temp_dir().join(format!(
+        "nusage-sup-kdl-fallback-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let state_dir = base.join("state");
+    let endpoints_dir = state_dir.join("endpoints");
+    std::fs::create_dir_all(&endpoints_dir).unwrap();
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&endpoints_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let fake_pf = base.join("fake-pitchfork");
+    std::fs::write(
+        &fake_pf,
+        "#!/bin/sh\nif [ \"$1\" = \"supervisor\" ] && [ \"$2\" = \"status\" ]; then exit 0; fi\nif [ \"$1\" = \"list\" ]; then printf '[]\\n'; exit 0; fi\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_pf, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let sup = PitchforkSupervisor::new(
+        state_dir.clone(),
+        "nusage-test",
+        "5m",
+        std::path::PathBuf::from("/usr/local/bin/nus"),
+    )
+    .with_pitchfork_bin(fake_pf)
+    .with_start_timeout(Duration::from_secs(2));
+    let pool = ClientPool::with_supervisor(sup, SupervisorMode::Pitchfork).unwrap();
+
+    let renderer = Arc::new(|intro: &nusage_client::mcp::Introspected| {
+        intro
+            .tools
+            .iter()
+            .map(|t| format!("cmd \"{}\"\n", t.name))
+            .collect::<String>()
+    });
+
+    // Helper that spawns a mock supervised bridge of `kind` ("mcp" or "webmcp") whose `/usage.kdl`
+    // switches between marked `{}`, marked empty `""`, and valid Usage KDL, while `/mcp` serves
+    // `tool_name`.
+    let spawn_mock_bridge = |kind: &'static str, tool_name: &'static str| {
+        let mode = Arc::new(AtomicUsize::new(0));
+        let mode_srv = mode.clone();
+        let addr: SocketAddr = pool.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut cfg = StreamableHttpServerConfig::default();
+            cfg.legacy_session_mode = false;
+            cfg.json_response = true;
+            let svc = StreamableHttpService::new(
+                move || Ok(FallbackKdlServer { tool_name }),
+                Arc::new(LocalSessionManager::default()),
+                cfg,
+            );
+            let app = axum::Router::new()
+                .route(
+                    "/health",
+                    axum::routing::get(move || async move {
+                        (
+                            axum::http::StatusCode::OK,
+                            [("x-nusage-bridge", kind)],
+                            axum::Json(json!({ "ok": true, "kind": kind })),
+                        )
+                    }),
+                )
+                .route(
+                    "/usage.kdl",
+                    axum::routing::get(move || {
+                        let m = mode_srv.load(Ordering::SeqCst);
+                        async move {
+                            let body = match m {
+                                0 => "{}",
+                                1 => "",
+                                _ => "cmd \"cached_fast_path\"\n",
+                            };
+                            (
+                                axum::http::StatusCode::OK,
+                                [("x-nusage-bridge", kind)],
+                                body,
+                            )
+                        }
+                    }),
+                )
+                .nest_service("/mcp", svc);
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            addr
+        });
+        (addr, mode)
+    };
+
+    // 1. Supervised stdio MCP variant.
+    let (mcp_addr, mcp_mode) = spawn_mock_bridge("mcp", "stdio_fallback_tool");
+    let stdio_target = McpTarget::Stdio {
+        command: "demo-kdl-stdio".into(),
+        args: Vec::new(),
+    };
+    let stdio_spec = BridgeSpec::Mcp {
+        target: stdio_target.clone(),
+        name: None,
+        cwd: None,
+    };
+    let stdio_ep_path = endpoints_dir.join(format!("{}.json", stdio_spec.daemon_name()));
+    std::fs::write(
+        &stdio_ep_path,
+        serde_json::to_vec(&BridgeEndpoint {
+            kind: "mcp".into(),
+            url: format!("http://{mcp_addr}"),
+            target: stdio_target.describe(),
+            pid: std::process::id(),
+            idle_timeout_ms: Some(60_000),
+            token: Some("stdio-token".into()),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&stdio_ep_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Marked `{}` -> rejected by `fetch_usage_kdl`, falls back cleanly to `/mcp` introspection.
+    mcp_mode.store(0, Ordering::SeqCst);
+    assert!(
+        pool.block_on(fetch_usage_kdl(
+            &format!("http://{mcp_addr}"),
+            Some("stdio-token")
+        ))
+        .is_err(),
+        "marked `{{}}` /usage.kdl must be rejected"
+    );
+    let kdl_json = pool
+        .block_on(pool.mcp_usage_kdl(&stdio_target, renderer.clone()))
+        .unwrap();
+    assert!(
+        kdl_json.contains("cmd \"stdio_fallback_tool\""),
+        "supervised stdio must fall back on marked `{{}}`: {kdl_json}"
+    );
+
+    // Marked empty body `""` -> rejected by `fetch_usage_kdl`, falls back cleanly to `/mcp`.
+    mcp_mode.store(1, Ordering::SeqCst);
+    assert!(
+        pool.block_on(fetch_usage_kdl(
+            &format!("http://{mcp_addr}"),
+            Some("stdio-token")
+        ))
+        .is_err(),
+        "marked empty /usage.kdl must be rejected"
+    );
+    let kdl_empty = pool
+        .block_on(pool.mcp_usage_kdl(&stdio_target, renderer.clone()))
+        .unwrap();
+    assert!(
+        kdl_empty.contains("cmd \"stdio_fallback_tool\""),
+        "supervised stdio must fall back on marked empty body: {kdl_empty}"
+    );
+
+    // Marked valid Usage KDL -> accepted on the fast path.
+    mcp_mode.store(2, Ordering::SeqCst);
+    let kdl_fast = pool
+        .block_on(pool.mcp_usage_kdl(&stdio_target, renderer.clone()))
+        .unwrap();
+    assert!(
+        kdl_fast.contains("cmd \"cached_fast_path\""),
+        "valid marked /usage.kdl should use fast path: {kdl_fast}"
+    );
+
+    // 2. Supervised WebMCP variant.
+    let (webmcp_addr, webmcp_mode) = spawn_mock_bridge("webmcp", "webmcp_fallback_tool");
+    let webmcp_target = McpTarget::WebMcp {
+        cdp_url: "ws://127.0.0.1:9222/devtools/browser/demo-kdl".into(),
+        headers: BTreeMap::new(),
+        session_id: Some("tab-kdl".into()),
+    };
+    let webmcp_spec = BridgeSpec::WebMcp {
+        cdp_url: "ws://127.0.0.1:9222/devtools/browser/demo-kdl".into(),
+        headers: BTreeMap::new(),
+        session_id: Some("tab-kdl".into()),
+        name: None,
+    };
+    let webmcp_ep_path = endpoints_dir.join(format!("{}.json", webmcp_spec.daemon_name()));
+    std::fs::write(
+        &webmcp_ep_path,
+        serde_json::to_vec(&BridgeEndpoint {
+            kind: "webmcp".into(),
+            url: format!("http://{webmcp_addr}"),
+            target: webmcp_target.describe(),
+            pid: std::process::id(),
+            idle_timeout_ms: Some(60_000),
+            token: Some("webmcp-token".into()),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&webmcp_ep_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Marked `{}` -> rejected, falls back cleanly to `/mcp` introspection.
+    webmcp_mode.store(0, Ordering::SeqCst);
+    assert!(
+        pool.block_on(fetch_usage_kdl(
+            &format!("http://{webmcp_addr}"),
+            Some("webmcp-token")
+        ))
+        .is_err(),
+        "marked `{{}}` webmcp /usage.kdl must be rejected"
+    );
+    let web_kdl_json = pool
+        .block_on(pool.mcp_usage_kdl(&webmcp_target, renderer.clone()))
+        .unwrap();
+    assert!(
+        web_kdl_json.contains("cmd \"webmcp_fallback_tool\""),
+        "supervised webmcp must fall back on marked `{{}}`: {web_kdl_json}"
+    );
+
+    // Marked empty body `""` -> rejected, falls back cleanly to `/mcp` introspection.
+    webmcp_mode.store(1, Ordering::SeqCst);
+    assert!(
+        pool.block_on(fetch_usage_kdl(
+            &format!("http://{webmcp_addr}"),
+            Some("webmcp-token")
+        ))
+        .is_err(),
+        "marked empty webmcp /usage.kdl must be rejected"
+    );
+    let web_kdl_empty = pool
+        .block_on(pool.mcp_usage_kdl(&webmcp_target, renderer.clone()))
+        .unwrap();
+    assert!(
+        web_kdl_empty.contains("cmd \"webmcp_fallback_tool\""),
+        "supervised webmcp must fall back on marked empty body: {web_kdl_empty}"
+    );
+
+    // Marked valid Usage KDL -> accepted on the fast path.
+    webmcp_mode.store(2, Ordering::SeqCst);
+    let web_kdl_fast = pool
+        .block_on(pool.mcp_usage_kdl(&webmcp_target, renderer))
+        .unwrap();
+    assert!(
+        web_kdl_fast.contains("cmd \"cached_fast_path\""),
+        "valid marked webmcp /usage.kdl should use fast path: {web_kdl_fast}"
+    );
+
+    let _ = pool.block_on(pool.mcp.close(None));
+    let _ = std::fs::remove_dir_all(&base);
 }
