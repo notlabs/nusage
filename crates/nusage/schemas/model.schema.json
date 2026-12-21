@@ -128,10 +128,11 @@
           "additionalProperties": false,
           "properties": {
             "kind": { "const": "mcp" },
-            "transport": { "type": "string", "enum": ["stdio", "http"] },
+            "transport": { "type": "string", "enum": ["stdio", "http", "web_mcp"] },
             "endpoint": { "type": ["string", "null"] },
             "command": { "type": ["string", "null"] },
             "args": { "type": "array", "items": { "type": "string" } },
+            "session_id": { "type": ["string", "null"] },
             "auths": { "type": "array", "items": { "$ref": "#/$defs/auth" } }
           }
         },
@@ -355,6 +356,23 @@
         },
         {
           "type": "object",
+          "required": ["kind", "class"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "http_status_class" },
+            "class": { "type": "integer", "minimum": 1, "maximum": 5 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "http_default" }
+          }
+        },
+        {
+          "type": "object",
           "required": ["kind", "code"],
           "additionalProperties": false,
           "properties": {
@@ -369,6 +387,23 @@
           "properties": {
             "kind": { "const": "grpc_status" },
             "status": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "code"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "graphql_code" },
+            "code": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "mcp_tool_error" }
           }
         }
       ]
@@ -569,7 +604,8 @@
       "additionalProperties": false,
       "properties": {
         "wire": { "type": "string" },
-        "var": { "type": "string" }
+        "var": { "type": "string" },
+        "json": { "type": "boolean" }
       }
     },
     "resolved_body": {
@@ -579,7 +615,8 @@
       "properties": {
         "wire": { "type": ["string", "null"] },
         "ty": { "type": ["string", "null"] },
-        "required": { "type": "boolean" }
+        "required": { "type": "boolean" },
+        "index": { "type": ["integer", "null"], "minimum": 0 }
       }
     },
     "wire": {
@@ -674,6 +711,7 @@
               "additionalProperties": false,
               "properties": {
                 "operation": { "type": "string" },
+                "operation_name": { "type": ["string", "null"] },
                 "field": { "type": ["string", "null"] },
                 "document": { "type": ["string", "null"] },
                 "default_selection": { "type": ["string", "null"] },
@@ -707,6 +745,8 @@
                 "method": { "type": "string" },
                 "param_structure": { "type": "string", "enum": ["by-name", "by-position"] },
                 "notification": { "type": "boolean" },
+                "streaming": { "type": "boolean" },
+                "event": { "type": "boolean" },
                 "params": { "type": "array", "items": { "$ref": "#/$defs/resolved_param" } },
                 "body": {
                   "oneOf": [
@@ -730,7 +770,14 @@
               "properties": {
                 "kind": {
                   "type": "string",
-                  "enum": ["tool", "resources_list", "resource_read", "prompts_list", "prompt"]
+                  "enum": [
+                    "tool",
+                    "resources_list",
+                    "resource_templates_list",
+                    "resource_read",
+                    "prompts_list",
+                    "prompt"
+                  ]
                 },
                 "target": { "type": ["string", "null"] },
                 "uri_var": { "type": ["string", "null"] },
