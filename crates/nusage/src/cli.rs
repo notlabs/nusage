@@ -752,38 +752,30 @@ impl Observe {
                     options.stdin_null,
                 );
             }
-            // Re-evaluate binary wrapper selector injection, live mounts, declaration-aware
-            // typed checks, and any pending strict dynamic choices (`valid: null`, e.g.
-            // `choices run=...`) against Usage's live parser without draft-only `usage_env`
-            // or `mount_outputs` before launching the binary.
-            let live_report = if validation_facts.usage_env.is_some()
-                || !validation_facts.mount_outputs.is_empty()
-                || report["valid"] != true
+            // Always re-evaluate binary wrapper selector injection, live mounts,
+            // declaration-aware typed checks, and strict `choices run=` providers
+            // against Usage's live parser without draft-only `usage_env` or
+            // `mount_outputs` before launching the binary.
+            let mut live_facts = validation_facts;
+            live_facts.usage_env = None;
+            live_facts.mount_outputs.clear();
+            let live_report = crate::explain::wrapper::wrapper_live(
+                &target,
+                &self.overlay,
+                None,
+                explicit_args,
+                &live_facts,
+            )
+            .map_err(|e| e.to_string())?;
+            if live_report["valid"] != true
+                || live_report["fallbacks_applied"] != true
+                || !live_report["builtin"].is_null()
             {
-                let mut live_facts = validation_facts;
-                live_facts.usage_env = None;
-                live_facts.mount_outputs.clear();
-                let live = crate::explain::wrapper::wrapper_live(
-                    &target,
-                    &self.overlay,
-                    None,
-                    explicit_args,
-                    &live_facts,
-                )
-                .map_err(|e| e.to_string())?;
-                if live["valid"] != true
-                    || live["fallbacks_applied"] != true
-                    || !live["builtin"].is_null()
-                {
-                    return Err(format!(
-                        "invalid wrapper arguments in live environment: {}",
-                        live["diagnostics"]
-                    ));
-                }
-                live
-            } else {
-                report
-            };
+                return Err(format!(
+                    "invalid wrapper arguments in live environment: {}",
+                    live_report["diagnostics"]
+                ));
+            }
             let argv: Vec<String> = serde_json::from_value(live_report["argv"].clone())
                 .map_err(|why| format!("missing wrapper argv: {why}"))?;
             let Some((bin, args)) = argv.split_first() else {

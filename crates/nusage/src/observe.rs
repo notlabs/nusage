@@ -382,7 +382,9 @@ impl StderrTail {
         if !utf8_tail.as_bytes().contains(&b'}') {
             return false;
         }
-        let Some((start, end)) = trailing_record_span(utf8_tail) else {
+        let prefix_len = trimmed.len() - utf8_tail.len();
+        let starts_at_line_start = prefix_len == 0 || trimmed[prefix_len - 1] == b'\n';
+        let Some((start, end)) = trailing_record_span(utf8_tail, starts_at_line_start) else {
             return false;
         };
         let candidate = &utf8_tail[start..end];
@@ -433,7 +435,7 @@ fn is_raw_string_opener_boundary(bytes: &[u8], start: usize, r_idx: usize) -> bo
         || matches!(bytes[r_idx - 1], b':' | b',' | b'[' | b'{' | b'(' | b';')
 }
 
-fn is_at_line_start(bytes: &[u8], start: usize, pos: usize) -> bool {
+fn is_at_line_start(bytes: &[u8], start: usize, pos: usize, start_is_line_start: bool) -> bool {
     let mut i = pos;
     while i > start {
         i -= 1;
@@ -443,11 +445,15 @@ fn is_at_line_start(bytes: &[u8], start: usize, pos: usize) -> bool {
             _ => return false,
         }
     }
-    true
+    start_is_line_start
 }
 
-fn is_at_column_zero(bytes: &[u8], start: usize, pos: usize) -> bool {
-    pos == start || bytes[pos - 1] == b'\n'
+fn is_at_column_zero(bytes: &[u8], start: usize, pos: usize, start_is_line_start: bool) -> bool {
+    if pos == start {
+        start_is_line_start
+    } else {
+        bytes[pos - 1] == b'\n'
+    }
 }
 
 fn is_nuon_continuation_delimiter(byte: u8) -> bool {
@@ -466,7 +472,7 @@ fn next_line_start(bytes: &[u8], after: usize) -> Option<usize> {
 }
 
 /// Suffix frontier of raw-string closing runs (`'` followed by consecutive `#`s), strictly increasing in byte offset and strictly decreasing in hash count.
-/// Built lazily at most once per buffer in O(N) so arbitrarily many unclosed `r#*'...` openers across arbitrary hash counts skip in O(log(sqrt(N))).
+/// Built lazily at most once per buffer in O(N) so arbitrarily many unclosed `r#*'...` openers across arbitrary hash counts skip in amortized O(1) via a monotonic per-pass cursor (strict O(N) total).
 fn build_raw_close_frontier(bytes: &[u8]) -> Vec<(usize, usize)> {
     let mut frontier = Vec::new();
     let mut best = 0usize;
@@ -508,12 +514,15 @@ impl Default for UnclosedBounds {
 }
 
 impl UnclosedBounds {
-    fn is_raw_unclosed(&self, body_start: usize, hashes: usize) -> bool {
+    /// Check whether a raw string with `hashes` `#`s starting at `body_start` cannot close before EOF, advancing the monotonic per-pass `cursor` left-to-right in amortized O(1).
+    fn is_raw_unclosed(&self, cursor: &mut usize, body_start: usize, hashes: usize) -> bool {
         let Some(frontier) = self.raw_frontier.as_deref() else {
             return false;
         };
-        let idx = frontier.partition_point(|&(pos, _)| pos < body_start);
-        let max_hashes = frontier.get(idx).map_or(0, |&(_, count)| count);
+        while *cursor < frontier.len() && frontier[*cursor].0 < body_start {
+            *cursor += 1;
+        }
+        let max_hashes = frontier.get(*cursor).map_or(0, |&(_, count)| count);
         hashes > max_hashes
     }
 
@@ -522,6 +531,13 @@ impl UnclosedBounds {
             self.raw_frontier = Some(build_raw_close_frontier(bytes));
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum Delim {
+    Brace { open: usize, can_promote: bool },
+    Bracket,
+    Paren,
 }
 
 #[derive(Clone, Copy)]
@@ -552,24 +568,31 @@ enum ForwardScan {
 
 /// Forward stack-based NUON/JSON lexer over `bytes[start..]` in one strict O(N) pass.
 ///
-/// Tracks `{`/`}` nesting, skips Nu `# ...` line comments (start-of-input or preceded by ASCII whitespace, terminating strictly on `\n` per Nu 0.117's lexer) everywhere outside strings, ignores bare prose quotes while `open_stack` is empty, and lexes `"..."`, `'...'`, `` `...` ``, and `r#*'...'#*` raw strings strictly left-to-right inside `{...}` with memoized EOF-unclosed skipping so arbitrarily many broken diagnostic lines remain strict O(N).
+/// Tracks `{`/`}`, `[`/`]`, and `(`/`)` collection nesting, skips Nu `# ...` line comments (start-of-input or preceded by ASCII whitespace, terminating strictly on `\n` per Nu 0.117's lexer) everywhere outside strings, ignores bare prose quotes while `open_stack` is empty, refuses to promote records nested inside any unclosed `[` list or `(` group, and lexes `"..."`, `'...'`, `` `...` ``, and `r#*'...'#*` raw strings strictly left-to-right inside collections with memoized EOF-unclosed skipping and a monotonic frontier cursor so arbitrarily many broken diagnostic lines remain strict O(N).
 fn scan_trailing_record_from(
     bytes: &[u8],
     start: usize,
+    start_is_line_start: bool,
     unclosed: &mut UnclosedBounds,
 ) -> ForwardScan {
-    let mut open_stack: Vec<(usize, bool)> = Vec::new();
+    let mut open_stack: Vec<Delim> = Vec::new();
+    let mut list_depth: usize = 0;
+    let mut paren_depth: usize = 0;
     let mut last_closed: Option<(usize, usize, bool)> = None;
     let mut trailing_non_ws = false;
     let mut last_sig_byte: Option<u8> = None;
     let mut current_group_multiline_string: Option<MultilineGroup> = None;
+    let mut raw_frontier_cursor: usize = 0;
 
     let mut i = start;
     while i < bytes.len() {
         let b = bytes[i];
         // Nu/NUON line comment: `#` at start of scan or preceded by ASCII whitespace,
         // terminating only on `\n` (never bare `\r`; CRLF `\r\n` terminates at `\n`).
-        if b == b'#' && (i == start || bytes[i - 1].is_ascii_whitespace()) {
+        if b == b'#'
+            && ((i == start && start_is_line_start)
+                || (i > start && bytes[i - 1].is_ascii_whitespace()))
+        {
             i += 1;
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
@@ -582,17 +605,26 @@ fn scan_trailing_record_from(
         }
         if b == b'{' {
             if open_stack.is_empty() {
-                if is_at_line_start(bytes, start, i) {
+                if is_at_line_start(bytes, start, i, start_is_line_start) {
                     current_group_multiline_string = None;
-                    open_stack.push((i, true));
+                    open_stack.push(Delim::Brace {
+                        open: i,
+                        can_promote: true,
+                    });
                 }
             } else {
                 // Only promote a `{` nested inside an unclosed outer `{` as an independent
-                // top-level envelope when it begins at column 0 (no indentation) AND the last
-                // non-whitespace, non-comment byte before it is not a NUON continuation delimiter.
-                let can_promote = is_at_column_zero(bytes, start, i)
+                // top-level envelope when not inside any unclosed `[` list or `(` group,
+                // it begins at column 0 (no indentation), AND the last non-whitespace,
+                // non-comment byte before it is not a NUON continuation delimiter.
+                let can_promote = list_depth == 0
+                    && paren_depth == 0
+                    && is_at_column_zero(bytes, start, i, start_is_line_start)
                     && !last_sig_byte.is_some_and(is_nuon_continuation_delimiter);
-                open_stack.push((i, can_promote));
+                open_stack.push(Delim::Brace {
+                    open: i,
+                    can_promote,
+                });
             }
             trailing_non_ws = true;
             last_sig_byte = Some(b'{');
@@ -600,7 +632,8 @@ fn scan_trailing_record_from(
             continue;
         }
         if b == b'}' {
-            if let Some((open, can_promote)) = open_stack.pop() {
+            if let Some(Delim::Brace { open, can_promote }) = open_stack.last().copied() {
+                open_stack.pop();
                 last_closed = Some((open, i + 1, can_promote));
                 trailing_non_ws = false;
             } else {
@@ -610,16 +643,68 @@ fn scan_trailing_record_from(
             i += 1;
             continue;
         }
+        if b == b'[' {
+            if open_stack.is_empty() {
+                if is_at_line_start(bytes, start, i, start_is_line_start) {
+                    current_group_multiline_string = None;
+                    open_stack.push(Delim::Bracket);
+                    list_depth += 1;
+                }
+            } else {
+                open_stack.push(Delim::Bracket);
+                list_depth += 1;
+            }
+            trailing_non_ws = true;
+            last_sig_byte = Some(b'[');
+            i += 1;
+            continue;
+        }
+        if b == b']' {
+            if matches!(open_stack.last(), Some(Delim::Bracket)) {
+                open_stack.pop();
+                list_depth -= 1;
+            }
+            trailing_non_ws = true;
+            last_sig_byte = Some(b']');
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            if open_stack.is_empty() {
+                if is_at_line_start(bytes, start, i, start_is_line_start) {
+                    current_group_multiline_string = None;
+                    open_stack.push(Delim::Paren);
+                    paren_depth += 1;
+                }
+            } else {
+                open_stack.push(Delim::Paren);
+                paren_depth += 1;
+            }
+            trailing_non_ws = true;
+            last_sig_byte = Some(b'(');
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            if matches!(open_stack.last(), Some(Delim::Paren)) {
+                open_stack.pop();
+                paren_depth -= 1;
+            }
+            trailing_non_ws = true;
+            last_sig_byte = Some(b')');
+            i += 1;
+            continue;
+        }
         // Any non-whitespace, non-comment token after a closed record invalidates it as trailing.
         trailing_non_ws = true;
         if open_stack.is_empty() {
-            // Outside `{...}`: ignore bare prose quotes such as `warning: can't read`.
+            // Outside NUON collections: ignore bare prose quotes such as `warning: can't read`.
             last_sig_byte = Some(b);
             i += 1;
             continue;
         }
 
-        // Inside `{...}` (`!open_stack.is_empty()`): lex NUON/JSON string literals left-to-right.
+        // Inside a NUON collection (`!open_stack.is_empty()`): lex NUON/JSON string literals left-to-right.
         match b {
             b'"' => {
                 let open_pos = i;
@@ -727,7 +812,7 @@ fn scan_trailing_record_from(
                 }
                 if k > 0 && i + 1 + k < bytes.len() && bytes[i + 1 + k] == b'\'' {
                     let body_start = i + 1 + k + 1;
-                    if unclosed.is_raw_unclosed(body_start, k) {
+                    if unclosed.is_raw_unclosed(&mut raw_frontier_cursor, body_start, k) {
                         if let Some(group) = current_group_multiline_string {
                             return ForwardScan::RestartAfter(group);
                         }
@@ -806,7 +891,7 @@ fn scan_trailing_record_from(
 }
 
 /// Locate the trailing balanced JSON/NUON record in `text` (allowing trailing whitespace and Nu `#` line comments) in strict O(N) time with memoized EOF-unclosed string skipping and bounded restarts.
-fn trailing_record_span(text: &str) -> Option<(usize, usize)> {
+fn trailing_record_span(text: &str, text_starts_at_line_start: bool) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut unclosed = UnclosedBounds::default();
     let mut pending_starts = VecDeque::from([0usize]);
@@ -818,7 +903,8 @@ fn trailing_record_span(text: &str) -> Option<(usize, usize)> {
             continue;
         }
         tried.push(start);
-        match scan_trailing_record_from(bytes, start, &mut unclosed) {
+        let start_is_line_start = start > 0 || text_starts_at_line_start;
+        match scan_trailing_record_from(bytes, start, start_is_line_start, &mut unclosed) {
             ForwardScan::Candidate { start: s, end: e } => return Some((s, e)),
             ForwardScan::RestartAfter(group) => {
                 for anchor in [group.last, group.first] {
@@ -2417,6 +2503,22 @@ mod tests {
                 "twelve-broken-raw-string-lines-before-envelope",
                 "{ r#'broken\n{ r#'broken\n{ r#'broken\n{ r#'broken\n{ r#'broken\n{ r#'broken\n{ r#'broken\n{ r#'broken\n{ r#'broken\n{ r#'broken\n{ r#'broken\n{ r#'broken\n{_tag: Err, error: {_tag: Fail, data: \"ok\"}}\n",
             ),
+            (
+                "six-fake-open-brace-lines-before-col0-envelope",
+                "{_tag: Err, error: fake\n{_tag: Err, error: fake\n{_tag: Err, error: fake\n{_tag: Err, error: fake\n{_tag: Err, error: fake\n{_tag: Err, error: fake\n{_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
+            (
+                "closed-list-tag-prefix-before-envelope",
+                "[INFO] starting job\n{_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
+            (
+                "closed-paren-prefix-before-envelope",
+                "(notice) starting job\n{_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
+            (
+                "real-envelope-containing-list-and-nested-record",
+                "{_tag: Err, error: {_tag: Fail, data: [1, {a: 2}]}}",
+            ),
         ] {
             let mut tail = StderrTail::new();
             tail.push(raw.as_bytes());
@@ -2512,6 +2614,34 @@ mod tests {
                 "complete-garbage-record-with-envelope-in-multiline-string",
                 "{_tag: Err, garbage: \"foo\n{_tag: Err, error: {_tag: Fail, data: 'ok'}}\"}",
             ),
+            (
+                "unclosed-list-inside-record-after-item-col0-envelope",
+                "{x: [1\n{_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
+            (
+                "unclosed-top-level-list-indented-envelope",
+                "[\n  {_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
+            (
+                "unclosed-top-level-list-col0-envelope",
+                "[\n{_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
+            (
+                "unclosed-top-level-list-after-record-col0-envelope",
+                "[\n  {a: 1}\n{_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
+            (
+                "closed-top-level-list-containing-envelope",
+                "[\n  {_tag: Err, error: {_tag: Fail, data: ok}}\n]",
+            ),
+            (
+                "unclosed-top-level-paren-col0-envelope",
+                "(\n{_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
+            (
+                "unclosed-paren-inside-record-after-item-col0-envelope",
+                "{x: (1\n{_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
         ] {
             let mut tail = StderrTail::new();
             tail.push(raw.as_bytes());
@@ -2579,6 +2709,29 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_millis(150),
             "unclosed-quote flood took {:?}",
+            started.elapsed()
+        );
+
+        // Adversarial large-frontier monotonic cursor check: descending closing hash runs
+        // create a multi-hundred-entry frontier while thousands of unclosed raw openers advance
+        // left-to-right across it in strict O(N) total time.
+        let mut frontier_flood = StderrTail::new();
+        let mut frontier_buf = Vec::new();
+        for hashes in (1..=300).rev() {
+            frontier_buf.extend_from_slice(b"{ r");
+            frontier_buf.resize(frontier_buf.len() + hashes + 1, b'#');
+            frontier_buf.extend_from_slice(b"'u\n");
+            frontier_buf.push(b'\'');
+            frontier_buf.resize(frontier_buf.len() + hashes, b'#');
+            frontier_buf.push(b'\n');
+        }
+        frontier_buf.extend_from_slice(b"{_tag: Err, error: {_tag: Fail, data: \"ok\"}}\n");
+        frontier_flood.push(&frontier_buf);
+        let started = std::time::Instant::now();
+        assert!(frontier_flood.is_typed_error_envelope());
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "monotonic raw frontier scan took {:?}",
             started.elapsed()
         );
     }

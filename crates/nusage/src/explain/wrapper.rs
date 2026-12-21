@@ -84,57 +84,312 @@ pub(crate) fn wrapper_live(
     wrapper_with_mode(source, overlays, mapping, args, &live_facts, true)
 }
 
-fn injected_strict_choice_flags(
-    out: &ParseOutput,
-    range: &std::ops::Range<usize>,
-) -> std::collections::BTreeSet<String> {
-    let mut names = std::collections::BTreeSet::new();
-    for token in out.tokens.iter().filter(|t| range.contains(&t.index)) {
-        for role in &token.roles {
-            if let TokenRole::Value { flag, values, .. } = role
-                && let Some(choices) = flag
-                    .arg
-                    .as_ref()
-                    .and_then(|a| a.choices.as_ref())
-                    .filter(|c| c.strict && c.run().is_some())
-                && values.iter().any(|v| !choices.matches(v))
+type ChoiceCache = std::collections::HashMap<String, Result<Vec<String>, String>>;
+
+struct ChoiceCheck {
+    choices: usage::SpecChoices,
+    values: Vec<String>,
+}
+
+/// Snapshot of root command declarations before Pass 1 so we can tell whether a lazy root-level `mount` expanded during Pass 1 without re-running it.
+struct RootMountSnapshot {
+    had_mounts: bool,
+    subcommands: usize,
+    flags: usize,
+    args: usize,
+    has_clause: bool,
+    outputs: usize,
+}
+
+impl RootMountSnapshot {
+    fn capture(root: &usage::SpecCommand) -> Self {
+        Self {
+            had_mounts: !root.mounts.is_empty(),
+            subcommands: root.subcommands.len(),
+            flags: root.flags.len(),
+            args: root.args.len(),
+            has_clause: root.clause.is_some(),
+            outputs: root.outputs.len(),
+        }
+    }
+
+    fn expanded(&self, out: &ParseOutput) -> bool {
+        if !self.had_mounts {
+            return false;
+        }
+        let Some(root) = out.cmds.first() else {
+            return false;
+        };
+        if root.flags_from_mount
+            || root.subcommands.values().any(|sub| sub.mounted)
+            || root.subcommands.len() != self.subcommands
+            || root.flags.len() != self.flags
+            || root.args.len() != self.args
+            || root.clause.is_some() != self.has_clause
+            || root.outputs.len() != self.outputs
+        {
+            return true;
+        }
+        // A root mount that returned an empty spec still ran if Usage encountered
+        // a non-flag command word while at the root before `--` or an unknown flag
+        // (either staying at root or falling through to an implicit default subcommand
+        // when a root mount declares `overrides_default`).
+        let implicit_default_after_override = out.cmds.len() >= 2
+            && root.mounts.iter().any(|m| m.overrides_default)
+            && !out.tokens.iter().any(|t| {
+                t.roles
+                    .iter()
+                    .any(|role| matches!(role, TokenRole::Command { .. }))
+            });
+        if out.cmds.len() != 1 && !implicit_default_after_override {
+            return false;
+        }
+        for token in out.tokens.iter().skip(1) {
+            if token.roles.iter().any(|role| {
+                matches!(
+                    role,
+                    TokenRole::Separator
+                        | TokenRole::UnknownFlag { .. }
+                        | TokenRole::Restart
+                        | TokenRole::ClauseSeparator { .. }
+                )
+            }) {
+                break;
+            }
+            if !token.word.starts_with('-')
+                && token
+                    .roles
+                    .iter()
+                    .any(|role| matches!(role, TokenRole::Arg { .. } | TokenRole::External))
             {
-                names.insert(flag.name.clone());
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Clone `spec` with already-expanded live `mount` nodes cleared along `out.cmds`.
+///
+/// Unexpanded mounts elsewhere in the tree remain intact so reparsing with an empty `mount_outputs` map still refuses any new mount without re-executing live mounts.
+fn freeze_expanded_mounts(
+    spec: &usage::Spec,
+    out: &ParseOutput,
+    root_snapshot: &RootMountSnapshot,
+) -> usage::Spec {
+    let mut frozen = spec.clone();
+    let mut current = &mut frozen.cmd;
+    for (index, cmd) in out.cmds.iter().enumerate() {
+        if index == 0 {
+            if root_snapshot.expanded(out) {
+                current.mounts.clear();
+            }
+            continue;
+        }
+        let Some(next) = current.subcommands.get_mut(&cmd.name) else {
+            break;
+        };
+        current = next;
+        // Usage unconditionally runs `subcommand.mount(...)` on every descended
+        // subcommand (`out.cmds[1..]`), so `apply_route` has already merged its output.
+        current.mounts.clear();
+    }
+    frozen
+}
+
+fn parse_value_strings(value: &usage::parse::ParseValue) -> &[String] {
+    match value {
+        usage::parse::ParseValue::String(s) => std::slice::from_ref(s),
+        usage::parse::ParseValue::MultiString(v) => v,
+        _ => &[],
+    }
+}
+
+/// Collect every bound value in `out` (flags, positionals, sigils, clauses, overridden occurrences, and fallbacks) whose strict `choices run=` provider has not yet been satisfied by static choices.
+fn collect_choice_checks(out: &ParseOutput) -> Vec<ChoiceCheck> {
+    let mut checks = Vec::new();
+    let mut record = |arg: Option<&usage::SpecArg>, values: &[String]| {
+        let Some(choices) = arg
+            .and_then(|a| a.choices.as_ref())
+            .filter(|c| c.strict && c.run().is_some())
+        else {
+            return;
+        };
+        let unchecked: Vec<String> = values
+            .iter()
+            .filter(|value| !choices.matches(value))
+            .cloned()
+            .collect();
+        if !unchecked.is_empty() {
+            checks.push(ChoiceCheck {
+                choices: choices.clone(),
+                values: unchecked,
+            });
+        }
+    };
+
+    for (idx, token) in out.tokens.iter().enumerate() {
+        for role in &token.roles {
+            match role {
+                TokenRole::Value { flag, values, .. } => {
+                    record(flag.arg.as_ref(), values);
+                }
+                TokenRole::Arg { arg, values } | TokenRole::Sigil { arg, values, .. } => {
+                    record(Some(arg), values);
+                }
+                TokenRole::Flag {
+                    flag,
+                    negated: false,
+                    ..
+                } if out.overridden_flags.contains_key(&flag.name) => {
+                    if let Some(default_missing) = flag.default_missing.as_deref() {
+                        let has_attached_value = token.roles.iter().any(|r| {
+                            matches!(r, TokenRole::Value { flag: vf, .. } if vf.name == flag.name)
+                        });
+                        let has_next_value = out.tokens.get(idx + 1).is_some_and(|next| {
+                            next.roles.iter().any(|r| {
+                                matches!(r, TokenRole::Value { flag: vf, .. } if vf.name == flag.name)
+                            })
+                        });
+                        if !has_attached_value && !has_next_value {
+                            record(flag.arg.as_ref(), &[default_missing.to_owned()]);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
-    names
+    for (arg, value) in &out.args {
+        record(Some(arg), parse_value_strings(value));
+    }
+    for (flag, value) in &out.flags {
+        record(flag.arg.as_ref(), parse_value_strings(value));
+    }
+    for instances in out.clauses.values() {
+        for instance in instances {
+            for (arg, value) in instance {
+                record(Some(arg), parse_value_strings(value));
+            }
+        }
+    }
+    for instances in out.clause_flags.values() {
+        for instance in instances {
+            for (flag, value) in instance {
+                record(flag.arg.as_ref(), parse_value_strings(value));
+            }
+        }
+    }
+    checks
 }
 
-fn strip_choices_except(
-    cmd: &mut usage::SpecCommand,
-    keep_flags: &std::collections::BTreeSet<String>,
-) {
+fn apply_cached_choices(cmd: &mut usage::SpecCommand, cache: &ChoiceCache) -> bool {
+    let mut changed = false;
+    let mut apply = |choices: &mut Option<usage::SpecChoices>| {
+        let Some(choices) = choices.as_mut() else {
+            return;
+        };
+        if !choices.strict {
+            return;
+        }
+        let Some(run) = choices.run() else {
+            return;
+        };
+        if let Some(Ok(values)) = cache.get(run) {
+            for value in values {
+                if !choices.choices.contains(value) {
+                    choices.choices.push(value.clone());
+                }
+            }
+            choices.run = None;
+            changed = true;
+        }
+    };
     for arg in cmd
         .args
         .iter_mut()
         .chain(cmd.clause.iter_mut().flat_map(|c| &mut c.args))
     {
-        if let Some(choices) = &mut arg.choices {
-            choices.run = None;
-            choices.strict = false;
-        }
+        apply(&mut arg.choices);
     }
     for flag in cmd
         .flags
         .iter_mut()
         .chain(cmd.clause.iter_mut().flat_map(|c| &mut c.flags))
     {
-        if !keep_flags.contains(&flag.name)
-            && let Some(arg) = &mut flag.arg
-            && let Some(choices) = &mut arg.choices
-        {
-            choices.run = None;
-            choices.strict = false;
+        if let Some(arg) = &mut flag.arg {
+            apply(&mut arg.choices);
         }
     }
     for sub in cmd.subcommands.values_mut() {
-        strip_choices_except(sub, keep_flags);
+        changed |= apply_cached_choices(sub, cache);
+    }
+    changed
+}
+
+/// Resolve strict `choices run=` providers needed by `trace` through `choice_cache` (executing each distinct provider command at most once across Pass 1 and Pass 2), materialize cached outputs onto `frozen_spec`, and re-parse `words` with mounts frozen.
+fn validate_live_choices(
+    source: &Path,
+    frozen_spec: &mut usage::Spec,
+    words: &[String],
+    trace: &mut Trace,
+    choice_cache: &mut ChoiceCache,
+) {
+    loop {
+        let Some(out) = trace.complete() else {
+            return;
+        };
+        let checks = collect_choice_checks(out);
+        if checks.is_empty() {
+            return;
+        }
+        for check in &checks {
+            let Some(run) = check.choices.run() else {
+                continue;
+            };
+            let outcome = choice_cache
+                .entry(run.to_owned())
+                .or_insert_with(|| {
+                    let mut probe = usage::SpecChoices::default();
+                    probe.run = Some(run.to_owned());
+                    probe.values_from_run(None).map_err(|err| err.to_string())
+                })
+                .clone();
+            match outcome {
+                Ok(values) => {
+                    let all_match = check.values.iter().all(|v| {
+                        values.iter().any(|cand| {
+                            if check.choices.ignore_case {
+                                cand.eq_ignore_ascii_case(v)
+                            } else {
+                                cand == v
+                            }
+                        })
+                    });
+                    if !all_match {
+                        // Fail fast in parse order before running unrelated later providers.
+                        break;
+                    }
+                }
+                Err(why) => {
+                    trace.refused = Some(format!("Could not check choices from `{run}`: {why}"));
+                    return;
+                }
+            }
+        }
+        if !apply_cached_choices(&mut frozen_spec.cmd, choice_cache) {
+            return;
+        }
+        *trace = Trace::read_with_mode(
+            words,
+            || {
+                usage::parse::Parser::new(frozen_spec)
+                    .without_running_commands()
+                    .with_mount_outputs(std::collections::HashMap::new())
+            },
+            |run| Diagnostic::new(source, format!("unresolved mount `{run}`")),
+            true,
+        );
     }
 }
 
@@ -153,23 +408,33 @@ fn wrapper_with_mode(
     let mut argv = vec![assembled.spec.bin.clone()];
     argv.extend_from_slice(args);
     let original = argv.clone();
-    let read = |spec: &usage::Spec, words: &[String]| {
+    let orig_root = RootMountSnapshot::capture(&assembled.spec.cmd);
+    let mut choice_cache = ChoiceCache::new();
+    let mut trace = if live {
+        // Pass 1 executes live mounts at most once while deferring strict `choices run=`
+        // providers so each distinct provider runs at most once through `choice_cache`.
         Trace::read_with_mode(
-            words,
-            || {
-                if live {
-                    usage::parse::Parser::new(spec)
-                } else {
-                    facts.offline_parser(spec)
-                }
-            },
+            &argv,
+            || usage::parse::Parser::new(&assembled.spec).without_running_commands(),
             |run| Diagnostic::new(source, format!("unresolved mount `{run}`")),
-            live,
+            true,
+        )
+    } else {
+        Trace::read_with_mode(
+            &argv,
+            || facts.offline_parser(&assembled.spec),
+            |run| Diagnostic::new(source, format!("unresolved mount `{run}`")),
+            false,
         )
     };
-    let mut trace = read(&assembled.spec, &argv);
-    if let Ok(out) = &trace.result {
+    let mut frozen_spec = if let Ok(out) = &trace.result {
         assembled.apply_route(&out.cmds)?;
+        live.then(|| freeze_expanded_mounts(&assembled.spec, out, &orig_root))
+    } else {
+        None
+    };
+    if live && let Some(frozen) = frozen_spec.as_mut() {
+        validate_live_choices(source, frozen, &argv, &mut trace, &mut choice_cache);
     }
     let tree = nusage_model::task_model(&assembled, facts)?;
     let mut injected = 0..0;
@@ -182,39 +447,38 @@ fn wrapper_with_mode(
         let range = at..at + words.len();
         proposed.splice(at..at, words);
         let candidate = if live {
-            // Pass 1 already resolved live mounts and validated caller-supplied strict
-            // `choices run=` providers. Re-parse without running commands so caller
-            // providers execute at most once, and only validate live if the injected
-            // selector flag itself carries an unchecked strict `choices run=` provider.
+            // Reparse against `frozen_spec` so already-expanded live mounts and
+            // already-resolved `choices run=` outputs are reused without re-running
+            // commands, while any newly bound flag/positional/sigil dynamic choice
+            // validates live through `choice_cache`.
+            let frozen = frozen_spec
+                .as_mut()
+                .expect("complete live trace froze expanded mounts");
             let mut candidate = Trace::read_with_mode(
                 &proposed,
                 || {
-                    usage::parse::Parser::new(&assembled.spec)
+                    usage::parse::Parser::new(frozen)
                         .without_running_commands()
                         .with_mount_outputs(std::collections::HashMap::new())
                 },
                 |run| Diagnostic::new(source, format!("unresolved mount `{run}`")),
                 true,
             );
-            if let Some(next) = candidate.complete() {
-                let injected_dynamic = injected_strict_choice_flags(next, &range);
-                if !injected_dynamic.is_empty() {
-                    let mut selector_spec = assembled.spec.clone();
-                    strip_choices_except(&mut selector_spec.cmd, &injected_dynamic);
-                    candidate = Trace::read_with_mode(
-                        &proposed,
-                        || {
-                            usage::parse::Parser::new(&selector_spec)
-                                .with_mount_outputs(std::collections::HashMap::new())
-                        },
-                        |run| Diagnostic::new(source, format!("unresolved mount `{run}`")),
-                        true,
-                    );
-                }
+            let structurally_acceptable = candidate.complete().is_some_and(|next| {
+                crate::route::command_path(next) == crate::route::command_path(out)
+                    && out.flags.keys().all(|flag| next.flags.contains_key(flag))
+            });
+            if structurally_acceptable {
+                validate_live_choices(source, frozen, &proposed, &mut candidate, &mut choice_cache);
             }
             candidate
         } else {
-            read(&assembled.spec, &proposed)
+            Trace::read_with_mode(
+                &proposed,
+                || facts.offline_parser(&assembled.spec),
+                |run| Diagnostic::new(source, format!("unresolved mount `{run}`")),
+                false,
+            )
         };
         if let Some(next) = candidate.complete()
             && crate::route::command_path(next) == crate::route::command_path(out)

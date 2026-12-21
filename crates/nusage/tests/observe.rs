@@ -1713,6 +1713,36 @@ exit 3"#,
             "typed_error",
             "typed_error",
         ),
+        (
+            "nuon-unclosed-record-list-after-item-col0",
+            "print -e -n \"{x: [1\n{_tag: Err, error: {_tag: Fail, data: ok}}\"\nexit 3",
+            "exited",
+            "exit",
+        ),
+        (
+            "nuon-unclosed-top-level-list-indented",
+            "print -e -n \"[\n  {_tag: Err, error: {_tag: Fail, data: ok}}\"\nexit 3",
+            "exited",
+            "exit",
+        ),
+        (
+            "nuon-unclosed-top-level-list-col0",
+            "print -e -n \"[\n{_tag: Err, error: {_tag: Fail, data: ok}}\"\nexit 3",
+            "exited",
+            "exit",
+        ),
+        (
+            "nuon-unclosed-top-level-paren-col0",
+            "print -e -n \"(\n{_tag: Err, error: {_tag: Fail, data: ok}}\"\nexit 3",
+            "exited",
+            "exit",
+        ),
+        (
+            "nuon-six-fake-open-brace-lines-before-col0-envelope",
+            "let fakes = (1..6 | each { \"{_tag: Err, error: fake\" } | str join (char nl))\nprint -e $fakes\nprint -e -n \"{_tag: Err, error: {_tag: Fail, data: ok}}\"\nexit 3",
+            "typed_error",
+            "typed_error",
+        ),
     ] {
         let Some((_dir_lit, mut cmd_lit)) = project(label, body) else {
             return;
@@ -3510,4 +3540,511 @@ cmd "render" {
         .map(str::to_owned)
         .collect();
     assert_eq!(selector_runs, vec!["selector"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn observe_binary_wrapper_validates_injected_positional_sigil_and_defaulted_selector_choices_once()
+{
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let bin_dir = dir.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let fake = bin_dir.join("echo");
+    fs::write(
+        &fake,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\"\nprintf 'ran' > invoked\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path = std::env::join_paths(
+        std::iter::once(bin_dir).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+
+    // 1. Injected positional argument with strict dynamic choices (`pos.kdl` reproducer):
+    //    `"forbidden"` must validate against live provider (declining `--json forbidden`),
+    //    NEVER spawn `echo run --json forbidden`, and execute the provider exactly once.
+    fs::write(
+        dir.join("pos.kdl"),
+        r#"name "echo"
+bin "echo"
+cmd "run" {
+    flag "--json"
+    arg "[item]" { choices run="echo positional >> pos.log; echo allowed" }
+    output "text" default=#true
+    output "json" framing="json" {
+        nusage-args "--json" "forbidden"
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let _ = fs::remove_file(dir.join("pos.log"));
+    let _ = fs::remove_file(dir.join("invoked"));
+    let pos_direct = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args(["observe", "pos.kdl", "--", "run"])
+        .output()
+        .unwrap();
+    assert!(pos_direct.status.success(), "{pos_direct:?}");
+    let evs = events(&pos_direct.stdout);
+    assert_eq!(stream(&evs, "stdout"), b"run\n");
+    let pos_runs: Vec<_> = fs::read_to_string(dir.join("pos.log"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(pos_runs, vec!["positional"]);
+
+    // Draft replay of `pos.kdl` also validates `"forbidden"` live, declines it, and runs provider once.
+    let _ = fs::remove_file(dir.join("pos.log"));
+    let pos_explain = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args(["explain", "pos.kdl", "--", "run"])
+        .output()
+        .unwrap();
+    assert!(pos_explain.status.success(), "{pos_explain:?}");
+    assert!(
+        !dir.join("pos.log").exists(),
+        "offline explain must not run positional choices provider"
+    );
+    let pos_report: Value = serde_json::from_slice(&pos_explain.stdout).unwrap();
+    let pos_replay = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args([
+            "observe",
+            "--draft-json",
+            &pos_report["draft"].to_string(),
+            "pos.kdl",
+        ])
+        .output()
+        .unwrap();
+    assert!(pos_replay.status.success(), "{pos_replay:?}");
+    let evs = events(&pos_replay.stdout);
+    assert_eq!(stream(&evs, "stdout"), b"run\n");
+    let pos_runs: Vec<_> = fs::read_to_string(dir.join("pos.log"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(pos_runs, vec!["positional"]);
+
+    // Positive control: injected positional `"allowed"` passes live validation and runs once.
+    fs::write(
+        dir.join("pos-ok.kdl"),
+        r#"name "echo"
+bin "echo"
+cmd "run" {
+    flag "--json"
+    arg "[item]" { choices run="echo positional >> pos-ok.log; echo allowed" }
+    output "text" default=#true
+    output "json" framing="json" {
+        nusage-args "--json" "allowed"
+    }
+}
+"#,
+    )
+    .unwrap();
+    let _ = fs::remove_file(dir.join("pos-ok.log"));
+    let pos_ok = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args(["observe", "pos-ok.kdl", "--", "run"])
+        .output()
+        .unwrap();
+    assert!(pos_ok.status.success(), "{pos_ok:?}");
+    let evs = events(&pos_ok.stdout);
+    assert_eq!(stream(&evs, "stdout"), b"run --json allowed\n");
+    let pos_ok_runs: Vec<_> = fs::read_to_string(dir.join("pos-ok.log"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(pos_ok_runs, vec!["positional"]);
+
+    // 2. Injected sigil argument with strict dynamic choices:
+    //    `"@forbidden"` is validated live and declined; `"@allowed"` passes; provider runs once.
+    fs::write(
+        dir.join("sigil.kdl"),
+        r#"name "echo"
+bin "echo"
+cmd "run" {
+    flag "--json"
+    arg "[@rev]" sigil="@" { choices run="echo sigil >> sigil.log; echo allowed" }
+    output "text" default=#true
+    output "json" framing="json" {
+        nusage-args "--json" "@forbidden"
+    }
+}
+cmd "run-ok" {
+    flag "--json"
+    arg "[@rev]" sigil="@" { choices run="echo sigil-ok >> sigil-ok.log; echo allowed" }
+    output "text" default=#true
+    output "json" framing="json" {
+        nusage-args "--json" "@allowed"
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let _ = fs::remove_file(dir.join("sigil.log"));
+    let sigil_direct = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args(["observe", "sigil.kdl", "--", "run"])
+        .output()
+        .unwrap();
+    assert!(sigil_direct.status.success(), "{sigil_direct:?}");
+    let evs = events(&sigil_direct.stdout);
+    assert_eq!(stream(&evs, "stdout"), b"run\n");
+    let sigil_runs: Vec<_> = fs::read_to_string(dir.join("sigil.log"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(sigil_runs, vec!["sigil"]);
+
+    let _ = fs::remove_file(dir.join("sigil.log"));
+    let sigil_explain = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args(["explain", "sigil.kdl", "--", "run"])
+        .output()
+        .unwrap();
+    assert!(sigil_explain.status.success(), "{sigil_explain:?}");
+    let sigil_report: Value = serde_json::from_slice(&sigil_explain.stdout).unwrap();
+    let sigil_replay = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args([
+            "observe",
+            "--draft-json",
+            &sigil_report["draft"].to_string(),
+            "sigil.kdl",
+        ])
+        .output()
+        .unwrap();
+    assert!(sigil_replay.status.success(), "{sigil_replay:?}");
+    let evs = events(&sigil_replay.stdout);
+    assert_eq!(stream(&evs, "stdout"), b"run\n");
+    let sigil_runs: Vec<_> = fs::read_to_string(dir.join("sigil.log"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(sigil_runs, vec!["sigil"]);
+
+    let _ = fs::remove_file(dir.join("sigil-ok.log"));
+    let sigil_ok = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args(["observe", "sigil.kdl", "--", "run-ok"])
+        .output()
+        .unwrap();
+    assert!(sigil_ok.status.success(), "{sigil_ok:?}");
+    let evs = events(&sigil_ok.stdout);
+    assert_eq!(stream(&evs, "stdout"), b"run-ok --json @allowed\n");
+    let sigil_ok_runs: Vec<_> = fs::read_to_string(dir.join("sigil-ok.log"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(sigil_ok_runs, vec!["sigil-ok"]);
+
+    // 3. Defaulted `--format` selector with `nusage-args "--format" "json"` runs provider
+    //    EXACTLY ONCE across Pass 1 (default `"text"`) and Pass 2 (injected `"json"`).
+    fs::write(
+        dir.join("fmt.kdl"),
+        r#"name "echo"
+bin "echo"
+cmd "run" {
+    flag "--format <fmt>" default="text" { choices run="echo fmt >> fmt.log; echo text; echo json" }
+    output "text" default=#true
+    output "json" framing="json" {
+        nusage-args "--format" "json"
+    }
+}
+cmd "bad-selector" {
+    flag "--format <fmt>" default="text" { choices run="echo badfmt >> badfmt.log; echo text" }
+    output "text" default=#true
+    output "json" framing="json" {
+        nusage-args "--format" "json"
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let _ = fs::remove_file(dir.join("fmt.log"));
+    let fmt_direct = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args(["observe", "fmt.kdl", "--", "run"])
+        .output()
+        .unwrap();
+    assert!(fmt_direct.status.success(), "{fmt_direct:?}");
+    let evs = events(&fmt_direct.stdout);
+    assert_eq!(stream(&evs, "stdout"), b"run --format json\n");
+    let fmt_runs: Vec<_> = fs::read_to_string(dir.join("fmt.log"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        fmt_runs,
+        vec!["fmt"],
+        "defaulted selector ran provider more than once"
+    );
+
+    let _ = fs::remove_file(dir.join("fmt.log"));
+    let fmt_explain = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args(["explain", "fmt.kdl", "--", "run"])
+        .output()
+        .unwrap();
+    assert!(fmt_explain.status.success(), "{fmt_explain:?}");
+    assert!(!dir.join("fmt.log").exists());
+    let fmt_report: Value = serde_json::from_slice(&fmt_explain.stdout).unwrap();
+    let fmt_replay = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args([
+            "observe",
+            "--draft-json",
+            &fmt_report["draft"].to_string(),
+            "fmt.kdl",
+        ])
+        .output()
+        .unwrap();
+    assert!(fmt_replay.status.success(), "{fmt_replay:?}");
+    let evs = events(&fmt_replay.stdout);
+    assert_eq!(stream(&evs, "stdout"), b"run --format json\n");
+    let fmt_runs: Vec<_> = fs::read_to_string(dir.join("fmt.log"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        fmt_runs,
+        vec!["fmt"],
+        "draft replay defaulted selector ran provider more than once"
+    );
+
+    // Rejected defaulted selector also runs its provider once and declines `--format json`.
+    let _ = fs::remove_file(dir.join("badfmt.log"));
+    let badfmt = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args(["observe", "fmt.kdl", "--", "bad-selector"])
+        .output()
+        .unwrap();
+    assert!(badfmt.status.success(), "{badfmt:?}");
+    let evs = events(&badfmt.stdout);
+    assert_eq!(stream(&evs, "stdout"), b"bad-selector\n");
+    let badfmt_runs: Vec<_> = fs::read_to_string(dir.join("badfmt.log"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(badfmt_runs, vec!["badfmt"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn observe_binary_wrapper_preserves_automatic_output_selectors_on_live_mounted_commands() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let bin_dir = dir.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let fake = bin_dir.join("echo");
+    fs::write(
+        &fake,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\"\nprintf 'ran' > invoked\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path = std::env::join_paths(
+        std::iter::once(bin_dir).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+
+    let mount_kdl = r#"cmd "leaf" { flag "--json"; output "text" default=#true; output "json" framing="json" select="--json" }"#;
+    let mount_cmd = format!("echo mount >> mount.log; printf '%s\\n' '{mount_kdl}'");
+    fs::write(
+        dir.join("msel.kdl"),
+        format!(
+            "name \"echo\"\nbin \"echo\"\ncmd \"dynamic\" {{\n    mount run={}\n}}\n",
+            serde_json::to_string(&mount_cmd).unwrap()
+        ),
+    )
+    .unwrap();
+
+    // 1. Direct `nus observe msel.kdl -- dynamic leaf` injects `--json` and runs mount ONCE.
+    let _ = fs::remove_file(dir.join("mount.log"));
+    let direct = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args(["observe", "msel.kdl", "--", "dynamic", "leaf"])
+        .output()
+        .unwrap();
+    assert!(direct.status.success(), "{direct:?}");
+    let evs = events(&direct.stdout);
+    assert_eq!(stream(&evs, "stdout"), b"dynamic leaf --json\n");
+    let mount_runs: Vec<_> = fs::read_to_string(dir.join("mount.log"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        mount_runs,
+        vec!["mount"],
+        "direct mounted selector ran mount more than once"
+    );
+
+    // 2. Draft replay of `dynamic leaf` injects `--json` and runs live mount ONCE.
+    let _ = fs::remove_file(dir.join("mount.log"));
+    let ctx = serde_json::json!({
+        "mount_outputs": { (&mount_cmd): mount_kdl }
+    })
+    .to_string();
+    let explained = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args([
+            "explain",
+            "--context-json",
+            &ctx,
+            "msel.kdl",
+            "--",
+            "dynamic",
+            "leaf",
+        ])
+        .output()
+        .unwrap();
+    assert!(explained.status.success(), "{explained:?}");
+    assert!(
+        !dir.join("mount.log").exists(),
+        "offline explain must not execute mount"
+    );
+    let report: Value = serde_json::from_slice(&explained.stdout).unwrap();
+    assert!(!report["draft"].is_null(), "{report}");
+
+    let replay = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args([
+            "observe",
+            "--context-json",
+            &ctx,
+            "--draft-json",
+            &report["draft"].to_string(),
+            "msel.kdl",
+        ])
+        .output()
+        .unwrap();
+    assert!(replay.status.success(), "{replay:?}");
+    let evs = events(&replay.stdout);
+    assert_eq!(stream(&evs, "stdout"), b"dynamic leaf --json\n");
+    let mount_runs: Vec<_> = fs::read_to_string(dir.join("mount.log"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        mount_runs,
+        vec!["mount"],
+        "draft replay mounted selector ran live mount more than once"
+    );
+
+    // 3. Root-level mount also preserves automatic output selectors and runs mount ONCE.
+    let root_mount_cmd = format!("echo root-mount >> root-mount.log; printf '%s\\n' '{mount_kdl}'");
+    fs::write(
+        dir.join("root-msel.kdl"),
+        format!(
+            "name \"echo\"\nbin \"echo\"\nmount run={}\n",
+            serde_json::to_string(&root_mount_cmd).unwrap()
+        ),
+    )
+    .unwrap();
+    let _ = fs::remove_file(dir.join("root-mount.log"));
+    let root_direct = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args(["observe", "root-msel.kdl", "--", "leaf"])
+        .output()
+        .unwrap();
+    assert!(root_direct.status.success(), "{root_direct:?}");
+    let evs = events(&root_direct.stdout);
+    assert_eq!(stream(&evs, "stdout"), b"leaf --json\n");
+    let root_runs: Vec<_> = fs::read_to_string(dir.join("root-mount.log"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(root_runs, vec!["root-mount"]);
+
+    // 4. Failing live mount with draft-only `mount_outputs` declaring a selector STILL fails
+    //    with zero provider or binary execution.
+    fs::write(
+        dir.join("fail-msel.kdl"),
+        "name \"echo\"\nbin \"echo\"\ncmd \"dynamic\" {\n    mount run=\"exit 1\"\n}\n",
+    )
+    .unwrap();
+    let fail_ctx = serde_json::json!({
+        "mount_outputs": { "exit 1": mount_kdl }
+    })
+    .to_string();
+    let fail_explain = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args([
+            "explain",
+            "--context-json",
+            &fail_ctx,
+            "fail-msel.kdl",
+            "--",
+            "dynamic",
+            "leaf",
+        ])
+        .output()
+        .unwrap();
+    assert!(fail_explain.status.success(), "{fail_explain:?}");
+    let fail_report: Value = serde_json::from_slice(&fail_explain.stdout).unwrap();
+    let _ = fs::remove_file(dir.join("invoked"));
+    let fail_replay = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args([
+            "observe",
+            "--context-json",
+            &fail_ctx,
+            "--draft-json",
+            &fail_report["draft"].to_string(),
+            "fail-msel.kdl",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(fail_replay.status.code(), Some(1), "{fail_replay:?}");
+    let lines: Vec<Value> = std::str::from_utf8(&fail_replay.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["reason"], "validation", "{lines:?}");
+    assert!(
+        !dir.join("invoked").exists(),
+        "failing live mount with draft-only mount_outputs must never spawn binary"
+    );
 }
