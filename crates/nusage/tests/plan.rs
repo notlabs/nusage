@@ -723,9 +723,10 @@ open "data.nuon" | helper materialize $"residuals/($usage.args.id).nu" {|x| $x }
             .args(["--", "arg1"])
             .output()
             .unwrap();
-        assert!(
-            !out.status.success(),
-            "expected --strict to fail on {}:\n{}",
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected --strict to exit 1 on {}:\n{}",
             s.display(),
             String::from_utf8_lossy(&out.stdout)
         );
@@ -1887,6 +1888,270 @@ cmd "one two three four query" raw=#true {
     assert_eq!(
         git_dyn_before_json["partial_eval"]["concrete_calls"][0]["authority"],
         json!("external-fs")
+    );
+
+    // 10. `for` loops with `break` / `continue` MUST be rejected by `nus plan --strict` (exit 1,
+    //     `unsupported`), while unrolled `for` loops MUST discard each iteration's return value.
+    for (file, body) in [
+        (
+            "for_break.nu",
+            "#!/usr/bin/env nus\nfor i in [1 2] { print $i; break }\n",
+        ),
+        (
+            "for_continue.nu",
+            "#!/usr/bin/env nus\nfor i in [1 2] { print $i; continue }\n",
+        ),
+    ] {
+        let p = dir.join(file);
+        std::fs::write(&p, body).unwrap();
+        let strict = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args(["plan", "--strict", p.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(
+            strict.status.code(),
+            Some(1),
+            "{file}: nus plan --strict must reject loop with break/continue: stdout={}",
+            String::from_utf8_lossy(&strict.stdout)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&strict.stdout).unwrap();
+        assert_eq!(parsed["analysis"]["kind"], json!("unsupported"), "{file}");
+        assert_eq!(
+            parsed["partial_eval"]["residual_parses"],
+            json!(true),
+            "{file}"
+        );
+    }
+
+    for (file, body, expected_stdout) in [
+        (
+            "for_discard_get.nu",
+            "#!/usr/bin/env nus\nfor i in [1 2] { print $i; {a: $i} | get a }\n",
+            "1\n2\n",
+        ),
+        (
+            "for_discard_whoami.nu",
+            "#!/usr/bin/env nus\nfor i in [1 2] { print $i; whoami }\n",
+            "1\n2\n",
+        ),
+    ] {
+        let p = dir.join(file);
+        std::fs::write(&p, body).unwrap();
+        let strict = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args(["plan", "--strict", p.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            strict.status.success(),
+            "{file}: nus plan --strict should succeed: stderr={}",
+            String::from_utf8_lossy(&strict.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&strict.stdout).unwrap();
+        assert_eq!(parsed["analysis"]["kind"], json!("closed"), "{file}");
+        let residual = parsed["partial_eval"]["residual_script"]
+            .as_str()
+            .expect("residual_script");
+        let run_res = Command::new("nu")
+            .args(["-n", "-c", residual])
+            .output()
+            .expect("run nu on residual");
+        assert!(
+            run_res.status.success(),
+            "{file}: residual failed in nu:\n  residual: {residual}\n  stderr: {}",
+            String::from_utf8_lossy(&run_res.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run_res.stdout),
+            expected_stdout,
+            "{file}: residual leaked final iteration value:\n  residual: {residual}"
+        );
+    }
+
+    // 11. Optional global flag values (`require_equals=#true` + `default_missing="auto"`, and
+    //     `default_missing="auto"` without `require_equals`) MUST preserve the raw GraphQL
+    //     `unknown`/`network` floor (strict exit 1) in BOTH spec load orders.
+    let gql_opt_req_eq = dir.join("gql-opt-req-eq.usage.kdl");
+    std::fs::write(
+        &gql_opt_req_eq,
+        r#"bin "gql"
+flag "--color <mode>" global=#true default_missing="auto" require_equals=#true
+cmd "admin" {
+    alias "a"
+    cmd "query" {
+        arg "<query>"
+    }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("gql-opt-req-eq.graphql.kdl"),
+        r#"endpoint "https://api.example.com/graphql"
+cmd "admin query" raw=#true {
+    query_arg "query"
+}
+"#,
+    )
+    .unwrap();
+    let gql_opt_detached = dir.join("gql-opt-detached.usage.kdl");
+    std::fs::write(
+        &gql_opt_detached,
+        r#"bin "gql"
+flag "--color <mode>" global=#true default_missing="auto"
+cmd "admin" {
+    alias "a"
+    cmd "query" {
+        arg "<query>"
+    }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("gql-opt-detached.graphql.kdl"),
+        r#"endpoint "https://api.example.com/graphql"
+cmd "admin query" raw=#true {
+    query_arg "query"
+}
+"#,
+    )
+    .unwrap();
+    let gql_color_script = dir.join("gql_color_mutate.nu");
+    std::fs::write(
+        &gql_color_script,
+        "#!/usr/bin/env nus\n^gql --color a query \"mutation { deleteAll }\"\n",
+    )
+    .unwrap();
+    for (spec_label, gql_spec) in [
+        ("require_equals", &gql_opt_req_eq),
+        ("default_missing_only", &gql_opt_detached),
+    ] {
+        for (order_label, spec_order) in [
+            ("gql_then_root", [gql_spec, &gql_root_weak]),
+            ("root_then_gql", [&gql_root_weak, gql_spec]),
+        ] {
+            let strict = Command::new(env!("CARGO_BIN_EXE_nus"))
+                .args([
+                    "plan",
+                    "--strict",
+                    "--tool",
+                    "gql",
+                    "--spec",
+                    spec_order[0].to_str().unwrap(),
+                    "--spec",
+                    spec_order[1].to_str().unwrap(),
+                    gql_color_script.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(
+                strict.status.code(),
+                Some(1),
+                "{spec_label}/{order_label}: nus plan --strict must reject optional-flag raw GraphQL mutation: stdout={}",
+                String::from_utf8_lossy(&strict.stdout)
+            );
+            let parsed: serde_json::Value = serde_json::from_slice(&strict.stdout).unwrap();
+            assert_eq!(
+                parsed["partial_eval"]["verdict"],
+                json!("unknown"),
+                "{spec_label}/{order_label}"
+            );
+            assert_eq!(
+                parsed["partial_eval"]["concrete_calls"][0]["authority"],
+                json!("network"),
+                "{spec_label}/{order_label}"
+            );
+        }
+    }
+
+    // 12. `git init` enforces workspace containment on `arg:0`, `--separate-git-dir`, and
+    //     `--template`, keeping `^git init local` as `workspace` while escalating external paths.
+    for (file, body, expected_verdict, expected_auth) in [
+        (
+            "git_init_ext_dir.nu",
+            "#!/usr/bin/env nus\n^git init /tmp/new-repo\n",
+            "mutate",
+            "external-fs",
+        ),
+        (
+            "git_init_ext_gitdir.nu",
+            "#!/usr/bin/env nus\n^git init --separate-git-dir=/tmp/gitdata local\n",
+            "mutate",
+            "external-fs",
+        ),
+        (
+            "git_init_ext_tpl.nu",
+            "#!/usr/bin/env nus\n^git init --template=/tmp/tpl local\n",
+            "mutate",
+            "external-fs",
+        ),
+        (
+            "git_init_local.nu",
+            "#!/usr/bin/env nus\n^git init local\n",
+            "workspace",
+            "workspace",
+        ),
+    ] {
+        let p = dir.join(file);
+        std::fs::write(&p, body).unwrap();
+        let strict = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args([
+                "plan",
+                "--strict",
+                "--tool",
+                "git",
+                "--workspace",
+                dir.to_str().unwrap(),
+                p.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            strict.status.success(),
+            "{file}: nus plan --strict should succeed for known git init effect: stderr={}",
+            String::from_utf8_lossy(&strict.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&strict.stdout).unwrap();
+        assert_eq!(
+            parsed["static_audit"]["verdict"],
+            json!(expected_verdict),
+            "{file}"
+        );
+        assert_eq!(
+            parsed["partial_eval"]["verdict"],
+            json!(expected_verdict),
+            "{file}"
+        );
+        assert_eq!(
+            parsed["partial_eval"]["concrete_calls"][0]["authority"],
+            json!(expected_auth),
+            "{file}"
+        );
+    }
+
+    let git_init_dyn = dir.join("git_init_dyn.nu");
+    std::fs::write(
+        &git_init_dyn,
+        "#!/usr/bin/env nus\n^git init ([\"/tmp/new-repo\"] | reverse | first)\n",
+    )
+    .unwrap();
+    let git_init_dyn_cli = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "plan",
+            "--strict",
+            "--tool",
+            "git",
+            "--workspace",
+            dir.to_str().unwrap(),
+            git_init_dyn.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        git_init_dyn_cli.status.code(),
+        Some(1),
+        "dynamic git init path before `--` must fail strict mode: stdout={}",
+        String::from_utf8_lossy(&git_init_dyn_cli.stdout)
     );
 
     let _ = std::fs::remove_dir_all(&dir);

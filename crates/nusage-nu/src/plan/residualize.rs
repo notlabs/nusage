@@ -1826,6 +1826,19 @@ fn eval_call(
             fn_scope.set(f.var_id, val);
         }
 
+        let helper_block = ctx.prog.working_set.get_block(bid).clone();
+        if block_contains_loop_control_flow(&ctx.prog.working_set, &helper_block, true)
+            == Some("return")
+        {
+            ctx.inlining.insert(call.decl_id);
+            let _ = eval_def_body(ctx, bid, &mut fn_scope, pipe_in, guard, state, false);
+            ctx.inlining.remove(&call.decl_id);
+            state.push_unsupported(format!(
+                "helper `{name}` containing `return` cannot be inlined into a self-contained residual"
+            ));
+            return AbsVal::Unknown(None);
+        }
+
         let is_pure = ctx.pure_decls.contains(&call.decl_id);
         let all_known = pos_vals.iter().all(|v| v.as_known().is_some())
             && named_vals
@@ -2646,38 +2659,52 @@ fn eval_for(
     };
     let (vid, vname) = var_decl_info(ctx, var_e);
     let iter_val = eval_expr(ctx, iter_e, None, scope, guard, state, false);
+    let mut loop_ctrl = None;
     if let Some(items) = iter_val.as_known().and_then(|v| v.as_list().ok())
         && items.len() <= 16
     {
-        let start = state.statements.len();
-        for item in items {
-            let mut iter_scope = scope.clone();
-            iter_scope.set(vid, AbsVal::Known(item.clone()));
-            let (val, last_emitted) = eval_for_body(ctx, body_e, &mut iter_scope, guard, state);
-            if !last_emitted {
-                match val {
-                    AbsVal::Unknown(Some(text))
-                    | AbsVal::Record {
-                        source: Some(text), ..
+        loop_ctrl = if items.is_empty() {
+            None
+        } else {
+            expr_contains_loop_control_flow(&ctx.prog.working_set, body_e, false)
+        };
+        if loop_ctrl.is_none() {
+            let start = state.statements.len();
+            for item in items {
+                let mut iter_scope = scope.clone();
+                iter_scope.set(vid, AbsVal::Known(item.clone()));
+                let (val, last_emitted) = eval_for_body(ctx, body_e, &mut iter_scope, guard, state);
+                if !last_emitted {
+                    match val {
+                        AbsVal::Unknown(Some(text))
+                        | AbsVal::Record {
+                            source: Some(text), ..
+                        }
+                        | AbsVal::List {
+                            source: Some(text), ..
+                        } if !text.is_empty() => state.statements.push(text),
+                        AbsVal::Unknown(None)
+                        | AbsVal::Record { source: None, .. }
+                        | AbsVal::List { source: None, .. } => state.push_unsupported(
+                            "an unrolled `for` loop body could not be preserved in the residual"
+                                .into(),
+                        ),
+                        _ => {}
                     }
-                    | AbsVal::List {
-                        source: Some(text), ..
-                    } if !text.is_empty() => state.statements.push(text),
-                    AbsVal::Unknown(None)
-                    | AbsVal::Record { source: None, .. }
-                    | AbsVal::List { source: None, .. } => state.push_unsupported(
-                        "an unrolled `for` loop body could not be preserved in the residual".into(),
-                    ),
-                    _ => {}
                 }
             }
+            if state.statements.len() > start {
+                if !emit_stmt {
+                    let mut stmts = state.statements.split_off(start);
+                    stmts.push("null".into());
+                    return AbsVal::Unknown(Some(format!("({})", stmts.join("; "))));
+                }
+                // Nushell `for` always evaluates to `nothing`, discarding the final iteration's
+                // return value while preserving side effects, external stdout, and errors.
+                state.statements.push("null".into());
+            }
+            return AbsVal::Known(Value::nothing(Span::unknown()));
         }
-        if !emit_stmt && state.statements.len() > start {
-            let mut stmts = state.statements.split_off(start);
-            stmts.push("null".into());
-            return AbsVal::Unknown(Some(format!("({})", stmts.join("; "))));
-        }
-        return AbsVal::Known(Value::nothing(Span::unknown()));
     }
 
     let loop_guard = join_guard(
@@ -2703,10 +2730,301 @@ fn eval_for(
         state,
         false,
     );
-    state.push_unsupported(
-        "unresolved `for` loop cannot be reduced into a self-contained residual".into(),
-    );
+    let reason = match loop_ctrl {
+        Some(ctrl) => format!(
+            "`for` loop containing `{ctrl}` cannot be reduced into a self-contained residual"
+        ),
+        None => "unresolved `for` loop cannot be reduced into a self-contained residual".into(),
+    };
+    state.push_unsupported(reason);
     AbsVal::Unknown(None)
+}
+
+fn block_contains_loop_control_flow(
+    working_set: &StateWorkingSet<'_>,
+    block: &Block,
+    inside_inner_loop: bool,
+) -> Option<&'static str> {
+    for pipeline in &block.pipelines {
+        for elem in &pipeline.elements {
+            if let Some(ctrl) =
+                expr_contains_loop_control_flow(working_set, &elem.expr, inside_inner_loop)
+            {
+                return Some(ctrl);
+            }
+            if let Some(redir) = &elem.redirection
+                && let Some(ctrl) =
+                    redirection_contains_loop_control_flow(working_set, redir, inside_inner_loop)
+            {
+                return Some(ctrl);
+            }
+        }
+    }
+    None
+}
+
+fn redirection_contains_loop_control_flow(
+    working_set: &StateWorkingSet<'_>,
+    redir: &PipelineRedirection,
+    inside_inner_loop: bool,
+) -> Option<&'static str> {
+    match redir {
+        PipelineRedirection::Single {
+            target: RedirectionTarget::File { expr, .. },
+            ..
+        } => expr_contains_loop_control_flow(working_set, expr, inside_inner_loop),
+        PipelineRedirection::Separate { out, err } => {
+            if let RedirectionTarget::File { expr, .. } = out
+                && let Some(ctrl) =
+                    expr_contains_loop_control_flow(working_set, expr, inside_inner_loop)
+            {
+                return Some(ctrl);
+            }
+            if let RedirectionTarget::File { expr, .. } = err {
+                return expr_contains_loop_control_flow(working_set, expr, inside_inner_loop);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn try_arg_contains_loop_control_flow(
+    working_set: &StateWorkingSet<'_>,
+    expr: &Expression,
+    inside_inner_loop: bool,
+) -> Option<&'static str> {
+    match &expr.expr {
+        Expr::Keyword(kw) => {
+            try_arg_contains_loop_control_flow(working_set, &kw.expr, inside_inner_loop)
+        }
+        Expr::AttributeBlock(ab) => {
+            try_arg_contains_loop_control_flow(working_set, &ab.item, inside_inner_loop)
+        }
+        Expr::Closure(bid) | Expr::Block(bid) => {
+            let block = working_set.get_block(*bid);
+            block_contains_loop_control_flow(working_set, block, inside_inner_loop)
+        }
+        _ => expr_contains_loop_control_flow(working_set, expr, inside_inner_loop),
+    }
+}
+
+/// Detect `break`/`continue` belonging to an enclosing `for` loop being unrolled (ignoring those owned by nested inner loops or nested definitions/closures) or `return` targeting the enclosing function/script.
+fn expr_contains_loop_control_flow(
+    working_set: &StateWorkingSet<'_>,
+    expr: &Expression,
+    inside_inner_loop: bool,
+) -> Option<&'static str> {
+    match &expr.expr {
+        Expr::AttributeBlock(ab) => {
+            for attr in &ab.attributes {
+                if let Some(ctrl) =
+                    expr_contains_loop_control_flow(working_set, &attr.expr, inside_inner_loop)
+                {
+                    return Some(ctrl);
+                }
+            }
+            expr_contains_loop_control_flow(working_set, &ab.item, inside_inner_loop)
+        }
+        Expr::Keyword(kw) => {
+            expr_contains_loop_control_flow(working_set, &kw.expr, inside_inner_loop)
+        }
+        Expr::Collect(_, inner) | Expr::UnaryNot(inner) | Expr::UnaryMinus(inner) => {
+            expr_contains_loop_control_flow(working_set, inner, inside_inner_loop)
+        }
+        Expr::ValueWithUnit(vu) => {
+            expr_contains_loop_control_flow(working_set, &vu.expr, inside_inner_loop)
+        }
+        Expr::FullCellPath(fcp) => {
+            expr_contains_loop_control_flow(working_set, &fcp.head, inside_inner_loop)
+        }
+        Expr::BinaryOp(lhs, _, rhs) => {
+            expr_contains_loop_control_flow(working_set, lhs, inside_inner_loop)
+                .or_else(|| expr_contains_loop_control_flow(working_set, rhs, inside_inner_loop))
+        }
+        Expr::Range(r) => r
+            .from
+            .as_ref()
+            .and_then(|e| expr_contains_loop_control_flow(working_set, e, inside_inner_loop))
+            .or_else(|| {
+                r.next.as_ref().and_then(|e| {
+                    expr_contains_loop_control_flow(working_set, e, inside_inner_loop)
+                })
+            })
+            .or_else(|| {
+                r.to.as_ref().and_then(|e| {
+                    expr_contains_loop_control_flow(working_set, e, inside_inner_loop)
+                })
+            }),
+        Expr::Block(bid) | Expr::Subexpression(bid) => {
+            let block = working_set.get_block(*bid);
+            block_contains_loop_control_flow(working_set, block, inside_inner_loop)
+        }
+        // Closures and row conditions establish their own return boundary and cannot break or
+        // continue an enclosing `for` loop.
+        Expr::Closure(_) | Expr::RowCondition(_) => None,
+        Expr::MatchBlock(arms) => {
+            for (pat, body) in arms {
+                if let Some(guard) = &pat.guard
+                    && let Some(ctrl) =
+                        expr_contains_loop_control_flow(working_set, guard, inside_inner_loop)
+                {
+                    return Some(ctrl);
+                }
+                if let Some(ctrl) =
+                    expr_contains_loop_control_flow(working_set, body, inside_inner_loop)
+                {
+                    return Some(ctrl);
+                }
+            }
+            None
+        }
+        Expr::List(items) => items.iter().find_map(|item| {
+            expr_contains_loop_control_flow(working_set, item.expr(), inside_inner_loop)
+        }),
+        Expr::Table(tbl) => tbl
+            .columns
+            .iter()
+            .find_map(|col| expr_contains_loop_control_flow(working_set, col, inside_inner_loop))
+            .or_else(|| {
+                tbl.rows.iter().find_map(|row| {
+                    row.iter().find_map(|cell| {
+                        expr_contains_loop_control_flow(working_set, cell, inside_inner_loop)
+                    })
+                })
+            }),
+        Expr::Record(items) => items.iter().find_map(|item| match item {
+            RecordItem::Pair(k, v) => {
+                expr_contains_loop_control_flow(working_set, k, inside_inner_loop)
+                    .or_else(|| expr_contains_loop_control_flow(working_set, v, inside_inner_loop))
+            }
+            RecordItem::Spread(_, e) => {
+                expr_contains_loop_control_flow(working_set, e, inside_inner_loop)
+            }
+        }),
+        Expr::StringInterpolation(parts) | Expr::GlobInterpolation(parts, _) => parts
+            .iter()
+            .find_map(|p| expr_contains_loop_control_flow(working_set, p, inside_inner_loop)),
+        Expr::ExternalCall(head, args) => {
+            expr_contains_loop_control_flow(working_set, head, inside_inner_loop).or_else(|| {
+                args.iter().find_map(|arg| match arg {
+                    ExternalArgument::Regular(e) | ExternalArgument::Spread(e) => {
+                        expr_contains_loop_control_flow(working_set, e, inside_inner_loop)
+                    }
+                })
+            })
+        }
+        Expr::Call(call) => {
+            let name = working_set.get_decl(call.decl_id).name();
+            match name {
+                "return" => Some("return"),
+                "break" if !inside_inner_loop => Some("break"),
+                "continue" if !inside_inner_loop => Some("continue"),
+                "break" | "continue" => None,
+                "def" | "export def" | "module" | "export module" => None,
+                "for" => {
+                    let mut pos = 0usize;
+                    for arg in &call.arguments {
+                        match arg {
+                            Argument::Positional(e) | Argument::Unknown(e) => {
+                                let inner = pos == 2 || inside_inner_loop;
+                                pos += 1;
+                                if let Some(ctrl) =
+                                    expr_contains_loop_control_flow(working_set, e, inner)
+                                {
+                                    return Some(ctrl);
+                                }
+                            }
+                            Argument::Spread(e) | Argument::Named((_, _, Some(e))) => {
+                                if let Some(ctrl) = expr_contains_loop_control_flow(
+                                    working_set,
+                                    e,
+                                    inside_inner_loop,
+                                ) {
+                                    return Some(ctrl);
+                                }
+                            }
+                            Argument::Named((_, _, None)) => {}
+                        }
+                    }
+                    None
+                }
+                "while" => {
+                    let mut pos = 0usize;
+                    for arg in &call.arguments {
+                        match arg {
+                            Argument::Positional(e) | Argument::Unknown(e) => {
+                                let inner = pos == 1 || inside_inner_loop;
+                                pos += 1;
+                                if let Some(ctrl) =
+                                    expr_contains_loop_control_flow(working_set, e, inner)
+                                {
+                                    return Some(ctrl);
+                                }
+                            }
+                            Argument::Spread(e) | Argument::Named((_, _, Some(e))) => {
+                                if let Some(ctrl) = expr_contains_loop_control_flow(
+                                    working_set,
+                                    e,
+                                    inside_inner_loop,
+                                ) {
+                                    return Some(ctrl);
+                                }
+                            }
+                            Argument::Named((_, _, None)) => {}
+                        }
+                    }
+                    None
+                }
+                "loop" => {
+                    let mut pos = 0usize;
+                    for arg in &call.arguments {
+                        match arg {
+                            Argument::Positional(e) | Argument::Unknown(e) => {
+                                let inner = pos == 0 || inside_inner_loop;
+                                pos += 1;
+                                if let Some(ctrl) =
+                                    expr_contains_loop_control_flow(working_set, e, inner)
+                                {
+                                    return Some(ctrl);
+                                }
+                            }
+                            Argument::Spread(e) | Argument::Named((_, _, Some(e))) => {
+                                if let Some(ctrl) = expr_contains_loop_control_flow(
+                                    working_set,
+                                    e,
+                                    inside_inner_loop,
+                                ) {
+                                    return Some(ctrl);
+                                }
+                            }
+                            Argument::Named((_, _, None)) => {}
+                        }
+                    }
+                    None
+                }
+                "try" => call.arguments.iter().find_map(|arg| match arg {
+                    Argument::Positional(e)
+                    | Argument::Unknown(e)
+                    | Argument::Spread(e)
+                    | Argument::Named((_, _, Some(e))) => {
+                        try_arg_contains_loop_control_flow(working_set, e, inside_inner_loop)
+                    }
+                    Argument::Named((_, _, None)) => None,
+                }),
+                _ => call.arguments.iter().find_map(|arg| match arg {
+                    Argument::Positional(e)
+                    | Argument::Unknown(e)
+                    | Argument::Spread(e)
+                    | Argument::Named((_, _, Some(e))) => {
+                        expr_contains_loop_control_flow(working_set, e, inside_inner_loop)
+                    }
+                    Argument::Named((_, _, None)) => None,
+                }),
+            }
+        }
+        _ => None,
+    }
 }
 
 fn eval_for_body(
@@ -3293,7 +3611,7 @@ fn eval_run_child(
     }
 }
 
-/// Verify the emitted canonical residual script parses cleanly in `nu_parser`.
+/// Verify the emitted canonical residual script parses and compiles cleanly in `nu_parser`.
 fn verify_residual_parses(
     residual: &str,
     prog: &ParsedProgram<'_>,
@@ -3311,6 +3629,8 @@ fn verify_residual_parses(
     }
     nu_parser::parse(&mut working_set, None, residual.as_bytes(), false);
     if let Some(first) = working_set.parse_errors.first() {
+        Err(first.to_string())
+    } else if let Some(first) = working_set.compile_errors.first() {
         Err(first.to_string())
     } else {
         Ok(())
@@ -4948,7 +5268,65 @@ def main [] {
             print_plan.partial_eval.residual_script
         );
 
-        // 3. Expression-position unrolled `for` loop also preserves every iteration's final statement.
+        // 3. Final non-void expressions (`{a: $i} | get a`, `whoami`) MUST have their return
+        //    values discarded in BOTH statement and expression position, while external stdout
+        //    (`^echo $i`) is still preserved.
+        for (src, expected_stdout) in [
+            ("for i in [1 2] { print $i; {a: $i} | get a }", "1\n2\n"),
+            ("for i in [1 2] { print $i; whoami }", "1\n2\n"),
+            ("for i in [1 2] { print $i; ^echo $i }", "1\n1\n2\n2\n"),
+            (
+                "let x = (for i in [1 2] { print $i; {a: $i} | get a }); $x | describe",
+                "1\n2\nnothing\n",
+            ),
+            (
+                "let x = (for i in [1 2] { print $i; whoami }); $x | describe",
+                "1\n2\nnothing\n",
+            ),
+        ] {
+            let plan = plan_script(&PlanInput {
+                source: src.into(),
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert_eq!(
+                plan.analysis.kind,
+                AnalysisKind::Closed,
+                "`{src}` unsupported: {:?}",
+                plan.analysis.unsupported_reasons
+            );
+            assert!(
+                plan.partial_eval.residual_parses,
+                "`{src}` residual failed to parse: {}",
+                plan.partial_eval.residual_script
+            );
+            let orig = run_nu_raw(src);
+            let res = run_nu_raw(&plan.partial_eval.residual_script);
+            assert!(
+                orig.status.success(),
+                "`{src}` original failed: {}",
+                String::from_utf8_lossy(&orig.stderr)
+            );
+            assert!(
+                res.status.success(),
+                "`{src}` residual failed:\n  residual: {}\n  stderr: {}",
+                plan.partial_eval.residual_script,
+                String::from_utf8_lossy(&res.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&orig.stdout),
+                expected_stdout,
+                "`{src}` original stdout"
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&res.stdout),
+                String::from_utf8_lossy(&orig.stdout),
+                "`{src}` residual leaked or altered stdout:\n  residual: {}",
+                plan.partial_eval.residual_script
+            );
+        }
+
+        // 4. Expression-position unrolled `for` loop also preserves every iteration's final statement.
         let expr_loop_src = "let x = (for i in [1 2] { print $i; print end }); $x";
         let expr_plan = plan_script(&PlanInput {
             source: expr_loop_src.into(),
@@ -4965,6 +5343,141 @@ def main [] {
             String::from_utf8_lossy(&orig_expr.stdout),
             "residual: {}",
             expr_plan.partial_eval.residual_script
+        );
+    }
+
+    #[test]
+    fn for_loops_with_break_continue_or_return_are_unsupported_without_emitting_illegal_ir() {
+        let run_nu_raw = |src: &str| {
+            std::process::Command::new("nu")
+                .args(["-n", "-c", src])
+                .output()
+                .expect("failed to execute `nu`")
+        };
+
+        // 1. `break`, `continue`, and `return` inside a `for` loop must mark the plan
+        //    `Unsupported` rather than emitting illegal loop-control statements outside a loop.
+        for (src, kw, expected_orig_stdout) in [
+            ("for i in [1 2] { print $i; break }", "break", "1\n"),
+            (
+                "for i in [1 2] { print $i; continue }",
+                "continue",
+                "1\n2\n",
+            ),
+            (
+                "def f [] { for i in [1 2] { print $i; return 1 } }; f",
+                "return",
+                "1\n1\n",
+            ),
+            (
+                "for i in [1 2] { print $i; for j in [10 20] { print $j; break } }",
+                "break",
+                "1\n10\n2\n10\n",
+            ),
+        ] {
+            let orig = run_nu_raw(src);
+            assert!(
+                orig.status.success(),
+                "`{src}` original failed: {}",
+                String::from_utf8_lossy(&orig.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&orig.stdout), expected_orig_stdout);
+
+            let plan = plan_script(&PlanInput {
+                source: src.into(),
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert_eq!(
+                plan.analysis.kind,
+                AnalysisKind::Unsupported,
+                "`{src}` should be Unsupported, got residual:\n{}",
+                plan.partial_eval.residual_script
+            );
+            assert!(
+                plan.analysis
+                    .unsupported_reasons
+                    .iter()
+                    .any(|r| r.contains(kw)),
+                "`{src}` missing `{kw}` in unsupported_reasons: {:?}",
+                plan.analysis.unsupported_reasons
+            );
+            assert!(
+                plan.partial_eval.residual_parses,
+                "`{src}` emitted uncompilable residual:\n{}",
+                plan.partial_eval.residual_script
+            );
+        }
+
+        // 2. Effects inside non-unrolled `for` loops with `break`/`continue` are still collected.
+        for src in [
+            "for i in [1 2] { touch marker; break }",
+            "for i in [1 2] { if $i == 1 { continue }; touch marker }",
+        ] {
+            let plan = plan_script(&PlanInput {
+                source: src.into(),
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert_eq!(plan.analysis.kind, AnalysisKind::Unsupported, "{src}");
+            assert!(
+                plan.partial_eval
+                    .concrete_writes
+                    .contains(&"marker".to_string()),
+                "`{src}` lost `touch marker` write: {:?}",
+                plan.partial_eval.concrete_writes
+            );
+        }
+
+        // 3. `return` inside a nested `def` belongs to that `def`, not the enclosing `for` loop
+        //    (so an uncalled nested `def` does not block unrolling, while calling a helper with
+        //    `return` refuses unsafe inlining rather than escaping `return` into the caller).
+        let nested_def_src = "for i in [1 2] { def helper [] { return 7 }; print $i }";
+        let nested_def_plan = plan_script(&PlanInput {
+            source: nested_def_src.into(),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(
+            nested_def_plan.analysis.kind,
+            AnalysisKind::Closed,
+            "unsupported: {:?}",
+            nested_def_plan.analysis.unsupported_reasons
+        );
+        assert!(nested_def_plan.partial_eval.residual_parses);
+        let orig = run_nu_raw(nested_def_src);
+        let res = run_nu_raw(&nested_def_plan.partial_eval.residual_script);
+        assert!(orig.status.success());
+        assert!(res.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&res.stdout),
+            String::from_utf8_lossy(&orig.stdout)
+        );
+        assert_eq!(String::from_utf8_lossy(&res.stdout), "1\n2\n");
+
+        let called_return_helper_src =
+            "for i in [1 2] { def helper [] { return 7 }; print ($i + (helper)) }";
+        let called_return_plan = plan_script(&PlanInput {
+            source: called_return_helper_src.into(),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(
+            called_return_plan.analysis.kind,
+            AnalysisKind::Unsupported,
+            "calling helper with `return` must not inline `return` into caller: {}",
+            called_return_plan.partial_eval.residual_script
+        );
+
+        // 4. `verify_residual_parses` also rejects Nu IR compile errors like standalone `break`.
+        let engine = build_engine(None, &[]);
+        let prog = parse_program(&engine, "null", None);
+        let compile_err = verify_residual_parses("break", &prog, &[], false)
+            .expect_err("standalone `break` must fail Nu IR compilation check");
+        assert!(
+            compile_err.to_lowercase().contains("loop")
+                || compile_err.to_lowercase().contains("break"),
+            "unexpected compile error: {compile_err}"
         );
     }
 }

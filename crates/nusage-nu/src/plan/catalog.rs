@@ -750,41 +750,52 @@ enum EntrySource {
     ExplicitEffect = 3,
 }
 
-/// Known boolean and value-taking flags declared for a command in a loaded `.usage.kdl` spec.
+/// Detached/attached value-consumption arity of a declared flag in a `.usage.kdl` spec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlagArity {
+    /// Boolean flag: takes no detached token (`--flag`, `-f`), optional attached `=value`.
+    Bool,
+    /// Value flag with `require_equals=#true`: accepts attached values (`--flag=val`, `-fval`) and never consumes the following detached token.
+    RequireEquals,
+    /// Single required-value flag: consumes the following token when detached (`--flag val`).
+    Value,
+    /// Optional or variadic detached-value flag (`default_missing`, `value_optional`, or variadic arg without `require_equals`): unambiguous when attached, ambiguous when detached before further tokens.
+    OptionalDetachedValue,
+    /// Conflicting arity across multiple loaded specs (treated conservatively as ambiguous).
+    Ambiguous,
+}
+
+/// Known flag arities declared for a command in loaded `.usage.kdl` specs.
 #[derive(Debug, Clone, Default)]
 struct FlagArities {
-    bool_flags: BTreeSet<String>,
-    value_flags: BTreeSet<String>,
-    /// Flags whose arity disagreed across multiple loaded specs (treated as unrecognized/ambiguous).
-    ambiguous_flags: BTreeSet<String>,
+    flags: BTreeMap<String, FlagArity>,
 }
 
 impl FlagArities {
+    fn is_empty(&self) -> bool {
+        self.flags.is_empty()
+    }
+
+    fn get(&self, flag: &str) -> Option<FlagArity> {
+        self.flags.get(flag).copied()
+    }
+
+    fn record(&mut self, flag: String, arity: FlagArity) {
+        match self.flags.get_mut(&flag) {
+            Some(existing) => {
+                if *existing != arity {
+                    *existing = FlagArity::Ambiguous;
+                }
+            }
+            None => {
+                self.flags.insert(flag, arity);
+            }
+        }
+    }
+
     fn merge(&mut self, other: Self) {
-        self.ambiguous_flags.extend(other.ambiguous_flags);
-        for f in other.bool_flags {
-            if self.ambiguous_flags.contains(&f) {
-                continue;
-            }
-            if self.value_flags.remove(&f) {
-                self.ambiguous_flags.insert(f);
-            } else {
-                self.bool_flags.insert(f);
-            }
-        }
-        for f in other.value_flags {
-            if self.ambiguous_flags.contains(&f) {
-                continue;
-            }
-            if self.bool_flags.remove(&f) {
-                self.ambiguous_flags.insert(f);
-            } else {
-                self.value_flags.insert(f);
-            }
-        }
-        for f in &self.ambiguous_flags {
-            self.bool_flags.remove(f);
-            self.value_flags.remove(f);
+        for (flag, arity) in other.flags {
+            self.record(flag, arity);
         }
     }
 }
@@ -986,19 +997,37 @@ impl EffectCatalog {
                     record_spec_flag_arity(
                         &mut arities,
                         &flag.long,
+                        &flag.hidden_aliases,
                         &flag.short,
-                        flag.arg.is_some(),
+                        &flag.hidden_short_aliases,
+                        flag.negate.as_deref(),
+                        flag_arity_of(
+                            flag.arg.is_some(),
+                            flag.require_equals,
+                            flag.default_missing.is_some(),
+                            flag.value_optional,
+                            flag.arg.as_ref().is_some_and(|a| a.var),
+                        ),
                     );
                 }
                 for flag in &globals {
                     record_spec_flag_arity(
                         &mut arities,
                         &flag.long,
+                        &flag.hidden_aliases,
                         &flag.short,
-                        flag.arg.is_some(),
+                        &flag.hidden_short_aliases,
+                        flag.negate.as_deref(),
+                        flag_arity_of(
+                            flag.arg.is_some(),
+                            flag.require_equals,
+                            flag.default_missing.is_some(),
+                            flag.value_optional,
+                            flag.arg.as_ref().is_some_and(|a| a.var),
+                        ),
                     );
                 }
-                if !arities.bool_flags.is_empty() || !arities.value_flags.is_empty() {
+                if !arities.is_empty() {
                     self.flag_arities
                         .entry(CommandPath(words.clone()))
                         .or_default()
@@ -1317,9 +1346,15 @@ impl EffectCatalog {
             if tok.starts_with("--") {
                 let arities = self.flag_arities.get(&CommandPath(key.clone()));
                 if let Some((flag_name, _)) = tok.split_once('=') {
-                    if arities.is_some_and(|a| {
-                        a.value_flags.contains(flag_name) || a.bool_flags.contains(flag_name)
-                    }) {
+                    if matches!(
+                        arities.and_then(|a| a.get(flag_name)),
+                        Some(
+                            FlagArity::Bool
+                                | FlagArity::RequireEquals
+                                | FlagArity::Value
+                                | FlagArity::OptionalDetachedValue
+                        )
+                    ) {
                         prefix_flags.push(args[i].clone());
                         i += 1;
                         continue;
@@ -1327,70 +1362,96 @@ impl EffectCatalog {
                     ambiguous_before_dd = true;
                     break;
                 }
-                if arities.is_some_and(|a| a.bool_flags.contains(tok)) {
-                    prefix_flags.push(args[i].clone());
-                    i += 1;
-                    continue;
-                }
-                if arities.is_some_and(|a| a.value_flags.contains(tok)) {
-                    if let Some(next) = args.get(i + 1)
-                        && next != UNKNOWN_SPREAD_ARG
-                    {
+                match arities.and_then(|a| a.get(tok)) {
+                    Some(FlagArity::Bool | FlagArity::RequireEquals) => {
                         prefix_flags.push(args[i].clone());
-                        prefix_flags.push(next.clone());
-                        i += 2;
+                        i += 1;
                         continue;
                     }
-                    ambiguous_before_dd = true;
-                    break;
+                    Some(FlagArity::Value) => {
+                        if let Some(next) = args.get(i + 1)
+                            && next != UNKNOWN_SPREAD_ARG
+                            && next != "--"
+                        {
+                            prefix_flags.push(args[i].clone());
+                            prefix_flags.push(next.clone());
+                            i += 2;
+                            continue;
+                        }
+                        ambiguous_before_dd = true;
+                        break;
+                    }
+                    Some(FlagArity::OptionalDetachedValue) => {
+                        if args.get(i + 1).is_some_and(|next| next != "--") {
+                            ambiguous_before_dd = true;
+                            break;
+                        }
+                        prefix_flags.push(args[i].clone());
+                        i += 1;
+                        continue;
+                    }
+                    Some(FlagArity::Ambiguous) | None => {
+                        ambiguous_before_dd = true;
+                        break;
+                    }
                 }
-                ambiguous_before_dd = true;
-                break;
             }
             if tok.starts_with('-') && tok != "-" {
                 let Some(arities) = self.flag_arities.get(&CommandPath(key.clone())) else {
                     ambiguous_before_dd = true;
                     break;
                 };
-                if arities.bool_flags.contains(tok) {
-                    prefix_flags.push(args[i].clone());
-                    i += 1;
-                    continue;
-                }
-                if arities.value_flags.contains(tok) {
-                    if let Some(next) = args.get(i + 1)
-                        && next != UNKNOWN_SPREAD_ARG
-                    {
-                        prefix_flags.push(args[i].clone());
-                        prefix_flags.push(next.clone());
-                        i += 2;
-                        continue;
-                    }
-                    ambiguous_before_dd = true;
-                    break;
-                }
                 let rest = &tok[1..];
                 let mut valid = !rest.is_empty();
                 let mut takes_next = false;
+                let mut optional_detached = false;
                 for (byte_pos, ch) in rest.char_indices() {
                     let flag = format!("-{ch}");
                     let after = &rest[byte_pos + ch.len_utf8()..];
-                    if arities.bool_flags.contains(&flag) {
-                        continue;
-                    }
-                    if arities.value_flags.contains(&flag) {
-                        if after.is_empty() {
-                            takes_next = true;
+                    match arities.get(&flag) {
+                        Some(FlagArity::Bool) => {
+                            if after.starts_with('=') {
+                                break;
+                            }
+                            continue;
                         }
-                        break;
+                        Some(FlagArity::RequireEquals) => {
+                            // Attached value (`-cauto`, `-c=auto`) consumes the rest of this
+                            // token; detached (`-c`, `-vc`) never consumes the following token.
+                            break;
+                        }
+                        Some(FlagArity::Value) => {
+                            if after.is_empty() {
+                                takes_next = true;
+                            }
+                            break;
+                        }
+                        Some(FlagArity::OptionalDetachedValue) => {
+                            if after.is_empty() {
+                                optional_detached = true;
+                            }
+                            break;
+                        }
+                        Some(FlagArity::Ambiguous) | None => {
+                            valid = false;
+                            break;
+                        }
                     }
-                    valid = false;
-                    break;
                 }
                 if valid {
+                    if optional_detached {
+                        if args.get(i + 1).is_some_and(|next| next != "--") {
+                            ambiguous_before_dd = true;
+                            break;
+                        }
+                        prefix_flags.push(args[i].clone());
+                        i += 1;
+                        continue;
+                    }
                     if takes_next {
                         if let Some(next) = args.get(i + 1)
                             && next != UNKNOWN_SPREAD_ARG
+                            && next != "--"
                         {
                             prefix_flags.push(args[i].clone());
                             prefix_flags.push(next.clone());
@@ -1480,8 +1541,19 @@ impl EffectCatalog {
                 let mut value_flags = collect_flag_selectors(&spec.reads, &spec.writes);
                 let mut bool_flags = BTreeSet::new();
                 if let Some(arities) = self.flag_arities.get(&path) {
-                    value_flags.extend(arities.value_flags.iter().cloned());
-                    bool_flags.extend(arities.bool_flags.iter().cloned());
+                    for (flag, arity) in &arities.flags {
+                        match arity {
+                            FlagArity::Value => {
+                                value_flags.insert(flag.clone());
+                            }
+                            FlagArity::Bool | FlagArity::RequireEquals => {
+                                if !value_flags.contains(flag) {
+                                    bool_flags.insert(flag.clone());
+                                }
+                            }
+                            FlagArity::OptionalDetachedValue | FlagArity::Ambiguous => {}
+                        }
+                    }
                 }
 
                 let is_git_diff = key.len() == 2 && key[0] == "git" && key[1] == "diff";
@@ -1661,22 +1733,41 @@ impl EffectCatalog {
     }
 }
 
+fn flag_arity_of(
+    takes_value: bool,
+    require_equals: bool,
+    has_default_missing: bool,
+    value_optional: bool,
+    variadic_arg: bool,
+) -> FlagArity {
+    if !takes_value {
+        FlagArity::Bool
+    } else if require_equals {
+        FlagArity::RequireEquals
+    } else if has_default_missing || value_optional || variadic_arg {
+        FlagArity::OptionalDetachedValue
+    } else {
+        FlagArity::Value
+    }
+}
+
 fn record_spec_flag_arity(
     arities: &mut FlagArities,
     long: &[String],
+    hidden_long: &[String],
     short: &[char],
-    takes_value: bool,
+    hidden_short: &[char],
+    negate: Option<&str>,
+    arity: FlagArity,
 ) {
-    let target = if takes_value {
-        &mut arities.value_flags
-    } else {
-        &mut arities.bool_flags
-    };
-    for name in long {
-        target.insert(format!("--{name}"));
+    for name in long.iter().chain(hidden_long) {
+        arities.record(format!("--{name}"), arity);
     }
-    for ch in short {
-        target.insert(format!("-{ch}"));
+    for ch in short.iter().chain(hidden_short) {
+        arities.record(format!("-{ch}"), arity);
+    }
+    if let Some(neg) = negate {
+        arities.record(neg.to_string(), FlagArity::Bool);
     }
 }
 
@@ -2368,7 +2459,7 @@ cmd "git" {
     cmd "restore" { nusage-effect "write" authority="workspace" }
     cmd "apply" { nusage-effect "write" authority="workspace" }
     cmd "am" { nusage-effect "write" authority="workspace" }
-    cmd "init" { nusage-effect "write" authority="workspace" }
+    cmd "init" { nusage-effect "write" authority="workspace" reads="flag:--template" writes="arg:0,flag:--separate-git-dir" }
     cmd "rm" { nusage-effect "write" authority="workspace" }
     cmd "mv" { nusage-effect "write" authority="workspace" }
     cmd "tag" { nusage-effect "write" authority="workspace" }
@@ -4002,5 +4093,243 @@ cmd "one two three four query" raw=#true {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn optional_global_flag_values_preserve_raw_graphql_floor_in_both_orders() {
+        let dir = std::env::temp_dir().join(format!(
+            "nusage-catalog-opt-global-flag-gql-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let gql_req_eq = dir.join("gql-req-eq.usage.kdl");
+        fs::write(
+            &gql_req_eq,
+            r#"
+bin "gql"
+flag "-c --color <mode>" global=#true default_missing="auto" require_equals=#true
+cmd "viewer" {}
+cmd "admin" {
+    alias "a"
+    cmd "query" {
+        arg "<query>"
+    }
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("gql-req-eq.graphql.kdl"),
+            r#"
+endpoint "https://api.example.com/graphql"
+cmd "viewer" operation="query" field="viewer" {
+    document "query { viewer { id } }"
+}
+cmd "admin query" raw=#true {
+    query_arg "query"
+}
+"#,
+        )
+        .unwrap();
+
+        let gql_opt_val = dir.join("gql-opt-val.usage.kdl");
+        fs::write(
+            &gql_opt_val,
+            r#"
+bin "gql"
+flag "-c --color <mode>" global=#true default_missing="auto"
+cmd "viewer" {}
+cmd "admin" {
+    alias "a"
+    cmd "query" {
+        arg "<query>"
+    }
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("gql-opt-val.graphql.kdl"),
+            r#"
+endpoint "https://api.example.com/graphql"
+cmd "viewer" operation="query" field="viewer" {
+    document "query { viewer { id } }"
+}
+cmd "admin query" raw=#true {
+    query_arg "query"
+}
+"#,
+        )
+        .unwrap();
+
+        let weak_root = dir.join("gql-root.usage.kdl");
+        fs::write(
+            &weak_root,
+            "bin \"gql\"\nnusage-effect \"read\" authority=\"workspace\"\n",
+        )
+        .unwrap();
+
+        // 1. `require_equals=#true` + `default_missing="auto"`: detached `--color` / `-c` must
+        //    never consume `a` as its value, so `a query` resolves to `gql admin query`.
+        for (label, order) in [
+            ("req_eq_then_root", [&gql_req_eq, &weak_root]),
+            ("root_then_req_eq", [&weak_root, &gql_req_eq]),
+        ] {
+            let mut cat = EffectCatalog::with_defaults();
+            for p in order {
+                cat.load_spec_file(p).unwrap();
+            }
+            for args in [
+                &["--color", "a", "query", "mutation { deleteAll }"][..],
+                &["--color=always", "a", "query", "mutation { deleteAll }"][..],
+                &["-c", "a", "query", "mutation { deleteAll }"][..],
+                &["-calways", "a", "query", "mutation { deleteAll }"][..],
+            ] {
+                let res = cat.resolve("gql", &s(args));
+                assert_eq!(
+                    res.kind,
+                    EffectKind::Unknown,
+                    "{label}: {args:?} -> {res:?}"
+                );
+                assert_eq!(res.authority, "network", "{label}: {args:?} -> {res:?}");
+                assert_eq!(
+                    res.matched_key.as_deref(),
+                    Some("gql admin query"),
+                    "{label}: {args:?} -> {res:?}"
+                );
+            }
+            let viewer = cat.resolve("gql", &s(&["--color", "viewer"]));
+            assert_eq!(viewer.kind, EffectKind::Observe, "{label}: {viewer:?}");
+            assert_eq!(viewer.authority, "network", "{label}: {viewer:?}");
+
+            let root_only = cat.resolve("gql", &s(&["--color"]));
+            assert_eq!(root_only.kind, EffectKind::Read, "{label}: {root_only:?}");
+            assert_eq!(root_only.authority, "workspace", "{label}: {root_only:?}");
+        }
+
+        // 2. `default_missing="auto"` WITHOUT `require_equals`: detached `--color` / `-c` before
+        //    further tokens is ambiguous and fails closed to the raw GraphQL floor, while attached
+        //    `--color=always` / `-calways` resolves unambiguously.
+        for (label, order) in [
+            ("opt_val_then_root", [&gql_opt_val, &weak_root]),
+            ("root_then_opt_val", [&weak_root, &gql_opt_val]),
+        ] {
+            let mut cat = EffectCatalog::with_defaults();
+            for p in order {
+                cat.load_spec_file(p).unwrap();
+            }
+            for args in [
+                &["--color", "a", "query", "mutation { deleteAll }"][..],
+                &["-c", "a", "query", "mutation { deleteAll }"][..],
+                &["--color=always", "a", "query", "mutation { deleteAll }"][..],
+                &["-calways", "a", "query", "mutation { deleteAll }"][..],
+            ] {
+                let res = cat.resolve("gql", &s(args));
+                assert_eq!(
+                    res.kind,
+                    EffectKind::Unknown,
+                    "{label}: {args:?} -> {res:?}"
+                );
+                assert_eq!(res.authority, "network", "{label}: {args:?} -> {res:?}");
+            }
+            let viewer_attached = cat.resolve("gql", &s(&["--color=always", "viewer"]));
+            assert_eq!(
+                viewer_attached.kind,
+                EffectKind::Observe,
+                "{label}: {viewer_attached:?}"
+            );
+            assert_eq!(
+                viewer_attached.authority, "network",
+                "{label}: {viewer_attached:?}"
+            );
+
+            let root_only = cat.resolve("gql", &s(&["--color"]));
+            assert_eq!(root_only.kind, EffectKind::Read, "{label}: {root_only:?}");
+            assert_eq!(root_only.authority, "workspace", "{label}: {root_only:?}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_init_enforces_workspace_containment_and_dynamic_escalation() {
+        let cat = EffectCatalog::with_defaults();
+
+        // External target directory escalates to external-fs mutation.
+        for (args, expected_write) in [
+            (&["init", "/tmp/new-repo"][..], "/tmp/new-repo"),
+            (&["init", "../outside"][..], "../outside"),
+            (
+                &["init", "--separate-git-dir=/tmp/gitdata", "local"][..],
+                "/tmp/gitdata",
+            ),
+            (
+                &["init", "--separate-git-dir", "/tmp/gitdata", "local"][..],
+                "/tmp/gitdata",
+            ),
+        ] {
+            let res = cat.resolve_in("git", &s(args), "/repo");
+            assert_eq!(res.kind, EffectKind::Mutate, "git {args:?}: {res:?}");
+            assert_eq!(res.authority, "external-fs", "git {args:?}: {res:?}");
+            assert!(
+                res.writes.contains(&expected_write.to_string()),
+                "git {args:?}: expected write `{expected_write}` in {:?}",
+                res.writes
+            );
+        }
+
+        // External `--template` read escalates workspace write to external-fs mutation.
+        for args in [
+            &["init", "--template=/tmp/tpl", "local"][..],
+            &["init", "--template", "/tmp/tpl", "local"][..],
+        ] {
+            let res = cat.resolve_in("git", &s(args), "/repo");
+            assert_eq!(res.kind, EffectKind::Mutate, "git {args:?}: {res:?}");
+            assert_eq!(res.authority, "external-fs", "git {args:?}: {res:?}");
+            assert!(
+                res.reads.contains(&"/tmp/tpl".to_string()),
+                "git {args:?}: expected read `/tmp/tpl` in {:?}",
+                res.reads
+            );
+            assert!(
+                res.writes.contains(&"local".to_string()),
+                "git {args:?}: expected write `local` in {:?}",
+                res.writes
+            );
+        }
+
+        // In-workspace paths stay workspace writes.
+        for args in [
+            &["init"][..],
+            &["init", "local"][..],
+            &["init", "/repo/sub"][..],
+            &[
+                "init",
+                "--template=tpl",
+                "--separate-git-dir=gitdata",
+                "local",
+            ][..],
+        ] {
+            let res = cat.resolve_in("git", &s(args), "/repo");
+            assert_eq!(res.kind, EffectKind::Write, "git {args:?}: {res:?}");
+            assert_eq!(res.authority, "workspace", "git {args:?}: {res:?}");
+        }
+
+        // Dynamic/unresolved paths escalate conservatively.
+        let dyn_before_dd = cat.resolve_in("git", &s(&["init", "<unknown>"]), "/repo");
+        assert_eq!(dyn_before_dd.kind, EffectKind::Unknown);
+        assert_eq!(dyn_before_dd.authority, "external-fs");
+
+        for args in [
+            &["init", "--", "<unknown>"][..],
+            &["init", "--separate-git-dir", "<unknown>", "local"][..],
+            &["init", "--template", "<unknown>", "local"][..],
+        ] {
+            let res = cat.resolve_in("git", &s(args), "/repo");
+            assert_eq!(res.kind, EffectKind::Mutate, "git {args:?}: {res:?}");
+            assert_eq!(res.authority, "external-fs", "git {args:?}: {res:?}");
+        }
     }
 }
