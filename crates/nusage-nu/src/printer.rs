@@ -206,12 +206,20 @@ fn block_body_line(expr: &Expr) -> String {
     }
 }
 
-/// Flatten arbitrary raw Nushell source onto one safe line for [`print_line`]: strips `#` line comments outside strings (so they cannot swallow the rest of the single-line `def`), joins statement-separating newlines with `; `, and escapes literal newlines inside string literals.
+/// Flatten arbitrary raw Nushell source onto one safe line for [`print_line`]: strips `#` line comments outside strings (so they cannot swallow the rest of the single-line `def`), joins statement-separating newlines with `;` using `nu_parser::parse` pipeline spans, and escapes literal newlines inside string literals.
 fn flatten_raw(text: &str) -> String {
     flatten_nu_source(text, true)
 }
 
 fn flatten_nu_source(text: &str, eol_as_semicolon: bool) -> String {
+    if !text.contains(['\n', '\r', '#']) {
+        return text.trim().to_string();
+    }
+    let parsed_ranges = eol_as_semicolon.then(|| parse_top_level_pipeline_spans(text));
+    flatten_nu_source_with_pipelines(text, parsed_ranges.as_deref())
+}
+
+fn flatten_nu_source_with_pipelines(text: &str, pipelines: Option<&[(usize, usize)]>) -> String {
     if !text.contains(['\n', '\r', '#']) {
         return text.trim().to_string();
     }
@@ -222,7 +230,7 @@ fn flatten_nu_source(text: &str, eol_as_semicolon: bool) -> String {
 
     let mut out = String::new();
     let mut prev_kind: Option<nu_parser::TokenContents> = None;
-    let mut prev_text = String::new();
+    let mut prev_span_start = 0usize;
     let mut pending_eol = false;
 
     for tok in tokens {
@@ -239,9 +247,17 @@ fn flatten_nu_source(text: &str, eol_as_semicolon: bool) -> String {
         let piece = flatten_token(raw);
         if let Some(prev) = prev_kind {
             if pending_eol {
-                let needs_semi = eol_as_semicolon
-                    && !is_continuation_prev(prev, &prev_text)
-                    && !is_continuation_next(tok.contents, &piece);
+                let needs_semi = if let Some(ranges) = pipelines {
+                    needs_semicolon_between(
+                        prev,
+                        prev_span_start,
+                        tok.contents,
+                        tok.span.start,
+                        ranges,
+                    )
+                } else {
+                    false
+                };
                 if needs_semi {
                     out.push_str("; ");
                 } else {
@@ -253,13 +269,13 @@ fn flatten_nu_source(text: &str, eol_as_semicolon: bool) -> String {
         }
         out.push_str(&piece);
         prev_kind = Some(tok.contents);
-        prev_text = piece;
+        prev_span_start = tok.span.start;
         pending_eol = false;
     }
     out
 }
 
-fn is_continuation_prev(kind: nu_parser::TokenContents, text: &str) -> bool {
+fn is_pipe_or_semi(kind: nu_parser::TokenContents) -> bool {
     use nu_parser::TokenContents;
     matches!(
         kind,
@@ -268,51 +284,123 @@ fn is_continuation_prev(kind: nu_parser::TokenContents, text: &str) -> bool {
             | TokenContents::ErrGreaterPipe
             | TokenContents::OutErrGreaterPipe
             | TokenContents::Semicolon
-            | TokenContents::AssignmentOperator
-    ) || matches!(
-        text,
-        "+" | "-"
-            | "*"
-            | "/"
-            | "//"
-            | "mod"
-            | "**"
-            | "++"
-            | "=="
-            | "!="
-            | "<"
-            | "<="
-            | ">"
-            | ">="
-            | "and"
-            | "or"
-            | "xor"
-            | "in"
-            | "not-in"
-            | "has"
-            | "not-has"
-            | "=~"
-            | "!~"
-            | "starts-with"
-            | "ends-with"
-            | "="
-            | "=>"
     )
 }
 
-fn is_continuation_next(kind: nu_parser::TokenContents, text: &str) -> bool {
-    use nu_parser::TokenContents;
-    matches!(
-        kind,
-        TokenContents::Pipe
-            | TokenContents::PipePipe
-            | TokenContents::ErrGreaterPipe
-            | TokenContents::OutErrGreaterPipe
-            | TokenContents::Semicolon
-    ) || matches!(
-        text,
-        "and" | "or" | "xor" | "++" | "==" | "!=" | "=~" | "!~"
-    )
+fn needs_semicolon_between(
+    prev_kind: nu_parser::TokenContents,
+    prev_start: usize,
+    next_kind: nu_parser::TokenContents,
+    next_start: usize,
+    ranges: &[(usize, usize)],
+) -> bool {
+    if is_pipe_or_semi(prev_kind) || is_pipe_or_semi(next_kind) {
+        return false;
+    }
+    if ranges.is_empty() {
+        return true;
+    }
+    match (
+        pipeline_index_at(ranges, prev_start),
+        pipeline_index_at(ranges, next_start),
+    ) {
+        (Some(a), Some(b)) => a != b,
+        _ => true,
+    }
+}
+
+fn pipeline_index_at(ranges: &[(usize, usize)], pos: usize) -> Option<usize> {
+    if let Some(idx) = ranges.iter().position(|&(s, e)| pos >= s && pos < e) {
+        return Some(idx);
+    }
+    ranges.iter().rposition(|&(s, _)| s <= pos)
+}
+
+fn extract_block_pipeline_spans(
+    ws: &nu_protocol::engine::StateWorkingSet<'_>,
+    block: &nu_protocol::ast::Block,
+    offset: usize,
+) -> Vec<(usize, usize)> {
+    // Unwrap top-level `$in` collector wrapper (`Expr::Collect(_, Expr::Block(bid))`).
+    let effective = if let [pipe] = block.pipelines.as_slice()
+        && let [elem] = pipe.elements.as_slice()
+        && let nu_protocol::ast::Expr::Collect(_, inner) = &elem.expr.expr
+        && let nu_protocol::ast::Expr::Block(bid) = inner.expr
+    {
+        ws.get_block(bid)
+    } else {
+        block
+    };
+    let mut ranges = Vec::new();
+    for pipe in &effective.pipelines {
+        let mut start = usize::MAX;
+        let mut end = 0usize;
+        for elem in &pipe.elements {
+            if let Some(p) = elem.pipe {
+                start = start.min(p.start);
+                end = end.max(p.end);
+            }
+            start = start.min(elem.expr.span.start);
+            end = end.max(elem.expr.span.end);
+            if let Some(redir) = &elem.redirection {
+                match redir {
+                    nu_protocol::ast::PipelineRedirection::Single { target, .. } => {
+                        let s = target.span();
+                        start = start.min(s.start);
+                        end = end.max(s.end);
+                    }
+                    nu_protocol::ast::PipelineRedirection::Separate { out, err } => {
+                        for s in [out.span(), err.span()] {
+                            start = start.min(s.start);
+                            end = end.max(s.end);
+                        }
+                    }
+                }
+            }
+        }
+        if start <= end && end > offset {
+            ranges.push((start.saturating_sub(offset), end - offset));
+        }
+    }
+    ranges
+}
+
+fn parse_top_level_pipeline_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut ws = nu_protocol::engine::StateWorkingSet::new(&crate::check::ENGINE);
+    let base = ws.next_span_start();
+    let block = nu_parser::parse(&mut ws, None, text.as_bytes(), false);
+    extract_block_pipeline_spans(&ws, &block, base)
+}
+
+fn parse_wrapped_pipeline_spans(wrapped: &str, inner_offset: usize) -> Option<Vec<(usize, usize)>> {
+    let mut ws = nu_protocol::engine::StateWorkingSet::new(&crate::check::ENGINE);
+    let base = ws.next_span_start();
+    let block = nu_parser::parse(&mut ws, None, wrapped.as_bytes(), false);
+    let mut first_expr = block
+        .pipelines
+        .first()
+        .and_then(|p| p.elements.first())
+        .map(|e| &e.expr.expr)?;
+    if let nu_protocol::ast::Expr::FullCellPath(fcp) = first_expr
+        && fcp.tail.is_empty()
+    {
+        first_expr = &fcp.head.expr;
+    }
+    match first_expr {
+        nu_protocol::ast::Expr::Record(_) => None,
+        nu_protocol::ast::Expr::Block(bid)
+        | nu_protocol::ast::Expr::Closure(bid)
+        | nu_protocol::ast::Expr::Subexpression(bid) => Some(extract_block_pipeline_spans(
+            &ws,
+            ws.get_block(*bid),
+            base + inner_offset,
+        )),
+        _ => Some(extract_block_pipeline_spans(
+            &ws,
+            &block,
+            base + inner_offset,
+        )),
+    }
 }
 
 fn escape_single_line_double_quoted(inner: &str) -> String {
@@ -379,17 +467,20 @@ fn flatten_token(raw: &str) -> String {
     if let Some((open, inner, suffix)) = split_delimited_token(raw) {
         let flattened = match open {
             '{' => {
-                let braced = format!("{{{inner}}}");
                 if let Some((params, rest)) = split_closure_params(inner) {
-                    let body = flatten_nu_source(rest, true);
+                    let wrapped = format!("{{|{params}|{rest}}}");
+                    let ranges = parse_wrapped_pipeline_spans(&wrapped, params.len() + 3)
+                        .unwrap_or_else(|| parse_top_level_pipeline_spans(rest));
+                    let body = flatten_nu_source_with_pipelines(rest, Some(&ranges));
                     if body.is_empty() {
                         format!("{{|{params}|}}")
                     } else {
                         format!("{{|{params}| {body} }}")
                     }
                 } else {
-                    let is_rec = is_record_literal(&braced);
-                    let body = flatten_nu_source(inner, !is_rec);
+                    let braced = format!("{{{inner}}}");
+                    let ranges = parse_wrapped_pipeline_spans(&braced, 1);
+                    let body = flatten_nu_source_with_pipelines(inner, ranges.as_deref());
                     if body.is_empty() {
                         "{}".to_string()
                     } else {
@@ -397,12 +488,20 @@ fn flatten_token(raw: &str) -> String {
                     }
                 }
             }
-            '(' => format!("({})", flatten_nu_source(inner, true)),
-            '[' => format!("[{}]", flatten_nu_source(inner, false)),
+            '(' => {
+                let wrapped = format!("({inner})");
+                let ranges = parse_wrapped_pipeline_spans(&wrapped, 1)
+                    .unwrap_or_else(|| parse_top_level_pipeline_spans(inner));
+                format!(
+                    "({})",
+                    flatten_nu_source_with_pipelines(inner, Some(&ranges))
+                )
+            }
+            '[' => format!("[{}]", flatten_nu_source_with_pipelines(inner, None)),
             _ => unreachable!(),
         };
         let suffix_flat = if suffix.contains(['\n', '\r', '#']) {
-            flatten_nu_source(suffix, false)
+            flatten_nu_source_with_pipelines(suffix, None)
         } else {
             suffix.to_string()
         };
@@ -431,16 +530,6 @@ fn split_closure_params(inner: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((params, &after_first[close + 1..]))
-}
-
-fn is_record_literal(braced: &str) -> bool {
-    let mut ws = nu_protocol::engine::StateWorkingSet::new(&crate::check::ENGINE);
-    let block = nu_parser::parse(&mut ws, None, braced.as_bytes(), false);
-    block
-        .pipelines
-        .first()
-        .and_then(|p| p.elements.first())
-        .is_some_and(|e| matches!(e.expr.expr, nu_protocol::ast::Expr::Record(_)))
 }
 
 /// Return the exclusive byte offset after a Nushell raw string (`r#*'...'#*`) starting at `start`, when it begins at a valid token boundary.
@@ -1308,6 +1397,78 @@ export def "demo status" [
             crate::check_module("raw_mod", &one_line, None).unwrap_or_else(|err| {
                 panic!("print_line output for `{raw_expr}` failed nu_parser:\n{one_line}\n{err}")
             });
+        }
+    }
+
+    #[test]
+    fn print_line_preserves_statement_boundaries_and_execution_equivalence_in_nu() {
+        let cases = [
+            ("print and\nprint ok", "print and; print ok"),
+            ("print or\nprint ok", "print or; print ok"),
+            (
+                "\"hi\" |\nstr length | print",
+                "\"hi\" | str length | print",
+            ),
+            (
+                "\"hi\"\n| str length | print",
+                "\"hi\" | str length | print",
+            ),
+            (
+                "print r#'line1\nline2'#\nprint ok",
+                "print \"line1\\nline2\"; print ok",
+            ),
+            ("print (true\nand false)", "print (true and false)"),
+            ("(print and\nprint ok)", "(print and print ok)"),
+            (
+                "do {\n  print and\n  print ok\n}",
+                "do { print and; print ok }",
+            ),
+        ];
+
+        for (raw_expr, expected_body) in cases {
+            let def = Def {
+                export: false,
+                doc: vec![],
+                attrs: vec![],
+                name: CommandName::new("equiv").unwrap(),
+                params: Params::new(vec![]).unwrap(),
+                io: None,
+                body: vec![Stmt::Pipeline(vec![Expr::Raw(raw_expr.into())])],
+            };
+            let one_line = print_line(&def);
+            assert!(
+                !one_line.contains('\n') && !one_line.contains('\r'),
+                "expected single line for `{raw_expr}`, got:\n{one_line}"
+            );
+            assert!(
+                one_line.contains(expected_body),
+                "expected `{expected_body}` in `{one_line}` for `{raw_expr}`"
+            );
+
+            let multi = print(&Module {
+                preamble: vec![],
+                items: vec![Item::Def(def)],
+            });
+
+            // Verify execution equivalence in live Nu 0.117.
+            let run_nu = |src: &str| {
+                let script = format!("{src}\nequiv\n");
+                let out = std::process::Command::new("nu")
+                    .args(["-n", "-c", &script])
+                    .output()
+                    .expect("failed to execute `nu`");
+                assert!(
+                    out.status.success(),
+                    "nu failed on:\n{script}\nstderr: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                String::from_utf8_lossy(&out.stdout).into_owned()
+            };
+            assert_eq!(
+                run_nu(&one_line),
+                run_nu(&multi),
+                "single-line execution diverged from multiline for `{raw_expr}`:\n  one_line: {one_line}\n  multi: {multi}"
+            );
         }
     }
 }

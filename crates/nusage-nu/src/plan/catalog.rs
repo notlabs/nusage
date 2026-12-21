@@ -181,7 +181,7 @@ pub fn lookup_builtin_effect_io(
 
         // Clock / time
         "date now" | "sleep" | "timeit" | "date humanize" | "date from-human"
-        | "date to-timezone" | "cal" | "into datetime" | "seq date" => {
+        | "date to-timezone" | "cal" | "into datetime" | "seq date" | "format date" => {
             Some((EffectKind::Observe, "clock"))
         }
 
@@ -414,7 +414,7 @@ pub(crate) fn classify_fs_named_flag(
     None
 }
 
-/// Pure builtins that can also invoke a user-supplied closure callback when passed one (e.g. `update a {|r| ... }`, `default {|| ... }`, `str replace "a" {|| ... }`).
+/// Pure builtins that can also invoke a user-supplied closure callback when passed one (e.g. `update a {|r| ... }`, `default {|| ... }`, `split list {|x| ... }`, `str replace "a" {|| ... }`).
 pub fn accepts_optional_closure_callback(cmd_name: &str) -> bool {
     matches!(
         cmd_name,
@@ -423,6 +423,7 @@ pub fn accepts_optional_closure_callback(cmd_name: &str) -> bool {
             | "insert"
             | "rename"
             | "sort-by"
+            | "split list"
             | "str replace"
             | "update"
             | "upsert"
@@ -478,7 +479,6 @@ fn is_pure_nu_builtin(cmd_name: &str) -> bool {
             | "format pattern"
             | "format number"
             | "format bits"
-            | "format date"
             | "format duration"
             | "format filesize"
             | "grid"
@@ -738,6 +738,18 @@ pub struct ResolvedCliEffect {
     pub writes: Vec<String>,
 }
 
+/// Sentinel argument token emitted by static analysis / partial evaluation for an unresolved spread (`...$args`) so CLI resolution can distinguish an arbitrary-length spread from a single positional argument.
+pub(crate) const UNKNOWN_SPREAD_ARG: &str = "<spread>";
+
+/// Precedence layer of a catalog entry so explicit user `--spec` files (including native Usage `effect=` and protocol sidecars) override builtin defaults while preserving explicit `nusage-effect` precedence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum EntrySource {
+    Builtin = 0,
+    Sidecar = 1,
+    NativeEffect = 2,
+    ExplicitEffect = 3,
+}
+
 /// Known boolean and value-taking flags declared for a command in a loaded `.usage.kdl` spec.
 #[derive(Debug, Clone, Default)]
 struct FlagArities {
@@ -749,6 +761,7 @@ struct FlagArities {
 #[derive(Debug, Clone, Default)]
 pub struct EffectCatalog {
     entries: BTreeMap<CommandPath, EffectSpec>,
+    entry_sources: BTreeMap<CommandPath, EntrySource>,
     flag_arities: BTreeMap<CommandPath, FlagArities>,
     requirements: CommandRequirements,
     errors: CommandErrors,
@@ -760,17 +773,35 @@ impl EffectCatalog {
     /// Create a catalog pre-seeded with standard workspace & core CLI effects.
     pub fn with_defaults() -> Self {
         let mut cat = Self::default();
-        let _ = cat.load_kdl(
+        let _ = cat.load_kdl_with_source(
             DEFAULT_CATALOG_KDL,
             Path::new("<builtin-catalog.usage.kdl>"),
+            EntrySource::Builtin,
         );
         cat
     }
 
-    /// Merge `nusage-effect`, `nusage-require`, and `nusage-error` declarations from a KDL string (either a multi-tool catalog or a single binary's `.usage.kdl`).
-    pub fn load_kdl(&mut self, kdl: &str, file: &Path) -> Result<(), nusage_spec::Diagnostic> {
+    fn insert_with_source(&mut self, path: CommandPath, spec: EffectSpec, source: EntrySource) {
+        let should_replace = self
+            .entry_sources
+            .get(&path)
+            .is_none_or(|existing| *existing <= source);
+        if should_replace {
+            self.entries.insert(path.clone(), spec);
+            self.entry_sources.insert(path, source);
+        }
+    }
+
+    fn load_kdl_with_source(
+        &mut self,
+        kdl: &str,
+        file: &Path,
+        source: EntrySource,
+    ) -> Result<(), nusage_spec::Diagnostic> {
         let parsed = parse_catalog_kdl(kdl, file)?;
-        self.entries.extend(parsed);
+        for (path, spec) in parsed {
+            self.insert_with_source(path, spec, source);
+        }
         if let Ok(parsed_reqs) = parse_requirements_catalog_kdl(kdl, file) {
             for (path, specs) in parsed_reqs {
                 self.requirements.entry(path).or_default().extend(specs);
@@ -782,6 +813,11 @@ impl EffectCatalog {
             }
         }
         Ok(())
+    }
+
+    /// Merge `nusage-effect`, `nusage-require`, and `nusage-error` declarations from a KDL string (either a multi-tool catalog or a single binary's `.usage.kdl`).
+    pub fn load_kdl(&mut self, kdl: &str, file: &Path) -> Result<(), nusage_spec::Diagnostic> {
+        self.load_kdl_with_source(kdl, file, EntrySource::ExplicitEffect)
     }
 
     /// Load a `.usage.kdl` or `.kdl` catalog file, Usage's native `SpecCommand::effect` annotations, and any sibling protocol sidecar (`.http.kdl`, `.graphql.kdl`, `.rpc.kdl`, `.openrpc.kdl`, `.mcp.kdl`, `.grpc.kdl`) into the catalog without ever executing mount or provider commands.
@@ -852,6 +888,23 @@ impl EffectCatalog {
             .filter(|b| !b.is_empty())
             .or(stem);
 
+        // Identify raw GraphQL runner commands so native Usage `effect="read"` annotations can
+        // never weaken a `raw=#true` GraphQL operation that accepts arbitrary mutations.
+        let raw_graphql_paths: BTreeSet<CommandPath> = match (&sidecar, &bin) {
+            (Some(Protocol::Graphql(gql)), Some(bin_name)) => gql
+                .commands
+                .iter()
+                .filter(|(_, op)| op.raw)
+                .map(|(cmd_path, _)| {
+                    let mut words = Vec::with_capacity(cmd_path.words().len() + 1);
+                    words.push(bin_name.clone());
+                    words.extend(cmd_path.words().iter().cloned());
+                    CommandPath(words)
+                })
+                .collect(),
+            _ => BTreeSet::new(),
+        };
+
         if let (Some(assembled), Some(bin_name)) = (&assembled, &bin) {
             let mut stack = vec![(vec![bin_name.clone()], &assembled.spec.cmd, Vec::new())];
             while let Some((words, cmd, inherited_globals)) = stack.pop() {
@@ -881,7 +934,10 @@ impl EffectCatalog {
                         .insert(CommandPath(words.clone()), arities);
                 }
 
-                if let Some(effect) = cmd.max_effect() {
+                let cmd_path = CommandPath(words.clone());
+                if let Some(effect) = cmd.max_effect()
+                    && !raw_graphql_paths.contains(&cmd_path)
+                {
                     let spec = match (effect.as_str(), protocol_authority) {
                         ("read", Some(auth)) => EffectSpec {
                             kind: EffectKind::Observe,
@@ -920,9 +976,7 @@ impl EffectCatalog {
                             writes: Vec::new(),
                         },
                     };
-                    self.entries
-                        .entry(CommandPath(words.clone()))
-                        .or_insert(spec);
+                    self.insert_with_source(cmd_path, spec, EntrySource::NativeEffect);
                 }
                 for (sub_name, sub_cmd) in &cmd.subcommands {
                     let mut child_words = words.clone();
@@ -934,39 +988,37 @@ impl EffectCatalog {
 
         // Fill remaining protocol sidecar commands that declared neither `nusage-effect` nor `effect=`.
         if let (Some(proto), Some(bin_name)) = (sidecar, bin) {
-            let insert_cmd = |entries: &mut BTreeMap<CommandPath, EffectSpec>,
-                              cmd_path: &CommandPath,
-                              spec: EffectSpec| {
+            let mut insert_cmd = |cmd_path: &CommandPath, spec: EffectSpec, source: EntrySource| {
                 let mut words = Vec::with_capacity(cmd_path.words().len() + 1);
                 words.push(bin_name.clone());
                 words.extend(cmd_path.words().iter().cloned());
-                entries.entry(CommandPath(words)).or_insert(spec);
+                self.insert_with_source(CommandPath(words), spec, source);
             };
             match proto {
                 Protocol::Http(http) => {
                     for (cmd_path, req) in &http.commands {
                         insert_cmd(
-                            &mut self.entries,
                             cmd_path,
                             EffectSpec::from_http_method(&req.method),
+                            EntrySource::Sidecar,
                         );
                     }
                 }
                 Protocol::Graphql(gql) => {
                     for (cmd_path, op) in &gql.commands {
                         // Raw GraphQL runners accept arbitrary documents (including mutations),
-                        // so never classify `raw=#true` as a read-only observation.
-                        let kind = if op.raw {
-                            EffectKind::Unknown
+                        // so never classify `raw=#true` as a read-only observation even if native
+                        // Usage metadata says `effect="read"`.
+                        let (kind, source) = if op.raw {
+                            (EffectKind::Unknown, EntrySource::NativeEffect)
                         } else if op.operation == "mutation" {
-                            EffectKind::Mutate
+                            (EffectKind::Mutate, EntrySource::Sidecar)
                         } else if op.operation == "query" {
-                            EffectKind::Observe
+                            (EffectKind::Observe, EntrySource::Sidecar)
                         } else {
-                            EffectKind::Unknown
+                            (EffectKind::Unknown, EntrySource::Sidecar)
                         };
                         insert_cmd(
-                            &mut self.entries,
                             cmd_path,
                             EffectSpec {
                                 kind,
@@ -974,6 +1026,7 @@ impl EffectCatalog {
                                 reads: Vec::new(),
                                 writes: Vec::new(),
                             },
+                            source,
                         );
                     }
                 }
@@ -984,7 +1037,6 @@ impl EffectCatalog {
                     };
                     for cmd_path in rpc.commands.keys() {
                         insert_cmd(
-                            &mut self.entries,
                             cmd_path,
                             EffectSpec {
                                 kind: EffectKind::Mutate,
@@ -992,6 +1044,7 @@ impl EffectCatalog {
                                 reads: Vec::new(),
                                 writes: Vec::new(),
                             },
+                            EntrySource::Sidecar,
                         );
                     }
                 }
@@ -1009,7 +1062,6 @@ impl EffectCatalog {
                             McpOpKind::Tool => EffectKind::Mutate,
                         };
                         insert_cmd(
-                            &mut self.entries,
                             cmd_path,
                             EffectSpec {
                                 kind,
@@ -1017,13 +1069,13 @@ impl EffectCatalog {
                                 reads: Vec::new(),
                                 writes: Vec::new(),
                             },
+                            EntrySource::Sidecar,
                         );
                     }
                 }
                 Protocol::Grpc(grpc) => {
                     for cmd_path in grpc.commands.keys() {
                         insert_cmd(
-                            &mut self.entries,
                             cmd_path,
                             EffectSpec {
                                 kind: EffectKind::Mutate,
@@ -1031,6 +1083,7 @@ impl EffectCatalog {
                                 reads: Vec::new(),
                                 writes: Vec::new(),
                             },
+                            EntrySource::Sidecar,
                         );
                     }
                 }
@@ -1041,9 +1094,10 @@ impl EffectCatalog {
 
     /// Insert a single entry directly (useful in tests).
     pub fn insert(&mut self, words: &[&str], spec: EffectSpec) {
-        self.entries.insert(
+        self.insert_with_source(
             CommandPath(words.iter().map(|s| (*s).to_string()).collect()),
             spec,
+            EntrySource::ExplicitEffect,
         );
     }
 
@@ -1102,7 +1156,12 @@ impl EffectCatalog {
         }
         let subwords: Vec<String> = args
             .iter()
-            .take_while(|a| !a.starts_with('-') && !a.starts_with('$') && *a != "<unknown>")
+            .take_while(|a| {
+                !a.starts_with('-')
+                    && !a.starts_with('$')
+                    && *a != "<unknown>"
+                    && *a != UNKNOWN_SPREAD_ARG
+            })
             .take(4)
             .cloned()
             .collect();
@@ -1140,7 +1199,12 @@ impl EffectCatalog {
         }
         let subwords: Vec<String> = args
             .iter()
-            .take_while(|a| !a.starts_with('-') && !a.starts_with('$') && *a != "<unknown>")
+            .take_while(|a| {
+                !a.starts_with('-')
+                    && !a.starts_with('$')
+                    && *a != "<unknown>"
+                    && *a != UNKNOWN_SPREAD_ARG
+            })
             .take(4)
             .cloned()
             .collect();
@@ -1171,7 +1235,12 @@ impl EffectCatalog {
     ) -> ResolvedCliEffect {
         let subwords: Vec<String> = args
             .iter()
-            .take_while(|a| !a.starts_with('-') && !a.starts_with('$') && *a != "<unknown>")
+            .take_while(|a| {
+                !a.starts_with('-')
+                    && !a.starts_with('$')
+                    && *a != "<unknown>"
+                    && *a != UNKNOWN_SPREAD_ARG
+            })
             .take(4)
             .cloned()
             .collect();
@@ -1200,13 +1269,22 @@ impl EffectCatalog {
                 let mut authority = spec.authority.clone();
 
                 // Restrict `git branch` read classification strictly to proven read-only forms.
-                if key.len() == 2
-                    && key[0] == "git"
-                    && key[1] == "branch"
-                    && kind == EffectKind::Read
-                    && !is_git_branch_read_only(tail)
-                {
+                let is_git_branch = key.len() == 2 && key[0] == "git" && key[1] == "branch";
+                if is_git_branch && kind == EffectKind::Read && !is_git_branch_read_only(tail) {
                     kind = EffectKind::Write;
+                }
+
+                // Unresolved spreads before `--` on commands with write options or mutating modes
+                // can supply arbitrary write/output/mode flags and must escalate conservatively.
+                let has_spread_before_dd = tail
+                    .iter()
+                    .take_while(|t| *t != "--")
+                    .any(|t| *t == UNKNOWN_SPREAD_ARG);
+                if has_spread_before_dd && (!spec.writes.is_empty() || is_git_branch) {
+                    kind = EffectKind::Unknown;
+                    if authority == "workspace" {
+                        authority = "external-fs".into();
+                    }
                 }
 
                 // Enforce workspace containment on bound CLI write and read paths.
@@ -1286,7 +1364,7 @@ fn is_git_branch_read_only(tail: &[String]) -> bool {
     let mut i = 0;
     while i < tail.len() {
         let tok = tail[i].as_str();
-        if tok == "<unknown>" {
+        if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG {
             return false;
         }
         if after_double_dash {
@@ -1368,7 +1446,7 @@ fn is_git_branch_read_only(tail: &[String]) -> bool {
             let Some(next) = tail.get(i + 1) else {
                 return false;
             };
-            if next == "<unknown>" {
+            if next == "<unknown>" || next == UNKNOWN_SPREAD_ARG {
                 return false;
             }
             i += 2;
@@ -1412,9 +1490,20 @@ fn collect_flag_selectors(reads: &[String], writes: &[String]) -> BTreeSet<Strin
     flags
 }
 
-/// Bind `arg:<n>` and `flag:<name>` selectors against concrete post-subcommand CLI args.
+/// Split a single-character short option token `-<c><rest>` safely on UTF-8 char boundaries.
+fn split_short_option(tok: &str) -> Option<(&str, &str)> {
+    let rest = tok.strip_prefix('-')?;
+    if rest.is_empty() || rest.starts_with('-') {
+        return None;
+    }
+    let ch = rest.chars().next()?;
+    let split = 1 + ch.len_utf8();
+    Some((&tok[..split], &tok[split..]))
+}
+
+/// Bind `arg:<n>`, `arg:<n>..`, and `flag:<name>` selectors against concrete post-subcommand CLI args.
 ///
-/// Honors `--` end-of-options, treats lone `-` as a positional, preserves `<unknown>` positional slots, and avoids mis-attributing an unrecognized option's value token as a positional argument.
+/// Honors `--` end-of-options, treats lone `-` as a positional, parses attached short-option values (`-o/tmp/x=y`) safely on UTF-8 boundaries before generic `=` splitting, preserves `<unknown>` / `<spread>` slots, and avoids mis-attributing an unrecognized option's value token as a positional argument.
 fn bind_io_specs(
     selectors: &[String],
     tail: &[String],
@@ -1431,6 +1520,7 @@ fn bind_io_specs(
     let mut positionals: Vec<Option<&str>> = Vec::new();
     let mut positional_tainted_from: Option<usize> = None;
     let mut saw_tainted_non_flag = false;
+    let mut saw_unknown_before_dd = false;
     let mut present_flags: BTreeSet<String> = BTreeSet::new();
     let mut unknown_flags: BTreeSet<String> = BTreeSet::new();
     let mut flag_values: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1440,7 +1530,10 @@ fn bind_io_specs(
     while i < tail.len() {
         let tok = &tail[i];
         if after_double_dash {
-            if positional_tainted_from.is_none() {
+            if tok == UNKNOWN_SPREAD_ARG {
+                positional_tainted_from.get_or_insert(positionals.len());
+                saw_tainted_non_flag = true;
+            } else if positional_tainted_from.is_none() {
                 positionals.push((tok != "<unknown>").then_some(tok.as_str()));
             } else {
                 saw_tainted_non_flag = true;
@@ -1453,7 +1546,15 @@ fn bind_io_specs(
             i += 1;
             continue;
         }
+        if tok == UNKNOWN_SPREAD_ARG {
+            saw_unknown_before_dd = true;
+            positional_tainted_from.get_or_insert(positionals.len());
+            saw_tainted_non_flag = true;
+            i += 1;
+            continue;
+        }
         if tok == "<unknown>" {
+            saw_unknown_before_dd = true;
             if positional_tainted_from.is_none() {
                 positionals.push(None);
             } else {
@@ -1462,29 +1563,29 @@ fn bind_io_specs(
             i += 1;
             continue;
         }
-        if let Some((k, v)) = tok.split_once('=')
-            && k.starts_with('-')
-            && k != "-"
+        // Check attached short-option values (`-o/tmp/x=y`, `-o=/tmp/out`) BEFORE generic `=`
+        // splitting so a `=` inside an attached value path does not corrupt the flag name.
+        if let Some((k, v)) = split_short_option(tok)
+            && !v.is_empty()
+            && value_flags.contains(k)
         {
+            let val = v.strip_prefix('=').unwrap_or(v);
             present_flags.insert(k.to_string());
-            if v.is_empty() || v == "<unknown>" {
+            if val.is_empty() || val == "<unknown>" || val == UNKNOWN_SPREAD_ARG {
                 unknown_flags.insert(k.to_string());
             } else {
                 flag_values
                     .entry(k.to_string())
                     .or_default()
-                    .push(v.to_string());
+                    .push(val.to_string());
             }
             i += 1;
-        } else if tok.starts_with('-')
-            && !tok.starts_with("--")
-            && tok.len() > 2
-            && value_flags.contains(&tok[..2])
+        } else if let Some((k, v)) = tok.split_once('=')
+            && k.starts_with('-')
+            && k != "-"
         {
-            let k = &tok[..2];
-            let v = &tok[2..];
             present_flags.insert(k.to_string());
-            if v == "<unknown>" {
+            if v.is_empty() || v == "<unknown>" || v == UNKNOWN_SPREAD_ARG {
                 unknown_flags.insert(k.to_string());
             } else {
                 flag_values
@@ -1497,7 +1598,7 @@ fn bind_io_specs(
             present_flags.insert(tok.clone());
             if value_flags.contains(tok) {
                 if let Some(next) = tail.get(i + 1) {
-                    if next == "<unknown>" {
+                    if next == "<unknown>" || next == UNKNOWN_SPREAD_ARG {
                         unknown_flags.insert(tok.clone());
                         i += 2;
                     } else if !next.starts_with('-') || next == "-" {
@@ -1546,7 +1647,22 @@ fn bind_io_specs(
     for sel in selectors {
         if let Some(idx_str) = sel.strip_prefix("arg:") {
             in_flag_group = false;
-            if let Ok(idx) = idx_str.parse::<usize>() {
+            if let Some(start_str) = idx_str.strip_suffix("..") {
+                if let Ok(start_idx) = start_str.parse::<usize>() {
+                    for slot in positionals.iter().skip(start_idx) {
+                        matched = true;
+                        if let Some(val) = slot {
+                            push_unique(&mut bound, val);
+                        } else {
+                            has_unknown = true;
+                        }
+                    }
+                    if positional_tainted_from.is_some() && saw_tainted_non_flag {
+                        matched = true;
+                        has_unknown = true;
+                    }
+                }
+            } else if let Ok(idx) = idx_str.parse::<usize>() {
                 if positional_tainted_from.is_some_and(|t| idx >= t) {
                     if saw_tainted_non_flag {
                         matched = true;
@@ -1563,6 +1679,10 @@ fn bind_io_specs(
             }
         } else if let Some(flag_name) = sel.strip_prefix("flag:") {
             in_flag_group = true;
+            if saw_unknown_before_dd {
+                matched = true;
+                has_unknown = true;
+            }
             if present_flags.contains(flag_name) {
                 matched = true;
             }
@@ -1575,6 +1695,10 @@ fn bind_io_specs(
                 }
             }
         } else if in_flag_group && sel.starts_with('-') {
+            if saw_unknown_before_dd {
+                matched = true;
+                has_unknown = true;
+            }
             if present_flags.contains(sel) {
                 matched = true;
             }
@@ -1633,20 +1757,20 @@ cmd "jj" {
 
 cmd "git" {
     cmd "status" { nusage-effect "read" authority="workspace" }
-    cmd "log" { nusage-effect "read" authority="workspace" }
-    cmd "diff" { nusage-effect "read" authority="workspace" writes="flag:--output" }
-    cmd "show" { nusage-effect "read" authority="workspace" }
+    cmd "log" { nusage-effect "read" authority="workspace" reads="flag:-O" writes="flag:--output" }
+    cmd "diff" { nusage-effect "read" authority="workspace" reads="flag:-O" writes="flag:--output" }
+    cmd "show" { nusage-effect "read" authority="workspace" reads="flag:-O" writes="flag:--output" }
     cmd "rev-parse" { nusage-effect "read" authority="workspace" }
     cmd "branch" { nusage-effect "read" authority="workspace" }
-    cmd "rev-list" { nusage-effect "read" authority="workspace" }
+    cmd "rev-list" { nusage-effect "read" authority="workspace" writes="flag:--output" }
     cmd "ls-files" { nusage-effect "read" authority="workspace" }
     cmd "ls-tree" { nusage-effect "read" authority="workspace" }
-    cmd "blame" { nusage-effect "read" authority="workspace" }
-    cmd "shortlog" { nusage-effect "read" authority="workspace" }
+    cmd "blame" { nusage-effect "read" authority="workspace" reads="flag:--ignore-revs-file,-S,--contents" writes="flag:--output" }
+    cmd "shortlog" { nusage-effect "read" authority="workspace" writes="flag:--output" }
     cmd "describe" { nusage-effect "read" authority="workspace" }
     cmd "cat-file" { nusage-effect "read" authority="workspace" }
     cmd "merge-base" { nusage-effect "read" authority="workspace" }
-    cmd "grep" { nusage-effect "read" authority="workspace" }
+    cmd "grep" { nusage-effect "read" authority="workspace" reads="flag:-f" }
     cmd "add" { nusage-effect "write" authority="workspace" }
     cmd "commit" { nusage-effect "write" authority="workspace" }
     cmd "reset" { nusage-effect "write" authority="workspace" }
@@ -1690,24 +1814,24 @@ cmd "mise" {
 }
 
 cmd "nus" {
-    cmd "generate" { nusage-effect "read" authority="workspace" reads="arg:0" writes="flag:-o,--out" }
-    cmd "spec" { nusage-effect "read" authority="workspace" reads="arg:0" }
-    cmd "model" { nusage-effect "read" authority="workspace" reads="arg:0" }
-    cmd "check" { nusage-effect "read" authority="workspace" reads="arg:0,arg:1" }
-    cmd "overlay" { nusage-effect "read" authority="workspace" reads="arg:0" }
+    cmd "generate" { nusage-effect "unknown" authority="external:nus-mount" reads="arg:0,flag:--overlay,--http,--protocol" writes="flag:-o,--out" }
+    cmd "spec" { nusage-effect "unknown" authority="external:nus-mount" reads="arg:0,flag:--overlay" }
+    cmd "model" { nusage-effect "unknown" authority="external:nus-mount" reads="arg:0,flag:--context,--overlay,--http,--protocol" }
+    cmd "check" { nusage-effect "unknown" authority="external:nus-mount" reads="arg:0,arg:1,flag:--overlay,--spec,--http,--protocol" }
+    cmd "overlay" { nusage-effect "unknown" authority="external:nus-mount" reads="arg:0,flag:--overlay" }
     cmd "merge-kdl" { nusage-effect "read" authority="workspace" reads="arg:0,arg:1,arg:2" writes="flag:-o,--out" }
     cmd "parse" { nusage-effect "read" authority="workspace" reads="arg:0" }
-    cmd "explain" { nusage-effect "read" authority="workspace" reads="arg:0" }
+    cmd "explain" { nusage-effect "unknown" authority="external:nus-mount" reads="arg:0,flag:--draft,--context,--overlay,--http,--protocol" }
     cmd "prelude" { nusage-effect "read" authority="workspace" reads="arg:0" }
     cmd "inspect" { nusage-effect "read" authority="workspace" reads="arg:0" }
-    cmd "plan" { nusage-effect "read" authority="workspace" reads="arg:0" }
-    cmd "validate" { nusage-effect "read" authority="workspace" reads="arg:0,arg:1" }
+    cmd "plan" { nusage-effect "unknown" authority="external:nus-plan" reads="arg:0,flag:--draft,--context,--spec,--workspace" }
+    cmd "validate" { nusage-effect "read" authority="workspace" reads="arg:0.." }
     cmd "schema-value" { nusage-effect "read" authority="workspace" reads="flag:--schema" }
     cmd "activate" { nusage-effect "pure" authority="workspace" }
     cmd "modules" { nusage-effect "observe" authority="env" }
     cmd "mise-context" { nusage-effect "observe" authority="env" }
     cmd "mise-output" { nusage-effect "delegate" authority="mise" }
-    cmd "observe" { nusage-effect "delegate" authority="nus" }
+    cmd "observe" { nusage-effect "delegate" authority="nus" reads="arg:0,flag:--draft,--context" }
     cmd "search" { nusage-effect "delegate" authority="nus" }
     cmd "lsp" { nusage-effect "unknown" authority="external:nus-lsp" }
     cmd "nu" { nusage-effect "unknown" authority="external:interpreter" }
@@ -1743,8 +1867,8 @@ cmd "nus" {
         cmd "close" { nusage-effect "mutate" authority="network" }
     }
     cmd "proto" {
-        cmd "encode" { nusage-effect "read" authority="workspace" }
-        cmd "decode" { nusage-effect "read" authority="workspace" }
+        cmd "encode" { nusage-effect "read" authority="workspace" reads="flag:--descriptor" }
+        cmd "decode" { nusage-effect "read" authority="workspace" reads="flag:--descriptor" }
     }
     cmd "grpc" {
         nusage-effect "mutate" authority="network"
@@ -1761,12 +1885,12 @@ cmd "usage" {
 }
 
 cmd "jsonschema" {
-    cmd "validate" { nusage-effect "pure" authority="workspace" reads="arg:0,arg:1" }
-    cmd "metaschema" { nusage-effect "pure" authority="workspace" reads="arg:0" }
+    cmd "validate" { nusage-effect "read" authority="workspace" reads="arg:0,arg:1" }
+    cmd "metaschema" { nusage-effect "read" authority="workspace" reads="arg:0" }
 }
 
 cmd "likec4" {
-    cmd "validate" { nusage-effect "pure" authority="workspace" reads="arg:0" }
+    cmd "validate" { nusage-effect "read" authority="workspace" reads="arg:0" }
     cmd "export" { nusage-effect "write" authority="workspace" }
 }
 
@@ -1801,7 +1925,6 @@ mod tests {
             "path join",
             "path basename",
             "default",
-            "format date",
             "let",
             "if",
             "match",
@@ -1811,7 +1934,13 @@ mod tests {
         }
 
         // Clock-dependent builtins are classified as clock observations (never Pure).
-        for cmd in ["into datetime", "seq date", "date now", "cal"] {
+        for cmd in [
+            "into datetime",
+            "seq date",
+            "date now",
+            "cal",
+            "format date",
+        ] {
             let eff = lookup_builtin_effect(cmd, None, "/repo");
             assert_eq!(
                 eff.kind,
@@ -1983,23 +2112,62 @@ mod tests {
                 EffectKind::Unknown,
                 "external:interpreter",
             ),
-            (&["check", "a.nu"][..], EffectKind::Read, "workspace"),
+            (
+                &["check", "a.nu"][..],
+                EffectKind::Unknown,
+                "external:nus-mount",
+            ),
             (&["inspect", "a.nu"][..], EffectKind::Read, "workspace"),
-            (&["model", "a.kdl"][..], EffectKind::Read, "workspace"),
-            (&["explain", "a.nu"][..], EffectKind::Read, "workspace"),
-            (&["plan", "a.nu"][..], EffectKind::Read, "workspace"),
+            (
+                &["model", "a.kdl"][..],
+                EffectKind::Unknown,
+                "external:nus-mount",
+            ),
+            (
+                &["explain", "a.nu"][..],
+                EffectKind::Unknown,
+                "external:nus-mount",
+            ),
+            (
+                &["plan", "a.nu"][..],
+                EffectKind::Unknown,
+                "external:nus-plan",
+            ),
             (&["validate", "a.kdl"][..], EffectKind::Read, "workspace"),
             (&["parse", "a.nu"][..], EffectKind::Read, "workspace"),
-            (&["spec", "a.nu"][..], EffectKind::Read, "workspace"),
+            (
+                &["spec", "a.nu"][..],
+                EffectKind::Unknown,
+                "external:nus-mount",
+            ),
             (&["prelude", "a.nu"][..], EffectKind::Read, "workspace"),
-            (&["generate", "a.kdl"][..], EffectKind::Read, "workspace"),
+            (
+                &["generate", "a.kdl"][..],
+                EffectKind::Unknown,
+                "external:nus-mount",
+            ),
             (
                 &["generate", "a.kdl", "-o", "out.nu"][..],
+                EffectKind::Unknown,
+                "external:nus-mount",
+            ),
+            (
+                &["generate", "a.kdl", "--out=out.nu"][..],
+                EffectKind::Unknown,
+                "external:nus-mount",
+            ),
+            (
+                &["merge-kdl", "a.kdl", "b.kdl", "c.kdl"][..],
+                EffectKind::Read,
+                "workspace",
+            ),
+            (
+                &["merge-kdl", "a.kdl", "b.kdl", "c.kdl", "-o", "out.kdl"][..],
                 EffectKind::Write,
                 "workspace",
             ),
             (
-                &["generate", "a.kdl", "--out=out.nu"][..],
+                &["merge-kdl", "a.kdl", "b.kdl", "c.kdl", "--out=out.kdl"][..],
                 EffectKind::Write,
                 "workspace",
             ),
@@ -2009,31 +2177,98 @@ mod tests {
             assert_eq!(res.authority, expected_auth, "nus {args:?}");
         }
 
-        // `nus generate` with an external output path escapes workspace authority.
+        // `nus generate` executes mounts (Unknown) AND binds all external inputs & outputs.
         let nus_gen_ext = cat.resolve_in(
             "nus",
             &s(&["generate", "input.kdl", "-o", "/tmp/out.nu"]),
             "/repo",
         );
-        assert_eq!(nus_gen_ext.kind, EffectKind::Mutate);
-        assert_eq!(nus_gen_ext.authority, "external-fs");
+        assert_eq!(nus_gen_ext.kind, EffectKind::Unknown);
         assert_eq!(nus_gen_ext.writes, s(&["/tmp/out.nu"]));
 
-        let nus_gen_ext_eq = cat.resolve_in(
-            "nus",
-            &s(&["generate", "input.kdl", "--out=/tmp/out.nu"]),
-            "/repo",
-        );
-        assert_eq!(nus_gen_ext_eq.kind, EffectKind::Mutate);
-        assert_eq!(nus_gen_ext_eq.authority, "external-fs");
+        let nus_gen_attached =
+            cat.resolve_in("nus", &s(&["generate", "input.kdl", "-o/tmp/x=y"]), "/repo");
+        assert_eq!(nus_gen_attached.kind, EffectKind::Unknown);
+        assert_eq!(nus_gen_attached.writes, s(&["/tmp/x=y"]));
 
-        let nus_gen_in = cat.resolve_in(
+        let nus_gen_overlay = cat.resolve_in(
             "nus",
-            &s(&["generate", "input.kdl", "-o", "/repo/out.nu"]),
+            &s(&["generate", "local.kdl", "--overlay", "/tmp/secret.kdl"]),
             "/repo",
         );
-        assert_eq!(nus_gen_in.kind, EffectKind::Write);
-        assert_eq!(nus_gen_in.authority, "workspace");
+        assert_eq!(nus_gen_overlay.kind, EffectKind::Unknown);
+        assert_eq!(nus_gen_overlay.reads, s(&["local.kdl", "/tmp/secret.kdl"]));
+
+        // `nus merge-kdl` stays workspace-read/write unless an attached or external output escapes.
+        let nus_merge_ext = cat.resolve_in(
+            "nus",
+            &s(&["merge-kdl", "a.kdl", "b.kdl", "c.kdl", "-o/tmp/x=y"]),
+            "/repo",
+        );
+        assert_eq!(nus_merge_ext.kind, EffectKind::Mutate);
+        assert_eq!(nus_merge_ext.authority, "external-fs");
+        assert_eq!(nus_merge_ext.writes, s(&["/tmp/x=y"]));
+
+        let nus_merge_in = cat.resolve_in(
+            "nus",
+            &s(&[
+                "merge-kdl",
+                "a.kdl",
+                "b.kdl",
+                "c.kdl",
+                "-o",
+                "/repo/out.kdl",
+            ]),
+            "/repo",
+        );
+        assert_eq!(nus_merge_in.kind, EffectKind::Write);
+        assert_eq!(nus_merge_in.authority, "workspace");
+
+        // `nus validate` checks all variadic document paths; `nus proto` binds `--descriptor`.
+        let nus_val_ext = cat.resolve_in(
+            "nus",
+            &s(&["validate", "schema.json", "a.json", "/tmp/secret.json"]),
+            "/repo",
+        );
+        assert_eq!(nus_val_ext.kind, EffectKind::Observe);
+        assert_eq!(nus_val_ext.authority, "external-fs");
+        assert!(nus_val_ext.reads.contains(&"/tmp/secret.json".to_string()));
+
+        let nus_proto_ext = cat.resolve_in(
+            "nus",
+            &s(&[
+                "proto",
+                "encode",
+                "--descriptor",
+                "/tmp/desc.binpb",
+                "--message",
+                "foo",
+            ]),
+            "/repo",
+        );
+        assert_eq!(nus_proto_ext.kind, EffectKind::Observe);
+        assert_eq!(nus_proto_ext.authority, "external-fs");
+
+        // `jsonschema validate` and `likec4 validate` read files from disk (Read, never Pure).
+        assert_eq!(
+            cat.resolve_in("jsonschema", &s(&["validate", "s.json", "d.json"]), "/repo")
+                .kind,
+            EffectKind::Read
+        );
+        assert_eq!(
+            cat.resolve_in(
+                "jsonschema",
+                &s(&["validate", "s.json", "/tmp/d.json"]),
+                "/repo"
+            )
+            .kind,
+            EffectKind::Observe
+        );
+        assert_eq!(
+            cat.resolve_in("likec4", &s(&["validate", "model.c4"]), "/repo")
+                .kind,
+            EffectKind::Read
+        );
 
         // `git` root has NO fallback `read` effect; unknown subcommand is Unknown.
         let git_unknown = cat.resolve("git", &s(&["some-custom-alias"]));
@@ -2072,11 +2307,39 @@ mod tests {
             let res = cat.resolve("git", &s(mut_args));
             assert_eq!(res.kind, EffectKind::Write, "git {mut_args:?}");
         }
-        // `git diff --output=/tmp/patch` writes outside the workspace.
-        let git_diff_ext =
-            cat.resolve_in("git", &s(&["diff", "--output=/tmp/patch.diff"]), "/repo");
-        assert_eq!(git_diff_ext.kind, EffectKind::Mutate);
-        assert_eq!(git_diff_ext.authority, "external-fs");
+        // `git diff`, `git log`, `git show`, `git rev-list`, `git shortlog`, and `git blame`
+        // all accept `--output=<file>` in native Git and escalate outside the workspace.
+        for args in [
+            &["diff", "--output=/tmp/patch.diff"][..],
+            &["log", "-1", "--output=/tmp/log"][..],
+            &["show", "--output=/tmp/patch"][..],
+            &["rev-list", "HEAD", "--output=/tmp/revs"][..],
+            &["shortlog", "-sn", "--output=/tmp/short"][..],
+            &["blame", "--output=/tmp/blame", "Cargo.toml"][..],
+        ] {
+            let res = cat.resolve_in("git", &s(args), "/repo");
+            assert_eq!(res.kind, EffectKind::Mutate, "git {args:?}");
+            assert_eq!(res.authority, "external-fs", "git {args:?}");
+            assert!(
+                !res.writes.is_empty(),
+                "expected write target for git {args:?}"
+            );
+        }
+
+        // Non-ASCII short options never panic on UTF-8 char boundaries.
+        let non_ascii = cat.resolve_in("git", &s(&["diff", "-é"]), "/repo");
+        assert_eq!(non_ascii.kind, EffectKind::Read);
+        let non_ascii_val = cat.resolve_in("git", &s(&["diff", "-é/tmp/x"]), "/repo");
+        assert_eq!(non_ascii_val.kind, EffectKind::Read);
+
+        // Unresolved spreads before `--` escalate conservatively on commands with write options.
+        let spread_before = cat.resolve_in("git", &s(&["diff", UNKNOWN_SPREAD_ARG]), "/repo");
+        assert_eq!(spread_before.kind, EffectKind::Unknown);
+        assert_eq!(spread_before.authority, "external-fs");
+        // Spread after `--` cannot inject flags.
+        let spread_after = cat.resolve_in("git", &s(&["diff", "--", UNKNOWN_SPREAD_ARG]), "/repo");
+        assert_eq!(spread_after.kind, EffectKind::Read);
+        assert_eq!(spread_after.authority, "workspace");
 
         // Subcommands that can mutate or write outside the workspace never understate as Read.
         for sub in ["tag", "stash"] {
@@ -2568,6 +2831,52 @@ cmd "custom" effect="read" {
             cat.resolve("mounted", &s(&["status"])).kind,
             EffectKind::Read
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_spec_native_effect_overrides_builtin_defaults_and_raw_graphql_never_weakens() {
+        let dir =
+            std::env::temp_dir().join(format!("nusage-catalog-precedence-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Explicit user spec with native `effect="destructive"` must override builtin `git status`.
+        let git_spec = dir.join("git.usage.kdl");
+        fs::write(
+            &git_spec,
+            "bin \"git\"\ncmd \"status\" effect=\"destructive\"\n",
+        )
+        .unwrap();
+
+        let mut cat = EffectCatalog::with_defaults();
+        assert_eq!(cat.resolve("git", &s(&["status"])).kind, EffectKind::Read);
+        cat.load_spec_file(&git_spec).unwrap();
+        let overridden = cat.resolve("git", &s(&["status"]));
+        assert_eq!(
+            overridden.kind,
+            EffectKind::Mutate,
+            "user spec effect=\"destructive\" must override builtin read/workspace default"
+        );
+
+        // Even if a pre-existing `.usage.kdl` carries `effect="read"` on a `raw=#true` GraphQL
+        // runner, the catalog must NEVER weaken it to Observe/Read.
+        let gql_spec = dir.join("legacy-gql.usage.kdl");
+        fs::write(
+            &gql_spec,
+            "bin \"legacy-gql\"\ncmd \"query\" effect=\"read\" {\n    arg \"<query>\"\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("legacy-gql.graphql.kdl"),
+            "endpoint \"https://api.example.com/graphql\"\ncmd \"query\" raw=#true {\n    query_arg \"query\"\n}\n",
+        )
+        .unwrap();
+        cat.load_spec_file(&gql_spec).unwrap();
+        let raw_gql = cat.resolve("legacy-gql", &s(&["query", "mutation { deleteAll }"]));
+        assert_eq!(raw_gql.kind, EffectKind::Unknown);
+        assert_eq!(raw_gql.authority, "network");
 
         let _ = fs::remove_dir_all(&dir);
     }

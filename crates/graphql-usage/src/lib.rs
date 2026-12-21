@@ -644,10 +644,10 @@ fn transform_schema(schema: &Schema, options: &Options) -> Result<Transformed, E
     } else {
         "query"
     };
-    let mut raw_spec = Node::new("cmd")
-        .arg(raw_cmd_name)
-        .prop("help", "Execute an ad-hoc GraphQL query document")
-        .prop("effect", "read");
+    let mut raw_spec = Node::new("cmd").arg(raw_cmd_name).prop(
+        "help",
+        "Execute an ad-hoc GraphQL query or mutation document",
+    );
     raw_spec.push(
         Node::new("flag")
             .arg("--variables <json>")
@@ -1538,6 +1538,10 @@ mod tests {
         assert!(parsed.cmd.subcommands.contains_key("trace"));
         assert!(parsed.cmd.subcommands.contains_key("clear-signals"));
         assert!(parsed.cmd.subcommands.contains_key("query"));
+        assert!(
+            parsed.cmd.subcommands["query"].effect.is_none(),
+            "raw GraphQL runner accepts arbitrary mutations and must not declare effect=\"read\""
+        );
 
         // `traces` safely unwraps `items { traceId serviceName hasError __EXTRA__ }` and exposes `--select spans`.
         assert!(out.graphql.contains("default_selection \"items { traceId serviceName hasError __EXTRA__ } hasNextPage endCursor\""));

@@ -599,6 +599,15 @@ pub fn script_bindings_at(path: &Path, source: &str) -> Result<ScriptBindings, S
     ))
 }
 
+/// The first positional parameter of `main` that receives `$usage` when `run <script> $usage` invokes the script.
+pub(crate) fn main_usage_param(
+    sig: &nu_protocol::Signature,
+) -> Option<&nu_protocol::PositionalArg> {
+    sig.required_positional
+        .first()
+        .or_else(|| sig.optional_positional.first())
+}
+
 fn parse_bindings(
     working_set: &mut StateWorkingSet<'_>,
     file: Option<&str>,
@@ -608,10 +617,9 @@ fn parse_bindings(
     let mise = host_record(working_set, "mise");
     let full_source = format!("{ATTR_PREAMBLE}{source}");
     let block = nu_parser::parse(working_set, file, full_source.as_bytes(), false);
-    let main_takes_arg = working_set.find_decl(b"main").is_some_and(|id| {
-        let sig = working_set.get_decl(id).signature();
-        !sig.required_positional.is_empty() || !sig.optional_positional.is_empty()
-    });
+    let main_takes_arg = working_set
+        .find_decl(b"main")
+        .is_some_and(|id| main_usage_param(&working_set.get_decl(id).signature()).is_some());
     let captures_mise =
         |block: &nu_protocol::ast::Block| block.captures.iter().any(|(id, _)| *id == mise);
     ScriptBindings {
@@ -785,14 +793,12 @@ pub fn check_script_syntax(
             user_block.pipelines = user_pipelines;
             let mut reads = handler_reads(&working_set, &user_block, usage_vid);
 
-            // Also check `def main [usage]` (plain script entrypoint receiving `$usage`).
+            // Also check `def main [usage]` / `def main [usage?]` / `def main [usage = {}]`
+            // using the exact same positional binding rule as runtime (`main_usage_param`).
             if let Some(main_id) = working_set.find_decl(b"main") {
                 let decl = working_set.get_decl(main_id);
                 let sig = decl.signature();
-                if let [param] = sig.required_positional.as_slice()
-                    && sig.optional_positional.is_empty()
-                    && sig.rest_positional.is_none()
-                    && sig.named.iter().all(|f| f.long == "help")
+                if let Some(param) = main_usage_param(&sig)
                     && matches!(param.shape.to_type(), Type::Any | Type::Record(_))
                     && let Some(param_vid) = param.var_id
                     && let Some(bid) = decl.block_id()
@@ -1145,6 +1151,28 @@ export def "repo list" [request] {
         assert!(
             ext_errs.is_empty(),
             "expected permitted hidden/ancestor/external fields to pass, got: {ext_errs:?}"
+        );
+
+        // Optional and default-valued `def main` parameters receive `$usage` checking just like required `[usage]`.
+        for main_def in [
+            "def main [usage?] { $usage.args.typo }\n",
+            "def main [usage = {}] { $usage.args.typo }\n",
+            "def main [u?] { $u.args.typo }\n",
+        ] {
+            let src = format!("{prelude}\n{main_def}");
+            let errs = check_script_syntax(&src, None, &[], true, &closed_policy);
+            assert!(
+                errs.iter().any(|e| e.code == "undeclared_usage_field"
+                    && e.message.contains("$usage.args.typo")),
+                "expected undeclared_usage_field for `{main_def}`, got: {errs:?}"
+            );
+        }
+
+        let valid_opt_main = format!("{prelude}\ndef main [usage?] {{ $usage.args.name }}\n");
+        let ok_opt = check_script_syntax(&valid_opt_main, None, &[], true, &closed_policy);
+        assert!(
+            ok_opt.is_empty(),
+            "expected valid optional main param to pass, got: {ok_opt:?}"
         );
     }
 }

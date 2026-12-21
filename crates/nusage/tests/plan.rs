@@ -1177,3 +1177,107 @@ fn plan_rejects_script_in_usage_specs_and_never_executes_mount_command() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn plan_strict_rejects_graphql_usage_generated_raw_query_mutations_and_honors_spec_overrides() {
+    let dir = std::env::temp_dir().join(format!(
+        "nusage-plan-gql-and-override-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("schemas")).unwrap();
+
+    // 1. Exercise an actual `graphql-usage`-generated `.usage.kdl` + `.graphql.kdl` pair on
+    //    `^gql query "mutation { deleteAll }"`.
+    let sdl = r#"
+        type Query { viewer: String }
+        type Mutation { deleteAll: Boolean }
+    "#;
+    let generated = graphql_usage::transform_sdl(
+        sdl,
+        &graphql_usage::Options {
+            name: Some("gql".into()),
+            endpoint: Some("https://api.example.com/graphql".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let gql_spec = dir.join("gql.usage.kdl");
+    std::fs::write(&gql_spec, &generated.spec).unwrap();
+    std::fs::write(dir.join("gql.graphql.kdl"), &generated.graphql).unwrap();
+    for (rel, schema) in &generated.schemas {
+        std::fs::write(dir.join(rel), serde_json::to_string_pretty(schema).unwrap()).unwrap();
+    }
+
+    let gql_script = dir.join("mutate.nu");
+    std::fs::write(
+        &gql_script,
+        "#!/usr/bin/env nus\n^gql query \"mutation { deleteAll }\"\n",
+    )
+    .unwrap();
+
+    let gql_report = plan(
+        &gql_script,
+        &PlanOptions {
+            specs: vec![gql_spec.clone()],
+            tools: vec!["gql".into()],
+            workspace_root: Some(dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(gql_report.partial_eval.verdict, "unknown");
+    assert_eq!(gql_report.analysis.effect_status, EffectStatus::Unknown);
+    assert!(!gql_report.analysis.pure);
+    assert_eq!(
+        gql_report.partial_eval.concrete_calls[0].authority,
+        "network"
+    );
+
+    let strict_gql = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "plan",
+            "--strict",
+            "--tool",
+            "gql",
+            "--spec",
+            gql_spec.to_str().unwrap(),
+            gql_script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !strict_gql.status.success(),
+        "nus plan --strict must reject raw GraphQL mutation escape hatch: stdout={}",
+        String::from_utf8_lossy(&strict_gql.stdout)
+    );
+
+    // 2. User `--spec` declaring `bin "git"\ncmd "status" effect="destructive"` overrides builtin read/workspace.
+    let git_spec = dir.join("git.usage.kdl");
+    std::fs::write(
+        &git_spec,
+        "bin \"git\"\ncmd \"status\" effect=\"destructive\"\n",
+    )
+    .unwrap();
+    let git_script = dir.join("git_status.nu");
+    std::fs::write(&git_script, "#!/usr/bin/env nus\n^git status\n").unwrap();
+
+    let git_report = plan(
+        &git_script,
+        &PlanOptions {
+            specs: vec![git_spec],
+            tools: vec!["git".into()],
+            workspace_root: Some(dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(git_report.static_audit.verdict, "mutate");
+    assert_eq!(git_report.partial_eval.verdict, "mutate");
+    assert_eq!(
+        git_report.partial_eval.concrete_calls[0].kind,
+        nusage_spec::EffectKind::Mutate
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

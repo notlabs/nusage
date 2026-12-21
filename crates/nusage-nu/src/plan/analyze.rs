@@ -4,14 +4,15 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use nu_protocol::ast::{
-    Argument, Block, Call, Expr, Expression, ExternalArgument, ListItem, PathMember, RecordItem,
+    Argument, Block, Call, Expr, Expression, ExternalArgument, ListItem, PathMember,
+    PipelineRedirection, RecordItem, RedirectionTarget,
 };
 use nu_protocol::{BlockId, DeclId, Type, VarId};
 use nusage_spec::EffectKind;
 
 use super::catalog::{
-    EffectCatalog, FsNamedFlag, accepts_optional_closure_callback, classify_effects,
-    classify_fs_named_flag, lookup_builtin_effect_io,
+    EffectCatalog, FsNamedFlag, UNKNOWN_SPREAD_ARG, accepts_optional_closure_callback,
+    classify_effects, classify_fs_named_flag, is_external_fs_path, lookup_builtin_effect_io,
 };
 use super::{
     ConstFunction, EffectEntry, EnvRead, Gate, MiseTaskCall, ParsedProgram, PlanDiagnostic,
@@ -300,9 +301,56 @@ fn walk_block_ref(
             }
             ctx.at_entrypoint_pipeline_head = is_entrypoint && idx == 0;
             walk_expr(ctx, &elem.expr, guard, state);
+            if let Some(redir) = &elem.redirection {
+                walk_redirection(ctx, redir, guard, state);
+            }
         }
     }
     ctx.at_entrypoint_pipeline_head = prev_head;
+}
+
+fn walk_redirection(
+    ctx: &mut AuditCtx<'_>,
+    redir: &PipelineRedirection,
+    guard: Option<&str>,
+    state: &mut AuditState,
+) {
+    let targets: [&RedirectionTarget; 2] = match redir {
+        PipelineRedirection::Single { target, .. } => [target, target],
+        PipelineRedirection::Separate { out, err } => [out, err],
+    };
+    let count = match redir {
+        PipelineRedirection::Single { .. } => 1,
+        PipelineRedirection::Separate { .. } => 2,
+    };
+    for target in &targets[..count] {
+        if let RedirectionTarget::File { expr, span, .. } = target {
+            walk_expr(ctx, expr, guard, state);
+            let path = static_literal_string(expr);
+            let ext = path
+                .as_deref()
+                .is_none_or(|p| is_external_fs_path(p, ctx.workspace_root));
+            let writes = path.clone().into_iter().collect();
+            state.push_effect(
+                EffectEntry {
+                    kind: if ext {
+                        EffectKind::Mutate
+                    } else {
+                        EffectKind::Write
+                    },
+                    authority: if ext { "external-fs" } else { "workspace" }.into(),
+                    command: "redirection".into(),
+                    args_summary: path,
+                    escaped: false,
+                    guard: None,
+                    reads: Vec::new(),
+                    writes,
+                    line: ctx.prog.line_of(*span),
+                },
+                guard,
+            );
+        }
+    }
 }
 
 fn walk_expr(
@@ -494,7 +542,7 @@ fn walk_external_call(
             }
             ExternalArgument::Spread(e) => {
                 walk_expr(ctx, e, guard, state);
-                arg_strings.push("<unknown>".into());
+                arg_strings.push(UNKNOWN_SPREAD_ARG.into());
             }
         }
     }
@@ -703,11 +751,11 @@ fn walk_call(
             }
             if let Some(catch_e) = call.positional_iter().nth(1) {
                 let catch_guard = join_guard(guard, "catch");
-                walk_expr(ctx, catch_e, Some(&catch_guard), state);
+                walk_try_clause(ctx, catch_e, line, Some(&catch_guard), state);
             }
             if let Some(finally_e) = call.positional_iter().nth(2) {
                 let finally_guard = join_guard(guard, "finally");
-                walk_expr(ctx, finally_e, Some(&finally_guard), state);
+                walk_try_clause(ctx, finally_e, line, Some(&finally_guard), state);
             }
             return;
         }
@@ -814,7 +862,7 @@ fn walk_call(
                             );
                         }
                     }
-                    Argument::Spread(_) => arg_strings.push("<unknown>".into()),
+                    Argument::Spread(_) => arg_strings.push(UNKNOWN_SPREAD_ARG.into()),
                 }
             }
             record_cli_invocation(ctx, bin, &arg_strings, false, line, guard, state);
@@ -986,7 +1034,8 @@ fn walk_call(
         &write_refs,
         ctx.workspace_root,
     );
-    if (has_callable_arg || (accepts_optional_closure_callback(&name) && may_have_callable_arg))
+    if accepts_optional_closure_callback(&name)
+        && (has_callable_arg || may_have_callable_arg)
         && eff.kind == EffectKind::Pure
     {
         eff.kind = EffectKind::Unknown;
@@ -1013,6 +1062,36 @@ fn walk_call(
                 guard: None,
                 reads: eff.reads,
                 writes: eff.writes,
+                line,
+            },
+            guard,
+        );
+    }
+}
+
+fn walk_try_clause(
+    ctx: &mut AuditCtx<'_>,
+    expr: &Expression,
+    line: usize,
+    guard: Option<&str>,
+    state: &mut AuditState,
+) {
+    let inner = match &expr.expr {
+        Expr::Keyword(kw) => &kw.expr,
+        _ => expr,
+    };
+    walk_expr(ctx, inner, guard, state);
+    if !matches!(inner.expr, Expr::Block(_) | Expr::Closure(_)) {
+        state.push_effect(
+            EffectEntry {
+                kind: EffectKind::Unknown,
+                authority: "nu:dynamic".into(),
+                command: "try".into(),
+                args_summary: Some(ctx.prog.span_text(inner.span)),
+                escaped: false,
+                guard: None,
+                reads: Vec::new(),
+                writes: Vec::new(),
                 line,
             },
             guard,

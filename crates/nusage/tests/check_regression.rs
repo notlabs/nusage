@@ -397,5 +397,49 @@ export def apply [usage] {
         String::from_utf8_lossy(&out.stderr)
     );
 
+    // 6. Optional and default-valued `def main` parameters still receive `$usage` field checking.
+    for (filename, main_sig) in [
+        ("opt_main_typo.nu", "def main [usage?] { $usage.args.typo }"),
+        (
+            "default_main_typo.nu",
+            "def main [usage = {}] { $usage.args.typo }",
+        ),
+    ] {
+        let script = dir.join(filename);
+        fs::write(
+            &script,
+            format!("#!/usr/bin/env nus\n#USAGE arg \"<name>\"\n{main_sig}\n"),
+        )
+        .unwrap();
+        let res = Command::new(nus)
+            .args(["check"])
+            .arg(&script)
+            .output()
+            .unwrap();
+        assert!(
+            !res.status.success(),
+            "nus check must reject undeclared $usage.args.typo in `{main_sig}`"
+        );
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(stderr.contains("$usage.args.typo"), "{stderr}");
+    }
+
+    let opt_main_ok = dir.join("opt_main_ok.nu");
+    fs::write(
+        &opt_main_ok,
+        "#!/usr/bin/env nus\n#USAGE arg \"<name>\"\ndef main [usage?] { $usage.args.name }\n",
+    )
+    .unwrap();
+    let res_ok = Command::new(nus)
+        .args(["check"])
+        .arg(&opt_main_ok)
+        .output()
+        .unwrap();
+    assert!(
+        res_ok.status.success(),
+        "expected valid optional main param script to pass nus check:\n{}",
+        String::from_utf8_lossy(&res_ok.stderr)
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }

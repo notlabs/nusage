@@ -1025,7 +1025,7 @@ impl ErrorChecker<'_> {
                 ExternalArgument::Regular(e) => {
                     static_literal_string(e).unwrap_or_else(|| "<unknown>".into())
                 }
-                ExternalArgument::Spread(_) => "<unknown>".into(),
+                ExternalArgument::Spread(_) => super::catalog::UNKNOWN_SPREAD_ARG.into(),
             })
             .collect();
         let line = self.prog.line_of(expr.span);
@@ -1035,7 +1035,12 @@ impl ErrorChecker<'_> {
             }
             let sub_label: Vec<&str> = arg_strings
                 .iter()
-                .take_while(|a| !a.starts_with('-') && !a.starts_with('$') && *a != "<unknown>")
+                .take_while(|a| {
+                    !a.starts_with('-')
+                        && !a.starts_with('$')
+                        && *a != "<unknown>"
+                        && *a != super::catalog::UNKNOWN_SPREAD_ARG
+                })
                 .take(3)
                 .map(String::as_str)
                 .collect();
@@ -1100,7 +1105,11 @@ impl ErrorChecker<'_> {
             && let Some(mut dir) = resolved.parent().map(Path::to_path_buf)
         {
             for word in rest_args {
-                if word.starts_with('-') || word.starts_with('$') || word == "<unknown>" {
+                if word.starts_with('-')
+                    || word.starts_with('$')
+                    || word == "<unknown>"
+                    || word == super::catalog::UNKNOWN_SPREAD_ARG
+                {
                     break;
                 }
                 let leaf = dir.join(format!("{word}.nu"));
