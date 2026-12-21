@@ -2306,17 +2306,15 @@ impl Reader<'_> {
         false
     }
 
-    /// When every valid instance of `branch` MUST contain `prop_name` equal to one of a finite set of primitive JSON literals, return that exact set.
+    /// When every valid instance of `branch` MUST contain `prop_name` equal to one of a finite set of supported discriminator literals, return that exact set.
     fn branch_required_literal_values(
         &self,
         branch: &MergedNode,
         prop_name: &str,
     ) -> Option<Vec<Json>> {
-        if let Some(Json::Object(o)) = &branch.const_value
-            && let Some(v) = o.get(prop_name)
-            && is_primitive_json(v)
-        {
-            return Some(vec![v.clone()]);
+        if let Some(Json::Object(o)) = &branch.const_value {
+            let v = o.get(prop_name)?;
+            return is_supported_discriminator_literal(v).then(|| vec![v.clone()]);
         }
         if let Some(en) = &branch.enum_values
             && !en.is_empty()
@@ -2325,7 +2323,7 @@ impl Reader<'_> {
             let mut all_ok = true;
             for item in en {
                 if let Some(v) = item.as_object().and_then(|o| o.get(prop_name))
-                    && is_primitive_json(v)
+                    && is_supported_discriminator_literal(v)
                 {
                     if !vals.iter().any(|prev| json_values_equal(prev, v)) {
                         vals.push(v.clone());
@@ -2351,7 +2349,7 @@ impl Reader<'_> {
 
     /// Verify that `tags` on `prop_name` unambiguously identify branch membership across all non-null members:
     ///
-    /// 1. Tag sets are pairwise disjoint across branches.
+    /// 1. Every tag is a supported discriminator literal (string, exact `i64`, bool, or null) and tag sets are pairwise disjoint across branches.
     /// 2. For every branch `idx` and tag value `T` in `tags[idx]`, EVERY OTHER branch in the union unconditionally rejects `prop_name == T` (via `const`, `enum`, type exclusion, or forbidding the property).
     /// 3. Every branch carrying conversions MUST require `prop_name` and restrict it to a subset of `tags[idx]`, so `Step::When` never misses or mis-triggers on a valid document.
     fn discriminator_is_unambiguous(
@@ -2368,7 +2366,8 @@ impl Reader<'_> {
             let Some(branch_tags) = &tags[idx] else {
                 return false;
             };
-            if branch_tags.is_empty() {
+            if branch_tags.is_empty() || !branch_tags.iter().all(is_supported_discriminator_literal)
+            {
                 return false;
             }
             for &other_idx in non_null_indices {
@@ -2556,20 +2555,17 @@ impl Reader<'_> {
             }
         };
         if let Some(c) = merged.const_value {
-            if is_primitive_json(&c) && matches_ty(&c) {
+            if matches_ty(&c) && is_supported_discriminator_literal(&c) {
                 return Some(vec![c]);
             }
             return None;
         }
         if let Some(arr) = merged.enum_values {
-            let kept: Vec<Json> = arr
-                .into_iter()
-                .filter(|v| is_primitive_json(v) && matches_ty(v))
-                .collect();
-            if !kept.is_empty() {
-                return Some(kept);
+            let admissible: Vec<Json> = arr.into_iter().filter(&matches_ty).collect();
+            if admissible.is_empty() || !admissible.iter().all(is_supported_discriminator_literal) {
+                return None;
             }
-            return None;
+            return Some(admissible);
         }
         for u in &merged.unions {
             if u.members.is_empty() {
@@ -2647,13 +2643,29 @@ impl Reader<'_> {
     }
 
     fn object(&mut self, merged: &MergedNode, place: &Place) -> Result<String, Error> {
+        let allowed_literal_objs: Option<Vec<&serde_json::Map<String, Json>>> =
+            if let Some(Json::Object(obj)) = &merged.const_value {
+                Some(vec![obj])
+            } else {
+                merged.enum_values.as_ref().map(|values| {
+                    values
+                        .iter()
+                        .filter_map(Json::as_object)
+                        .filter(|obj| self.object_literal_compatible(merged, obj, place))
+                        .collect()
+                })
+            };
         let mut columns = Vec::new();
         let mut fixed_names = Vec::new();
         if let Some(properties) = &merged.properties {
             for (name, prop_expr) in properties {
                 fixed_names.push(name.clone());
                 let optional = !merged.required.iter().any(|r| r == name);
-                let filled = optional && place.reached();
+                let forbidden_by_container_literal = optional
+                    && allowed_literal_objs
+                        .as_ref()
+                        .is_some_and(|objs| !objs.iter().any(|obj| obj.contains_key(name)));
+                let filled = optional && place.reached() && !forbidden_by_container_literal;
                 let field = place.field(name, optional, filled);
                 let fills_len = self.fills.len();
                 let convs_len = self.conversions.len();
@@ -2677,6 +2689,13 @@ impl Reader<'_> {
                     }
                     Err(err) => return Err(err),
                 };
+                if forbidden_by_container_literal {
+                    // Optional properties absent from every valid container literal cannot appear
+                    // in any valid instance, so drop any fills or conversions under them.
+                    self.fills.truncate(fills_len);
+                    self.conversions.truncate(convs_len);
+                    continue;
+                }
                 if !optional {
                     columns.push(format!("{}: {ty}", column(name)));
                 } else if filled {
@@ -3028,11 +3047,14 @@ fn json_values_equal(a: &Json, b: &Json) -> bool {
     }
 }
 
-fn is_primitive_json(v: &Json) -> bool {
-    matches!(
-        v,
-        Json::Null | Json::Bool(_) | Json::Number(_) | Json::String(_)
-    )
+/// Whether `v` is supported as an exact discriminator guard literal in generated Nushell code.
+/// Excludes containers (`Array`/`Object`) and floating-point / out-of-`i64`-range JSON numbers so Nushell's approximate float `==` cannot conflate distinct numeric branches.
+fn is_supported_discriminator_literal(v: &Json) -> bool {
+    match v {
+        Json::Null | Json::Bool(_) | Json::String(_) => true,
+        Json::Number(n) => n.as_i64().is_some(),
+        Json::Array(_) | Json::Object(_) => false,
+    }
 }
 
 fn tag_sets_disjoint(sets: &[Option<Vec<Json>>]) -> bool {
@@ -4690,5 +4712,228 @@ mod tests {
             shape(r#"{"type":"array","minItems":2,"const":[1]}"#),
             Err(Error::Unsatisfiable { .. })
         ));
+    }
+
+    #[test]
+    fn mixed_type_discriminator_enum_rejects_incomplete_non_primitive_tags() {
+        // Re-review #4 blocker 1: `kind: {"enum": ["a", {}]}` still admits `{}`, which cannot be
+        // guarded as a discriminator literal, so the union must fail with `ConvertedInUnion`.
+        let mixed_obj = r#"{
+            "oneOf": [
+                {
+                    "type": "object",
+                    "required": ["kind", "n"],
+                    "properties": {
+                        "kind": {"enum": ["a", {}]},
+                        "n": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+                    }
+                },
+                {
+                    "type": "object",
+                    "required": ["kind", "n"],
+                    "properties": {
+                        "kind": {"const": "b"},
+                        "n": {"type": "integer"}
+                    }
+                }
+            ]
+        }"#;
+        assert!(matches!(
+            shape(mixed_obj),
+            Err(Error::ConvertedInUnion { .. })
+        ));
+
+        let mixed_arr = r#"{
+            "oneOf": [
+                {
+                    "type": "object",
+                    "required": ["kind", "n"],
+                    "properties": {
+                        "kind": {"enum": ["a", []]},
+                        "n": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+                    }
+                },
+                {
+                    "type": "object",
+                    "required": ["kind", "n"],
+                    "properties": {
+                        "kind": {"const": "b"},
+                        "n": {"type": "integer"}
+                    }
+                }
+            ]
+        }"#;
+        assert!(matches!(
+            shape(mixed_arr),
+            Err(Error::ConvertedInUnion { .. })
+        ));
+
+        // When `"type": "string"` narrows `enum: ["a", {}]` so `{}` is inadmissible, `"a"` is complete.
+        let narrowed = r#"{
+            "oneOf": [
+                {
+                    "type": "object",
+                    "required": ["kind", "n"],
+                    "properties": {
+                        "kind": {"type": "string", "enum": ["a", {}]},
+                        "n": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+                    }
+                },
+                {
+                    "type": "object",
+                    "required": ["kind", "n"],
+                    "properties": {
+                        "kind": {"const": "b"},
+                        "n": {"type": "integer"}
+                    }
+                }
+            ]
+        }"#;
+        let s = shape(narrowed).unwrap();
+        assert_eq!(s.conversions.len(), 1);
+        assert_eq!(
+            s.conversions[0].steps,
+            vec![
+                Step::When {
+                    field: "kind".into(),
+                    values: vec![Json::String("a".into())],
+                },
+                Step::Field {
+                    name: "n".into(),
+                    optional: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn floating_point_discriminator_tags_are_rejected_while_exact_integers_work() {
+        // Re-review #4 blocker 2: `1.0` vs `1.0000000000000002` (and exact int `1` vs float
+        // `1.0000000000000002`) must be rejected with `ConvertedInUnion` so Nu float `==` cannot
+        // conflate branches.
+        let float_vs_float = r#"{
+            "oneOf": [
+                {
+                    "type": "object",
+                    "required": ["kind", "n"],
+                    "properties": {
+                        "kind": {"const": 1.0},
+                        "n": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+                    }
+                },
+                {
+                    "type": "object",
+                    "required": ["kind", "n"],
+                    "properties": {
+                        "kind": {"const": 1.0000000000000002},
+                        "n": {"type": "integer"}
+                    }
+                }
+            ]
+        }"#;
+        assert!(matches!(
+            shape(float_vs_float),
+            Err(Error::ConvertedInUnion { .. })
+        ));
+
+        let int_vs_float = r#"{
+            "oneOf": [
+                {
+                    "type": "object",
+                    "required": ["kind", "n"],
+                    "properties": {
+                        "kind": {"const": 1},
+                        "n": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+                    }
+                },
+                {
+                    "type": "object",
+                    "required": ["kind", "n"],
+                    "properties": {
+                        "kind": {"const": 1.0000000000000002},
+                        "n": {"type": "integer"}
+                    }
+                }
+            ]
+        }"#;
+        assert!(matches!(
+            shape(int_vs_float),
+            Err(Error::ConvertedInUnion { .. })
+        ));
+
+        // Exact `i64` integer discriminators (`1` vs `2`) remain supported.
+        let int_vs_int = r#"{
+            "oneOf": [
+                {
+                    "type": "object",
+                    "required": ["kind", "n"],
+                    "properties": {
+                        "kind": {"const": 1},
+                        "n": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+                    }
+                },
+                {
+                    "type": "object",
+                    "required": ["kind", "n"],
+                    "properties": {
+                        "kind": {"const": 2},
+                        "n": {"type": "integer"}
+                    }
+                }
+            ]
+        }"#;
+        let s = shape(int_vs_int).unwrap();
+        assert_eq!(s.conversions.len(), 1);
+        assert_eq!(
+            s.conversions[0].steps,
+            vec![
+                Step::When {
+                    field: "kind".into(),
+                    values: vec![Json::from(1)],
+                },
+                Step::Field {
+                    name: "n".into(),
+                    optional: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn container_literals_omit_synthetic_fills_for_forbidden_optional_properties() {
+        // Re-review #4 blocker 4: `const: {}` must not emit a synthetic fill for absent `x`.
+        let const_empty = r#"{
+            "type": "object",
+            "properties": {"x": {"type": ["string", "null"]}},
+            "const": {}
+        }"#;
+        let s = shape(const_empty).unwrap();
+        assert_eq!(s.ty.0, "record");
+        assert!(s.fills.is_empty(), "{:?}", s.fills);
+
+        // `enum: [{"n": 1}]` preserves `n` conversion/fill while omitting forbidden `x`.
+        let enum_n = r#"{
+            "type": "object",
+            "properties": {
+                "n": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}},
+                "x": {"type": ["string", "null"]}
+            },
+            "enum": [{"n": 1}]
+        }"#;
+        let s = shape(enum_n).unwrap();
+        assert_eq!(s.ty.0, "record<n: oneof<duration, nothing>>");
+        assert_eq!(s.fills, vec![fill(&["n"], &[], &[])]);
+        assert_eq!(s.conversions.len(), 1);
+        assert_eq!(s.conversions[0].path, vec!["n"]);
+
+        // `const: {"x": null}` explicitly includes `x`, so its fill and column stay present.
+        let const_null_x = r#"{
+            "type": "object",
+            "properties": {"x": {"type": ["string", "null"]}},
+            "const": {"x": null}
+        }"#;
+        let s = shape(const_null_x).unwrap();
+        assert_eq!(s.ty.0, "record<x: oneof<string, nothing>>");
+        assert_eq!(s.fills, vec![fill(&["x"], &[], &[])]);
     }
 }

@@ -1121,13 +1121,63 @@ fn nuon_str(text: &str) -> String {
     nusage_nu::nuon(&Value::string(text, Span::unknown()))
 }
 
-fn json_literal_to_nu(value: &serde_json::Value) -> String {
+/// Compare an exact `i64` against an `f64` without precision loss above `2^53`.
+fn exact_i64_eq_f64(i: i64, f: f64) -> bool {
+    const MIN_I64_F64: f64 = i64::MIN as f64;
+    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+    f.is_finite() && f.fract() == 0.0 && (MIN_I64_F64..TWO_POW_63).contains(&f) && (f as i64) == i
+}
+
+/// Exact Nushell predicate testing whether `$__tag` matches a JSON discriminator literal without triggering Nushell's approximate float `==` tolerance.
+fn nu_tag_matches_literal(value: &serde_json::Value) -> String {
     match value {
-        serde_json::Value::Null => "null".to_string(),
-        serde_json::Value::Bool(b) => b.to_string(),
-        serde_json::Value::Number(n) => n.to_string(),
-        serde_json::Value::String(s) => nuon_str(s),
-        other => nuon_str(&other.to_string()),
+        serde_json::Value::Null => r#"(($__tag | describe) == "nothing")"#.to_string(),
+        serde_json::Value::Bool(b) => {
+            format!(r#"(($__tag | describe) == "bool" and $__tag == {b})"#)
+        }
+        serde_json::Value::String(s) => {
+            format!(
+                r#"(($__tag | describe) == "string" and $__tag == {})"#,
+                nuon_str(s)
+            )
+        }
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                if i == 0 {
+                    r#"((($__tag | describe) == "int" and $__tag == 0) or (($__tag | describe) == "float" and (($__tag | into string) in ["0", "-0"])))"#.to_string()
+                } else if exact_i64_eq_f64(i, i as f64) {
+                    let f_str = nuon_str(&(i as f64).to_string());
+                    format!(
+                        r#"((($__tag | describe) == "int" and $__tag == {i}) or (($__tag | describe) == "float" and ($__tag | into string) == {f_str}))"#
+                    )
+                } else {
+                    format!(r#"(($__tag | describe) == "int" and $__tag == {i})"#)
+                }
+            } else if let Some(f) = n.as_f64() {
+                const MIN_I64_F64: f64 = i64::MIN as f64;
+                const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+                if f == 0.0 {
+                    r#"((($__tag | describe) == "int" and $__tag == 0) or (($__tag | describe) == "float" and (($__tag | into string) in ["0", "-0"])))"#.to_string()
+                } else if f.is_finite()
+                    && f.fract() == 0.0
+                    && (MIN_I64_F64..TWO_POW_63).contains(&f)
+                {
+                    let i = f as i64;
+                    let f_str = nuon_str(&f.to_string());
+                    format!(
+                        r#"((($__tag | describe) == "int" and $__tag == {i}) or (($__tag | describe) == "float" and ($__tag | into string) == {f_str}))"#
+                    )
+                } else {
+                    let f_str = nuon_str(&f.to_string());
+                    format!(
+                        r#"(($__tag | describe) == "float" and ($__tag | into string) == {f_str})"#
+                    )
+                }
+            } else {
+                "false".to_string()
+            }
+        }
+        _ => "false".to_string(),
     }
 }
 
@@ -1203,14 +1253,15 @@ fn step_stage(steps: &[Step], conversion: &Conversion) -> Result<Expr, SyntaxErr
             )))
         }
         Step::When { field, values } => {
+            let key_lit = nuon_str(field);
             let field_word = word(field);
             let cond = values
                 .iter()
-                .map(|v| format!("($__tag == {})", json_literal_to_nu(v)))
+                .map(nu_tag_matches_literal)
                 .collect::<Vec<_>>()
                 .join(" or ");
             Ok(Expr::Raw(format!(
-                "do {{ let __v = $in; let __tag = ($__v | get --optional {field_word}); if {cond} {{ $__v | {inner_line} }} else {{ $__v }} }}"
+                "do {{ let __v = $in; if ({key_lit} in $__v) {{ let __tag = ($__v | get {field_word}); if {cond} {{ $__v | {inner_line} }} else {{ $__v }} }} else {{ $__v }} }}"
             )))
         }
     }

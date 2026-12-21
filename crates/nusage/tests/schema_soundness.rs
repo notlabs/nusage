@@ -658,6 +658,72 @@ cmd "overlap-oneof-opt" {
 """#
     }
 }
+
+cmd "int-disc-union" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "oneOf": [
+    {
+      "type": "object",
+      "required": ["kind", "n"],
+      "properties": {
+        "kind": {"const": 1},
+        "n": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+      }
+    },
+    {
+      "type": "object",
+      "required": ["kind", "n"],
+      "properties": {
+        "kind": {"const": 2},
+        "n": {"type": "integer"}
+      }
+    }
+  ]
+}
+"""#
+    }
+}
+
+cmd "const-empty-opt-nullable" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "object",
+  "properties": {"x": {"type": ["string", "null"]}},
+  "const": {}
+}
+"""#
+    }
+}
+
+cmd "enum-n-opt-nullable" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "object",
+  "properties": {
+    "n": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}},
+    "x": {"type": ["string", "null"]}
+  },
+  "enum": [{"n": 1}]
+}
+"""#
+    }
+}
+
+cmd "const-explicit-null" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "object",
+  "properties": {"x": {"type": ["string", "null"]}},
+  "const": {"x": null}
+}
+"""#
+    }
+}
 "#####;
 
     let spec_path = dir.path().join("demo.usage.kdl");
@@ -1104,6 +1170,69 @@ cmd "overlap-oneof-opt" {
 
     // 26. Re-review #3 blocker 5: optional field with overlapping `oneOf` arms decodes `{}` cleanly.
     let v = run_module_cmd(&bin_dir, &module_path, "demo overlap-oneof-opt", "{}");
+    assert!(v.as_record().unwrap()["x"].is_nothing());
+
+    // 27. Re-review #4 blocker 2: exact integer discriminator matches `1` and `1.0`, leaves `2`
+    // unconverted, and refuses to conflate `1.0000000000000002` with `1` in Nu 0.117.
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo int-disc-union",
+        r#"{"kind": 1, "n": 5}"#,
+    );
+    assert_eq!(
+        v.as_record().unwrap()["n"].as_duration().unwrap(),
+        5_000_000
+    );
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo int-disc-union",
+        r#"{"kind": 1.0, "n": 5}"#,
+    );
+    assert_eq!(
+        v.as_record().unwrap()["n"].as_duration().unwrap(),
+        5_000_000
+    );
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo int-disc-union",
+        r#"{"kind": 2, "n": 5}"#,
+    );
+    assert_eq!(v.as_record().unwrap()["n"].as_int().unwrap(), 5);
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo int-disc-union",
+        r#"{"kind": 1.0000000000000002, "n": 5}"#,
+    );
+    assert_eq!(v.as_record().unwrap()["n"].as_int().unwrap(), 5);
+
+    // 28. Re-review #4 blocker 4: container literals omit forbidden synthetic nulls and keep
+    // explicitly present `null`.
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo const-empty-opt-nullable",
+        "{}",
+    );
+    assert!(v.as_record().unwrap().is_empty());
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo enum-n-opt-nullable",
+        r#"{"n": 1}"#,
+    );
+    let rec = v.as_record().unwrap();
+    assert_eq!(rec["n"].as_duration().unwrap(), 1_000_000);
+    assert!(rec.get("x").is_none());
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo const-explicit-null",
+        r#"{"x": null}"#,
+    );
     assert!(v.as_record().unwrap()["x"].is_nothing());
 }
 
@@ -1678,6 +1807,142 @@ fn schema_value_cli_enforces_all_soundness_boundaries() {
     assert!(
         start.elapsed() < std::time::Duration::from_secs(5),
         "100-row schema-value took {:?}",
+        start.elapsed()
+    );
+
+    // Re-review #4 blocker 1: mixed-type discriminator enum (`["a", {}]`) is rejected at shape
+    // derivation by both `nusage::generate` and `nus schema-value`.
+    let mixed_disc = r#"{
+        "oneOf": [
+            {
+                "type": "object",
+                "required": ["kind", "n"],
+                "properties": {
+                    "kind": {"enum": ["a", {}]},
+                    "n": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+                }
+            },
+            {
+                "type": "object",
+                "required": ["kind", "n"],
+                "properties": {
+                    "kind": {"const": "b"},
+                    "n": {"type": "integer"}
+                }
+            }
+        ]
+    }"#;
+    let mixed_dir = tempfile::tempdir().unwrap();
+    let mixed_spec = mixed_dir.path().join("mixed-disc.usage.kdl");
+    fs::write(
+        &mixed_spec,
+        format!(
+            "name \"mixed\"\nbin \"mixed\"\ncmd \"x\" {{\n  output \"json\" framing=\"json\" default=#true {{\n    schema #\"\"\"\n{mixed_disc}\n\"\"\"#\n  }}\n}}\n"
+        ),
+    )
+    .unwrap();
+    assert!(nusage::generate(&mixed_spec, None).is_err());
+    assert_eq!(
+        run_schema_value(mixed_disc, r#"{kind: "a", n: 1ms}"#)
+            .status
+            .code(),
+        Some(2)
+    );
+
+    // Re-review #4 blocker 2: float discriminators (`1.0` vs `1.0000000000000002`, and `1` vs
+    // `1.0000000000000002`) are rejected cleanly at shape derivation.
+    for float_disc in [
+        r#"{"oneOf":[{"type":"object","required":["kind","n"],"properties":{"kind":{"const":1.0},"n":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}}},{"type":"object","required":["kind","n"],"properties":{"kind":{"const":1.0000000000000002},"n":{"type":"integer"}}}]}"#,
+        r#"{"oneOf":[{"type":"object","required":["kind","n"],"properties":{"kind":{"const":1},"n":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}}},{"type":"object","required":["kind","n"],"properties":{"kind":{"const":1.0000000000000002},"n":{"type":"integer"}}}]}"#,
+    ] {
+        let f_dir = tempfile::tempdir().unwrap();
+        let f_spec = f_dir.path().join("float-disc.usage.kdl");
+        fs::write(
+            &f_spec,
+            format!(
+                "name \"fl\"\nbin \"fl\"\ncmd \"x\" {{\n  output \"json\" framing=\"json\" default=#true {{\n    schema #\"\"\"\n{float_disc}\n\"\"\"#\n  }}\n}}\n"
+            ),
+        )
+        .unwrap();
+        assert!(nusage::generate(&f_spec, None).is_err());
+        assert_eq!(
+            run_schema_value(float_disc, "{kind: 1, n: 1ms}")
+                .status
+                .code(),
+            Some(2)
+        );
+    }
+
+    // Re-review #4 blocker 3: 3-field conditional literal chain round-trips in both property orders.
+    let chain3 = r#"{"type":"object","required":["a","b","c"],"properties":{"a":{"type":"string","contentEncoding":"base64url"},"b":{"type":"string","contentEncoding":"base64url"},"c":{"type":"string","contentEncoding":"base64url","const":"AQ=="}},"allOf":[{"if":{"properties":{"c":{"const":"AQ=="}}},"then":{"properties":{"b":{"const":"AQ=="}}}},{"if":{"properties":{"b":{"const":"AQ=="}}},"then":{"properties":{"a":{"const":"AQ=="}}}}]}"#;
+    let ok_chain = run_schema_value(chain3, "{a: 0x[01], b: 0x[01], c: 0x[01]}");
+    assert!(
+        ok_chain.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_chain.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_chain.stdout).unwrap(),
+        serde_json::json!({"a": "AQ==", "b": "AQ==", "c": "AQ=="})
+    );
+
+    // Re-review #4 blocker 4: container literals strip forbidden synthetic nulls and keep `{"x": null}`.
+    let const_empty =
+        r#"{"type":"object","properties":{"x":{"type":["string","null"]}},"const":{}}"#;
+    let ok_ce = run_schema_value(const_empty, "{}");
+    assert!(
+        ok_ce.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_ce.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ok_ce.stdout).trim(), "{}");
+
+    let enum_n_opt = r#"{"type":"object","properties":{"n":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}},"x":{"type":["string","null"]}},"enum":[{"n":1}]}"#;
+    let ok_en = run_schema_value(enum_n_opt, "{n: 1ms}");
+    assert!(
+        ok_en.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_en.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_en.stdout).unwrap(),
+        serde_json::json!({"n": 1})
+    );
+
+    let const_null =
+        r#"{"type":"object","properties":{"x":{"type":["string","null"]}},"const":{"x":null}}"#;
+    let ok_cn = run_schema_value(const_null, "{x: null}");
+    assert!(
+        ok_cn.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_cn.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_cn.stdout).unwrap(),
+        serde_json::json!({"x": null})
+    );
+
+    // Re-review #4 blocker 5: 50 `allOf` conditionals finish promptly without exponential blowup.
+    let conds: Vec<serde_json::Value> = (0..50)
+        .map(|_| serde_json::json!({"if": {"minimum": 1}, "then": {}, "else": {}}))
+        .collect();
+    let fifty_allof = serde_json::json!({
+        "type": "integer",
+        "x-nu": {"type": "duration", "unit": "ms"},
+        "allOf": conds
+    })
+    .to_string();
+    let start = std::time::Instant::now();
+    let ok_fifty = run_schema_value(&fifty_allof, "5ms");
+    assert!(
+        ok_fifty.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_fifty.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ok_fifty.stdout).trim(), "5");
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "50-allOf schema-value took {:?}",
         start.elapsed()
     );
 }
