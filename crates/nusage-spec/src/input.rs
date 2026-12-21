@@ -92,6 +92,7 @@ pub(crate) fn lift(
     doc: &mut KdlDocument,
     file: &Path,
     extra_dirs: &[PathBuf],
+    line_of: &impl Fn(usize) -> usize,
 ) -> Result<CommandInputs, Diagnostic> {
     let mut found = CommandInputs::new();
     let base_dir = file.parent().unwrap_or(Path::new("."));
@@ -102,6 +103,7 @@ pub(crate) fn lift(
         base_dir,
         extra_dirs,
         true,
+        line_of,
         &mut found,
     )?;
     Ok(found)
@@ -116,14 +118,26 @@ pub fn parse_script_header_input(
     if lines.is_empty() {
         return Ok(None);
     }
+    let mut offsets = Vec::with_capacity(lines.len());
     let mut kdl = String::new();
-    for (_, text) in &lines {
+    for (line, text) in &lines {
+        offsets.push((kdl.len(), *line));
         kdl.push_str(text);
         kdl.push('\n');
     }
+    let first_line = lines.first().map(|(l, _)| *l).unwrap_or(1);
     let mut doc: KdlDocument = kdl.parse().map_err(|err| {
         Diagnostic::new(file, format!("`#NUSAGE` header is not valid KDL: {err}"))
+            .at_line(first_line)
     })?;
+    let line_of = |offset: usize| {
+        offsets
+            .iter()
+            .take_while(|(start, _)| *start <= offset)
+            .last()
+            .map(|(_, line)| *line)
+            .unwrap_or(first_line)
+    };
     let mut found = CommandInputs::new();
     let base_dir = file.parent().unwrap_or(Path::new("."));
     lift_nodes(
@@ -133,11 +147,13 @@ pub fn parse_script_header_input(
         base_dir,
         &[],
         false,
+        &line_of,
         &mut found,
     )?;
     Ok(effective_input(&found, &CommandPath::root()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lift_nodes(
     nodes: &mut Vec<KdlNode>,
     path: &CommandPath,
@@ -145,6 +161,7 @@ fn lift_nodes(
     base_dir: &Path,
     extra_dirs: &[PathBuf],
     load_schemas: bool,
+    line_of: &impl Fn(usize) -> usize,
     found: &mut CommandInputs,
 ) -> Result<(), Diagnostic> {
     let mut lifted: Vec<KdlNode> = Vec::new();
@@ -173,6 +190,7 @@ fn lift_nodes(
                             base_dir,
                             extra_dirs,
                             load_schemas,
+                            line_of,
                             found,
                         )?;
                         if children.nodes().is_empty() {
@@ -199,16 +217,28 @@ fn lift_nodes(
             Err(at(
                 path,
                 file,
+                line_of(lifted[1].span().offset()),
                 "declared more than once on the same command",
             ))
         };
     };
 
-    let spec = parse_input_node(node, path, file, base_dir, extra_dirs, load_schemas)?;
+    let line = line_of(node.span().offset());
+    let spec = parse_input_node(
+        node,
+        path,
+        file,
+        base_dir,
+        extra_dirs,
+        load_schemas,
+        line,
+        line_of,
+    )?;
     found.insert(path.clone(), spec);
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_input_node(
     node: &KdlNode,
     path: &CommandPath,
@@ -216,6 +246,8 @@ fn parse_input_node(
     base_dir: &Path,
     extra_dirs: &[PathBuf],
     load_schemas: bool,
+    line: usize,
+    line_of: &impl Fn(usize) -> usize,
 ) -> Result<InputSpec, Diagnostic> {
     let mut name: Option<String> = None;
     let mut ty: Option<String> = None;
@@ -234,6 +266,7 @@ fn parse_input_node(
                     return Err(at(
                         path,
                         file,
+                        line,
                         "takes a single input name positional argument",
                     ));
                 }
@@ -241,11 +274,12 @@ fn parse_input_node(
                     return Err(at(
                         path,
                         file,
+                        line,
                         &format!("name must be a string, got `{}`", entry.value()),
                     ));
                 };
                 if raw.trim().is_empty() {
-                    return Err(at(path, file, "input name must be non-empty"));
+                    return Err(at(path, file, line, "input name must be non-empty"));
                 }
                 name = Some(raw.to_string());
                 ty = entry.ty().map(|t| t.value().to_string());
@@ -256,6 +290,7 @@ fn parse_input_node(
                         return Err(at(
                             path,
                             file,
+                            line,
                             &format!("property `help` must be a string, got `{}`", entry.value()),
                         ));
                     };
@@ -266,6 +301,7 @@ fn parse_input_node(
                         return Err(at(
                             path,
                             file,
+                            line,
                             &format!(
                                 "property `framing` must be a string, got `{}`",
                                 entry.value()
@@ -276,6 +312,7 @@ fn parse_input_node(
                         return Err(at(
                             path,
                             file,
+                            line,
                             &format!("unknown framing `{val}` (expected text, json, or jsonl)"),
                         ));
                     }
@@ -286,6 +323,7 @@ fn parse_input_node(
                         return Err(at(
                             path,
                             file,
+                            line,
                             &format!(
                                 "property `media_type` must be a string, got `{}`",
                                 entry.value()
@@ -299,6 +337,7 @@ fn parse_input_node(
                         return Err(at(
                             path,
                             file,
+                            line,
                             &format!(
                                 "property `required` must be a boolean, got `{}`",
                                 entry.value()
@@ -312,12 +351,18 @@ fn parse_input_node(
                         return Err(at(
                             path,
                             file,
+                            line,
                             &format!("property `via` must be a string, got `{}`", entry.value()),
                         ));
                     };
                     let words: Vec<String> = val.split_whitespace().map(str::to_string).collect();
                     if words.is_empty() {
-                        return Err(at(path, file, "property `via` must name at least one word"));
+                        return Err(at(
+                            path,
+                            file,
+                            line,
+                            "property `via` must name at least one word",
+                        ));
                     }
                     via_prop = Some(words);
                 }
@@ -326,6 +371,7 @@ fn parse_input_node(
                         return Err(at(
                             path,
                             file,
+                            line,
                             &format!(
                                 "property `replaces` must be a string, got `{}`",
                                 entry.value()
@@ -336,6 +382,7 @@ fn parse_input_node(
                         return Err(at(
                             path,
                             file,
+                            line,
                             &format!(
                                 "property `replaces` must start with `arg:` or `flag:`, got `{val}`"
                             ),
@@ -348,6 +395,7 @@ fn parse_input_node(
                         return Err(at(
                             path,
                             file,
+                            line,
                             &format!("property `hide` must be a boolean, got `{}`", entry.value()),
                         ));
                     };
@@ -357,6 +405,7 @@ fn parse_input_node(
                     return Err(at(
                         path,
                         file,
+                        line,
                         &format!(
                             "unknown property `{other}` (expected framing, media_type, required, via, replaces, help, or hide)"
                         ),
@@ -366,31 +415,41 @@ fn parse_input_node(
         }
     }
 
+    let mut has_schema = false;
     let mut schema: Option<String> = None;
     let mut encode: Option<String> = None;
     let mut via_child: Option<Vec<String>> = None;
 
     if let Some(children) = node.children() {
         for child in children.nodes() {
+            let child_line = line_of(child.span().offset());
             match child.name().value() {
                 "schema" => {
-                    if schema.is_some() {
-                        return Err(at(path, file, "declared `schema` more than once"));
+                    if has_schema {
+                        return Err(at(
+                            path,
+                            file,
+                            child_line,
+                            "declared `schema` more than once",
+                        ));
                     }
-                    schema = Some(read_schema_child(
+                    has_schema = true;
+                    schema = read_schema_child(
                         child,
                         path,
                         file,
                         base_dir,
                         extra_dirs,
                         load_schemas,
-                    )?);
+                        child_line,
+                    )?;
                 }
                 ENCODE => {
                     if encode.is_some() {
                         return Err(at(
                             path,
                             file,
+                            child_line,
                             &format!("declared `{ENCODE}` more than once"),
                         ));
                     }
@@ -398,6 +457,7 @@ fn parse_input_node(
                         return Err(at(
                             path,
                             file,
+                            child_line,
                             &format!("`{ENCODE}` requires a Nushell pipeline string"),
                         ));
                     };
@@ -405,7 +465,12 @@ fn parse_input_node(
                 }
                 VIA => {
                     if via_child.is_some() {
-                        return Err(at(path, file, &format!("declared `{VIA}` more than once")));
+                        return Err(at(
+                            path,
+                            file,
+                            child_line,
+                            &format!("declared `{VIA}` more than once"),
+                        ));
                     }
                     let mut words = Vec::new();
                     for e in child.entries() {
@@ -413,6 +478,7 @@ fn parse_input_node(
                             return Err(at(
                                 path,
                                 file,
+                                child_line,
                                 &format!("`{VIA}` takes positional words, not properties"),
                             ));
                         }
@@ -420,6 +486,7 @@ fn parse_input_node(
                             return Err(at(
                                 path,
                                 file,
+                                child_line,
                                 &format!("`{VIA}` words must be strings, got `{}`", e.value()),
                             ));
                         };
@@ -429,6 +496,7 @@ fn parse_input_node(
                         return Err(at(
                             path,
                             file,
+                            child_line,
                             &format!("`{VIA}` must list at least one argv word"),
                         ));
                     }
@@ -438,6 +506,7 @@ fn parse_input_node(
                     return Err(at(
                         path,
                         file,
+                        child_line,
                         &format!(
                             "unknown child node `{other}` (expected `schema`, `{ENCODE}`, or `{VIA}`)"
                         ),
@@ -451,14 +520,16 @@ fn parse_input_node(
         return Err(at(
             path,
             file,
+            line,
             &format!("cannot declare both `via=` property and `{VIA}` child"),
         ));
     }
 
-    if !hide && ty.is_some() && schema.is_some() {
+    if !hide && ty.is_some() && has_schema {
         return Err(at(
             path,
             file,
+            line,
             "cannot declare both a KDL type annotation and a `schema` child",
         ));
     }
@@ -466,7 +537,7 @@ fn parse_input_node(
     let name = match name {
         Some(n) => n,
         None if hide => "stdin".to_string(),
-        None => return Err(at(path, file, "missing input name")),
+        None => return Err(at(path, file, line, "missing input name")),
     };
 
     Ok(InputSpec {
@@ -481,7 +552,7 @@ fn parse_input_node(
         schema,
         encode,
         hide,
-        line: 0,
+        line,
     })
 }
 
@@ -492,7 +563,8 @@ fn read_schema_child(
     base_dir: &Path,
     extra_dirs: &[PathBuf],
     load_schemas: bool,
-) -> Result<String, Diagnostic> {
+    line: usize,
+) -> Result<Option<String>, Diagnostic> {
     let mut inline: Option<String> = None;
     let mut file_prop: Option<String> = None;
 
@@ -503,6 +575,7 @@ fn read_schema_child(
                     return Err(at(
                         path,
                         file,
+                        line,
                         "`schema` takes a single inline schema string",
                     ));
                 }
@@ -510,6 +583,7 @@ fn read_schema_child(
                     return Err(at(
                         path,
                         file,
+                        line,
                         &format!("`schema` value must be a string, got `{}`", entry.value()),
                     ));
                 };
@@ -520,6 +594,7 @@ fn read_schema_child(
                     return Err(at(
                         path,
                         file,
+                        line,
                         &format!(
                             "`schema file=` must be a string path, got `{}`",
                             entry.value()
@@ -532,6 +607,7 @@ fn read_schema_child(
                 return Err(at(
                     path,
                     file,
+                    line,
                     &format!("`schema`: unknown property `{}`", prop.value()),
                 ));
             }
@@ -542,17 +618,19 @@ fn read_schema_child(
         (Some(_), Some(_)) => Err(at(
             path,
             file,
+            line,
             "`schema` cannot specify both inline JSON and `file=`",
         )),
         (None, None) => Err(at(
             path,
             file,
+            line,
             "`schema` requires inline JSON or `file=\"...\"`",
         )),
-        (Some(s), None) => Ok(s),
+        (Some(s), None) => Ok(Some(s)),
         (None, Some(rel)) => {
             if !load_schemas {
-                return Ok(String::new());
+                return Ok(None);
             }
             let p = Path::new(&rel);
             let candidates: Vec<PathBuf> = if p.is_absolute() {
@@ -566,21 +644,27 @@ fn read_schema_child(
             };
             for candidate in &candidates {
                 if let Ok(text) = fs::read_to_string(candidate) {
-                    return Ok(text);
+                    return Ok(Some(text));
                 }
             }
-            Err(at(path, file, &format!("cannot read schema file `{rel}`")))
+            Err(at(
+                path,
+                file,
+                line,
+                &format!("cannot read schema file `{rel}`"),
+            ))
         }
     }
 }
 
-fn at(path: &CommandPath, file: &Path, what: &str) -> Diagnostic {
+fn at(path: &CommandPath, file: &Path, line: usize, what: &str) -> Diagnostic {
     let command = if path.is_root() {
         String::new()
     } else {
         format!("`{path}`: ")
     };
-    Diagnostic::new(file, format!("{command}`{NODE}`: {what}"))
+    let diag = Diagnostic::new(file, format!("{command}`{NODE}`: {what}"));
+    if line > 0 { diag.at_line(line) } else { diag }
 }
 
 fn first_arg(node: &KdlNode) -> Option<String> {
@@ -609,8 +693,11 @@ cmd "pipe" {
     }
 }
 "#;
+        fn line_of(text: &str) -> impl Fn(usize) -> usize + '_ {
+            move |offset: usize| text[..offset.min(text.len())].matches('\n').count() + 1
+        }
         let mut doc: KdlDocument = src.parse().unwrap();
-        let found = lift(&mut doc, Path::new("demo.usage.kdl"), &[]).unwrap();
+        let found = lift(&mut doc, Path::new("demo.usage.kdl"), &[], &line_of(src)).unwrap();
         let rest = doc.to_string();
         assert!(!rest.contains(NODE), "{rest}");
         assert!(!rest.contains(ENCODE), "{rest}");
@@ -624,11 +711,21 @@ cmd "pipe" {
         assert!(!val.required);
         assert_eq!(val.via, vec!["-"]);
         assert_eq!(val.replaces.as_deref(), Some("arg:file"));
+        assert_eq!(val.line, 5);
 
         let pipe = &found[&CommandPath::root().child("pipe")];
         assert!(pipe.required);
         assert_eq!(pipe.encode.as_deref(), Some("to csv --noheaders"));
         assert_eq!(pipe.via, vec!["--stdin", "-"]);
+        assert_eq!(pipe.line, 8);
+
+        // When load_schemas == false (parse_script_header_input), external `schema file=` yields `None` (not `Some("")`) and tracks real script line numbers.
+        let script = "#!/usr/bin/env nus\n# comment\n#NUSAGE nusage-input \"doc\" framing=\"json\" {\n#NUSAGE     schema file=\"missing.schema.json\"\n#NUSAGE }\n";
+        let parsed = parse_script_header_input(script, Path::new("s.nu"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.schema, None);
+        assert_eq!(parsed.line, 3);
     }
 
     #[test]
@@ -696,9 +793,11 @@ cmd "pipe" {
             ),
             (r#"nusage-input "a"; nusage-input "b""#, "more than once"),
         ] {
+            let line_of = |offset: usize| src[..offset.min(src.len())].matches('\n').count() + 1;
             let mut doc: KdlDocument = src.parse().unwrap();
-            let err = lift(&mut doc, Path::new("spec.kdl"), &[]).unwrap_err();
+            let err = lift(&mut doc, Path::new("spec.kdl"), &[], &line_of).unwrap_err();
             assert!(err.to_string().contains(expected), "{src}: {err}");
+            assert_eq!(err.line, Some(1), "{src}: {err:?}");
         }
     }
 }

@@ -108,8 +108,8 @@ fn route_parsed(
     route: &mut crate::route::Route,
     run_choices: bool,
 ) -> Result<(Parsed, PathBuf, Option<Selected>), Diagnostic> {
-    let parsed = match route.parser().explain(&route.argv) {
-        Ok(parsed) => {
+    let parsed = match route.explain()? {
+        crate::route::RouteExplain::Parsed(parsed) => {
             if let Some(err) = parsed.errors.iter().find(|err| {
                 matches!(
                     err,
@@ -127,25 +127,16 @@ fn route_parsed(
                     .join("\n");
                 return Ok((Parsed::Rejected(message), script.to_path_buf(), None));
             }
-            parsed
+            *parsed
         }
-        Err(err) => {
-            if let Some(usage_err) = err.downcast_ref::<usage::error::UsageErr>() {
-                match usage_err {
-                    usage::error::UsageErr::MissingMountOutput(run) => {
-                        return Err(route.missing_mount(run));
-                    }
-                    usage::error::UsageErr::Help(_) | usage::error::UsageErr::Version(_) => {
-                        return Ok((Parsed::Help(err.to_string()), script.to_path_buf(), None));
-                    }
-                    _ => {}
-                }
-            }
-            return Ok((
-                Parsed::Rejected(err.to_string()),
-                script.to_path_buf(),
-                None,
-            ));
+        crate::route::RouteExplain::MissingMount(run) => {
+            return Err(route.missing_mount(&run));
+        }
+        crate::route::RouteExplain::Help(help) => {
+            return Ok((Parsed::Help(help), script.to_path_buf(), None));
+        }
+        crate::route::RouteExplain::Rejected(message) => {
+            return Ok((Parsed::Rejected(message), script.to_path_buf(), None));
         }
     };
     // The command usage selected, which the script's own when nothing routed deeper.
@@ -876,7 +867,10 @@ pub(crate) fn usage_record_in(
             record.flags.push((name, bound));
         }
     }
-    record.external.clone_from(&parsed.external);
+    record.external = parsed
+        .external
+        .clone()
+        .or_else(|| command.usage.external_subcommand.then(Vec::new));
     Ok(record.value())
 }
 
@@ -980,7 +974,7 @@ fn arg_header_node<'a>(
     header: &'a nusage_spec::Header,
     arg: &usage::SpecArg,
 ) -> Option<&'a nusage_spec::HeaderNode> {
-    header.all_nodes().find(|node| {
+    header.all_nodes().rfind(|node| {
         node.name == "arg"
             && node.first.as_deref().is_some_and(|first| {
                 first
@@ -998,7 +992,7 @@ fn flag_header_node<'a>(
     header: &'a nusage_spec::Header,
     flag: &usage::SpecFlag,
 ) -> Option<&'a nusage_spec::HeaderNode> {
-    header.all_nodes().find(|node| {
+    header.all_nodes().rfind(|node| {
         node.name == "flag"
             && node.first.as_deref().is_some_and(|first| {
                 first.split_whitespace().any(|word| {

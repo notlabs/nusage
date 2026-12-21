@@ -39,6 +39,8 @@ pub enum WirePreview {
         query: BTreeMap<String, Value>,
         #[serde(skip_serializing_if = "BTreeMap::is_empty")]
         headers: BTreeMap<String, Value>,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        cookies: BTreeMap<String, Value>,
         #[serde(skip_serializing_if = "Option::is_none")]
         body: Option<WireBody>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -385,6 +387,7 @@ fn wire_preview(tree: &CommandTree, cmd: &Command, out: &ParseOutput) -> Option<
             let mut resolved_path = req.path.clone();
             let mut query = BTreeMap::new();
             let mut headers = BTreeMap::new();
+            let mut cookies = BTreeMap::new();
             for wire in &req.params {
                 let Some(val) = vars.get(&wire.var) else {
                     continue;
@@ -399,6 +402,9 @@ fn wire_preview(tree: &CommandTree, cmd: &Command, out: &ParseOutput) -> Option<
                     }
                     Location::Header => {
                         headers.insert(wire.name.clone(), val.clone());
+                    }
+                    Location::Cookie => {
+                        cookies.insert(wire.name.clone(), val.clone());
                     }
                 }
             }
@@ -419,6 +425,7 @@ fn wire_preview(tree: &CommandTree, cmd: &Command, out: &ParseOutput) -> Option<
                 resolved_path,
                 query,
                 headers,
+                cookies,
                 body,
                 auths,
             })
@@ -614,6 +621,7 @@ pub(crate) fn wrapper(
             |run| Diagnostic::new(source, format!("unresolved mount `{run}`")),
         )
     };
+    assembled.check_supplied_mount_cycles(&facts.mount_outputs)?;
     let mut trace = read(&assembled.spec, &argv);
     let route_mounts = trace
         .parsed()
@@ -623,7 +631,7 @@ pub(crate) fn wrapper(
         })
         .unwrap_or_default();
     if let Ok(out) = &trace.result {
-        assembled.apply_route(&out.cmds)?;
+        assembled.apply_route_with_mounts(&out.cmds, &facts.mount_outputs)?;
     }
     let tree = nusage_model::task_model(&assembled, facts)?;
     let mut injected = 0..0;

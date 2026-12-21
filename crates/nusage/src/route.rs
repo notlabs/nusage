@@ -1,20 +1,30 @@
 //! Ask Usage which declaration the original words select before resolving host facts.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use nusage_model::{CommandTree, model_with_context};
 use nusage_spec::{
     Assembled, CommandPath, DependencyKind, Diagnostic, ProviderKind, SpecContext, Texts,
-    declare_in, declare_inline_script,
+    declare_in, declare_inline_script, run_mount_command, sanitize_mount_kdl_for_usage,
 };
-use usage::parse::{ParseOutput, ParseValue, Parser, TokenRole};
+use usage::parse::{ParseOutput, ParseValue, Parser, TokenBinding, TokenRole};
+
+/// Outcome of routing argv through Usage while lazily capturing live mounts.
+pub(crate) enum RouteExplain {
+    Parsed(Box<ParseOutput>),
+    MissingMount(String),
+    Help(String),
+    Rejected(String),
+}
 
 /// Keep supplied outputs separate until Usage requests a mount for these words.
 pub(crate) struct Route {
     pub assembled: Assembled,
     pub argv: Vec<String>,
     facts: SpecContext,
+    resolved_mounts: BTreeMap<String, String>,
+    explained: bool,
     live: bool,
 }
 
@@ -33,6 +43,163 @@ impl Route {
         }
     }
 
+    /// Reject cyclic supplied mount graphs before handing them to Usage.
+    pub fn check_supplied_mount_cycles(&self) -> Result<(), Diagnostic> {
+        self.assembled
+            .check_supplied_mount_cycles(&self.facts.mount_outputs)
+    }
+
+    /// Parse argv with Usage, lazily capturing live mount KDL (with prefix global flags) so mounted KDL type annotations and `nusage-*` metadata survive routing without running any mount more than once or expanding unselected sibling mounts.
+    pub fn explain(&mut self) -> Result<RouteExplain, Diagnostic> {
+        self.explain_inner(false)
+    }
+
+    fn explain_inner(&mut self, without_running_choices: bool) -> Result<RouteExplain, Diagnostic> {
+        let result = if !spec_has_mounts(&self.assembled.spec.cmd) {
+            let mut parser = if self.live {
+                Parser::new(&self.assembled.spec)
+            } else {
+                self.facts.offline_parser(&self.assembled.spec)
+            };
+            if without_running_choices {
+                parser = parser.without_running_commands();
+            }
+            self.resolved_mounts.clear();
+            self.explained = true;
+            parser.explain(&self.argv)
+        } else {
+            let file = self.assembled.headers[&CommandPath::root()].path.clone();
+            let mut raw_mounts: BTreeMap<String, String> = BTreeMap::new();
+            let mut nested_by_run: HashMap<String, Vec<(CommandPath, String)>> = HashMap::new();
+            let mut resolved_runs: BTreeSet<String> = BTreeSet::new();
+            let mut usage_mounts: HashMap<String, String> = HashMap::new();
+            loop {
+                let mut parser =
+                    Parser::new(&self.assembled.spec).with_mount_outputs(usage_mounts.clone());
+                if !self.live {
+                    parser = parser.without_running_commands();
+                    if let Some(env) = &self.facts.usage_env {
+                        parser = parser.with_env(env.clone().into_iter().collect());
+                    }
+                } else if without_running_choices {
+                    parser = parser.without_running_commands();
+                }
+                let result = parser.explain(&self.argv);
+                if let Err(err) = &result
+                    && let Some(usage::error::UsageErr::MissingMountOutput(run)) =
+                        err.downcast_ref::<usage::error::UsageErr>()
+                {
+                    let run = run.clone();
+                    if raw_mounts.contains_key(&run) {
+                        return Err(Diagnostic::new(
+                            &file,
+                            format!("cyclic mount: {run} -> {run}"),
+                        ));
+                    }
+                    let raw_kdl = if self.live {
+                        let prefix = prefix_global_flags_for_run(
+                            &self.assembled.spec,
+                            &usage_mounts,
+                            &self.argv,
+                            &run,
+                        );
+                        run_mount_command(&run, &prefix).map_err(|why| {
+                            Diagnostic::new(&file, format!("mount `{run}`: {why}"))
+                        })?
+                    } else {
+                        let Some(supplied) = self.facts.mount_outputs.get(&run) else {
+                            self.resolved_mounts = raw_mounts;
+                            self.explained = true;
+                            break result;
+                        };
+                        supplied.clone()
+                    };
+                    raw_mounts.insert(run.clone(), raw_kdl.clone());
+                    resolved_runs.insert(run.clone());
+                    self.assembled.check_supplied_mount_cycles(&raw_mounts)?;
+                    let keep_child = self.live.then_some(&resolved_runs);
+                    let (usage_kdl, nested) =
+                        sanitize_mount_kdl_for_usage(&file, &run, &raw_kdl, keep_child)?;
+                    nested_by_run.insert(run.clone(), nested);
+                    usage_mounts.insert(run, usage_kdl);
+                    if self.live {
+                        refresh_parent_usage_mounts(
+                            &file,
+                            &raw_mounts,
+                            &nested_by_run,
+                            &resolved_runs,
+                            &mut usage_mounts,
+                        )?;
+                    }
+                    continue;
+                }
+                if self.live {
+                    let reached = match &result {
+                        Ok(parsed) => command_path(parsed),
+                        Err(_) => {
+                            probe_with_mounts(&self.assembled.spec, &usage_mounts, &self.argv)
+                        }
+                    };
+                    if let Some((target_path, child_run)) = find_reached_deferred_mount(
+                        &self.assembled.spec.cmd,
+                        &nested_by_run,
+                        &resolved_runs,
+                        &reached,
+                    ) {
+                        let prefix = prefix_global_flags_at_path(
+                            &self.assembled.spec,
+                            &usage_mounts,
+                            &self.argv,
+                            &target_path,
+                        );
+                        let raw_kdl = run_mount_command(&child_run, &prefix).map_err(|why| {
+                            Diagnostic::new(&file, format!("mount `{child_run}`: {why}"))
+                        })?;
+                        raw_mounts.insert(child_run.clone(), raw_kdl.clone());
+                        resolved_runs.insert(child_run.clone());
+                        self.assembled.check_supplied_mount_cycles(&raw_mounts)?;
+                        let (usage_kdl, nested) = sanitize_mount_kdl_for_usage(
+                            &file,
+                            &child_run,
+                            &raw_kdl,
+                            Some(&resolved_runs),
+                        )?;
+                        nested_by_run.insert(child_run.clone(), nested);
+                        usage_mounts.insert(child_run, usage_kdl);
+                        refresh_parent_usage_mounts(
+                            &file,
+                            &raw_mounts,
+                            &nested_by_run,
+                            &resolved_runs,
+                            &mut usage_mounts,
+                        )?;
+                        continue;
+                    }
+                }
+                self.resolved_mounts = raw_mounts;
+                self.explained = true;
+                break result;
+            }
+        };
+        Ok(match result {
+            Ok(parsed) => RouteExplain::Parsed(Box::new(parsed)),
+            Err(err) => {
+                if let Some(usage_err) = err.downcast_ref::<usage::error::UsageErr>() {
+                    match usage_err {
+                        usage::error::UsageErr::MissingMountOutput(run) => {
+                            return Ok(RouteExplain::MissingMount(run.clone()));
+                        }
+                        usage::error::UsageErr::Help(_) | usage::error::UsageErr::Version(_) => {
+                            return Ok(RouteExplain::Help(err.to_string()));
+                        }
+                        _ => {}
+                    }
+                }
+                RouteExplain::Rejected(err.to_string())
+            }
+        })
+    }
+
     pub fn missing_mount(&self, run: &str) -> Diagnostic {
         self.assembled.unresolved.iter()
             .find(|d| d.kind == DependencyKind::Mount && d.name == run)
@@ -48,7 +215,13 @@ impl Route {
         }) {
             return Err(need.diagnostic());
         }
-        self.assembled.apply_route(&parsed.cmds)?;
+        let mounts = if self.explained {
+            &self.resolved_mounts
+        } else {
+            &self.facts.mount_outputs
+        };
+        self.assembled
+            .apply_route_with_mounts(&parsed.cmds, mounts)?;
         model_with_context(&self.assembled, Some(&self.facts))
     }
 
@@ -61,17 +234,18 @@ impl Route {
             .iter()
             .any(|d| d.kind == DependencyKind::Mount)
         {
-            match self.parser().without_running_commands().explain(&self.argv) {
-                Ok(parsed) => self.assembled.apply_route(&parsed.cmds)?,
-                Err(err) => {
-                    if let Some(usage::error::UsageErr::MissingMountOutput(run)) =
-                        err.downcast_ref()
-                    {
-                        return Err(self.missing_mount(run));
-                    }
+            match self.explain_inner(true)? {
+                RouteExplain::Parsed(parsed) => {
+                    self.assembled
+                        .apply_route_with_mounts(&parsed.cmds, &self.resolved_mounts)?;
+                }
+                RouteExplain::MissingMount(run) => {
+                    return Err(self.missing_mount(&run));
+                }
+                RouteExplain::Help(msg) | RouteExplain::Rejected(msg) => {
                     return Err(Diagnostic::new(
                         &self.assembled.headers[&CommandPath::root()].path,
-                        err.to_string(),
+                        msg,
                     ));
                 }
             }
@@ -225,6 +399,8 @@ fn select_with(
             assembled,
             argv,
             facts,
+            resolved_mounts: BTreeMap::new(),
+            explained: false,
             live,
         });
     }
@@ -279,6 +455,217 @@ fn probe(spec: &usage::Spec, argv: &[String], facts: &SpecContext) -> CommandPat
                 .collect(),
         ),
     }
+}
+
+fn spec_has_mounts(cmd: &usage::SpecCommand) -> bool {
+    !cmd.mounts.is_empty() || cmd.subcommands.values().any(spec_has_mounts)
+}
+
+fn refresh_parent_usage_mounts(
+    file: &Path,
+    raw_mounts: &BTreeMap<String, String>,
+    nested_by_run: &HashMap<String, Vec<(CommandPath, String)>>,
+    resolved_runs: &BTreeSet<String>,
+    usage_mounts: &mut HashMap<String, String>,
+) -> Result<(), Diagnostic> {
+    for (parent_run, nested) in nested_by_run {
+        if nested
+            .iter()
+            .any(|(p, r)| !p.is_root() && resolved_runs.contains(r))
+            && let Some(raw) = raw_mounts.get(parent_run)
+        {
+            let (updated, _) =
+                sanitize_mount_kdl_for_usage(file, parent_run, raw, Some(resolved_runs))?;
+            usage_mounts.insert(parent_run.clone(), updated);
+        }
+    }
+    Ok(())
+}
+
+fn find_reached_deferred_mount(
+    root: &usage::SpecCommand,
+    nested_by_run: &HashMap<String, Vec<(CommandPath, String)>>,
+    resolved_runs: &BTreeSet<String>,
+    reached: &CommandPath,
+) -> Option<(CommandPath, String)> {
+    fn walk_cmd(
+        cmd: &usage::SpecCommand,
+        path: &CommandPath,
+        nested_by_run: &HashMap<String, Vec<(CommandPath, String)>>,
+        resolved_runs: &BTreeSet<String>,
+        reached: &CommandPath,
+    ) -> Option<(CommandPath, String)> {
+        for mount in &cmd.mounts {
+            if let Some(found) = walk_run(&mount.run, path, nested_by_run, resolved_runs, reached) {
+                return Some(found);
+            }
+        }
+        for (name, sub) in &cmd.subcommands {
+            if let Some(found) = walk_cmd(
+                sub,
+                &path.child(name),
+                nested_by_run,
+                resolved_runs,
+                reached,
+            ) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    fn walk_run(
+        run: &str,
+        mount_path: &CommandPath,
+        nested_by_run: &HashMap<String, Vec<(CommandPath, String)>>,
+        resolved_runs: &BTreeSet<String>,
+        reached: &CommandPath,
+    ) -> Option<(CommandPath, String)> {
+        let nested = nested_by_run.get(run)?;
+        for (rel_path, child_run) in nested {
+            let target = rel_path
+                .words()
+                .iter()
+                .fold(mount_path.clone(), |p, w| p.child(w));
+            if !rel_path.is_root()
+                && !resolved_runs.contains(child_run)
+                && reached.words().starts_with(target.words())
+            {
+                return Some((target, child_run.clone()));
+            }
+            if resolved_runs.contains(child_run)
+                && let Some(found) =
+                    walk_run(child_run, &target, nested_by_run, resolved_runs, reached)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+    walk_cmd(
+        root,
+        &CommandPath::root(),
+        nested_by_run,
+        resolved_runs,
+        reached,
+    )
+}
+
+fn probe_with_mounts(
+    spec: &usage::Spec,
+    usage_mounts: &HashMap<String, String>,
+    argv: &[String],
+) -> CommandPath {
+    match Parser::new(spec)
+        .without_running_commands()
+        .with_mount_outputs(usage_mounts.clone())
+        .explain_refused(argv)
+    {
+        Ok(out) => command_path(&out),
+        Err(tokens) => CommandPath(
+            tokens
+                .into_iter()
+                .flat_map(|t| t.roles)
+                .filter_map(|role| match role {
+                    TokenRole::Command { name } => Some(name),
+                    _ => None,
+                })
+                .collect(),
+        ),
+    }
+}
+
+fn find_mount_path(cmd: &usage::SpecCommand, path: &CommandPath, run: &str) -> Option<CommandPath> {
+    if cmd.mounts.iter().any(|m| m.run == run) {
+        return Some(path.clone());
+    }
+    for (name, sub) in &cmd.subcommands {
+        if let Some(found) = find_mount_path(sub, &path.child(name), run) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn prefix_global_flags_for_run(
+    spec: &usage::Spec,
+    usage_mounts: &HashMap<String, String>,
+    argv: &[String],
+    run: &str,
+) -> Vec<String> {
+    let target =
+        find_mount_path(&spec.cmd, &CommandPath::root(), run).unwrap_or_else(CommandPath::root);
+    prefix_global_flags_at_path(spec, usage_mounts, argv, &target)
+}
+
+fn prefix_global_flags_at_path(
+    spec: &usage::Spec,
+    usage_mounts: &HashMap<String, String>,
+    argv: &[String],
+    target: &CommandPath,
+) -> Vec<String> {
+    fn clear_unresolved(cmd: &mut usage::SpecCommand, resolved: &HashMap<String, String>) {
+        cmd.mounts.retain(|m| resolved.contains_key(&m.run));
+        for sub in cmd.subcommands.values_mut() {
+            clear_unresolved(sub, resolved);
+        }
+    }
+    let mut local = spec.clone();
+    clear_unresolved(&mut local.cmd, usage_mounts);
+    let tokens: Vec<TokenBinding> = match Parser::new(&local)
+        .without_running_commands()
+        .with_mount_outputs(usage_mounts.clone())
+        .explain_refused(argv)
+    {
+        Ok(out) => out.tokens,
+        Err(tokens) => tokens,
+    };
+    let mut current_path: Vec<String> = Vec::new();
+    let mut prefix: Vec<(std::sync::Arc<usage::SpecFlag>, Vec<String>)> = Vec::new();
+    for token in tokens {
+        let mut entered_cmd = None;
+        let mut global_flag = None;
+        let mut detached_value_for = None;
+        for role in &token.roles {
+            match role {
+                TokenRole::Command { name } => entered_cmd = Some(name.clone()),
+                TokenRole::Flag { flag, .. } if flag.global => {
+                    global_flag = Some(std::sync::Arc::clone(flag));
+                }
+                TokenRole::Value {
+                    flag,
+                    attached: false,
+                    ..
+                } if flag.global => {
+                    detached_value_for = Some(std::sync::Arc::clone(flag));
+                }
+                _ => {}
+            }
+        }
+        if let Some(name) = entered_cmd {
+            current_path.push(name);
+            if current_path.as_slice() == target.words() {
+                break;
+            }
+            prefix.clear();
+            continue;
+        }
+        if let Some(flag) = global_flag {
+            prefix.retain(|(prev, _)| {
+                !flag.overrides.iter().any(|sel| {
+                    prev.name == sel.trim_start_matches('-')
+                        || prev.long.iter().any(|l| sel == &format!("--{l}"))
+                        || prev.short.iter().any(|s| sel == &format!("-{s}"))
+                })
+            });
+            prefix.push((flag, vec![token.word]));
+        } else if let Some(flag) = detached_value_for
+            && let Some((last_flag, words)) = prefix.last_mut()
+            && last_flag.name == flag.name
+        {
+            words.push(token.word);
+        }
+    }
+    prefix.into_iter().flat_map(|(_, words)| words).collect()
 }
 
 /// A backing script and a direct invocation use the same tree and implicit command path.

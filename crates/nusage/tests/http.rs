@@ -451,3 +451,66 @@ let b = (flags-api list-items --active true)
     assert_eq!(seen[1].line, "GET /items?active=true HTTP/1.1");
     assert_eq!(seen[1].header("x-debug"), None);
 }
+
+#[test]
+fn cookie_parameters_serialize_into_cookie_header_end_to_end() {
+    if Command::new("nu").arg("--version").output().is_err() {
+        assert!(
+            std::env::var("CI").as_deref() != Ok("true"),
+            "nu is not on PATH"
+        );
+        eprintln!("skipped: nu is not on PATH");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("nusage-http-cookie-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let spec = dir.join("sess.usage.kdl");
+    let http = dir.join("sess.http.kdl");
+    let module = dir.join("sess.nu");
+    std::fs::write(
+        &spec,
+        r#"name "sess"
+bin "sess"
+cmd "me" {
+    flag "--session <session>"
+    flag "--theme <theme>"
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &http,
+        r#"base "http://127.0.0.1:0"
+cmd "me" method="get" path="/me" {
+    cookie "session" flag="session"
+    cookie "theme" flag="theme"
+}
+"#,
+    )
+    .unwrap();
+    let generated = nusage::generate_with(&spec, Some(&module), &[], Some(&http)).unwrap();
+    assert!(generated.contains("cookies:"), "{generated}");
+    std::fs::write(&module, &generated).unwrap();
+
+    let (url, server) = serve(vec![(200, r#"{"ok":true}"#)]);
+    let script = format!(
+        "use {} *\nsess me --session abc123 --theme dark",
+        nuon_string(&module.to_string_lossy())
+    );
+    let output = Command::new("nu")
+        .args(["-n", "-c", &script])
+        .env("SESS_URL", &url)
+        .output()
+        .unwrap();
+    let seen = server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(seen[0].line, "GET /me HTTP/1.1");
+    assert_eq!(seen[0].header("cookie"), Some("session=abc123; theme=dark"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

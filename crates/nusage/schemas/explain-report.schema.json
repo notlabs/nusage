@@ -734,6 +734,7 @@
             "resolved_path": { "type": "string" },
             "query": { "type": "object" },
             "headers": { "type": "object" },
+            "cookies": { "type": "object" },
             "body": { "$ref": "#/$defs/wire_body" },
             "auths": { "type": "array", "items": { "$ref": "#/$defs/auth" } }
           }
@@ -778,7 +779,7 @@
           "additionalProperties": false,
           "properties": {
             "protocol": { "const": "mcp" },
-            "transport": { "type": "string", "enum": ["stdio", "http", "web_mcp"] },
+            "transport": { "type": "string", "enum": ["stdio", "http", "webmcp"] },
             "endpoint": { "type": "string" },
             "command": { "type": "string" },
             "args": { "type": "array", "items": { "type": "string" } },

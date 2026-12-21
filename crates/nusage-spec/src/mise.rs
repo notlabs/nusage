@@ -61,9 +61,24 @@ impl SpecContext {
 
     /// Parse without running choices or mounts, using only the supplied mount results.
     pub fn offline_parser<'a>(&self, spec: &'a usage::Spec) -> usage::parse::Parser<'a> {
+        let mount_outputs = self
+            .mount_outputs
+            .iter()
+            .map(|(run, raw)| {
+                let clean = crate::tree::sanitize_mount_kdl_for_usage(
+                    std::path::Path::new("<mount>"),
+                    run,
+                    raw,
+                    None,
+                )
+                .map(|(usage_kdl, _)| usage_kdl)
+                .unwrap_or_else(|_| raw.clone());
+                (run.clone(), clean)
+            })
+            .collect();
         let parser = usage::parse::Parser::new(spec)
             .without_running_commands()
-            .with_mount_outputs(self.mount_outputs.clone().into_iter().collect());
+            .with_mount_outputs(mount_outputs);
         match &self.usage_env {
             Some(env) => parser.with_env(env.clone().into_iter().collect()),
             None => parser,

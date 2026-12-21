@@ -318,6 +318,23 @@
         },
         {
           "type": "object",
+          "required": ["kind", "class"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "http_status_class" },
+            "class": { "type": "integer", "minimum": 1, "maximum": 5 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "http_default" }
+          }
+        },
+        {
+          "type": "object",
           "required": ["kind", "code"],
           "additionalProperties": false,
           "properties": {
@@ -332,6 +349,23 @@
           "properties": {
             "kind": { "const": "grpc_status" },
             "status": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "code"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "graphql_code" },
+            "code": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "mcp_tool_error" }
           }
         }
       ]
@@ -552,7 +586,7 @@
       "required": ["location", "name", "var"],
       "additionalProperties": false,
       "properties": {
-        "location": { "type": "string", "enum": ["path", "query", "header"] },
+        "location": { "type": "string", "enum": ["path", "query", "header", "cookie"] },
         "name": { "type": "string" },
         "var": { "type": "string" }
       }

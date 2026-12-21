@@ -183,3 +183,115 @@ $usage.cmd | str join ' '
     assert!(!dir.join("sibling").exists());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn mounted_kdl_annotations_survive_live_invocation_and_supplied_planning() {
+    let Ok(nu) = Command::new("nu")
+        .args(["-n", "-c", "$nu.current-exe"])
+        .output()
+    else {
+        assert_ne!(std::env::var("CI").as_deref(), Ok("true"));
+        return;
+    };
+    assert!(nu.status.success(), "{nu:?}");
+    let dir = std::env::temp_dir().join(format!("nusage-route-ann-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    symlink(String::from_utf8(nu.stdout).unwrap().trim(), dir.join("nu")).unwrap();
+    symlink("/bin/sh", dir.join("sh")).unwrap();
+
+    let mount_kdl = r#"cmd "build" { flag (int)"--jobs <n>" }"#;
+    let mount_run = format!("printf '%s\\n' '{mount_kdl}'");
+    let script = dir.join("tool.nu");
+    fs::write(
+        &script,
+        format!(
+            "#!/usr/bin/env nus\n#USAGE mount run={mount_run:?}\n[($usage.flags.jobs | describe) $usage.flags.jobs] | to nuon\n"
+        ),
+    )
+    .unwrap();
+
+    // 1. Live `nus` invocation binds mounted `(int)` flag as native Nu `int`.
+    let live = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(&dir)
+        .env_clear()
+        .env("HOME", &dir)
+        .env("PATH", &dir)
+        .args(["tool.nu", "build", "--jobs", "4"])
+        .output()
+        .unwrap();
+    assert!(live.status.success(), "{live:?}");
+    assert_eq!(String::from_utf8_lossy(&live.stdout).trim(), "[int, 4]");
+
+    // Live invocation rejects non-int value on mounted `(int)` flag.
+    let bad_live = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(&dir)
+        .env_clear()
+        .env("HOME", &dir)
+        .env("PATH", &dir)
+        .args(["tool.nu", "build", "--jobs", "abc"])
+        .output()
+        .unwrap();
+    assert!(!bad_live.status.success(), "{bad_live:?}");
+
+    // 2. Supplied-context `parse_with_context` and `nus plan` bind mounted `(int)` flag as `int`.
+    let mut facts = SpecContext::default();
+    facts
+        .mount_outputs
+        .insert(mount_run.clone(), mount_kdl.to_string());
+    let Parsed::Record(rec) = parse_with_context(
+        &script,
+        &["build".into(), "--jobs".into(), "4".into()],
+        Some(&facts),
+    )
+    .unwrap() else {
+        panic!("expected Parsed::Record");
+    };
+    assert_eq!(
+        rec.get_data_by_key("flags")
+            .unwrap()
+            .get_data_by_key("jobs")
+            .unwrap()
+            .as_int()
+            .unwrap(),
+        4
+    );
+    assert!(
+        parse_with_context(
+            &script,
+            &["build".into(), "--jobs".into(), "abc".into()],
+            Some(&facts),
+        )
+        .is_err(),
+        "supplied-context parse should reject non-int mounted flag"
+    );
+
+    let facts_json = serde_json::to_string(&facts).unwrap();
+    let planned = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(&dir)
+        .args([
+            "plan",
+            "--strict",
+            "--context-json",
+            &facts_json,
+            "tool.nu",
+            "--",
+            "build",
+            "--jobs",
+            "4",
+        ])
+        .output()
+        .unwrap();
+    assert!(planned.status.success(), "{planned:?}");
+    let report: serde_json::Value = serde_json::from_slice(&planned.stdout).unwrap();
+    assert_eq!(
+        report["call"]["bound_arguments"]["flags"]["jobs"], 4,
+        "{report}"
+    );
+    assert_eq!(
+        report["partial_eval"]["residual_script"], "[(4 | describe) 4] | to nuon",
+        "{report}"
+    );
+
+    fs::remove_dir_all(dir).unwrap();
+}
