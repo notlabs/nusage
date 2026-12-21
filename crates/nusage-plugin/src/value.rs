@@ -6782,6 +6782,104 @@ struct EffectiveObj<'a> {
     resource_ptr: String,
 }
 
+fn resolve_local_anchor<'a>(
+    resource_root: &'a serde_json::Value,
+    resource_ptr: &str,
+    anchor: &str,
+) -> Option<SchemaNode<'a>> {
+    fn visit<'a>(
+        node: &'a serde_json::Value,
+        pointer: &str,
+        is_resource_root: bool,
+        anchor: &str,
+        found: &mut Option<(&'a serde_json::Value, String)>,
+        ambiguous: &mut bool,
+    ) {
+        if *ambiguous {
+            return;
+        }
+        let Some(obj) = node.as_object() else {
+            return;
+        };
+        if !is_resource_root && embedded_resource_id(obj).is_some() {
+            return;
+        }
+        let matches_anchor = obj
+            .get("$anchor")
+            .and_then(|v| v.as_str())
+            .is_some_and(|a| a == anchor)
+            || obj
+                .get("$dynamicAnchor")
+                .and_then(|v| v.as_str())
+                .is_some_and(|a| a == anchor);
+        if matches_anchor {
+            if found.is_some() {
+                *ambiguous = true;
+                return;
+            }
+            *found = Some((node, pointer.to_string()));
+        }
+        for (kw, val) in obj {
+            match kw.as_str() {
+                "additionalProperties"
+                | "unevaluatedProperties"
+                | "items"
+                | "unevaluatedItems"
+                | "contains"
+                | "propertyNames"
+                | "not"
+                | "if"
+                | "then"
+                | "else"
+                | "contentSchema" => {
+                    let child_ptr = format!("{pointer}/{}", escape_json_pointer(kw));
+                    visit(val, &child_ptr, false, anchor, found, ambiguous);
+                }
+                "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
+                    if let Some(arr) = val.as_array() {
+                        for (i, item) in arr.iter().enumerate() {
+                            let child_ptr = format!("{pointer}/{kw}/{i}");
+                            visit(item, &child_ptr, false, anchor, found, ambiguous);
+                        }
+                    }
+                }
+                "$defs" | "definitions" | "properties" | "patternProperties"
+                | "dependentSchemas" => {
+                    if let Some(map) = val.as_object() {
+                        for (k, sub) in map {
+                            let child_ptr = format!("{pointer}/{kw}/{}", escape_json_pointer(k));
+                            visit(sub, &child_ptr, false, anchor, found, ambiguous);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if *ambiguous {
+                return;
+            }
+        }
+    }
+
+    let mut found = None;
+    let mut ambiguous = false;
+    visit(
+        resource_root,
+        resource_ptr,
+        true,
+        anchor,
+        &mut found,
+        &mut ambiguous,
+    );
+    if ambiguous {
+        return None;
+    }
+    found.map(|(value, pointer)| SchemaNode {
+        value,
+        pointer,
+        resource_ptr: resource_ptr.to_string(),
+    })
+}
+
 fn resolve_local_ref<'a>(
     root: &'a serde_json::Value,
     resource_ptr: &str,
@@ -6797,25 +6895,27 @@ fn resolve_local_ref<'a>(
             resource_ptr: cur_res,
         });
     }
-    let rest = local_pointer.strip_prefix('/')?;
-    for raw_seg in rest.split('/') {
-        let seg = unescape_json_pointer(raw_seg);
-        cur_val = match cur_val {
-            serde_json::Value::Object(map) => map.get(&seg)?,
-            serde_json::Value::Array(arr) => arr.get(seg.parse::<usize>().ok()?)?,
-            _ => return None,
-        };
-        cur_ptr.push('/');
-        cur_ptr.push_str(&escape_json_pointer(&seg));
-        if cur_val.as_object().and_then(embedded_resource_id).is_some() {
-            cur_res = cur_ptr.clone();
+    if let Some(rest) = local_pointer.strip_prefix('/') {
+        for raw_seg in rest.split('/') {
+            let seg = unescape_json_pointer(raw_seg);
+            cur_val = match cur_val {
+                serde_json::Value::Object(map) => map.get(&seg)?,
+                serde_json::Value::Array(arr) => arr.get(seg.parse::<usize>().ok()?)?,
+                _ => return None,
+            };
+            cur_ptr.push('/');
+            cur_ptr.push_str(&escape_json_pointer(&seg));
+            if cur_val.as_object().and_then(embedded_resource_id).is_some() {
+                cur_res = cur_ptr.clone();
+            }
         }
+        return Some(SchemaNode {
+            value: cur_val,
+            pointer: cur_ptr,
+            resource_ptr: cur_res,
+        });
     }
-    Some(SchemaNode {
-        value: cur_val,
-        pointer: cur_ptr,
-        resource_ptr: cur_res,
-    })
+    resolve_local_anchor(cur_val, resource_ptr, local_pointer)
 }
 
 /// If `branches` is a nullable union of one or more pure-null arms and exactly one non-null arm, return that non-null arm as a [`SchemaNode`].
@@ -13100,5 +13200,174 @@ mod tests {
             "forced 36-element contains search took {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn re_review_11_blockers_round_trip_soundly() {
+        // Blocker 1: `contains.not.properties.x: {type: string}`,
+        // `contains.properties.x: {type: string}`, `contains.properties.x: false`, and
+        // `contains.additionalProperties: false` preserve BOTH element orders.
+        for schema in [
+            json!({
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "contains": {"not": {"properties": {"x": {"type": "string"}}}},
+                "maxContains": 1
+            }),
+            json!({
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "contains": {"properties": {"x": {"type": "string"}}},
+                "maxContains": 1
+            }),
+            json!({
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "contains": {"properties": {"x": false}},
+                "maxContains": 1
+            }),
+            json!({
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "contains": {"additionalProperties": false},
+                "maxContains": 1
+            }),
+        ] {
+            let v = nushell_schema::validate::Schema::new(&schema).unwrap();
+            let s = nushell_schema::shape_of(&schema).unwrap();
+            assert!(s.fills.is_empty(), "schema={schema}, fills={:?}", s.fills);
+            for doc in [json!([{"x": null}, {}]), json!([{}, {"x": null}])] {
+                let dec = decode_document(doc.clone(), &s).unwrap();
+                let enc = encode_document(&dec, &s, &schema).unwrap();
+                assert_eq!(enc, doc, "schema={schema}");
+                assert!(v.is_valid(&enc), "schema={schema}");
+            }
+        }
+
+        // Blocker 2: `$anchor`, `$dynamicRef` (at root and under `contains`), and cross-resource
+        // unresolved `$ref` preserve `.0Z` verbatim.
+        for (schema, doc) in [
+            (
+                json!({
+                    "$defs": {"p": {"$anchor": "ends", "pattern": "\\.0Z$"}},
+                    "type": "array",
+                    "items": {"type": "string", "format": "date-time"},
+                    "contains": {"$ref": "#ends"}
+                }),
+                json!(["2024-01-01T00:00:00.0Z"]),
+            ),
+            (
+                json!({
+                    "$defs": {"p": {"pattern": "\\.0Z$"}},
+                    "type": "array",
+                    "items": {"type": "string", "format": "date-time"},
+                    "contains": {"$dynamicRef": "#/$defs/p"}
+                }),
+                json!(["2024-01-01T00:00:00.0Z"]),
+            ),
+            (
+                json!({
+                    "$defs": {"p": {"$dynamicAnchor": "ends", "pattern": "\\.0Z$"}},
+                    "type": "array",
+                    "items": {"type": "string", "format": "date-time"},
+                    "contains": {"$dynamicRef": "#ends"}
+                }),
+                json!(["2024-01-01T00:00:00.0Z"]),
+            ),
+            (
+                json!({
+                    "$defs": {"p": {"pattern": "\\.0Z$"}},
+                    "type": "string",
+                    "format": "date-time",
+                    "$dynamicRef": "#/$defs/p"
+                }),
+                json!("2024-01-01T00:00:00.0Z"),
+            ),
+            (
+                json!({
+                    "$id": "https://example.test/root",
+                    "$defs": {"ext": {"$id": "https://example.test/ext", "pattern": "\\.0Z$"}},
+                    "type": "array",
+                    "items": {"type": "string", "format": "date-time"},
+                    "contains": {"$ref": "https://example.test/ext"}
+                }),
+                json!(["2024-01-01T00:00:00.0Z"]),
+            ),
+        ] {
+            let v = nushell_schema::validate::Schema::new(&schema).unwrap();
+            let s = nushell_schema::shape_of(&schema).unwrap();
+            assert!(s.conversions.is_empty(), "schema={schema}");
+            let dec = decode_document(doc.clone(), &s).unwrap();
+            let enc = encode_document(&dec, &s, &schema).unwrap();
+            assert_eq!(enc, doc, "schema={schema}");
+            assert!(v.is_valid(&enc), "schema={schema}");
+        }
+
+        // Blocker 3: fractional `type: "number"` `x-nu` under `uniqueItems: true` or fractional
+        // `minimum`/`multipleOf` stays lossless `number`, while integer `x-nu` under
+        // `uniqueItems: true` converts cleanly.
+        for schema in [
+            json!({
+                "type": "array",
+                "uniqueItems": true,
+                "items": {"type": ["number", "null"], "x-nu": {"type": "filesize", "unit": "b"}}
+            }),
+            json!({
+                "type": "array",
+                "uniqueItems": true,
+                "items": {"type": ["number", "null"], "x-nu": {"type": "duration", "unit": "ns"}}
+            }),
+            json!({
+                "type": "array",
+                "uniqueItems": true,
+                "items": {"type": ["number", "null"], "x-nu": {"type": "datetime", "unit": "ns"}}
+            }),
+        ] {
+            let v = nushell_schema::validate::Schema::new(&schema).unwrap();
+            let s = nushell_schema::shape_of(&schema).unwrap();
+            assert!(s.conversions.is_empty(), "schema={schema}");
+            let doc = json!([1.1, 1.2, null]);
+            let dec = decode_document(doc.clone(), &s).unwrap();
+            let enc = encode_document(&dec, &s, &schema).unwrap();
+            assert_eq!(enc, doc, "schema={schema}");
+            assert!(v.is_valid(&enc), "schema={schema}");
+        }
+
+        let frac_min = json!({
+            "type": "number",
+            "minimum": 1.5,
+            "x-nu": {"type": "filesize", "unit": "b"}
+        });
+        let s_fmin = nushell_schema::shape_of(&frac_min).unwrap();
+        let dec_fmin = decode_document(json!(1.5), &s_fmin).unwrap();
+        let enc_fmin = encode_document(&dec_fmin, &s_fmin, &frac_min).unwrap();
+        assert_eq!(enc_fmin, json!(1.5));
+
+        let mul_of = json!({
+            "type": "number",
+            "multipleOf": 0.1,
+            "x-nu": {"type": "filesize", "unit": "b"}
+        });
+        let s_mul = nushell_schema::shape_of(&mul_of).unwrap();
+        let dec_mul = decode_document(json!(1.1), &s_mul).unwrap();
+        let enc_mul = encode_document(&dec_mul, &s_mul, &mul_of).unwrap();
+        assert_eq!(enc_mul, json!(1.1));
+
+        let unique_int = json!({
+            "type": "array",
+            "uniqueItems": true,
+            "items": {"type": ["integer", "null"], "x-nu": {"type": "filesize", "unit": "b"}}
+        });
+        let v_int = nushell_schema::validate::Schema::new(&unique_int).unwrap();
+        let s_int = nushell_schema::shape_of(&unique_int).unwrap();
+        assert_eq!(s_int.conversions.len(), 1);
+        let dec_int = decode_document(json!([1, 2, null]), &s_int).unwrap();
+        let items = dec_int.as_list().unwrap();
+        assert_eq!(items[0].as_filesize().unwrap().get(), 1);
+        assert_eq!(items[1].as_filesize().unwrap().get(), 2);
+        assert!(items[2].is_nothing());
+        let enc_int = encode_document(&dec_int, &s_int, &unique_int).unwrap();
+        assert_eq!(enc_int, json!([1, 2, null]));
+        assert!(v_int.is_valid(&enc_int));
     }
 }

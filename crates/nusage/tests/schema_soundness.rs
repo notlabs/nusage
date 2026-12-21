@@ -972,6 +972,244 @@ cmd "benign-if-other-field" {
 """#
     }
 }
+
+cmd "contains-not-props-str" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "array",
+  "items": {
+    "type": "object",
+    "properties": {"x": {"type": ["string", "null"]}}
+  },
+  "contains": {"not": {"properties": {"x": {"type": "string"}}}},
+  "maxContains": 1
+}
+"""#
+    }
+}
+
+cmd "contains-props-str" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "array",
+  "items": {
+    "type": "object",
+    "properties": {"x": {"type": ["string", "null"]}}
+  },
+  "contains": {"properties": {"x": {"type": "string"}}},
+  "maxContains": 1
+}
+"""#
+    }
+}
+
+cmd "contains-props-false" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "array",
+  "items": {
+    "type": "object",
+    "properties": {"x": {"type": ["string", "null"]}}
+  },
+  "contains": {"properties": {"x": false}},
+  "maxContains": 1
+}
+"""#
+    }
+}
+
+cmd "contains-addl-false" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "array",
+  "items": {
+    "type": "object",
+    "properties": {"x": {"type": ["string", "null"]}}
+  },
+  "contains": {"additionalProperties": false},
+  "maxContains": 1
+}
+"""#
+    }
+}
+
+cmd "anchor-ref-contains" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "$defs": {
+    "p": {"$anchor": "ends", "pattern": "\\.0Z$"}
+  },
+  "type": "array",
+  "items": {"type": "string", "format": "date-time"},
+  "contains": {"$ref": "#ends"}
+}
+"""#
+    }
+}
+
+cmd "dynref-contains" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "$defs": {
+    "p": {"pattern": "\\.0Z$"}
+  },
+  "type": "array",
+  "items": {"type": "string", "format": "date-time"},
+  "contains": {"$dynamicRef": "#/$defs/p"}
+}
+"""#
+    }
+}
+
+cmd "dynref-anchor-contains" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "$defs": {
+    "p": {"$dynamicAnchor": "ends", "pattern": "\\.0Z$"}
+  },
+  "type": "array",
+  "items": {"type": "string", "format": "date-time"},
+  "contains": {"$dynamicRef": "#ends"}
+}
+"""#
+    }
+}
+
+cmd "dynref-root" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "$defs": {
+    "p": {"pattern": "\\.0Z$"}
+  },
+  "type": "string",
+  "format": "date-time",
+  "$dynamicRef": "#/$defs/p"
+}
+"""#
+    }
+}
+
+cmd "unresolved-ref-contains" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "$id": "https://example.test/root",
+  "$defs": {
+    "ext": {
+      "$id": "https://example.test/ext",
+      "pattern": "\\.0Z$"
+    }
+  },
+  "type": "array",
+  "items": {"type": "string", "format": "date-time"},
+  "contains": {"$ref": "https://example.test/ext"}
+}
+"""#
+    }
+}
+
+cmd "unique-num-filesize" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "array",
+  "uniqueItems": true,
+  "items": {
+    "type": ["number", "null"],
+    "x-nu": {"type": "filesize", "unit": "b"}
+  }
+}
+"""#
+    }
+}
+
+cmd "unique-num-duration" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "array",
+  "uniqueItems": true,
+  "items": {
+    "type": ["number", "null"],
+    "x-nu": {"type": "duration", "unit": "ns"}
+  }
+}
+"""#
+    }
+}
+
+cmd "unique-num-datetime" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "array",
+  "uniqueItems": true,
+  "items": {
+    "type": ["number", "null"],
+    "x-nu": {"type": "datetime", "unit": "ns"}
+  }
+}
+"""#
+    }
+}
+
+cmd "num-xnu-frac-min" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "number",
+  "minimum": 1.5,
+  "x-nu": {"type": "filesize", "unit": "b"}
+}
+"""#
+    }
+}
+
+cmd "num-xnu-multiple-of" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "number",
+  "multipleOf": 0.1,
+  "x-nu": {"type": "filesize", "unit": "b"}
+}
+"""#
+    }
+}
+
+cmd "unique-int-filesize" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "array",
+  "uniqueItems": true,
+  "items": {
+    "type": ["integer", "null"],
+    "x-nu": {"type": "filesize", "unit": "b"}
+  }
+}
+"""#
+    }
+}
+
+cmd "plain-num-duration" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "number",
+  "x-nu": {"type": "duration", "unit": "sec"}
+}
+"""#
+    }
+}
 "#####;
 
     let spec_path = dir.path().join("demo.usage.kdl");
@@ -1687,6 +1925,106 @@ cmd "benign-if-other-field" {
         r#"{"kind":"a","at":"2024-01-01T00:00:00Z"}"#,
     );
     assert!(v_benign.as_record().unwrap()["at"].as_date().is_ok());
+
+    // Re-review #11 blocker 1: `contains.not.properties.x: {type: string}`,
+    // `contains.properties.x: {type: string}`, `contains.properties.x: false`, and
+    // `contains.additionalProperties: false` preserve absent vs explicit `null` in BOTH element
+    // orders (`[{"x": null}, {}]` and `[{}, {"x": null}]`) in generated Nu 0.117.
+    for cmd_name in [
+        "demo contains-not-props-str",
+        "demo contains-props-str",
+        "demo contains-props-false",
+        "demo contains-addl-false",
+    ] {
+        let v_first = run_module_cmd(&bin_dir, &module_path, cmd_name, r#"[{"x": null}, {}]"#);
+        let first_items = v_first.as_list().unwrap();
+        assert_eq!(first_items.len(), 2, "{cmd_name}: {first_items:?}");
+        assert!(
+            first_items[0].as_record().unwrap()["x"].is_nothing(),
+            "{cmd_name}: {first_items:?}"
+        );
+        assert!(
+            first_items[1].as_record().unwrap().is_empty(),
+            "{cmd_name}: {first_items:?}"
+        );
+
+        let v_second = run_module_cmd(&bin_dir, &module_path, cmd_name, r#"[{}, {"x": null}]"#);
+        let second_items = v_second.as_list().unwrap();
+        assert_eq!(second_items.len(), 2, "{cmd_name}: {second_items:?}");
+        assert!(
+            second_items[0].as_record().unwrap().is_empty(),
+            "{cmd_name}: {second_items:?}"
+        );
+        assert!(
+            second_items[1].as_record().unwrap()["x"].is_nothing(),
+            "{cmd_name}: {second_items:?}"
+        );
+    }
+
+    // Re-review #11 blocker 2: `$anchor`, `$dynamicRef` (root & under `contains`), and
+    // unresolved cross-resource `$ref` preserve `.0Z` verbatim in generated Nu 0.117.
+    for cmd_name in [
+        "demo anchor-ref-contains",
+        "demo dynref-contains",
+        "demo dynref-anchor-contains",
+        "demo unresolved-ref-contains",
+    ] {
+        let v = run_module_cmd(
+            &bin_dir,
+            &module_path,
+            cmd_name,
+            r#"["2024-01-01T00:00:00.0Z"]"#,
+        );
+        let strs: Vec<&str> = v
+            .as_list()
+            .unwrap()
+            .iter()
+            .map(|item| item.as_str().unwrap())
+            .collect();
+        assert_eq!(strs, vec!["2024-01-01T00:00:00.0Z"], "{cmd_name}");
+    }
+    let v_dyn_root = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo dynref-root",
+        r#""2024-01-01T00:00:00.0Z""#,
+    );
+    assert_eq!(v_dyn_root.as_str().unwrap(), "2024-01-01T00:00:00.0Z");
+
+    // Re-review #11 blocker 3: fractional `type: "number"` `x-nu` stays lossless `number` under
+    // `uniqueItems: true` and fractional `minimum`/`multipleOf`, while integer `x-nu` under
+    // `uniqueItems: true` and plain `number` `x-nu` still convert natively in generated Nu 0.117.
+    for cmd_name in [
+        "demo unique-num-filesize",
+        "demo unique-num-duration",
+        "demo unique-num-datetime",
+    ] {
+        let v = run_module_cmd(&bin_dir, &module_path, cmd_name, "[1.1, 1.2, null]");
+        let items = v.as_list().unwrap();
+        assert_eq!(items.len(), 3, "{cmd_name}: {items:?}");
+        assert!((items[0].as_float().unwrap() - 1.1).abs() < 1e-12);
+        assert!((items[1].as_float().unwrap() - 1.2).abs() < 1e-12);
+        assert!(items[2].is_nothing());
+    }
+    let v_fmin = run_module_cmd(&bin_dir, &module_path, "demo num-xnu-frac-min", "1.5");
+    assert!((v_fmin.as_float().unwrap() - 1.5).abs() < 1e-12);
+    let v_mul = run_module_cmd(&bin_dir, &module_path, "demo num-xnu-multiple-of", "1.1");
+    assert!((v_mul.as_float().unwrap() - 1.1).abs() < 1e-12);
+
+    let v_int_fs = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo unique-int-filesize",
+        "[1, 2, null]",
+    );
+    let int_items = v_int_fs.as_list().unwrap();
+    assert_eq!(int_items.len(), 3);
+    assert_eq!(int_items[0].as_filesize().unwrap().get(), 1);
+    assert_eq!(int_items[1].as_filesize().unwrap().get(), 2);
+    assert!(int_items[2].is_nothing());
+
+    let v_plain_dur = run_module_cmd(&bin_dir, &module_path, "demo plain-num-duration", "1.5");
+    assert_eq!(v_plain_dur.as_duration().unwrap(), 1_500_000_000);
 }
 
 fn run_schema_value(schema: &str, nuon_input: &str) -> std::process::Output {
@@ -2715,5 +3053,122 @@ fn schema_value_cli_enforces_all_soundness_boundaries() {
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&ok_36.stdout).unwrap(),
         serde_json::from_str::<serde_json::Value>(&arr36_str).unwrap()
+    );
+
+    // Re-review #11 blocker 1: `contains.not.properties.x: {type: string}`,
+    // `contains.properties.x: {type: string}`, `contains.properties.x: false`, and
+    // `contains.additionalProperties: false` preserve BOTH element orders through `nus schema-value`.
+    for contains_prop_schema in [
+        r#"{"type":"array","items":{"type":"object","properties":{"x":{"type":["string","null"]}}},"contains":{"not":{"properties":{"x":{"type":"string"}}}},"maxContains":1}"#,
+        r#"{"type":"array","items":{"type":"object","properties":{"x":{"type":["string","null"]}}},"contains":{"properties":{"x":{"type":"string"}}},"maxContains":1}"#,
+        r#"{"type":"array","items":{"type":"object","properties":{"x":{"type":["string","null"]}}},"contains":{"properties":{"x":false}},"maxContains":1}"#,
+        r#"{"type":"array","items":{"type":"object","properties":{"x":{"type":["string","null"]}}},"contains":{"additionalProperties":false},"maxContains":1}"#,
+    ] {
+        for (nuon, expected) in [
+            ("[{x: null}, {}]", serde_json::json!([{"x": null}, {}])),
+            ("[{}, {x: null}]", serde_json::json!([{}, {"x": null}])),
+        ] {
+            let ok = run_schema_value(contains_prop_schema, nuon);
+            assert!(
+                ok.status.success(),
+                "{contains_prop_schema} {nuon}: {}",
+                String::from_utf8_lossy(&ok.stderr)
+            );
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&ok.stdout).unwrap(),
+                expected
+            );
+        }
+    }
+
+    // Re-review #11 blocker 2: `$anchor`, `$dynamicRef` (at root and under `contains`), and
+    // unresolved cross-resource `$ref` preserve `.0Z` verbatim through `nus schema-value`.
+    for ref_arr_schema in [
+        r##"{"$defs":{"p":{"$anchor":"ends","pattern":"\\.0Z$"}},"type":"array","items":{"type":"string","format":"date-time"},"contains":{"$ref":"#ends"}}"##,
+        r##"{"$defs":{"p":{"pattern":"\\.0Z$"}},"type":"array","items":{"type":"string","format":"date-time"},"contains":{"$dynamicRef":"#/$defs/p"}}"##,
+        r##"{"$defs":{"p":{"$dynamicAnchor":"ends","pattern":"\\.0Z$"}},"type":"array","items":{"type":"string","format":"date-time"},"contains":{"$dynamicRef":"#ends"}}"##,
+        r##"{"$id":"https://example.test/root","$defs":{"ext":{"$id":"https://example.test/ext","pattern":"\\.0Z$"}},"type":"array","items":{"type":"string","format":"date-time"},"contains":{"$ref":"https://example.test/ext"}}"##,
+    ] {
+        let ok = run_schema_value(ref_arr_schema, r#"["2024-01-01T00:00:00.0Z"]"#);
+        assert!(
+            ok.status.success(),
+            "{ref_arr_schema}: {}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&ok.stdout).unwrap(),
+            serde_json::json!(["2024-01-01T00:00:00.0Z"])
+        );
+    }
+    let dynref_root_schema = r##"{"$defs":{"p":{"pattern":"\\.0Z$"}},"type":"string","format":"date-time","$dynamicRef":"#/$defs/p"}"##;
+    let ok_dyn_root = run_schema_value(dynref_root_schema, r#""2024-01-01T00:00:00.0Z""#);
+    assert!(
+        ok_dyn_root.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_dyn_root.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ok_dyn_root.stdout).trim(),
+        r#""2024-01-01T00:00:00.0Z""#
+    );
+    assert_eq!(
+        run_schema_value(dynref_root_schema, "2024-01-01T00:00:00Z")
+            .status
+            .code(),
+        Some(1)
+    );
+
+    // Re-review #11 blocker 3: fractional `type: "number"` `x-nu` under `uniqueItems: true` or
+    // fractional `minimum`/`multipleOf` stays lossless `number`, while integer `x-nu` under
+    // `uniqueItems: true` still converts cleanly.
+    for unique_num_schema in [
+        r#"{"type":"array","uniqueItems":true,"items":{"type":["number","null"],"x-nu":{"type":"filesize","unit":"b"}}}"#,
+        r#"{"type":"array","uniqueItems":true,"items":{"type":["number","null"],"x-nu":{"type":"duration","unit":"ns"}}}"#,
+        r#"{"type":"array","uniqueItems":true,"items":{"type":["number","null"],"x-nu":{"type":"datetime","unit":"ns"}}}"#,
+    ] {
+        let ok = run_schema_value(unique_num_schema, "[1.1, 1.2, null]");
+        assert!(
+            ok.status.success(),
+            "{unique_num_schema}: {}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&ok.stdout).unwrap(),
+            serde_json::json!([1.1, 1.2, null])
+        );
+    }
+    let num_frac_min = r#"{"type":"number","minimum":1.5,"x-nu":{"type":"filesize","unit":"b"}}"#;
+    let ok_fmin = run_schema_value(num_frac_min, "1.5");
+    assert!(
+        ok_fmin.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_fmin.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_fmin.stdout).unwrap(),
+        serde_json::json!(1.5)
+    );
+    let num_mul_of = r#"{"type":"number","multipleOf":0.1,"x-nu":{"type":"filesize","unit":"b"}}"#;
+    let ok_mul = run_schema_value(num_mul_of, "1.1");
+    assert!(
+        ok_mul.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_mul.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_mul.stdout).unwrap(),
+        serde_json::json!(1.1)
+    );
+
+    let unique_int_fs = r#"{"type":"array","uniqueItems":true,"items":{"type":["integer","null"],"x-nu":{"type":"filesize","unit":"b"}}}"#;
+    let ok_int_fs = run_schema_value(unique_int_fs, "[1b, 2b, null]");
+    assert!(
+        ok_int_fs.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_int_fs.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_int_fs.stdout).unwrap(),
+        serde_json::json!([1, 2, null])
     );
 }

@@ -350,6 +350,12 @@ struct MergedNode {
     items: Option<MergedItems>,
 }
 
+struct ContainerObjects {
+    uncond: Vec<ScopedBranch>,
+    branch: Vec<ScopedBranch>,
+    has_opaque_ref: bool,
+}
+
 struct UnionMember {
     merged: MergedNode,
     raw_ref: Option<String>,
@@ -361,7 +367,7 @@ struct Reader<'a> {
     conversions: Vec<Conversion>,
 }
 
-/// Where in the value a schema node sits: its cell path, whether a list, union, or unfilled optional property stands between it and the top (where no fill reaches), whether an undiscriminated union stands above it (where conversions cannot run), whether any enclosing array enforces `uniqueItems: true`, the prefixes of its path that may be null or are tables, any unconditional or conditional container literals constraining this position, and the full navigation steps when crossing lists, tuples, dynamic maps, or discriminated unions.
+/// Where in the value a schema node sits: its cell path, whether a list, union, or unfilled optional property stands between it and the top (where no fill reaches), whether an undiscriminated union stands above it (where conversions cannot run), whether any enclosing array enforces `uniqueItems: true`, whether any enclosing scope encountered an unresolved `$ref`, `$dynamicRef`, or `$recursiveRef`, the prefixes of its path that may be null or are tables, any unconditional or conditional container literals constraining this position, and the full navigation steps when crossing lists, tuples, dynamic maps, or discriminated unions.
 #[derive(Clone)]
 struct Place {
     path: Vec<String>,
@@ -370,6 +376,7 @@ struct Place {
     in_undiscriminated_union: bool,
     in_unfilled_optional: bool,
     in_unique_array: bool,
+    in_opaque_ref: bool,
     nullable: Vec<usize>,
     tables: Vec<usize>,
     steps: Vec<Step>,
@@ -390,6 +397,7 @@ impl Place {
             in_undiscriminated_union: false,
             in_unfilled_optional: false,
             in_unique_array: false,
+            in_opaque_ref: false,
             nullable: Vec::new(),
             tables: Vec::new(),
             steps: Vec::new(),
@@ -409,6 +417,11 @@ impl Place {
 
     fn with_unique_array(mut self, in_unique: bool) -> Self {
         self.in_unique_array |= in_unique;
+        self
+    }
+
+    fn with_opaque_ref(mut self, in_opaque: bool) -> Self {
+        self.in_opaque_ref |= in_opaque;
         self
     }
 
@@ -459,6 +472,7 @@ impl Place {
             in_undiscriminated_union: self.in_undiscriminated_union,
             in_unfilled_optional: self.in_unfilled_optional || (optional && !filled),
             in_unique_array: self.in_unique_array,
+            in_opaque_ref: self.in_opaque_ref,
             nullable,
             tables: self.tables.clone(),
             steps,
@@ -490,6 +504,7 @@ impl Place {
             in_undiscriminated_union: self.in_undiscriminated_union,
             in_unfilled_optional: self.in_unfilled_optional,
             in_unique_array: self.in_unique_array,
+            in_opaque_ref: self.in_opaque_ref,
             nullable: nulls,
             tables: self.tables.clone(),
             steps,
@@ -512,6 +527,7 @@ impl Place {
             in_undiscriminated_union: self.in_undiscriminated_union,
             in_unfilled_optional: self.in_unfilled_optional,
             in_unique_array: self.in_unique_array,
+            in_opaque_ref: self.in_opaque_ref,
             nullable: self.nullable.clone(),
             tables: self.tables.clone(),
             steps,
@@ -534,6 +550,7 @@ impl Place {
             in_undiscriminated_union: self.in_undiscriminated_union,
             in_unfilled_optional: self.in_unfilled_optional,
             in_unique_array: self.in_unique_array,
+            in_opaque_ref: self.in_opaque_ref,
             nullable: self.nullable.clone(),
             tables: self.tables.clone(),
             steps,
@@ -559,6 +576,7 @@ impl Place {
             in_undiscriminated_union: self.in_undiscriminated_union,
             in_unfilled_optional: self.in_unfilled_optional,
             in_unique_array: self.in_unique_array,
+            in_opaque_ref: self.in_opaque_ref,
             nullable: self.nullable.clone(),
             tables: self.tables.clone(),
             steps,
@@ -586,6 +604,7 @@ impl Place {
             in_undiscriminated_union: self.in_undiscriminated_union,
             in_unfilled_optional: self.in_unfilled_optional,
             in_unique_array: self.in_unique_array,
+            in_opaque_ref: self.in_opaque_ref,
             nullable: self.nullable.clone(),
             tables,
             steps,
@@ -609,6 +628,7 @@ impl Place {
             in_undiscriminated_union: self.in_undiscriminated_union,
             in_unfilled_optional: self.in_unfilled_optional,
             in_unique_array: self.in_unique_array,
+            in_opaque_ref: self.in_opaque_ref,
             nullable: self.nullable.clone(),
             tables: self.tables.clone(),
             steps,
@@ -630,6 +650,7 @@ impl Place {
             in_undiscriminated_union: true,
             in_unfilled_optional: self.in_unfilled_optional,
             in_unique_array: self.in_unique_array,
+            in_opaque_ref: self.in_opaque_ref,
             nullable: self.nullable.clone(),
             tables: self.tables.clone(),
             steps: self.steps.clone(),
@@ -658,11 +679,16 @@ fn is_constraining_keyword(key: &str) -> bool {
             | "anyOf"
             | "oneOf"
             | "not"
+            | "$dynamicRef"
+            | "$recursiveRef"
             | "type"
             | "properties"
             | "patternProperties"
             | "propertyNames"
             | "required"
+            | "dependentRequired"
+            | "minProperties"
+            | "maxProperties"
             | "additionalProperties"
             | "unevaluatedProperties"
             | "items"
@@ -677,6 +703,11 @@ fn is_constraining_keyword(key: &str) -> bool {
             | "pattern"
             | "minLength"
             | "maxLength"
+            | "minimum"
+            | "maximum"
+            | "exclusiveMinimum"
+            | "exclusiveMaximum"
+            | "multipleOf"
             | "enum"
             | "const"
             | "x-nu"
@@ -732,7 +763,103 @@ fn unescape_json_pointer_segment(segment: &str) -> String {
     segment.replace("~1", "/").replace("~0", "~")
 }
 
-/// Resolve a local JSON Pointer fragment relative to `resource_ptr`, updating the active resource pointer if traversal crosses an embedded `$id`.
+/// Resolve an unambiguous local `$anchor` or `$dynamicAnchor` within the schema resource rooted at `resource_ptr`, stopping at nested `$id` resource boundaries and ignoring non-schema literal payloads.
+fn resolve_local_anchor<'a>(
+    resource_root: &'a Json,
+    resource_ptr: &str,
+    anchor: &str,
+) -> Option<(&'a Json, String, String)> {
+    fn visit<'a>(
+        node: &'a Json,
+        pointer: &str,
+        is_resource_root: bool,
+        anchor: &str,
+        found: &mut Option<(&'a Json, String)>,
+        ambiguous: &mut bool,
+    ) {
+        if *ambiguous {
+            return;
+        }
+        let Some(obj) = node.as_object() else {
+            return;
+        };
+        if !is_resource_root && embedded_resource_id(obj).is_some() {
+            return;
+        }
+        let matches_anchor = obj
+            .get("$anchor")
+            .and_then(Json::as_str)
+            .is_some_and(|a| a == anchor)
+            || obj
+                .get("$dynamicAnchor")
+                .and_then(Json::as_str)
+                .is_some_and(|a| a == anchor);
+        if matches_anchor {
+            if found.is_some() {
+                *ambiguous = true;
+                return;
+            }
+            *found = Some((node, pointer.to_string()));
+        }
+        for (kw, val) in obj {
+            match kw.as_str() {
+                "additionalProperties"
+                | "unevaluatedProperties"
+                | "items"
+                | "unevaluatedItems"
+                | "contains"
+                | "propertyNames"
+                | "not"
+                | "if"
+                | "then"
+                | "else"
+                | "contentSchema" => {
+                    let child_ptr = format!("{pointer}/{}", escape_json_pointer_segment(kw));
+                    visit(val, &child_ptr, false, anchor, found, ambiguous);
+                }
+                "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
+                    if let Some(arr) = val.as_array() {
+                        for (i, item) in arr.iter().enumerate() {
+                            let child_ptr = format!("{pointer}/{kw}/{i}");
+                            visit(item, &child_ptr, false, anchor, found, ambiguous);
+                        }
+                    }
+                }
+                "$defs" | "definitions" | "properties" | "patternProperties"
+                | "dependentSchemas" => {
+                    if let Some(map) = val.as_object() {
+                        for (k, sub) in map {
+                            let child_ptr =
+                                format!("{pointer}/{kw}/{}", escape_json_pointer_segment(k));
+                            visit(sub, &child_ptr, false, anchor, found, ambiguous);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if *ambiguous {
+                return;
+            }
+        }
+    }
+
+    let mut found = None;
+    let mut ambiguous = false;
+    visit(
+        resource_root,
+        resource_ptr,
+        true,
+        anchor,
+        &mut found,
+        &mut ambiguous,
+    );
+    if ambiguous {
+        return None;
+    }
+    found.map(|(target, ptr)| (target, ptr, resource_ptr.to_string()))
+}
+
+/// Resolve a local JSON Pointer (`""` or `"/..."`) or plain-name `$anchor` / `$dynamicAnchor` fragment relative to `resource_ptr`, updating the active resource pointer if traversal crosses an embedded `$id`.
 fn resolve_local_ref<'a>(
     root: &'a Json,
     resource_ptr: &str,
@@ -744,21 +871,23 @@ fn resolve_local_ref<'a>(
     if local_pointer.is_empty() {
         return Some((cur_val, cur_ptr, cur_res));
     }
-    let rest = local_pointer.strip_prefix('/')?;
-    for raw_seg in rest.split('/') {
-        let seg = unescape_json_pointer_segment(raw_seg);
-        cur_val = match cur_val {
-            Json::Object(map) => map.get(&seg)?,
-            Json::Array(arr) => arr.get(seg.parse::<usize>().ok()?)?,
-            _ => return None,
-        };
-        cur_ptr.push('/');
-        cur_ptr.push_str(&escape_json_pointer_segment(&seg));
-        if cur_val.as_object().and_then(embedded_resource_id).is_some() {
-            cur_res = cur_ptr.clone();
+    if let Some(rest) = local_pointer.strip_prefix('/') {
+        for raw_seg in rest.split('/') {
+            let seg = unescape_json_pointer_segment(raw_seg);
+            cur_val = match cur_val {
+                Json::Object(map) => map.get(&seg)?,
+                Json::Array(arr) => arr.get(seg.parse::<usize>().ok()?)?,
+                _ => return None,
+            };
+            cur_ptr.push('/');
+            cur_ptr.push_str(&escape_json_pointer_segment(&seg));
+            if cur_val.as_object().and_then(embedded_resource_id).is_some() {
+                cur_res = cur_ptr.clone();
+            }
         }
+        return Some((cur_val, cur_ptr, cur_res));
     }
-    Some((cur_val, cur_ptr, cur_res))
+    resolve_local_anchor(cur_val, resource_ptr, local_pointer)
 }
 
 /// Translate an ECMA-262 regex pattern into an equivalent Rust `fancy-regex` pattern and verify compilation.
@@ -939,7 +1068,7 @@ impl Reader<'_> {
             if ty == Some("null") {
                 return Ok("nothing".to_string());
             }
-            return self.counted(nu, ty, place);
+            return self.counted(merged, nu, ty, place);
         }
         match ty {
             Some("object") => self.object(merged, place),
@@ -1054,7 +1183,7 @@ impl Reader<'_> {
         }
 
         if let Some(nu) = &merged.x_nu {
-            return self.counted(nu, ty, place);
+            return self.counted(merged, nu, ty, place);
         }
         if let Some(converted) = self.string_conversion_for_literals(merged, ty, matched, place)? {
             return Ok(converted);
@@ -1282,7 +1411,7 @@ impl Reader<'_> {
         matches!(conv_ty, "datetime" | "iso-duration" | "base64url")
     }
 
-    /// Whether a many-to-one string leaf is subject to any wire-spelling-sensitive constraint in its own schema or any applicable ancestor, branch, conditional, `not`, `contains`, `dependentSchemas`, or enclosing `uniqueItems: true` array scope.
+    /// Whether a many-to-one string leaf is subject to any wire-spelling-sensitive constraint in its own schema or any applicable ancestor, branch, conditional, `not`, `contains`, `dependentSchemas`, unresolved `$ref`/`$dynamicRef`/`$recursiveRef`, or enclosing `uniqueItems: true` array scope.
     ///
     /// When `true`, declining the lossy conversion and keeping plain `string` guarantees exact O(1) lossless wire round-tripping in both `nus schema-value` and generated Nushell wrappers.
     fn is_wire_spelling_constrained(
@@ -1294,11 +1423,15 @@ impl Reader<'_> {
         if !Self::is_many_to_one_string_conversion(conv_ty) {
             return false;
         }
-        if place.in_unique_array {
+        if place.in_unique_array || place.in_opaque_ref {
             return true;
         }
-        let (uncond_objs, branch_objs) =
-            self.collect_active_and_branch_objects(&merged.branches, place);
+        let containers = self.collect_active_and_branch_objects(&merged.branches, place);
+        if containers.has_opaque_ref {
+            return true;
+        }
+        let uncond_objs = &containers.uncond;
+        let branch_objs = &containers.branch;
         let has_string_spelling_kw = |obj: &serde_json::Map<String, Json>| {
             obj.contains_key("pattern")
                 || obj.contains_key("minLength")
@@ -1306,7 +1439,7 @@ impl Reader<'_> {
         };
         if uncond_objs
             .iter()
-            .chain(&branch_objs)
+            .chain(branch_objs)
             .any(|b| has_string_spelling_kw(&b.object))
         {
             return true;
@@ -1341,7 +1474,7 @@ impl Reader<'_> {
         if let Some(values) = &merged.enum_values {
             intersect_pool(&mut literal_pool, values.clone());
         }
-        for pool in Self::pools_from_objects(&uncond_objs) {
+        for pool in Self::pools_from_objects(uncond_objs) {
             intersect_pool(&mut literal_pool, pool);
         }
         if let Some(pool) = literal_pool {
@@ -1359,6 +1492,101 @@ impl Reader<'_> {
                     return true;
                 }
             }
+        }
+        false
+    }
+
+    /// Whether a non-integer `type: "number"` `x-nu` conversion (`filesize`, `duration`, `datetime`) is subject to any uniqueness, opaque-ref, numeric-bound, `multipleOf`, branch/conditional, or fractional-literal constraint that could observe quantization.
+    ///
+    /// Integer `x-nu` (`type: "integer"` or `type: ["integer", "null"]`) is provably exact/injective and always returns `false`.
+    fn is_lossy_x_nu_constrained(
+        &self,
+        merged: &MergedNode,
+        place: &Place,
+        ty: Option<&str>,
+    ) -> bool {
+        if ty != Some("number") {
+            return false;
+        }
+        if place.in_unique_array || place.in_opaque_ref {
+            return true;
+        }
+        let containers = self.collect_active_and_branch_objects(&merged.branches, place);
+        if containers.has_opaque_ref {
+            return true;
+        }
+        let has_uncond_quantization_kw = |obj: &serde_json::Map<String, Json>| {
+            obj.contains_key("multipleOf")
+                || obj.contains_key("exclusiveMinimum")
+                || obj.contains_key("exclusiveMaximum")
+                || obj
+                    .get("minimum")
+                    .is_some_and(|v| !is_safe_exact_integer_json(v))
+                || obj
+                    .get("maximum")
+                    .is_some_and(|v| !is_safe_exact_integer_json(v))
+        };
+        if containers
+            .uncond
+            .iter()
+            .any(|b| has_uncond_quantization_kw(&b.object))
+        {
+            return true;
+        }
+        let has_branch_numeric_kw = |obj: &serde_json::Map<String, Json>| {
+            obj.contains_key("multipleOf")
+                || obj.contains_key("minimum")
+                || obj.contains_key("maximum")
+                || obj.contains_key("exclusiveMinimum")
+                || obj.contains_key("exclusiveMaximum")
+                || obj.get("const").is_some_and(Json::is_number)
+                || obj
+                    .get("enum")
+                    .and_then(Json::as_array)
+                    .is_some_and(|arr| arr.iter().any(Json::is_number))
+                || match obj.get("type") {
+                    Some(Json::String(s)) => s == "integer",
+                    Some(Json::Array(arr)) => {
+                        arr.iter().any(|v| v.as_str() == Some("integer"))
+                            && !arr.iter().any(|v| v.as_str() == Some("number"))
+                    }
+                    _ => false,
+                }
+        };
+        if containers
+            .branch
+            .iter()
+            .any(|b| has_branch_numeric_kw(&b.object))
+        {
+            return true;
+        }
+        if place
+            .branch_container_literals
+            .iter()
+            .any(|pool| pool.iter().any(Json::is_number))
+        {
+            return true;
+        }
+        let mut literal_pool: Option<Vec<Json>> = place.container_literals.clone();
+        let intersect_pool = |pool: &mut Option<Vec<Json>>, incoming: Vec<Json>| match pool {
+            None => *pool = Some(incoming),
+            Some(prev) => prev.retain(|a| incoming.iter().any(|b| json_values_equal(a, b))),
+        };
+        if let Some(c) = &merged.const_value {
+            intersect_pool(&mut literal_pool, vec![c.clone()]);
+        }
+        if let Some(values) = &merged.enum_values {
+            intersect_pool(&mut literal_pool, values.clone());
+        }
+        for pool in Self::pools_from_objects(&containers.uncond) {
+            intersect_pool(&mut literal_pool, pool);
+        }
+        if let Some(pool) = literal_pool
+            && pool
+                .iter()
+                .any(|v| v.is_number() && !is_safe_exact_integer_json(v))
+        {
+            return true;
         }
         false
     }
@@ -2831,7 +3059,13 @@ impl Reader<'_> {
     }
 
     /// `x-nu`: a number counting units of a duration, a file size or a datetime.
-    fn counted(&mut self, nu: &Json, ty: Option<&str>, place: &Place) -> Result<String, Error> {
+    fn counted(
+        &mut self,
+        merged: &MergedNode,
+        nu: &Json,
+        ty: Option<&str>,
+        place: &Place,
+    ) -> Result<String, Error> {
         let counted = |why| Error::Counted {
             place: place.describe(),
             why,
@@ -2861,6 +3095,9 @@ impl Reader<'_> {
                 unit: unit.to_string(),
                 units: units.iter().map(|unit| unit.to_string()).collect(),
             }));
+        }
+        if self.is_lossy_x_nu_constrained(merged, place, ty) {
+            return Ok("number".to_string());
         }
         self.convert(place, kind, Some(unit));
         Ok(kind.to_string())
@@ -3181,14 +3418,15 @@ impl Reader<'_> {
         ) == Some(false)
     }
 
-    /// Collect effective unconditional and conditional/branch schema objects at the current container from `branches` and any subschemas propagated through `place`, following local `$ref`, `allOf`, `if`/`then`/`else` (treating literal `if: true` -> `then` and `if: false` -> `else` as unconditional), `dependentSchemas`, `oneOf`, `anyOf`, and `not` (always branch-scoped).
+    /// Collect effective unconditional and conditional/branch schema objects at the current container from `branches` and any subschemas propagated through `place`, following local `$ref` (including unambiguous local `$anchor`), `allOf`, `if`/`then`/`else` (treating literal `if: true` -> `then` and `if: false` -> `else` as unconditional), `dependentSchemas`, `oneOf`, `anyOf`, and `not` (always branch-scoped), while recording whether any unresolved `$ref`, `$dynamicRef`, or `$recursiveRef` was encountered so callers fail closed.
     fn collect_active_and_branch_objects(
         &self,
         branches: &[ScopedBranch],
         place: &Place,
-    ) -> (Vec<ScopedBranch>, Vec<ScopedBranch>) {
+    ) -> ContainerObjects {
         let mut uncond_objs = Vec::new();
         let mut branch_objs = Vec::new();
+        let mut has_opaque_ref = place.in_opaque_ref;
         let mut visited = std::collections::HashSet::new();
         for b in branches {
             self.collect_container_objects_obj(
@@ -3200,6 +3438,7 @@ impl Reader<'_> {
                 &mut visited,
                 &mut uncond_objs,
                 &mut branch_objs,
+                &mut has_opaque_ref,
             );
         }
         for s in &place.uncond_subschemas {
@@ -3212,6 +3451,7 @@ impl Reader<'_> {
                 &mut visited,
                 &mut uncond_objs,
                 &mut branch_objs,
+                &mut has_opaque_ref,
             );
         }
         for s in &place.branch_subschemas {
@@ -3224,9 +3464,14 @@ impl Reader<'_> {
                 &mut visited,
                 &mut uncond_objs,
                 &mut branch_objs,
+                &mut has_opaque_ref,
             );
         }
-        (uncond_objs, branch_objs)
+        ContainerObjects {
+            uncond: uncond_objs,
+            branch: branch_objs,
+            has_opaque_ref,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3240,6 +3485,7 @@ impl Reader<'_> {
         visited: &mut std::collections::HashSet<(String, bool)>,
         uncond_objs: &mut Vec<ScopedBranch>,
         branch_objs: &mut Vec<ScopedBranch>,
+        has_opaque_ref: &mut bool,
     ) {
         let Some(obj) = schema.as_object() else {
             return;
@@ -3253,6 +3499,7 @@ impl Reader<'_> {
             visited,
             uncond_objs,
             branch_objs,
+            has_opaque_ref,
         );
     }
 
@@ -3267,6 +3514,7 @@ impl Reader<'_> {
         visited: &mut std::collections::HashSet<(String, bool)>,
         uncond_objs: &mut Vec<ScopedBranch>,
         branch_objs: &mut Vec<ScopedBranch>,
+        has_opaque_ref: &mut bool,
     ) {
         if !visited.insert((pointer.to_string(), unconditional)) {
             return;
@@ -3287,23 +3535,33 @@ impl Reader<'_> {
         } else {
             branch_objs.push(scoped);
         }
-        if let Some(reference) = obj.get("$ref").and_then(Json::as_str)
-            && let Some(raw_frag) = reference.strip_prefix('#')
-        {
-            let local_pointer = decode_uri_fragment(raw_frag);
-            if let Some((target, target_ptr, target_res)) =
-                resolve_local_ref(self.root, active_res, &local_pointer)
-            {
-                self.collect_container_objects_node(
-                    target,
-                    &target_ptr,
-                    &target_res,
-                    refs,
-                    unconditional,
-                    visited,
-                    uncond_objs,
-                    branch_objs,
-                );
+        if obj.contains_key("$dynamicRef") || obj.contains_key("$recursiveRef") {
+            *has_opaque_ref = true;
+        }
+        if let Some(ref_val) = obj.get("$ref") {
+            match ref_val
+                .as_str()
+                .and_then(|reference| reference.strip_prefix('#'))
+                .and_then(|raw_frag| {
+                    let local_pointer = decode_uri_fragment(raw_frag);
+                    resolve_local_ref(self.root, active_res, &local_pointer)
+                }) {
+                Some((target, target_ptr, target_res)) => {
+                    self.collect_container_objects_node(
+                        target,
+                        &target_ptr,
+                        &target_res,
+                        refs,
+                        unconditional,
+                        visited,
+                        uncond_objs,
+                        branch_objs,
+                        has_opaque_ref,
+                    );
+                }
+                None => {
+                    *has_opaque_ref = true;
+                }
             }
         }
         if let Some(sub_branches) = obj.get("allOf").and_then(Json::as_array) {
@@ -3317,6 +3575,7 @@ impl Reader<'_> {
                     visited,
                     uncond_objs,
                     branch_objs,
+                    has_opaque_ref,
                 );
             }
         }
@@ -3333,6 +3592,7 @@ impl Reader<'_> {
                             visited,
                             uncond_objs,
                             branch_objs,
+                            has_opaque_ref,
                         );
                     }
                 }
@@ -3347,6 +3607,7 @@ impl Reader<'_> {
                             visited,
                             uncond_objs,
                             branch_objs,
+                            has_opaque_ref,
                         );
                     }
                 }
@@ -3363,6 +3624,7 @@ impl Reader<'_> {
                                     visited,
                                     uncond_objs,
                                     branch_objs,
+                                    has_opaque_ref,
                                 );
                             }
                         }
@@ -3384,6 +3646,7 @@ impl Reader<'_> {
                     visited,
                     uncond_objs,
                     branch_objs,
+                    has_opaque_ref,
                 );
             }
         }
@@ -3399,6 +3662,7 @@ impl Reader<'_> {
                         visited,
                         uncond_objs,
                         branch_objs,
+                        has_opaque_ref,
                     );
                 }
             }
@@ -3413,8 +3677,170 @@ impl Reader<'_> {
                 visited,
                 uncond_objs,
                 branch_objs,
+                has_opaque_ref,
             );
         }
+    }
+
+    /// Whether `schema` can reject JSON `null`, failing closed whenever uncertain (including `false`, `type` excluding `"null"`, `const`/`enum` excluding `null`, `not`, `oneOf`, conditionals, `$dynamicRef`/`$recursiveRef`, unresolved `$ref`, or cyclic/unknown schemas).
+    fn subschema_can_reject_null(
+        &self,
+        schema: &Json,
+        pointer: &str,
+        resource_ptr: &str,
+        visited: &mut std::collections::HashSet<String>,
+    ) -> bool {
+        match schema {
+            Json::Bool(true) => false,
+            Json::Bool(false) => true,
+            Json::Object(obj) => {
+                if !visited.insert(pointer.to_string()) {
+                    return true;
+                }
+                let active_res = if embedded_resource_id(obj).is_some() {
+                    pointer
+                } else {
+                    resource_ptr
+                };
+                let mut can_reject = false;
+                for (kw, val) in obj {
+                    let kw_rejects = match kw.as_str() {
+                        "$schema" | "$id" | "$defs" | "definitions" | "$anchor"
+                        | "$dynamicAnchor" | "$vocabulary" | "$comment" | "title"
+                        | "description" | "default" | "examples" | "readOnly" | "writeOnly"
+                        | "deprecated" | "discriminator" | "x-nu" => false,
+                        "type" => match val {
+                            Json::String(s) => s != "null",
+                            Json::Array(arr) => !arr.iter().any(|v| v.as_str() == Some("null")),
+                            _ => true,
+                        },
+                        "const" => !val.is_null(),
+                        "enum" => !val
+                            .as_array()
+                            .is_some_and(|arr| arr.iter().any(Json::is_null)),
+                        "$ref" => match val
+                            .as_str()
+                            .and_then(|reference| reference.strip_prefix('#'))
+                            .and_then(|raw_frag| {
+                                let local_pointer = decode_uri_fragment(raw_frag);
+                                resolve_local_ref(self.root, active_res, &local_pointer)
+                            }) {
+                            Some((target, target_ptr, target_res)) => self
+                                .subschema_can_reject_null(
+                                    target,
+                                    &target_ptr,
+                                    &target_res,
+                                    visited,
+                                ),
+                            None => true,
+                        },
+                        "allOf" => match val.as_array() {
+                            Some(arr) => arr.iter().enumerate().any(|(i, sub)| {
+                                self.subschema_can_reject_null(
+                                    sub,
+                                    &format!("{pointer}/allOf/{i}"),
+                                    active_res,
+                                    visited,
+                                )
+                            }),
+                            None => true,
+                        },
+                        "anyOf" => match val.as_array() {
+                            Some(arr) => !arr.iter().enumerate().any(|(i, sub)| {
+                                !self.subschema_can_reject_null(
+                                    sub,
+                                    &format!("{pointer}/anyOf/{i}"),
+                                    active_res,
+                                    visited,
+                                )
+                            }),
+                            None => true,
+                        },
+                        _ => true,
+                    };
+                    if kw_rejects {
+                        can_reject = true;
+                        break;
+                    }
+                }
+                visited.remove(pointer);
+                can_reject
+            }
+            _ => true,
+        }
+    }
+
+    /// Whether container schema `b` constrains property `name` (via `properties[name]`, a matching `patternProperties` entry, or a covering `additionalProperties`/`unevaluatedProperties`) with a subschema that can reject JSON `null`.
+    fn object_property_constraint_can_reject_null(
+        &self,
+        b: &ScopedBranch,
+        name: &str,
+        place: &Place,
+    ) -> bool {
+        let mut visited = std::collections::HashSet::new();
+        let mut matched_local = false;
+        if let Some(prop) = b
+            .object
+            .get("properties")
+            .and_then(Json::as_object)
+            .and_then(|props| props.get(name))
+        {
+            matched_local = true;
+            if self.subschema_can_reject_null(
+                prop,
+                &format!(
+                    "{}/properties/{}",
+                    b.pointer,
+                    escape_json_pointer_segment(name)
+                ),
+                &b.resource_ptr,
+                &mut visited,
+            ) {
+                return true;
+            }
+        }
+        if let Some(patterns) = b.object.get("patternProperties").and_then(Json::as_object) {
+            for (pat, pat_schema) in patterns {
+                match pattern_matches(pat, name, place) {
+                    Ok(true) => {
+                        matched_local = true;
+                        if self.subschema_can_reject_null(
+                            pat_schema,
+                            &format!(
+                                "{}/patternProperties/{}",
+                                b.pointer,
+                                escape_json_pointer_segment(pat)
+                            ),
+                            &b.resource_ptr,
+                            &mut visited,
+                        ) {
+                            return true;
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(_) => return true,
+                }
+            }
+        }
+        if !matched_local {
+            if let Some(addl) = b.object.get("additionalProperties") {
+                return self.subschema_can_reject_null(
+                    addl,
+                    &format!("{}/additionalProperties", b.pointer),
+                    &b.resource_ptr,
+                    &mut visited,
+                );
+            }
+            if let Some(uneval) = b.object.get("unevaluatedProperties") {
+                return self.subschema_can_reject_null(
+                    uneval,
+                    &format!("{}/unevaluatedProperties", b.pointer),
+                    &b.resource_ptr,
+                    &mut visited,
+                );
+            }
+        }
+        false
     }
 
     /// Whether `expr` can accept JSON `null`.
@@ -3466,6 +3892,7 @@ impl Reader<'_> {
         uncond_objs: &[ScopedBranch],
         branch_objs: &[ScopedBranch],
         place: &Place,
+        has_opaque_ref: &mut bool,
     ) -> Vec<ScopedBranch> {
         let mut ignored_uncond = Vec::new();
         let mut out = Vec::new();
@@ -3481,6 +3908,7 @@ impl Reader<'_> {
                     &mut visited,
                     &mut ignored_uncond,
                     &mut out,
+                    has_opaque_ref,
                 );
             }
         }
@@ -3494,6 +3922,7 @@ impl Reader<'_> {
                 &mut visited,
                 &mut ignored_uncond,
                 &mut out,
+                has_opaque_ref,
             );
         }
         out
@@ -3982,9 +4411,17 @@ impl Reader<'_> {
         if let Some(values) = &merged.enum_values {
             intersect_pool(&mut literal_pool, values.clone());
         }
-        let (uncond_objs, branch_objs) =
-            self.collect_active_and_branch_objects(&merged.branches, place);
-        let presence_objs = self.collect_not_or_contains_objects(&uncond_objs, &branch_objs, place);
+        let ContainerObjects {
+            uncond: uncond_objs,
+            branch: branch_objs,
+            mut has_opaque_ref,
+        } = self.collect_active_and_branch_objects(&merged.branches, place);
+        let presence_objs = self.collect_not_or_contains_objects(
+            &uncond_objs,
+            &branch_objs,
+            place,
+            &mut has_opaque_ref,
+        );
         let uncond_pools = Self::pools_from_objects(&uncond_objs);
         let mut branch_pools = Self::pools_from_objects(&branch_objs);
         for pool in uncond_pools {
@@ -4083,9 +4520,10 @@ impl Reader<'_> {
                 // When one admissible container literal (root or conditional/branch) omits `name`
                 // and another sets `name: null` — or when a conditional/branch/`contains`/`not`
                 // literal explicitly checks for `name: null` while absence is otherwise
-                // unconstrained, or a `uniqueItems` / `not` / `contains` constraint inspects the
-                // presence of a nullable property — filling missing `name` with `null` would erase
-                // the distinction on round trip.
+                // unconstrained, or a `uniqueItems` / `not` / `contains` / branch property
+                // constraint or unresolved `$ref`/`$dynamicRef` distinguishes absent keys from
+                // explicit `null` — filling missing `name` with `null` would erase the distinction
+                // on round trip.
                 let ambiguous_absent_vs_null = optional && {
                     let any_absent = allowed_literal_objs
                         .as_ref()
@@ -4102,9 +4540,13 @@ impl Reader<'_> {
                             .any(|obj| obj.get(name).is_some_and(Json::is_null))
                     }) || branch_null;
                     let presence_sensitive = (place.in_unique_array
+                        || has_opaque_ref
                         || presence_objs
                             .iter()
-                            .any(|b| Self::object_inspects_property_presence(&b.object, name)))
+                            .any(|b| Self::object_inspects_property_presence(&b.object, name))
+                        || branch_objs.iter().chain(&presence_objs).any(|b| {
+                            self.object_property_constraint_can_reject_null(b, name, place)
+                        }))
                         && self.expr_may_allow_null(prop_expr);
                     (any_absent && any_null)
                         || (allowed_literal_objs.is_none() && branch_null)
@@ -4135,6 +4577,7 @@ impl Reader<'_> {
                     .collect();
                 let field = place
                     .field(name, optional, filled)
+                    .with_opaque_ref(has_opaque_ref)
                     .with_container_literals(projected_literals)
                     .with_branch_container_literals(projected_branch_literals)
                     .with_uncond_subschemas(child_uncond_subschemas)
@@ -4183,7 +4626,7 @@ impl Reader<'_> {
         for (pat, pat_expr) in &merged.pattern_checks {
             let fills_len = self.fills.len();
             let convs_len = self.conversions.len();
-            let probe_place = place.list_item(0);
+            let probe_place = place.list_item(0).with_opaque_ref(has_opaque_ref);
             match self.eval_expr(pat_expr, &probe_place) {
                 Ok(_) => {
                     if self.conversions.len() > convs_len {
@@ -4249,6 +4692,7 @@ impl Reader<'_> {
                 .collect();
             let map_place = place
                 .map_values(fixed_names, exclude_patterns.clone())
+                .with_opaque_ref(has_opaque_ref)
                 .with_container_literals(map_lits)
                 .with_branch_container_literals(map_branch_lits)
                 .with_uncond_subschemas(map_uncond_subschemas)
@@ -4290,9 +4734,17 @@ impl Reader<'_> {
         if let Some(values) = &merged.enum_values {
             intersect_pool(&mut literal_pool, values.clone());
         }
-        let (uncond_objs, branch_objs) =
-            self.collect_active_and_branch_objects(&merged.branches, place);
-        let presence_objs = self.collect_not_or_contains_objects(&uncond_objs, &branch_objs, place);
+        let ContainerObjects {
+            uncond: uncond_objs,
+            branch: branch_objs,
+            mut has_opaque_ref,
+        } = self.collect_active_and_branch_objects(&merged.branches, place);
+        let presence_objs = self.collect_not_or_contains_objects(
+            &uncond_objs,
+            &branch_objs,
+            place,
+            &mut has_opaque_ref,
+        );
         let mut contains_subschemas: Vec<ScopedSchema> = Vec::new();
         for b in uncond_objs.iter().chain(&branch_objs) {
             if let Some(contains) = b.object.get("contains")
@@ -4362,6 +4814,7 @@ impl Reader<'_> {
                 let elem_place = place
                     .tuple_item(idx)
                     .with_unique_array(has_unique_items)
+                    .with_opaque_ref(has_opaque_ref)
                     .with_container_literals(idx_lits)
                     .with_branch_container_literals(idx_branch_lits)
                     .with_uncond_subschemas(elem_uncond_subschemas)
@@ -4436,6 +4889,7 @@ impl Reader<'_> {
                 let tail_place = place
                     .list_item(prefix.len())
                     .with_unique_array(has_unique_items)
+                    .with_opaque_ref(has_opaque_ref)
                     .with_container_literals(tail_lits)
                     .with_branch_container_literals(tail_branch_lits)
                     .with_uncond_subschemas(tail_uncond_subschemas)
@@ -4522,6 +4976,7 @@ impl Reader<'_> {
                     place.list_item(0)
                 }
                 .with_unique_array(has_unique_items)
+                .with_opaque_ref(has_opaque_ref)
                 .with_container_literals(item_lits)
                 .with_branch_container_literals(item_branch_lits)
                 .with_uncond_subschemas(item_uncond_subschemas)
@@ -4989,6 +5444,23 @@ fn push_unique_scoped(
             refs: refs.to_vec(),
         });
     }
+}
+
+fn is_safe_exact_integer_json(v: &Json) -> bool {
+    const MAX_SAFE_INT_I64: i64 = 9_007_199_254_740_992; // 2^53
+    const MAX_SAFE_INT_F64: f64 = 9_007_199_254_740_992.0;
+    let Some(n) = v.as_number() else {
+        return false;
+    };
+    if let Some(i) = n.as_i64() {
+        return (-MAX_SAFE_INT_I64..=MAX_SAFE_INT_I64).contains(&i);
+    }
+    if let Some(u) = n.as_u64() {
+        return u <= MAX_SAFE_INT_I64 as u64;
+    }
+    n.as_f64().is_some_and(|f| {
+        f.is_finite() && f.fract() == 0.0 && (-MAX_SAFE_INT_F64..=MAX_SAFE_INT_F64).contains(&f)
+    })
 }
 
 fn json_number_as_i128(n: &serde_json::Number) -> Option<i128> {
@@ -7732,5 +8204,412 @@ mod tests {
         .unwrap();
         assert_eq!(benign_contains.ty.0, "table<kind: string, at: datetime>");
         assert_eq!(benign_contains.conversions.len(), 1);
+    }
+
+    #[test]
+    fn re_review_11_branch_property_subschemas_rejecting_null_suppress_synthetic_fills() {
+        // Re-review #11 blocker 1: any branch/conditional/`contains`/`not`/`dependentSchemas`
+        // container constraining optional nullable property `x` with a subschema that can reject
+        // `null` suppresses synthetic `null` fill so `{}` and `{"x": null}` stay distinct.
+        for schema_src in [
+            r#"{
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "contains": {"not": {"properties": {"x": {"type": "string"}}}},
+                "maxContains": 1
+            }"#,
+            r#"{
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "contains": {"properties": {"x": {"type": "string"}}},
+                "maxContains": 1
+            }"#,
+            r#"{
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "contains": {"properties": {"x": false}},
+                "maxContains": 1
+            }"#,
+            r#"{
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "contains": {"additionalProperties": false},
+                "maxContains": 1
+            }"#,
+            r#"{
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "contains": {"patternProperties": {"^x$": {"type": "string"}}},
+                "maxContains": 1
+            }"#,
+            r#"{
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "contains": {"unevaluatedProperties": false},
+                "maxContains": 1
+            }"#,
+            r#"{
+                "type": "object",
+                "properties": {"x": {"type": ["string", "null"]}},
+                "if": {"properties": {"x": {"type": "string"}}},
+                "then": {"properties": {"y": {"const": 1}}},
+                "else": {"properties": {"y": {"const": 2}}}
+            }"#,
+            r#"{
+                "type": "object",
+                "properties": {
+                    "flag": {"type": "boolean"},
+                    "x": {"type": ["string", "null"]}
+                },
+                "dependentSchemas": {
+                    "flag": {"properties": {"x": {"type": "string"}}}
+                }
+            }"#,
+            r#"{
+                "type": "object",
+                "properties": {"x": {"type": ["string", "null"]}},
+                "not": {"properties": {"x": {"type": "string"}}}
+            }"#,
+            r##"{
+                "$defs": {"s": {"$anchor": "str", "type": "string"}},
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "contains": {"properties": {"x": {"$ref": "#str"}}},
+                "maxContains": 1
+            }"##,
+            r##"{
+                "$defs": {"s": {"type": "string"}},
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "contains": {"properties": {"x": {"$dynamicRef": "#/$defs/s"}}},
+                "maxContains": 1
+            }"##,
+            r##"{
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "contains": {"properties": {"x": {"$ref": "#missing"}}},
+                "maxContains": 1
+            }"##,
+        ] {
+            let s = shape(schema_src).unwrap();
+            assert!(
+                !s.fills.iter().any(|f| f.path == ["x"]),
+                "{schema_src}: unexpected fill {:?}",
+                s.fills
+            );
+        }
+
+        // Precision checks: trivially-accepting `true` / `{}` / nullable `["string", "null"]` or a
+        // constraint on a different property `other` does NOT suppress synthetic `null` fill for `x`.
+        for benign in [
+            r#"{
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "contains": {"properties": {"x": true}}
+            }"#,
+            r#"{
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "contains": {"properties": {"x": {}}}
+            }"#,
+            r#"{
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "contains": {"properties": {"x": {"type": ["string", "null"]}}}
+            }"#,
+            r#"{
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "contains": {"properties": {"other": {"type": "string"}}}
+            }"#,
+        ] {
+            let s = shape(benign).unwrap();
+            assert_eq!(s.fills.len(), 1, "{benign}: {:?}", s.fills);
+            assert_eq!(s.fills[0].path, vec!["x"]);
+        }
+    }
+
+    #[test]
+    fn re_review_11_anchor_dynamic_ref_and_unresolved_refs_fail_closed() {
+        // Re-review #11 blocker 2: local `$anchor` resolves cleanly, while `$dynamicRef`,
+        // `$recursiveRef`, and any unresolved or ambiguous `$ref` fail closed for both
+        // wire-spelling constraints and synthetic `null` fills.
+        for (schema_src, expected_ty) in [
+            // Local `$anchor` under `contains`.
+            (
+                r##"{
+                    "$defs": {"p": {"$anchor": "ends", "pattern": "\\.0Z$"}},
+                    "type": "array",
+                    "items": {"type": "string", "format": "date-time"},
+                    "contains": {"$ref": "#ends"}
+                }"##,
+                "list<string>",
+            ),
+            // Local `$anchor` at root.
+            (
+                r##"{
+                    "$defs": {"p": {"$anchor": "ends", "pattern": "\\.0Z$"}},
+                    "type": "string",
+                    "format": "date-time",
+                    "$ref": "#ends"
+                }"##,
+                "string",
+            ),
+            // `$dynamicRef` pointer under `contains`.
+            (
+                r##"{
+                    "$defs": {"p": {"pattern": "\\.0Z$"}},
+                    "type": "array",
+                    "items": {"type": "string", "format": "date-time"},
+                    "contains": {"$dynamicRef": "#/$defs/p"}
+                }"##,
+                "list<string>",
+            ),
+            // `$dynamicRef` anchor under `contains`.
+            (
+                r##"{
+                    "$defs": {"p": {"$dynamicAnchor": "ends", "pattern": "\\.0Z$"}},
+                    "type": "array",
+                    "items": {"type": "string", "format": "date-time"},
+                    "contains": {"$dynamicRef": "#ends"}
+                }"##,
+                "list<string>",
+            ),
+            // `$dynamicRef` at root of leaf, root of array, and root of object.
+            (
+                r##"{
+                    "$defs": {"p": {"pattern": "\\.0Z$"}},
+                    "type": "string",
+                    "format": "date-time",
+                    "$dynamicRef": "#/$defs/p"
+                }"##,
+                "string",
+            ),
+            (
+                r##"{
+                    "$defs": {"p": {"items": {"pattern": "\\.0Z$"}}},
+                    "type": "array",
+                    "items": {"type": "string", "format": "date-time"},
+                    "$dynamicRef": "#/$defs/p"
+                }"##,
+                "list<string>",
+            ),
+            // Unresolved `$ref` under `contains`: missing anchor, missing pointer, cross-resource
+            // `$id` URI, and ambiguous duplicate `$anchor`.
+            (
+                r##"{
+                    "type": "array",
+                    "items": {"type": "string", "format": "date-time"},
+                    "contains": {"$ref": "#missing"}
+                }"##,
+                "list<string>",
+            ),
+            (
+                r##"{
+                    "type": "array",
+                    "items": {"type": "string", "format": "date-time"},
+                    "contains": {"$ref": "#/$defs/Missing"}
+                }"##,
+                "list<string>",
+            ),
+            (
+                r##"{
+                    "$id": "https://example.test/root",
+                    "$defs": {
+                        "ext": {"$id": "https://example.test/ext", "pattern": "\\.0Z$"}
+                    },
+                    "type": "array",
+                    "items": {"type": "string", "format": "date-time"},
+                    "contains": {"$ref": "https://example.test/ext"}
+                }"##,
+                "list<string>",
+            ),
+            (
+                r##"{
+                    "$defs": {
+                        "a": {"$anchor": "dup", "pattern": "a"},
+                        "b": {"$anchor": "dup", "pattern": "b"}
+                    },
+                    "type": "array",
+                    "items": {"type": "string", "format": "date-time"},
+                    "contains": {"$ref": "#dup"}
+                }"##,
+                "list<string>",
+            ),
+            // `$dynamicRef` sibling beside nullable `oneOf`.
+            (
+                r##"{
+                    "$defs": {"p": {"pattern": "\\.0Z$"}},
+                    "oneOf": [{"type": "string", "format": "date-time"}, {"type": "null"}],
+                    "$dynamicRef": "#/$defs/p"
+                }"##,
+                "oneof<string, nothing>",
+            ),
+        ] {
+            let s = shape(schema_src).unwrap();
+            assert_eq!(s.ty.0, expected_ty, "{schema_src}");
+            assert!(
+                s.conversions.is_empty(),
+                "{schema_src}: unexpected conversions {:?}",
+                s.conversions
+            );
+        }
+
+        // Unresolved `$ref` and `$dynamicRef` also suppress synthetic `null` fills for nullable
+        // optional properties under their scope.
+        for fill_schema in [
+            r##"{
+                "$defs": {"p": {"properties": {"x": {"type": "string"}}}},
+                "type": "object",
+                "properties": {"x": {"type": ["string", "null"]}},
+                "$dynamicRef": "#/$defs/p"
+            }"##,
+            r##"{
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "contains": {"$ref": "#missing"}
+            }"##,
+            r##"{
+                "$defs": {"p": {"properties": {"x": {"type": "string"}}}},
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "contains": {"$dynamicRef": "#/$defs/p"}
+            }"##,
+        ] {
+            let s = shape(fill_schema).unwrap();
+            assert!(s.fills.is_empty(), "{fill_schema}: {:?}", s.fills);
+        }
+
+        // Precision check: unambiguous benign local `$anchor` constraining a different field
+        // (`kind`) still converts sibling `at` to `datetime`.
+        let benign_anchor = shape(
+            r##"{
+                "$defs": {
+                    "special": {"$anchor": "special", "properties": {"kind": {"const": "special"}}}
+                },
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["kind", "at"],
+                    "properties": {
+                        "kind": {"type": "string"},
+                        "at": {"type": "string", "format": "date-time"}
+                    }
+                },
+                "contains": {"$ref": "#special"}
+            }"##,
+        )
+        .unwrap();
+        assert_eq!(benign_anchor.ty.0, "table<kind: string, at: datetime>");
+        assert_eq!(benign_anchor.conversions.len(), 1);
+    }
+
+    #[test]
+    fn re_review_11_fractional_number_x_nu_is_treated_as_lossy_while_integer_x_nu_stays_injective()
+    {
+        // Re-review #11 blocker 3: fractional `type: "number"` `x-nu` is many-to-one and declines
+        // conversion under `uniqueItems: true`, numeric/branch constraints, fractional literals,
+        // or opaque refs.
+        for (schema_src, expected_ty) in [
+            (
+                r#"{"type":"array","uniqueItems":true,"items":{"type":["number","null"],"x-nu":{"type":"filesize","unit":"b"}}}"#,
+                "list<oneof<number, nothing>>",
+            ),
+            (
+                r#"{"type":"array","uniqueItems":true,"items":{"type":["number","null"],"x-nu":{"type":"duration","unit":"ns"}}}"#,
+                "list<oneof<number, nothing>>",
+            ),
+            (
+                r#"{"type":"array","uniqueItems":true,"items":{"type":["number","null"],"x-nu":{"type":"datetime","unit":"ns"}}}"#,
+                "list<oneof<number, nothing>>",
+            ),
+            (
+                r#"{"type":"number","minimum":1.5,"x-nu":{"type":"filesize","unit":"b"}}"#,
+                "number",
+            ),
+            (
+                r#"{"type":"number","maximum":1.5,"x-nu":{"type":"filesize","unit":"b"}}"#,
+                "number",
+            ),
+            (
+                r#"{"type":"number","exclusiveMinimum":1,"x-nu":{"type":"filesize","unit":"b"}}"#,
+                "number",
+            ),
+            (
+                r#"{"type":"number","exclusiveMaximum":2,"x-nu":{"type":"filesize","unit":"b"}}"#,
+                "number",
+            ),
+            (
+                r#"{"type":"number","multipleOf":0.1,"x-nu":{"type":"filesize","unit":"b"}}"#,
+                "number",
+            ),
+            (
+                r#"{"type":"number","const":1.5,"x-nu":{"type":"filesize","unit":"b"}}"#,
+                "number",
+            ),
+            (
+                r#"{"type":"number","enum":[1.1,1.2],"x-nu":{"type":"filesize","unit":"b"}}"#,
+                "number",
+            ),
+            (
+                r#"{"type":"number","not":{"const":1},"x-nu":{"type":"filesize","unit":"b"}}"#,
+                "number",
+            ),
+            (
+                r#"{"type":"number","not":{"type":"integer"},"x-nu":{"type":"filesize","unit":"b"}}"#,
+                "number",
+            ),
+            (
+                r#"{"type":"array","items":{"type":"number","x-nu":{"type":"filesize","unit":"b"}},"contains":{"const":1},"maxContains":1}"#,
+                "list<number>",
+            ),
+            (
+                r#"{"oneOf":[{"type":"number","x-nu":{"type":"filesize","unit":"b"}},{"type":"null"}],"minimum":1.5}"#,
+                "oneof<number, nothing>",
+            ),
+            (
+                r##"{"$defs":{"p":{"minimum":1.5}},"type":"number","x-nu":{"type":"filesize","unit":"b"},"$dynamicRef":"#/$defs/p"}"##,
+                "number",
+            ),
+        ] {
+            let s = shape(schema_src).unwrap();
+            assert_eq!(s.ty.0, expected_ty, "{schema_src}");
+            assert!(
+                s.conversions.is_empty(),
+                "{schema_src}: expected no lossy x-nu conversion, got {:?}",
+                s.conversions
+            );
+        }
+
+        // Precision checks:
+        // 1. Plain unconstrained `type: "number"` `x-nu` (and integer `minimum: 0`) still convert.
+        let plain_num =
+            shape(r#"{"type":"number","x-nu":{"type":"duration","unit":"sec"}}"#).unwrap();
+        assert_eq!(plain_num.ty.0, "duration");
+        assert_eq!(plain_num.conversions.len(), 1);
+
+        let nonneg_num =
+            shape(r#"{"type":"number","minimum":0,"x-nu":{"type":"duration","unit":"sec"}}"#)
+                .unwrap();
+        assert_eq!(nonneg_num.ty.0, "duration");
+        assert_eq!(nonneg_num.conversions.len(), 1);
+
+        // 2. Nullable integer `x-nu` under `uniqueItems: true` stays provably injective and converts!
+        let unique_int = shape(
+            r#"{"type":"array","uniqueItems":true,"items":{"type":["integer","null"],"x-nu":{"type":"filesize","unit":"b"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(unique_int.ty.0, "list<oneof<filesize, nothing>>");
+        assert_eq!(unique_int.conversions.len(), 1);
+        assert_eq!(unique_int.conversions[0].ty, "filesize");
+
+        // 3. Invalid `x-nu` unit still errors even on a constrained `number`.
+        assert!(matches!(
+            shape(r#"{"type":"number","minimum":1.5,"x-nu":{"type":"filesize","unit":"parsecs"}}"#),
+            Err(Error::Counted {
+                why: CountedError::UnknownUnit { .. },
+                ..
+            })
+        ));
     }
 }
