@@ -3,6 +3,7 @@
 //! Output draining after child exit is bounded so detached writers never hang the observer.
 
 use std::{
+    collections::VecDeque,
     io::{self, Write as _},
     path::{Path, PathBuf},
     pin::pin,
@@ -12,7 +13,9 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use nusage_model::{Execution, Framing, ParamKind};
-use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
+#[cfg(not(any(unix, windows)))]
+use process_wrap::tokio::KillOnDrop;
+use process_wrap::tokio::{ChildWrapper, CommandWrap};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, BufWriter, Stdout},
@@ -341,31 +344,19 @@ const GROUP_POLL_INTERVAL: Duration = Duration::from_millis(15);
 #[cfg(unix)]
 const POST_KILL_DRAIN_LIMIT: Duration = Duration::from_millis(500);
 const STDERR_TAIL_MAX_BYTES: usize = 1024 * 1024;
+const MAX_ENVELOPE_PARSE_BYTES: usize = 4 * STDERR_TAIL_MAX_BYTES;
 
 /// Bounded tracker for trailing stderr bytes.
 ///
 /// Distinguishes a `#!/usr/bin/env nus` typed-error `Err` envelope (single-line or multiline JSON/NUON) from an ordinary `exit 3` without buffering unbounded stderr in memory.
 struct StderrTail {
-    tail: Vec<u8>,
-    current_prefix: Vec<u8>,
-    current_len: usize,
-    current_has_non_ws: bool,
-    last_line_prefix: Vec<u8>,
-    last_line_overflow: bool,
+    tail: VecDeque<u8>,
 }
-
-const TYPED_ERROR_PREFIX_CAPTURE: usize = 64;
-const MAX_ENVELOPE_PARSE_ATTEMPTS: usize = 32;
 
 impl StderrTail {
     fn new() -> Self {
         Self {
-            tail: Vec::new(),
-            current_prefix: Vec::new(),
-            current_len: 0,
-            current_has_non_ws: false,
-            last_line_prefix: Vec::new(),
-            last_line_overflow: false,
+            tail: VecDeque::new(),
         }
     }
 
@@ -373,7 +364,7 @@ impl StderrTail {
         if bytes.len() >= STDERR_TAIL_MAX_BYTES {
             self.tail.clear();
             self.tail
-                .extend_from_slice(&bytes[bytes.len() - STDERR_TAIL_MAX_BYTES..]);
+                .extend(&bytes[bytes.len() - STDERR_TAIL_MAX_BYTES..]);
         } else {
             let overflow = self
                 .tail
@@ -383,100 +374,86 @@ impl StderrTail {
             if overflow > 0 {
                 self.tail.drain(..overflow);
             }
-            self.tail.extend_from_slice(bytes);
-        }
-
-        for &byte in bytes {
-            if byte == b'\n' {
-                self.finish_line();
-            } else {
-                self.current_len = self.current_len.saturating_add(1);
-                if !self.current_has_non_ws && !byte.is_ascii_whitespace() {
-                    self.current_has_non_ws = true;
-                }
-                if self.current_has_non_ws && self.current_prefix.len() < TYPED_ERROR_PREFIX_CAPTURE
-                {
-                    self.current_prefix.push(byte);
-                }
-            }
+            self.tail.extend(bytes);
         }
     }
 
-    fn finish_line(&mut self) {
-        if self.current_has_non_ws {
-            self.last_line_prefix.clear();
-            self.last_line_prefix
-                .extend_from_slice(&self.current_prefix);
-            self.last_line_overflow = self.current_len > STDERR_TAIL_MAX_BYTES;
-        }
-        self.current_prefix.clear();
-        self.current_len = 0;
-        self.current_has_non_ws = false;
-    }
-
-    fn is_typed_error_envelope(&self) -> bool {
-        let Some(last_non_ws) = self.tail.iter().rposition(|b| !b.is_ascii_whitespace()) else {
-            return false;
-        };
-        let end = last_non_ws + 1;
-        if self.tail[last_non_ws] != b'}' {
+    fn is_typed_error_envelope(&mut self) -> bool {
+        let trimmed = self.tail.make_contiguous().trim_ascii_end();
+        if !trimmed.ends_with(b"}") {
             return false;
         }
 
-        // Walk backward across candidate line starts inside the bounded byte tail so multiline
-        // NUON/JSON envelopes (e.g. strings containing literal newlines) and arbitrary preceding
-        // stderr lines (including invalid UTF-8 diagnostics) are handled cleanly.
-        let mut attempts = 0usize;
-        let mut cursor = end;
-        loop {
-            let line_start = self.tail[..cursor]
+        // Single O(N) forward pass over line slices (never rescanning past `line_end`)
+        // so large blank-line tails classify in linear time.
+        let mut structural = Vec::new();
+        let mut loose = Vec::new();
+        let mut line_start = 0usize;
+        while line_start < trimmed.len() {
+            let line_end = trimmed[line_start..]
                 .iter()
-                .rposition(|&b| b == b'\n')
-                .map_or(0, |nl| nl + 1);
-            let trimmed_start = self.tail[line_start..end]
-                .iter()
-                .position(|b| !b.is_ascii_whitespace())
-                .map_or(end, |off| line_start + off);
-            if trimmed_start < end && self.tail[trimmed_start] == b'{' {
-                let first_line_end = self.tail[trimmed_start..end]
-                    .iter()
-                    .position(|&b| b == b'\n')
-                    .map_or(end, |off| trimmed_start + off);
-                if let Ok(first_line) =
-                    std::str::from_utf8(&self.tail[trimmed_start..first_line_end])
-                    && is_typed_error_header(first_line)
+                .position(|&b| b == b'\n')
+                .map_or(trimmed.len(), |off| line_start + off);
+            let line = &trimmed[line_start..line_end];
+            if let Some(off) = line.iter().position(|b| !b.is_ascii_whitespace()) {
+                let start = line_start + off;
+                let rest = &trimmed[start..line_end];
+                if rest.starts_with(b"{")
+                    && let Ok(first_line) = std::str::from_utf8(rest)
                 {
-                    if let Ok(candidate) = std::str::from_utf8(&self.tail[trimmed_start..end])
-                        && (is_typed_error_json(candidate) || is_typed_error_nuon(candidate))
-                    {
-                        return true;
-                    }
-                    attempts += 1;
-                    if attempts >= MAX_ENVELOPE_PARSE_ATTEMPTS {
-                        break;
+                    if is_typed_error_structural_header(first_line) {
+                        structural.push(start);
+                    } else if is_typed_error_header(first_line) {
+                        loose.push(start);
                     }
                 }
             }
-            if line_start == 0 {
-                break;
-            }
-            cursor = line_start - 1;
+            line_start = line_end.saturating_add(1);
         }
 
-        // Fallback when a single envelope line itself exceeded `STDERR_TAIL_MAX_BYTES`.
-        let (prefix, overflow) = if self.current_has_non_ws {
-            (
-                self.current_prefix.as_slice(),
-                self.current_len > STDERR_TAIL_MAX_BYTES,
-            )
-        } else {
-            (self.last_line_prefix.as_slice(), self.last_line_overflow)
-        };
-        overflow
-            && std::str::from_utf8(prefix)
-                .ok()
-                .is_some_and(is_typed_error_prefix)
+        // Probe structural (`{_tag: Err, error:` / `{"_tag":"Err","error":`) candidates before
+        // looser headers, alternating from both ends so single-line envelopes hit on the first
+        // check while multiline envelopes with many inner `{_tag: Err` lines hit from the outer
+        // edge without unbounded quadratic reparsing.
+        let mut parsed_bytes = 0usize;
+        for tier in [&structural, &loose] {
+            let mut left = 0usize;
+            let mut right = tier.len();
+            let mut take_right = true;
+            while left < right {
+                let start = if take_right {
+                    right -= 1;
+                    tier[right]
+                } else {
+                    let s = tier[left];
+                    left += 1;
+                    s
+                };
+                take_right = !take_right;
+
+                let Ok(candidate) = std::str::from_utf8(&trimmed[start..]) else {
+                    continue;
+                };
+                if parsed_bytes > 0
+                    && parsed_bytes.saturating_add(candidate.len()) > MAX_ENVELOPE_PARSE_BYTES
+                {
+                    break;
+                }
+                parsed_bytes = parsed_bytes.saturating_add(candidate.len());
+                if is_typed_error_json(candidate) || is_typed_error_nuon(candidate) {
+                    return true;
+                }
+            }
+        }
+        false
     }
+}
+
+fn is_typed_error_structural_header(first_line: &str) -> bool {
+    first_line.starts_with(r#"{"_tag":"Err","error":"#)
+        || first_line.starts_with(r#"{"_tag": "Err", "error":"#)
+        || first_line.starts_with("{_tag: Err, error:")
+        || first_line.starts_with(r#"{_tag: "Err", error:"#)
 }
 
 fn is_typed_error_header(first_line: &str) -> bool {
@@ -484,13 +461,6 @@ fn is_typed_error_header(first_line: &str) -> bool {
         || first_line.starts_with(r#"{"_tag": "Err""#)
         || first_line.starts_with("{_tag: Err")
         || first_line.starts_with(r#"{_tag: "Err""#)
-}
-
-fn is_typed_error_prefix(trimmed: &str) -> bool {
-    trimmed.starts_with(r#"{"_tag":"Err","error":{"_tag":"#)
-        || trimmed.starts_with(r#"{"_tag": "Err", "error": {"_tag":"#)
-        || trimmed.starts_with("{_tag: Err, error: {_tag:")
-        || trimmed.starts_with(r#"{_tag: "Err", error: {_tag:"#)
 }
 
 fn is_typed_error_json(trimmed: &str) -> bool {
@@ -671,76 +641,129 @@ fn unix_group_has_live_members_excluding(_pgid: nix::unistd::Pid) -> Option<bool
         target_os = "wasi"
     ))
 ))]
-fn unix_leader_terminated(pgid: nix::unistd::Pid) -> io::Result<bool> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnixLeaderStatus {
+    Running,
+    /// Leader terminated and remains an unreaped zombie pinning the PGID.
+    ExitedZombie,
+    /// `ECHILD`: child ownership was lost (already reaped or not our child); PGID is not pinned.
+    OwnershipLost,
+}
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "cygwin",
+        target_os = "horizon",
+        target_os = "openbsd",
+        target_os = "redox",
+        target_os = "wasi"
+    ))
+))]
+fn unix_leader_status(pgid: nix::unistd::Pid) -> io::Result<UnixLeaderStatus> {
     use rustix::io::Errno;
     use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
 
     let Some(pid) = Pid::from_raw(pgid.as_raw()) else {
-        return Ok(true);
+        return Ok(UnixLeaderStatus::OwnershipLost);
     };
     let flags = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
     loop {
         match waitid(WaitId::Pid(pid), flags) {
-            Ok(None) => return Ok(false),
+            Ok(None) => return Ok(UnixLeaderStatus::Running),
             Ok(Some(status)) => {
-                return Ok(status.exited() || status.killed() || status.dumped());
+                if status.exited() || status.killed() || status.dumped() {
+                    return Ok(UnixLeaderStatus::ExitedZombie);
+                }
+                return Ok(UnixLeaderStatus::Running);
             }
             Err(Errno::INTR) => continue,
-            Err(Errno::CHILD) => return Ok(true),
+            Err(Errno::CHILD) => return Ok(UnixLeaderStatus::OwnershipLost),
             Err(err) => return Err(io::Error::from(err)),
         }
     }
 }
 
-/// Ownership state pinning a Unix PGID until the leader child is reaped.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeaderPinState {
+    /// Leader is unreaped (alive or zombie), pinning `pgid` against kernel reuse.
+    Pinned {
+        pgid: nix::unistd::Pid,
+        exited: bool,
+    },
+    /// Reaping has started or child ownership was lost; `pgid` is retired and MUST NEVER be signaled.
+    Unpinned,
+    /// Leader was reaped with this exit status; `pgid` is retired.
+    Reaped(ExitStatus),
+}
+
+/// Ownership state pinning a Unix PGID until reaping begins or ownership is lost.
 ///
-/// While `pgid` is `Some`, the leader has not been reaped (alive or zombie), so the kernel cannot recycle the PGID to an unrelated process group.
-/// Calling [`Self::mark_reaped`] clears `pgid` atomically and structurally disables all subsequent group signals.
+/// While in `Pinned`, the leader has not been reaped (alive or zombie), so the kernel cannot recycle the PGID to an unrelated process group.
+/// Calling [`Self::unpin`] or [`Self::mark_reaped`] retires the PGID immediately and structurally disables all subsequent group signals.
 #[cfg(unix)]
 struct GroupPin {
-    pgid: Option<nix::unistd::Pid>,
-    leader_exited: bool,
-    reaped: Option<ExitStatus>,
+    state: LeaderPinState,
 }
 
 #[cfg(unix)]
 impl GroupPin {
     fn new(pgid: Option<nix::unistd::Pid>) -> Self {
-        Self {
-            pgid,
-            leader_exited: false,
-            reaped: None,
-        }
+        let state = match pgid {
+            Some(pgid) => LeaderPinState::Pinned {
+                pgid,
+                exited: false,
+            },
+            None => LeaderPinState::Unpinned,
+        };
+        Self { state }
     }
 
     fn pinned_pgid(&self) -> Option<nix::unistd::Pid> {
-        self.pgid
+        match self.state {
+            LeaderPinState::Pinned { pgid, .. } => Some(pgid),
+            LeaderPinState::Unpinned | LeaderPinState::Reaped(_) => None,
+        }
     }
 
     fn leader_exited(&self) -> bool {
-        self.leader_exited || self.reaped.is_some()
+        match self.state {
+            LeaderPinState::Pinned { exited, .. } => exited,
+            LeaderPinState::Unpinned | LeaderPinState::Reaped(_) => true,
+        }
     }
 
     fn mark_leader_exited(&mut self) {
-        self.leader_exited = true;
+        if let LeaderPinState::Pinned { exited, .. } = &mut self.state {
+            *exited = true;
+        }
+    }
+
+    /// Retire the PGID pin before starting any operation that may reap the leader, or when ownership is lost (`ECHILD`).
+    fn unpin(&mut self) {
+        if matches!(self.state, LeaderPinState::Pinned { .. }) {
+            self.state = LeaderPinState::Unpinned;
+        }
     }
 
     fn mark_reaped(&mut self, status: ExitStatus) -> ExitStatus {
-        self.pgid = None;
-        self.leader_exited = true;
-        self.reaped = Some(status);
+        self.state = LeaderPinState::Reaped(status);
         status
     }
 
     fn reaped_status(&self) -> Option<ExitStatus> {
-        self.reaped
+        match self.state {
+            LeaderPinState::Reaped(status) => Some(status),
+            LeaderPinState::Pinned { .. } | LeaderPinState::Unpinned => None,
+        }
     }
 
     fn dispatch_signal<E>(
         &self,
         dispatch: impl FnOnce(nix::unistd::Pid) -> Result<(), E>,
     ) -> Result<bool, E> {
-        let Some(pgid) = self.pgid else {
+        let Some(pgid) = self.pinned_pgid() else {
             return Ok(false);
         };
         dispatch(pgid)?;
@@ -750,12 +773,34 @@ impl GroupPin {
 
 /// Process supervisor owning the spawned child wrapper and enforcing platform lifecycle invariants.
 ///
-/// On Unix, keeps the leader child unreaped (alive or zombie) until the final possible `killpg` completes so PGID reuse is structurally impossible.
-/// On Windows, separates leader-exit observation (`inner_mut().wait()`) from Job Object wait (`wait()`) so normal completion with background descendants never hangs.
+/// On Unix, keeps the leader child unreaped (alive or zombie) until the final possible `killpg` completes, and retires the PGID pin BEFORE initiating any reap syscall so PGID reuse can never be signaled.
+/// On Windows, avoids `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so normal completion leaves surviving background descendants alive while cancellation and errors explicitly terminate the Job Object.
 struct ObservedProcess {
     child: Box<dyn ChildWrapper>,
     #[cfg(unix)]
     pin: GroupPin,
+    #[cfg(windows)]
+    detach_on_drop: bool,
+}
+
+#[cfg(unix)]
+impl Drop for ObservedProcess {
+    fn drop(&mut self) {
+        // Only signal the process group on an abnormal drop (e.g. panic unwind) while
+        // the leader still pins PGID. Once `unpin()` or `mark_reaped()` runs, never signal.
+        if self.pin.pinned_pgid().is_some() {
+            let _ = self.signal_group(nix::sys::signal::Signal::SIGKILL);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ObservedProcess {
+    fn drop(&mut self) {
+        if !self.detach_on_drop {
+            let _ = self.child.start_kill();
+        }
+    }
 }
 
 impl ObservedProcess {
@@ -769,7 +814,14 @@ impl ObservedProcess {
             child,
             #[cfg(unix)]
             pin: GroupPin::new(pgid),
+            #[cfg(windows)]
+            detach_on_drop: false,
         }
+    }
+
+    #[cfg(windows)]
+    fn allow_detach(&mut self) {
+        self.detach_on_drop = true;
     }
 
     fn id(&self) -> Option<u32> {
@@ -826,11 +878,25 @@ impl ObservedProcess {
             target_os = "wasi"
         )))]
         {
-            if unix_leader_terminated(pgid)? {
-                self.pin.mark_leader_exited();
-                return Ok(true);
+            match unix_leader_status(pgid)? {
+                UnixLeaderStatus::Running => Ok(false),
+                UnixLeaderStatus::ExitedZombie => {
+                    self.pin.mark_leader_exited();
+                    Ok(true)
+                }
+                UnixLeaderStatus::OwnershipLost => {
+                    // Lost child ownership (`ECHILD`): retire PGID immediately so cleanup
+                    // never sends `killpg` to an already-reaped or recycled process group.
+                    self.pin.unpin();
+                    if let Some(status) = self.child.inner_mut().try_wait()? {
+                        self.pin.mark_reaped(status);
+                        return Ok(true);
+                    }
+                    Err(io::Error::from_raw_os_error(
+                        nix::errno::Errno::ECHILD as i32,
+                    ))
+                }
             }
-            Ok(false)
         }
         #[cfg(any(
             target_os = "cygwin",
@@ -841,11 +907,21 @@ impl ObservedProcess {
         ))]
         {
             let _ = pgid;
-            if let Some(status) = self.child.try_wait()? {
-                self.pin.mark_reaped(status);
-                return Ok(true);
+            // Query Tokio's underlying `Child` directly (never `ProcessGroupChild::try_wait`,
+            // which calls raw `waitpid(-pgid)` behind Tokio's back).
+            match self.child.inner_mut().try_wait() {
+                Ok(Some(status)) => {
+                    self.pin.mark_reaped(status);
+                    Ok(true)
+                }
+                Ok(None) => Ok(false),
+                Err(err) => {
+                    if err.raw_os_error() == Some(nix::errno::Errno::ECHILD as i32) {
+                        self.pin.unpin();
+                    }
+                    Err(err)
+                }
             }
-            Ok(false)
         }
     }
 
@@ -876,7 +952,11 @@ impl ObservedProcess {
         if let Some(status) = self.pin.reaped_status() {
             return Ok(status);
         }
-        let status = self.child.wait().await?;
+        // Retire the PGID pin BEFORE initiating any reap syscall, and await Tokio's
+        // underlying `Child` directly rather than `ProcessGroupChild::wait` (which runs
+        // extra fallible `waitpid(-pgid)` loops after reaping the leader).
+        self.pin.unpin();
+        let status = self.child.inner_mut().wait().await?;
         Ok(self.pin.mark_reaped(status))
     }
 
@@ -885,18 +965,28 @@ impl ObservedProcess {
         if let Some(status) = self.pin.reaped_status() {
             return Ok(status);
         }
-        // Leader is still unreaped (alive or zombie), pinning PGID against reuse.
-        match self.signal_group(nix::sys::signal::Signal::SIGKILL) {
-            Ok(_) => {}
-            Err(err) if err.raw_os_error() == Some(nix::errno::Errno::ESRCH as i32) => {}
-            Err(err) => {
-                if !self.poll_leader_exited()? {
-                    return Err(err);
+        if self.pin.pinned_pgid().is_some() {
+            // Leader is still unreaped (alive or zombie), pinning PGID against reuse.
+            match self.signal_group(nix::sys::signal::Signal::SIGKILL) {
+                Ok(_) => {}
+                Err(err) if err.raw_os_error() == Some(nix::errno::Errno::ESRCH as i32) => {}
+                Err(err) => {
+                    if !self.poll_leader_exited()? {
+                        return Err(err);
+                    }
                 }
             }
+            self.wait_group_drain().await;
+            return self.reap().await;
         }
-        self.wait_group_drain().await;
-        self.reap().await
+        // Pin was already retired (reap failed after unpinning, or ownership was lost via ECHILD):
+        // never send `killpg`; only harvest a non-blocking status if Tokio holds one.
+        if let Some(status) = self.child.inner_mut().try_wait()? {
+            return Ok(self.pin.mark_reaped(status));
+        }
+        Err(io::Error::from_raw_os_error(
+            nix::errno::Errno::ECHILD as i32,
+        ))
     }
 
     #[cfg(windows)]
@@ -1007,11 +1097,36 @@ fn cancellation(timeout_ms: Option<u64>) -> io::Result<impl Future<Output = Canc
     })
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn observe(mut command: CommandWrap, options: Options, kind: TargetKind) -> io::Result<i32> {
+fn observe(command: CommandWrap, options: Options, kind: TargetKind) -> io::Result<i32> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(observe_async(command, options, kind));
+    // On Windows, `ChildStdout` / `ChildStderr` use Tokio's blocking pool (`ReadFile`).
+    // If a surviving background descendant still holds an inherited pipe write end open
+    // past `--drain-ms`, dropping the runtime normally would block until that descendant
+    // exits. All JSONL output is already flushed by `finish` / `failed`, so shutting down
+    // the runtime in the background keeps exit bounded while preserving detached children.
+    runtime.shutdown_background();
+    result
+}
+
+async fn observe_async(
+    mut command: CommandWrap,
+    options: Options,
+    kind: TargetKind,
+) -> io::Result<i32> {
     let cancel = cancellation(options.timeout_ms)?;
     #[cfg(unix)]
     let watcher = GroupWatcher::new()?;
+    // Do NOT wrap `KillOnDrop` on Unix or Windows:
+    // - On Unix, `ObservedProcess::Drop` signals the pinned PGID only while the leader
+    //   remains unreaped, avoiding raw `kill(pid)` after `reap()` starts or `ECHILD`.
+    // - On Windows, `process-wrap` translates `KillOnDrop` into
+    //   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, which would kill surviving background
+    //   descendants when the Job Object closes after normal completion. Cancellation
+    //   and error paths terminate the Job Object explicitly instead.
+    #[cfg(not(any(unix, windows)))]
     command.wrap(KillOnDrop);
     #[cfg(unix)]
     command.wrap(process_wrap::tokio::ProcessGroup::leader());
@@ -1028,6 +1143,7 @@ async fn observe(mut command: CommandWrap, options: Options, kind: TargetKind) -
         Err(error) => return failed(sink, "spawn", error).await,
     };
     let mut proc = ObservedProcess::new(child);
+    let track_typed_error = matches!(kind, TargetKind::Script | TargetKind::Mise);
     match forward(
         &mut proc,
         #[cfg(unix)]
@@ -1035,24 +1151,21 @@ async fn observe(mut command: CommandWrap, options: Options, kind: TargetKind) -
         cancel,
         options,
         sink,
+        track_typed_error,
     )
     .await
     {
-        Ok((sink, status, cancelled, incomplete, typed_error_envelope)) => {
-            finish(
-                sink,
-                status,
-                cancelled,
-                incomplete,
-                kind,
-                typed_error_envelope,
-            )
-            .await
+        Ok((sink, status, cancelled, incomplete, mut stderr_tail)) => {
+            #[cfg(windows)]
+            if cancelled.is_none() {
+                proc.allow_detach();
+            }
+            finish(sink, status, cancelled, incomplete, kind, &mut stderr_tail).await
         }
         Err(error) => {
             // A failed reader or event sink must not orphan the workload.
             // On Unix, `kill_group_and_reap` signals only while the leader pins PGID and
-            // is a guaranteed no-op if the leader was already reaped.
+            // is a guaranteed no-op if reaping already began or ownership was lost.
             #[cfg(unix)]
             let _ = proc.kill_group_and_reap().await;
             #[cfg(not(unix))]
@@ -1095,7 +1208,14 @@ async fn forward(
     cancel: impl Future<Output = Cancellation>,
     options: Options,
     sink: EventSink,
-) -> io::Result<(EventSink, ExitStatus, Option<Cancellation>, bool, bool)> {
+    track_typed_error: bool,
+) -> io::Result<(
+    EventSink,
+    ExitStatus,
+    Option<Cancellation>,
+    bool,
+    StderrTail,
+)> {
     #[cfg(unix)]
     let mut terminal = if options.stdin_null {
         None
@@ -1141,6 +1261,16 @@ async fn forward(
                 }
             }
             Lifecycle::Cancelling => {
+                // Only probe leader exit during cancellation when `waitid(WNOWAIT)` is available.
+                // On platforms without `WNOWAIT`, probing via `try_wait` would reap the leader
+                // early, unpinning the PGID and disabling `SIGKILL` escalation for descendants.
+                #[cfg(not(any(
+                    target_os = "cygwin",
+                    target_os = "horizon",
+                    target_os = "openbsd",
+                    target_os = "redox",
+                    target_os = "wasi"
+                )))]
                 if !proc.leader_exited() && proc.poll_leader_exited()? {
                     terminal = None;
                 }
@@ -1239,7 +1369,7 @@ async fn forward(
             n = stderr.read(&mut err), if err_open && !writing => {
                 let n = n?;
                 err_open = n != 0;
-                if n != 0 {
+                if n != 0 && track_typed_error {
                     stderr_tail.push(&err[..n]);
                 }
                 ("stderr", &err[..n], &mut stderr_bytes)
@@ -1304,7 +1434,7 @@ async fn forward(
             n = stderr.read(&mut err), if err_open && !writing => {
                 let n = n?;
                 err_open = n != 0;
-                if n != 0 {
+                if n != 0 && track_typed_error {
                     stderr_tail.push(&err[..n]);
                 }
                 ("stderr", &err[..n], &mut stderr_bytes)
@@ -1320,6 +1450,8 @@ async fn forward(
             writing = true;
         }
     };
+    drop(stdout);
+    drop(stderr);
     #[cfg(unix)]
     drop(terminal);
     // A drain timeout may leave part of a line in the pipe. Finish that
@@ -1329,13 +1461,7 @@ async fn forward(
     } else {
         sink_slot.take().expect("sink available")
     };
-    Ok((
-        sink,
-        status,
-        cancelled,
-        out_open || err_open,
-        stderr_tail.is_typed_error_envelope(),
-    ))
+    Ok((sink, status, cancelled, out_open || err_open, stderr_tail))
 }
 
 async fn finish(
@@ -1344,7 +1470,7 @@ async fn finish(
     cancelled: Option<Cancellation>,
     incomplete: bool,
     kind: TargetKind,
-    typed_error_envelope: bool,
+    stderr_tail: &mut StderrTail,
 ) -> io::Result<i32> {
     #[cfg(unix)]
     let signal = std::os::unix::process::ExitStatusExt::signal(&status);
@@ -1355,7 +1481,7 @@ async fn finish(
         && signal.is_none()
         && matches!(kind, TargetKind::Script | TargetKind::Mise)
         && raw_code == crate::script_contract::TYPED_ERROR_EXIT_CODE
-        && typed_error_envelope;
+        && stderr_tail.is_typed_error_envelope();
     let (reason, exit_code) = match (cancelled, signal) {
         (Some(Cancellation::Interrupt), _) => ("interrupt", 130),
         (Some(Cancellation::Terminate), _) => ("terminate", 143),
@@ -1530,6 +1656,20 @@ mod tests {
             .unwrap();
         assert!(!sent_after_reap);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // Retiring the pin (e.g. start of reap or ECHILD ownership loss) blocks all further signals.
+        let mut unpinned = GroupPin::new(Some(nix::unistd::Pid::from_raw(5353)));
+        unpinned.unpin();
+        assert_eq!(unpinned.pinned_pgid(), None);
+        assert!(unpinned.leader_exited());
+        assert_eq!(unpinned.reaped_status(), None);
+        let sent_after_unpin = unpinned
+            .dispatch_signal::<()>(|_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .unwrap();
+        assert!(!sent_after_unpin);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[cfg(unix)]
@@ -1550,6 +1690,104 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(proc.kill_group_and_reap().await.unwrap(), status);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn observed_process_disarms_pgid_before_failed_reap_and_on_echild() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct FailingChild {
+            pid: u32,
+            wait_err_raw: i32,
+            signal_calls: Arc<AtomicUsize>,
+        }
+
+        impl ChildWrapper for FailingChild {
+            fn inner(&self) -> &dyn ChildWrapper {
+                self
+            }
+            fn inner_mut(&mut self) -> &mut dyn ChildWrapper {
+                self
+            }
+            fn into_inner(self: Box<Self>) -> Box<dyn ChildWrapper> {
+                self
+            }
+            fn id(&self) -> Option<u32> {
+                Some(self.pid)
+            }
+            fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+                Err(io::Error::from_raw_os_error(self.wait_err_raw))
+            }
+            fn wait(
+                &mut self,
+            ) -> Pin<Box<dyn Future<Output = io::Result<ExitStatus>> + Send + '_>> {
+                let raw = self.wait_err_raw;
+                Box::pin(async move { Err(io::Error::from_raw_os_error(raw)) })
+            }
+            fn signal(&self, _sig: i32) -> io::Result<()> {
+                self.signal_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        // 1. Failure inside `reap()` (e.g. EINTR after leader reaping) must leave PGID retired
+        //    so subsequent cleanup dispatches ZERO `killpg` signals.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fake_pid = u32::try_from(i32::MAX - 1).unwrap();
+        let mut proc = ObservedProcess::new(Box::new(FailingChild {
+            pid: fake_pid,
+            wait_err_raw: nix::errno::Errno::EINTR as i32,
+            signal_calls: Arc::clone(&calls),
+        }));
+        assert_eq!(
+            proc.pinned_pgid(),
+            Some(nix::unistd::Pid::from_raw(fake_pid as i32))
+        );
+        let err = proc.reap().await.unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(nix::errno::Errno::EINTR as i32));
+        assert_eq!(proc.pinned_pgid(), None);
+        // `signal_group` returns `Ok(false)` (no syscall at all; calling `killpg` on fake_pid
+        // would have returned `Err(ESRCH)`).
+        assert!(
+            !proc
+                .signal_group(nix::sys::signal::Signal::SIGKILL)
+                .unwrap()
+        );
+        let cleanup = proc.kill_group_and_reap().await;
+        assert!(cleanup.is_err());
+        assert_eq!(proc.pinned_pgid(), None);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // 2. Real `waitid` returning `ECHILD` (lost ownership on an already-reaped PID) must
+        //    retire PGID immediately and never allow subsequent `killpg` dispatch.
+        let mut already_reaped = Command::new("true").spawn().unwrap();
+        let dead_pid = already_reaped.id().unwrap();
+        assert!(already_reaped.wait().await.unwrap().success());
+        let mut lost = ObservedProcess::new(Box::new(FailingChild {
+            pid: dead_pid,
+            wait_err_raw: nix::errno::Errno::ECHILD as i32,
+            signal_calls: Arc::clone(&calls),
+        }));
+        let poll_err = lost.poll_leader_exited().unwrap_err();
+        assert_eq!(
+            poll_err.raw_os_error(),
+            Some(nix::errno::Errno::ECHILD as i32)
+        );
+        assert_eq!(lost.pinned_pgid(), None);
+        assert!(
+            !lost
+                .signal_group(nix::sys::signal::Signal::SIGKILL)
+                .unwrap()
+        );
+        let lost_cleanup = lost.kill_group_and_reap().await;
+        assert!(lost_cleanup.is_err());
+        assert_eq!(lost.pinned_pgid(), None);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -1577,11 +1815,40 @@ mod tests {
             .push(b"{_tag: Err, error: {_tag: Fail, data: \"one\n{_tag: Err, bogus}\ntwo\"}}\n");
         assert!(tricky_nuon.is_typed_error_envelope());
 
+        // Valid 405-byte NUON typed error containing 33+ lines beginning with `{_tag: Err`.
+        let inner = "{_tag: Err\n".repeat(33);
+        let many_inner_payload = format!("{{_tag: Err, error: {{_tag: Fail, data: \"{inner}\"}}}}");
+        assert_eq!(many_inner_payload.len(), 405);
+        let mut many_inner = StderrTail::new();
+        many_inner.push(many_inner_payload.as_bytes());
+        assert!(many_inner.is_typed_error_envelope());
+
+        // Even 40 inner lines starting with the full structural header `{_tag: Err, error:` work.
+        let inner_structural = "{_tag: Err, error: fake\n".repeat(40);
+        let many_structural_payload =
+            format!("{{_tag: Err, error: {{_tag: Fail, data: \"{inner_structural}done\"}}}}\n");
+        let mut many_structural = StderrTail::new();
+        many_structural.push(many_structural_payload.as_bytes());
+        assert!(many_structural.is_typed_error_envelope());
+
+        // 50,000 blank lines + `}` must finish in strict O(N) time (well under 500ms).
+        let mut blank_flood = StderrTail::new();
+        let blanks = vec![b'\n'; 50_000];
+        blank_flood.push(&blanks);
+        blank_flood.push(b"}");
+        let started = std::time::Instant::now();
+        assert!(!blank_flood.is_typed_error_envelope());
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "quadratic blank-line classification took {:?}",
+            started.elapsed()
+        );
+
         let mut plain = StderrTail::new();
         plain.push(b"ordinary error message\n");
         assert!(!plain.is_typed_error_envelope());
 
-        let empty = StderrTail::new();
+        let mut empty = StderrTail::new();
         assert!(!empty.is_typed_error_envelope());
 
         let mut wrong_tag = StderrTail::new();
@@ -1591,5 +1858,17 @@ mod tests {
         let mut extra_field = StderrTail::new();
         extra_field.push(br#"{"_tag":"Err","error":{"_tag":"A","data":1},"extra":2}"#);
         assert!(!extra_field.is_typed_error_envelope());
+
+        // Malformed `{_tag: Err, garbage: 123}` and >1 MiB padded variant must NEVER match.
+        let mut malformed = StderrTail::new();
+        malformed.push(b"{_tag: Err, garbage: 123}\n");
+        assert!(!malformed.is_typed_error_envelope());
+
+        let mut oversized_garbage = StderrTail::new();
+        oversized_garbage.push(b"{_tag: Err, error: {_tag: Bad}, garbage: \"");
+        let pad = vec![b'x'; STDERR_TAIL_MAX_BYTES + 4096];
+        oversized_garbage.push(&pad);
+        oversized_garbage.push(b"\"}\n");
+        assert!(!oversized_garbage.is_typed_error_envelope());
     }
 }

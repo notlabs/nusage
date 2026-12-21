@@ -231,7 +231,7 @@ impl Draft {
             )]);
         }
         let (fields, encoded) = encode::encode(tree, cmd, &self.fields);
-        let mut typed = diagnostics::types(cmd, &fields, Some(tree), headers);
+        let mut typed = diagnostics::types(Some(cmd), None, &fields, Some(tree), headers);
         let words = match encoded {
             Ok(words) => words,
             Err(mut issues) => {

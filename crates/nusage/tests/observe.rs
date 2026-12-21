@@ -1146,13 +1146,17 @@ fn windows_cancellation_honors_grace_and_terminates_job_descendants() {
     );
     fs::write(dir.join("winhelper.usage.kdl"), spec).unwrap();
 
-    let mut observer = Command::new(env!("CARGO_BIN_EXE_nus"))
+    // Put the observer in its own console process group so we trigger cancellation only AFTER
+    // observing the leader's readiness handshake instead of racing startup time.
+    let mut observer_cmd = Command::new(env!("CARGO_BIN_EXE_nus"));
+    uucore::process::configure_process_group(&mut observer_cmd);
+    let mut observer = observer_cmd
         .current_dir(dir)
         .env("NUS_TEST_WIN_HELPER", "leader")
         .args([
             "observe",
             "--timeout-ms",
-            "1500",
+            "15000",
             "--grace-ms",
             "300",
             "winhelper.usage.kdl",
@@ -1170,25 +1174,19 @@ fn windows_cancellation_honors_grace_and_terminates_job_descendants() {
         .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap());
     assert_eq!(lines.next().unwrap()["event"], "started");
 
-    // Readiness handshake: wait until leader reports ready after spawning descendant.
+    // Accumulate decoded stdout across JSONL chunks before matching readiness or
+    // `caught-break` so chunk splits never miss markers and no temporary borrows occur.
+    let mut stdout_bytes = Vec::new();
     let mut saw_ready = false;
-    let mut saw_caught_break = false;
-    let mut after_break: Option<Instant> = None;
     let mut observed = Vec::new();
     for event in lines.by_ref() {
-        let text = if event["event"] == "stdout" {
-            String::from_utf8_lossy(&STANDARD.decode(event["base64"].as_str().unwrap()).unwrap())
-                .into_owned()
-        } else {
-            String::new()
-        };
+        if event["event"] == "stdout" {
+            let decoded = STANDARD.decode(event["base64"].as_str().unwrap()).unwrap();
+            stdout_bytes.extend_from_slice(&decoded);
+        }
         observed.push(event);
-        if text.contains("ready") {
+        if String::from_utf8_lossy(&stdout_bytes).contains("ready") {
             saw_ready = true;
-            if text.contains("caught-break") {
-                saw_caught_break = true;
-                after_break = Some(Instant::now());
-            }
             break;
         }
     }
@@ -1204,15 +1202,24 @@ fn windows_cancellation_honors_grace_and_terminates_job_descendants() {
         .unwrap();
     assert!(
         uucore::process::send_signal_to_pid(descendant_pid, 0).is_ok(),
-        "descendant {descendant_pid} should be alive before timeout"
+        "descendant {descendant_pid} should be alive before cancellation"
     );
 
+    // Start cancellation only after readiness is confirmed.
+    uucore::process::sys::generate_console_ctrl_event(
+        uucore::windows_sys::Win32::System::Console::CTRL_BREAK_EVENT,
+        observer.id(),
+    )
+    .unwrap();
+
+    let mut saw_caught_break = String::from_utf8_lossy(&stdout_bytes).contains("caught-break");
+    let mut after_break: Option<Instant> = saw_caught_break.then(Instant::now);
     for event in lines {
-        if !saw_caught_break && event["event"] == "stdout" {
-            let text = String::from_utf8_lossy(
-                &STANDARD.decode(event["base64"].as_str().unwrap()).unwrap(),
-            );
-            if text.contains("caught-break") {
+        if event["event"] == "stdout" {
+            let decoded = STANDARD.decode(event["base64"].as_str().unwrap()).unwrap();
+            stdout_bytes.extend_from_slice(&decoded);
+            if !saw_caught_break && String::from_utf8_lossy(&stdout_bytes).contains("caught-break")
+            {
                 saw_caught_break = true;
                 after_break = Some(Instant::now());
             }
@@ -1223,12 +1230,12 @@ fn windows_cancellation_honors_grace_and_terminates_job_descendants() {
         .expect("leader did not emit caught-break on CTRL_BREAK_EVENT")
         .elapsed();
     let status = observer.wait().unwrap();
-    assert_eq!(status.code(), Some(124), "{observed:?}");
+    assert_eq!(status.code(), Some(143), "{observed:?}");
     assert!(grace_elapsed < Duration::from_secs(5), "{grace_elapsed:?}");
     let finished = observed.last().unwrap();
     assert_eq!(finished["event"], "finished");
-    assert_eq!(finished["reason"], "timeout");
-    assert_eq!(finished["exit_code"], 124);
+    assert_eq!(finished["reason"], "terminate");
+    assert_eq!(finished["exit_code"], 143);
     assert_eq!(finished["failure"]["kind"], "cancelled");
 
     // Both leader CTRL_BREAK handling AND grace wait + forced job termination must have happened.
@@ -1332,6 +1339,25 @@ fn windows_normal_exit_with_background_descendant_finishes_within_drain_limit() 
     assert_eq!(finished["exit_code"], 0);
     assert_eq!(finished["output_incomplete"], true);
     assert!(finished["failure"].is_null(), "{finished}");
+
+    // Normal completion must NOT kill surviving background descendants (no JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE).
+    let desc_pid: u32 = fs::read_to_string(dir.join("descendant.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let still_alive = uucore::process::send_signal_to_pid(desc_pid, 0);
+    let _ = uucore::process::send_signal_to_pid(desc_pid, 9);
+    let cleanup_deadline = Instant::now() + Duration::from_secs(2);
+    while uucore::process::send_signal_to_pid(desc_pid, 0).is_ok()
+        && Instant::now() < cleanup_deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        still_alive.is_ok(),
+        "normal completion killed surviving background descendant {desc_pid}: {still_alive:?}"
+    );
 }
 
 #[test]
@@ -1420,6 +1446,14 @@ print -e "diagnostic note"
     for (label, body) in [
         ("bare-exit-3", "exit 3"),
         ("stderr-exit-3", "print -e 'plain failure'\nexit 3"),
+        (
+            "malformed-garbage-exit-3",
+            "print -e '{_tag: Err, garbage: 123}'\nexit 3",
+        ),
+        (
+            "oversized-garbage-exit-3",
+            "let pad = ('x' | fill -w 1100000 -c 'x')\nprint -e $\"{_tag: Err, error: {_tag: Bad}, garbage: \\\"($pad)\\\"}\"\nexit 3",
+        ),
     ] {
         let Some((_dir_plain, mut cmd_plain)) = project(label, body) else {
             return;
@@ -1432,6 +1466,49 @@ print -e "diagnostic note"
         assert_eq!(fin_plain["reason"], "exited", "{label}: {fin_plain}");
         assert_eq!(fin_plain["failure"]["kind"], "exit", "{label}: {fin_plain}");
         assert_eq!(fin_plain["failure"]["code"], 3, "{label}: {fin_plain}");
+    }
+
+    // Valid NUON typed error with 33+ inner `{_tag: Err` lines is classified as `typed_error`.
+    let Some((_dir_33, mut cmd_33)) = project(
+        "typed-err-nuon-33-inner",
+        r#"#USAGE output (int)"nuon" default=#true
+#NUSAGE nusage-error ("string")"Fail"
+let payload = (1..33 | each { "{_tag: Err" } | str join (char nl))
+{_tag: "Err", error: {_tag: "Fail", data: $payload}}"#,
+    ) else {
+        return;
+    };
+    let out_33 = cmd_33.arg("run.nu").output().unwrap();
+    assert_eq!(out_33.status.code(), Some(3), "{out_33:?}");
+    let evs_33 = events(&out_33.stdout);
+    let fin_33 = evs_33.last().unwrap();
+    assert_eq!(fin_33["reason"], "typed_error", "{fin_33}");
+    assert_eq!(fin_33["failure"]["kind"], "typed_error", "{fin_33}");
+
+    // 50,000 blank lines + `}` must complete in linear time (not quadratic) on both exit 0 and exit 3.
+    for (label, exit_code) in [("blank-flood-0", 0), ("blank-flood-3", 3)] {
+        let body = format!(
+            "let blanks = ('' | fill -w 50000 -c (char nl))\nprint -e -n $\"($blanks)}}\" \nexit {exit_code}"
+        );
+        let Some((_dir_flood, mut cmd_flood)) = project(label, &body) else {
+            return;
+        };
+        let started = std::time::Instant::now();
+        let out_flood = cmd_flood.arg("run.nu").output().unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(
+            out_flood.status.code(),
+            Some(exit_code),
+            "{label}: {out_flood:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "{label}: stderr classification delayed completion: {elapsed:?}"
+        );
+        let evs_flood = events(&out_flood.stdout);
+        let fin_flood = evs_flood.last().unwrap();
+        assert_eq!(fin_flood["reason"], "exited", "{label}: {fin_flood}");
+        assert_eq!(fin_flood["exit_code"], exit_code, "{label}: {fin_flood}");
     }
 }
 
@@ -2041,4 +2118,322 @@ cmd "list" method="get" path="/items" {
             "GET /items?limit=10 HTTP/1.1".to_string(),
         ]
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn observe_binary_wrapper_validates_hidden_and_nested_hidden_subcommands_without_spawning() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let bin_dir = dir.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let fake = bin_dir.join("hiddentool");
+    fs::write(
+        &fake,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\"\nprintf 'ran' > invoked\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        dir.join("hidden.usage.kdl"),
+        r#"name "hiddentool"
+bin "hiddentool"
+cmd "ls" hide=#true {
+    flag (int)"--secret <n>" hide=#true
+    arg (int)"[limit]"
+}
+cmd "internal" hide=#true {
+    flag (int)"--parent-n <n>" global=#true
+    cmd "deep" {
+        flag (int)"--depth <d>" hide=#true env="HIDDEN_DEEP_DEPTH"
+        arg (int)"[count]"
+    }
+}
+cmd "visible" {
+    cmd "secret" hide=#true {
+        flag (int)"--count <n>" default="nope"
+        arg (int)"[limit]"
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let path = std::env::join_paths(
+        std::iter::once(bin_dir).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+
+    for (label, args, env_pair) in [
+        (
+            "hidden_subcommand_flag_and_arg",
+            vec![
+                "observe",
+                "hidden.usage.kdl",
+                "--",
+                "ls",
+                "--secret",
+                "nope",
+                "nope",
+            ],
+            None,
+        ),
+        (
+            "hidden_subcommand_flag_only",
+            vec![
+                "observe",
+                "hidden.usage.kdl",
+                "--",
+                "ls",
+                "--secret",
+                "nope",
+            ],
+            None,
+        ),
+        (
+            "hidden_subcommand_arg_only",
+            vec!["observe", "hidden.usage.kdl", "--", "ls", "nope"],
+            None,
+        ),
+        (
+            "nested_hidden_parent_global_flag",
+            vec![
+                "observe",
+                "hidden.usage.kdl",
+                "--",
+                "internal",
+                "deep",
+                "--parent-n",
+                "nope",
+            ],
+            None,
+        ),
+        (
+            "nested_hidden_child_env_fallback",
+            vec!["observe", "hidden.usage.kdl", "--", "internal", "deep"],
+            Some(("HIDDEN_DEEP_DEPTH", "nope")),
+        ),
+        (
+            "nested_hidden_child_arg",
+            vec![
+                "observe",
+                "hidden.usage.kdl",
+                "--",
+                "internal",
+                "deep",
+                "nope",
+            ],
+            None,
+        ),
+        (
+            "visible_parent_hidden_child_invalid_default",
+            vec!["observe", "hidden.usage.kdl", "--", "visible", "secret"],
+            None,
+        ),
+    ] {
+        let _ = fs::remove_file(dir.join("invoked"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_nus"));
+        cmd.current_dir(dir)
+            .env("PATH", &path)
+            .env_remove("HIDDEN_DEEP_DEPTH")
+            .args(&args);
+        if let Some((k, v)) = env_pair {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{label}: {out:?}");
+        let lines: Vec<Value> = std::str::from_utf8(&out.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 1, "{label}: {lines:?}");
+        assert_eq!(lines[0]["reason"], "validation", "{label}: {:?}", lines[0]);
+        assert_eq!(
+            lines[0]["failure"]["kind"], "validation",
+            "{label}: {:?}",
+            lines[0]
+        );
+        assert!(
+            !dir.join("invoked").exists(),
+            "{label}: invalid hidden subcommand args must never spawn the binary"
+        );
+    }
+
+    // Valid typed arguments on hidden and nested hidden subcommands run cleanly.
+    let _ = fs::remove_file(dir.join("invoked"));
+    let ok = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .env_remove("HIDDEN_DEEP_DEPTH")
+        .args([
+            "observe",
+            "hidden.usage.kdl",
+            "--",
+            "ls",
+            "--secret",
+            "3",
+            "5",
+        ])
+        .output()
+        .unwrap();
+    assert!(ok.status.success(), "{ok:?}");
+    let evs = events(&ok.stdout);
+    assert_eq!(stream(&evs, "stdout"), b"ls --secret 3 5\n");
+    assert!(dir.join("invoked").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn observe_binary_wrapper_resolves_reused_short_flags_to_exact_owner_without_spawning() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let bin_dir = dir.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let fake = bin_dir.join("shorttool");
+    fs::write(
+        &fake,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\"\nprintf 'ran' > invoked\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        dir.join("reused.usage.kdl"),
+        r#"name "shorttool"
+bin "shorttool"
+flag (int)"-p --port <n>" hide=#true global=#true env="REVIEW_PORT"
+cmd "ls" {
+    flag (string)"-p --path <path>"
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        dir.join("reused-default.usage.kdl"),
+        r#"name "shorttool"
+bin "shorttool"
+flag (int)"-p --port <n>" hide=#true global=#true default="nope"
+cmd "ls" {
+    flag (string)"-p --path <path>"
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        dir.join("reused-shadow.usage.kdl"),
+        r#"name "shorttool"
+bin "shorttool"
+flag (int)"-p --port <n>" hide=#true global=#true
+cmd "ls" {
+    flag (string)"-p --path <path>" global=#true
+}
+"#,
+    )
+    .unwrap();
+
+    let path = std::env::join_paths(
+        std::iter::once(bin_dir).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+
+    for (label, spec, args, env_pair) in [
+        (
+            "long_port_after_subcommand",
+            "reused.usage.kdl",
+            vec!["ls", "--port", "nope"],
+            None,
+        ),
+        (
+            "long_port_before_subcommand",
+            "reused.usage.kdl",
+            vec!["--port", "nope", "ls"],
+            None,
+        ),
+        (
+            "env_fallback_review_port",
+            "reused.usage.kdl",
+            vec!["ls"],
+            Some(("REVIEW_PORT", "nope")),
+        ),
+        (
+            "invalid_default_on_root_port",
+            "reused-default.usage.kdl",
+            vec!["ls"],
+            None,
+        ),
+    ] {
+        let _ = fs::remove_file(dir.join("invoked"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_nus"));
+        cmd.current_dir(dir)
+            .env("PATH", &path)
+            .env_remove("REVIEW_PORT")
+            .args(["observe", spec, "--"])
+            .args(&args);
+        if let Some((k, v)) = env_pair {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{label}: {out:?}");
+        let lines: Vec<Value> = std::str::from_utf8(&out.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 1, "{label}: {lines:?}");
+        assert_eq!(lines[0]["reason"], "validation", "{label}: {:?}", lines[0]);
+        assert!(
+            !dir.join("invoked").exists(),
+            "{label}: reused-short invalid type must never spawn binary"
+        );
+    }
+
+    // Valid `--path /tmp/x --port 42` on `reused.usage.kdl` spawns cleanly.
+    let _ = fs::remove_file(dir.join("invoked"));
+    let ok_long = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .env_remove("REVIEW_PORT")
+        .args([
+            "observe",
+            "reused.usage.kdl",
+            "--",
+            "ls",
+            "--path",
+            "/tmp/x",
+            "--port",
+            "42",
+        ])
+        .output()
+        .unwrap();
+    assert!(ok_long.status.success(), "{ok_long:?}");
+    let evs = events(&ok_long.stdout);
+    assert_eq!(stream(&evs, "stdout"), b"ls --path /tmp/x --port 42\n");
+
+    // When `ls` shadows `-p` as global, `ls -p /tmp/x --port 42` binds `-p` as string and `--port` as int.
+    let _ = fs::remove_file(dir.join("invoked"));
+    let ok_shadow = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .env_remove("REVIEW_PORT")
+        .args([
+            "observe",
+            "reused-shadow.usage.kdl",
+            "--",
+            "ls",
+            "-p",
+            "/tmp/x",
+            "--port",
+            "42",
+        ])
+        .output()
+        .unwrap();
+    assert!(ok_shadow.status.success(), "{ok_shadow:?}");
+    let evs = events(&ok_shadow.stdout);
+    assert_eq!(stream(&evs, "stdout"), b"ls -p /tmp/x --port 42\n");
 }

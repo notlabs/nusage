@@ -226,16 +226,12 @@ impl Trace {
                 .iter()
                 .find(|c| Some(&c.path) == command.as_ref())
         });
-        if let Some(cmd) = selected
-            && builtin.is_none()
-        {
-            let mut typed = diagnostics::types(cmd, &fields, tree, headers);
+        if builtin.is_none() && (selected.is_some() || parsed.is_some()) {
+            let mut typed = diagnostics::types(selected, parsed, &fields, tree, headers);
             if let Some(out) = parsed
                 && fallbacks_applied
             {
-                typed.extend(diagnostics::fallback_types(
-                    cmd, out, &fields, tree, headers,
-                ));
+                typed.extend(diagnostics::fallback_types(out, &fields, tree, headers));
             }
             if !typed.is_empty() {
                 // The binder stops at the first conversion failure. Keep
@@ -262,7 +258,9 @@ impl Trace {
                 record = None;
                 diagnostics.extend(typed);
             }
-            pending.extend(diagnostics::lookups(cmd, &fields));
+            if let Some(cmd) = selected {
+                pending.extend(diagnostics::lookups(cmd, &fields));
+            }
         }
         if let Some(why) = binding_error {
             diagnostics.push(diagnostics::issue("binding", "error", &why));

@@ -391,3 +391,165 @@ cmd "ls" {
     );
     assert_eq!(ok["valid"], true, "{ok}");
 }
+
+#[test]
+fn wrapper_preview_validates_hidden_and_nested_hidden_binary_subcommands() {
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path();
+    let spec = "hidden.usage.kdl";
+    std::fs::write(
+        dir.join(spec),
+        r#"name "echo"
+bin "echo"
+cmd "ls" hide=#true {
+    flag (int)"--secret <n>" hide=#true
+    arg (int)"[limit]"
+}
+cmd "internal" hide=#true {
+    flag (int)"--parent-n <n>" global=#true
+    cmd "deep" {
+        flag (int)"--depth <d>" hide=#true env="HIDDEN_DEEP_DEPTH"
+        arg (int)"[count]"
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let both_bad = preview(dir, spec, &[], &["ls", "--secret", "nope", "nope"]);
+    assert_eq!(both_bad["valid"], false, "{both_bad}");
+    let invalid: Vec<&Value> = both_bad["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "invalid_type")
+        .collect();
+    assert_eq!(invalid.len(), 2, "{both_bad}");
+    assert!(
+        invalid
+            .iter()
+            .any(|d| d["path"] == json!(["flags", "secret"]) && d["expected"] == "int"),
+        "{both_bad}"
+    );
+    assert!(
+        invalid
+            .iter()
+            .any(|d| d["path"] == json!(["args", "limit"]) && d["expected"] == "int"),
+        "{both_bad}"
+    );
+
+    let nested_bad = preview(
+        dir,
+        spec,
+        &[
+            "--context-json",
+            &json!({"usage_env": {"HIDDEN_DEEP_DEPTH": "nope"}}).to_string(),
+        ],
+        &["internal", "deep", "--parent-n", "nope", "nope"],
+    );
+    assert_eq!(nested_bad["valid"], false, "{nested_bad}");
+    let nested_invalid: Vec<&Value> = nested_bad["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "invalid_type")
+        .collect();
+    assert_eq!(nested_invalid.len(), 3, "{nested_bad}");
+
+    let ok = preview(dir, spec, &[], &["ls", "--secret", "3", "5"]);
+    assert_eq!(ok["valid"], true, "{ok}");
+}
+
+#[test]
+fn wrapper_preview_resolves_reused_short_flags_by_exact_declaration() {
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path();
+    let spec = "reused.usage.kdl";
+    std::fs::write(
+        dir.join(spec),
+        r#"name "echo"
+bin "echo"
+flag (int)"-p --port <n>" hide=#true global=#true env="REVIEW_PORT"
+cmd "ls" {
+    flag (string)"-p --path <path>"
+}
+"#,
+    )
+    .unwrap();
+
+    for (label, options, words) in [
+        ("ls_port_nope", vec![], &["ls", "--port", "nope"][..]),
+        ("root_port_nope_ls", vec![], &["--port", "nope", "ls"][..]),
+        (
+            "ls_short_p_hits_global_port",
+            vec![],
+            &["ls", "-p", "/tmp/x"][..],
+        ),
+        (
+            "env_review_port_nope",
+            vec!["--context-json", r#"{"usage_env":{"REVIEW_PORT":"nope"}}"#],
+            &["ls"][..],
+        ),
+    ] {
+        let report = preview(dir, spec, &options, words);
+        assert_eq!(report["valid"], false, "{label}: {report}");
+        let issue = report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["code"] == "invalid_type")
+            .unwrap_or_else(|| panic!("{label}: missing invalid_type in {report}"));
+        assert_eq!(issue["path"], json!(["flags", "port"]), "{label}: {issue}");
+        assert_eq!(issue["expected"], "int", "{label}: {issue}");
+    }
+
+    // Invalid default on hidden global `-p --port <n>` must NOT be masked by child `-p --path`.
+    let bad_default_spec = "reused-default.usage.kdl";
+    std::fs::write(
+        dir.join(bad_default_spec),
+        r#"name "echo"
+bin "echo"
+flag (int)"-p --port <n>" hide=#true global=#true default="nope"
+cmd "ls" {
+    flag (string)"-p --path <path>"
+}
+"#,
+    )
+    .unwrap();
+    let default_report = preview(dir, bad_default_spec, &[], &["ls"]);
+    assert_eq!(default_report["valid"], false, "{default_report}");
+    let default_issue = default_report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "invalid_type")
+        .unwrap_or_else(|| panic!("missing invalid_type for bad default: {default_report}"));
+    assert_eq!(default_issue["path"], json!(["flags", "port"]));
+    assert_eq!(default_issue["expected"], "int");
+
+    // Valid invocation with both flags.
+    let ok = preview(dir, spec, &[], &["ls", "--path", "/tmp/x", "--port", "42"]);
+    assert_eq!(ok["valid"], true, "{ok}");
+
+    // When child shadows `-p` as global, `ls -p /tmp/x --port 42` resolves `-p` to string `path`
+    // and `--port` to int `port`.
+    let shadow_spec = "reused-shadow.usage.kdl";
+    std::fs::write(
+        dir.join(shadow_spec),
+        r#"name "echo"
+bin "echo"
+flag (int)"-p --port <n>" hide=#true global=#true
+cmd "ls" {
+    flag (string)"-p --path <path>" global=#true
+}
+"#,
+    )
+    .unwrap();
+    let shadow_ok = preview(
+        dir,
+        shadow_spec,
+        &[],
+        &["ls", "-p", "/tmp/x", "--port", "42"],
+    );
+    assert_eq!(shadow_ok["valid"], true, "{shadow_ok}");
+}

@@ -716,18 +716,17 @@ pub(crate) fn usage_record(
     // Whatever else the call bound on the way to the command: non-global ancestor
     // parameters, hidden flags, or sigil arguments. Apply any declared KDL type
     // annotation from the declaring command before falling back to untyped values.
-    let chain = path_chain(&command.path);
     for (arg, value) in &parsed.args {
         let name = nusage_model::identifier(&arg.name).key;
         if !record.args.iter().any(|(key, _)| *key == name) {
-            let bound = bind_extra_arg(command, arg, value, &chain, tree, headers)?;
+            let bound = bind_extra_arg(command, parsed, arg, value, tree, headers)?;
             record.args.push((name, bound));
         }
     }
     for (flag, value) in &parsed.flags {
         let name = nusage_model::identifier(&flag.name).key;
         if !record.flags.iter().any(|(key, _)| *key == name) {
-            let bound = bind_extra_flag(command, flag, value, &chain, tree, headers)?;
+            let bound = bind_extra_flag(command, parsed, flag, value, tree, headers)?;
             record.flags.push((name, bound));
         }
     }
@@ -735,34 +734,38 @@ pub(crate) fn usage_record(
     Ok(record.value())
 }
 
-/// Command paths from `selected` up to the root, innermost first.
-pub(crate) fn path_chain(selected: &nusage_spec::CommandPath) -> Vec<nusage_spec::CommandPath> {
-    let words = selected.words();
-    (0..=words.len())
-        .rev()
-        .map(|len| nusage_spec::CommandPath(words[..len].to_vec()))
-        .collect()
-}
-
 fn bind_extra_arg(
     selected: &nusage_model::Command,
+    parsed: &ParseOutput,
     arg: &usage::SpecArg,
     value: &ParseValue,
-    chain: &[nusage_spec::CommandPath],
     tree: Option<&nusage_model::CommandTree>,
     headers: Option<&std::collections::BTreeMap<nusage_spec::CommandPath, nusage_spec::Header>>,
 ) -> Result<Value, String> {
-    for path in chain {
-        if *path != selected.path
+    use crate::binding::declarations;
+    if !parsed.cmds.is_empty() {
+        if let Some(resolved) =
+            declarations::resolve_arg(&parsed.cmds, arg, false, None, tree, headers)
+        {
+            if let Some(param) = resolved.param {
+                return positional_value(param, Some(value));
+            }
+            let ty = (!resolved.is_task_type).then_some(&resolved.ty);
+            return as_bound_arg(arg, value, ty);
+        }
+        return as_bound_arg(arg, value, None);
+    }
+    for path in declarations::path_chain(&selected.path) {
+        if path != selected.path
             && let Some(param) = tree
-                .and_then(|t| t.commands.iter().find(|c| &c.path == path))
+                .and_then(|t| t.commands.iter().find(|c| c.path == path))
                 .and_then(|c| c.positionals.iter().find(|p| p.usage_name == arg.name))
         {
             return positional_value(param, Some(value));
         }
         if let Some(node) = headers
-            .and_then(|h| h.get(path))
-            .and_then(|header| arg_header_node(header, arg))
+            .and_then(|h| h.get(&path))
+            .and_then(|header| declarations::arg_header_node(header, arg, false))
         {
             let ty = declared_nu_type(node);
             return as_bound_arg(arg, value, ty.as_ref());
@@ -773,23 +776,36 @@ fn bind_extra_arg(
 
 fn bind_extra_flag(
     selected: &nusage_model::Command,
+    parsed: &ParseOutput,
     flag: &usage::SpecFlag,
     value: &ParseValue,
-    chain: &[nusage_spec::CommandPath],
     tree: Option<&nusage_model::CommandTree>,
     headers: Option<&std::collections::BTreeMap<nusage_spec::CommandPath, nusage_spec::Header>>,
 ) -> Result<Value, String> {
-    for path in chain {
-        if *path != selected.path
+    use crate::binding::declarations;
+    if !parsed.cmds.is_empty() {
+        if let Some(resolved) =
+            declarations::resolve_flag(&parsed.cmds, flag, false, None, tree, headers)
+        {
+            if let Some(param) = resolved.param {
+                return flag_value(param, Some(value));
+            }
+            let ty = (!resolved.is_task_type).then_some(&resolved.ty);
+            return as_bound_flag(flag, value, ty);
+        }
+        return as_bound_flag(flag, value, None);
+    }
+    for path in declarations::path_chain(&selected.path) {
+        if path != selected.path
             && let Some(param) = tree
-                .and_then(|t| t.commands.iter().find(|c| &c.path == path))
+                .and_then(|t| t.commands.iter().find(|c| c.path == path))
                 .and_then(|c| c.flags.iter().find(|p| p.usage_name == flag.name))
         {
             return flag_value(param, Some(value));
         }
         if let Some(node) = headers
-            .and_then(|h| h.get(path))
-            .and_then(|header| flag_header_node(header, flag))
+            .and_then(|h| h.get(&path))
+            .and_then(|header| declarations::flag_header_node(header, flag, false))
         {
             let ty = declared_nu_type(node);
             return as_bound_flag(flag, value, ty.as_ref());
@@ -800,81 +816,10 @@ fn bind_extra_flag(
 
 fn declared_nu_type(node: &nusage_spec::HeaderNode) -> Option<nusage_model::NuType> {
     let raw = node.value_type()?.trim();
-    if raw.is_empty() || is_task_type_annotation(raw) {
+    if raw.is_empty() || crate::binding::declarations::is_task_type_annotation(raw) {
         return None;
     }
     Some(nusage_model::NuType(raw.to_string()))
-}
-
-pub(crate) fn is_task_type_annotation(raw: &str) -> bool {
-    if nusage_spec::is_task_type_name(raw) {
-        return true;
-    }
-    let Some(inner) = raw.strip_prefix("oneof<").and_then(|s| s.strip_suffix('>')) else {
-        return false;
-    };
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    for (i, ch) in inner.char_indices() {
-        match ch {
-            '<' => depth += 1,
-            '>' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                if nusage_spec::is_task_type_name(inner[start..i].trim()) {
-                    return true;
-                }
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    nusage_spec::is_task_type_name(inner[start..].trim())
-}
-
-pub(crate) fn arg_header_node<'a>(
-    header: &'a nusage_spec::Header,
-    arg: &usage::SpecArg,
-) -> Option<&'a nusage_spec::HeaderNode> {
-    let matches = |node: &&nusage_spec::HeaderNode| {
-        node.name == "arg"
-            && node.first.as_deref().is_some_and(|first| {
-                first
-                    .trim()
-                    .trim_end_matches("...")
-                    .trim_matches(|c| matches!(c, '<' | '>' | '[' | ']'))
-                    .trim_start_matches("-- ")
-                    .trim()
-                    == arg.name
-            })
-    };
-    header
-        .nodes
-        .iter()
-        .chain(&header.extra_nodes)
-        .find(matches)
-        .or_else(|| header.all_nodes().find(matches))
-}
-
-pub(crate) fn flag_header_node<'a>(
-    header: &'a nusage_spec::Header,
-    flag: &usage::SpecFlag,
-) -> Option<&'a nusage_spec::HeaderNode> {
-    let matches = |node: &&nusage_spec::HeaderNode| {
-        node.name == "flag"
-            && node.first.as_deref().is_some_and(|first| {
-                first.split_whitespace().any(|word| {
-                    let word = word.split('=').next().unwrap_or(word);
-                    flag.long.iter().any(|long| word == format!("--{long}"))
-                        || flag.short.iter().any(|short| word == format!("-{short}"))
-                })
-            })
-    };
-    header
-        .nodes
-        .iter()
-        .chain(&header.extra_nodes)
-        .find(matches)
-        .or_else(|| header.all_nodes().find(matches))
 }
 
 fn as_bound_arg(

@@ -4701,3 +4701,113 @@ fn unix_socketpair_stdin_is_accepted_as_stream() {
 
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn reused_short_flag_resolves_non_global_ancestor_type_in_explain_and_execution() {
+    let dir = scripts(&[
+        (
+            "mod.nu",
+            r#"#!/usr/bin/env nus
+#USAGE flag (int)"-p --port <n>"
+$usage | to nuon
+"#,
+        ),
+        (
+            "ls.nu",
+            r#"#!/usr/bin/env nus
+#USAGE flag (string)"-p --path <path>"
+{port: $usage.flags.port, port_type: ($usage.flags.port | describe), path: $usage.flags.path} | to nuon
+"#,
+        ),
+    ]);
+    let root = dir.join("mod.nu");
+
+    // 1. `--port nope ls` is rejected in `parse`, `explain`, AND live execution.
+    assert!(
+        nusage::parse(&root, &["--port".into(), "nope".into(), "ls".into()]).is_err(),
+        "expected type error for `--port nope ls`"
+    );
+    let bad_explain = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(&dir)
+        .args([
+            "explain",
+            root.to_str().unwrap(),
+            "--",
+            "--port",
+            "nope",
+            "ls",
+        ])
+        .output()
+        .unwrap();
+    assert!(bad_explain.status.success(), "{bad_explain:?}");
+    let bad_report: serde_json::Value = serde_json::from_slice(&bad_explain.stdout).unwrap();
+    assert_eq!(bad_report["valid"], false, "{bad_report}");
+    assert!(bad_report["usage"].is_null(), "{bad_report}");
+    let bad_issue = bad_report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "invalid_type")
+        .unwrap_or_else(|| panic!("missing invalid_type: {bad_report}"));
+    assert_eq!(bad_issue["path"], serde_json::json!(["flags", "port"]));
+    assert_eq!(bad_issue["expected"], "int");
+
+    if let Some(bad_run) = nus(&dir, "mod.nu", &["--port", "nope", "ls"], None) {
+        assert!(!bad_run.status.success(), "{bad_run:?}");
+    }
+
+    // 2. `--port 42 ls` binds `port` as `int` 42 (NEVER string `"42"`) in `parse`, `explain`, and execution.
+    let parsed = nusage::parse(
+        &root,
+        &[
+            "--port".into(),
+            "42".into(),
+            "ls".into(),
+            "-p".into(),
+            "/tmp/x".into(),
+        ],
+    )
+    .unwrap();
+    let nusage::Parsed::Record(record) = parsed else {
+        panic!("expected Parsed::Record");
+    };
+    let flags = record.as_record().unwrap()["flags"].as_record().unwrap();
+    assert_eq!(flags["port"].as_int().unwrap(), 42);
+    assert_eq!(flags["path"].as_str().unwrap(), "/tmp/x");
+
+    let ok_explain = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(&dir)
+        .args([
+            "explain",
+            root.to_str().unwrap(),
+            "--",
+            "--port",
+            "42",
+            "ls",
+        ])
+        .output()
+        .unwrap();
+    assert!(ok_explain.status.success(), "{ok_explain:?}");
+    let ok_report: serde_json::Value = serde_json::from_slice(&ok_explain.stdout).unwrap();
+    assert_eq!(ok_report["valid"], true, "{ok_report}");
+    assert_eq!(ok_report["usage"]["flags"]["port"], 42, "{ok_report}");
+
+    if let Some(ok_run) = nus(&dir, "mod.nu", &["--port", "42", "ls"], None) {
+        assert!(ok_run.status.success(), "{ok_run:?}");
+        let val = nuon::from_nuon(&stdout(&ok_run), None).unwrap();
+        let rec = val.as_record().unwrap();
+        assert_eq!(rec["port"].as_int().unwrap(), 42);
+        assert_eq!(rec["port_type"].as_str().unwrap(), "int");
+    }
+
+    if let Some(both_run) = nus(&dir, "mod.nu", &["-p", "42", "ls", "-p", "/tmp/x"], None) {
+        assert!(both_run.status.success(), "{both_run:?}");
+        let val = nuon::from_nuon(&stdout(&both_run), None).unwrap();
+        let rec = val.as_record().unwrap();
+        assert_eq!(rec["port"].as_int().unwrap(), 42);
+        assert_eq!(rec["port_type"].as_str().unwrap(), "int");
+        assert_eq!(rec["path"].as_str().unwrap(), "/tmp/x");
+    }
+
+    std::fs::remove_dir_all(dir).unwrap();
+}

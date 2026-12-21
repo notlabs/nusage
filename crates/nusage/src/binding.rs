@@ -1,5 +1,6 @@
 //! One projection of a command to `$usage`, for concrete values and generated Nu expressions.
 
+pub(crate) mod declarations;
 mod generated;
 pub(crate) use generated::{clause_checks, clause_param, script_bindings, script_params};
 

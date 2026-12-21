@@ -1393,13 +1393,23 @@ fn placeholder_name(first: &str) -> String {
 
 fn flag_node<'a>(header: &'a Header, flag: &SpecFlag) -> Option<&'a HeaderNode> {
     header.all_nodes().find(|node| {
-        node.name == "flag"
-            && node.first.as_deref().is_some_and(|first| {
-                first.split_whitespace().any(|word| {
-                    flag.long.iter().any(|long| word == format!("--{long}"))
-                        || flag.short.iter().any(|short| word == format!("-{short}"))
-                })
-            })
+        if node.name != "flag" {
+            return false;
+        }
+        let Some(first) = node.first.as_deref() else {
+            return false;
+        };
+        let Ok(decl) = first.parse::<SpecFlag>() else {
+            return false;
+        };
+        if decl.name == flag.name {
+            return true;
+        }
+        !decl.long.is_empty()
+            && decl
+                .long
+                .iter()
+                .any(|long| flag.long.iter().any(|candidate| candidate == long))
     })
 }
 

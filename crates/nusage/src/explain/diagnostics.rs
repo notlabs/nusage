@@ -377,235 +377,272 @@ pub(super) fn repetitions(cmd: &Command, fields: &[Value]) -> Vec<Value> {
 }
 
 /// Type check fallbacks without adding implicit occurrences to the draft.
+///
+/// Resolves declarations directly against Usage's routed `out.cmds` chain and KDL headers so hidden binary subcommands, nested hidden subcommands, hidden globals, and reused short flags all validate against their exact declaring command.
 pub(super) fn fallback_types(
-    cmd: &Command,
     out: &usage::parse::ParseOutput,
     fields: &[Value],
     tree: Option<&nusage_model::CommandTree>,
     headers: Option<&std::collections::BTreeMap<nusage_spec::CommandPath, nusage_spec::Header>>,
 ) -> Vec<Value> {
-    let mut implicit = Vec::new();
-    let mut add =
-        |section: &str, name: &str, row, owner: Option<Vec<String>>, value: &ParseValue| {
-            let target = json!(path(section, name, row));
-            let owner_val = owner.as_ref().map(|o| json!(o)).unwrap_or(Value::Null);
-            if fields
-                .iter()
-                .any(|f| f["path"] == target && f["owner"] == owner_val)
-            {
-                return;
-            }
-            let values = match value {
-                ParseValue::String(raw) => std::slice::from_ref(raw),
-                ParseValue::MultiString(values) => values.as_slice(),
-                _ => return,
-            };
-            for raw in values {
-                let mut item = json!({"path": target, "value": raw, "tokens": []});
-                if let Some(owner) = &owner {
-                    item["owner"] = json!(owner);
-                }
-                implicit.push(item);
-            }
+    use crate::binding::declarations;
+
+    let mut issues = Vec::new();
+    let mut check_values = |target: Value,
+                            owner: Option<Vec<String>>,
+                            resolved: Option<declarations::ResolvedField<'_>>,
+                            value: &ParseValue| {
+        let Some(declared) = resolved else {
+            return;
         };
+        if declared.is_task_type {
+            return;
+        }
+        let owner_val = owner.as_ref().map(|o| json!(o)).unwrap_or(Value::Null);
+        if fields
+            .iter()
+            .any(|f| f["path"] == target && f["owner"] == owner_val)
+        {
+            return;
+        }
+        let values = match value {
+            ParseValue::String(raw) => std::slice::from_ref(raw),
+            ParseValue::MultiString(values) => values.as_slice(),
+            _ => return,
+        };
+        for raw in values {
+            if let Err(why) = value_from_text(raw, &declared.ty) {
+                let mut item = issue("invalid_type", "error", why);
+                let mut field = json!({"path": target, "value": raw, "tokens": []});
+                if let Some(owner) = &owner {
+                    field["owner"] = json!(owner);
+                }
+                locate(&mut item, &field);
+                item["expected"] = json!(declared.ty.as_str());
+                issues.push(item);
+            }
+        }
+    };
+
     for (arg, value) in &out.args {
-        if !crate::route::scoped(out, "args", &arg.name) {
-            let owner = out
-                .cmds
-                .iter()
-                .rposition(|c| c.args.iter().any(|a| a.name == arg.name))
-                .filter(|&idx| idx + 1 < out.cmds.len())
-                .map(|idx| {
-                    out.cmds
-                        .iter()
-                        .skip(1)
-                        .take(idx)
-                        .map(|c| c.name.clone())
-                        .collect::<Vec<_>>()
-                });
-            add("args", &arg.name, None, owner, value);
+        if crate::route::scoped(out, "args", &arg.name) || !out.arg_origins.contains_key(arg) {
+            continue;
         }
+        let owner = out
+            .cmds
+            .iter()
+            .rposition(|c| c.args.iter().any(|a| a.name == arg.name))
+            .filter(|&idx| idx + 1 < out.cmds.len())
+            .map(|idx| declarations::command_path_at(&out.cmds, idx).0);
+        let explicit_owner = owner.as_ref().cloned().map(nusage_spec::CommandPath);
+        let resolved = declarations::resolve_arg(
+            &out.cmds,
+            arg,
+            false,
+            explicit_owner.as_ref(),
+            tree,
+            headers,
+        );
+        check_values(json!(path("args", &arg.name, None)), owner, resolved, value);
     }
+
     for (flag, value) in &out.flags {
-        if !crate::route::scoped(out, "flags", &flag.name) {
-            let owner = if flag.global {
-                None
-            } else {
-                out.cmds
-                    .iter()
-                    .rposition(|c| c.flags.iter().any(|f| f.name == flag.name && !f.global))
-                    .filter(|&idx| idx + 1 < out.cmds.len())
-                    .map(|idx| {
-                        out.cmds
-                            .iter()
-                            .skip(1)
-                            .take(idx)
-                            .map(|c| c.name.clone())
-                            .collect::<Vec<_>>()
-                    })
-            };
-            add("flags", &flag.name, None, owner, value);
+        if crate::route::scoped(out, "flags", &flag.name) || !out.flag_origins.contains_key(flag) {
+            continue;
         }
+        let owner = if flag.global {
+            None
+        } else {
+            out.cmds
+                .iter()
+                .rposition(|c| c.flags.iter().any(|f| f.name == flag.name && !f.global))
+                .filter(|&idx| idx + 1 < out.cmds.len())
+                .map(|idx| declarations::command_path_at(&out.cmds, idx).0)
+        };
+        let explicit_owner = owner.as_ref().cloned().map(nusage_spec::CommandPath);
+        let resolved = declarations::resolve_flag(
+            &out.cmds,
+            flag,
+            false,
+            explicit_owner.as_ref(),
+            tree,
+            headers,
+        );
+        check_values(
+            json!(path("flags", &flag.name, None)),
+            owner,
+            resolved,
+            value,
+        );
     }
+
     for (name, rows) in &out.clause_flags {
         for (i, flags) in rows.iter().enumerate() {
             for (flag, value) in flags {
-                add("flags", &flag.name, Some((name.as_str(), i)), None, value);
+                let resolved =
+                    declarations::resolve_flag(&out.cmds, flag, true, None, tree, headers);
+                check_values(
+                    json!(path("flags", &flag.name, Some((name.as_str(), i)))),
+                    None,
+                    resolved,
+                    value,
+                );
             }
         }
     }
-    types(cmd, &implicit, tree, headers)
+
+    issues
 }
 
-struct DeclaredField {
-    ty: nusage_model::NuType,
-    is_task_type: bool,
-    is_scalar_valued: bool,
-    args_override_self: bool,
-}
-
-fn explicit_owner_words(field: &Value) -> Option<Vec<String>> {
+fn explicit_owner_path(field: &Value) -> Option<nusage_spec::CommandPath> {
     let arr = field.get("owner")?.as_array()?;
-    arr.iter()
+    let words: Option<Vec<String>> = arr
+        .iter()
         .map(|word| word.as_str().map(str::to_owned))
-        .collect()
+        .collect();
+    words.map(nusage_spec::CommandPath)
 }
 
-/// Resolve the declared KDL/model type for any bound field across the selected command and its ancestors, including visible parameters, clause fields, hidden flags, and inherited hidden globals.
-fn declared_field(
-    selected: &Command,
+fn token_flag<'a>(out: &'a ParseOutput, field: &Value, key: &str) -> Option<&'a usage::SpecFlag> {
+    use usage::parse::TokenRole;
+    let tokens = field.get("tokens")?.as_array()?;
+    for tok in tokens {
+        let idx = tok.as_u64()? as usize;
+        let Some(binding) = out.tokens.get(idx) else {
+            continue;
+        };
+        for role in &binding.roles {
+            match role {
+                TokenRole::Value { flag, .. } | TokenRole::Flag { flag, .. }
+                    if identifier(&flag.name).key == key =>
+                {
+                    return Some(flag.as_ref());
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn token_arg<'a>(out: &'a ParseOutput, field: &Value, key: &str) -> Option<&'a usage::SpecArg> {
+    use usage::parse::TokenRole;
+    let tokens = field.get("tokens")?.as_array()?;
+    for tok in tokens {
+        let idx = tok.as_u64()? as usize;
+        let Some(binding) = out.tokens.get(idx) else {
+            continue;
+        };
+        for role in &binding.roles {
+            match role {
+                TokenRole::Arg { arg, .. }
+                | TokenRole::Sigil { arg, .. }
+                | TokenRole::UnknownFlag {
+                    bound_as: Some(arg),
+                } if identifier(&arg.name).key == key => {
+                    return Some(arg.as_ref());
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// Resolve the declared KDL/model type for any bound field across visible commands, hidden binary subcommands, clause fields, hidden flags, and inherited/reused-short flags.
+fn declared_field<'a>(
+    selected: Option<&'a Command>,
+    parsed: Option<&ParseOutput>,
     field: &Value,
-    tree: Option<&nusage_model::CommandTree>,
+    tree: Option<&'a nusage_model::CommandTree>,
     headers: Option<&std::collections::BTreeMap<nusage_spec::CommandPath, nusage_spec::Header>>,
-) -> Option<DeclaredField> {
+) -> Option<crate::binding::declarations::ResolvedField<'a>> {
+    use crate::binding::declarations;
+
     let path = field["path"].as_array()?;
+    let clause_name = parsed
+        .and_then(|out| out.cmd.clause.as_ref().map(|c| c.name.as_str()))
+        .or_else(|| selected.and_then(|cmd| cmd.clause.as_deref()));
     let (is_clause, section, key) = match path.as_slice() {
         [s, k] => (false, s.as_str()?, k.as_str()?),
         [scope, name, index, s, k]
             if scope == "clauses"
                 && index.is_u64()
-                && selected
-                    .clause
-                    .as_ref()
-                    .is_some_and(|c| name == &identifier(c).key) =>
+                && clause_name.is_some_and(|c| name == &identifier(c).key) =>
         {
             (true, s.as_str()?, k.as_str()?)
         }
         _ => return None,
     };
+    let explicit_owner = explicit_owner_path(field);
 
-    let owner_path = match explicit_owner_words(field) {
-        Some(words) => nusage_spec::CommandPath(words),
-        None => selected.path.clone(),
-    };
-    let owner_cmd = if owner_path == selected.path {
-        Some(selected)
-    } else {
-        tree.and_then(|t| t.commands.iter().find(|c| c.path == owner_path))
-    };
-
-    if let Some(cmd) = owner_cmd {
-        let params = match section {
-            "args" => &cmd.positionals,
-            "flags" => &cmd.flags,
-            _ => return None,
-        };
-        if let Some(p) = params
-            .iter()
-            .find(|p| p.clause == is_clause && p.key == key)
-        {
-            if matches!(p.kind, ParamKind::Count | ParamKind::Switch) {
-                return None;
+    if let Some(out) = parsed
+        && !out.cmds.is_empty()
+    {
+        return match section {
+            "flags" => {
+                let flag = token_flag(out, field, key).or_else(|| {
+                    declarations::find_flag_in_chain(
+                        &out.cmds,
+                        is_clause,
+                        explicit_owner.as_ref(),
+                        key,
+                    )
+                })?;
+                declarations::resolve_flag(
+                    &out.cmds,
+                    flag,
+                    is_clause,
+                    explicit_owner.as_ref(),
+                    tree,
+                    headers,
+                )
             }
-            return Some(DeclaredField {
-                ty: p.ty.clone(),
-                is_task_type: !p.task_types.is_empty(),
-                is_scalar_valued: !p.clause && p.kind == ParamKind::Valued,
-                args_override_self: cmd.usage.args_override_self,
-            });
-        }
-    }
-
-    if !is_clause && section == "flags" {
-        let flag = owner_cmd
-            .and_then(|cmd| {
-                cmd.usage
-                    .hidden_flags
-                    .iter()
-                    .find(|f| identifier(&f.name).key == key)
-            })
-            .or_else(|| {
-                selected
-                    .usage
-                    .ancestors
-                    .iter()
-                    .find(|a| a.path == owner_path)
-                    .and_then(|a| a.flags.iter().find(|f| identifier(&f.name).key == key))
-            })?;
-        if flag.arg.is_none() || flag.count {
-            return None;
-        }
-        let search_paths = if flag.global {
-            crate::interpret::path_chain(&owner_path)
-        } else {
-            vec![owner_path.clone()]
+            "args" => {
+                let arg = token_arg(out, field, key).or_else(|| {
+                    declarations::find_arg_in_chain(
+                        &out.cmds,
+                        is_clause,
+                        explicit_owner.as_ref(),
+                        key,
+                    )
+                })?;
+                declarations::resolve_arg(
+                    &out.cmds,
+                    arg,
+                    is_clause,
+                    explicit_owner.as_ref(),
+                    tree,
+                    headers,
+                )
+            }
+            _ => None,
         };
-        let raw_ty = search_paths
-            .iter()
-            .find_map(|p| {
-                headers
-                    .and_then(|h| h.get(p))
-                    .and_then(|header| crate::interpret::flag_header_node(header, flag))
-                    .and_then(nusage_spec::HeaderNode::value_type)
-            })?
-            .trim();
-        if raw_ty.is_empty() {
-            return None;
-        }
-        return Some(DeclaredField {
-            ty: nusage_model::NuType(raw_ty.to_string()),
-            is_task_type: crate::interpret::is_task_type_annotation(raw_ty),
-            is_scalar_valued: !flag.var && !flag.arg.as_ref().is_some_and(|a| a.var),
-            args_override_self: owner_cmd.is_some_and(|c| c.usage.args_override_self),
-        });
     }
 
-    if !is_clause && section == "args" {
-        let arg = selected
-            .usage
-            .ancestors
-            .iter()
-            .find(|a| a.path == owner_path)
-            .and_then(|a| a.args.iter().find(|a| identifier(&a.name).key == key))?;
-        let raw_ty = headers
-            .and_then(|h| h.get(&owner_path))
-            .and_then(|header| crate::interpret::arg_header_node(header, arg))
-            .and_then(nusage_spec::HeaderNode::value_type)?
-            .trim();
-        if raw_ty.is_empty() {
-            return None;
-        }
-        return Some(DeclaredField {
-            ty: nusage_model::NuType(raw_ty.to_string()),
-            is_task_type: crate::interpret::is_task_type_annotation(raw_ty),
-            is_scalar_valued: false,
-            args_override_self: false,
-        });
-    }
-
-    None
+    let cmd = selected?;
+    declarations::resolve_from_model(
+        cmd,
+        is_clause,
+        section,
+        key,
+        explicit_owner.as_ref(),
+        tree,
+        headers,
+    )
 }
 
-/// Apply declared type conversions across visible, hidden, global, and ancestor fields even when Usage already reported a missing sibling.
+/// Apply declared type conversions across visible, hidden, global, ancestor, and hidden-subcommand fields even when Usage already reported a missing sibling.
 pub(super) fn types(
-    cmd: &Command,
+    cmd: Option<&Command>,
+    parsed: Option<&ParseOutput>,
     fields: &[Value],
     tree: Option<&nusage_model::CommandTree>,
     headers: Option<&std::collections::BTreeMap<nusage_spec::CommandPath, nusage_spec::Header>>,
 ) -> Vec<Value> {
     let mut issues = Vec::new();
     for (index, field) in fields.iter().enumerate() {
-        let Some(declared) = declared_field(cmd, field, tree, headers) else {
+        let Some(declared) = declared_field(cmd, parsed, field, tree, headers) else {
             continue;
         };
         if declared.is_task_type {
