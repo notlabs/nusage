@@ -361,7 +361,7 @@ struct Reader<'a> {
     conversions: Vec<Conversion>,
 }
 
-/// Where in the value a schema node sits: its cell path, whether a list, union, or unfilled optional property stands between it and the top (where no fill reaches), whether an undiscriminated union stands above it (where conversions cannot run), the prefixes of its path that may be null or are tables, any unconditional or conditional container literals constraining this position, and the full navigation steps when crossing lists, tuples, dynamic maps, or discriminated unions.
+/// Where in the value a schema node sits: its cell path, whether a list, union, or unfilled optional property stands between it and the top (where no fill reaches), whether an undiscriminated union stands above it (where conversions cannot run), whether any enclosing array enforces `uniqueItems: true`, the prefixes of its path that may be null or are tables, any unconditional or conditional container literals constraining this position, and the full navigation steps when crossing lists, tuples, dynamic maps, or discriminated unions.
 #[derive(Clone)]
 struct Place {
     path: Vec<String>,
@@ -369,6 +369,7 @@ struct Place {
     in_union: bool,
     in_undiscriminated_union: bool,
     in_unfilled_optional: bool,
+    in_unique_array: bool,
     nullable: Vec<usize>,
     tables: Vec<usize>,
     steps: Vec<Step>,
@@ -377,6 +378,7 @@ struct Place {
     branch_container_literals: Vec<Vec<Json>>,
     uncond_subschemas: Vec<ScopedSchema>,
     branch_subschemas: Vec<ScopedSchema>,
+    presence_subschemas: Vec<ScopedSchema>,
 }
 
 impl Place {
@@ -387,6 +389,7 @@ impl Place {
             in_union: false,
             in_undiscriminated_union: false,
             in_unfilled_optional: false,
+            in_unique_array: false,
             nullable: Vec::new(),
             tables: Vec::new(),
             steps: Vec::new(),
@@ -395,7 +398,18 @@ impl Place {
             branch_container_literals: Vec::new(),
             uncond_subschemas: Vec::new(),
             branch_subschemas: Vec::new(),
+            presence_subschemas: Vec::new(),
         }
+    }
+
+    fn with_presence_subschemas(mut self, presence_subschemas: Vec<ScopedSchema>) -> Self {
+        self.presence_subschemas = presence_subschemas;
+        self
+    }
+
+    fn with_unique_array(mut self, in_unique: bool) -> Self {
+        self.in_unique_array |= in_unique;
+        self
     }
 
     fn with_container_literals(mut self, container_literals: Option<Vec<Json>>) -> Self {
@@ -444,6 +458,7 @@ impl Place {
             in_union: self.in_union,
             in_undiscriminated_union: self.in_undiscriminated_union,
             in_unfilled_optional: self.in_unfilled_optional || (optional && !filled),
+            in_unique_array: self.in_unique_array,
             nullable,
             tables: self.tables.clone(),
             steps,
@@ -452,6 +467,7 @@ impl Place {
             branch_container_literals: Vec::new(),
             uncond_subschemas: Vec::new(),
             branch_subschemas: Vec::new(),
+            presence_subschemas: Vec::new(),
         }
     }
 
@@ -473,6 +489,7 @@ impl Place {
             in_union: self.in_union,
             in_undiscriminated_union: self.in_undiscriminated_union,
             in_unfilled_optional: self.in_unfilled_optional,
+            in_unique_array: self.in_unique_array,
             nullable: nulls,
             tables: self.tables.clone(),
             steps,
@@ -481,6 +498,7 @@ impl Place {
             branch_container_literals: self.branch_container_literals.clone(),
             uncond_subschemas: self.uncond_subschemas.clone(),
             branch_subschemas: self.branch_subschemas.clone(),
+            presence_subschemas: self.presence_subschemas.clone(),
         }
     }
 
@@ -493,6 +511,7 @@ impl Place {
             in_union: self.in_union,
             in_undiscriminated_union: self.in_undiscriminated_union,
             in_unfilled_optional: self.in_unfilled_optional,
+            in_unique_array: self.in_unique_array,
             nullable: self.nullable.clone(),
             tables: self.tables.clone(),
             steps,
@@ -501,6 +520,7 @@ impl Place {
             branch_container_literals: Vec::new(),
             uncond_subschemas: Vec::new(),
             branch_subschemas: Vec::new(),
+            presence_subschemas: Vec::new(),
         }
     }
 
@@ -513,6 +533,7 @@ impl Place {
             in_union: self.in_union,
             in_undiscriminated_union: self.in_undiscriminated_union,
             in_unfilled_optional: self.in_unfilled_optional,
+            in_unique_array: self.in_unique_array,
             nullable: self.nullable.clone(),
             tables: self.tables.clone(),
             steps,
@@ -521,6 +542,7 @@ impl Place {
             branch_container_literals: Vec::new(),
             uncond_subschemas: Vec::new(),
             branch_subschemas: Vec::new(),
+            presence_subschemas: Vec::new(),
         }
     }
 
@@ -536,6 +558,7 @@ impl Place {
             in_union: self.in_union,
             in_undiscriminated_union: self.in_undiscriminated_union,
             in_unfilled_optional: self.in_unfilled_optional,
+            in_unique_array: self.in_unique_array,
             nullable: self.nullable.clone(),
             tables: self.tables.clone(),
             steps,
@@ -544,6 +567,7 @@ impl Place {
             branch_container_literals: Vec::new(),
             uncond_subschemas: Vec::new(),
             branch_subschemas: Vec::new(),
+            presence_subschemas: Vec::new(),
         }
     }
 
@@ -561,6 +585,7 @@ impl Place {
             in_union: self.in_union,
             in_undiscriminated_union: self.in_undiscriminated_union,
             in_unfilled_optional: self.in_unfilled_optional,
+            in_unique_array: self.in_unique_array,
             nullable: self.nullable.clone(),
             tables,
             steps,
@@ -569,6 +594,7 @@ impl Place {
             branch_container_literals: Vec::new(),
             uncond_subschemas: Vec::new(),
             branch_subschemas: Vec::new(),
+            presence_subschemas: Vec::new(),
         }
     }
 
@@ -582,6 +608,7 @@ impl Place {
             in_union: true,
             in_undiscriminated_union: self.in_undiscriminated_union,
             in_unfilled_optional: self.in_unfilled_optional,
+            in_unique_array: self.in_unique_array,
             nullable: self.nullable.clone(),
             tables: self.tables.clone(),
             steps,
@@ -590,6 +617,7 @@ impl Place {
             branch_container_literals: self.branch_container_literals.clone(),
             uncond_subschemas: self.uncond_subschemas.clone(),
             branch_subschemas: self.branch_subschemas.clone(),
+            presence_subschemas: self.presence_subschemas.clone(),
         }
     }
 
@@ -601,6 +629,7 @@ impl Place {
             in_union: true,
             in_undiscriminated_union: true,
             in_unfilled_optional: self.in_unfilled_optional,
+            in_unique_array: self.in_unique_array,
             nullable: self.nullable.clone(),
             tables: self.tables.clone(),
             steps: self.steps.clone(),
@@ -609,6 +638,7 @@ impl Place {
             branch_container_literals: self.branch_container_literals.clone(),
             uncond_subschemas: self.uncond_subschemas.clone(),
             branch_subschemas: self.branch_subschemas.clone(),
+            presence_subschemas: self.presence_subschemas.clone(),
         }
     }
 
@@ -627,16 +657,26 @@ fn is_constraining_keyword(key: &str) -> bool {
         "allOf"
             | "anyOf"
             | "oneOf"
+            | "not"
             | "type"
             | "properties"
             | "patternProperties"
             | "propertyNames"
             | "required"
             | "additionalProperties"
+            | "unevaluatedProperties"
             | "items"
             | "prefixItems"
+            | "unevaluatedItems"
+            | "contains"
+            | "minContains"
+            | "maxContains"
+            | "uniqueItems"
             | "minItems"
             | "maxItems"
+            | "pattern"
+            | "minLength"
+            | "maxLength"
             | "enum"
             | "const"
             | "x-nu"
@@ -1237,8 +1277,96 @@ impl Reader<'_> {
         None
     }
 
+    /// Whether a string conversion maps multiple distinct JSON wire spellings onto the same native Nushell value.
+    fn is_many_to_one_string_conversion(conv_ty: &str) -> bool {
+        matches!(conv_ty, "datetime" | "iso-duration" | "base64url")
+    }
+
+    /// Whether a many-to-one string leaf is subject to any wire-spelling-sensitive constraint in its own schema or any applicable ancestor, branch, conditional, `not`, `contains`, `dependentSchemas`, or enclosing `uniqueItems: true` array scope.
+    ///
+    /// When `true`, declining the lossy conversion and keeping plain `string` guarantees exact O(1) lossless wire round-tripping in both `nus schema-value` and generated Nushell wrappers.
+    fn is_wire_spelling_constrained(
+        &self,
+        merged: &MergedNode,
+        place: &Place,
+        conv_ty: &str,
+    ) -> bool {
+        if !Self::is_many_to_one_string_conversion(conv_ty) {
+            return false;
+        }
+        if place.in_unique_array {
+            return true;
+        }
+        let (uncond_objs, branch_objs) =
+            self.collect_active_and_branch_objects(&merged.branches, place);
+        let has_string_spelling_kw = |obj: &serde_json::Map<String, Json>| {
+            obj.contains_key("pattern")
+                || obj.contains_key("minLength")
+                || obj.contains_key("maxLength")
+        };
+        if uncond_objs
+            .iter()
+            .chain(&branch_objs)
+            .any(|b| has_string_spelling_kw(&b.object))
+        {
+            return true;
+        }
+        if branch_objs.iter().any(|b| {
+            b.object.get("const").is_some_and(Json::is_string)
+                || b.object
+                    .get("enum")
+                    .and_then(Json::as_array)
+                    .is_some_and(|arr| arr.iter().any(Json::is_string))
+        }) {
+            return true;
+        }
+        if place
+            .branch_container_literals
+            .iter()
+            .any(|pool| pool.iter().any(Json::is_string))
+        {
+            return true;
+        }
+
+        // Check whether the unconditional literal domain contains two distinct wire strings that
+        // collapse to the same native value (or an unconvertible wire spelling).
+        let mut literal_pool: Option<Vec<Json>> = place.container_literals.clone();
+        let intersect_pool = |pool: &mut Option<Vec<Json>>, incoming: Vec<Json>| match pool {
+            None => *pool = Some(incoming),
+            Some(prev) => prev.retain(|a| incoming.iter().any(|b| json_values_equal(a, b))),
+        };
+        if let Some(c) = &merged.const_value {
+            intersect_pool(&mut literal_pool, vec![c.clone()]);
+        }
+        if let Some(values) = &merged.enum_values {
+            intersect_pool(&mut literal_pool, values.clone());
+        }
+        for pool in Self::pools_from_objects(&uncond_objs) {
+            intersect_pool(&mut literal_pool, pool);
+        }
+        if let Some(pool) = literal_pool {
+            let mut seen_raw: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            let mut seen_native: std::collections::HashSet<NativeStringKey> =
+                std::collections::HashSet::new();
+            for s in pool.iter().filter_map(Json::as_str) {
+                if !seen_raw.insert(s) {
+                    continue;
+                }
+                let Some(key) = native_string_key(conv_ty, s) else {
+                    return true;
+                };
+                if !seen_native.insert(key) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn string_type(&mut self, merged: &MergedNode, place: &Place) -> String {
-        if let Some((conv_ty, nu_ty)) = Self::string_conversion_kind(merged) {
+        if let Some((conv_ty, nu_ty)) = Self::string_conversion_kind(merged)
+            && !self.is_wire_spelling_constrained(merged, place, conv_ty)
+        {
             self.convert(place, conv_ty, None);
             nu_ty.to_string()
         } else {
@@ -1264,6 +1392,9 @@ impl Reader<'_> {
         }
         let has_string = values.iter().any(|v| v.is_string());
         if !has_string {
+            return Ok(None);
+        }
+        if self.is_wire_spelling_constrained(merged, place, conv_ty) {
             return Ok(None);
         }
         let has_null = values.iter().any(|v| v.is_null());
@@ -3050,7 +3181,7 @@ impl Reader<'_> {
         ) == Some(false)
     }
 
-    /// Collect effective unconditional and conditional/branch schema objects at the current container from `branches` and any subschemas propagated through `place`, following local `$ref`, `allOf`, `if`/`then`/`else` (treating literal `if: true` -> `then` and `if: false` -> `else` as unconditional), `dependentSchemas`, `oneOf`, and `anyOf`.
+    /// Collect effective unconditional and conditional/branch schema objects at the current container from `branches` and any subschemas propagated through `place`, following local `$ref`, `allOf`, `if`/`then`/`else` (treating literal `if: true` -> `then` and `if: false` -> `else` as unconditional), `dependentSchemas`, `oneOf`, `anyOf`, and `not` (always branch-scoped).
     fn collect_active_and_branch_objects(
         &self,
         branches: &[ScopedBranch],
@@ -3272,6 +3403,137 @@ impl Reader<'_> {
                 }
             }
         }
+        if let Some(not_val) = obj.get("not") {
+            self.collect_container_objects_node(
+                not_val,
+                &format!("{pointer}/not"),
+                active_res,
+                refs,
+                false,
+                visited,
+                uncond_objs,
+                branch_objs,
+            );
+        }
+    }
+
+    /// Whether `expr` can accept JSON `null`.
+    fn expr_may_allow_null(&self, expr: &SchemaExpr) -> bool {
+        let Ok(Some(branches)) = self.collect_expr_branches(expr, &Place::top()) else {
+            return false;
+        };
+        if branches.is_empty() {
+            return true;
+        }
+        let Ok(merged) = self.merge_branches(&branches, &Place::top()) else {
+            return false;
+        };
+        if let Some(ty_val) = &merged.ty {
+            let allows = match ty_val {
+                Json::String(s) => s == "null",
+                Json::Array(arr) => arr.iter().any(|v| v.as_str() == Some("null")),
+                _ => true,
+            };
+            if !allows {
+                return false;
+            }
+        }
+        if let Some(c) = &merged.const_value
+            && !c.is_null()
+        {
+            return false;
+        }
+        if let Some(en) = &merged.enum_values
+            && !en.iter().any(Json::is_null)
+        {
+            return false;
+        }
+        for u in &merged.unions {
+            if !u
+                .members
+                .iter()
+                .any(|m| self.expr_may_allow_null(&SchemaExpr(vec![m.clone()])))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Collect all schema objects reachable inside `not` branches of `uncond_objs`/`branch_objs` or inside `place.presence_subschemas` (propagated from enclosing `contains` / `not`), to detect presence-sensitive constraints (`required`, `dependentRequired`, `dependentSchemas`, `minProperties`, `maxProperties`, `propertyNames`) that distinguish absent keys from explicit `null`.
+    fn collect_not_or_contains_objects(
+        &self,
+        uncond_objs: &[ScopedBranch],
+        branch_objs: &[ScopedBranch],
+        place: &Place,
+    ) -> Vec<ScopedBranch> {
+        let mut ignored_uncond = Vec::new();
+        let mut out = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        for b in uncond_objs.iter().chain(branch_objs) {
+            if let Some(not_val) = b.object.get("not") {
+                self.collect_container_objects_node(
+                    not_val,
+                    &format!("{}/not", b.pointer),
+                    &b.resource_ptr,
+                    &b.refs,
+                    false,
+                    &mut visited,
+                    &mut ignored_uncond,
+                    &mut out,
+                );
+            }
+        }
+        for s in &place.presence_subschemas {
+            self.collect_container_objects_node(
+                &s.schema,
+                &s.pointer,
+                &s.resource_ptr,
+                &s.refs,
+                false,
+                &mut visited,
+                &mut ignored_uncond,
+                &mut out,
+            );
+        }
+        out
+    }
+
+    fn object_inspects_property_presence(obj: &serde_json::Map<String, Json>, name: &str) -> bool {
+        if obj.contains_key("minProperties")
+            || obj.contains_key("maxProperties")
+            || obj.contains_key("propertyNames")
+        {
+            return true;
+        }
+        if obj
+            .get("required")
+            .and_then(Json::as_array)
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(name)))
+        {
+            return true;
+        }
+        if obj
+            .get("dependentRequired")
+            .and_then(Json::as_object)
+            .is_some_and(|deps| {
+                deps.contains_key(name)
+                    || deps.values().any(|v| {
+                        v.as_array()
+                            .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some(name)))
+                    })
+            })
+        {
+            return true;
+        }
+        if obj
+            .get("dependentSchemas")
+            .and_then(Json::as_object)
+            .is_some_and(|deps| deps.contains_key(name))
+        {
+            return true;
+        }
+        false
     }
 
     fn pools_from_objects(objs: &[ScopedBranch]) -> Vec<Vec<Json>> {
@@ -3293,8 +3555,9 @@ impl Reader<'_> {
         objs: &[ScopedBranch],
         name: &str,
         place: &Place,
-    ) -> (Vec<ScopedSchema>, bool) {
+    ) -> (Vec<ScopedSchema>, Vec<ScopedSchema>, bool) {
         let mut out = Vec::new();
+        let mut uneval_out = Vec::new();
         let mut forbidden = false;
         for b in objs {
             let mut matched_local = false;
@@ -3363,11 +3626,23 @@ impl Reader<'_> {
                             &b.refs,
                         );
                     }
-                    _ => {}
+                    _ => {
+                        if let Some(uneval) = b.object.get("unevaluatedProperties")
+                            && uneval.is_object()
+                        {
+                            push_unique_scoped(
+                                &mut uneval_out,
+                                uneval.clone(),
+                                format!("{}/unevaluatedProperties", b.pointer),
+                                &b.resource_ptr,
+                                &b.refs,
+                            );
+                        }
+                    }
                 }
             }
         }
-        (out, forbidden)
+        (out, uneval_out, forbidden)
     }
 
     /// Project subschemas applicable to keys matched by an object's `additionalProperties` map.
@@ -3439,6 +3714,17 @@ impl Reader<'_> {
                     }
                 }
             }
+            if let Some(uneval) = b.object.get("unevaluatedProperties")
+                && uneval.is_object()
+            {
+                push_unique_scoped(
+                    out,
+                    uneval.clone(),
+                    format!("{}/unevaluatedProperties", b.pointer),
+                    &b.resource_ptr,
+                    &b.refs,
+                );
+            }
         };
         for b in uncond_objs {
             if let Some(addl) = b.object.get("additionalProperties")
@@ -3502,6 +3788,24 @@ impl Reader<'_> {
         };
         for b in uncond_objs {
             project_elem(b, &mut uncond_out);
+            let b_prefix_len = b
+                .object
+                .get("prefixItems")
+                .and_then(Json::as_array)
+                .map_or(0, Vec::len);
+            if idx >= b_prefix_len
+                && !b.object.contains_key("items")
+                && let Some(uneval) = b.object.get("unevaluatedItems")
+                && uneval.is_object()
+            {
+                push_unique_scoped(
+                    &mut branch_out,
+                    uneval.clone(),
+                    format!("{}/unevaluatedItems", b.pointer),
+                    &b.resource_ptr,
+                    &b.refs,
+                );
+            }
             if let Some(contains) = b.object.get("contains")
                 && contains.is_object()
             {
@@ -3516,6 +3820,24 @@ impl Reader<'_> {
         }
         for b in branch_objs {
             project_elem(b, &mut branch_out);
+            let b_prefix_len = b
+                .object
+                .get("prefixItems")
+                .and_then(Json::as_array)
+                .map_or(0, Vec::len);
+            if idx >= b_prefix_len
+                && !b.object.contains_key("items")
+                && let Some(uneval) = b.object.get("unevaluatedItems")
+                && uneval.is_object()
+            {
+                push_unique_scoped(
+                    &mut branch_out,
+                    uneval.clone(),
+                    format!("{}/unevaluatedItems", b.pointer),
+                    &b.resource_ptr,
+                    &b.refs,
+                );
+            }
             if let Some(contains) = b.object.get("contains")
                 && contains.is_object()
             {
@@ -3585,6 +3907,17 @@ impl Reader<'_> {
                     &b.refs,
                 );
             }
+            if let Some(uneval) = b.object.get("unevaluatedItems")
+                && uneval.is_object()
+            {
+                push_unique_scoped(
+                    &mut branch_out,
+                    uneval.clone(),
+                    format!("{}/unevaluatedItems", b.pointer),
+                    &b.resource_ptr,
+                    &b.refs,
+                );
+            }
         }
         for b in branch_objs {
             if let Some(items) = b.object.get("items")
@@ -3622,6 +3955,17 @@ impl Reader<'_> {
                     &b.refs,
                 );
             }
+            if let Some(uneval) = b.object.get("unevaluatedItems")
+                && uneval.is_object()
+            {
+                push_unique_scoped(
+                    &mut branch_out,
+                    uneval.clone(),
+                    format!("{}/unevaluatedItems", b.pointer),
+                    &b.resource_ptr,
+                    &b.refs,
+                );
+            }
         }
         (uncond_out, branch_out)
     }
@@ -3640,6 +3984,7 @@ impl Reader<'_> {
         }
         let (uncond_objs, branch_objs) =
             self.collect_active_and_branch_objects(&merged.branches, place);
+        let presence_objs = self.collect_not_or_contains_objects(&uncond_objs, &branch_objs, place);
         let uncond_pools = Self::pools_from_objects(&uncond_objs);
         let mut branch_pools = Self::pools_from_objects(&branch_objs);
         for pool in uncond_pools {
@@ -3688,10 +4033,34 @@ impl Reader<'_> {
             for (name, prop_expr) in properties {
                 fixed_names.push(name.clone());
                 let optional = !merged.required.iter().any(|r| r == name);
-                let (child_uncond_subschemas, forbidden_by_uncond_prop) =
+                let (child_uncond_subschemas, uncond_uneval_subschemas, forbidden_by_uncond_prop) =
                     Self::project_property_subschemas(&uncond_objs, name, place);
-                let (child_branch_subschemas, _) =
+                let (mut child_branch_subschemas, branch_uneval_subschemas, _) =
                     Self::project_property_subschemas(&branch_objs, name, place);
+                let (child_presence_subschemas, presence_uneval_subschemas, _) =
+                    Self::project_property_subschemas(&presence_objs, name, place);
+                let mut child_presence_subschemas = child_presence_subschemas;
+                for s in presence_uneval_subschemas {
+                    push_unique_scoped(
+                        &mut child_presence_subschemas,
+                        s.schema,
+                        s.pointer,
+                        &s.resource_ptr,
+                        &s.refs,
+                    );
+                }
+                for s in uncond_uneval_subschemas
+                    .into_iter()
+                    .chain(branch_uneval_subschemas)
+                {
+                    push_unique_scoped(
+                        &mut child_branch_subschemas,
+                        s.schema,
+                        s.pointer,
+                        &s.resource_ptr,
+                        &s.refs,
+                    );
+                }
                 let forbidden_by_property_names = optional
                     && uncond_objs.iter().any(|b| {
                         self.object_branch_rejects_property_name(
@@ -3712,9 +4081,11 @@ impl Reader<'_> {
                         .iter()
                         .any(|objs| !objs.iter().any(|obj| obj.contains_key(name)));
                 // When one admissible container literal (root or conditional/branch) omits `name`
-                // and another sets `name: null` — or when a conditional/branch/`contains` literal
-                // explicitly checks for `name: null` while absence is otherwise unconstrained —
-                // filling missing `name` with `null` would erase the distinction on round trip.
+                // and another sets `name: null` — or when a conditional/branch/`contains`/`not`
+                // literal explicitly checks for `name: null` while absence is otherwise
+                // unconstrained, or a `uniqueItems` / `not` / `contains` constraint inspects the
+                // presence of a nullable property — filling missing `name` with `null` would erase
+                // the distinction on round trip.
                 let ambiguous_absent_vs_null = optional && {
                     let any_absent = allowed_literal_objs
                         .as_ref()
@@ -3730,7 +4101,14 @@ impl Reader<'_> {
                         objs.iter()
                             .any(|obj| obj.get(name).is_some_and(Json::is_null))
                     }) || branch_null;
-                    (any_absent && any_null) || (allowed_literal_objs.is_none() && branch_null)
+                    let presence_sensitive = (place.in_unique_array
+                        || presence_objs
+                            .iter()
+                            .any(|b| Self::object_inspects_property_presence(&b.object, name)))
+                        && self.expr_may_allow_null(prop_expr);
+                    (any_absent && any_null)
+                        || (allowed_literal_objs.is_none() && branch_null)
+                        || presence_sensitive
                 };
                 let filled = optional
                     && place.reached()
@@ -3760,7 +4138,8 @@ impl Reader<'_> {
                     .with_container_literals(projected_literals)
                     .with_branch_container_literals(projected_branch_literals)
                     .with_uncond_subschemas(child_uncond_subschemas)
-                    .with_branch_subschemas(child_branch_subschemas);
+                    .with_branch_subschemas(child_branch_subschemas)
+                    .with_presence_subschemas(child_presence_subschemas);
                 let fills_len = self.fills.len();
                 let convs_len = self.conversions.len();
                 if filled {
@@ -3837,8 +4216,41 @@ impl Reader<'_> {
                     exclude_patterns,
                     place,
                 );
+            let is_dynamic_key = |key: &str| {
+                !fixed_names.iter().any(|n| n == key)
+                    && !exclude_patterns
+                        .iter()
+                        .any(|pat| matches!(pattern_matches(pat, key, place), Ok(true)))
+            };
+            let map_lits = allowed_literal_objs.as_ref().and_then(|objs| {
+                let vals: Vec<Json> = objs
+                    .iter()
+                    .flat_map(|obj| {
+                        obj.iter()
+                            .filter(|(k, _)| is_dynamic_key(k))
+                            .map(|(_, v)| v.clone())
+                    })
+                    .collect();
+                (!vals.is_empty()).then_some(vals)
+            });
+            let map_branch_lits: Vec<Vec<Json>> = compatible_branch_pools
+                .iter()
+                .filter_map(|objs| {
+                    let vals: Vec<Json> = objs
+                        .iter()
+                        .flat_map(|obj| {
+                            obj.iter()
+                                .filter(|(k, _)| is_dynamic_key(k))
+                                .map(|(_, v)| v.clone())
+                        })
+                        .collect();
+                    (!vals.is_empty()).then_some(vals)
+                })
+                .collect();
             let map_place = place
                 .map_values(fixed_names, exclude_patterns.clone())
+                .with_container_literals(map_lits)
+                .with_branch_container_literals(map_branch_lits)
                 .with_uncond_subschemas(map_uncond_subschemas)
                 .with_branch_subschemas(map_branch_subschemas);
             match self.eval_expr(addl_expr, &map_place) {
@@ -3880,6 +4292,25 @@ impl Reader<'_> {
         }
         let (uncond_objs, branch_objs) =
             self.collect_active_and_branch_objects(&merged.branches, place);
+        let presence_objs = self.collect_not_or_contains_objects(&uncond_objs, &branch_objs, place);
+        let mut contains_subschemas: Vec<ScopedSchema> = Vec::new();
+        for b in uncond_objs.iter().chain(&branch_objs) {
+            if let Some(contains) = b.object.get("contains")
+                && contains.is_object()
+            {
+                push_unique_scoped(
+                    &mut contains_subschemas,
+                    contains.clone(),
+                    format!("{}/contains", b.pointer),
+                    &b.resource_ptr,
+                    &b.refs,
+                );
+            }
+        }
+        let has_unique_items = uncond_objs
+            .iter()
+            .chain(&branch_objs)
+            .any(|b| b.object.get("uniqueItems") == Some(&Json::Bool(true)));
         let uncond_pools = Self::pools_from_objects(&uncond_objs);
         let mut branch_pools = Self::pools_from_objects(&branch_objs);
         for pool in uncond_pools {
@@ -3917,12 +4348,25 @@ impl Reader<'_> {
                     .collect();
                 let (elem_uncond_subschemas, elem_branch_subschemas) =
                     Self::project_prefix_item_subschemas(&uncond_objs, &branch_objs, idx);
+                let (_, mut elem_presence_subschemas) =
+                    Self::project_prefix_item_subschemas(&[], &presence_objs, idx);
+                for s in &contains_subschemas {
+                    push_unique_scoped(
+                        &mut elem_presence_subschemas,
+                        s.schema.clone(),
+                        s.pointer.clone(),
+                        &s.resource_ptr,
+                        &s.refs,
+                    );
+                }
                 let elem_place = place
                     .tuple_item(idx)
+                    .with_unique_array(has_unique_items)
                     .with_container_literals(idx_lits)
                     .with_branch_container_literals(idx_branch_lits)
                     .with_uncond_subschemas(elem_uncond_subschemas)
-                    .with_branch_subschemas(elem_branch_subschemas);
+                    .with_branch_subschemas(elem_branch_subschemas)
+                    .with_presence_subschemas(elem_presence_subschemas);
                 let fills_len = self.fills.len();
                 let convs_len = self.conversions.len();
                 match self.eval_expr(item_expr, &elem_place) {
@@ -3978,12 +4422,25 @@ impl Reader<'_> {
                     .collect();
                 let (tail_uncond_subschemas, tail_branch_subschemas) =
                     Self::project_tail_item_subschemas(&uncond_objs, &branch_objs, prefix.len());
+                let (_, mut tail_presence_subschemas) =
+                    Self::project_tail_item_subschemas(&[], &presence_objs, prefix.len());
+                for s in &contains_subschemas {
+                    push_unique_scoped(
+                        &mut tail_presence_subschemas,
+                        s.schema.clone(),
+                        s.pointer.clone(),
+                        &s.resource_ptr,
+                        &s.refs,
+                    );
+                }
                 let tail_place = place
                     .list_item(prefix.len())
+                    .with_unique_array(has_unique_items)
                     .with_container_literals(tail_lits)
                     .with_branch_container_literals(tail_branch_lits)
                     .with_uncond_subschemas(tail_uncond_subschemas)
-                    .with_branch_subschemas(tail_branch_subschemas);
+                    .with_branch_subschemas(tail_branch_subschemas)
+                    .with_presence_subschemas(tail_presence_subschemas);
                 let fills_len = self.fills.len();
                 let convs_len = self.conversions.len();
                 match self.eval_expr(tail_expr, &tail_place) {
@@ -4045,6 +4502,17 @@ impl Reader<'_> {
                     .collect();
                 let (item_uncond_subschemas, item_branch_subschemas) =
                     Self::project_tail_item_subschemas(&uncond_objs, &branch_objs, 0);
+                let (_, mut item_presence_subschemas) =
+                    Self::project_tail_item_subschemas(&[], &presence_objs, 0);
+                for s in &contains_subschemas {
+                    push_unique_scoped(
+                        &mut item_presence_subschemas,
+                        s.schema.clone(),
+                        s.pointer.clone(),
+                        &s.resource_ptr,
+                        &s.refs,
+                    );
+                }
                 // A column of a table is a cell path, as a record's field is, where the table is
                 // reached; the items of any other list use explicit `Step::Each` navigation.
                 let rows = self.is_structured_object(items_expr);
@@ -4053,10 +4521,12 @@ impl Reader<'_> {
                 } else {
                     place.list_item(0)
                 }
+                .with_unique_array(has_unique_items)
                 .with_container_literals(item_lits)
                 .with_branch_container_literals(item_branch_lits)
                 .with_uncond_subschemas(item_uncond_subschemas)
-                .with_branch_subschemas(item_branch_subschemas);
+                .with_branch_subschemas(item_branch_subschemas)
+                .with_presence_subschemas(item_presence_subschemas);
                 let fills_len = self.fills.len();
                 let convs_len = self.conversions.len();
                 let ty = match self.eval_expr(items_expr, &item_place) {
@@ -4134,6 +4604,335 @@ impl Reader<'_> {
             },
         });
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum NativeStringKey {
+    Binary(Vec<u8>),
+    Duration(i64),
+    DateTime {
+        year: i32,
+        month: u8,
+        day: u8,
+        hour: u8,
+        minute: u8,
+        second: u8,
+        nanos: u32,
+        offset_secs: i32,
+    },
+}
+
+fn native_string_key(conv_ty: &str, s: &str) -> Option<NativeStringKey> {
+    match conv_ty {
+        "base64url" => parse_base64url_key(s).map(NativeStringKey::Binary),
+        "iso-duration" => parse_iso_duration_key(s).map(NativeStringKey::Duration),
+        "datetime" => parse_rfc3339_datetime_key(s),
+        _ => None,
+    }
+}
+
+fn parse_base64url_key(s: &str) -> Option<Vec<u8>> {
+    let core = if s.contains('=') {
+        if s.is_empty() || !s.len().is_multiple_of(4) {
+            return None;
+        }
+        let stripped = s.trim_end_matches('=');
+        let pad_len = s.len() - stripped.len();
+        if pad_len > 2 || stripped.contains('=') {
+            return None;
+        }
+        stripped
+    } else {
+        if s.len() % 4 == 1 {
+            return None;
+        }
+        s
+    };
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'-' => Some(62),
+            b'_' => Some(63),
+            _ => None,
+        }
+    };
+    let bytes = core.as_bytes();
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
+    let (chunks, remainder) = bytes.as_chunks::<4>();
+    for chunk in chunks {
+        let (v0, v1, v2, v3) = (
+            val(chunk[0])?,
+            val(chunk[1])?,
+            val(chunk[2])?,
+            val(chunk[3])?,
+        );
+        out.push((v0 << 2) | (v1 >> 4));
+        out.push((v1 << 4) | (v2 >> 2));
+        out.push((v2 << 6) | v3);
+    }
+    match remainder {
+        [] => {}
+        [b0, b1] => {
+            let (v0, v1) = (val(*b0)?, val(*b1)?);
+            if (v1 & 0x0F) != 0 {
+                return None;
+            }
+            out.push((v0 << 2) | (v1 >> 4));
+        }
+        [b0, b1, b2] => {
+            let (v0, v1, v2) = (val(*b0)?, val(*b1)?, val(*b2)?);
+            if (v2 & 0x03) != 0 {
+                return None;
+            }
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push((v1 << 4) | (v2 >> 2));
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+fn parse_iso_duration_key(input: &str) -> Option<i64> {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    let negative = match bytes.first() {
+        Some(b'-') => {
+            i += 1;
+            true
+        }
+        Some(b'+') => {
+            i += 1;
+            false
+        }
+        _ => false,
+    };
+    if bytes.get(i) != Some(&b'P') {
+        return None;
+    }
+    i += 1;
+    if i >= bytes.len() {
+        return None;
+    }
+    let mut in_time = false;
+    let mut saw_any = false;
+    let mut saw_time_component = false;
+    let mut total_ns: i128 = 0;
+    let mut seen_week = false;
+    let mut last_date_order = 0u8;
+    let mut last_time_order = 0u8;
+
+    while i < bytes.len() {
+        if bytes[i] == b'T' {
+            if in_time || seen_week {
+                return None;
+            }
+            in_time = true;
+            i += 1;
+            if i >= bytes.len() {
+                return None;
+            }
+            continue;
+        }
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == num_start || i >= bytes.len() {
+            return None;
+        }
+        let whole: i128 = input[num_start..i].parse().ok()?;
+        let mut frac_ns: i128 = 0;
+        let mut has_frac = false;
+        if bytes[i] == b'.' || bytes[i] == b',' {
+            has_frac = true;
+            i += 1;
+            let frac_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i == frac_start || i >= bytes.len() {
+                return None;
+            }
+            let frac_str = &input[frac_start..i];
+            let mut scale = 100_000_000_i128;
+            for (idx, ch) in frac_str.bytes().enumerate() {
+                if idx < 9 {
+                    frac_ns += ((ch - b'0') as i128) * scale;
+                    scale /= 10;
+                } else if ch != b'0' {
+                    return None;
+                }
+            }
+        }
+        let unit = bytes[i];
+        i += 1;
+        saw_any = true;
+        if !in_time {
+            if has_frac {
+                return None;
+            }
+            match unit {
+                b'W' => {
+                    if last_date_order > 0 || i != bytes.len() {
+                        return None;
+                    }
+                    seen_week = true;
+                    total_ns =
+                        total_ns.checked_add(whole.checked_mul(7 * 86_400 * 1_000_000_000)?)?;
+                }
+                b'Y' => {
+                    if last_date_order >= 1 || whole != 0 {
+                        return None;
+                    }
+                    last_date_order = 1;
+                }
+                b'M' => {
+                    if last_date_order >= 2 || whole != 0 {
+                        return None;
+                    }
+                    last_date_order = 2;
+                }
+                b'D' => {
+                    if last_date_order >= 3 {
+                        return None;
+                    }
+                    last_date_order = 3;
+                    total_ns = total_ns.checked_add(whole.checked_mul(86_400 * 1_000_000_000)?)?;
+                }
+                _ => return None,
+            }
+        } else {
+            saw_time_component = true;
+            match unit {
+                b'H' => {
+                    if has_frac || last_time_order >= 1 {
+                        return None;
+                    }
+                    last_time_order = 1;
+                    total_ns = total_ns.checked_add(whole.checked_mul(3_600 * 1_000_000_000)?)?;
+                }
+                b'M' => {
+                    if has_frac || last_time_order >= 2 {
+                        return None;
+                    }
+                    last_time_order = 2;
+                    total_ns = total_ns.checked_add(whole.checked_mul(60 * 1_000_000_000)?)?;
+                }
+                b'S' => {
+                    if last_time_order >= 3 {
+                        return None;
+                    }
+                    last_time_order = 3;
+                    let sec_ns = whole.checked_mul(1_000_000_000)?.checked_add(frac_ns)?;
+                    total_ns = total_ns.checked_add(sec_ns)?;
+                }
+                _ => return None,
+            }
+        }
+    }
+    if !saw_any || (in_time && !saw_time_component) {
+        return None;
+    }
+    let signed = if negative { -total_ns } else { total_ns };
+    i64::try_from(signed).ok()
+}
+
+fn parse_rfc3339_datetime_key(input: &str) -> Option<NativeStringKey> {
+    let bytes = input.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let parse_u = |range: std::ops::Range<usize>| -> Option<u32> {
+        let slice = input.get(range)?;
+        if !slice.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        slice.parse().ok()
+    };
+    let year = parse_u(0..4)? as i32;
+    let month = parse_u(5..7)? as u8;
+    let day = parse_u(8..10)? as u8;
+    let hour = parse_u(11..13)? as u8;
+    let minute = parse_u(14..16)? as u8;
+    let second = parse_u(17..19)? as u8;
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day < 1 || day > max_day {
+        return None;
+    }
+    let mut i = 19;
+    let mut nanos: u32 = 0;
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        let frac_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == frac_start {
+            return None;
+        }
+        let mut scale = 100_000_000_u32;
+        for (idx, ch) in input[frac_start..i].bytes().enumerate() {
+            if idx < 9 {
+                nanos += ((ch - b'0') as u32) * scale;
+                scale /= 10;
+            } else if ch != b'0' {
+                return None;
+            }
+        }
+    }
+    let offset_secs = match bytes.get(i) {
+        Some(b'Z' | b'z') => {
+            i += 1;
+            0
+        }
+        Some(sign @ (b'+' | b'-')) => {
+            if i + 6 != bytes.len() || bytes[i + 3] != b':' {
+                return None;
+            }
+            let oh = parse_u((i + 1)..(i + 3))? as i32;
+            let om = parse_u((i + 4)..(i + 6))? as i32;
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            i += 6;
+            let mag = oh * 3600 + om * 60;
+            if *sign == b'-' { -mag } else { mag }
+        }
+        _ => return None,
+    };
+    if i != bytes.len() {
+        return None;
+    }
+    Some(NativeStringKey::DateTime {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        nanos,
+        offset_secs,
+    })
 }
 
 fn is_null_merged(m: &MergedNode) -> bool {
@@ -6675,5 +7474,263 @@ mod tests {
             assert_eq!(s.conversions.len(), 1, "{non_uncond}: {:?}", s.conversions);
             assert_eq!(s.conversions[0].ty, "base64url");
         }
+    }
+
+    #[test]
+    fn not_branch_container_literals_and_presence_constraints_suppress_ambiguous_fills() {
+        // Re-review #10 blocker 1: `contains.not.enum` suppresses synthetic `null` fill for `x`
+        // so `[{"x": null}, {}]` and `[{}, {"x": null}]` remain distinct.
+        let contains_not_enum = r#"{
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"x": {"type": ["string", "null"]}}
+            },
+            "contains": {"not": {"enum": [{"x": null}]}},
+            "maxContains": 1
+        }"#;
+        let s = shape(contains_not_enum).unwrap();
+        assert_eq!(s.ty.0, "list<record>");
+        assert!(s.fills.is_empty(), "{:?}", s.fills);
+
+        // `not` at root, `allOf`, `oneOf`, `anyOf`, `if`/`then`/`else`, `dependentSchemas`,
+        // `properties`, `items`, `prefixItems`, and presence-sensitive `contains`/`uniqueItems`.
+        for schema_src in [
+            r#"{
+                "type": "object",
+                "properties": {"x": {"type": ["string", "null"]}},
+                "not": {"enum": [{"x": null}]}
+            }"#,
+            r#"{
+                "type": "object",
+                "properties": {"x": {"type": ["string", "null"]}},
+                "allOf": [{"not": {"const": {"x": null}}}]
+            }"#,
+            r#"{
+                "type": "object",
+                "properties": {"x": {"type": ["string", "null"]}},
+                "if": {"type": "object"},
+                "then": {"not": {"enum": [{"x": null}]}}
+            }"#,
+            r#"{
+                "type": "object",
+                "required": ["flag", "o"],
+                "properties": {
+                    "flag": {"type": "boolean"},
+                    "o": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}}
+                },
+                "dependentSchemas": {
+                    "flag": {"properties": {"o": {"not": {"const": {"x": null}}}}}
+                }
+            }"#,
+            r#"{
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "not": {"contains": {"const": {"x": null}}}
+            }"#,
+            r#"{
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "contains": {"required": ["x"]},
+                "maxContains": 1
+            }"#,
+            r#"{
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "contains": {"not": {"required": ["x"]}},
+                "maxContains": 1
+            }"#,
+            r#"{
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "uniqueItems": true
+            }"#,
+            r#"{
+                "type": "object",
+                "properties": {"x": {"type": ["string", "null"]}},
+                "not": {"required": ["x"]}
+            }"#,
+        ] {
+            let s = shape(schema_src).unwrap();
+            assert!(s.fills.is_empty(), "{schema_src}: {:?}", s.fills);
+        }
+
+        // `not` must remain strictly branch-scoped (never unconditional): `not: {"propertyNames": false}`
+        // and `not: {"properties": {"x": false}}` preserve `base64url` conversions on `x`.
+        for branch_only in [
+            r#"{
+                "type": "object",
+                "properties": {"x": {"type": "string", "contentEncoding": "base64url"}},
+                "not": {"propertyNames": false}
+            }"#,
+            r#"{
+                "type": "object",
+                "properties": {"x": {"type": "string", "contentEncoding": "base64url"}},
+                "not": {"properties": {"x": false}}
+            }"#,
+        ] {
+            let s = shape(branch_only).unwrap();
+            assert_eq!(s.conversions.len(), 1, "{branch_only}: {:?}", s.conversions);
+            assert_eq!(s.conversions[0].ty, "base64url");
+        }
+    }
+
+    #[test]
+    fn wire_spelling_sensitive_constraints_decline_lossy_string_conversions_only() {
+        // Re-review #10 blockers 2, 3, 4, 5: wire-spelling-sensitive constraints on many-to-one
+        // string conversions (`date-time`, `duration`, `base64url`) decline conversion to plain
+        // lossless `string`.
+        for (schema_src, expected_ty) in [
+            // Blocker 2a/5: `uniqueItems: true` + `contains: {"pattern": "Z$"}` on `date-time`.
+            (
+                r#"{"type":"array","items":{"type":"string","format":"date-time"},"uniqueItems":true,"contains":{"pattern":"Z$"}}"#,
+                "list<string>",
+            ),
+            // Blocker 2b: `uniqueItems: true` + `contains: {"pattern": "S$"}` on `duration`.
+            (
+                r#"{"type":"array","items":{"type":"string","format":"duration"},"uniqueItems":true,"contains":{"pattern":"S$"}}"#,
+                "list<string>",
+            ),
+            // Blocker 3a: `format: "date-time"` + `pattern: "\\.0Z$"`.
+            (
+                r#"{"type":"string","format":"date-time","pattern":"\\.0Z$"}"#,
+                "string",
+            ),
+            // Blocker 3b: `uniqueItems: true` on `duration`.
+            (
+                r#"{"type":"array","items":{"type":"string","format":"duration"},"uniqueItems":true}"#,
+                "list<string>",
+            ),
+            // Blocker 4: `base64url` + `contains: {"const": "AQ=="}` + `if.anyOf` + `then: false`.
+            (
+                r#"{"type":"array","items":{"type":"string","contentEncoding":"base64url"},"contains":{"const":"AQ=="},"minContains":6,"maxContains":6,"if":{"anyOf":[{"prefixItems":[{"const":"AQ=="}]},{"prefixItems":[true,{"const":"AQ=="}]}]},"then":false}"#,
+                "list<string>",
+            ),
+            // `minLength` / `maxLength` / `not` / colliding `enum` / nested `uniqueItems`.
+            (
+                r#"{"type":"string","contentEncoding":"base64url","minLength":4}"#,
+                "string",
+            ),
+            (
+                r#"{"type":"string","format":"date-time","maxLength":20}"#,
+                "string",
+            ),
+            (
+                r#"{"type":"string","contentEncoding":"base64url","not":{"const":"AQ"}}"#,
+                "string",
+            ),
+            (
+                r#"{"type":"string","contentEncoding":"base64url","enum":["AQ","AQ=="]}"#,
+                "string",
+            ),
+            (
+                r#"{"type":"string","format":"date-time","enum":["2024-01-01T00:00:00Z","2024-01-01T00:00:00+00:00"]}"#,
+                "string",
+            ),
+            (
+                r#"{"type":"string","format":"duration","enum":["PT60S","PT1M"]}"#,
+                "string",
+            ),
+            (
+                r#"{"type":"array","uniqueItems":true,"items":{"type":"object","required":["meta"],"properties":{"meta":{"type":"object","required":["at"],"properties":{"at":{"type":"string","format":"date-time"}}}}}}"#,
+                "table<meta: record<at: string>>",
+            ),
+            // Dynamic map (`additionalProperties`) with colliding container literal spellings.
+            (
+                r#"{"type":"object","additionalProperties":{"type":"string","contentEncoding":"base64url"},"enum":[{"k":"AQ"},{"k":"AQ=="}]}"#,
+                "record",
+            ),
+            // Nullable union carrying sibling `pattern` on `date-time`.
+            (
+                r#"{"oneOf":[{"type":"string","format":"date-time"},{"type":"null"}],"pattern":"Z$"}"#,
+                "oneof<string, nothing>",
+            ),
+        ] {
+            let s = shape(schema_src).unwrap();
+            assert_eq!(s.ty.0, expected_ty, "{schema_src}");
+            assert!(
+                s.conversions.is_empty(),
+                "expected no lossy conversion for {schema_src}, got {:?}",
+                s.conversions
+            );
+        }
+
+        // Precision checks: unconstrained many-to-one leaves, distinct-value `const`/`enum`,
+        // injective conversions under `uniqueItems: true`, and benign `if`/`contains` on OTHER
+        // fields MUST still convert!
+        let plain_dt = shape(r#"{"type":"string","format":"date-time"}"#).unwrap();
+        assert_eq!(plain_dt.ty.0, "datetime");
+        assert_eq!(plain_dt.conversions.len(), 1);
+
+        let plain_dur = shape(r#"{"type":"string","format":"duration"}"#).unwrap();
+        assert_eq!(plain_dur.ty.0, "duration");
+        assert_eq!(plain_dur.conversions.len(), 1);
+
+        let plain_b64url = shape(r#"{"type":"string","contentEncoding":"base64url"}"#).unwrap();
+        assert_eq!(plain_b64url.ty.0, "binary");
+        assert_eq!(plain_b64url.conversions.len(), 1);
+
+        let dt_const =
+            shape(r#"{"type":"string","format":"date-time","const":"2024-01-01T00:00:00Z"}"#)
+                .unwrap();
+        assert_eq!(dt_const.ty.0, "datetime");
+        assert_eq!(dt_const.conversions.len(), 1);
+
+        let dt_distinct_enum = shape(
+            r#"{"type":"string","format":"date-time","enum":["2024-01-01T00:00:00Z","2024-01-02T00:00:00Z"]}"#,
+        )
+        .unwrap();
+        assert_eq!(dt_distinct_enum.ty.0, "datetime");
+        assert_eq!(dt_distinct_enum.conversions.len(), 1);
+
+        // Injective integer `x-nu` and strict canonical `base64` still convert under `uniqueItems: true`.
+        let unique_xnu = shape(
+            r#"{"type":"array","uniqueItems":true,"items":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(unique_xnu.ty.0, "list<duration>");
+        assert_eq!(unique_xnu.conversions.len(), 1);
+
+        let unique_base64 = shape(
+            r#"{"type":"array","uniqueItems":true,"items":{"type":"string","contentEncoding":"base64"}}"#,
+        )
+        .unwrap();
+        assert_eq!(unique_base64.ty.0, "list<binary>");
+        assert_eq!(unique_base64.conversions.len(), 1);
+
+        // Benign `if`/`then` and `contains` constraining a different field (`kind`) still convert `at`.
+        let benign_if = shape(
+            r#"{
+                "type": "object",
+                "required": ["kind", "at"],
+                "properties": {
+                    "kind": {"type": "string"},
+                    "at": {"type": "string", "format": "date-time"}
+                },
+                "if": {"properties": {"kind": {"const": "a"}}},
+                "then": {"properties": {"at": {"type": "string", "format": "date-time"}}}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(benign_if.ty.0, "record<kind: string, at: datetime>");
+        assert_eq!(benign_if.conversions.len(), 1);
+
+        let benign_contains = shape(
+            r#"{
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["kind", "at"],
+                    "properties": {
+                        "kind": {"type": "string"},
+                        "at": {"type": "string", "format": "date-time"}
+                    }
+                },
+                "contains": {"properties": {"kind": {"const": "special"}}}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(benign_contains.ty.0, "table<kind: string, at: datetime>");
+        assert_eq!(benign_contains.conversions.len(), 1);
     }
 }

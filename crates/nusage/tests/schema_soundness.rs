@@ -841,6 +841,137 @@ cmd "root-contains-enum" {
 """#
     }
 }
+
+cmd "contains-not-enum" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "array",
+  "items": {
+    "type": "object",
+    "properties": {"x": {"type": ["string", "null"]}}
+  },
+  "contains": {"not": {"enum": [{"x": null}]}},
+  "maxContains": 1
+}
+"""#
+    }
+}
+
+cmd "dt-unique-contains-z" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "array",
+  "items": {"type": "string", "format": "date-time"},
+  "uniqueItems": true,
+  "contains": {"pattern": "Z$"}
+}
+"""#
+    }
+}
+
+cmd "dur-unique-contains-s" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "array",
+  "items": {"type": "string", "format": "duration"},
+  "uniqueItems": true,
+  "contains": {"pattern": "S$"}
+}
+"""#
+    }
+}
+
+cmd "dt-pattern-dot0z" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "string",
+  "format": "date-time",
+  "pattern": "\\.0Z$"
+}
+"""#
+    }
+}
+
+cmd "dur-unique-only" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "array",
+  "items": {"type": "string", "format": "duration"},
+  "uniqueItems": true
+}
+"""#
+    }
+}
+
+cmd "b64url-12-if-anyof" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "array",
+  "items": {"type": "string", "contentEncoding": "base64url"},
+  "contains": {"const": "AQ=="},
+  "minContains": 6,
+  "maxContains": 6,
+  "if": {
+    "anyOf": [
+      {"prefixItems": [{"const": "AQ=="}]},
+      {"prefixItems": [true, {"const": "AQ=="}]},
+      {"prefixItems": [true, true, {"const": "AQ=="}]},
+      {"prefixItems": [true, true, true, {"const": "AQ=="}]},
+      {"prefixItems": [true, true, true, true, {"const": "AQ=="}]},
+      {"prefixItems": [true, true, true, true, true, {"const": "AQ=="}]}
+    ]
+  },
+  "then": false
+}
+"""#
+    }
+}
+
+cmd "unique-injective" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "object",
+  "required": ["durs", "blobs"],
+  "properties": {
+    "durs": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+    },
+    "blobs": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"type": "string", "contentEncoding": "base64"}
+    }
+  }
+}
+"""#
+    }
+}
+
+cmd "benign-if-other-field" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "object",
+  "required": ["kind", "at"],
+  "properties": {
+    "kind": {"type": "string"},
+    "at": {"type": "string", "format": "date-time"}
+  },
+  "if": {"properties": {"kind": {"const": "a"}}},
+  "then": {"properties": {"at": {"type": "string", "format": "date-time"}}}
+}
+"""#
+    }
+}
 "#####;
 
     let spec_path = dir.path().join("demo.usage.kdl");
@@ -1432,6 +1563,130 @@ cmd "root-contains-enum" {
         assert_eq!(row1.len(), 1, "{cmd_name}: {row1:?}");
         assert!(row1["x"].is_nothing(), "{cmd_name}: {row1:?}");
     }
+
+    // Re-review #10 blocker 1: `contains.not.enum` preserves absent vs explicit `null` in BOTH
+    // element orders (`[{"x":null},{}]` and `[{},{"x":null}]`) in generated Nu 0.117.
+    let v_first = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo contains-not-enum",
+        r#"[{"x": null}, {}]"#,
+    );
+    let first_items = v_first.as_list().unwrap();
+    assert_eq!(first_items.len(), 2);
+    assert!(first_items[0].as_record().unwrap()["x"].is_nothing());
+    assert!(first_items[1].as_record().unwrap().is_empty());
+
+    let v_second = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo contains-not-enum",
+        r#"[{}, {"x": null}]"#,
+    );
+    let second_items = v_second.as_list().unwrap();
+    assert_eq!(second_items.len(), 2);
+    assert!(second_items[0].as_record().unwrap().is_empty());
+    assert!(second_items[1].as_record().unwrap()["x"].is_nothing());
+
+    // Re-review #10 blockers 2, 3, 4, 5: wire-spelling-sensitive many-to-one string schemas
+    // decode as exact lossless `string` / `list<string>` in generated Nu 0.117.
+    let v_dt_uc = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo dt-unique-contains-z",
+        r#"["2024-01-01T00:00:00Z","2024-01-01T00:00:00.000Z"]"#,
+    );
+    let dt_uc_strs: Vec<&str> = v_dt_uc
+        .as_list()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        dt_uc_strs,
+        vec!["2024-01-01T00:00:00Z", "2024-01-01T00:00:00.000Z"]
+    );
+
+    let v_dur_uc = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo dur-unique-contains-s",
+        r#"["PT60S","PT1M0S"]"#,
+    );
+    let dur_uc_strs: Vec<&str> = v_dur_uc
+        .as_list()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(dur_uc_strs, vec!["PT60S", "PT1M0S"]);
+
+    let v_dot0z = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo dt-pattern-dot0z",
+        r#""2024-01-01T00:00:00.0Z""#,
+    );
+    assert_eq!(v_dot0z.as_str().unwrap(), "2024-01-01T00:00:00.0Z");
+
+    let v_dur4 = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo dur-unique-only",
+        r#"["PT1S","PT0M1S","P0DT1S","PT0H0M1S"]"#,
+    );
+    let dur4_strs: Vec<&str> = v_dur4
+        .as_list()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(dur4_strs, vec!["PT1S", "PT0M1S", "P0DT1S", "PT0H0M1S"]);
+
+    let v_b64_12 = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo b64url-12-if-anyof",
+        r#"["AQ","AQ","AQ","AQ","AQ","AQ","AQ==","AQ==","AQ==","AQ==","AQ==","AQ=="]"#,
+    );
+    let b64_12_strs: Vec<&str> = v_b64_12
+        .as_list()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        b64_12_strs,
+        vec![
+            "AQ", "AQ", "AQ", "AQ", "AQ", "AQ", "AQ==", "AQ==", "AQ==", "AQ==", "AQ==", "AQ=="
+        ]
+    );
+
+    // Precision checks in generated Nu 0.117: injective `x-nu` integer and strict `base64` still
+    // convert under `uniqueItems: true`, and benign `if`/`then` on `kind` still converts `at`.
+    let v_inj = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo unique-injective",
+        r#"{"durs":[1,2],"blobs":["AQ==","Ag=="]}"#,
+    );
+    let inj_rec = v_inj.as_record().unwrap();
+    assert_eq!(
+        inj_rec["durs"].as_list().unwrap()[0].as_duration().unwrap(),
+        1_000_000
+    );
+    assert_eq!(
+        inj_rec["blobs"].as_list().unwrap()[1].as_binary().unwrap(),
+        &[2u8]
+    );
+
+    let v_benign = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo benign-if-other-field",
+        r#"{"kind":"a","at":"2024-01-01T00:00:00Z"}"#,
+    );
+    assert!(v_benign.as_record().unwrap()["at"].as_date().is_ok());
 }
 
 fn run_schema_value(schema: &str, nuon_input: &str) -> std::process::Output {
@@ -1679,19 +1934,24 @@ fn schema_value_cli_enforces_all_soundness_boundaries() {
         String::from_utf8_lossy(&bad_sv.stderr)
     );
 
-    // Blocker 6: literal restoration validates sibling constraints (`minLength` and `pattern`).
+    // Blocker 6: wire-spelling-constrained many-to-one string schemas (`minLength`, `pattern`,
+    // colliding `enum`) stay plain lossless `string` and reject native Nu leaves.
     let b64_minlen =
         r#"{"type":"string","contentEncoding":"base64url","enum":["AQ","AQ=="],"minLength":4}"#;
-    let out = run_schema_value(b64_minlen, "0x[01]");
+    let out = run_schema_value(b64_minlen, r#""AQ==""#);
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), r#""AQ==""#);
+    assert_eq!(
+        run_schema_value(b64_minlen, "0x[01]").status.code(),
+        Some(1)
+    );
 
     let dt_pattern = r#"{"type":"string","format":"date-time","enum":["2026-01-01T00:00:00+00:00","2026-01-01T00:00:00Z"],"pattern":"Z$"}"#;
-    let out = run_schema_value(dt_pattern, "2026-01-01T00:00:00Z");
+    let out = run_schema_value(dt_pattern, r#""2026-01-01T00:00:00Z""#);
     assert!(
         out.status.success(),
         "{}",
@@ -1700,6 +1960,12 @@ fn schema_value_cli_enforces_all_soundness_boundaries() {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
         r#""2026-01-01T00:00:00Z""#
+    );
+    assert_eq!(
+        run_schema_value(dt_pattern, "2026-01-01T00:00:00Z")
+            .status
+            .code(),
+        Some(1)
     );
 
     // Blocker 7: ISO duration encoding emits RFC 3339-valid `PT1H0M1S` for `3601sec`.
@@ -1927,9 +2193,10 @@ fn schema_value_cli_enforces_all_soundness_boundaries() {
         assert_eq!(run_schema_value(s, "1").status.code(), Some(1));
     }
 
-    // Re-review #3 blocker 2: conditional literal restoration against provisional wire JSON.
+    // Re-review #3 blocker 2: conditional `base64url` leaves stay lossless `string` while
+    // injective sibling `x-nu` duration leaves still convert.
     let b64_if = r#"{"type":"string","contentEncoding":"base64url","if":{"type":"string"},"then":{"const":"AQ=="}}"#;
-    let ok_b64_if = run_schema_value(b64_if, "0x[01]");
+    let ok_b64_if = run_schema_value(b64_if, r#""AQ==""#);
     assert!(
         ok_b64_if.status.success(),
         "{}",
@@ -1941,7 +2208,7 @@ fn schema_value_cli_enforces_all_soundness_boundaries() {
     );
 
     let sibling_dur_if = r#"{"type":"object","required":["ms","tok"],"properties":{"ms":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}},"tok":{"type":"string","contentEncoding":"base64url"}},"if":{"properties":{"ms":{"const":5}}},"then":{"properties":{"tok":{"const":"AQ=="}}}}"#;
-    let ok_sib_if = run_schema_value(sibling_dur_if, "{ms: 5ms, tok: 0x[01]}");
+    let ok_sib_if = run_schema_value(sibling_dur_if, r#"{ms: 5ms, tok: "AQ=="}"#);
     assert!(
         ok_sib_if.status.success(),
         "{}",
@@ -2071,9 +2338,9 @@ fn schema_value_cli_enforces_all_soundness_boundaries() {
         );
     }
 
-    // Re-review #4 blocker 3: 3-field conditional literal chain round-trips in both property orders.
+    // Re-review #4 blocker 3: 3-field conditional literal chain stays lossless `string`.
     let chain3 = r#"{"type":"object","required":["a","b","c"],"properties":{"a":{"type":"string","contentEncoding":"base64url"},"b":{"type":"string","contentEncoding":"base64url"},"c":{"type":"string","contentEncoding":"base64url","const":"AQ=="}},"allOf":[{"if":{"properties":{"c":{"const":"AQ=="}}},"then":{"properties":{"b":{"const":"AQ=="}}}},{"if":{"properties":{"b":{"const":"AQ=="}}},"then":{"properties":{"a":{"const":"AQ=="}}}}]}"#;
-    let ok_chain = run_schema_value(chain3, "{a: 0x[01], b: 0x[01], c: 0x[01]}");
+    let ok_chain = run_schema_value(chain3, r#"{a: "AQ==", b: "AQ==", c: "AQ=="}"#);
     assert!(
         ok_chain.status.success(),
         "{}",
@@ -2191,9 +2458,9 @@ fn schema_value_cli_enforces_all_soundness_boundaries() {
         serde_json::json!({"x": null})
     );
 
-    // Re-review #5 blocker 2: atomic container enum restores sibling `base64url` fields together.
+    // Re-review #5 blocker 2: colliding container enum on `base64url` stays lossless `string`.
     let atomic_enum = r#"{"type":"object","required":["id","a","b"],"properties":{"id":{"type":"integer"},"a":{"type":"string","contentEncoding":"base64url"},"b":{"type":"string","contentEncoding":"base64url"}},"enum":[{"id":2,"a":"AQ","b":"AQ"},{"id":1,"a":"AQ==","b":"AQ=="}]}"#;
-    let ok_atomic = run_schema_value(atomic_enum, "{id: 1, a: 0x[01], b: 0x[01]}");
+    let ok_atomic = run_schema_value(atomic_enum, r#"{id: 1, a: "AQ==", b: "AQ=="}"#);
     assert!(
         ok_atomic.status.success(),
         "{}",
@@ -2204,10 +2471,9 @@ fn schema_value_cli_enforces_all_soundness_boundaries() {
         serde_json::json!({"id": 1, "a": "AQ==", "b": "AQ=="})
     );
 
-    // Re-review #5 blocker 3: synthetic optional null stripping and conditional literal restoration
-    // run jointly so `{a: 0x[01], x: null}` encodes cleanly to `{"a": "AQ=="}`.
+    // Re-review #5 blocker 3: synthetic optional null stripping runs cleanly with lossless `string`.
     let joint_cond = r#"{"type":"object","required":["a"],"properties":{"a":{"type":"string","contentEncoding":"base64url"},"x":{"type":["string","null"]}},"maxProperties":1,"if":{"required":["x"]},"else":{"properties":{"a":{"const":"AQ=="}}}}"#;
-    let ok_joint = run_schema_value(joint_cond, "{a: 0x[01], x: null}");
+    let ok_joint = run_schema_value(joint_cond, r#"{a: "AQ==", x: null}"#);
     assert!(
         ok_joint.status.success(),
         "{}",
@@ -2223,7 +2489,7 @@ fn schema_value_cli_enforces_all_soundness_boundaries() {
     let seven_opt = r#"{"type":"object","required":["a"],"properties":{"a":{"type":"string","contentEncoding":"base64url"},"b":{"type":["string","null"]},"c":{"type":["string","null"]},"d":{"type":["string","null"]},"e":{"type":["string","null"]},"f":{"type":["string","null"]},"g":{"type":["string","null"]},"h":{"type":["string","null"]}},"maxProperties":5,"if":{"required":["a"]},"then":{"required":["b","d","f","h"],"properties":{"a":{"const":"AQ=="}}}}"#;
     let ok_seven = run_schema_value(
         seven_opt,
-        "{a: 0x[01], b: null, c: null, d: null, e: null, f: null, g: null, h: null}",
+        r#"{a: "AQ==", b: null, c: null, d: null, e: null, f: null, g: null, h: null}"#,
     );
     assert!(
         ok_seven.status.success(),
@@ -2273,9 +2539,9 @@ fn schema_value_cli_enforces_all_soundness_boundaries() {
         serde_json::json!({"id": 1, "a": "AQ==", "b": "AQ=="})
     );
 
-    // Re-review #9 blocker 1: inactive `if` literal does not override valid `else` assignment.
+    // Re-review #9 blocker 1: conditional `if`/`else` on `base64url` stays lossless `list<string>`.
     let if_else_arr = r#"{"type":"array","items":{"type":"string","contentEncoding":"base64url"},"if":{"prefixItems":[{"const":"AQ=="}]},"then":{"maxItems":1},"else":{"prefixItems":[true,{"const":"AQ=="}]}}"#;
-    let ok_ie = run_schema_value(if_else_arr, "[0x[01], 0x[01]]");
+    let ok_ie = run_schema_value(if_else_arr, r#"["AQ", "AQ=="]"#);
     assert!(
         ok_ie.status.success(),
         "{}",
@@ -2304,46 +2570,150 @@ fn schema_value_cli_enforces_all_soundness_boundaries() {
         );
     }
 
-    // Re-review #9 blocker 3: `contains: {"const": "AQ"}, maxContains: 1` restores padded `"AQ=="`.
+    // Re-review #9 blocker 3: `contains: {"const": "AQ"}, maxContains: 1` stays lossless `list<string>`.
     let max_contains_unpadded = r#"{"type":"array","items":{"type":"string","contentEncoding":"base64url"},"contains":{"const":"AQ"},"maxContains":1}"#;
-    let ok_mc = run_schema_value(max_contains_unpadded, "[0x[01], 0x[01]]");
-    assert!(
-        ok_mc.status.success(),
-        "{}",
-        String::from_utf8_lossy(&ok_mc.stderr)
-    );
-    let mc_out: serde_json::Value = serde_json::from_slice(&ok_mc.stdout).unwrap();
-    let mc_arr = mc_out.as_array().unwrap();
-    assert_eq!(mc_arr.len(), 2);
-    assert_eq!(
-        mc_arr
-            .iter()
-            .filter(|v| *v == &serde_json::json!("AQ"))
-            .count(),
-        1,
-        "mc_out={mc_out}"
-    );
-    assert_eq!(
-        mc_arr
-            .iter()
-            .filter(|v| *v == &serde_json::json!("AQ=="))
-            .count(),
-        1,
-        "mc_out={mc_out}"
-    );
+    for nuon_arr in [r#"["AQ", "AQ=="]"#, r#"["AQ==", "AQ"]"#] {
+        let ok_mc = run_schema_value(max_contains_unpadded, nuon_arr);
+        assert!(
+            ok_mc.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ok_mc.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&ok_mc.stdout).unwrap(),
+            serde_json::from_str::<serde_json::Value>(nuon_arr).unwrap()
+        );
+    }
 
-    // Re-review #9 blocker 4: `uniqueItems: true` + `contains: {"enum": ["AQ==", "Ag=="]}` +
-    // `minContains: 2, maxContains: 2` selects noncontiguous distinct elements.
+    // Re-review #9 blocker 4: `uniqueItems: true` + `contains: {"enum": ["AQ==", "Ag=="]}` stays
+    // lossless `list<string>` preserving exact element order and spelling.
     let unique_contains = r#"{"type":"array","items":{"type":"string","contentEncoding":"base64url"},"uniqueItems":true,"contains":{"enum":["AQ==","Ag=="]},"minContains":2,"maxContains":2}"#;
-    let ok_uc = run_schema_value(unique_contains, "[0x[01], 0x[01], 0x[02], 0x[02]]");
+    let ok_uc = run_schema_value(unique_contains, r#"["AQ==", "AQ", "Ag==", "Ag"]"#);
     assert!(
         ok_uc.status.success(),
         "{}",
         String::from_utf8_lossy(&ok_uc.stderr)
     );
-    let uc_out: serde_json::Value = serde_json::from_slice(&ok_uc.stdout).unwrap();
-    let uc_validator =
-        nushell_schema::validate::Schema::new(&serde_json::from_str(unique_contains).unwrap())
-            .unwrap();
-    assert!(uc_validator.is_valid(&uc_out), "uc_out={uc_out}");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_uc.stdout).unwrap(),
+        serde_json::json!(["AQ==", "AQ", "Ag==", "Ag"])
+    );
+
+    // Re-review #10 blocker 1: `contains.not.enum` preserves BOTH `[{"x": null}, {}]` and
+    // `[{}, {"x": null}]` through `nus schema-value`.
+    let contains_not_enum = r#"{"type":"array","items":{"type":"object","properties":{"x":{"type":["string","null"]}}},"contains":{"not":{"enum":[{"x":null}]}},"maxContains":1}"#;
+    for (nuon, expected) in [
+        ("[{x: null}, {}]", serde_json::json!([{"x": null}, {}])),
+        ("[{}, {x: null}]", serde_json::json!([{}, {"x": null}])),
+    ] {
+        let ok = run_schema_value(contains_not_enum, nuon);
+        assert!(
+            ok.status.success(),
+            "{nuon}: {}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&ok.stdout).unwrap(),
+            expected
+        );
+    }
+
+    // Re-review #10 blocker 2: `uniqueItems` + `contains.pattern` on `date-time` and `duration`.
+    let dt_unique_z = r#"{"type":"array","items":{"type":"string","format":"date-time"},"uniqueItems":true,"contains":{"pattern":"Z$"}}"#;
+    let ok_dt_z = run_schema_value(
+        dt_unique_z,
+        r#"["2024-01-01T00:00:00Z", "2024-01-01T00:00:00.000Z"]"#,
+    );
+    assert!(
+        ok_dt_z.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_dt_z.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_dt_z.stdout).unwrap(),
+        serde_json::json!(["2024-01-01T00:00:00Z", "2024-01-01T00:00:00.000Z"])
+    );
+
+    let dur_unique_s = r#"{"type":"array","items":{"type":"string","format":"duration"},"uniqueItems":true,"contains":{"pattern":"S$"}}"#;
+    let ok_dur_s = run_schema_value(dur_unique_s, r#"["PT60S", "PT1M0S"]"#);
+    assert!(
+        ok_dur_s.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_dur_s.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_dur_s.stdout).unwrap(),
+        serde_json::json!(["PT60S", "PT1M0S"])
+    );
+
+    // Re-review #10 blocker 3: `pattern: "\\.0Z$"` on `date-time` and 4-spelling `uniqueItems` duration.
+    let dt_dot0z = r#"{"type":"string","format":"date-time","pattern":"\\.0Z$"}"#;
+    let ok_dot0z = run_schema_value(dt_dot0z, r#""2024-01-01T00:00:00.0Z""#);
+    assert!(
+        ok_dot0z.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_dot0z.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ok_dot0z.stdout).trim(),
+        r#""2024-01-01T00:00:00.0Z""#
+    );
+
+    let dur_unique =
+        r#"{"type":"array","items":{"type":"string","format":"duration"},"uniqueItems":true}"#;
+    let ok_dur4 = run_schema_value(dur_unique, r#"["PT1S", "PT0M1S", "P0DT1S", "PT0H0M1S"]"#);
+    assert!(
+        ok_dur4.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_dur4.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_dur4.stdout).unwrap(),
+        serde_json::json!(["PT1S", "PT0M1S", "P0DT1S", "PT0H0M1S"])
+    );
+
+    // Re-review #10 blocker 4: 12-element `base64url` + `contains` + `if.anyOf` + `then: false`.
+    let b64_12 = r#"{"type":"array","items":{"type":"string","contentEncoding":"base64url"},"contains":{"const":"AQ=="},"minContains":6,"maxContains":6,"if":{"anyOf":[{"prefixItems":[{"const":"AQ=="}]},{"prefixItems":[true,{"const":"AQ=="}]},{"prefixItems":[true,true,{"const":"AQ=="}]},{"prefixItems":[true,true,true,{"const":"AQ=="}]},{"prefixItems":[true,true,true,true,{"const":"AQ=="}]},{"prefixItems":[true,true,true,true,true,{"const":"AQ=="}]}]},"then":false}"#;
+    let b64_12_input =
+        r#"["AQ","AQ","AQ","AQ","AQ","AQ","AQ==","AQ==","AQ==","AQ==","AQ==","AQ=="]"#;
+    let ok_b64_12 = run_schema_value(b64_12, b64_12_input);
+    assert!(
+        ok_b64_12.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_b64_12.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_b64_12.stdout).unwrap(),
+        serde_json::from_str::<serde_json::Value>(b64_12_input).unwrap()
+    );
+
+    // Re-review #10 blocker 5: 36-element `uniqueItems: true` + `contains: {"pattern": "Z$"}` on
+    // `date-time` completes fast without timeout and preserves every element byte-for-byte.
+    let elems36: Vec<String> = (0..36)
+        .map(|i| {
+            let sec = i / 2;
+            if i % 2 == 0 {
+                format!(r#""2024-01-01T00:00:{sec:02}Z""#)
+            } else {
+                format!(r#""2024-01-01T00:00:{sec:02}.000Z""#)
+            }
+        })
+        .collect();
+    let arr36_str = format!("[{}]", elems36.join(", "));
+    let start = std::time::Instant::now();
+    let ok_36 = run_schema_value(dt_unique_z, &arr36_str);
+    let elapsed = start.elapsed();
+    assert!(
+        ok_36.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_36.stderr)
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "36-element schema-value CLI took {elapsed:?}"
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_36.stdout).unwrap(),
+        serde_json::from_str::<serde_json::Value>(&arr36_str).unwrap()
+    );
 }

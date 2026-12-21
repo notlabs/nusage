@@ -3330,14 +3330,146 @@ fn find_element_assignment_for_contains<'a>(
 }
 
 const MAX_CONTAINS_PLANS: usize = 128;
+const MAX_CONTAINS_VISITED_STATES: usize = 4096;
 
 struct EligibleContainsElem {
+    triggers_forbid: bool,
     guard_constrained: bool,
     exact: bool,
     array_idx: usize,
     old_key: String,
     new_key: String,
     assign: PlainLeafAssignment,
+}
+
+/// Collect JSON pointers to subschemas (`if` with `then: false`, or `not`) that forbid `cur_path` when they evaluate to `true`.
+fn collect_forbid_guard_pointers<'a>(
+    root: &'a serde_json::Value,
+    node: &SchemaNode<'a>,
+    target_path: &[ConcreteSegment],
+    depth: usize,
+    cond_guards: &[JointCondGuard],
+    visited: &mut HashSet<(usize, String)>,
+    out: &mut Vec<String>,
+) {
+    let Some(obj) = node.value.as_object() else {
+        return;
+    };
+    if !visited.insert((depth, node.pointer.clone())) {
+        return;
+    }
+    let active_res = if embedded_resource_id(obj).is_some() {
+        node.pointer.as_str()
+    } else {
+        node.resource_ptr.as_str()
+    };
+    if let Some(reference) = obj.get("$ref").and_then(|v| v.as_str())
+        && let Some(raw_frag) = reference.strip_prefix('#')
+    {
+        let local_pointer = decode_uri_fragment(raw_frag);
+        if let Some(target) = resolve_local_ref(root, active_res, &local_pointer) {
+            collect_forbid_guard_pointers(
+                root,
+                &target,
+                target_path,
+                depth,
+                cond_guards,
+                visited,
+                out,
+            );
+        }
+    }
+    if let Some(branches) = obj.get("allOf").and_then(|v| v.as_array()) {
+        for (i, b) in branches.iter().enumerate() {
+            let child = SchemaNode::child(b, format!("{}/allOf/{i}", node.pointer), active_res);
+            collect_forbid_guard_pointers(
+                root,
+                &child,
+                target_path,
+                depth,
+                cond_guards,
+                visited,
+                out,
+            );
+        }
+    }
+    if depth == target_path.len() {
+        if obj.contains_key("if") && obj.get("then") == Some(&serde_json::Value::Bool(false)) {
+            push_unique_pointer(out, format!("{}/if", node.pointer));
+        }
+        if obj.contains_key("not") {
+            push_unique_pointer(out, format!("{}/not", node.pointer));
+        }
+        for g in cond_guards {
+            if g.path == target_path && !g.expected {
+                push_unique_pointer(out, g.pointer.clone());
+            }
+        }
+        return;
+    }
+    if let Some(seg) = target_path.get(depth) {
+        let eff = EffectiveObj {
+            map: obj,
+            pointer: node.pointer.clone(),
+            resource_ptr: active_res.to_string(),
+        };
+        let child_nodes = match seg {
+            ConcreteSegment::Field(k) => collect_property_nodes(&[eff], k).unwrap_or_default(),
+            ConcreteSegment::Index(i) => collect_item_nodes(&[eff], *i),
+        };
+        for child in child_nodes {
+            collect_forbid_guard_pointers(
+                root,
+                &child,
+                target_path,
+                depth + 1,
+                cond_guards,
+                visited,
+                out,
+            );
+        }
+    }
+}
+
+/// Whether applying `assign` alone to `root_doc` makes any forbid guard pointer evaluate to `true` at `cur_path`.
+fn assignment_triggers_forbid(
+    root_doc: &mut serde_json::Value,
+    cur_path: &[ConcreteSegment],
+    assign: &PlainLeafAssignment,
+    forbid_ptrs: &[String],
+    validator: &mut nushell_schema::validate::SubschemaValidator,
+) -> Result<bool, String> {
+    if forbid_ptrs.is_empty() {
+        return Ok(false);
+    }
+    let mut saved: Vec<(Vec<ConcreteSegment>, serde_json::Value)> =
+        Vec::with_capacity(assign.len());
+    for (path, lit) in assign {
+        if let Some(slot) = doc_at_path_mut(root_doc, path) {
+            let old = std::mem::replace(slot, lit.clone());
+            saved.push((path.clone(), old));
+        }
+    }
+    let triggered = (|| -> Result<bool, String> {
+        let Some(cur_doc) = doc_at_path(root_doc, cur_path) else {
+            return Ok(false);
+        };
+        for ptr in forbid_ptrs {
+            if validator
+                .is_valid(ptr, cur_doc)
+                .map_err(|e| format!("failed to validate forbid guard `{ptr}`: {e}"))?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })();
+    for (path, old) in saved.into_iter().rev() {
+        if let Some(slot) = doc_at_path_mut(root_doc, &path) {
+            *slot = old;
+        }
+    }
+    triggered
 }
 
 /// Check whether `uniqueItems: true` applies unconditionally to the array at `target_path` from `node` (following `$ref`, `allOf`, boolean `if`, active `dependentSchemas`, and `properties`/`items`).
@@ -3537,7 +3669,7 @@ fn select_distinct_class_plan(
     plan
 }
 
-/// Enumerate bounded noncontiguous `k`-subsets of `eligible`, pruning subsets that introduce duplicate wire values when `unique_items` is active.
+/// Enumerate bounded noncontiguous `k`-subsets of `eligible`, pruning dead-end states when remaining distinct value classes cannot satisfy `unique_items` and capping total visited states.
 #[allow(clippy::too_many_arguments)]
 fn enumerate_contains_k_subsets(
     eligible: &[EligibleContainsElem],
@@ -3548,11 +3680,13 @@ fn enumerate_contains_k_subsets(
     counts: &mut HashMap<String, usize>,
     chosen_new_keys: &mut HashSet<String>,
     current: &mut Vec<usize>,
+    visited_states: &mut usize,
     plans: &mut Vec<Vec<usize>>,
 ) {
-    if plans.len() >= MAX_CONTAINS_PLANS {
+    if plans.len() >= MAX_CONTAINS_PLANS || *visited_states >= MAX_CONTAINS_VISITED_STATES {
         return;
     }
+    *visited_states += 1;
     if current.len() == k {
         if !plans.contains(current) {
             plans.push(current.clone());
@@ -3563,7 +3697,30 @@ fn enumerate_contains_k_subsets(
     if eligible.len().saturating_sub(start) < remaining_needed {
         return;
     }
+    if unique_items {
+        // Prune immediately when fewer than `remaining_needed` distinct usable `new_key` classes
+        // remain in `eligible[start..]`.
+        let mut avail_classes: HashSet<&str> = HashSet::with_capacity(remaining_needed);
+        for e in &eligible[start..] {
+            if chosen_new_keys.contains(&e.new_key) {
+                continue;
+            }
+            if require_globally_unused_new && counts.get(&e.new_key).copied().unwrap_or(0) > 0 {
+                continue;
+            }
+            avail_classes.insert(e.new_key.as_str());
+            if avail_classes.len() >= remaining_needed {
+                break;
+            }
+        }
+        if avail_classes.len() < remaining_needed {
+            return;
+        }
+    }
     for j in start..=(eligible.len() - remaining_needed) {
+        if plans.len() >= MAX_CONTAINS_PLANS || *visited_states >= MAX_CONTAINS_VISITED_STATES {
+            return;
+        }
         let e = &eligible[j];
         if unique_items {
             if chosen_new_keys.contains(&e.new_key) {
@@ -3588,6 +3745,7 @@ fn enumerate_contains_k_subsets(
             counts,
             chosen_new_keys,
             current,
+            visited_states,
             plans,
         );
         current.pop();
@@ -3598,9 +3756,6 @@ fn enumerate_contains_k_subsets(
             *c = c.saturating_sub(1);
         }
         *counts.entry(e.old_key.clone()).or_insert(0) += 1;
-        if plans.len() >= MAX_CONTAINS_PLANS {
-            return;
-        }
     }
 }
 
@@ -3915,6 +4070,16 @@ fn try_restore_contains_for_node<'a>(
         }
     }
 
+    let mut forbid_ptrs: Vec<String> = Vec::new();
+    collect_forbid_guard_pointers(
+        root,
+        &SchemaNode::root(root),
+        cur_path,
+        0,
+        cond_guards,
+        &mut HashSet::new(),
+        &mut forbid_ptrs,
+    );
     let mut eligible: Vec<EligibleContainsElem> = Vec::new();
     let compute_new_elem_key = |doc: &mut serde_json::Value,
                                 elem_path: &[ConcreteSegment],
@@ -3965,7 +4130,15 @@ fn try_restore_contains_for_node<'a>(
                     )?
             {
                 let new_key = compute_new_elem_key(root_doc, &elem_path, &assign);
+                let triggers_forbid = assignment_triggers_forbid(
+                    root_doc,
+                    cur_path,
+                    &assign,
+                    &forbid_ptrs,
+                    validator,
+                )?;
                 eligible.push(EligibleContainsElem {
+                    triggers_forbid,
                     guard_constrained,
                     exact,
                     array_idx: i,
@@ -3979,7 +4152,8 @@ fn try_restore_contains_for_node<'a>(
         if eligible.len() < needed {
             return Ok(None);
         }
-        eligible.sort_by_key(|e| std::cmp::Reverse((e.guard_constrained, e.exact)));
+        eligible
+            .sort_by_key(|e| std::cmp::Reverse((!e.triggers_forbid, e.guard_constrained, e.exact)));
         let max_extra = max_contains
             .map_or(eligible.len(), |m| m.saturating_sub(matching_indices.len()))
             .min(eligible.len());
@@ -4009,7 +4183,15 @@ fn try_restore_contains_for_node<'a>(
                     )?
             {
                 let new_key = compute_new_elem_key(root_doc, &elem_path, &assign);
+                let triggers_forbid = assignment_triggers_forbid(
+                    root_doc,
+                    cur_path,
+                    &assign,
+                    &forbid_ptrs,
+                    validator,
+                )?;
                 eligible.push(EligibleContainsElem {
+                    triggers_forbid,
                     guard_constrained,
                     exact,
                     array_idx: i,
@@ -4023,6 +4205,8 @@ fn try_restore_contains_for_node<'a>(
         if eligible.len() < excess {
             return Ok(None);
         }
+        eligible
+            .sort_by_key(|e| std::cmp::Reverse((!e.triggers_forbid, e.guard_constrained, e.exact)));
         let max_removable = matching_indices
             .len()
             .saturating_sub(min_contains)
@@ -4068,12 +4252,13 @@ fn try_restore_contains_for_node<'a>(
         }
     }
 
-    // Priority 3: Bounded noncontiguous `k`-subset enumeration, pruning duplicate-creating
-    // subsets under `uniqueItems`.
+    // Priority 3: Bounded noncontiguous `k`-subset enumeration, pruning dead-end states under
+    // `uniqueItems` and strictly capping total visited states.
     let mut current = Vec::new();
     let mut chosen_new = HashSet::new();
+    let mut visited_states = 0usize;
     for k in min_k..=max_k {
-        if plans.len() >= MAX_CONTAINS_PLANS {
+        if plans.len() >= MAX_CONTAINS_PLANS || visited_states >= MAX_CONTAINS_VISITED_STATES {
             break;
         }
         let mut counts = old_counts.clone();
@@ -4088,9 +4273,13 @@ fn try_restore_contains_for_node<'a>(
             &mut counts,
             &mut chosen_new,
             &mut current,
+            &mut visited_states,
             &mut plans,
         );
-        if unique_items && plans.len() < MAX_CONTAINS_PLANS {
+        if unique_items
+            && plans.len() < MAX_CONTAINS_PLANS
+            && visited_states < MAX_CONTAINS_VISITED_STATES
+        {
             let mut counts_relaxed = old_counts.clone();
             chosen_new.clear();
             current.clear();
@@ -4103,6 +4292,7 @@ fn try_restore_contains_for_node<'a>(
                 &mut counts_relaxed,
                 &mut chosen_new,
                 &mut current,
+                &mut visited_states,
                 &mut plans,
             );
         }
@@ -10186,7 +10376,9 @@ mod tests {
 
     #[test]
     fn literal_restoration_checks_sibling_constraints() {
-        // Re-review blocker 6a: `minLength: 4` rejects unpadded `"AQ"` and selects `"AQ=="`.
+        // Wire-spelling-constrained many-to-one string leaves (`minLength`, `pattern`, colliding
+        // `enum`) decline conversion to plain lossless `string` so exact wire spellings round-trip
+        // byte-for-byte in O(1).
         let b64_schema = json!({
             "type": "string",
             "contentEncoding": "base64url",
@@ -10195,13 +10387,35 @@ mod tests {
         });
         let b64_validator = nushell_schema::validate::Schema::new(&b64_schema).unwrap();
         let b64_shape = nushell_schema::shape_of(&b64_schema).unwrap();
+        assert_eq!(b64_shape.ty.0, "string");
+        assert!(b64_shape.conversions.is_empty());
         let dec = decode_document(json!("AQ=="), &b64_shape).unwrap();
-        assert_eq!(dec.as_binary().unwrap(), &[1]);
+        assert_eq!(dec.as_str().unwrap(), "AQ==");
         let enc = encode_document(&dec, &b64_shape, &b64_schema).unwrap();
         assert_eq!(enc, json!("AQ=="));
         assert!(b64_validator.is_valid(&enc));
 
-        // Re-review blocker 6b: `pattern: "Z$"` rejects `+00:00` and selects `Z`.
+        // Defense-in-depth: even with a manually forced `base64url` conversion shape, `encode_document`
+        // validates sibling `minLength: 4` and selects `"AQ=="`.
+        let forced_b64_shape = nusage_model::Shape {
+            ty: nusage_model::NuType("binary".into()),
+            fills: Vec::new(),
+            conversions: vec![nusage_model::Conversion {
+                path: Vec::new(),
+                ty: "base64url".into(),
+                unit: None,
+                nullable: Vec::new(),
+                tables: Vec::new(),
+                steps: Vec::new(),
+            }],
+        };
+        let dec_forced = decode_document(json!("AQ=="), &forced_b64_shape).unwrap();
+        assert_eq!(dec_forced.as_binary().unwrap(), &[1]);
+        let enc_forced = encode_document(&dec_forced, &forced_b64_shape, &b64_schema).unwrap();
+        assert_eq!(enc_forced, json!("AQ=="));
+        assert!(b64_validator.is_valid(&enc_forced));
+
+        // `pattern: "Z$"` on `date-time` declines conversion and preserves `"2026-01-01T00:00:00Z"`.
         let dt_schema = json!({
             "type": "string",
             "format": "date-time",
@@ -10210,7 +10424,10 @@ mod tests {
         });
         let dt_validator = nushell_schema::validate::Schema::new(&dt_schema).unwrap();
         let dt_shape = nushell_schema::shape_of(&dt_schema).unwrap();
+        assert_eq!(dt_shape.ty.0, "string");
+        assert!(dt_shape.conversions.is_empty());
         let dec_dt = decode_document(json!("2026-01-01T00:00:00Z"), &dt_shape).unwrap();
+        assert_eq!(dec_dt.as_str().unwrap(), "2026-01-01T00:00:00Z");
         let enc_dt = encode_document(&dec_dt, &dt_shape, &dt_schema).unwrap();
         assert_eq!(enc_dt, json!("2026-01-01T00:00:00Z"));
         assert!(dt_validator.is_valid(&enc_dt));
@@ -10232,6 +10449,7 @@ mod tests {
         });
         let allof_validator = nushell_schema::validate::Schema::new(&allof_schema).unwrap();
         let allof_shape = nushell_schema::shape_of(&allof_schema).unwrap();
+        assert!(allof_shape.conversions.is_empty());
         let dec_allof = decode_document(json!({"tok": "AQ=="}), &allof_shape).unwrap();
         let enc_allof = encode_document(&dec_allof, &allof_shape, &allof_schema).unwrap();
         assert_eq!(enc_allof, json!({"tok": "AQ=="}));
@@ -10567,8 +10785,9 @@ mod tests {
 
     #[test]
     fn conditional_literal_restoration_evaluates_provisional_wire_json() {
-        // Re-review #3 blocker 2a: `if: {"type": "string"}` evaluates against provisional wire
-        // string `"AQ"` rather than `to_json(binary)` (`[1]`), restoring `"AQ=="`.
+        // Conditional `if`/`then: {"const": "AQ=="}` on many-to-one `base64url` declines
+        // conversion to plain lossless `string`, while an injective sibling `x-nu` integer still
+        // converts to `duration`.
         let b64_if = json!({
             "type": "string",
             "contentEncoding": "base64url",
@@ -10577,14 +10796,14 @@ mod tests {
         });
         let b64_validator = nushell_schema::validate::Schema::new(&b64_if).unwrap();
         let b64_shape = nushell_schema::shape_of(&b64_if).unwrap();
+        assert_eq!(b64_shape.ty.0, "string");
+        assert!(b64_shape.conversions.is_empty());
         let dec = decode_document(json!("AQ=="), &b64_shape).unwrap();
-        assert_eq!(dec.as_binary().unwrap(), &[1]);
+        assert_eq!(dec.as_str().unwrap(), "AQ==");
         let enc = encode_document(&dec, &b64_shape, &b64_if).unwrap();
         assert_eq!(enc, json!("AQ=="));
         assert!(b64_validator.is_valid(&enc));
 
-        // Re-review #3 blocker 2b: sibling `x-nu` duration in `if` evaluates against provisional
-        // wire integer `5` (ms), NOT `5_000_000` (ns), restoring `tok: "AQ=="`.
         let sibling_dur_if = json!({
             "type": "object",
             "required": ["ms", "tok"],
@@ -10597,15 +10816,50 @@ mod tests {
         });
         let sib_validator = nushell_schema::validate::Schema::new(&sibling_dur_if).unwrap();
         let sib_shape = nushell_schema::shape_of(&sibling_dur_if).unwrap();
+        assert_eq!(sib_shape.ty.0, "record<ms: duration, tok: string>");
         let dec_sib = decode_document(json!({"ms": 5, "tok": "AQ=="}), &sib_shape).unwrap();
         let rec = dec_sib.as_record().unwrap();
         assert_eq!(rec["ms"].as_duration().unwrap(), 5_000_000);
-        assert_eq!(rec["tok"].as_binary().unwrap(), &[1]);
+        assert_eq!(rec["tok"].as_str().unwrap(), "AQ==");
         let enc_sib = encode_document(&dec_sib, &sib_shape, &sibling_dur_if).unwrap();
         assert_eq!(enc_sib, json!({"ms": 5, "tok": "AQ=="}));
         assert!(sib_validator.is_valid(&enc_sib));
 
-        // When `ms` is 6ms, `if` is false and `tok` encodes without snapping to `"AQ=="`.
+        // Defense-in-depth: even with a manually forced `base64url` conversion on `tok`,
+        // conditional literal restoration evaluates `if` against provisional wire integer `5`.
+        let forced_sib_shape = nusage_model::Shape {
+            ty: nusage_model::NuType("record<ms: duration, tok: binary>".into()),
+            fills: Vec::new(),
+            conversions: vec![
+                nusage_model::Conversion {
+                    path: vec!["ms".into()],
+                    ty: "duration".into(),
+                    unit: Some("ms".into()),
+                    nullable: Vec::new(),
+                    tables: Vec::new(),
+                    steps: Vec::new(),
+                },
+                nusage_model::Conversion {
+                    path: vec!["tok".into()],
+                    ty: "base64url".into(),
+                    unit: None,
+                    nullable: Vec::new(),
+                    tables: Vec::new(),
+                    steps: Vec::new(),
+                },
+            ],
+        };
+        let dec_forced =
+            decode_document(json!({"ms": 5, "tok": "AQ=="}), &forced_sib_shape).unwrap();
+        assert_eq!(
+            dec_forced.as_record().unwrap()["tok"].as_binary().unwrap(),
+            &[1]
+        );
+        let enc_forced = encode_document(&dec_forced, &forced_sib_shape, &sibling_dur_if).unwrap();
+        assert_eq!(enc_forced, json!({"ms": 5, "tok": "AQ=="}));
+        assert!(sib_validator.is_valid(&enc_forced));
+
+        // When `ms` is 6ms, `if` is false and `tok` stays exact `"AQ"`.
         let other_sib = decode_document(json!({"ms": 6, "tok": "AQ"}), &sib_shape).unwrap();
         let enc_other = encode_document(&other_sib, &sib_shape, &sibling_dur_if).unwrap();
         assert_eq!(enc_other, json!({"ms": 6, "tok": "AQ"}));
@@ -10888,12 +11142,38 @@ mod tests {
                 }
             ]
         });
+        // Oscillating conditional constraints: `shape_of` declines the wire-constrained
+        // `base64url` conversions to plain `string`, AND defense-in-depth cycle detection
+        // terminates cleanly even when given a forced converted shape.
         let osc_shape = nushell_schema::shape_of(&oscillating).unwrap();
+        assert!(osc_shape.conversions.is_empty());
+        let forced_osc_shape = nusage_model::Shape {
+            ty: nusage_model::NuType("record<a: binary, b: binary>".into()),
+            fills: Vec::new(),
+            conversions: vec![
+                nusage_model::Conversion {
+                    path: vec!["a".into()],
+                    ty: "base64url".into(),
+                    unit: None,
+                    nullable: Vec::new(),
+                    tables: Vec::new(),
+                    steps: Vec::new(),
+                },
+                nusage_model::Conversion {
+                    path: vec!["b".into()],
+                    ty: "base64url".into(),
+                    unit: None,
+                    nullable: Vec::new(),
+                    tables: Vec::new(),
+                    steps: Vec::new(),
+                },
+            ],
+        };
         let osc_val = Value::test_record(nu_protocol::record! {
             "a" => Value::test_binary(vec![1]),
             "b" => Value::test_binary(vec![1]),
         });
-        let osc_enc = encode_document(&osc_val, &osc_shape, &oscillating).unwrap();
+        let osc_enc = encode_document(&osc_val, &forced_osc_shape, &oscillating).unwrap();
         assert!(
             !nushell_schema::validate::Schema::new(&oscillating)
                 .unwrap()
@@ -12539,5 +12819,286 @@ mod tests {
         let enc_o = encode_document(&dec_o, &so, &obj_unique).unwrap();
         assert!(vo.is_valid(&enc_o), "enc={enc_o}");
         assert_eq!(decode_document(enc_o, &so).unwrap(), dec_o);
+    }
+
+    #[test]
+    fn re_review_10_not_contains_preserves_absent_vs_null_in_both_orders() {
+        // Re-review #10 blocker 1: `contains.not.enum` preserves BOTH `[{"x": null}, {}]` and
+        // `[{}, {"x": null}]` identically without filling absent `x` with `null`.
+        for schema in [
+            json!({
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"x": {"type": ["string", "null"]}}
+                },
+                "contains": {"not": {"enum": [{"x": null}]}},
+                "maxContains": 1
+            }),
+            json!({
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"x": {"type": ["string", "null"]}}
+                },
+                "contains": {"required": ["x"]},
+                "maxContains": 1
+            }),
+            json!({
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"x": {"type": ["string", "null"]}}
+                },
+                "uniqueItems": true
+            }),
+        ] {
+            let v = nushell_schema::validate::Schema::new(&schema).unwrap();
+            let s = nushell_schema::shape_of(&schema).unwrap();
+            assert!(s.fills.is_empty(), "schema={schema}, fills={:?}", s.fills);
+            for doc in [json!([{"x": null}, {}]), json!([{}, {"x": null}])] {
+                let dec = decode_document(doc.clone(), &s).unwrap();
+                let enc = encode_document(&dec, &s, &schema).unwrap();
+                assert_eq!(enc, doc, "schema={schema}");
+                assert!(v.is_valid(&enc), "schema={schema}");
+            }
+        }
+    }
+
+    #[test]
+    fn re_review_10_wire_sensitive_many_to_one_strings_round_trip_losslessly_and_fast() {
+        // Blocker 2a: `uniqueItems: true` + `contains: {"pattern": "Z$"}` on `date-time`.
+        let dt_unique_contains = json!({
+            "type": "array",
+            "items": {"type": "string", "format": "date-time"},
+            "uniqueItems": true,
+            "contains": {"pattern": "Z$"}
+        });
+        let s = nushell_schema::shape_of(&dt_unique_contains).unwrap();
+        assert_eq!(s.ty.0, "list<string>");
+        assert!(s.conversions.is_empty());
+        let doc = json!(["2024-01-01T00:00:00Z", "2024-01-01T00:00:00.000Z"]);
+        let dec = decode_document(doc.clone(), &s).unwrap();
+        let enc = encode_document(&dec, &s, &dt_unique_contains).unwrap();
+        assert_eq!(enc, doc);
+        assert!(
+            nushell_schema::validate::Schema::new(&dt_unique_contains)
+                .unwrap()
+                .is_valid(&enc)
+        );
+
+        // Blocker 2b: `uniqueItems: true` + `contains: {"pattern": "S$"}` on `duration`.
+        let dur_unique_contains = json!({
+            "type": "array",
+            "items": {"type": "string", "format": "duration"},
+            "uniqueItems": true,
+            "contains": {"pattern": "S$"}
+        });
+        let s = nushell_schema::shape_of(&dur_unique_contains).unwrap();
+        assert_eq!(s.ty.0, "list<string>");
+        assert!(s.conversions.is_empty());
+        let doc = json!(["PT60S", "PT1M0S"]);
+        let dec = decode_document(doc.clone(), &s).unwrap();
+        let enc = encode_document(&dec, &s, &dur_unique_contains).unwrap();
+        assert_eq!(enc, doc);
+        assert!(
+            nushell_schema::validate::Schema::new(&dur_unique_contains)
+                .unwrap()
+                .is_valid(&enc)
+        );
+
+        // Blocker 3a: `{"type":"string","format":"date-time","pattern":"\\.0Z$"}`.
+        let dt_dot0z = json!({
+            "type": "string",
+            "format": "date-time",
+            "pattern": "\\.0Z$"
+        });
+        let s = nushell_schema::shape_of(&dt_dot0z).unwrap();
+        assert_eq!(s.ty.0, "string");
+        assert!(s.conversions.is_empty());
+        let doc = json!("2024-01-01T00:00:00.0Z");
+        let dec = decode_document(doc.clone(), &s).unwrap();
+        let enc = encode_document(&dec, &s, &dt_dot0z).unwrap();
+        assert_eq!(enc, doc);
+        assert!(
+            nushell_schema::validate::Schema::new(&dt_dot0z)
+                .unwrap()
+                .is_valid(&enc)
+        );
+
+        // Blocker 3b: 4-spelling `uniqueItems: true` duration array.
+        let dur_unique = json!({
+            "type": "array",
+            "items": {"type": "string", "format": "duration"},
+            "uniqueItems": true
+        });
+        let s = nushell_schema::shape_of(&dur_unique).unwrap();
+        assert_eq!(s.ty.0, "list<string>");
+        assert!(s.conversions.is_empty());
+        let doc = json!(["PT1S", "PT0M1S", "P0DT1S", "PT0H0M1S"]);
+        let dec = decode_document(doc.clone(), &s).unwrap();
+        let enc = encode_document(&dec, &s, &dur_unique).unwrap();
+        assert_eq!(enc, doc);
+        assert!(
+            nushell_schema::validate::Schema::new(&dur_unique)
+                .unwrap()
+                .is_valid(&enc)
+        );
+
+        // Blocker 4: 12-element `base64url` + `contains: {"const": "AQ=="}, minContains: 6,
+        // maxContains: 6, if: {anyOf: guards}, then: false`.
+        let guards: Vec<serde_json::Value> = (0..6)
+            .map(|idx| {
+                let mut prefix = vec![json!(true); idx];
+                prefix.push(json!({"const": "AQ=="}));
+                json!({"prefixItems": prefix})
+            })
+            .collect();
+        let b64_12 = json!({
+            "type": "array",
+            "items": {"type": "string", "contentEncoding": "base64url"},
+            "contains": {"const": "AQ=="},
+            "minContains": 6,
+            "maxContains": 6,
+            "if": {"anyOf": guards},
+            "then": false
+        });
+        let s = nushell_schema::shape_of(&b64_12).unwrap();
+        assert_eq!(s.ty.0, "list<string>");
+        assert!(s.conversions.is_empty());
+        let mut elems = vec![json!("AQ"); 6];
+        elems.extend(vec![json!("AQ=="); 6]);
+        let doc = serde_json::Value::Array(elems);
+        let start = std::time::Instant::now();
+        let dec = decode_document(doc.clone(), &s).unwrap();
+        let enc = encode_document(&dec, &s, &b64_12).unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_millis(100));
+        assert_eq!(enc, doc);
+        assert!(
+            nushell_schema::validate::Schema::new(&b64_12)
+                .unwrap()
+                .is_valid(&enc)
+        );
+
+        // Blocker 5: 32-element and 36-element `uniqueItems: true` + `contains: {"pattern": "Z$"}`
+        // on `date-time` round-trip byte-for-byte in < 100ms!
+        let s_dt = nushell_schema::shape_of(&dt_unique_contains).unwrap();
+        let v_dt = nushell_schema::validate::Schema::new(&dt_unique_contains).unwrap();
+        for count in [32usize, 36usize] {
+            let mut items = Vec::with_capacity(count);
+            for i in 0..count {
+                let sec = i / 2;
+                let stamp = if i % 2 == 0 {
+                    format!("2024-01-01T00:00:{sec:02}Z")
+                } else {
+                    format!("2024-01-01T00:00:{sec:02}.000Z")
+                };
+                items.push(json!(stamp));
+            }
+            let doc = serde_json::Value::Array(items);
+            let start = std::time::Instant::now();
+            let dec = decode_document(doc.clone(), &s_dt).unwrap();
+            let enc = encode_document(&dec, &s_dt, &dt_unique_contains).unwrap();
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_millis(100),
+                "count={count} took {elapsed:?}"
+            );
+            assert_eq!(enc, doc);
+            assert!(v_dt.is_valid(&enc));
+        }
+    }
+
+    #[test]
+    fn contains_subset_search_defense_in_depth_bounds_visited_states_and_forbid_guards() {
+        // Direct Fix C defense-in-depth verification using manually constructed converted shapes:
+        // 1. 12-element `if.anyOf` forbid-guard array solves immediately via forbid prioritization.
+        let guards: Vec<serde_json::Value> = (0..6)
+            .map(|idx| {
+                let mut prefix = vec![json!(true); idx];
+                prefix.push(json!({"const": "AQ=="}));
+                json!({"prefixItems": prefix})
+            })
+            .collect();
+        let b64_12 = json!({
+            "type": "array",
+            "items": {"type": "string", "contentEncoding": "base64url"},
+            "contains": {"const": "AQ=="},
+            "minContains": 6,
+            "maxContains": 6,
+            "if": {"anyOf": guards},
+            "then": false
+        });
+        let forced_b64_list = nusage_model::Shape {
+            ty: nusage_model::NuType("list<binary>".into()),
+            fills: Vec::new(),
+            conversions: vec![nusage_model::Conversion {
+                path: Vec::new(),
+                ty: "base64url".into(),
+                unit: None,
+                nullable: Vec::new(),
+                tables: Vec::new(),
+                steps: vec![nusage_model::Step::Each { from: 0 }],
+            }],
+        };
+        let mut elems = vec![json!("AQ"); 6];
+        elems.extend(vec![json!("AQ=="); 6]);
+        let doc = serde_json::Value::Array(elems);
+        let start = std::time::Instant::now();
+        let dec = decode_document(doc.clone(), &forced_b64_list).unwrap();
+        let enc = encode_document(&dec, &forced_b64_list, &b64_12).unwrap();
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(250),
+            "forced 12-element forbid-guard took {:?}",
+            start.elapsed()
+        );
+        assert_eq!(enc, doc);
+        assert!(
+            nushell_schema::validate::Schema::new(&b64_12)
+                .unwrap()
+                .is_valid(&enc)
+        );
+
+        // 2. 36-element `uniqueItems: true` + `contains: {"pattern": "Z$"}` with forced `datetime`
+        // conversion terminates strictly within visited-state bounds (no hang / >4s timeout).
+        let dt_unique_contains = json!({
+            "type": "array",
+            "items": {"type": "string", "format": "date-time"},
+            "uniqueItems": true,
+            "contains": {"pattern": "Z$"},
+            "minContains": 18,
+            "maxContains": 18
+        });
+        let forced_dt_list = nusage_model::Shape {
+            ty: nusage_model::NuType("list<datetime>".into()),
+            fills: Vec::new(),
+            conversions: vec![nusage_model::Conversion {
+                path: Vec::new(),
+                ty: "datetime".into(),
+                unit: None,
+                nullable: Vec::new(),
+                tables: Vec::new(),
+                steps: vec![nusage_model::Step::Each { from: 0 }],
+            }],
+        };
+        let mut items = Vec::with_capacity(36);
+        for i in 0..36 {
+            let sec = i / 2;
+            let stamp = if i % 2 == 0 {
+                format!("2024-01-01T00:00:{sec:02}Z")
+            } else {
+                format!("2024-01-01T00:00:{sec:02}.000Z")
+            };
+            items.push(json!(stamp));
+        }
+        let doc36 = serde_json::Value::Array(items);
+        let start = std::time::Instant::now();
+        let dec36 = decode_document(doc36, &forced_dt_list).unwrap();
+        let _enc36 = encode_document(&dec36, &forced_dt_list, &dt_unique_contains).unwrap();
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "forced 36-element contains search took {:?}",
+            start.elapsed()
+        );
     }
 }
