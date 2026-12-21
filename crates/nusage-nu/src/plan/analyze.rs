@@ -12,8 +12,9 @@ use nusage_spec::EffectKind;
 
 use super::catalog::{
     EffectCatalog, FsNamedFlag, UNKNOWN_SPREAD_ARG, accepts_optional_closure_callback,
-    classify_effects, classify_fs_named_flag, decode_glob_arg, encode_glob_arg,
-    has_nu_glob_wildcards, is_external_fs_path, is_external_glob_pattern, lookup_builtin_effect_io,
+    classify_effects, classify_fs_named_flag, decode_encoded_arg, encode_glob_arg,
+    encode_tilde_arg, has_nu_glob_wildcards, has_nu_multidot_segment, is_external_fs_path,
+    is_external_glob_pattern, is_nu_tilde_path, lookup_builtin_effect_io,
 };
 use super::{
     ConstFunction, EffectEntry, EnvRead, Gate, MiseTaskCall, ParsedProgram, PlanDiagnostic,
@@ -581,15 +582,69 @@ pub(crate) fn static_literal_string(expr: &Expression) -> Option<String> {
     }
 }
 
-fn static_external_arg(expr: &Expression) -> String {
+/// Return `true` only when a static Nushell `Type` is guaranteed to pass as a single non-glob scalar token to external commands (never `Type::Any`, `Type::Glob`, lists, etc., which can expand to 0..N argv tokens or enumerate the filesystem inside Nu).
+pub(crate) fn type_is_single_non_glob(ty: &Type) -> bool {
+    match ty {
+        Type::String
+        | Type::Int
+        | Type::Float
+        | Type::Number
+        | Type::Bool
+        | Type::Duration
+        | Type::Filesize
+        | Type::Date => true,
+        Type::OneOf(variants) => {
+            !variants.is_empty() && variants.iter().all(type_is_single_non_glob)
+        }
+        _ => false,
+    }
+}
+
+/// Return `true` only when an AST expression is statically proven to evaluate to a single non-expanding argv token when passed to an external command (excluding `Type::Any`, `Type::Glob`, expanding globs, and spreads).
+///
+/// Cell-path projections of the host-injected immutable `$usage` and `$mise` records (`prog.usage_id` / `prog.mise_id`) are also strictly non-glob (Usage/Mise bindings never construct `Value::Glob`, and a shadowed `let usage = ...` receives a distinct `VarId`).
+pub(crate) fn expr_is_single_non_glob_token(prog: &ParsedProgram<'_>, expr: &Expression) -> bool {
+    match &expr.expr {
+        Expr::Keyword(kw) => expr_is_single_non_glob_token(prog, &kw.expr),
+        Expr::AttributeBlock(ab) => expr_is_single_non_glob_token(prog, &ab.item),
+        Expr::Collect(_, inner) => expr_is_single_non_glob_token(prog, inner),
+        Expr::String(_)
+        | Expr::RawString(_)
+        | Expr::StringInterpolation(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Bool(_)
+        | Expr::DateTime(_)
+        | Expr::ValueWithUnit(_)
+        | Expr::Filepath(_, _)
+        | Expr::Directory(_, _)
+        | Expr::GlobPattern(_, true)
+        | Expr::GlobInterpolation(_, true) => true,
+        Expr::GlobPattern(s, false) => !has_nu_glob_wildcards(s),
+        Expr::GlobInterpolation(_, false) => false,
+        Expr::FullCellPath(fcp)
+            if !fcp.tail.is_empty()
+                && matches!(
+                    fcp.head.expr,
+                    Expr::Var(vid) if vid == prog.usage_id || vid == prog.mise_id
+                ) =>
+        {
+            true
+        }
+        _ => type_is_single_non_glob(&expr.ty),
+    }
+}
+
+fn static_external_arg(prog: &ParsedProgram<'_>, expr: &Expression) -> String {
     match &expr.expr {
         Expr::GlobPattern(s, false) if has_nu_glob_wildcards(s) => encode_glob_arg(s),
+        Expr::GlobPattern(s, false) if is_nu_tilde_path(s) => encode_tilde_arg(s),
         Expr::GlobInterpolation(_, false) => UNKNOWN_SPREAD_ARG.into(),
         _ => static_literal_string(expr).unwrap_or_else(|| {
-            if expr.ty == Type::Glob {
-                UNKNOWN_SPREAD_ARG.into()
-            } else {
+            if expr_is_single_non_glob_token(prog, expr) {
                 "<unknown>".into()
+            } else {
+                UNKNOWN_SPREAD_ARG.into()
             }
         }),
     }
@@ -598,7 +653,7 @@ fn static_external_arg(expr: &Expression) -> String {
 fn display_arg_summary(args: &[String]) -> Option<String> {
     (!args.is_empty()).then(|| {
         args.iter()
-            .map(|a| decode_glob_arg(a).unwrap_or(a.as_str()))
+            .map(|a| decode_encoded_arg(a))
             .collect::<Vec<_>>()
             .join(" ")
     })
@@ -628,7 +683,7 @@ fn walk_external_call(
                         arg_closures.push(bid);
                     }
                 }
-                arg_strings.push(static_external_arg(e));
+                arg_strings.push(static_external_arg(ctx.prog, e));
             }
             ExternalArgument::Spread(e) => {
                 walk_expr(ctx, e, guard, state);
@@ -642,7 +697,11 @@ fn walk_external_call(
         }
     }
     let static_head = match &head.expr {
-        Expr::GlobPattern(s, false) if has_nu_glob_wildcards(s) => None,
+        Expr::GlobPattern(s, false)
+            if has_nu_glob_wildcards(s) || is_nu_tilde_path(s) || has_nu_multidot_segment(s) =>
+        {
+            None
+        }
         Expr::GlobInterpolation(_, false) => None,
         _ => static_literal_string(head),
     };
@@ -960,7 +1019,7 @@ fn walk_call(
             for arg in &call.arguments {
                 match arg {
                     Argument::Positional(e) | Argument::Unknown(e) => {
-                        arg_strings.push(static_external_arg(e));
+                        arg_strings.push(static_external_arg(ctx.prog, e));
                     }
                     Argument::Named((long, short, val)) => {
                         let flag = if !long.item.is_empty() {
@@ -972,7 +1031,7 @@ fn walk_call(
                         };
                         arg_strings.push(flag);
                         if let Some(v) = val {
-                            arg_strings.push(static_external_arg(v));
+                            arg_strings.push(static_external_arg(ctx.prog, v));
                         }
                     }
                     Argument::Spread(_) => arg_strings.push(UNKNOWN_SPREAD_ARG.into()),

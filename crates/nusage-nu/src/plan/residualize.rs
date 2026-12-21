@@ -14,10 +14,12 @@ use nu_protocol::{BlockId, DeclId, Record, Span, Value, VarId};
 use nusage_spec::{EffectKind, InputSpec};
 use serde_json::Value as JVal;
 
+use super::analyze::expr_is_single_non_glob_token;
 use super::catalog::{
     EffectCatalog, FsNamedFlag, UNKNOWN_SPREAD_ARG, accepts_optional_closure_callback,
-    classify_effects, classify_fs_named_flag, decode_glob_arg, encode_glob_arg,
-    has_nu_glob_wildcards, is_external_fs_path, is_nu_tilde_path, lookup_builtin_effect_io,
+    classify_effects, classify_fs_named_flag, decode_encoded_arg, encode_glob_arg,
+    encode_tilde_arg, has_nu_glob_wildcards, has_nu_multidot_segment, is_external_fs_path,
+    is_nu_tilde_path, lookup_builtin_effect_io,
 };
 use super::{
     ConcreteCall, ParsedProgram, PartialEval, PipelineInput, PlanDiagnostic, RequirementEntry,
@@ -187,7 +189,7 @@ impl AbsVal {
 
     fn push_external_arg(
         &self,
-        expr_is_glob_type: bool,
+        expr_is_single_non_glob: bool,
         concrete: &mut Vec<String>,
         residual: &mut Vec<String>,
         state: &mut PevalState,
@@ -202,6 +204,9 @@ impl AbsVal {
                     residual.push(format_ext_glob_arg(val));
                     concrete.push(encode_glob_arg(val));
                 } else if is_nu_tilde_path(val) {
+                    residual.push(format_ext_glob_arg(val));
+                    concrete.push(encode_tilde_arg(val));
+                } else if has_nu_multidot_segment(val) {
                     residual.push(format_ext_glob_arg(val));
                     concrete.push(val.clone());
                 } else {
@@ -218,10 +223,19 @@ impl AbsVal {
                     residual.push(format_ext_arg(&text));
                     concrete.push(text);
                 } else {
-                    concrete.push(if expr_is_glob_type {
-                        UNKNOWN_SPREAD_ARG.into()
-                    } else {
+                    let is_single_non_glob = expr_is_single_non_glob
+                        || matches!(
+                            self,
+                            Self::Known(
+                                Value::Duration { .. }
+                                    | Value::Filesize { .. }
+                                    | Value::Date { .. }
+                            )
+                        );
+                    concrete.push(if is_single_non_glob {
                         "<unknown>".into()
+                    } else {
+                        UNKNOWN_SPREAD_ARG.into()
                     });
                     match self.try_to_nu_expr() {
                         Ok(expr_text) => {
@@ -255,10 +269,15 @@ impl AbsVal {
                 val,
                 no_expand: false,
                 ..
-            }) if has_nu_glob_wildcards(val) || is_nu_tilde_path(val) => Ok(format!(
-                "({} | into glob)",
-                serde_json::to_string(val).unwrap_or_else(|_| format!("\"{val}\""))
-            )),
+            }) if has_nu_glob_wildcards(val)
+                || is_nu_tilde_path(val)
+                || has_nu_multidot_segment(val) =>
+            {
+                Ok(format!(
+                    "({} | into glob)",
+                    serde_json::to_string(val).unwrap_or_else(|_| format!("\"{val}\""))
+                ))
+            }
             Self::Known(v) => crate::try_default_text(v)
                 .map_err(|err| format!("runtime value cannot be serialized as NUON: {err}")),
             Self::CellPath(source) => {
@@ -1651,7 +1670,7 @@ fn eval_external_call(
                 let v = eval_expr(ctx, e, None, scope, guard, state, false);
                 v.collect_closures(&mut closure_bids);
                 v.push_external_arg(
-                    e.ty == nu_protocol::Type::Glob,
+                    expr_is_single_non_glob_token(ctx.prog, e),
                     &mut concrete_args,
                     &mut residual_args,
                     state,
@@ -1663,7 +1682,13 @@ fn eval_external_call(
                 if let Some(arr) = v.as_known().and_then(|v| v.as_list().ok()) {
                     for item in arr {
                         AbsVal::Known(item.clone()).push_external_arg(
-                            matches!(item, Value::Glob { .. }),
+                            !matches!(
+                                item,
+                                Value::Glob {
+                                    no_expand: false,
+                                    ..
+                                }
+                            ),
                             &mut concrete_args,
                             &mut residual_args,
                             state,
@@ -1684,7 +1709,12 @@ fn eval_external_call(
             val,
             no_expand: false,
             ..
-        }) if has_nu_glob_wildcards(val) => None,
+        }) if has_nu_glob_wildcards(val)
+            || is_nu_tilde_path(val)
+            || has_nu_multidot_segment(val) =>
+        {
+            None
+        }
         AbsVal::GlobInterp(_) => None,
         _ => head_val.as_string_val(),
     };
@@ -1703,6 +1733,8 @@ fn eval_external_call(
     }
 
     let Some(bin) = static_bin else {
+        // Executing any external command updates `$env.LAST_EXIT_CODE` at runtime.
+        state.mutated_env_keys.insert("last_exit_code".into());
         let head_src = match head_val.try_to_nu_expr() {
             Ok(text) => text,
             Err(reason) => {
@@ -1725,7 +1757,7 @@ fn eval_external_call(
             command: head_src,
             args: concrete_args
                 .into_iter()
-                .map(|a| decode_glob_arg(&a).unwrap_or(&a).to_string())
+                .map(|a| decode_encoded_arg(&a).to_string())
                 .collect(),
             escaped,
             guard: guard.map(str::to_string),
@@ -1772,6 +1804,11 @@ fn record_concrete_cli(
     state: &mut PevalState,
     emit_stmt: bool,
 ) -> AbsVal {
+    // Executing any external/wrapped CLI command updates `$env.LAST_EXIT_CODE` at runtime,
+    // so invalidate any prior `--var LAST_EXIT_CODE` fact case-insensitively before subsequent
+    // expressions are evaluated.
+    state.mutated_env_keys.insert("last_exit_code".into());
+
     if bin == "mise"
         && concrete_args.first().is_some_and(|a| a == "run")
         && let Some(task) = concrete_args
@@ -1811,7 +1848,7 @@ fn record_concrete_cli(
         command: command_label,
         args: concrete_args
             .into_iter()
-            .map(|a| decode_glob_arg(&a).unwrap_or(&a).to_string())
+            .map(|a| decode_encoded_arg(&a).to_string())
             .collect(),
         escaped,
         guard: guard.map(str::to_string),
@@ -1867,12 +1904,15 @@ fn eval_call(
     let mut pos_vals: Vec<AbsVal> = Vec::new();
     let mut pos_is_spread: Vec<bool> = Vec::new();
     let mut pos_is_cell_path: Vec<bool> = Vec::new();
+    let mut pos_is_single_non_glob: Vec<bool> = Vec::new();
     let mut named_vals: BTreeMap<String, Option<AbsVal>> = BTreeMap::new();
     let mut named_is_cell_path: BTreeSet<String> = BTreeSet::new();
+    let mut named_is_single_non_glob: BTreeMap<String, bool> = BTreeMap::new();
     for arg in &call.arguments {
         match arg {
             Argument::Positional(e) | Argument::Unknown(e) => {
                 pos_is_cell_path.push(is_literal_cell_path_expr(e));
+                pos_is_single_non_glob.push(expr_is_single_non_glob_token(ctx.prog, e));
                 pos_vals.push(eval_expr(ctx, e, None, scope, guard, state, false));
                 pos_is_spread.push(false);
             }
@@ -1880,6 +1920,13 @@ fn eval_call(
                 let v = eval_expr(ctx, e, None, scope, guard, state, false);
                 if let Some(arr) = v.as_known().and_then(|v| v.as_list().ok()) {
                     for item in arr {
+                        pos_is_single_non_glob.push(!matches!(
+                            item,
+                            Value::Glob {
+                                no_expand: false,
+                                ..
+                            }
+                        ));
                         pos_vals.push(AbsVal::Known(item.clone()));
                         pos_is_spread.push(false);
                         pos_is_cell_path.push(false);
@@ -1888,6 +1935,7 @@ fn eval_call(
                     pos_vals.push(v);
                     pos_is_spread.push(true);
                     pos_is_cell_path.push(false);
+                    pos_is_single_non_glob.push(false);
                 }
             }
             Argument::Named((long, short, val_e)) => {
@@ -1901,6 +1949,12 @@ fn eval_call(
                 if val_e.as_ref().is_some_and(is_literal_cell_path_expr) {
                     named_is_cell_path.insert(key.clone());
                 }
+                named_is_single_non_glob.insert(
+                    key.clone(),
+                    val_e
+                        .as_ref()
+                        .is_some_and(|e| expr_is_single_non_glob_token(ctx.prog, e)),
+                );
                 let evaluated = val_e
                     .as_ref()
                     .map(|e| eval_expr(ctx, e, None, scope, guard, state, false));
@@ -1928,7 +1982,11 @@ fn eval_call(
                 subwords.iter().map(|s| (*s).to_string()).collect();
             let mut residual_args: Vec<String> =
                 subwords.iter().map(|s| (*s).to_string()).collect();
-            for (v, is_spread) in pos_vals.iter().zip(pos_is_spread.iter().copied()) {
+            for ((v, is_spread), is_single) in pos_vals
+                .iter()
+                .zip(pos_is_spread.iter().copied())
+                .zip(pos_is_single_non_glob.iter().copied())
+            {
                 if is_spread {
                     match v.try_to_nu_expr() {
                         Ok(text) => residual_args.push(format_spread_arg(&text)),
@@ -1936,7 +1994,7 @@ fn eval_call(
                     }
                     concrete_args.push(UNKNOWN_SPREAD_ARG.into());
                 } else {
-                    v.push_external_arg(false, &mut concrete_args, &mut residual_args, state);
+                    v.push_external_arg(is_single, &mut concrete_args, &mut residual_args, state);
                 }
             }
             for (k, v_opt) in &named_vals {
@@ -1967,7 +2025,13 @@ fn eval_call(
                                 concrete_args.push(flag.clone());
                                 residual_args.push(flag.clone());
                                 AbsVal::Known(item.clone()).push_external_arg(
-                                    matches!(item, Value::Glob { .. }),
+                                    !matches!(
+                                        item,
+                                        Value::Glob {
+                                            no_expand: false,
+                                            ..
+                                        }
+                                    ),
                                     &mut concrete_args,
                                     &mut residual_args,
                                     state,
@@ -1977,7 +2041,12 @@ fn eval_call(
                         }
                         concrete_args.push(flag.clone());
                         residual_args.push(flag);
-                        v.push_external_arg(false, &mut concrete_args, &mut residual_args, state);
+                        v.push_external_arg(
+                            named_is_single_non_glob.get(k).copied().unwrap_or(false),
+                            &mut concrete_args,
+                            &mut residual_args,
+                            state,
+                        );
                     }
                 }
             }
@@ -2115,6 +2184,7 @@ fn eval_call(
 
     // 2b. Handle `run <script>` by inspecting the target script's live requirements and effects.
     if name == "run" {
+        state.mutated_env_keys.insert("last_exit_code".into());
         let raw_target = pos_vals.first().and_then(|v| v.as_string_val());
         if let Some(raw_path) = &raw_target
             && let Some(resolved_path) = resolve_run_script(
@@ -2229,7 +2299,10 @@ fn eval_call(
             }
             let _ = eval_def_body(ctx, bid, &mut closure_scope, pipe_in, guard, state, false);
             ctx.inlining_blocks.remove(&bid);
+        } else {
+            state.mutated_all_env = true;
         }
+        state.mutated_env_keys.insert("last_exit_code".into());
         state.calls.push(ConcreteCall {
             phase: if guard.is_none() { "must" } else { "may" }.into(),
             kind: EffectKind::Unknown,
@@ -2323,6 +2396,21 @@ fn eval_call(
     } else if name == "cd" {
         state.mutated_env_keys.insert("pwd".into());
         state.mutated_env_keys.insert("oldpwd".into());
+    } else if matches!(
+        name.as_str(),
+        "complete"
+            | "run-external"
+            | "exec"
+            | "source"
+            | "eval"
+            | "run-internal"
+            | "tee"
+            | "watch"
+            | "job spawn"
+            | "start"
+    ) || eff.kind == EffectKind::Unknown
+    {
+        state.mutated_env_keys.insert("last_exit_code".into());
     }
 
     // Only inspect and evaluate callback arguments on builtins that can actually invoke a closure
@@ -3326,6 +3414,7 @@ fn eval_try(
             false,
         );
     }
+    state.mutated_env_keys.insert("last_exit_code".into());
     if let Some(catch_e) = call.positional_iter().nth(1) {
         let catch_guard = join_guard(guard, "catch");
         let mut catch_scope = scope.clone();
@@ -3710,7 +3799,14 @@ fn jval_to_plain_string(v: &JVal) -> String {
 }
 
 fn is_bare_ext_glob(arg: &str) -> bool {
-    if arg.is_empty() || arg.starts_with('$') || arg.starts_with('[') || arg.starts_with('{') {
+    if arg.is_empty()
+        || arg.starts_with('$')
+        || arg.starts_with('[')
+        || arg.starts_with('{')
+        || arg.starts_with("...[")
+        || arg.starts_with("...(")
+        || arg.starts_with("...$")
+    {
         return false;
     }
     let mut bracket_depth = 0usize;
@@ -3753,7 +3849,9 @@ fn format_ext_arg(arg: &str) -> String {
     }
     let simple = arg.chars().all(|c| {
         c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | ':' | '@' | '=' | '+' | '-')
-    }) && !arg.starts_with('$');
+    }) && !arg.starts_with('$')
+        && !arg.starts_with('~')
+        && !has_nu_multidot_segment(arg);
     if simple {
         arg.to_string()
     } else {
@@ -5973,9 +6071,16 @@ def main [] {
                 "`{src}`"
             );
             if !src.contains("\"*true\"") {
+                let residual_body: String = plan
+                    .partial_eval
+                    .residual_script
+                    .lines()
+                    .filter(|line| !line.starts_with("#MISE "))
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 assert!(
-                    !plan.partial_eval.residual_script.contains("\"*true\""),
-                    "residual must NOT quote unquoted glob `{src}`: {}",
+                    !residual_body.contains("\"*true\""),
+                    "residual body must NOT quote unquoted glob `{src}`: {}",
                     plan.partial_eval.residual_script
                 );
             }
@@ -6251,5 +6356,318 @@ def main [] {
             run_in_ws(&oldpwd_plan.partial_eval.residual_script),
             run_in_ws(oldpwd_src)
         );
+    }
+
+    #[test]
+    fn type_erased_globs_escalate_while_typed_strings_stay_single_token() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+
+        // Blocker 1 reproducer: `Type::Any` loses `Type::Glob`, so `$glob` after `-e` must
+        // fail closed to `unknown` in BOTH phases (and shadowing `$usage` cannot bypass it).
+        for src in [
+            "let glob: any = (\"*true\" | into glob)\n^git grep -e $glob -- mise.toml",
+            "let glob = (\"*true\" | into glob)\n^git grep -e $glob -- mise.toml",
+            "let usage = { flags: { pat: (\"*true\" | into glob) } }\n^git grep -e $usage.flags.pat -- mise.toml",
+            "let glob: any = (\"*true\" | into glob)\n^jj log -r $glob",
+        ] {
+            let plan = plan_script(&PlanInput {
+                source: src.into(),
+                workspace_root: Some(workspace_root.to_path_buf()),
+                declared_tools: vec!["git".into(), "jj".into()],
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert_eq!(
+                plan.static_audit.verdict, "unknown",
+                "Phase A must escalate `{src}`: {plan:?}"
+            );
+            assert_eq!(
+                plan.partial_eval.verdict, "unknown",
+                "Phase B must escalate `{src}`: {plan:?}"
+            );
+            assert_eq!(
+                plan.analysis.effect_status,
+                EffectStatus::Unknown,
+                "`{src}`"
+            );
+        }
+
+        // Type-erased glob after `--` on `git rev-parse` escalates to `observe`/`external-fs`.
+        let post_dd_any = plan_script(&PlanInput {
+            source: "let glob: any = (\"/etc/hos*\" | into glob)\n^git rev-parse -- $glob".into(),
+            workspace_root: Some(workspace_root.to_path_buf()),
+            declared_tools: vec!["git".into()],
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(post_dd_any.static_audit.verdict, "observe");
+        assert_eq!(post_dd_any.partial_eval.verdict, "observe");
+        assert_eq!(
+            post_dd_any.partial_eval.concrete_calls[0].authority,
+            "external-fs"
+        );
+
+        // Statically typed `string` variable stays strictly single-token (`workspace`) in both phases!
+        let typed_open = plan_script(&PlanInput {
+            source: "let pat: string = $env.PAT\n^git grep -e $pat -- mise.toml".into(),
+            workspace_root: Some(workspace_root.to_path_buf()),
+            declared_tools: vec!["git".into()],
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(typed_open.static_audit.verdict, "workspace");
+        assert_eq!(typed_open.partial_eval.verdict, "workspace");
+        assert_eq!(typed_open.analysis.effect_status, EffectStatus::Effectful);
+
+        let mut vars = BTreeMap::new();
+        vars.insert("PAT".into(), JVal::String("min_version".into()));
+        let typed_closed = plan_script(&PlanInput {
+            source: "let pat: string = $env.PAT\n^git grep -e $pat -- mise.toml".into(),
+            vars,
+            workspace_root: Some(workspace_root.to_path_buf()),
+            declared_tools: vec!["git".into()],
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(typed_closed.analysis.kind, AnalysisKind::Closed);
+        assert_eq!(typed_closed.partial_eval.verdict, "workspace");
+    }
+
+    #[test]
+    fn residual_preserves_multidot_and_tilde_expansion_and_audits_post_dd_globs_in_live_nu() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+
+        // Blocker 4: external globs after `--` on `git rev-parse` (`GitPositionalMode::None`)
+        // escalate to `observe`/`external-fs` in BOTH phases.
+        for src in [
+            "^git rev-parse -- /etc/hos*",
+            "^git rev-parse -- ../*",
+            "^git rev-parse -- /*",
+            "^git rev-parse -- ~root/foo",
+            "^git rev-parse -- ~/foo",
+        ] {
+            let plan = plan_script(&PlanInput {
+                source: src.into(),
+                workspace_root: Some(workspace_root.to_path_buf()),
+                declared_tools: vec!["git".into()],
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert_eq!(plan.static_audit.verdict, "observe", "Phase A `{src}`");
+            assert_eq!(plan.partial_eval.verdict, "observe", "Phase B `{src}`");
+            assert_eq!(
+                plan.partial_eval.concrete_calls[0].authority, "external-fs",
+                "`{src}`"
+            );
+            for call in &plan.partial_eval.concrete_calls {
+                assert!(call.args.iter().all(|a| !a.contains('\0')));
+            }
+            assert!(
+                plan.partial_eval
+                    .concrete_reads
+                    .iter()
+                    .all(|r| !r.contains('\0'))
+            );
+        }
+
+        // Blocker 5: live Nu 0.117 differential execution tests for quoted vs bare multidot and
+        // tilde arguments inside unrolled `for` loops!
+        let run_in_ws = |src: &str| {
+            let out = std::process::Command::new("nu")
+                .current_dir(workspace_root)
+                .args(["-n", "-c", src])
+                .output()
+                .expect("failed to execute `nu`");
+            assert!(
+                out.status.success(),
+                "nu failed on `{src}`: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        for (label, src, expected_verdict, expected_fragment) in [
+            (
+                "quoted_multidot",
+                "for i in [1] { ^git rev-parse -- \".../foo\" }",
+                "workspace",
+                " -- \".../foo\"",
+            ),
+            (
+                "bare_multidot",
+                "for i in [1] { ^git rev-parse -- .../foo }",
+                "workspace",
+                " -- .../foo",
+            ),
+            (
+                "quoted_nested_multidot",
+                "for i in [1] { ^git rev-parse -- \"a/.../b\" }",
+                "workspace",
+                " -- \"a/.../b\"",
+            ),
+            (
+                "bare_nested_multidot",
+                "for i in [1] { ^git rev-parse -- a/.../b }",
+                "workspace",
+                " -- a/.../b",
+            ),
+            (
+                "bare_tilde_user",
+                "for i in [1] { ^git rev-parse -- ~root/foo }",
+                "observe",
+                " -- ~root/foo",
+            ),
+            (
+                "quoted_tilde_user",
+                "for i in [1] { ^git rev-parse -- \"~root/foo\" }",
+                "workspace",
+                " -- \"~root/foo\"",
+            ),
+            (
+                "bare_tilde_home",
+                "for i in [1] { ^git rev-parse -- ~/foo }",
+                "observe",
+                " -- ~/foo",
+            ),
+            (
+                "quoted_tilde_home",
+                "for i in [1] { ^git rev-parse -- \"~/foo\" }",
+                "workspace",
+                " -- \"~/foo\"",
+            ),
+        ] {
+            let plan = plan_script(&PlanInput {
+                source: src.into(),
+                workspace_root: Some(workspace_root.to_path_buf()),
+                declared_tools: vec!["git".into()],
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert_eq!(plan.analysis.kind, AnalysisKind::Closed, "{label}");
+            assert_eq!(plan.partial_eval.verdict, expected_verdict, "{label}");
+            assert!(
+                plan.partial_eval.residual_parses,
+                "{label}: {}",
+                plan.partial_eval.residual_script
+            );
+            assert!(
+                plan.partial_eval
+                    .residual_script
+                    .contains(expected_fragment),
+                "{label}: expected `{expected_fragment}` in residual:\n{}",
+                plan.partial_eval.residual_script
+            );
+            let orig_out = run_in_ws(src);
+            let res_out = run_in_ws(&plan.partial_eval.residual_script);
+            assert_eq!(
+                res_out, orig_out,
+                "{label}: residual stdout diverged from original!\n  residual: {}",
+                plan.partial_eval.residual_script
+            );
+        }
+    }
+
+    #[test]
+    fn external_execution_invalidates_last_exit_code_in_residual_and_strict_plan() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+
+        // Blocker 6 reproducer (both uppercase and lowercase `$env.last_exit_code`):
+        // `--var LAST_EXIT_CODE=2` MUST NOT prune the branch guarded on `$env.LAST_EXIT_CODE == 0`
+        // after `^git rev-parse --short HEAD` executes!
+        for var_expr in ["$env.LAST_EXIT_CODE", "$env.last_exit_code"] {
+            let src = format!(
+                "for i in [1] {{ ^git rev-parse --short HEAD }}\nif {var_expr} == 0 {{\n    ^git grep -Otrue -- config_root mise.toml\n}}"
+            );
+            let mut vars = BTreeMap::new();
+            vars.insert("LAST_EXIT_CODE".into(), JVal::Number(2.into()));
+            let plan = plan_script(&PlanInput {
+                source: src.clone(),
+                vars,
+                workspace_root: Some(workspace_root.to_path_buf()),
+                declared_tools: vec!["git".into()],
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert_eq!(
+                plan.partial_eval.verdict, "unknown",
+                "stale LAST_EXIT_CODE must NOT prune `-Otrue` branch for `{var_expr}`: {plan:?}"
+            );
+            assert_eq!(
+                plan.analysis.effect_status,
+                EffectStatus::Unknown,
+                "`{var_expr}`"
+            );
+            assert!(
+                plan.partial_eval.residual_script.contains(var_expr),
+                "residual must preserve `{var_expr}` check:\n{}",
+                plan.partial_eval.residual_script
+            );
+            assert!(
+                plan.partial_eval
+                    .concrete_calls
+                    .iter()
+                    .any(|c| c.command == "git grep" && c.kind == EffectKind::Unknown),
+                "expected `git grep` Unknown call in {:?}",
+                plan.partial_eval.concrete_calls
+            );
+        }
+
+        // Live Nu 0.117 differential test: `print $env.LAST_EXIT_CODE` after `^git rev-parse`
+        // with `--var LAST_EXIT_CODE=2` prints `<sha>\n0\n` in BOTH original and residual!
+        let diff_src = "for i in [1] { ^git rev-parse --short HEAD }\nprint $env.LAST_EXIT_CODE";
+        let mut vars = BTreeMap::new();
+        vars.insert("LAST_EXIT_CODE".into(), JVal::Number(2.into()));
+        let diff_plan = plan_script(&PlanInput {
+            source: diff_src.into(),
+            vars,
+            workspace_root: Some(workspace_root.to_path_buf()),
+            declared_tools: vec!["git".into()],
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(diff_plan.analysis.kind, AnalysisKind::Closed);
+        assert!(diff_plan.partial_eval.residual_parses);
+        assert!(
+            diff_plan
+                .partial_eval
+                .residual_script
+                .contains("$env.LAST_EXIT_CODE"),
+            "must NOT fold stale `$env.LAST_EXIT_CODE`:\n{}",
+            diff_plan.partial_eval.residual_script
+        );
+        assert!(
+            !diff_plan
+                .partial_eval
+                .concrete_env
+                .contains_key("LAST_EXIT_CODE"),
+            "invalidated LAST_EXIT_CODE should not be pinned as a stale `#MISE env` input"
+        );
+        let run_in_ws = |src: &str| {
+            let out = std::process::Command::new("nu")
+                .current_dir(workspace_root)
+                .env("LAST_EXIT_CODE", "2")
+                .args(["-n", "-c", src])
+                .output()
+                .expect("failed to execute `nu`");
+            assert!(
+                out.status.success(),
+                "nu failed on `{src}`: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let orig_out = run_in_ws(diff_src);
+        let res_out = run_in_ws(&diff_plan.partial_eval.residual_script);
+        assert_eq!(orig_out.lines().last(), Some("0"));
+        assert_eq!(res_out, orig_out);
     }
 }

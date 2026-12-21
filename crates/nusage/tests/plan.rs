@@ -3307,5 +3307,374 @@ cmd "plugin" effect="read" {
     assert_eq!(String::from_utf8_lossy(&orig_cd_run.stdout), "/tmp\n");
     assert_eq!(String::from_utf8_lossy(&res_cd_run.stdout), "/tmp\n");
 
+    // 28. Re-review #9 Blocker 1: type-erased `Type::Any` globs fail strict mode (`unknown`),
+    //     while statically typed `string` variables remain strictly single-token (`workspace`).
+    let any_glob_script = dir.join("git_grep_any_glob.nu");
+    std::fs::write(
+        &any_glob_script,
+        "#!/usr/bin/env nus\nlet glob: any = (\"*true\" | into glob)\n^git grep -e $glob -- mise.toml\n",
+    )
+    .unwrap();
+    let any_glob_cli = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "plan",
+            "--strict",
+            "--tool",
+            "git",
+            "--workspace",
+            workspace_root.to_str().unwrap(),
+            any_glob_script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        any_glob_cli.status.code(),
+        Some(1),
+        "Re-review #9 Blocker 1: type-erased glob must fail strict mode: stdout={}",
+        String::from_utf8_lossy(&any_glob_cli.stdout)
+    );
+    let any_glob_json: serde_json::Value = serde_json::from_slice(&any_glob_cli.stdout).unwrap();
+    assert_eq!(any_glob_json["static_audit"]["verdict"], json!("unknown"));
+    assert_eq!(any_glob_json["partial_eval"]["verdict"], json!("unknown"));
+
+    let typed_pat_script = dir.join("git_grep_typed_pat.nu");
+    std::fs::write(
+        &typed_pat_script,
+        "#!/usr/bin/env nus\nlet pat: string = $env.PAT\n^git grep -e $pat -- mise.toml\n",
+    )
+    .unwrap();
+    let typed_pat_cli = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "plan",
+            "--strict",
+            "--tool",
+            "git",
+            "--workspace",
+            workspace_root.to_str().unwrap(),
+            typed_pat_script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        typed_pat_cli.status.success(),
+        "Re-review #9 Blocker 1: statically typed string pattern should pass strict mode: stderr={} stdout={}",
+        String::from_utf8_lossy(&typed_pat_cli.stderr),
+        String::from_utf8_lossy(&typed_pat_cli.stdout)
+    );
+    let typed_pat_json: serde_json::Value = serde_json::from_slice(&typed_pat_cli.stdout).unwrap();
+    assert_eq!(
+        typed_pat_json["static_audit"]["verdict"],
+        json!("workspace")
+    );
+    assert_eq!(
+        typed_pat_json["partial_eval"]["verdict"],
+        json!("workspace")
+    );
+
+    // 29. Re-review #9 Blocker 2: competing sigil declaration MUST NOT suppress external dispatch
+    //     in either spec load order, while single-spec sigil + external_subcommand keeps precision.
+    let gql_ext_only = dir.join("gql_ext_b2.usage.kdl");
+    std::fs::write(
+        &gql_ext_only,
+        "bin \"gql\"\ncmd \"plugin\" effect=\"read\" {\n    external_subcommand #true\n    cmd \"viewer\" effect=\"read\"\n}\n",
+    )
+    .unwrap();
+    let gql_sigil_only = dir.join("gql_sigil_b2.usage.kdl");
+    std::fs::write(
+        &gql_sigil_only,
+        "bin \"gql\"\ncmd \"plugin\" effect=\"read\" {\n    arg \"[env]\" sigil=\"@\"\n    cmd \"viewer\" effect=\"read\"\n}\n",
+    )
+    .unwrap();
+    let gql_sigil_call = dir.join("gql_plugin_sigil_danger.nu");
+    std::fs::write(
+        &gql_sigil_call,
+        "#!/usr/bin/env nus\n^gql plugin @danger viewer\n",
+    )
+    .unwrap();
+    for (label, first_spec, second_spec) in [
+        ("ext_then_sigil", &gql_ext_only, &gql_sigil_only),
+        ("sigil_then_ext", &gql_sigil_only, &gql_ext_only),
+    ] {
+        let strict = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args([
+                "plan",
+                "--strict",
+                "--tool",
+                "gql",
+                "--spec",
+                first_spec.to_str().unwrap(),
+                "--spec",
+                second_spec.to_str().unwrap(),
+                gql_sigil_call.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            strict.status.code(),
+            Some(1),
+            "Re-review #9 Blocker 2 ({label}): competing sigil must fail strict mode: stdout={}",
+            String::from_utf8_lossy(&strict.stdout)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&strict.stdout).unwrap();
+        assert_eq!(
+            parsed["partial_eval"]["verdict"],
+            json!("unknown"),
+            "{label}"
+        );
+    }
+    let gql_combined_sigil = dir.join("gql_combined_b2.usage.kdl");
+    std::fs::write(
+        &gql_combined_sigil,
+        "bin \"gql\"\ncmd \"plugin\" effect=\"read\" {\n    external_subcommand #true\n    arg \"[env]\" sigil=\"@\"\n    cmd \"viewer\" effect=\"read\"\n}\n",
+    )
+    .unwrap();
+    let combined_cli = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "plan",
+            "--strict",
+            "--tool",
+            "gql",
+            "--spec",
+            gql_combined_sigil.to_str().unwrap(),
+            gql_sigil_call.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        combined_cli.status.success(),
+        "Re-review #9 Blocker 2: single-spec sigil should pass strict mode: stdout={}",
+        String::from_utf8_lossy(&combined_cli.stdout)
+    );
+    let combined_json: serde_json::Value = serde_json::from_slice(&combined_cli.stdout).unwrap();
+    assert_eq!(combined_json["partial_eval"]["verdict"], json!("workspace"));
+
+    // 30. Re-review #9 Blocker 3: `git rev-parse` abbreviations (`--pref`, `--def`, `--git-p`)
+    //     MUST fail closed and never swallow `--resolve-git-dir /etc/hosts`.
+    for (file, opt) in [
+        ("git_rev_parse_pref.nu", "--pref"),
+        ("git_rev_parse_def.nu", "--def"),
+        ("git_rev_parse_gitp.nu", "--git-p"),
+    ] {
+        let p = dir.join(file);
+        std::fs::write(
+            &p,
+            format!("#!/usr/bin/env nus\n^git rev-parse {opt} --resolve-git-dir /etc/hosts\n"),
+        )
+        .unwrap();
+        let strict = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args([
+                "plan",
+                "--strict",
+                "--tool",
+                "git",
+                "--workspace",
+                workspace_root.to_str().unwrap(),
+                p.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            strict.status.code(),
+            Some(1),
+            "Re-review #9 Blocker 3 ({opt}): must fail strict mode: stdout={}",
+            String::from_utf8_lossy(&strict.stdout)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&strict.stdout).unwrap();
+        assert_eq!(parsed["partial_eval"]["verdict"], json!("unknown"), "{opt}");
+        assert!(
+            parsed["partial_eval"]["concrete_reads"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|v| v == "/etc/hosts")),
+            "Re-review #9 Blocker 3 ({opt}): expected `/etc/hosts` in concrete_reads: {parsed}"
+        );
+    }
+
+    // 31. Re-review #9 Blocker 4: external globs after `--` on `git rev-parse` audit as
+    //     `observe`/`external-fs` in both phases.
+    for (file, pat) in [
+        ("git_rev_parse_glob_etc.nu", "/etc/hos*"),
+        ("git_rev_parse_glob_parent.nu", "../*"),
+        ("git_rev_parse_glob_root.nu", "/*"),
+    ] {
+        let p = dir.join(file);
+        std::fs::write(&p, format!("#!/usr/bin/env nus\n^git rev-parse -- {pat}\n")).unwrap();
+        let cli = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args([
+                "plan",
+                "--strict",
+                "--tool",
+                "git",
+                "--workspace",
+                workspace_root.to_str().unwrap(),
+                p.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            cli.status.success(),
+            "{file}: stderr={}",
+            String::from_utf8_lossy(&cli.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&cli.stdout).unwrap();
+        assert_eq!(
+            parsed["static_audit"]["verdict"],
+            json!("observe"),
+            "{file}"
+        );
+        assert_eq!(
+            parsed["partial_eval"]["verdict"],
+            json!("observe"),
+            "{file}"
+        );
+        assert_eq!(
+            parsed["partial_eval"]["concrete_calls"][0]["authority"],
+            json!("external-fs"),
+            "{file}"
+        );
+    }
+
+    // 32. Re-review #9 Blocker 5: residual emission preserves Nu multidot and tilde expansion
+    //     semantics with exact live Nu 0.117 stdout equivalence, and audits `~root/foo` externally.
+    for (file, body, expected_verdict) in [
+        (
+            "git_rev_parse_quoted_multidot.nu",
+            "#!/usr/bin/env nus\nfor i in [1] { ^git rev-parse -- \".../foo\" }\n",
+            "workspace",
+        ),
+        (
+            "git_rev_parse_bare_tilde.nu",
+            "#!/usr/bin/env nus\nfor i in [1] { ^git rev-parse -- ~root/foo }\n",
+            "observe",
+        ),
+    ] {
+        let p = dir.join(file);
+        std::fs::write(&p, body).unwrap();
+        let cli = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args([
+                "plan",
+                "--strict",
+                "--tool",
+                "git",
+                "--workspace",
+                workspace_root.to_str().unwrap(),
+                p.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            cli.status.success(),
+            "{file}: stderr={}",
+            String::from_utf8_lossy(&cli.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&cli.stdout).unwrap();
+        assert_eq!(
+            parsed["partial_eval"]["verdict"],
+            json!(expected_verdict),
+            "{file}"
+        );
+        let residual = parsed["partial_eval"]["residual_script"]
+            .as_str()
+            .expect("residual_script");
+        let orig_run = Command::new("nu")
+            .current_dir(workspace_root)
+            .args(["-n", p.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let res_run = Command::new("nu")
+            .current_dir(workspace_root)
+            .args(["-n", "-c", residual])
+            .output()
+            .unwrap();
+        assert!(orig_run.status.success() && res_run.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&res_run.stdout),
+            String::from_utf8_lossy(&orig_run.stdout),
+            "{file}: residual stdout diverged:\n{residual}"
+        );
+    }
+
+    // 33. Re-review #9 Blocker 6: external execution invalidates `$env.LAST_EXIT_CODE` so stale
+    //     `--var LAST_EXIT_CODE=2` never prunes a reachable `-Otrue` branch or diverges in Nu.
+    let lec_branch_script = dir.join("last_exit_code_pager.nu");
+    std::fs::write(
+        &lec_branch_script,
+        "#!/usr/bin/env nus\nfor i in [1] { ^git rev-parse --short HEAD }\nif $env.LAST_EXIT_CODE == 0 {\n    ^git grep -Otrue -- config_root mise.toml\n}\n",
+    )
+    .unwrap();
+    let lec_branch_cli = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "plan",
+            "--strict",
+            "--tool",
+            "git",
+            "--workspace",
+            workspace_root.to_str().unwrap(),
+            "--var",
+            "LAST_EXIT_CODE=2",
+            lec_branch_script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        lec_branch_cli.status.code(),
+        Some(1),
+        "Re-review #9 Blocker 6: stale LAST_EXIT_CODE must fail strict mode: stdout={}",
+        String::from_utf8_lossy(&lec_branch_cli.stdout)
+    );
+    let lec_branch_json: serde_json::Value =
+        serde_json::from_slice(&lec_branch_cli.stdout).unwrap();
+    assert_eq!(lec_branch_json["partial_eval"]["verdict"], json!("unknown"));
+
+    let lec_diff_script = dir.join("last_exit_code_diff.nu");
+    std::fs::write(
+        &lec_diff_script,
+        "#!/usr/bin/env nus\nfor i in [1] { ^git rev-parse --short HEAD }\nprint $env.LAST_EXIT_CODE\n",
+    )
+    .unwrap();
+    let lec_diff_cli = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "plan",
+            "--strict",
+            "--tool",
+            "git",
+            "--workspace",
+            workspace_root.to_str().unwrap(),
+            "--var",
+            "LAST_EXIT_CODE=2",
+            lec_diff_script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        lec_diff_cli.status.success(),
+        "Re-review #9 Blocker 6 diff: stderr={}",
+        String::from_utf8_lossy(&lec_diff_cli.stderr)
+    );
+    let lec_diff_json: serde_json::Value = serde_json::from_slice(&lec_diff_cli.stdout).unwrap();
+    let lec_diff_res = lec_diff_json["partial_eval"]["residual_script"]
+        .as_str()
+        .unwrap();
+    let orig_lec_run = Command::new("nu")
+        .current_dir(workspace_root)
+        .env("LAST_EXIT_CODE", "2")
+        .args(["-n", lec_diff_script.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let res_lec_run = Command::new("nu")
+        .current_dir(workspace_root)
+        .env("LAST_EXIT_CODE", "2")
+        .args(["-n", "-c", lec_diff_res])
+        .output()
+        .unwrap();
+    assert!(orig_lec_run.status.success() && res_lec_run.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&orig_lec_run.stdout).lines().last(),
+        Some("0")
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&res_lec_run.stdout),
+        String::from_utf8_lossy(&orig_lec_run.stdout)
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
