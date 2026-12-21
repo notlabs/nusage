@@ -1740,3 +1740,155 @@ let undeclared_raised = (try {{ tool run --mode crash; false }} catch {{ true }}
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn decoded_strict_raises_defect_when_neither_plugin_nor_nus_is_available() {
+    let Some(nu) = find_nu() else {
+        eprintln!("skipped: nu is not available");
+        return;
+    };
+    let dir = temp_dir("missing-nus");
+    let bin_dir = dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let fake_bin = bin_dir.join("strictbin");
+    std::fs::write(
+        &fake_bin,
+        "#!/bin/sh\nprintf '{\"ok\":\"wrong_type\"}\\n'\n",
+    )
+    .unwrap();
+    make_executable(&fake_bin);
+
+    std::fs::write(
+        dir.join("schemas/out.schema.json"),
+        r#"{"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}}}"#,
+    )
+    .unwrap();
+    let spec_path = dir.join("strictbin.usage.kdl");
+    std::fs::write(
+        &spec_path,
+        r#"name "strictbin"
+bin "strictbin"
+cmd "go" {
+    output "json" framing="json" default=#true {
+        schema file="schemas/out.schema.json"
+    }
+    nusage-error "Boom" code=2 channel="none"
+}
+"#,
+    )
+    .unwrap();
+    let mod_path = dir.join("strictbin.nu");
+    let generated = generate_with(&spec_path, Some(&mod_path), &[], None).unwrap();
+    assert!(
+        !generated.contains("mktemp"),
+        "strict helpers must not create temp files:\n{generated}"
+    );
+    std::fs::write(&mod_path, &generated).unwrap();
+
+    // Resolve the actual `nu` binary (not a mise command-wrapper/shim that would re-inject `nus` into PATH).
+    let real_nu_out = Command::new(&nu)
+        .args(["-n", "-c", "$nu.current-exe"])
+        .output()
+        .unwrap();
+    assert!(
+        real_nu_out.status.success(),
+        "failed to resolve real nu exe: {real_nu_out:?}"
+    );
+    let real_nu = String::from_utf8_lossy(&real_nu_out.stdout)
+        .trim()
+        .to_string();
+
+    // Run Nu with PATH stripped of any directory containing `nus` (keeping `bin_dir` + system bins).
+    let clean_paths: Vec<PathBuf> = std::iter::once(bin_dir)
+        .chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .filter(|p| !p.join("nus").exists() && !p.join("nus.exe").exists()),
+        )
+        .collect();
+    let joined = std::env::join_paths(clean_paths).unwrap();
+    let script = format!(
+        r#"use {:?} *; try {{ strictbin go; "SILENTLY_ACCEPTED" }} catch {{|e| $e.msg }}"#,
+        mod_path.to_string_lossy()
+    );
+    let out = Command::new(&real_nu)
+        .args(["-n", "-c", &script])
+        .env("PATH", joined)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let msg = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !msg.contains("SILENTLY_ACCEPTED"),
+        "nus decoded-strict must NOT silently accept invalid payload when nus is missing: {msg}"
+    );
+    assert!(
+        msg.contains("neither `nu_plugin_nus` nor `nus` on PATH is available"),
+        "expected clear Defect message, got: {msg}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn large_schema_exceeding_argv_limit_validates_without_argument_list_too_long() {
+    if find_nu().is_none() {
+        eprintln!("skipped: nu is not available");
+        return;
+    }
+    let dir = temp_dir("large-schema");
+    let mut props = serde_json::Map::new();
+    props.insert("ok".into(), json!({"type": "boolean"}));
+    // Generate >140 KB schema (exceeding Linux MAX_ARG_STRLEN = 128 KiB).
+    for i in 0..1600 {
+        props.insert(
+            format!("field_{i:04}"),
+            json!({
+                "type": "string",
+                "description": format!("padding description number {i:04} to exceed 140KB argv limit cleanly")
+            }),
+        );
+    }
+    let schema_text = serde_json::to_string(&json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "required": ["ok"],
+        "properties": props
+    }))
+    .unwrap();
+    assert!(
+        schema_text.len() > 140_000,
+        "expected >140 KB schema, got {} bytes",
+        schema_text.len()
+    );
+    std::fs::write(dir.join("schemas/huge.schema.json"), &schema_text).unwrap();
+
+    let script = dir.join("huge.nu");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env nus
+#USAGE output "json" framing="json" default=#true {
+#USAGE   schema file="schemas/huge.schema.json"
+#USAGE }
+{ok: true}
+"#,
+    )
+    .unwrap();
+
+    let nus = env!("CARGO_BIN_EXE_nus");
+    let out = Command::new(nus).arg(&script).output().unwrap();
+    assert!(
+        out.status.success(),
+        "large schema script failed (E2BIG?)\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed, json!({"ok": true}));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

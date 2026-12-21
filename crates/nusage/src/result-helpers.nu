@@ -6,12 +6,35 @@ def "nus decoded-strict" [
     decode: closure
     --lines
 ]: nothing -> any {
-    if (which nus | where type == external | is-not-empty) {
-        let file = mktemp --tmpdir nusage-XXXXXX.schema.json
-        $schema | save --force $file
+    if (which "nus validate" | where type == plugin | is-not-empty) {
+        let findings = try {
+            if $lines {
+                $text | nus validate --schema-json $schema --lines -
+            } else {
+                $text | nus validate --schema-json $schema -
+            }
+        } catch {|val_err|
+            error make --unspanned {
+                msg: $"the payload could not be held to its schema: ($val_err.msg)"
+            }
+        }
+        if ($findings | is-not-empty) {
+            let report = $findings
+            | each {|f|
+                if $f.line != null {
+                    $"($f.document):($f.line):($f.path): ($f.what)"
+                } else {
+                    $"($f.document):($f.path): ($f.what)"
+                }
+            }
+            | str join (char nl)
+            error make --unspanned {
+                msg: $"the payload does not match its schema\n($report)"
+            }
+        }
+    } else if (which --all nus | where type == external | is-not-empty) {
         let flags = if $lines { [--lines] } else { [] }
-        let checked = $text | ^nus validate $file - ...$flags | complete
-        rm --force $file
+        let checked = $text | ^nus validate --schema-json $schema - ...$flags | complete
         match $checked.exit_code {
             0 => {}
             1 => {
@@ -24,6 +47,10 @@ def "nus decoded-strict" [
                     msg: $"the payload could not be held to its schema: nus validate exited ($checked.exit_code)\n($checked.stderr | str trim)"
                 }
             }
+        }
+    } else {
+        error make --unspanned {
+            msg: "the payload could not be held to its schema: neither `nu_plugin_nus` nor `nus` on PATH is available"
         }
     }
     $text | do $decode

@@ -18,17 +18,26 @@ pub(crate) fn with_context(
     script: &Path,
     context: &crate::SpecContext,
 ) -> Result<Value, Diagnostic> {
+    with_context_in(script, context, None)
+}
+
+pub(crate) fn with_context_in(
+    script: &Path,
+    context: &crate::SpecContext,
+    caller_env: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<Value, Diagnostic> {
     let script =
         std::path::absolute(script).map_err(|err| Diagnostic::new(script, err.to_string()))?;
     let source = std::fs::read_to_string(&script)
         .map_err(|err| Diagnostic::new(&script, format!("cannot read: {err}")))?;
-    let analysis = crate::prelude::analyze_with_context(
+    let analysis = crate::prelude::analyze_with_context_in_env(
         &script,
         &source,
         &Texts::new(),
         &[],
         None,
         Some(context),
+        caller_env,
     )?;
     let calls: Vec<_> = analysis
         .calls

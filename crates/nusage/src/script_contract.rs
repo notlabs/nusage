@@ -43,7 +43,8 @@ impl SchemaRunner {
     }
 
     /// Build a single-line-safe Nu expression invoking `nus schema-value` on `$val_var`.
-    /// When `from_json` is true, `$val_var` is raw JSON/JSONL text; otherwise it is a native Nu value.
+    /// When `nu_plugin_nus` is loaded, runs `nus schema-value` in-process directly on the native Nu value (zero NUON round-trip or fork); otherwise falls back to the CLI binary.
+    /// When `emit == "nuon"`, evaluates directly to the decoded native Nu value.
     fn check_expr(
         &self,
         val_var: &str,
@@ -60,32 +61,53 @@ impl SchemaRunner {
             Self::Runtime { .. } => crate::interpret::written_schema(schema).ok(),
             Self::Portable => None,
         };
-        let (pipe_input, schema_flag) = match cached {
+        let (plugin_pipe_input, plugin_schema_flag, cli_pipe_input, cli_schema_flag) = match cached
+        {
             Some(path) => {
-                let input = if from_json {
+                let flag = format!(" --schema {}", nusage_nu::word(&path.to_string_lossy()));
+                let cli_in = if from_json {
                     format!("${val_var}")
                 } else {
                     format!("(${val_var} | to nuon)")
                 };
-                (
-                    input,
-                    format!(" --schema {}", nusage_nu::word(&path.to_string_lossy())),
-                )
+                (format!("${val_var}"), flag.clone(), cli_in, flag)
             }
             None => {
                 let schema_lit = nu_string_literal(schema);
-                let field = if from_json { "text" } else { "value" };
-                (
-                    format!("({{schema: {schema_lit}, {field}: ${val_var}}} | to nuon)"),
-                    String::new(),
-                )
+                if schema.len() > 32 * 1024 {
+                    // Large schema in a portable module: pass via stdin NUON envelope to avoid E2BIG on CLI argv.
+                    let field = if from_json { "text" } else { "value" };
+                    let env_rec = format!("{{schema: {schema_lit}, {field}: ${val_var}}}");
+                    (
+                        env_rec.clone(),
+                        String::new(),
+                        format!("({env_rec} | to nuon)"),
+                        String::new(),
+                    )
+                } else {
+                    let flag = format!(" --schema-json {schema_lit}");
+                    let cli_in = if from_json {
+                        format!("${val_var}")
+                    } else {
+                        format!("(${val_var} | to nuon)")
+                    };
+                    (format!("${val_var}"), flag.clone(), cli_in, flag)
+                }
             }
         };
-        let cmd = format!(
-            "^{exe} schema-value{schema_flag}{lines_flag}{from_json_flag} --emit {emit} --label {label}"
+        let plugin_cmd = format!(
+            "{plugin_pipe_input} | nus schema-value{plugin_schema_flag}{lines_flag}{from_json_flag} --emit {emit} --label {label}"
         );
+        let cli_cmd = format!(
+            "^{exe} schema-value{cli_schema_flag}{lines_flag}{from_json_flag} --emit {emit} --label {label}"
+        );
+        let cli_out = match emit {
+            "nuon" => "($__nusage_chk.stdout | from nuon)",
+            "none" => "null",
+            _ => "$__nusage_chk.stdout",
+        };
         format!(
-            "(do {{ let __nusage_chk = ({pipe_input} | {cmd} | complete); if $__nusage_chk.exit_code != 0 {{ error make --unspanned {{msg: ($__nusage_chk.stderr | str trim)}} }}; $__nusage_chk.stdout }})"
+            "(if (which \"nus schema-value\" | where type == plugin | is-not-empty) {{ {plugin_cmd} }} else {{ let __nusage_chk = ({cli_pipe_input} | {cli_cmd} | complete); if $__nusage_chk.exit_code != 0 {{ error make --unspanned {{msg: ($__nusage_chk.stderr | str trim)}} }}; {cli_out} }})"
         )
     }
 }
@@ -195,8 +217,8 @@ pub(crate) fn input_stmts(
     };
     if let Some(schema) = input.schema.as_deref() {
         let lines = input.framing == Framing::Jsonl;
-        let check = runner.check_expr("__nusage_in_val", schema, lines, false, "nuon", "input");
-        let checked_expr = format!("({check} | from nuon)");
+        let checked_expr =
+            runner.check_expr("__nusage_in_val", schema, lines, false, "nuon", "input");
         let body = if input.required {
             format!(
                 "(if $__nusage_in_raw.absent {{ error make --unspanned {{msg: \"missing required pipeline input\"}} }} else {{ {checked_expr} }})"
@@ -510,16 +532,15 @@ fn enforce_value_expr(
         let lines = contract.framing == Framing::Jsonl;
         return match mode {
             BoundaryMode::InProcess => {
-                let native_check =
+                let native_branch =
                     runner.check_expr(val_var, schema, lines, false, "nuon", "output");
-                let native_branch = format!("({native_check} | from nuon)");
                 if accepts_string {
                     native_branch
                 } else {
                     let text_check =
                         runner.check_expr(val_var, schema, lines, true, "nuon", "output");
                     format!(
-                        "(if (${val_var} | describe) == \"string\" {{ {text_check} | from nuon }} else {{ {native_branch} }})"
+                        "(if (${val_var} | describe) == \"string\" {{ {text_check} }} else {{ {native_branch} }})"
                     )
                 }
             }
@@ -527,7 +548,7 @@ fn enforce_value_expr(
                 let native_check =
                     runner.check_expr(val_var, schema, lines, false, "json", "output");
                 let native_branch = format!(
-                    "let __nusage_emit = {native_check}; if ($__nusage_emit | is-empty) {{ null }} else {{ print -n $__nusage_emit; null }}"
+                    "let __nusage_emit = {native_check}; if ($__nusage_emit | is-empty) {{ null }} else if ($__nusage_emit | str ends-with (char nl)) {{ print -n $__nusage_emit; null }} else {{ print $__nusage_emit; null }}"
                 );
                 if accepts_string {
                     format!("(do {{ {native_branch} }})")

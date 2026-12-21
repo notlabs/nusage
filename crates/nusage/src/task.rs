@@ -74,10 +74,11 @@ pub(crate) fn single_task(args: &[String]) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub(crate) fn resolve(
+pub(crate) fn resolve_in_env(
     target: &Path,
     supplied: Option<&MiseContext>,
     dir: &Path,
+    env: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<MiseTaskContext, Diagnostic> {
     let name = task_name(target)?;
     if let Some(context) = supplied {
@@ -96,26 +97,31 @@ pub(crate) fn resolve(
         }
         return Ok(task.clone());
     }
-    query(target, dir, &[])
+    query_with_usage_in(target, dir, &[], env).map(|(task, _)| task)
 }
 
-pub(crate) fn query(
+pub(crate) fn query_with_usage_in(
     target: &Path,
     dir: &Path,
     context: &[&str],
-) -> Result<MiseTaskContext, Diagnostic> {
-    query_with_usage(target, dir, context).map(|(task, _)| task)
-}
-
-pub(crate) fn query_with_usage(
-    target: &Path,
-    dir: &Path,
-    context: &[&str],
+    env: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<(MiseTaskContext, Option<String>), Diagnostic> {
     let name = task_name(target)?;
-    let output = std::process::Command::new("mise")
-        .args(context).args(["tasks","info","--json","--",name]).current_dir(dir).output()
-        .map_err(|e| Diagnostic::new(target,format!("cannot resolve Mise task `{name}`: `mise` is not available on PATH or could not start ({e})")))?;
+    let mut cmd = std::process::Command::new("mise");
+    cmd.args(context)
+        .args(["tasks", "info", "--json", "--", name])
+        .current_dir(dir);
+    if let Some(vars) = env {
+        cmd.env_clear().envs(vars);
+    }
+    let output = cmd.output().map_err(|e| {
+        Diagnostic::new(
+            target,
+            format!(
+                "cannot resolve Mise task `{name}`: `mise` is not available on PATH or could not start ({e})"
+            ),
+        )
+    })?;
     if !output.status.success() {
         return Err(Diagnostic::new(
             target,
@@ -292,10 +298,6 @@ impl TaskUsage {
     }
     pub fn parser(&self, facts: &nusage_spec::SpecContext) -> usage::parse::Parser<'_> {
         facts.offline_parser(&self.spec)
-    }
-
-    pub fn live_parser(&self) -> usage::parse::Parser<'_> {
-        usage::parse::Parser::new(&self.spec)
     }
     /// Bind fileless tasks like scripts.
     /// Use the canonical command path after resolving aliases and defaults.

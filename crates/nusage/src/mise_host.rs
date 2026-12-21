@@ -93,8 +93,9 @@ pub(crate) fn task_binding() -> Result<Option<Map<String, Value>>, String> {
     task_binding_from(|name| std::env::var_os(name))
 }
 
-fn task_binding_from(
-    get: impl Fn(&str) -> Option<OsString>,
+/// [`task_binding`], reading environment variables from `get` (for plugin callers whose environment differs from the plugin process's).
+pub(crate) fn task_binding_from(
+    mut get: impl FnMut(&str) -> Option<OsString>,
 ) -> Result<Option<Map<String, Value>>, String> {
     let raw_vars = get("NUS_MISE_VARS");
     let raw_mise = get("NUS_MISE");
@@ -226,17 +227,23 @@ enum MiseTaskInfoQuery {
     Unavailable,
 }
 
-fn query_mise_task_info(dir: &Path, name: &str) -> MiseTaskInfoQuery {
+fn query_mise_task_info(
+    dir: &Path,
+    name: &str,
+    env: Option<&BTreeMap<String, String>>,
+) -> MiseTaskInfoQuery {
     let dir = if dir.as_os_str().is_empty() {
         Path::new(".")
     } else {
         dir
     };
-    let output = match Process::new("mise")
-        .args(["tasks", "info", "--json", "--", name])
-        .current_dir(dir)
-        .output()
-    {
+    let mut cmd = Process::new("mise");
+    cmd.args(["tasks", "info", "--json", "--", name])
+        .current_dir(dir);
+    if let Some(vars) = env {
+        cmd.env_clear().envs(vars);
+    }
+    let output = match cmd.output() {
         Ok(out) => out,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return MiseTaskInfoQuery::Unavailable;
@@ -272,18 +279,20 @@ fn query_mise_task_info(dir: &Path, name: &str) -> MiseTaskInfoQuery {
     }
 }
 
-fn query_mise_tasks(dir: &Path) -> MiseTasksQuery {
+fn query_mise_tasks(dir: &Path, env: Option<&BTreeMap<String, String>>) -> MiseTasksQuery {
     // A filename such as `select.nu` has the empty path as its parent.
     let dir = if dir.as_os_str().is_empty() {
         Path::new(".")
     } else {
         dir
     };
-    let output = match Process::new("mise")
-        .args(["tasks", "ls", "--all", "--hidden", "--json"])
-        .current_dir(dir)
-        .output()
-    {
+    let mut cmd = Process::new("mise");
+    cmd.args(["tasks", "ls", "--all", "--hidden", "--json"])
+        .current_dir(dir);
+    if let Some(vars) = env {
+        cmd.env_clear().envs(vars);
+    }
+    let output = match cmd.output() {
         Ok(out) => out,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return MiseTasksQuery::Unavailable;
@@ -541,12 +550,13 @@ fn require_resolved_template_usage(
 
 fn ensure_task_listing<'a>(
     probe_dir: &Path,
+    env: Option<&BTreeMap<String, String>>,
     cached: &'a mut Option<Vec<MiseListedTask>>,
     on_unavailable: impl FnOnce() -> Diagnostic,
     on_failed: impl FnOnce(String) -> Diagnostic,
 ) -> Result<&'a [MiseListedTask], Diagnostic> {
     if cached.is_none() {
-        match query_mise_tasks(probe_dir) {
+        match query_mise_tasks(probe_dir, env) {
             MiseTasksQuery::Ok(tasks) => *cached = Some(tasks),
             MiseTasksQuery::Unavailable => return Err(on_unavailable()),
             MiseTasksQuery::Failed(detail) => return Err(on_failed(detail)),
@@ -555,9 +565,23 @@ fn ensure_task_listing<'a>(
     Ok(cached.as_deref().unwrap_or(&[]))
 }
 
+fn discovery_dir(root: &Path) -> PathBuf {
+    let probe = if root.is_dir() {
+        root
+    } else {
+        root.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+    };
+    std::fs::canonicalize(probe)
+        .or_else(|_| std::path::absolute(probe))
+        .unwrap_or_else(|_| probe.to_path_buf())
+}
+
 fn resolve_live_templates(
     root: &Path,
     refs: Vec<(PathBuf, String, usize)>,
+    env: Option<&BTreeMap<String, String>>,
     cached: &mut Option<Vec<MiseListedTask>>,
 ) -> Result<BTreeMap<String, SuppliedTemplate>, Diagnostic> {
     if refs.is_empty() {
@@ -589,7 +613,11 @@ fn resolve_live_templates(
 
         if matched.is_none() && cached.is_none() {
             let mut candidates: Vec<String> = Vec::new();
-            if let Ok(env_name) = std::env::var("MISE_TASK_NAME")
+            let env_task_name = match env {
+                Some(vars) => vars.get("MISE_TASK_NAME").cloned(),
+                None => std::env::var("MISE_TASK_NAME").ok(),
+            };
+            if let Some(env_name) = env_task_name
                 && !env_name.trim().is_empty()
             {
                 candidates.push(env_name);
@@ -600,7 +628,7 @@ fn resolve_live_templates(
                 candidates.push(inferred);
             }
             for candidate in candidates {
-                match query_mise_task_info(probe_dir, &candidate) {
+                match query_mise_task_info(probe_dir, &candidate, env) {
                     MiseTaskInfoQuery::Ok(task) => {
                         if matches_script(&task) {
                             if task.usage.as_deref().is_some_and(|u| !u.trim().is_empty()) {
@@ -637,6 +665,7 @@ fn resolve_live_templates(
         if matched.is_none() {
             let tasks = ensure_task_listing(
                 probe_dir,
+                env,
                 cached,
                 || {
                     Diagnostic::new(
@@ -684,7 +713,7 @@ fn resolve_live_templates(
             // `mise tasks info --json`'s resolved `usage_spec`.
             let usage_spec = match task.usage_spec.or(targeted_spec) {
                 Some(spec) => Some(spec),
-                None => match query_mise_task_info(probe_dir, &task.name) {
+                None => match query_mise_task_info(probe_dir, &task.name, env) {
                     MiseTaskInfoQuery::Ok(info) => info.usage_spec,
                     _ => None,
                 },
@@ -716,13 +745,27 @@ fn resolve_live_templates(
 
 pub(crate) fn search_provider(name: &str) -> Result<BTreeMap<String, SuppliedTaskType>, String> {
     let dir = std::env::current_dir().map_err(|e| e.to_string())?;
-    resolve_live_task_types(&dir, vec![(name.to_owned(), dir.clone(), 1)], &mut None)
-        .map_err(|why| why.to_string())
+    search_provider_in_env(name, &dir, None)
+}
+
+pub(crate) fn search_provider_in_env(
+    name: &str,
+    dir: &Path,
+    env: Option<&BTreeMap<String, String>>,
+) -> Result<BTreeMap<String, SuppliedTaskType>, String> {
+    resolve_live_task_types(
+        dir,
+        vec![(name.to_owned(), dir.to_path_buf(), 1)],
+        env,
+        &mut None,
+    )
+    .map_err(|why| why.to_string())
 }
 
 fn resolve_live_task_types(
     root: &Path,
     refs: Vec<(String, PathBuf, usize)>,
+    env: Option<&BTreeMap<String, String>>,
     cached: &mut Option<Vec<MiseListedTask>>,
 ) -> Result<BTreeMap<String, SuppliedTaskType>, Diagnostic> {
     if refs.is_empty() {
@@ -745,7 +788,7 @@ fn resolve_live_task_types(
                 .cloned()
         });
         if matched.is_none() && cached.is_none() {
-            match query_mise_task_info(probe_dir, &task_name) {
+            match query_mise_task_info(probe_dir, &task_name, env) {
                 MiseTaskInfoQuery::Ok(task) => matched = Some(*task),
                 MiseTaskInfoQuery::NotFound => {}
                 MiseTaskInfoQuery::Unavailable => {
@@ -769,6 +812,7 @@ fn resolve_live_task_types(
         if matched.is_none() {
             let tasks = ensure_task_listing(
                 probe_dir,
+                env,
                 cached,
                 || {
                     Diagnostic::new(
@@ -845,10 +889,10 @@ fn resolve_live_task_types(
     Ok(task_types)
 }
 
-/// One native task listing per invocation, even when a template introduces a task type.
+/// One native task listing per canonical discovery directory per invocation, even when a template introduces a task type.
 #[derive(Default)]
 pub(crate) struct Resolver {
-    cached: Option<Vec<MiseListedTask>>,
+    cached: BTreeMap<PathBuf, Vec<MiseListedTask>>,
 }
 
 impl Resolver {
@@ -857,6 +901,16 @@ impl Resolver {
         root: &Path,
         facts: &mut SpecContext,
         needs: &[&nusage_spec::Dependency],
+    ) -> Result<(), Diagnostic> {
+        self.supply_in_env(root, facts, needs, None)
+    }
+
+    pub(crate) fn supply_in_env(
+        &mut self,
+        root: &Path,
+        facts: &mut SpecContext,
+        needs: &[&nusage_spec::Dependency],
+        env: Option<&BTreeMap<String, String>>,
     ) -> Result<(), Diagnostic> {
         let mut templates = Vec::new();
         let mut types = Vec::new();
@@ -872,13 +926,21 @@ impl Resolver {
                 nusage_spec::DependencyKind::Mount => continue,
             }
         }
-        facts
-            .templates
-            .extend(resolve_live_templates(root, templates, &mut self.cached)?);
-        facts
-            .task_types
-            .extend(resolve_live_task_types(root, types, &mut self.cached)?);
-        Ok(())
+        let key = discovery_dir(root);
+        let mut slot = self.cached.remove(&key);
+        let res = (|| {
+            facts
+                .templates
+                .extend(resolve_live_templates(root, templates, env, &mut slot)?);
+            facts
+                .task_types
+                .extend(resolve_live_task_types(root, types, env, &mut slot)?);
+            Ok(())
+        })();
+        if let Some(tasks) = slot {
+            self.cached.insert(key, tasks);
+        }
+        res
     }
 }
 
@@ -892,7 +954,8 @@ pub fn assemble_script(
         return assemble_in_with_context(root, texts, Some(ctx));
     }
     let mut cached = None;
-    let templates = resolve_live_templates(root, collect_extends_refs(root, texts), &mut cached)?;
+    let templates =
+        resolve_live_templates(root, collect_extends_refs(root, texts), None, &mut cached)?;
     let ctx = SpecContext {
         templates,
         ..Default::default()
@@ -944,13 +1007,13 @@ pub(crate) fn assemble_for_command(
         return Ok((assembled, tree));
     }
     let mut cached = None;
-    let templates = resolve_live_templates(root, refs, &mut cached)?;
+    let templates = resolve_live_templates(root, refs, None, &mut cached)?;
     let mut ctx = SpecContext {
         templates,
         ..Default::default()
     };
     let assembled = assemble((!ctx.is_empty()).then_some(&ctx))?;
-    let task_types = resolve_live_task_types(root, task_type_refs(&assembled), &mut cached)?;
+    let task_types = resolve_live_task_types(root, task_type_refs(&assembled), None, &mut cached)?;
     ctx.task_types = task_types;
     let tree = nusage_model::model_with_context(&assembled, (!ctx.is_empty()).then_some(&ctx))?;
     Ok((assembled, tree))
@@ -1231,5 +1294,98 @@ mod tests {
             rejected.contains("native task execution fields"),
             "{rejected}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolver_caches_task_listings_per_canonical_discovery_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("nusage-resolver-per-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        let proj_a = dir.join("proj_a");
+        let proj_b = dir.join("proj_b");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+
+        let script_a = proj_a.join("a.nu");
+        let script_b = proj_b.join("b.nu");
+        std::fs::write(&script_a, "#!/usr/bin/env nus\n#MISE extends=\"base\"\n").unwrap();
+        std::fs::write(&script_b, "#!/usr/bin/env nus\n#MISE extends=\"base\"\n").unwrap();
+
+        let log = dir.join("ls.log");
+        let fake_mise = bin.join("mise");
+        std::fs::write(
+            &fake_mise,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "tasks" ] && [ "$2" = "ls" ]; then
+  echo "$PWD" >> "{log}"
+  case "$PWD" in
+    */proj_a) printf '[{{"name":"ta","file":"{a}","usage":"flag \\"--from-a\\""}}]\n' ;;
+    */proj_b) printf '[{{"name":"tb","file":"{b}","usage":"flag \\"--from-b\\""}}]\n' ;;
+  esac
+  exit 0
+fi
+exit 1
+"#,
+                log = log.display(),
+                a = script_a.display(),
+                b = script_b.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_mise, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert("PATH".into(), format!("{}:/bin:/usr/bin", bin.display()));
+
+        let dep_a = nusage_spec::Dependency {
+            kind: nusage_spec::DependencyKind::Template,
+            command: CommandPath::root(),
+            file: script_a.clone(),
+            line: Some(2),
+            name: "base".into(),
+        };
+        let dep_b = nusage_spec::Dependency {
+            kind: nusage_spec::DependencyKind::Template,
+            command: CommandPath::root(),
+            file: script_b.clone(),
+            line: Some(2),
+            name: "base".into(),
+        };
+
+        let mut resolver = Resolver::default();
+        let mut facts_a = SpecContext::default();
+        resolver
+            .supply_in_env(&script_a, &mut facts_a, &[&dep_a], Some(&env))
+            .unwrap();
+        assert!(facts_a.templates["base"].usage.contains("--from-a"));
+
+        // Different project directory must NOT reuse proj_a's cached task listing.
+        let mut facts_b = SpecContext::default();
+        resolver
+            .supply_in_env(&script_b, &mut facts_b, &[&dep_b], Some(&env))
+            .unwrap();
+        assert!(facts_b.templates["base"].usage.contains("--from-b"));
+
+        // Second lookup in proj_a hits proj_a's cached listing (no 3rd `mise tasks ls`).
+        let mut facts_a2 = SpecContext::default();
+        resolver
+            .supply_in_env(&script_a, &mut facts_a2, &[&dep_a], Some(&env))
+            .unwrap();
+        assert!(facts_a2.templates["base"].usage.contains("--from-a"));
+
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            calls.lines().count(),
+            2,
+            "expected 1 call per project dir:\n{calls}"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

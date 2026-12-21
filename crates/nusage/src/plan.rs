@@ -403,8 +403,27 @@ pub(crate) fn plan_with_draft(
     options: &PlanOptions,
     draft: Option<&crate::explain::Draft>,
 ) -> Result<PlanReport, Diagnostic> {
-    let cwd = std::env::current_dir()
-        .map_err(|err| Diagnostic::new(target, format!("cannot read cwd: {err}")))?;
+    plan_with_draft_in(target, options, draft, None, None)
+}
+
+pub(crate) fn plan_with_draft_in(
+    target: &Path,
+    options: &PlanOptions,
+    draft: Option<&crate::explain::Draft>,
+    caller_cwd: Option<&Path>,
+    caller_env: Option<&BTreeMap<String, String>>,
+) -> Result<PlanReport, Diagnostic> {
+    let cwd = match caller_cwd {
+        Some(dir) => dir.to_path_buf(),
+        None => std::env::current_dir()
+            .map_err(|err| Diagnostic::new(target, format!("cannot read cwd: {err}")))?,
+    };
+    let env_var = |name: &str| -> Option<String> {
+        match caller_env {
+            Some(env) => env.get(name).cloned(),
+            None => std::env::var(name).ok(),
+        }
+    };
 
     let explicit_context = options.context.clone();
     let has_explicit_context = explicit_context.is_some();
@@ -415,7 +434,7 @@ pub(crate) fn plan_with_draft(
     }
     if context.active_profiles.is_empty()
         && !has_explicit_context
-        && let Ok(env_str) = std::env::var("MISE_ENV")
+        && let Some(env_str) = env_var("MISE_ENV")
     {
         context.active_profiles = env_str
             .split(',')
@@ -438,8 +457,7 @@ pub(crate) fn plan_with_draft(
     //    Mise TOML rediscovery.
     let mut surface = None;
     if target_is_file {
-        let target_abs =
-            std::path::absolute(target).map_err(|err| Diagnostic::new(target, err.to_string()))?;
+        let target_abs = absolute_in(target, &cwd);
         if let Some(ref task) = context.task {
             let Some(task_abs) = crate::task::backing(task, &cwd) else {
                 return Err(Diagnostic::new(
@@ -467,15 +485,16 @@ pub(crate) fn plan_with_draft(
     } else {
         crate::task::single_task(&options.cli_args).map_err(|why| Diagnostic::new(target, why))?;
         let root = initial_ws_root.as_deref().unwrap_or(&cwd);
-        let task = crate::task::resolve(target, options.context.as_ref(), root)?;
+        let task = crate::task::resolve_in_env(target, options.context.as_ref(), root, caller_env)?;
         // Share the resolved task without promoting live discovery to an
         // authoritative context, which would disable ambient plan inputs.
         if draft.is_some() {
-            surface = Some(crate::task_surface::Surface::from_task(
+            surface = Some(crate::task_surface::Surface::from_task_in_env(
                 target,
                 task.clone(),
                 options.context.as_ref(),
                 root,
+                caller_env,
             )?);
         }
         if !has_explicit_context {
@@ -486,7 +505,7 @@ pub(crate) fn plan_with_draft(
     let words;
     let cli_args = if let Some(draft) = draft {
         words = draft
-            .words(target, options.context.as_ref(), surface)
+            .words_in_env(target, options.context.as_ref(), surface, caller_env)
             .map_err(|why| Diagnostic::new(target, why))?;
         &words
     } else {
@@ -497,7 +516,8 @@ pub(crate) fn plan_with_draft(
     // context was supplied. Describing a task alone does not bind its execution fields.
     if !has_explicit_context
         && let Some(binding) =
-            crate::mise_host::task_binding().map_err(|why| Diagnostic::new(target, why))?
+            crate::mise_host::task_binding_from(|name| env_var(name).map(std::ffi::OsString::from))
+                .map_err(|why| Diagnostic::new(target, why))?
         && context.task.as_ref().is_none_or(|task| {
             binding
                 .get("task")
@@ -513,9 +533,9 @@ pub(crate) fn plan_with_draft(
         .or_else(|| context.task.as_ref().and_then(|t| t.dir.clone()))
         .or_else(|| {
             target_is_file.then(|| {
-                std::path::absolute(target)
-                    .ok()
-                    .and_then(|p| p.parent().map(Path::to_path_buf))
+                absolute_in(target, &cwd)
+                    .parent()
+                    .map(Path::to_path_buf)
                     .unwrap_or_else(|| cwd.clone())
             })
         });
@@ -530,7 +550,12 @@ pub(crate) fn plan_with_draft(
             None
         } else if task.usage_spec.is_some() {
             let invocation = crate::task::TaskUsage::new(task, cli_args)?;
-            let facts = context.spec_context();
+            let mut facts = context.spec_context();
+            if facts.usage_env.is_none()
+                && let Some(env) = caller_env
+            {
+                facts.usage_env = Some(env.clone());
+            }
             let parsed = invocation
                 .parser(&facts)
                 .parse(&invocation.argv)
@@ -602,9 +627,7 @@ pub(crate) fn plan_with_draft(
             (None, bound_from_usage)
         }
     } else if target_is_file {
-        let abs =
-            std::path::absolute(target).map_err(|err| Diagnostic::new(target, err.to_string()))?;
-        (Some(abs), None)
+        (Some(absolute_in(target, &cwd)), None)
     } else {
         return Err(Diagnostic::new(
             target,
@@ -628,7 +651,9 @@ pub(crate) fn plan_with_draft(
             nu_lib_dirs.push(dir.clone());
         }
     }
-    if !has_explicit_context && let Some(raw_dirs) = std::env::var_os("NU_LIB_DIRS") {
+    if !has_explicit_context
+        && let Some(raw_dirs) = env_var("NU_LIB_DIRS").map(std::ffi::OsString::from)
+    {
         for dir in std::env::split_paths(&raw_dirs) {
             if !dir.as_os_str().is_empty() && !nu_lib_dirs.contains(&dir) {
                 nu_lib_dirs.push(dir);
@@ -657,7 +682,7 @@ pub(crate) fn plan_with_draft(
     // Overlay exact installed versions from `NUS_TOOLS` (NUON record `{tool: "ver"}`) when no
     // isolated explicit context was passed.
     if !has_explicit_context
-        && let Ok(raw_tools) = std::env::var(crate::modules::TOOLS)
+        && let Some(raw_tools) = env_var(crate::modules::TOOLS)
         && let Ok(val) = nuon::from_nuon(&raw_tools, None)
         && let Ok(rec) = val.as_record()
     {
@@ -710,6 +735,20 @@ pub(crate) fn plan_with_draft(
         None
     };
 
+    let route_spec_ctx = match (&explicit_spec_ctx, caller_env) {
+        (Some(ctx), Some(env)) if ctx.usage_env.is_none() => {
+            let mut cloned = ctx.clone();
+            cloned.usage_env = Some(env.clone());
+            Some(cloned)
+        }
+        (Some(ctx), _) => Some(ctx.clone()),
+        (None, Some(env)) => Some(nusage_spec::SpecContext {
+            usage_env: Some(env.clone()),
+            ..Default::default()
+        }),
+        (None, None) => None,
+    };
+
     // A file task runs the actual nusage script with the original argv. Its
     // Usage annotations supply types absent from Mise's public task JSON.
     // A run-backed task instead owns its binding and may call a different CLI.
@@ -754,7 +793,7 @@ pub(crate) fn plan_with_draft(
         && is_script
     {
         let (parsed, command) =
-            crate::interpret::route_offline(script, cli_args, explicit_spec_ctx.as_ref())?;
+            crate::interpret::route_offline(script, cli_args, route_spec_ctx.as_ref())?;
         match parsed {
             crate::Parsed::Record(val) => {
                 selected = command;
@@ -805,7 +844,7 @@ pub(crate) fn plan_with_draft(
             path
         };
         let (assembled, tree) =
-            crate::route::bound(&root, &target, &Texts::new(), explicit_spec_ctx.as_ref())?;
+            crate::route::bound(&root, &target, &Texts::new(), route_spec_ctx.as_ref())?;
         let command = tree
             .commands
             .into_iter()
@@ -1262,8 +1301,18 @@ fn collect_script_preludes(
     callee_sources: &mut BTreeMap<PathBuf, nusage_nu::plan::CalleeSource>,
     visited: &mut std::collections::HashSet<PathBuf>,
 ) -> String {
-    let implicit_mods = mod_ctx.implicit(script, source).unwrap_or_default();
-    let mut scanned = crate::calls::scan(script, source, &Texts::new(), explicit_spec_ctx);
+    let parsed_calls = nusage_nu::script_calls(source, script);
+    let implicit_mods = mod_ctx
+        .implicit_from_calls(&parsed_calls)
+        .unwrap_or_default();
+    let mut host = crate::mise_host::Resolver::default();
+    let mut scanned = crate::calls::scan_from_calls(
+        script,
+        &parsed_calls,
+        &Texts::new(),
+        explicit_spec_ctx,
+        &mut host,
+    );
     let mut shadow_targets: Vec<PathBuf> = Vec::new();
     for shadow in &scanned.shadows {
         let words: Vec<&str> = shadow.name.split_whitespace().collect();
@@ -1278,13 +1327,16 @@ fn collect_script_preludes(
         }
         shadow_targets.push(shadow.target.clone());
     }
-    let shadow_defs = crate::calls::definitions(
+    let mut needs_mise_output = false;
+    let shadow_defs = crate::calls::definitions_with_host(
         script,
         &mut scanned,
         crate::calls::Paths::Absolute,
         &Texts::new(),
         mod_ctx,
         explicit_spec_ctx,
+        &mut host,
+        &mut needs_mise_output,
     )
     .unwrap_or_default();
     let parse_source = if !implicit_mods.is_empty() || !shadow_defs.is_empty() {
@@ -1342,6 +1394,15 @@ fn empty_usage_bindings() -> serde_json::Map<String, JVal> {
     m.insert("args".into(), JVal::Object(serde_json::Map::new()));
     m.insert("flags".into(), JVal::Object(serde_json::Map::new()));
     m
+}
+
+fn absolute_in(path: &Path, cwd: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    std::path::absolute(&joined).unwrap_or(joined)
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {

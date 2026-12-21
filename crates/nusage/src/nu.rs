@@ -107,10 +107,16 @@ fn lsp_requested(args: &[String]) -> Option<Vec<String>> {
 /// A wrapper that takes its own directory off PATH for the command it starts, as mise's does, leaves none to pass.
 /// Should one that does not look so lead back here, [`RAN`] stops the loop.
 pub fn real_nu() -> PathBuf {
+    real_nu_from_path(None)
+}
+
+pub(crate) fn real_nu_from_path(path: Option<&str>) -> PathBuf {
     let here = std::env::current_exe().and_then(std::fs::canonicalize).ok();
     let name = format!("nu{}", std::env::consts::EXE_SUFFIX);
-    std::env::var_os("PATH")
-        .iter()
+    let raw = path
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"));
+    raw.iter()
         .flat_map(std::env::split_paths)
         .map(|dir| dir.join(&name))
         .find(|candidate| {

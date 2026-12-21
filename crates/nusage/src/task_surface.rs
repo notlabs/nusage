@@ -33,6 +33,25 @@ impl Surface {
         target: &Path,
         supplied: Option<&MiseContext>,
     ) -> Result<Option<Self>, Diagnostic> {
+        let cwd =
+            std::env::current_dir().map_err(|why| Diagnostic::new(target, why.to_string()))?;
+        Self::resolve_in(target, supplied, &cwd)
+    }
+
+    pub fn resolve_in(
+        target: &Path,
+        supplied: Option<&MiseContext>,
+        cwd: &Path,
+    ) -> Result<Option<Self>, Diagnostic> {
+        Self::resolve_in_env(target, supplied, cwd, None)
+    }
+
+    pub fn resolve_in_env(
+        target: &Path,
+        supplied: Option<&MiseContext>,
+        cwd: &Path,
+        env: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> Result<Option<Self>, Diagnostic> {
         // Keep file and directory lookup local, including typos in script and spec paths.
         let name = target.to_string_lossy();
         if target.exists()
@@ -43,25 +62,35 @@ impl Surface {
         {
             return Ok(None);
         }
-        Self::named(target, supplied).map(Some)
+        Self::named_in_env(target, supplied, cwd, env).map(Some)
     }
 
     /// An explicit task name takes precedence over files in the caller's directory.
     pub fn named(target: &Path, supplied: Option<&MiseContext>) -> Result<Self, Diagnostic> {
         let cwd =
             std::env::current_dir().map_err(|why| Diagnostic::new(target, why.to_string()))?;
-        let root = supplied
-            .and_then(|ctx| ctx.workspace_root.as_deref())
-            .unwrap_or(&cwd);
-        let task = task::resolve(target, supplied, root)?;
-        Self::from_task(target, task, supplied, root)
+        Self::named_in_env(target, supplied, &cwd, None)
     }
 
-    pub fn from_task(
+    pub fn named_in_env(
+        target: &Path,
+        supplied: Option<&MiseContext>,
+        cwd: &Path,
+        env: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> Result<Self, Diagnostic> {
+        let root = supplied
+            .and_then(|ctx| ctx.workspace_root.as_deref())
+            .unwrap_or(cwd);
+        let task = task::resolve_in_env(target, supplied, root, env)?;
+        Self::from_task_in_env(target, task, supplied, root, env)
+    }
+
+    pub fn from_task_in_env(
         target: &Path,
         task: MiseTaskContext,
         supplied: Option<&MiseContext>,
         root: &Path,
+        env: Option<&std::collections::BTreeMap<String, String>>,
     ) -> Result<Self, Diagnostic> {
         let file = task::backing(&task, root);
         let identity = TaskIdentity {
@@ -71,6 +100,11 @@ impl Surface {
             file: file.clone(),
         };
         let mut facts = supplied.map(MiseContext::spec_context).unwrap_or_default();
+        if facts.usage_env.is_none()
+            && let Some(vars) = env
+        {
+            facts.usage_env = Some(vars.clone());
+        }
         let script = if let Some(path) = file {
             let source = std::fs::read_to_string(&path)
                 .map_err(|err| Diagnostic::new(&path, format!("cannot read task file: {err}")))?;

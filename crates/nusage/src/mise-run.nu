@@ -1,11 +1,16 @@
 # A single task can declare an output contract. Keep the original argument list for
 # every other invocation. ^mise always calls the executable directly.
 def __nus_decode_mise_output [output: record, data: string] {
+    let use_plugin = (which "nus mise-output" | where type == plugin | is-not-empty)
     if ($output.pipeline? != null) {
         if ($output.schema? != null) {
             let json_text = ($data | ^$nu.current-exe -n --stdin -c $"($output.pipeline) | to json --raw")
-            {schema: $output.schema, lines: ($output.objects? | default false), text: $json_text}
-            | to json -r | ^$__nus_reader mise-output --decode | from nuon
+            let req = {schema: $output.schema, lines: ($output.objects? | default false), text: $json_text}
+            if $use_plugin {
+                $req | nus mise-output --decode
+            } else {
+                $req | to json -r | ^$__nus_reader mise-output --decode | from nuon
+            }
         } else {
             $data | ^$nu.current-exe -n --stdin -c $"($output.pipeline) | to nuon" | from nuon
         }
@@ -13,8 +18,12 @@ def __nus_decode_mise_output [output: record, data: string] {
         $data
     } else if ($output.schema? != null) {
         if $output.format == "json" or $output.format == "nuon" {
-            {schema: $output.schema, format: $output.format, lines: ($output.objects? | default false), text: $data}
-            | to json -r | ^$__nus_reader mise-output --decode | from nuon
+            let req = {schema: $output.schema, format: $output.format, lines: ($output.objects? | default false), text: $data}
+            if $use_plugin {
+                $req | nus mise-output --decode
+            } else {
+                $req | to json -r | ^$__nus_reader mise-output --decode | from nuon
+            }
         } else {
             let parsed = (match $output.format {
                 yaml => { $data | from yaml }
@@ -24,8 +33,12 @@ def __nus_decode_mise_output [output: record, data: string] {
                 toml => { $data | from toml }
                 _ => { error make {msg: $"Unsupported result reader ($output.format)"} }
             })
-            {schema: $output.schema, lines: ($output.objects? | default false), value: $parsed}
-            | to json -r | ^$__nus_reader mise-output --decode | from nuon
+            let req = {schema: $output.schema, lines: ($output.objects? | default false), value: $parsed}
+            if $use_plugin {
+                $req | nus mise-output --decode
+            } else {
+                $req | to json -r | ^$__nus_reader mise-output --decode | from nuon
+            }
         }
     } else {
         match $output.format {
@@ -43,8 +56,26 @@ def __nus_decode_mise_output [output: record, data: string] {
 }
 
 export def --wrapped "mise run" [...words] {
-    # Let Nu apply external argument quoting and conversions just as it does for ^mise.
-    let output = ^$__nus_reader mise-output -- ...$words | from json --strict
+    # Let Nu apply external argument quoting and glob expansion just as it does for ^mise.
+    let output = if (which "nus mise-output" | where type == plugin | is-not-empty) {
+        let expanded = ($words | each {|w|
+            if ($w | describe) == "glob" {
+                let matches = (try { glob ($w | into string) | sort } catch { [] })
+                if ($matches | is-not-empty) {
+                    $matches | each {|p| try { $p | path relative-to $env.PWD } catch { $p } }
+                } else {
+                    [($w | into string)]
+                }
+            } else {
+                [($w | into string)]
+            }
+        } | flatten)
+        nus mise-output -- ...$expanded
+    } else if (($__nus_reader | path type) == "file") or (which --all $__nus_reader | where type == external | is-not-empty) {
+        ^$__nus_reader mise-output -- ...$words | from json --strict
+    } else {
+        null
+    }
     if $output == null {
         $in | ^mise run ...$words
     } else if ($output.typed_errors? | default false) {
