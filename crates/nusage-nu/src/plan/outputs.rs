@@ -123,20 +123,32 @@ impl Collector<'_> {
         is_tail: bool,
     ) -> bool {
         let preamble_end = self.prog.base_offset + self.prog.preamble_len;
-        let pipelines: Vec<_> = block
+        let after_preamble: Vec<_> = block
             .pipelines
             .iter()
             .filter(|p| {
                 let Some(first) = p.elements.first() else {
                     return false;
                 };
-                if skip_preamble && first.expr.span.start < preamble_end {
+                !(skip_preamble && first.expr.span.end <= preamble_end)
+            })
+            .collect();
+        if skip_preamble
+            && after_preamble.len() == 1
+            && after_preamble[0].elements.len() == 1
+            && let Expr::Collect(_, inner) = &after_preamble[0].elements[0].expr.expr
+            && let Expr::Block(bid) | Expr::Subexpression(bid) = inner.expr
+        {
+            let inner_blk = self.prog.working_set.get_block(bid).clone();
+            return self.walk_block(&inner_blk, true, skip_line_one, is_tail);
+        }
+        let pipelines: Vec<_> = after_preamble
+            .into_iter()
+            .filter(|p| {
+                let Some(first) = p.elements.first() else {
                     return false;
-                }
-                if skip_line_one && self.prog.line_of(first.expr.span) == 1 {
-                    return false;
-                }
-                true
+                };
+                !(skip_line_one && self.prog.line_of(first.expr.span) == 1)
             })
             .collect();
 
@@ -389,6 +401,8 @@ impl Collector<'_> {
                 false
             }
             Expr::Keyword(kw) => self.walk_expr(&kw.expr, is_tail),
+            Expr::AttributeBlock(ab) => self.walk_expr(&ab.item, is_tail),
+            Expr::Collect(_, inner) => self.walk_expr(inner, is_tail),
             Expr::Subexpression(bid) | Expr::Block(bid) | Expr::RowCondition(bid) => {
                 let blk = self.prog.working_set.get_block(*bid).clone();
                 let saved = self.consts.clone();
@@ -433,6 +447,7 @@ impl Collector<'_> {
     fn walk_branch_expr(&mut self, expr: &Expression, is_tail: bool) -> bool {
         match &expr.expr {
             Expr::Keyword(kw) => self.walk_branch_expr(&kw.expr, is_tail),
+            Expr::Collect(_, inner) => self.walk_branch_expr(inner, is_tail),
             Expr::Block(bid) | Expr::Subexpression(bid) => {
                 let blk = self.prog.working_set.get_block(*bid).clone();
                 self.walk_block(&blk, false, false, is_tail)
@@ -515,7 +530,9 @@ impl Collector<'_> {
                 self.scan_returns_in_expr(l);
                 self.scan_returns_in_expr(r);
             }
-            Expr::UnaryNot(inner) => self.scan_returns_in_expr(inner),
+            Expr::UnaryNot(inner) | Expr::UnaryMinus(inner) | Expr::Collect(_, inner) => {
+                self.scan_returns_in_expr(inner)
+            }
             Expr::StringInterpolation(parts) | Expr::GlobInterpolation(parts, _) => {
                 for p in parts {
                     self.scan_returns_in_expr(p);
@@ -603,7 +620,12 @@ impl Collector<'_> {
                     _ => None,
                 }
             }
-            Expr::Var(vid) => self.consts.get(vid).cloned(),
+            Expr::Var(vid) => self.consts.get(vid).cloned().or_else(|| {
+                (*vid != nu_protocol::NU_VARIABLE_ID)
+                    .then(|| self.prog.working_set.get_constant(*vid).ok().cloned())
+                    .flatten()
+            }),
+            Expr::Collect(_, inner) => self.eval_const(inner),
             Expr::FullCellPath(fcp) if fcp.tail.is_empty() => self.eval_const(&fcp.head),
             Expr::Subexpression(bid) | Expr::Block(bid) => {
                 let blk = self.prog.working_set.get_block(*bid);
@@ -659,6 +681,7 @@ impl Collector<'_> {
     fn extract_result_literal(&self, expr: &Expression) -> Option<ResultLiteral> {
         let items = match &expr.expr {
             Expr::Record(items) => items,
+            Expr::Collect(_, inner) => return self.extract_result_literal(inner),
             Expr::FullCellPath(fcp) if fcp.tail.is_empty() => {
                 return self.extract_result_literal(&fcp.head);
             }
@@ -820,5 +843,29 @@ mod tests {
         assert_eq!(exits.len(), 1, "{exits:?}");
         assert_eq!(exits[0].ty, Type::Int);
         assert_eq!(exits[0].literal, Some(Value::int(7, Span::unknown())));
+    }
+
+    #[test]
+    fn unwraps_root_collect_for_top_level_in_scripts() {
+        let src = "#!/usr/bin/env nus\nlet _x = $in\n42\n";
+        let exits = collect_exit_returns(src, src, None, None, &[]);
+        assert_eq!(exits.len(), 1, "{exits:?}");
+        assert_eq!(exits[0].ty, Type::Int);
+        assert_eq!(exits[0].literal, Some(Value::int(42, Span::unknown())));
+
+        let with_prelude = "let __p = 1\nlet _x = $in\n{_tag: \"Ok\", value: \"hi\"}\n";
+        let header_src = "#!/usr/bin/env nus\nlet _x = $in\n{_tag: \"Ok\", value: \"hi\"}\n";
+        let exits = collect_exit_returns(with_prelude, header_src, None, None, &[]);
+        assert_eq!(exits.len(), 1, "{exits:?}");
+        assert!(
+            matches!(
+                exits[0].result_literal,
+                Some(ResultLiteral::Ok {
+                    value_ty: Type::String,
+                    ..
+                })
+            ),
+            "{exits:?}"
+        );
     }
 }

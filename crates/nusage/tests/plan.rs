@@ -1128,3 +1128,439 @@ fn native_mise_tera_context_preserves_profiles_tool_paths_and_diagnoses_invalid_
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn plan_injects_sibling_prelude_verifies_declared_effects_and_emits_canonical_digest() {
+    let dir = std::env::temp_dir().join(format!("nusage-plan-prelude-eff-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Sibling `./callee.nu` resolves via injected prelude (no `undeclared_tool` warning!).
+    let pure_callee = dir.join("greet.nu");
+    std::fs::write(
+        &pure_callee,
+        "#!/usr/bin/env nus\n#USAGE arg \"<who>\"\n$\"hello ($usage.args.who)\"\n",
+    )
+    .unwrap();
+    let caller_pure = dir.join("caller_pure.nu");
+    std::fs::write(
+        &caller_pure,
+        "#!/usr/bin/env nus\n#USAGE arg \"<name>\"\nlet a = (./greet.nu $usage.args.name)\nlet b = (./greet.nu \"world\")\n$\"($a) / ($b)\"\n",
+    )
+    .unwrap();
+    let rep_caller = plan(
+        &caller_pure,
+        &PlanOptions {
+            cli_args: vec!["ada".into()],
+            workspace_root: Some(dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !rep_caller
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "undeclared_tool"),
+        "sibling ./greet.nu must resolve via injected prelude without undeclared_tool: {:?}",
+        rep_caller.diagnostics
+    );
+    assert_eq!(
+        rep_caller.analysis.kind,
+        AnalysisKind::Closed,
+        "{rep_caller:?}"
+    );
+    assert!(rep_caller.analysis.pure, "{rep_caller:?}");
+    assert_eq!(
+        rep_caller
+            .known_output
+            .as_ref()
+            .and_then(|v| v.as_str().ok()),
+        Some("hello ada / hello world")
+    );
+    assert_matches_plan_schema(&rep_caller, &dir, "sibling-pure");
+
+    // 2. Effectful sibling `./writer.nu` propagates its `Write` effect without `undeclared_tool`.
+    let eff_callee = dir.join("writer.nu");
+    std::fs::write(&eff_callee, "#!/usr/bin/env nus\n\"hi\" o> sibling.txt\n").unwrap();
+    let caller_eff = dir.join("caller_eff.nu");
+    std::fs::write(&caller_eff, "#!/usr/bin/env nus\n./writer.nu\n").unwrap();
+    let rep_eff = plan(
+        &caller_eff,
+        &PlanOptions {
+            workspace_root: Some(dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !rep_eff
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "undeclared_tool"),
+        "{:?}",
+        rep_eff.diagnostics
+    );
+    assert_eq!(rep_eff.analysis.kind, AnalysisKind::Closed, "{rep_eff:?}");
+    assert_eq!(rep_eff.analysis.effect_status, EffectStatus::Effectful);
+    assert!(
+        rep_eff
+            .partial_eval
+            .concrete_writes
+            .contains(&"sibling.txt".to_string()),
+        "{:?}",
+        rep_eff.partial_eval.concrete_writes
+    );
+
+    // 3. Script-level `#NUSAGE nusage-effect` catches dishonest claims and permits sound over-approximations.
+    let dishonest_write = dir.join("dishonest_write.nu");
+    std::fs::write(
+        &dishonest_write,
+        "#!/usr/bin/env nus\n#NUSAGE nusage-effect \"read\" authority=\"workspace\"\nrm tmp.txt\n",
+    )
+    .unwrap();
+    let rep_dw = plan(
+        &dishonest_write,
+        &PlanOptions {
+            workspace_root: Some(dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        rep_dw
+            .diagnostics
+            .iter()
+            .any(|d| d.level == "error" && d.code == "declared_effect_violation"),
+        "expected declared_effect_violation for rm under read contract: {:?}",
+        rep_dw.diagnostics
+    );
+
+    let dishonest_auth = dir.join("dishonest_auth.nu");
+    std::fs::write(
+        &dishonest_auth,
+        "#!/usr/bin/env nus\n#NUSAGE nusage-effect \"observe\" authority=\"network\"\nopen /etc/passwd\n",
+    )
+    .unwrap();
+    let rep_da = plan(
+        &dishonest_auth,
+        &PlanOptions {
+            workspace_root: Some(dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        rep_da
+            .diagnostics
+            .iter()
+            .any(|d| d.level == "error" && d.code == "declared_effect_violation"),
+        "expected declared_effect_violation for external-fs under network authority: {:?}",
+        rep_da.diagnostics
+    );
+
+    let sound_overapprox = dir.join("sound_overapprox.nu");
+    std::fs::write(
+        &sound_overapprox,
+        "#!/usr/bin/env nus\n#NUSAGE nusage-effect \"write\" authority=\"workspace\"\nopen Cargo.toml\n",
+    )
+    .unwrap();
+    let rep_ok = plan(
+        &sound_overapprox,
+        &PlanOptions {
+            workspace_root: Some(dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !rep_ok
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "declared_effect_violation"),
+        "read/workspace must satisfy declared write/workspace over-approximation: {:?}",
+        rep_ok.diagnostics
+    );
+
+    // 4. Canonical `content_digest`: present, valid sha256, deterministic, sensitive to content, schema-valid.
+    let digest1 = rep_caller
+        .content_digest
+        .as_deref()
+        .expect("content_digest present");
+    assert!(
+        digest1.starts_with("sha256:") && digest1.len() == 7 + 64,
+        "unexpected digest format: {digest1}"
+    );
+    let rep_caller_again = plan(
+        &caller_pure,
+        &PlanOptions {
+            cli_args: vec!["ada".into()],
+            workspace_root: Some(dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rep_caller.content_digest, rep_caller_again.content_digest);
+    let rep_caller_diff = plan(
+        &caller_pure,
+        &PlanOptions {
+            cli_args: vec!["grace".into()],
+            workspace_root: Some(dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_ne!(rep_caller.content_digest, rep_caller_diff.content_digest);
+    assert_matches_plan_schema(&rep_caller_diff, &dir, "digest-diff");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn residual_matches_original_execution_under_nu() {
+    let nu_ok = Command::new("nu").arg("--version").output().is_ok();
+    if !nu_ok {
+        assert!(
+            std::env::var("CI").as_deref() != Ok("true"),
+            "nu is not on PATH"
+        );
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("nusage-plan-metamorphic-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let run_pair = |name: &str, script_src: &str, cli_args: &[&str], env_vars: &[(&str, &str)]| {
+        let script = dir.join(format!("{name}.nu"));
+        std::fs::write(&script, script_src).unwrap();
+        let report = plan(
+            &script,
+            &PlanOptions {
+                cli_args: cli_args.iter().map(|s| (*s).to_string()).collect(),
+                workspace_root: Some(dir.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            report.partial_eval.residual_parses,
+            "{name}: residual did not parse:\n{}",
+            report.partial_eval.residual_script
+        );
+
+        let mut orig_cmd = Command::new(env!("CARGO_BIN_EXE_nus"));
+        orig_cmd.current_dir(&dir).arg(&script).args(cli_args);
+        for (k, v) in env_vars {
+            orig_cmd.env(k, v);
+        }
+        let orig_out = orig_cmd.output().unwrap();
+        assert!(
+            orig_out.status.success(),
+            "{name} orig failed: {}",
+            String::from_utf8_lossy(&orig_out.stderr)
+        );
+
+        let residual_code = format!(
+            "do {{\n{}\n}} | to nuon",
+            report.partial_eval.residual_script
+        );
+        let mut res_cmd = Command::new("nu");
+        res_cmd.current_dir(&dir).args(["-n", "-c", &residual_code]);
+        for (k, v) in env_vars {
+            res_cmd.env(k, v);
+        }
+        let res_out = res_cmd.output().unwrap();
+        assert!(
+            res_out.status.success(),
+            "{name} residual failed:\nresidual:\n{}\nstderr:\n{}",
+            report.partial_eval.residual_script,
+            String::from_utf8_lossy(&res_out.stderr)
+        );
+
+        let orig_nuon = nuon::from_nuon(String::from_utf8_lossy(&orig_out.stdout).trim(), None)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{name}: orig output not nuon ({e}): {}",
+                    String::from_utf8_lossy(&orig_out.stdout)
+                )
+            });
+        let res_nuon = nuon::from_nuon(String::from_utf8_lossy(&res_out.stdout).trim(), None)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{name}: residual output not nuon ({e}): {}",
+                    String::from_utf8_lossy(&res_out.stdout)
+                )
+            });
+        assert_eq!(
+            orig_nuon, res_nuon,
+            "{name}: original vs residual diverged!\nresidual:\n{}",
+            report.partial_eval.residual_script
+        );
+    };
+
+    // 1. Mutable state across runtime branch + arithmetic + list append.
+    run_pair(
+        "mut_branch",
+        r#"#!/usr/bin/env nus
+#USAGE arg "<base>"
+#USAGE output "nuon" default=#true
+mut total = ($usage.args.base | into int)
+mut items = [1]
+if ($env.BUMP == "yes") {
+    $total += 10
+    $items ++= [2, 3]
+}
+{ total: $total, items: $items }
+"#,
+        &["5"],
+        &[("BUMP", "yes")],
+    );
+
+    // 2. Match with record, list+rest, and guarded arms.
+    run_pair(
+        "match_patterns",
+        r#"#!/usr/bin/env nus
+#USAGE arg "<label>"
+#USAGE output "nuon" default=#true
+let r = { _tag: "Ok", value: $usage.args.label }
+let a = (match $r {
+    { _tag: "Ok", value: $v } => $"ok:($v)"
+    _ => "nope"
+})
+let b = (match [10, 20, 30, 40] {
+    [$first, ..$mid, $last] => ($first + $last + ($mid | length))
+    _ => 0
+})
+let c = (match 25 {
+    $x if $x > 20 => ($x * 2)
+    _ => 0
+})
+{ a: $a, b: $b, c: $c }
+"#,
+        &["hi"],
+        &[],
+    );
+
+    // 3. Closures specializing `$usage`, `const`, `do`, `...rest`, and folded builtins.
+    run_pair(
+        "everyday_nu",
+        r#"#!/usr/bin/env nus
+#USAGE arg "<prefix>"
+#USAGE output "nuon" default=#true
+const SEP = ":"
+def join-rest [...xs] { $xs | str join $SEP }
+let mapped = ([1, 2, 3] | each { |n| $"($usage.args.prefix)-($n)" })
+let joined = (do { join-rest $usage.args.prefix "end" })
+let sum = ([3, 1, 2, 2] | uniq | sort | math sum)
+{ mapped: $mapped, joined: $joined, sum: $sum }
+"#,
+        &["p"],
+        &[],
+    );
+
+    // 4. Pipeline redirection `o>` preserves file write in both original and residual.
+    let redir_script = dir.join("redir.nu");
+    std::fs::write(
+        &redir_script,
+        "#!/usr/bin/env nus\n#USAGE arg \"<msg>\"\n#USAGE arg \"<file>\"\n$usage.args.msg o> $usage.args.file\n",
+    )
+    .unwrap();
+    let orig_file = dir.join("orig.txt");
+    let res_file = dir.join("res.txt");
+    let rep_orig = plan(
+        &redir_script,
+        &PlanOptions {
+            cli_args: vec!["hello-redir".into(), "res.txt".into()],
+            workspace_root: Some(dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rep_orig.partial_eval.residual_parses);
+    let orig_run = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(&dir)
+        .args([redir_script.to_str().unwrap(), "hello-redir", "orig.txt"])
+        .output()
+        .unwrap();
+    assert!(orig_run.status.success(), "{orig_run:?}");
+    let res_run = Command::new("nu")
+        .current_dir(&dir)
+        .args(["-n", "-c", &rep_orig.partial_eval.residual_script])
+        .output()
+        .unwrap();
+    assert!(
+        res_run.status.success(),
+        "residual failed:\n{}\nstderr: {}",
+        rep_orig.partial_eval.residual_script,
+        String::from_utf8_lossy(&res_run.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&orig_file).unwrap(),
+        std::fs::read_to_string(&res_file).unwrap()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plan_resolves_nested_script_preludes_beyond_depth_one() {
+    let dir = std::env::temp_dir().join(format!(
+        "nusage-plan-nested-preludes-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("a.nu");
+    let b = dir.join("b.nu");
+    let c = dir.join("c.nu");
+    std::fs::write(&c, "#!/usr/bin/env nus\nrm victim.txt\n").unwrap();
+    std::fs::write(&b, "#!/usr/bin/env nus\n./c.nu\n").unwrap();
+    std::fs::write(&a, "#!/usr/bin/env nus\n./b.nu\n").unwrap();
+
+    let report = plan(
+        &a,
+        &PlanOptions {
+            workspace_root: Some(dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!report.analysis.pure, "{report:?}");
+    assert_eq!(report.analysis.effect_status, EffectStatus::Effectful);
+    assert!(
+        report
+            .partial_eval
+            .concrete_calls
+            .iter()
+            .any(|call| call.command == "rm" && call.args == vec!["victim.txt"]),
+        "expected nested callee ./c.nu `rm victim.txt` to be analyzed: {:?}",
+        report.partial_eval.concrete_calls
+    );
+    assert!(
+        report
+            .static_audit
+            .must_effects
+            .iter()
+            .any(|eff| eff.command == "rm"),
+        "expected Phase A static audit to see nested ./c.nu `rm`: {:?}",
+        report.static_audit.must_effects
+    );
+
+    // Cycle safety: mutually recursive scripts terminate cleanly.
+    let cyc_a = dir.join("cyc_a.nu");
+    let cyc_b = dir.join("cyc_b.nu");
+    std::fs::write(&cyc_a, "#!/usr/bin/env nus\n./cyc_b.nu\n").unwrap();
+    std::fs::write(&cyc_b, "#!/usr/bin/env nus\n./cyc_a.nu\n").unwrap();
+    let cyc_report = plan(
+        &cyc_a,
+        &PlanOptions {
+            workspace_root: Some(dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(cyc_report.schema_version, 3);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

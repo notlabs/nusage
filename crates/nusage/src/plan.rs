@@ -11,10 +11,11 @@ use crate::binding::usage_json;
 use nu_protocol::Value;
 use nusage_model::Framing as ModelFraming;
 use nusage_nu::plan::{
-    EffectCatalog, InputTypeCheck, MiseContext, MiseContextKind, MiseTaskContext, MiseTool,
-    PipelineInput, PlanInput, PlanReport, RequirementEntry, check_decoded_input_type, plan_script,
+    EffectCatalog, EffectStatus, InputTypeCheck, MiseContext, MiseContextKind, MiseTaskContext,
+    MiseTool, PipelineInput, PlanDiagnostic, PlanInput, PlanReport, RequirementEntry,
+    check_decoded_input_type, plan_script,
 };
-use nusage_spec::{Diagnostic, Texts};
+use nusage_spec::{CommandPath, Diagnostic, EffectKind, EffectSpec, Texts};
 use serde_json::Value as JVal;
 
 /// Options controlling [`plan`].
@@ -913,24 +914,30 @@ pub(crate) fn plan_with_draft(
         || context.workspace_root.is_some()
         || context.cwd.is_some();
 
-    if let Some(ref script) = script_opt
+    let mut callee_sources = BTreeMap::new();
+    let parse_source = if let Some(ref script) = script_opt
         && crate::calls::names_nusage(&source)
     {
-        let scanned =
-            crate::calls::scan(script, &source, &Texts::new(), explicit_spec_ctx.as_ref());
-        for shadow in &scanned.shadows {
-            let words: Vec<&str> = shadow.name.split_whitespace().collect();
-            let tags: Vec<&str> = shadow
-                .command
-                .errors
-                .iter()
-                .map(|e| e.tag.as_str())
-                .collect();
-            if !words.is_empty() {
-                catalog.set_errors(&words, &tags);
-            }
-        }
-    }
+        let mod_ctx = if has_explicit_context {
+            crate::modules::Context::default()
+        } else {
+            crate::modules::Context::from_env().unwrap_or_default()
+        };
+        let mut visited = std::collections::HashSet::new();
+        let root_key = std::path::absolute(script).unwrap_or_else(|_| script.clone());
+        visited.insert(root_key);
+        collect_script_preludes(
+            script,
+            &source,
+            &mod_ctx,
+            explicit_spec_ctx.as_ref(),
+            &mut catalog,
+            &mut callee_sources,
+            &mut visited,
+        )
+    } else {
+        source.clone()
+    };
 
     let input_validated = pipeline.is_some();
     let contract_check = selected
@@ -938,10 +945,12 @@ pub(crate) fn plan_with_draft(
         .map(|s| (s.command.clone(), s.output.clone()));
     let script_for_check = script_opt.clone();
     let source_for_check = source.clone();
+    let parse_source_for_check = parse_source.clone();
     let nu_lib_dirs_for_check = nu_lib_dirs.clone();
     let mut report = plan_script(&PlanInput {
         file: script_opt,
-        source,
+        source: parse_source,
+        header_source: Some(source),
         invocation: selected.map(|s| nusage_nu::plan::Invocation {
             usage,
             pipeline,
@@ -962,13 +971,18 @@ pub(crate) fn plan_with_draft(
         catalog,
         external_requirements,
         external_unsupported,
+        callee_sources,
     });
+    let declared_effect = contract_check
+        .as_ref()
+        .and_then(|(cmd, _)| cmd.effect.clone())
+        .or_else(|| extract_script_declared_effect(&source_for_check, script_for_check.as_deref()));
     if let Some((cmd, output_contract)) = contract_check {
         let output_diags = if let Some(ref folded) = report.known_output {
             crate::script_contract::check_known_output(&cmd, output_contract.as_ref(), folded, 0)
         } else {
             let exits = nusage_nu::plan::collect_exit_returns(
-                &source_for_check,
+                &parse_source_for_check,
                 &source_for_check,
                 script_for_check.as_deref(),
                 cmd.execution.handler(),
@@ -986,7 +1000,156 @@ pub(crate) fn plan_with_draft(
             }
         }
     }
+    if let Some(ref declared) = declared_effect {
+        for diag in verify_declared_effect(declared, &report) {
+            let duplicate = report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == diag.code && d.message == diag.message && d.line == diag.line);
+            if !duplicate {
+                report.diagnostics.push(diag);
+            }
+        }
+    }
+    report.refresh_content_digest();
     Ok(report)
+}
+
+fn extract_script_declared_effect(source: &str, script: Option<&Path>) -> Option<EffectSpec> {
+    let path = script.unwrap_or_else(|| Path::new("<script>"));
+    let mut texts = Texts::new();
+    texts.insert(path.to_path_buf(), source.to_string());
+    if let Ok(sh) = nusage_spec::read_header_in(path, &texts) {
+        return sh.effects.get(&CommandPath::root()).cloned();
+    }
+    None
+}
+
+fn effect_violates_declared(
+    inferred_kind: EffectKind,
+    inferred_authority: &str,
+    declared: &EffectSpec,
+) -> Option<String> {
+    if declared.kind == EffectKind::Unknown || inferred_kind == EffectKind::Pure {
+        return None;
+    }
+    let declared_rank = declared.rank();
+    let inferred_rank = inferred_kind.rank(inferred_authority);
+    if inferred_rank > declared_rank {
+        return Some(format!(
+            "inferred `{}` (authority `{}`, rank {inferred_rank}) exceeds declared `#NUSAGE nusage-effect \"{}\"` (authority `{}`, rank {declared_rank})",
+            inferred_kind.as_str(),
+            inferred_authority,
+            declared.kind.as_str(),
+            declared.authority,
+        ));
+    }
+    if inferred_rank >= 3 && inferred_authority != declared.authority {
+        return Some(format!(
+            "inferred `{}` on external authority `{}` does not match declared `#NUSAGE nusage-effect \"{}\"` authority `{}`",
+            inferred_kind.as_str(),
+            inferred_authority,
+            declared.kind.as_str(),
+            declared.authority,
+        ));
+    }
+    None
+}
+
+fn floor_unspecialized_static_effect(
+    command: &str,
+    kind: EffectKind,
+    authority: &str,
+    args_summary: Option<&str>,
+) -> (EffectKind, String) {
+    if authority == "external-fs" && args_summary.is_some_and(|s| s.contains("<unknown>")) {
+        if matches!(
+            command,
+            "open"
+                | "glob"
+                | "ls"
+                | "path exists"
+                | "path type"
+                | "path expand"
+                | "du"
+                | "polars open"
+        ) {
+            return (EffectKind::Read, "workspace".into());
+        }
+        if matches!(
+            command,
+            "save" | "mkdir" | "rm" | "mv" | "cp" | "touch" | "polars save"
+        ) {
+            return (EffectKind::Write, "workspace".into());
+        }
+    }
+    (kind, authority.to_string())
+}
+
+fn verify_declared_effect(declared: &EffectSpec, report: &PlanReport) -> Vec<PlanDiagnostic> {
+    if declared.kind == EffectKind::Unknown {
+        return Vec::new();
+    }
+    let mut diags = Vec::new();
+    let mut specialized_sites = std::collections::HashSet::new();
+
+    for call in &report.partial_eval.concrete_calls {
+        specialized_sites.insert((call.command.clone(), call.line));
+        if let Some(reason) = effect_violates_declared(call.kind, &call.authority, declared) {
+            diags.push(PlanDiagnostic {
+                level: "error".into(),
+                code: "declared_effect_violation".into(),
+                message: format!(
+                    "`{}` violates script effect contract: {reason}",
+                    call.command
+                ),
+                line: call.line,
+            });
+        }
+    }
+
+    if report.analysis.effect_status == EffectStatus::Unknown && diags.is_empty() {
+        diags.push(PlanDiagnostic {
+            level: "error".into(),
+            code: "declared_effect_violation".into(),
+            message: format!(
+                "cannot prove declared `#NUSAGE nusage-effect \"{}\"` (authority `{}`): analysis has unknown or unsupported effects",
+                declared.kind.as_str(),
+                declared.authority,
+            ),
+            line: 0,
+        });
+    }
+
+    for eff in report
+        .static_audit
+        .must_effects
+        .iter()
+        .chain(&report.static_audit.may_effects)
+    {
+        if specialized_sites.contains(&(eff.command.clone(), eff.line)) {
+            continue;
+        }
+        let (eff_kind, eff_auth) = floor_unspecialized_static_effect(
+            &eff.command,
+            eff.kind,
+            &eff.authority,
+            eff.args_summary.as_deref(),
+        );
+        if let Some(reason) = effect_violates_declared(eff_kind, &eff_auth, declared) {
+            diags.push(PlanDiagnostic {
+                level: "error".into(),
+                code: "declared_effect_violation".into(),
+                message: format!(
+                    "`{}` violates script effect contract: {reason}",
+                    eff.command
+                ),
+                line: eff.line,
+            });
+        }
+    }
+
+    diags
 }
 
 /// The report retains the original JSON. The handler sees the converted value.
@@ -1088,6 +1251,89 @@ fn validate_pipeline_input_schema(
         }
     }
     Ok(())
+}
+
+fn collect_script_preludes(
+    script: &Path,
+    source: &str,
+    mod_ctx: &crate::modules::Context,
+    explicit_spec_ctx: Option<&nusage_spec::SpecContext>,
+    catalog: &mut EffectCatalog,
+    callee_sources: &mut BTreeMap<PathBuf, nusage_nu::plan::CalleeSource>,
+    visited: &mut std::collections::HashSet<PathBuf>,
+) -> String {
+    let implicit_mods = mod_ctx.implicit(script, source).unwrap_or_default();
+    let mut scanned = crate::calls::scan(script, source, &Texts::new(), explicit_spec_ctx);
+    let mut shadow_targets: Vec<PathBuf> = Vec::new();
+    for shadow in &scanned.shadows {
+        let words: Vec<&str> = shadow.name.split_whitespace().collect();
+        let tags: Vec<&str> = shadow
+            .command
+            .errors
+            .iter()
+            .map(|e| e.tag.as_str())
+            .collect();
+        if !words.is_empty() {
+            catalog.set_errors(&words, &tags);
+        }
+        shadow_targets.push(shadow.target.clone());
+    }
+    let shadow_defs = crate::calls::definitions(
+        script,
+        &mut scanned,
+        crate::calls::Paths::Absolute,
+        &Texts::new(),
+        mod_ctx,
+        explicit_spec_ctx,
+    )
+    .unwrap_or_default();
+    let parse_source = if !implicit_mods.is_empty() || !shadow_defs.is_empty() {
+        let mut parts: Vec<String> = crate::modules::uses(&implicit_mods);
+        let printed_defs: Vec<String> = shadow_defs.iter().map(nusage_nu::print_line).collect();
+        if printed_defs.iter().any(|d| d.contains("__nus_mise")) {
+            parts.push("let __nus_mise = $mise".into());
+        }
+        parts.extend(printed_defs);
+        let prelude_line = parts.join("; ");
+        match source.split_once('\n') {
+            Some((_, rest)) => format!("{prelude_line}\n{rest}"),
+            None => prelude_line,
+        }
+    } else {
+        source.to_string()
+    };
+
+    for target in shadow_targets {
+        let key = std::path::absolute(&target).unwrap_or_else(|_| target.clone());
+        if !visited.insert(key.clone()) {
+            continue;
+        }
+        let Ok(child_raw) = std::fs::read_to_string(&key) else {
+            continue;
+        };
+        let child_parse = if crate::calls::names_nusage(&child_raw) {
+            collect_script_preludes(
+                &key,
+                &child_raw,
+                mod_ctx,
+                explicit_spec_ctx,
+                catalog,
+                callee_sources,
+                visited,
+            )
+        } else {
+            child_raw.clone()
+        };
+        callee_sources.insert(
+            key,
+            nusage_nu::plan::CalleeSource {
+                source: child_parse,
+                header_source: child_raw,
+            },
+        );
+    }
+
+    parse_source
 }
 
 fn empty_usage_bindings() -> serde_json::Map<String, JVal> {
