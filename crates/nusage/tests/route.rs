@@ -289,7 +289,7 @@ fn mounted_kdl_annotations_survive_live_invocation_and_supplied_planning() {
         "{report}"
     );
     assert_eq!(
-        report["partial_eval"]["residual_script"], "[(4 | describe) 4] | to nuon",
+        report["partial_eval"]["residual_script"], r#""[int, 4]""#,
         "{report}"
     );
 
