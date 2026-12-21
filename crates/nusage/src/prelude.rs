@@ -132,8 +132,10 @@ pub fn analyze_with_context(
         }
     };
     let usage_span = usage_start..line.len();
-    // Checking a file needs the lexical name alone. Never embed live host data in the editor.
-    line.push_str("; let mise: record = {}; let __nus_mise = $mise");
+    // Checking a file needs the lexical shape alone. Never embed live host data in the editor.
+    line.push_str(
+        "; let mise: record<vars: record, tools: record, task: record<name: string, file: string, dir: string, color: string, timings: string>, config_root: string, cwd: string, mise_env: oneof<list<string>, nothing>, project: record<root: string>, monorepo: record<root: string>, config: record<root: string>, original: record<cwd: string>, affected: record<value: string, base: string, head: string>, env: record<value: string, file: string>, mise_bin: string, mise_pid: int, mise_config_dir: string, xdg_cache_home: string, xdg_config_home: string, xdg_state_home: string, xdg_data_home: string, system_brew_prefix: oneof<string, nothing>> = {vars: {}, tools: {}, task: {name: \"\", file: \"\", dir: \"\", color: \"\", timings: \"\"}, config_root: \"\", cwd: \"\", mise_env: null, project: {root: \"\"}, monorepo: {root: \"\"}, config: {root: \"\"}, original: {cwd: \"\"}, affected: {value: \"\", base: \"\", head: \"\"}, env: {value: \"\", file: \"\"}, mise_bin: \"\", mise_pid: 0, mise_config_dir: \"\", xdg_cache_home: \"\", xdg_config_home: \"\", xdg_state_home: \"\", xdg_data_home: \"\", system_brew_prefix: null}; let __nus_mise = $mise",
+    );
     let mut shadows = Vec::new();
     // Made for each check, never kept, so it can name the script where it is.
     for (shadow, def) in calls.shadows.iter().zip(&defs) {

@@ -2,10 +2,15 @@
 //! The report can contain sensitive arguments and values read from declared environment variables.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::Path;
 
 use crate::{Diagnostic, SpecContext};
-use nusage_model::{CommandTree, identifier};
+use nusage_model::{
+    Command, CommandPath, CommandTree, EffectKind, Encoder, Execution, Framing, InputReplacement,
+    NuType, RequirementSpec, identifier,
+};
+use serde::Serialize;
 use serde_json::{Value, json};
 use usage::error::UsageErr;
 use usage::parse::{ParseOutput, TokenBinding, TokenRole, ValueOrigin};
@@ -18,14 +23,265 @@ mod fields;
 mod occurrences;
 mod results;
 pub(crate) mod wrapper;
-pub(crate) use draft::{Draft, attach};
-use occurrences::Occurrence;
+
+pub use dependencies::ExplainDependency;
+pub use diagnostics::{DiagnosticProvider, ExplainDiagnostic, FieldResolution};
+pub(crate) use draft::attach;
+pub use draft::{Draft, SavedDraft};
+pub use occurrences::{ExplainOccurrence, Occurrence};
+pub use results::{ExplainAlternative, ExplainAutomatic, ExplainResult};
+pub use wrapper::{WireBody, WirePreview};
+
+/// Current wire schema version emitted by [`ExplainReport`] (`explain-report.schema.json`).
+pub const EXPLAIN_REPORT_SCHEMA_VERSION: u32 = 1;
+
+/// Public Mise task identity attached to an [`ExplainReport`] when explaining a Mise task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TaskIdentity {
+    pub requested: std::path::PathBuf,
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub file: Option<std::path::PathBuf>,
+}
+
+/// Typed pipeline-input contract (`nusage-input`) surfaced in an [`ExplainReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExplainInput {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    pub framing: Framing,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    pub ty: NuType,
+    pub effective_ty: NuType,
+    pub required: bool,
+    pub encoder: Encoder,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub via: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<InputReplacement>,
+}
+
+impl ExplainInput {
+    pub(crate) fn from_command(cmd: &Command) -> Option<Self> {
+        let input = cmd.input.as_ref()?;
+        Some(Self {
+            name: input.name.clone(),
+            doc: input.doc.clone(),
+            media_type: input.media_type.clone(),
+            framing: input.framing,
+            schema: input.schema.clone(),
+            ty: input.ty.clone(),
+            effective_ty: cmd.input_type(),
+            required: input.required,
+            encoder: input.encoder.clone(),
+            via: input.via.clone(),
+            replaces: input.replaces.clone(),
+        })
+    }
+}
+
+/// Effective command effect summary combining `nusage-effect` and Usage 7.6 `effect=`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExplainEffect {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<EffectKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authority: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reads: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub writes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_effect: Option<String>,
+}
+
+impl ExplainEffect {
+    pub(crate) fn from_command(cmd: &Command, usage_effect: Option<String>) -> Option<Self> {
+        if cmd.effect.is_none() && usage_effect.is_none() {
+            return None;
+        }
+        let (kind, authority, reads, writes) = match &cmd.effect {
+            Some(spec) => (
+                Some(spec.kind),
+                Some(spec.authority.clone()),
+                spec.reads.clone(),
+                spec.writes.clone(),
+            ),
+            None => (None, None, Vec::new(), Vec::new()),
+        };
+        Some(Self {
+            kind,
+            authority,
+            reads,
+            writes,
+            usage_effect,
+        })
+    }
+}
+
+/// One argv word and its Usage parser roles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExplainToken {
+    pub index: usize,
+    pub text: String,
+    pub synthesized: bool,
+    pub roles: Vec<ExplainTokenRole>,
+}
+
+/// One parser role assigned to an argv token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExplainTokenRole {
+    Program,
+    Subcommand {
+        name: String,
+    },
+    Flag {
+        name: String,
+        spelling: String,
+        negated: bool,
+    },
+    Value {
+        name: String,
+        values: Vec<String>,
+        attached: bool,
+    },
+    Arg {
+        name: String,
+        values: Vec<String>,
+    },
+    Sigil {
+        name: String,
+        sigil: String,
+        values: Vec<String>,
+    },
+    Separator,
+    Builtin {
+        spelling: String,
+    },
+    ValueTerminator {
+        ends: String,
+    },
+    ClauseSeparator {
+        name: String,
+    },
+    Restart,
+    UnknownFlag {
+        bound_as: Option<String>,
+    },
+    Refused {
+        reason: String,
+    },
+    External,
+    Unread,
+    Unknown,
+}
+
+/// Value provenance for every bound argument, flag, and clause field.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ExplainOrigins {
+    pub args: BTreeMap<String, Vec<ExplainOrigin>>,
+    pub flags: BTreeMap<String, Vec<ExplainOrigin>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub clauses: BTreeMap<String, Vec<ExplainClauseOrigins>>,
+}
+
+/// Per-instance provenance inside a repeatable clause.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ExplainClauseOrigins {
+    pub args: BTreeMap<String, Vec<ExplainOrigin>>,
+    pub flags: BTreeMap<String, Vec<ExplainOrigin>>,
+}
+
+/// Provenance source for a bound value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExplainOrigin {
+    Argv {
+        tokens: Vec<usize>,
+    },
+    Wrapper {
+        tokens: Vec<usize>,
+    },
+    Default,
+    DefaultMissing,
+    Env {
+        name: String,
+    },
+    DefaultIf {
+        selector: String,
+        when: Option<String>,
+    },
+    Unknown,
+}
+
+/// Versioned structured JSON report emitted by `nus explain` (`explain-report.schema.json`).
+#[derive(Debug, Clone, Serialize)]
+pub struct ExplainReport {
+    pub schema_version: u32,
+    pub argv: Option<Vec<String>>,
+    pub prefix_len: Option<usize>,
+    pub command: Option<Vec<String>>,
+    pub contract: Option<String>,
+    pub editable: bool,
+    pub result: Option<ExplainResult>,
+    pub input: Option<ExplainInput>,
+    pub tokens: Vec<ExplainToken>,
+    pub origins: ExplainOrigins,
+    pub occurrences: Vec<ExplainOccurrence>,
+    pub diagnostics: Vec<ExplainDiagnostic>,
+    pub dependencies: Vec<ExplainDependency>,
+    pub overridden: Option<BTreeMap<String, String>>,
+    pub fallbacks_applied: bool,
+    pub valid: Option<bool>,
+    pub pending: Vec<String>,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub refused: Option<String>,
+    pub builtin: Option<String>,
+    pub usage: Option<Value>,
+    pub draft: Option<SavedDraft>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskIdentity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_argv: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub injected: Option<Vec<usize>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wire: Option<WirePreview>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effect: Option<ExplainEffect>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub requirements: Vec<RequirementSpec>,
+}
+
+pub(super) fn collect_route_mounts(root: &usage::SpecCommand, path: &[String]) -> Vec<String> {
+    let mut mounts = Vec::new();
+    let mut cur = Some(root);
+    let mut depth = 0;
+    while let Some(cmd) = cur {
+        for mount in &cmd.mounts {
+            if !mounts.contains(&mount.run) {
+                mounts.push(mount.run.clone());
+            }
+        }
+        cur = path.get(depth).and_then(|word| cmd.subcommands.get(word));
+        depth += 1;
+    }
+    mounts
+}
 
 pub(crate) fn script(
     script: &Path,
     args: &[String],
     facts: &SpecContext,
-) -> Result<Value, Diagnostic> {
+) -> Result<ExplainReport, Diagnostic> {
     let (root, path) = crate::calls::place_in_tree(script)?;
     let mut route = crate::route::select(
         &root,
@@ -36,11 +292,25 @@ pub(crate) fn script(
         false,
     )?
     .for_binding();
+    let spec_completers: BTreeMap<String, usage::SpecComplete> = route
+        .assembled
+        .spec
+        .complete
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     let trace = Trace::read(
         &route.argv,
         || route.parser(),
         |run| route.missing_mount(run),
     );
+    let route_mounts = trace
+        .parsed()
+        .map(|out| {
+            let selected = crate::route::command_path(out);
+            collect_route_mounts(&route.assembled.spec.cmd, selected.words())
+        })
+        .unwrap_or_default();
     let mut pending = Vec::new();
     let tree = if let Some(out) = trace.complete() {
         Some(route.model(out)?)
@@ -64,6 +334,9 @@ pub(crate) fn script(
         record,
         pending,
         tree.as_ref(),
+        None,
+        &route_mounts,
+        &spec_completers,
     ))
 }
 
@@ -71,7 +344,27 @@ pub(crate) fn task(
     usage: &crate::task::TaskUsage,
     facts: &SpecContext,
     script: Option<&Path>,
-) -> Result<Value, Diagnostic> {
+) -> Result<ExplainReport, Diagnostic> {
+    let backing = script
+        .map(|path| crate::task_surface::backing_declarations(path, facts))
+        .transpose()?;
+    let mut normalized;
+    let usage = if let Some(backing) = &backing {
+        normalized = crate::task::TaskUsage {
+            spec: usage.spec.clone(),
+            argv: usage.argv.clone(),
+        };
+        crate::task_surface::normalize_sibling_choices(&mut normalized.spec, backing);
+        &normalized
+    } else {
+        usage
+    };
+    let spec_completers: BTreeMap<String, usage::SpecComplete> = usage
+        .spec
+        .complete
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     let trace = Trace::read(
         &usage.argv,
         || usage.parser(facts),
@@ -82,38 +375,37 @@ pub(crate) fn task(
             )
         },
     );
+    let route_mounts = trace
+        .parsed()
+        .map(|out| {
+            let selected = crate::route::command_path(out);
+            collect_route_mounts(&usage.spec.cmd, selected.words())
+        })
+        .unwrap_or_default();
+    let script_prefix = backing.as_ref().map(|(_, prefix)| prefix.clone());
+    let tree = usage.model(facts, backing)?;
     let mut pending = Vec::new();
+    // Bind once against the merged task model using the single Usage parse output
+    // so tokens, origins, occurrences, and `$usage` always agree.
     let record = trace.complete().map(|out| {
-        let Some(script) = script else {
-            return usage
-                .bound(out, facts)
-                .map(Value::Object)
-                .map_err(|e| e.to_string());
-        };
-        // Keep task-level validation evidence when a backing script adds a typed binding.
-        let (parsed, selected) =
-            crate::interpret::route_offline(script, &usage.argv[1..], Some(facts))
-                .map_err(|why| why.to_string())?;
-        let value = match parsed {
-            crate::Parsed::Record(value) => {
-                nusage_plugin::value::to_json(&value).map_err(|why| why.to_string())?
-            }
-            crate::Parsed::Rejected(why) | crate::Parsed::Help(why) => return Err(why),
-        };
-        if let (Some(selected), Some(fields)) = (selected, value.as_object()) {
-            pending.extend(crate::route::pending(
-                &selected.command,
-                fields,
-                selected.argv_checks.as_deref(),
-            ));
-        }
-        Ok(value)
+        binding_task(
+            &tree,
+            crate::route::command_path(out).words(),
+            script_prefix.as_ref(),
+            out,
+            &mut pending,
+        )
     });
-    let headers = script
-        .map(|path| nusage_spec::declare_in(path, &nusage_spec::Texts::new(), facts))
-        .transpose()?;
-    let tree = usage.model(facts, headers)?;
-    Ok(trace.document(&usage.argv, 1, record, pending, Some(&tree)))
+    Ok(trace.document(
+        &usage.argv,
+        1,
+        record,
+        pending,
+        Some(&tree),
+        None,
+        &route_mounts,
+        &spec_completers,
+    ))
 }
 
 struct Trace {
@@ -150,6 +442,10 @@ impl Trace {
         }
     }
 
+    fn parsed(&self) -> Option<&ParseOutput> {
+        self.result.as_ref().ok()
+    }
+
     fn complete(&self) -> Option<&ParseOutput> {
         self.result
             .as_ref()
@@ -158,6 +454,7 @@ impl Trace {
     }
 
     /// Usage's indices address the full argv, with the caller's words starting at `prefix_len`.
+    #[allow(clippy::too_many_arguments)]
     fn document(
         self,
         argv: &[String],
@@ -165,7 +462,10 @@ impl Trace {
         binding: Option<Result<Value, String>>,
         mut pending: Vec<crate::route::Pending>,
         tree: Option<&CommandTree>,
-    ) -> Value {
+        injected: Option<&Range<usize>>,
+        route_mounts: &[String],
+        spec_completers: &BTreeMap<String, usage::SpecComplete>,
+    ) -> ExplainReport {
         let Self {
             result,
             refused,
@@ -185,13 +485,13 @@ impl Trace {
         let mut command = None;
         let mut record = None;
         let mut binding_error = None;
-        let mut builtin = None;
+        let mut builtin: Option<String> = None;
         if let Some(out) = parsed {
             let path = crate::route::command_path(out);
             for error in &out.errors {
                 match error {
-                    UsageErr::Help(_) => builtin = Some("help"),
-                    UsageErr::Version(_) => builtin = Some("version"),
+                    UsageErr::Help(_) => builtin = Some("help".to_string()),
+                    UsageErr::Version(_) => builtin = Some("version".to_string()),
                     _ => {
                         diagnostics.push(diagnostics::native(error, out, &fields));
                         errors.push(error.to_string());
@@ -216,23 +516,35 @@ impl Trace {
                 .iter()
                 .find(|c| Some(&c.path) == command.as_ref())
         });
+        let (result_info, auto_error) = match selected.zip(parsed) {
+            Some((cmd, out)) => results::inspect(cmd, out),
+            None => (None, None),
+        };
+        if let Some(why) = auto_error {
+            diagnostics.push(diagnostics::issue("invalid_output", "error", &why));
+            if !errors.iter().any(|e| e == &why) {
+                errors.push(why);
+            }
+            record = None;
+        }
         if let Some(cmd) = selected
             && builtin.is_none()
         {
-            let mut typed = diagnostics::types(cmd, &fields);
+            let mut typed = diagnostics::types(tree, cmd, &fields, parsed);
             if let Some(out) = parsed
                 && fallbacks_applied
             {
-                typed.extend(diagnostics::fallback_types(cmd, out, &fields));
+                typed.extend(diagnostics::fallback_types(tree, cmd, out, &fields));
             }
             if !typed.is_empty() {
                 // The binder stops at the first conversion failure. Keep
                 // its message alongside any other independent field errors.
                 errors.extend(binding_error.take());
                 for d in &typed {
-                    let path = d["path"]
-                        .as_array()
-                        .unwrap()
+                    let path = d
+                        .path
+                        .as_deref()
+                        .unwrap_or(&[])
                         .iter()
                         .map(|p| {
                             p.as_str()
@@ -241,7 +553,7 @@ impl Trace {
                         })
                         .collect::<Vec<_>>()
                         .join(".");
-                    let why = d["message"].as_str().unwrap();
+                    let why = d.message.as_str();
                     let message = format!("$usage.{path}: {why}");
                     if !errors.iter().any(|e| e == &message || e == why) {
                         errors.push(message);
@@ -266,11 +578,11 @@ impl Trace {
                 .iter()
                 .map(|check| diagnostics::deferred(check, &fields, selected)),
         );
-        let pending = pending
+        let pending_messages = pending
             .iter()
             .map(crate::route::Pending::message)
             .collect::<Vec<_>>();
-        if !pending.is_empty() {
+        if !pending_messages.is_empty() {
             record = None;
         }
         diagnostics.extend(
@@ -281,39 +593,86 @@ impl Trace {
         if let Some(cmd) = selected
             && builtin.is_none()
         {
-            let repeats = diagnostics::repetitions(cmd, &fields);
-            warnings.extend(
-                repeats
-                    .iter()
-                    .map(|d| d["message"].as_str().unwrap().to_owned()),
-            );
+            let repeats = diagnostics::repetitions(tree, cmd, &fields);
+            warnings.extend(repeats.iter().map(|d| d.message.clone()));
             diagnostics.extend(repeats);
         }
+        let command_words = command.as_ref().map(|p| p.words().to_vec());
         for item in &mut diagnostics {
-            item["command"] = json!(command);
+            item.command = command_words.clone();
         }
         let valid = if refused.is_some() || !errors.is_empty() {
             Some(false)
         } else {
-            pending.is_empty().then_some(true)
+            pending_messages.is_empty().then_some(true)
         };
-        json!({
-            "argv": argv, "prefix_len": prefix_len, "command": command,
-            "contract":selected.map(draft::fingerprint),
-            "editable":fallbacks_applied && builtin.is_none() && occurrences::editable(tokens,parsed),
-            "result": selected.zip(parsed).map(|(cmd,out)|results::inspect(cmd,out)),
-            "tokens": tokens.iter().map(token).collect::<Vec<_>>(),
-            "origins": origins(tokens, parsed),
-            "occurrences": fields, "diagnostics":diagnostics,
-            "dependencies": selected.zip(parsed).map(|(cmd,out)| dependencies::for_command(cmd,out)).unwrap_or_default(),
-            "overridden": parsed.map(|p| &p.overridden_flags),
-            "fallbacks_applied": fallbacks_applied,
-            "valid": valid,
-            "pending": pending,
-            "errors": errors, "warnings": warnings, "refused": refused,
-            "builtin": builtin, "usage": record,
-        })
+        let usage_effect = parsed.and_then(|out| effective_usage_effect(tokens, out));
+        let effect = selected.and_then(|cmd| ExplainEffect::from_command(cmd, usage_effect));
+        let requirements = selected
+            .map(|cmd| cmd.requirements.clone())
+            .unwrap_or_default();
+        let input = selected.and_then(ExplainInput::from_command);
+        let dependencies = selected
+            .zip(parsed)
+            .map(|(cmd, out)| dependencies::for_command(cmd, out, route_mounts, spec_completers))
+            .unwrap_or_default();
+        ExplainReport {
+            schema_version: EXPLAIN_REPORT_SCHEMA_VERSION,
+            argv: Some(argv.to_vec()),
+            prefix_len: Some(prefix_len),
+            command: command_words,
+            contract: selected.map(draft::fingerprint),
+            editable: fallbacks_applied
+                && builtin.is_none()
+                && occurrences::editable(tokens, parsed),
+            result: result_info,
+            input,
+            tokens: tokens.iter().map(token).collect(),
+            origins: origins(tokens, parsed, injected),
+            occurrences: fields,
+            diagnostics,
+            dependencies,
+            overridden: parsed.map(|p| p.overridden_flags.clone()),
+            fallbacks_applied,
+            valid,
+            pending: pending_messages,
+            errors,
+            warnings,
+            refused,
+            builtin,
+            usage: record,
+            draft: None,
+            task: None,
+            mode: None,
+            original_argv: None,
+            injected: None,
+            wire: None,
+            effect,
+            requirements,
+        }
     }
+}
+
+fn effective_usage_effect(tokens: &[TokenBinding], parsed: &ParseOutput) -> Option<String> {
+    let mut flags = Vec::new();
+    let mut args = Vec::new();
+    for token in tokens {
+        for role in &token.roles {
+            match role {
+                TokenRole::Flag { flag, .. } => flags.push(flag.as_ref()),
+                TokenRole::Arg { arg, .. }
+                | TokenRole::Sigil { arg, .. }
+                | TokenRole::UnknownFlag {
+                    bound_as: Some(arg),
+                } => args.push(arg.as_ref()),
+                _ => {}
+            }
+        }
+    }
+    parsed
+        .cmd
+        .effect_of(flags, args)
+        .map(|eff| eff.as_str().to_string())
 }
 
 fn binding(
@@ -340,58 +699,108 @@ fn binding(
     Ok(value)
 }
 
-fn token(t: &TokenBinding) -> Value {
+fn binding_task(
+    tree: &CommandTree,
+    path: &[String],
+    script_prefix: Option<&CommandPath>,
+    out: &ParseOutput,
+    pending: &mut Vec<crate::route::Pending>,
+) -> Result<Value, String> {
+    let command = tree
+        .commands
+        .iter()
+        .find(|c| c.path.words() == path && !matches!(c.execution, Execution::Group))
+        .ok_or_else(|| format!("expected an invocable task command at `{}`", path.join(" ")))?;
+    let record = crate::interpret::usage_record(command, out)?;
+    let mut value = nusage_plugin::value::to_json(&record).map_err(|e| e.to_string())?;
+    if let Some(prefix) = script_prefix
+        && !prefix.is_root()
+        && let Some(obj) = value.as_object_mut()
+    {
+        let mut full_cmd: Vec<Value> = prefix.words().iter().map(|w| json!(w)).collect();
+        if let Some(existing) = obj.get("cmd").and_then(Value::as_array) {
+            full_cmd.extend(existing.iter().cloned());
+        }
+        obj.insert("cmd".to_string(), Value::Array(full_cmd));
+    }
+    if let Some(fields) = value.as_object() {
+        *pending = crate::route::pending(command, fields, Some(&[]));
+    }
+    Ok(value)
+}
+
+fn token(t: &TokenBinding) -> ExplainToken {
     let roles: Vec<_> = t
         .roles
         .iter()
         .map(|role| match role {
-            TokenRole::Program => json!({"kind": "program"}),
-            TokenRole::Command { name } => json!({"kind": "subcommand", "name": name}),
+            TokenRole::Program => ExplainTokenRole::Program,
+            TokenRole::Command { name } => ExplainTokenRole::Subcommand { name: name.clone() },
             TokenRole::Flag {
                 flag,
                 spelling,
                 negated,
-            } => json!({
-                "kind": "flag", "name": flag.name, "spelling": spelling, "negated": negated
-            }),
+            } => ExplainTokenRole::Flag {
+                name: flag.name.clone(),
+                spelling: spelling.clone(),
+                negated: *negated,
+            },
             TokenRole::Value {
                 flag,
                 values,
                 attached,
-            } => json!({
-                "kind": "value", "name": flag.name, "values": values, "attached": attached
-            }),
-            TokenRole::Arg { arg, values } => {
-                json!({"kind": "arg", "name": arg.name, "values": values})
-            }
-            TokenRole::Sigil { arg, sigil, values } => json!({
-                "kind": "sigil", "name": arg.name, "sigil": sigil, "values": values
-            }),
-            TokenRole::Separator => json!({"kind": "separator"}),
-            TokenRole::Builtin { spelling } => json!({"kind": "builtin", "spelling": spelling}),
+            } => ExplainTokenRole::Value {
+                name: flag.name.clone(),
+                values: values.clone(),
+                attached: *attached,
+            },
+            TokenRole::Arg { arg, values } => ExplainTokenRole::Arg {
+                name: arg.name.clone(),
+                values: values.clone(),
+            },
+            TokenRole::Sigil { arg, sigil, values } => ExplainTokenRole::Sigil {
+                name: arg.name.clone(),
+                sigil: sigil.clone(),
+                values: values.clone(),
+            },
+            TokenRole::Separator => ExplainTokenRole::Separator,
+            TokenRole::Builtin { spelling } => ExplainTokenRole::Builtin {
+                spelling: spelling.clone(),
+            },
             TokenRole::ValueTerminator { ends } => {
-                json!({"kind": "value_terminator", "ends": ends})
+                ExplainTokenRole::ValueTerminator { ends: ends.clone() }
             }
             TokenRole::ClauseSeparator { name } => {
-                json!({"kind": "clause_separator", "name": name})
+                ExplainTokenRole::ClauseSeparator { name: name.clone() }
             }
-            TokenRole::Restart => json!({"kind": "restart"}),
-            TokenRole::UnknownFlag { bound_as } => json!({
-                "kind": "unknown_flag", "bound_as": bound_as.as_ref().map(|arg| &arg.name)
-            }),
-            TokenRole::Refused { reason } => json!({"kind": "refused", "reason": reason}),
-            TokenRole::External => json!({"kind": "external"}),
-            TokenRole::Unread => json!({"kind": "unread"}),
-            _ => json!({"kind": "unknown"}),
+            TokenRole::Restart => ExplainTokenRole::Restart,
+            TokenRole::UnknownFlag { bound_as } => ExplainTokenRole::UnknownFlag {
+                bound_as: bound_as.as_ref().map(|arg| arg.name.clone()),
+            },
+            TokenRole::Refused { reason } => ExplainTokenRole::Refused {
+                reason: reason.clone(),
+            },
+            TokenRole::External => ExplainTokenRole::External,
+            TokenRole::Unread => ExplainTokenRole::Unread,
+            _ => ExplainTokenRole::Unknown,
         })
         .collect();
-    json!({"index": t.index, "text": t.word, "synthesized": t.synthesized, "roles": roles})
+    ExplainToken {
+        index: t.index,
+        text: t.word.clone(),
+        synthesized: t.synthesized,
+        roles,
+    }
 }
 
 /// A bare optional flag has a token but may take its value from `default_missing`.
-/// Only count words supplying a value.
-fn origins(tokens: &[TokenBinding], parsed: Option<&ParseOutput>) -> Value {
-    let mut by_field = BTreeMap::new();
+/// Only count words supplying a value, attributing wrapper-injected selectors to `"wrapper"`.
+fn origins(
+    tokens: &[TokenBinding],
+    parsed: Option<&ParseOutput>,
+    injected: Option<&Range<usize>>,
+) -> ExplainOrigins {
+    let mut by_field: BTreeMap<(Option<usize>, &str, &String), Vec<usize>> = BTreeMap::new();
     let mut row = 0;
     for token in tokens {
         for role in &token.roles {
@@ -414,11 +823,11 @@ fn origins(tokens: &[TokenBinding], parsed: Option<&ParseOutput>) -> Value {
                 .then_some(row);
             by_field
                 .entry((index, section, name))
-                .or_insert_with(Vec::new)
+                .or_default()
                 .push(token.index);
         }
     }
-    let mut fields = json!({"args": {}, "flags": {}});
+    let mut fields = ExplainOrigins::default();
     let clause = parsed.and_then(|out| out.cmd.clause.as_ref());
     if let (Some(out), Some(c)) = (parsed, clause) {
         let rows = out
@@ -428,28 +837,58 @@ fn origins(tokens: &[TokenBinding], parsed: Option<&ParseOutput>) -> Value {
             .flatten()
             .enumerate()
             .map(|(i, _)| {
-                let mut origins = json!({"args":{}, "flags":{}});
+                let mut origins = ExplainClauseOrigins::default();
                 // Usage reports resolved scoped fallbacks but exposes no per-instance
                 // origin map. Only a token can establish a concrete source here.
                 if let Some(flags) = out.clause_flags.get(&c.name).and_then(|v| v.get(i)) {
                     for flag in flags.keys() {
-                        origins["flags"][identifier(&flag.name).key] = json!([{"kind":"unknown"}]);
+                        origins
+                            .flags
+                            .insert(identifier(&flag.name).key, vec![ExplainOrigin::Unknown]);
                     }
                 }
                 origins
             })
             .collect();
-        fields["clauses"][identifier(&c.name).key] = Value::Array(rows);
+        fields.clauses.insert(identifier(&c.name).key, rows);
     }
     for ((index, section, name), mut indices) in by_field {
         indices.dedup();
-        let source = json!([{"kind": "argv", "tokens": indices}]);
+        let (wrapper_tokens, argv_tokens): (Vec<usize>, Vec<usize>) = indices
+            .into_iter()
+            .partition(|idx| injected.is_some_and(|range| range.contains(idx)));
+        let mut sources = Vec::new();
+        if !argv_tokens.is_empty() {
+            sources.push(ExplainOrigin::Argv {
+                tokens: argv_tokens,
+            });
+        }
+        if !wrapper_tokens.is_empty() {
+            sources.push(ExplainOrigin::Wrapper {
+                tokens: wrapper_tokens,
+            });
+        }
+        let key = identifier(name).key;
         if let (Some(c), Some(i)) = (clause, index) {
-            if let Some(row) = fields["clauses"][identifier(&c.name).key].get_mut(i) {
-                row[section][identifier(name).key] = source;
+            if let Some(row) = fields
+                .clauses
+                .get_mut(&identifier(&c.name).key)
+                .and_then(|rows| rows.get_mut(i))
+            {
+                let target = if section == "flags" {
+                    &mut row.flags
+                } else {
+                    &mut row.args
+                };
+                target.insert(key, sources);
             }
         } else {
-            fields[section][identifier(name).key] = source;
+            let target = if section == "flags" {
+                &mut fields.flags
+            } else {
+                &mut fields.args
+            };
+            target.insert(key, sources);
         }
     }
     if let Some(out) = parsed {
@@ -465,21 +904,22 @@ fn origins(tokens: &[TokenBinding], parsed: Option<&ParseOutput>) -> Value {
             if crate::route::scoped(out, section, name) {
                 continue;
             }
-            let field = &mut fields[section][identifier(name).key];
-            let mut rows = match field.take() {
-                Value::Array(rows) => rows,
-                _ => Vec::new(),
+            let map = if section == "flags" {
+                &mut fields.flags
+            } else {
+                &mut fields.args
             };
+            let rows = map.entry(identifier(name).key).or_default();
             rows.extend(sources.iter().map(|origin| match origin {
-                ValueOrigin::Default => json!({"kind": "default"}),
-                ValueOrigin::DefaultMissing => json!({"kind": "default_missing"}),
-                ValueOrigin::Env(name) => json!({"kind": "env", "name": name}),
-                ValueOrigin::DefaultIf { selector, when } => json!({
-                    "kind": "default_if", "selector": selector, "when": when
-                }),
-                _ => json!({"kind": "unknown"}),
+                ValueOrigin::Default => ExplainOrigin::Default,
+                ValueOrigin::DefaultMissing => ExplainOrigin::DefaultMissing,
+                ValueOrigin::Env(name) => ExplainOrigin::Env { name: name.clone() },
+                ValueOrigin::DefaultIf { selector, when } => ExplainOrigin::DefaultIf {
+                    selector: selector.clone(),
+                    when: when.clone(),
+                },
+                _ => ExplainOrigin::Unknown,
             }));
-            *field = Value::Array(rows);
         }
     }
     fields
