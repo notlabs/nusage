@@ -443,6 +443,37 @@ fn is_record_literal(braced: &str) -> bool {
         .is_some_and(|e| matches!(e.expr.expr, nu_protocol::ast::Expr::Record(_)))
 }
 
+/// If `bytes[start..]` begins a Nu raw string literal (`r#'...'#`, `r##'...'##`, ...), return its byte length (or remaining length if unclosed) so inner `#` and delimiters are not misread.
+fn raw_string_len(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'r') {
+        return None;
+    }
+    if start > 0 {
+        let prev = bytes[start - 1];
+        if prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'-') {
+            return None;
+        }
+    }
+    let mut hashes = 0usize;
+    while bytes.get(start + 1 + hashes) == Some(&b'#') {
+        hashes += 1;
+    }
+    if hashes == 0 || bytes.get(start + 1 + hashes) != Some(&b'\'') {
+        return None;
+    }
+    let mut i = start + 2 + hashes;
+    while i < bytes.len() {
+        if bytes[i] == b'\''
+            && i + hashes < bytes.len()
+            && bytes[i + 1..=i + hashes].iter().all(|&b| b == b'#')
+        {
+            return Some(i + 1 + hashes - start);
+        }
+        i += 1;
+    }
+    Some(bytes.len() - start)
+}
+
 /// Split a delimited token (`{...}`, `(...)`, `[...]`) plus any trailing cell-path suffix (e.g. `({...}).a`).
 fn split_delimited_token(raw: &str) -> Option<(char, &str, &str)> {
     let open = raw.chars().next()?;
@@ -457,6 +488,7 @@ fn split_delimited_token(raw: &str) -> Option<(char, &str, &str)> {
     let mut i = 0usize;
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_backtick = false;
     let mut escaped = false;
     while i < bytes.len() {
         let b = bytes[i];
@@ -472,7 +504,15 @@ fn split_delimited_token(raw: &str) -> Option<(char, &str, &str)> {
             if b == b'\'' {
                 in_single = false;
             }
+        } else if in_backtick {
+            if b == b'`' {
+                in_backtick = false;
+            }
         } else {
+            if let Some(len) = raw_string_len(bytes, i) {
+                i += len;
+                continue;
+            }
             match b {
                 b'#' => {
                     while i < bytes.len() && bytes[i] != b'\n' {
@@ -481,6 +521,7 @@ fn split_delimited_token(raw: &str) -> Option<(char, &str, &str)> {
                 }
                 b'"' => in_double = true,
                 b'\'' => in_single = true,
+                b'`' => in_backtick = true,
                 _ if b == open as u8 => depth += 1,
                 _ if b == close as u8 => {
                     depth = depth.saturating_sub(1);
@@ -537,34 +578,48 @@ fn flatten_interpolated(inner: &str, was_double_quoted: bool) -> String {
 fn fallback_flatten_raw(text: &str) -> String {
     text.lines()
         .map(|line| {
+            let bytes = line.as_bytes();
             let mut in_single = false;
             let mut in_double = false;
+            let mut in_backtick = false;
             let mut escaped = false;
             let mut cut = line.len();
-            for (idx, ch) in line.char_indices() {
+            let mut i = 0usize;
+            while i < bytes.len() {
+                let b = bytes[i];
                 if in_double {
                     if escaped {
                         escaped = false;
-                    } else if ch == '\\' {
+                    } else if b == b'\\' {
                         escaped = true;
-                    } else if ch == '"' {
+                    } else if b == b'"' {
                         in_double = false;
                     }
                 } else if in_single {
-                    if ch == '\'' {
+                    if b == b'\'' {
                         in_single = false;
                     }
+                } else if in_backtick {
+                    if b == b'`' {
+                        in_backtick = false;
+                    }
                 } else {
-                    match ch {
-                        '"' => in_double = true,
-                        '\'' => in_single = true,
-                        '#' => {
-                            cut = idx;
+                    if let Some(len) = raw_string_len(bytes, i) {
+                        i += len;
+                        continue;
+                    }
+                    match b {
+                        b'"' => in_double = true,
+                        b'\'' => in_single = true,
+                        b'`' => in_backtick = true,
+                        b'#' => {
+                            cut = i;
                             break;
                         }
                         _ => {}
                     }
                 }
+                i += 1;
             }
             line[..cut].trim()
         })
@@ -1182,5 +1237,38 @@ export def "demo status" [
         );
         crate::check_module("sample_mod", &full, None)
             .unwrap_or_else(|err| panic!("full print failed nu_parser:\n{full}\n{err}"));
+    }
+
+    #[test]
+    fn print_line_preserves_nested_raw_strings_with_hashes() {
+        let def = Def {
+            export: true,
+            doc: vec![],
+            attrs: vec![],
+            name: CommandName::new("raw_demo").unwrap(),
+            params: Params::new(vec![]).unwrap(),
+            io: None,
+            body: vec![Stmt::Pipeline(vec![Expr::Raw(
+                "[(r#'a#b'#) (r##'c'#d'##)] # trailing comment".into(),
+            )])],
+        };
+        let one_line = print_line(&def);
+        assert!(
+            one_line.contains("(r#'a#b'#)"),
+            "expected nested raw string intact, got:\n{one_line}"
+        );
+        assert!(
+            one_line.contains("(r##'c'#d'##)"),
+            "expected multi-hash raw string intact, got:\n{one_line}"
+        );
+        assert!(
+            !one_line.contains("trailing comment"),
+            "expected trailing comment stripped, got:\n{one_line}"
+        );
+        crate::check_module("raw_demo_mod", &one_line, None)
+            .unwrap_or_else(|err| panic!("print_line output failed nu_parser:\n{one_line}\n{err}"));
+
+        // Fallback flattener must also preserve raw strings containing `#`.
+        assert_eq!(fallback_flatten_raw("(r#'a#b'#) # trailing"), "(r#'a#b'#)");
     }
 }

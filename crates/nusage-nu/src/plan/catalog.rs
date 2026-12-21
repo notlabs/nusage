@@ -78,8 +78,11 @@ pub fn is_external_fs_path(path: &str, workspace_root: &str) -> bool {
     if path.is_empty() || path.starts_with('~') {
         return true;
     }
-    // Reject any `..` traversal segment unconditionally (symlinks make lexical folding unsound).
-    if path.split(['/', '\\']).any(|seg| seg == "..") {
+    // Reject any `..` or Nu multi-dot (`...`, `....`, etc.) parent traversal segment unconditionally (symlinks make lexical folding unsound).
+    if path
+        .split(['/', '\\'])
+        .any(|seg| seg.len() >= 2 && seg.bytes().all(|b| b == b'.'))
+    {
         return true;
     }
     // Reject UNC, device, and backslash-rooted paths.
@@ -166,7 +169,9 @@ pub fn lookup_builtin_effect_paths(
 
         // Clock / time
         "date now" | "sleep" | "timeit" | "date humanize" | "date from-human"
-        | "date to-timezone" | "cal" => Some((EffectKind::Observe, "clock")),
+        | "date to-timezone" | "cal" | "into datetime" | "seq date" => {
+            Some((EffectKind::Observe, "clock"))
+        }
 
         // RNG
         "random" | "shuffle" => Some((EffectKind::Observe, "rng")),
@@ -464,11 +469,10 @@ fn is_pure_nu_builtin(cmd_name: &str) -> bool {
             | "to xml"
             | "to yaml"
             | "to yml"
-            // Type conversions (excludes `into sqlite`)
+            // Type conversions (excludes `into sqlite`, `into datetime`)
             | "into binary"
             | "into bool"
             | "into cell-path"
-            | "into datetime"
             | "into duration"
             | "into filesize"
             | "into float"
@@ -632,7 +636,6 @@ fn is_pure_nu_builtin(cmd_name: &str) -> bool {
             | "matrix zeros"
             | "seq"
             | "seq char"
-            | "seq date"
     )
 }
 
@@ -687,8 +690,12 @@ impl EffectCatalog {
 
     /// Load a `.usage.kdl` file, Usage's native `SpecCommand::effect` annotations, and any sibling protocol sidecar (`.http.kdl`, `.graphql.kdl`, `.rpc.kdl`, `.openrpc.kdl`, `.mcp.kdl`, `.grpc.kdl`) into the catalog.
     ///
+    /// Only `.kdl` spec files are loaded (scripts are ignored), and parsing is strictly inert (never executes `mount run=...`).
     /// Precedence: explicit `nusage-effect` > native Usage `effect=` > protocol sidecar defaults.
     pub fn load_spec_file(&mut self, path: &Path) {
+        if path.extension().and_then(|e| e.to_str()) != Some("kdl") {
+            return;
+        }
         let Ok(text) = fs::read_to_string(path) else {
             return;
         };
@@ -728,8 +735,13 @@ impl EffectCatalog {
             },
         });
 
-        // Parse Usage's native `SpecCommand::effect` (and flag/arg effects via `max_effect()`).
-        let assembled = nusage_spec::assemble(path).ok();
+        // Parse Usage's native `SpecCommand::effect` (and flag/arg effects via `max_effect()`) inertly without running mounts.
+        let assembled = nusage_spec::declare_in(
+            path,
+            &nusage_spec::Texts::new(),
+            &nusage_spec::SpecContext::default(),
+        )
+        .ok();
         let bin = assembled
             .as_ref()
             .map(|a| a.spec.bin.clone())
@@ -812,7 +824,9 @@ impl EffectCatalog {
                 }
                 Protocol::Graphql(gql) => {
                     for (cmd_path, op) in &gql.commands {
-                        let kind = if op.operation == "mutation" {
+                        let kind = if op.raw {
+                            EffectKind::Unknown
+                        } else if op.operation == "mutation" {
                             EffectKind::Mutate
                         } else {
                             EffectKind::Observe
@@ -1010,6 +1024,16 @@ impl EffectCatalog {
 
     /// Resolve a CLI invocation `(bin, args)` using longest subcommand prefix match and bind any `reads`/`writes` argument/flag selectors against concrete `args`.
     pub fn resolve(&self, bin: &str, args: &[String]) -> ResolvedCliEffect {
+        self.resolve_in(bin, args, "")
+    }
+
+    /// Resolve a CLI invocation `(bin, args)` relative to `workspace_root`, promoting `"workspace"` authority to `"fs:external"` when any bound `reads` or `writes` path escapes `workspace_root`.
+    pub fn resolve_in(
+        &self,
+        bin: &str,
+        args: &[String],
+        workspace_root: &str,
+    ) -> ResolvedCliEffect {
         let subwords: Vec<String> = args
             .iter()
             .take_while(|a| !a.starts_with('-') && !a.starts_with('$') && *a != "<unknown>")
@@ -1027,17 +1051,39 @@ impl EffectCatalog {
                 let value_flags = collect_flag_selectors(&spec.reads, &spec.writes);
                 let reads = bind_io_specs(&spec.reads, tail, &value_flags);
                 let writes = bind_io_specs(&spec.writes, tail, &value_flags);
-                let kind =
+                let mut kind =
                     if writes.matched && matches!(spec.kind, EffectKind::Pure | EffectKind::Read) {
                         EffectKind::Write
                     } else {
                         spec.kind
                     };
+                // `git branch` creates/modifies/deletes branches unless restricted to proven read-only listing forms.
+                if key.len() == 2
+                    && key[0] == "git"
+                    && key[1] == "branch"
+                    && kind == EffectKind::Read
+                    && !is_readonly_git_branch(tail)
+                {
+                    kind = EffectKind::Write;
+                }
+                let mut authority = spec.authority.clone();
+                if authority == "workspace"
+                    && reads
+                        .values
+                        .iter()
+                        .chain(writes.values.iter())
+                        .any(|p| is_external_fs_path(p, workspace_root))
+                {
+                    authority = "fs:external".to_string();
+                    if kind == EffectKind::Pure {
+                        kind = EffectKind::Read;
+                    }
+                }
                 return ResolvedCliEffect {
                     known: true,
                     matched_key: Some(key.join(" ")),
                     kind,
-                    authority: spec.authority.clone(),
+                    authority,
                     reads: reads.values,
                     writes: writes.values,
                 };
@@ -1053,6 +1099,84 @@ impl EffectCatalog {
             writes: Vec::new(),
         }
     }
+}
+
+/// Return `true` only when `git branch` arguments are proven read-only listing/query forms (no branch creation, deletion, rename, copy, or upstream mutation).
+fn is_readonly_git_branch(tail: &[String]) -> bool {
+    let mut saw_list = false;
+    let mut after_double_dash = false;
+    let mut i = 0;
+    while i < tail.len() {
+        let tok = tail[i].as_str();
+        if tok == "<unknown>" {
+            return false;
+        }
+        if after_double_dash {
+            if !saw_list {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if tok == "--" {
+            if !saw_list {
+                return false;
+            }
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if let Some((flag, _)) = tok.split_once('=')
+            && flag.starts_with('-')
+        {
+            if matches!(
+                flag,
+                "--format"
+                    | "--sort"
+                    | "--contains"
+                    | "--no-contains"
+                    | "--points-at"
+                    | "--color"
+                    | "--column"
+                    | "--abbrev"
+                    | "--merged"
+                    | "--no-merged"
+            ) {
+                i += 1;
+                continue;
+            }
+            return false;
+        }
+        if tok.starts_with('-') {
+            match tok {
+                "--list" => {
+                    saw_list = true;
+                    i += 1;
+                }
+                "-a" | "--all" | "-r" | "--remotes" | "-v" | "-vv" | "--verbose"
+                | "--show-current" | "-i" | "--ignore-case" | "--color" | "--no-color"
+                | "--column" | "--no-column" | "--abbrev" | "--no-abbrev" => {
+                    i += 1;
+                }
+                "--format" | "--sort" | "--contains" | "--no-contains" | "--points-at" => {
+                    i += if i + 1 < tail.len() { 2 } else { 1 };
+                }
+                "--merged" | "--no-merged" => {
+                    if i + 1 < tail.len() && !tail[i + 1].starts_with('-') {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                _ => return false,
+            }
+        } else if saw_list {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 struct BoundIo {
@@ -1488,6 +1612,13 @@ mod tests {
             EffectKind::Unknown
         );
 
+        // Clock-dependent builtins are Observe(clock), never Pure.
+        for clock_cmd in ["into datetime", "seq date"] {
+            let eff = lookup_builtin_effect(clock_cmd, None, "/repo");
+            assert_eq!(eff.kind, EffectKind::Observe, "{clock_cmd}");
+            assert_eq!(eff.authority, "clock", "{clock_cmd}");
+        }
+
         // FS builtins with workspace vs external/dynamic paths.
         assert_eq!(
             lookup_builtin_effect("path expand", Some("sub/file.nu"), "/repo").kind,
@@ -1587,6 +1718,48 @@ mod tests {
             let res = cat.resolve("git", &s(&[sub]));
             assert_eq!(res.kind, EffectKind::Read, "git {sub}");
         }
+        // `git branch` read-only vs mutating forms.
+        for ro in [
+            &["branch", "--show-current"][..],
+            &["branch", "-a", "-v"][..],
+            &["branch", "--list", "feat/*"][..],
+        ] {
+            assert_eq!(cat.resolve("git", &s(ro)).kind, EffectKind::Read, "{ro:?}");
+        }
+        for mutating in [
+            &["branch", "new-name"][..],
+            &["branch", "-D", "old"][..],
+            &["branch", "-d", "old"][..],
+            &["branch", "-m", "old", "new"][..],
+            &["branch", "--set-upstream-to=origin/main"][..],
+            &["branch", "<unknown>"][..],
+        ] {
+            assert_eq!(
+                cat.resolve("git", &s(mutating)).kind,
+                EffectKind::Write,
+                "{mutating:?}"
+            );
+        }
+
+        // External paths bound to workspace-authority commands promote authority to `fs:external`.
+        let nus_ext_write = cat.resolve_in(
+            "nus",
+            &s(&["generate", "input.kdl", "-o", "/tmp/out.nu"]),
+            "/repo",
+        );
+        assert_eq!(nus_ext_write.kind, EffectKind::Write);
+        assert_eq!(nus_ext_write.authority, "fs:external");
+        assert_eq!(
+            classify_effects([(nus_ext_write.kind, nus_ext_write.authority.as_str())]).verdict,
+            "mutate"
+        );
+        let nus_in_ws = cat.resolve_in(
+            "nus",
+            &s(&["generate", "input.kdl", "-o", "/repo/out.nu"]),
+            "/repo",
+        );
+        assert_eq!(nus_in_ws.kind, EffectKind::Write);
+        assert_eq!(nus_in_ws.authority, "workspace");
         for sub in [
             "commit", "reset", "clean", "rebase", "checkout", "switch", "merge",
         ] {
@@ -1633,6 +1806,10 @@ mod tests {
             "~/secret",
             "..",
             "../secret",
+            "...",
+            "..../secret",
+            "a/.../b",
+            "a\\...\\b",
             "a/../b",
             "a\\..\\b",
             "/tmp/x",
@@ -1769,6 +1946,7 @@ mod tests {
 bin "gql"
 cmd "viewer"
 cmd "create-issue"
+cmd "raw-exec"
 "#,
         )
         .unwrap();
@@ -1782,6 +1960,7 @@ cmd "viewer" operation="query" field="viewer" {
 cmd "create-issue" operation="mutation" field="createIssue" {
     document "mutation { createIssue { id } }"
 }
+cmd "raw-exec" raw=#true
 "#,
         )
         .unwrap();
@@ -1856,6 +2035,9 @@ cmd "custom" effect="read" {
         let gql_m = cat.resolve("gql", &s(&["create-issue"]));
         assert_eq!(gql_m.kind, EffectKind::Mutate);
         assert_eq!(gql_m.authority, "network");
+        let gql_raw = cat.resolve("gql", &s(&["raw-exec"]));
+        assert_eq!(gql_raw.kind, EffectKind::Unknown);
+        assert_eq!(gql_raw.authority, "network");
 
         let rpc_r = cat.resolve("rpccli", &s(&["ping"]));
         assert_eq!(rpc_r.kind, EffectKind::Mutate);
@@ -1887,6 +2069,41 @@ cmd "custom" effect="read" {
         let custom = cat.resolve("native", &s(&["custom"]));
         assert_eq!(custom.kind, EffectKind::Mutate);
         assert_eq!(custom.authority, "store:custom");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_spec_file_never_executes_mounts_and_ignores_scripts() {
+        let dir =
+            std::env::temp_dir().join(format!("nusage-catalog-no-mount-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let marker = dir.join("mount-ran");
+        let cmd = format!("touch {}", marker.display());
+        let kdl_spec = dir.join("mounted.usage.kdl");
+        fs::write(
+            &kdl_spec,
+            format!("bin \"mounted\"\ncmd \"ok\" effect=\"read\"\nmount run=\"{cmd}\"\n"),
+        )
+        .unwrap();
+        let script = dir.join("script.nu");
+        fs::write(
+            &script,
+            format!("#!/usr/bin/env nus\n#USAGE mount run=\"{cmd}\"\n1\n"),
+        )
+        .unwrap();
+
+        let mut cat = EffectCatalog::default();
+        cat.load_spec_file(&kdl_spec);
+        cat.load_spec_file(&script);
+
+        assert!(
+            !marker.exists(),
+            "load_spec_file must never execute mount commands"
+        );
+        assert_eq!(cat.resolve("mounted", &s(&["ok"])).kind, EffectKind::Read);
 
         let _ = fs::remove_dir_all(&dir);
     }

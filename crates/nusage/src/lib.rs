@@ -308,14 +308,13 @@ fn check_script_file(
         };
         let check_closed_usage =
             !header_failed && analysis.line[analysis.usage_span.clone()].contains("args: record<");
-        let allow_external_field = source.contains("external_subcommand");
         for syntax_err in nusage_nu::check_script_syntax(
             &check_src,
             Some(abs),
             nu_lib_dirs,
             true,
             check_closed_usage,
-            allow_external_field,
+            &analysis.usage_check_fields,
         ) {
             if syntax_err.line == 1 && (header_failed || modules_failed) {
                 continue;
@@ -337,8 +336,9 @@ fn check_script_file(
                 &mut Vec::new(),
             )?;
         }
+        let no_extra = nusage_nu::UsageCheckFields::default();
         for syntax_err in
-            nusage_nu::check_script_syntax(&source, Some(abs), nu_lib_dirs, false, false, false)
+            nusage_nu::check_script_syntax(&source, Some(abs), nu_lib_dirs, false, false, &no_extra)
         {
             findings.push(format!(
                 "line {} [{}]: {}",

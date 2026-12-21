@@ -60,6 +60,8 @@ pub struct Analysis {
     pub modules: Option<String>,
     /// Static typed-error (`nusage-error`) match exhaustiveness and propagation diagnostics.
     pub error_diagnostics: Vec<nusage_nu::plan::PlanDiagnostic>,
+    /// Extra `$usage` fields valid for the resolved command (hidden flags, ancestor bindings, and `external` when `external_subcommand` is enabled).
+    pub usage_check_fields: nusage_nu::UsageCheckFields,
 }
 
 /// The analysis of the script at `script` as `source` has it, with the other scripts it reads as `texts` has them: an editor's, saved or not.
@@ -180,6 +182,34 @@ pub fn analyze_with_context(
         &nu_lib_dirs,
         &error_catalog,
     );
+    let usage_check_fields = if let Some((primary, alone, owned)) = &resolved_commands {
+        let allow_external = if *alone {
+            primary.usage.external_subcommand
+        } else {
+            owned.iter().any(|c| c.usage.external_subcommand)
+        };
+        let extra_args = primary
+            .usage
+            .ancestors
+            .iter()
+            .flat_map(|a| &a.args)
+            .map(|a| nusage_model::identifier(&a.name).key)
+            .collect();
+        let extra_flags = primary
+            .usage
+            .hidden_flags
+            .iter()
+            .chain(primary.usage.ancestors.iter().flat_map(|a| &a.flags))
+            .map(|f| nusage_model::identifier(&f.name).key)
+            .collect();
+        nusage_nu::UsageCheckFields {
+            allow_external,
+            extra_args,
+            extra_flags,
+        }
+    } else {
+        nusage_nu::UsageCheckFields::default()
+    };
     if let Some((primary, alone, owned)) = resolved_commands {
         let targets: Vec<Command> = if alone {
             vec![primary]
@@ -211,6 +241,7 @@ pub fn analyze_with_context(
         header,
         modules,
         error_diagnostics,
+        usage_check_fields,
     })
 }
 

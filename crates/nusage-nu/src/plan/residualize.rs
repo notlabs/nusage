@@ -917,7 +917,7 @@ fn eval_expr(
             eval_block_ref(ctx, &block, scope, pipe_in, guard, state, false, false).0
         }
         Expr::Block(bid) => eval_block(ctx, *bid, scope, guard, state, false, emit_stmt),
-        Expr::Closure(bid) => AbsVal::Closure {
+        Expr::Closure(bid) | Expr::RowCondition(bid) => AbsVal::Closure {
             bid: *bid,
             source: ctx.prog.span_text(expr.span),
         },
@@ -1131,7 +1131,9 @@ fn record_concrete_cli(
         state.mise_tasks.insert(task.clone());
     }
 
-    let resolved = ctx.catalog.resolve(bin, &concrete_args);
+    let resolved = ctx
+        .catalog
+        .resolve_in(bin, &concrete_args, ctx.workspace_root);
     for r in &resolved.reads {
         state.reads.insert(r.clone());
     }
@@ -1457,13 +1459,84 @@ fn eval_call(
         return AbsVal::Unknown(Some(format_builtin_call(&name, &pos_vals, &named_vals)));
     }
 
+    // 2d. Inspect closure arguments passed to builtins (e.g. `each`, `filter`, `where`, `reduce`)
+    // under a `may` guard so effectful closures never certify `pure: true`.
+    let closure_bids: Vec<BlockId> = pos_vals
+        .iter()
+        .chain(named_vals.values().flatten())
+        .filter_map(|v| match v {
+            AbsVal::Closure { bid, .. } => Some(*bid),
+            _ => None,
+        })
+        .collect();
+    if !closure_bids.is_empty() {
+        let closure_guard = join_guard(guard, &format!("closure {name}"));
+        for bid in closure_bids {
+            let mut closure_scope = scope.clone();
+            closure_scope.by_id.remove(&nu_protocol::IN_VARIABLE_ID);
+            let stmts_before = state.statements.len();
+            let _ = eval_def_body(
+                ctx,
+                bid,
+                &mut closure_scope,
+                None,
+                Some(&closure_guard),
+                state,
+                false,
+            );
+            state.statements.truncate(stmts_before);
+        }
+    } else if matches!(
+        name.as_str(),
+        "each"
+            | "each while"
+            | "filter"
+            | "all"
+            | "any"
+            | "reduce"
+            | "items"
+            | "generate"
+            | "skip while"
+            | "skip until"
+            | "take while"
+            | "take until"
+            | "chunk-by"
+            | "record each"
+            | "record where"
+            | "record walk"
+            | "record apply"
+    ) {
+        let residual_call = format_builtin_call(&name, &pos_vals, &named_vals);
+        state.calls.push(ConcreteCall {
+            phase: if guard.is_none() { "must" } else { "may" }.into(),
+            kind: EffectKind::Unknown,
+            authority: "nu:dynamic".into(),
+            command: name,
+            args: pos_vals
+                .iter()
+                .map(|v| v.as_string_val().unwrap_or_else(|| "<unknown>".into()))
+                .collect(),
+            escaped: false,
+            guard: guard.map(str::to_string),
+            line,
+        });
+        state.push_unsupported(
+            "higher-order builtin called with dynamic non-literal closure cannot be statically bounded"
+                .into(),
+        );
+        if emit_stmt {
+            state.statements.push(residual_call.clone());
+        }
+        return AbsVal::Unknown(Some(residual_call));
+    }
+
     // 3. Try folding pure Nushell builtins when inputs & args are concrete.
     if let Some(folded) = try_fold_builtin(&name, pipe_in, &pos_vals, &named_vals) {
         return AbsVal::Known(folded);
     }
 
     // 4. Builtin effect lookup (FS reads/writes, `http *`, `date now`, `random *`, etc.).
-    let pos_paths: Vec<Option<String>> =
+    let mut pos_paths: Vec<Option<String>> =
         if matches!(name.as_str(), "path exists" | "path type" | "path expand")
             && pos_vals.is_empty()
         {
@@ -1471,6 +1544,13 @@ fn eval_call(
         } else {
             pos_vals.iter().map(|v| v.as_string_val()).collect()
         };
+    if name == "save" {
+        for key in ["stderr", "e"] {
+            if let Some(val_opt) = named_vals.get(key) {
+                pos_paths.push(val_opt.as_ref().and_then(AbsVal::as_string_val));
+            }
+        }
+    }
     let path_refs: Vec<Option<&str>> = pos_paths.iter().map(|p| p.as_deref()).collect();
     let eff = lookup_builtin_effect_paths(&name, &path_refs, ctx.workspace_root);
     let residual_call = format_builtin_call(&name, &pos_vals, &named_vals);
@@ -2523,5 +2603,71 @@ def main [] {
         assert_eq!(report.partial_eval.verdict, "unknown");
         assert_eq!(report.analysis.effect_status, EffectStatus::Unknown);
         assert!(!report.analysis.pure);
+    }
+
+    #[test]
+    fn closure_effects_save_stderr_and_external_cli_paths_are_sound() {
+        // 1. Effectful closure inside pure higher-order builtin (`each`) must NOT certify `pure: true`.
+        let eff_closure = plan_script(&PlanInput {
+            source: "[1] | each {|| touch marker } | length".into(),
+            ..Default::default()
+        });
+        assert!(!eff_closure.analysis.pure);
+        assert_eq!(eff_closure.analysis.effect_status, EffectStatus::Effectful);
+        assert_eq!(eff_closure.partial_eval.verdict, "workspace");
+        assert!(
+            eff_closure
+                .partial_eval
+                .concrete_writes
+                .contains(&"marker".to_string())
+        );
+
+        // 2. Pure closure stays pure.
+        let pure_closure = plan_script(&PlanInput {
+            source: "[1 2] | each {|x| $x + 1}".into(),
+            ..Default::default()
+        });
+        assert!(pure_closure.analysis.pure, "{pure_closure:?}");
+        assert_eq!(pure_closure.partial_eval.verdict, "pure");
+
+        // 3. `save -r local --stderr /tmp/errors` reports external write in both Phase A and Phase B.
+        let save_stderr = plan_script(&PlanInput {
+            source: "\"ok\" | save -r local --stderr /tmp/errors".into(),
+            workspace_root: Some("/repo".into()),
+            ..Default::default()
+        });
+        assert_eq!(save_stderr.static_audit.verdict, "mutate");
+        assert_eq!(save_stderr.partial_eval.verdict, "mutate");
+        assert!(!save_stderr.analysis.pure);
+        assert!(
+            save_stderr
+                .partial_eval
+                .concrete_writes
+                .contains(&"/tmp/errors".to_string())
+        );
+        assert!(
+            save_stderr
+                .partial_eval
+                .concrete_calls
+                .iter()
+                .any(|c| c.command == "save" && c.authority == "external-fs")
+        );
+
+        // 4. External output path on workspace-authority CLI command promotes to `fs:external` (`mutate`).
+        let nus_ext = plan_script(&PlanInput {
+            source: "nus generate input.kdl -o /tmp/out.nu".into(),
+            workspace_root: Some("/repo".into()),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(nus_ext.static_audit.verdict, "mutate");
+        assert_eq!(nus_ext.partial_eval.verdict, "mutate");
+        assert!(
+            nus_ext
+                .partial_eval
+                .concrete_calls
+                .iter()
+                .any(|c| c.authority == "fs:external")
+        );
     }
 }

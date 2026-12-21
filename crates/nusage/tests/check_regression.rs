@@ -251,3 +251,90 @@ cmd "verify" {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn nus_check_usage_external_hidden_and_ancestor_bindings() {
+    let dir = temp_dir("usage-fields");
+    let nus = env!("CARGO_BIN_EXE_nus");
+
+    // 1. Mentioning `external_subcommand` only in a comment must NOT allow `$usage.external`.
+    let fake_ext = dir.join("fake_ext.nu");
+    fs::write(
+        &fake_ext,
+        "#!/usr/bin/env nus\n# external_subcommand is mentioned in a comment\n#USAGE arg \"<name>\"\n$usage.external\n",
+    )
+    .unwrap();
+    let out = Command::new(nus)
+        .args(["check"])
+        .arg(&fake_ext)
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "comment-only external_subcommand must not allow $usage.external: {out:?}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("$usage.external"), "{stderr}");
+
+    // 2. Declared `external_subcommand #true` allows `$usage.external`.
+    let real_ext = dir.join("real_ext.nu");
+    fs::write(
+        &real_ext,
+        "#!/usr/bin/env nus\n#USAGE external_subcommand #true\n$usage.external\n",
+    )
+    .unwrap();
+    let out = Command::new(nus)
+        .args(["check"])
+        .arg(&real_ext)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "declared external_subcommand must allow $usage.external:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 3. Hidden flags (`hide=#true`) are valid in `$usage.flags`.
+    let hidden_flag = dir.join("hidden.nu");
+    fs::write(
+        &hidden_flag,
+        "#!/usr/bin/env nus\n#USAGE flag \"--secret <val>\" hide=#true\n$usage.flags.secret\n",
+    )
+    .unwrap();
+    let out = Command::new(nus)
+        .args(["check"])
+        .arg(&hidden_flag)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "hidden flag access $usage.flags.secret must pass nus check:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 4. Ancestor-only non-global flags and args are valid in child subcommand `$usage`.
+    let tree = dir.join("tree");
+    fs::create_dir_all(&tree).unwrap();
+    fs::write(
+        tree.join("mod.nu"),
+        "#!/usr/bin/env nus\n#USAGE subcommand_required #true\n#USAGE flag \"--parent-flag\"\n#USAGE arg \"[parent_arg]\"\n",
+    )
+    .unwrap();
+    fs::write(
+        tree.join("child.nu"),
+        "#!/usr/bin/env nus\n#USAGE arg \"<id>\"\n[$usage.args.id $usage.args.parent_arg $usage.flags.parent_flag]\n",
+    )
+    .unwrap();
+    let out = Command::new(nus)
+        .args(["check"])
+        .arg(tree.join("child.nu"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "ancestor-only bindings must pass nus check:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

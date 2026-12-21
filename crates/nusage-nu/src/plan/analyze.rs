@@ -578,7 +578,7 @@ fn record_cli_invocation(
         });
     }
 
-    let resolved = ctx.catalog.resolve(bin, arg_strings);
+    let resolved = ctx.catalog.resolve_in(bin, arg_strings, ctx.workspace_root);
     let command_label = resolved.matched_key.unwrap_or_else(|| bin.to_string());
 
     for req in ctx.catalog.resolve_requirements(bin, arg_strings) {
@@ -921,8 +921,17 @@ fn walk_call(
     }
 
     // Otherwise Nushell builtin: look up static builtin effect table.
-    let pos_paths: Vec<Option<String>> =
+    let mut pos_paths: Vec<Option<String>> =
         call.positional_iter().map(static_literal_string).collect();
+    if name == "save" {
+        for arg in &call.arguments {
+            if let Argument::Named((long, short, val)) = arg
+                && (long.item == "stderr" || short.as_ref().is_some_and(|s| s.item == "e"))
+            {
+                pos_paths.push(val.as_ref().and_then(static_literal_string));
+            }
+        }
+    }
     let path_refs: Vec<Option<&str>> = pos_paths.iter().map(|p| p.as_deref()).collect();
     let eff = lookup_builtin_effect_paths(&name, &path_refs, ctx.workspace_root);
     let args_summary = if matches!(name.as_str(), "mv" | "cp") {

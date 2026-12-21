@@ -633,6 +633,14 @@ pub struct ScriptCheckError {
     pub message: String,
 }
 
+/// Extra `$usage` fields valid for the resolved command beyond its visible Nu signature (hidden flags, ancestor-only bindings, and `external` when `external_subcommand` is enabled).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageCheckFields {
+    pub allow_external: bool,
+    pub extra_args: Vec<String>,
+    pub extra_flags: Vec<String>,
+}
+
 /// Parse a script with `nu_parser` (configuring `PWD`, `NU_LIB_DIRS`, `path self`, and attribute aliases) and report every Nu parse/type error, plus undeclared literal `$usage` field accesses when `check_closed_usage` is true.
 pub fn check_script_syntax(
     source: &str,
@@ -640,7 +648,7 @@ pub fn check_script_syntax(
     nu_lib_dirs: &[PathBuf],
     has_synthetic_prelude: bool,
     check_closed_usage: bool,
-    allow_external_field: bool,
+    extra_usage: &UsageCheckFields,
 ) -> Vec<ScriptCheckError> {
     let mut engine_state = ENGINE.clone();
     let dir = file
@@ -784,8 +792,17 @@ pub fn check_script_syntax(
             let mut seen = BTreeSet::new();
             for (field, span) in reads {
                 let valid = usage_ty.follow_cell_path(&field.members).is_some()
-                    || (allow_external_field
-                        && matches!(field.members.as_slice(), [PathMember::String { val, .. }] if val == "external"));
+                    || (extra_usage.allow_external
+                        && matches!(field.members.as_slice(), [PathMember::String { val, .. }] if val == "external"))
+                    || matches!(
+                        field.members.as_slice(),
+                        [
+                            PathMember::String { val: section, .. },
+                            PathMember::String { val: key, .. }
+                        ] if (section == "args" && extra_usage.extra_args.iter().any(|k| k == key))
+                            || (section == "flags"
+                                && extra_usage.extra_flags.iter().any(|k| k == key))
+                    );
                 if !valid {
                     let line = line_of(span);
                     let col = field.to_column_name();
@@ -1058,8 +1075,10 @@ export def "repo list" [request] {
 
     #[test]
     fn check_script_syntax_catches_parse_type_and_usage_typo_errors() {
+        let none = UsageCheckFields::default();
+
         // Broken Nu syntax
-        let syntax_errs = check_script_syntax("let x = (\n", None, &[], false, false, false);
+        let syntax_errs = check_script_syntax("let x = (\n", None, &[], false, false, &none);
         assert!(
             !syntax_errs.is_empty(),
             "expected parse error on broken Nu syntax"
@@ -1072,14 +1091,14 @@ export def "repo list" [request] {
             &[],
             false,
             false,
-            false,
+            &none,
         );
         assert!(!type_errs.is_empty(), "expected Nu type mismatch error");
 
         // Closed `$usage` field typo (both direct and via immutable alias)
         let prelude = "let usage: record<cmd: list<string>, args: record<name: string>, flags: record<verbose: bool>> = ($env.NUS_USAGE? | default \"{}\" | from nuon); let mise: record = {}; let __nus_mise = $mise";
         let bad_direct = format!("{prelude}\n$usage.args.typo\n");
-        let errs = check_script_syntax(&bad_direct, None, &[], true, true, false);
+        let errs = check_script_syntax(&bad_direct, None, &[], true, true, &none);
         assert!(
             errs.iter().any(|e| e.code == "undeclared_usage_field"
                 && e.message.contains("$usage.args.typo")
@@ -1088,7 +1107,7 @@ export def "repo list" [request] {
         );
 
         let bad_alias = format!("{prelude}\nlet a = $usage.args\n$a.missing\n");
-        let errs_alias = check_script_syntax(&bad_alias, None, &[], true, true, false);
+        let errs_alias = check_script_syntax(&bad_alias, None, &[], true, true, &none);
         assert!(
             errs_alias.iter().any(|e| e.code == "undeclared_usage_field"
                 && e.message.contains("$usage.args.missing")
@@ -1098,7 +1117,21 @@ export def "repo list" [request] {
 
         // Valid `$usage` field access passes cleanly.
         let good = format!("{prelude}\n[$usage.args.name $usage.flags.verbose]\n");
-        let ok_errs = check_script_syntax(&good, None, &[], true, true, false);
+        let ok_errs = check_script_syntax(&good, None, &[], true, true, &none);
         assert!(ok_errs.is_empty(), "expected no errors, got: {ok_errs:?}");
+
+        // Hidden flags, ancestor bindings, and `external` pass when declared in `UsageCheckFields`.
+        let extra = UsageCheckFields {
+            allow_external: true,
+            extra_args: vec!["parent_arg".into()],
+            extra_flags: vec!["secret".into()],
+        };
+        let with_extra =
+            format!("{prelude}\n[$usage.args.parent_arg $usage.flags.secret $usage.external]\n");
+        let extra_errs = check_script_syntax(&with_extra, None, &[], true, true, &extra);
+        assert!(
+            extra_errs.is_empty(),
+            "expected extra usage fields to pass, got: {extra_errs:?}"
+        );
     }
 }
