@@ -30,18 +30,16 @@ impl Type {
     }
 }
 
-/// A parameter or variable name: letters, digits and `_`, not starting with a digit.
+/// A parameter or variable name: Unicode letters, digits and `_`, with at least one letter or `_` (matching Nushell variable names, including those bound by digit-leading flags such as `--2fa`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ident(String);
 
 impl Ident {
     pub fn new(text: impl Into<String>) -> Result<Self, SyntaxError> {
         let text: String = text.into();
-        let valid = text
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        let valid = !text.is_empty()
+            && text.chars().all(|c| c.is_alphanumeric() || c == '_')
+            && text.chars().any(|c| c.is_alphabetic() || c == '_');
         if !valid {
             return Err(SyntaxError(format!("not an identifier: {text:?}")));
         }
@@ -53,17 +51,17 @@ impl Ident {
     }
 }
 
-/// A flag's long name as typed by the user, without the dashes: `dry-run`.
+/// A flag's long name as typed by the user, without the dashes: `dry-run`, `2fa`, `3d`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlagName(String);
 
 impl FlagName {
     pub fn new(text: impl Into<String>) -> Result<Self, SyntaxError> {
         let text: String = text.into();
-        let valid = text.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        let valid = text.chars().next().is_some_and(char::is_alphanumeric)
             && text
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+                .all(|c| c.is_alphanumeric() || c == '-' || c == '_');
         if !valid {
             return Err(SyntaxError(format!("not a flag name: {text:?}")));
         }
@@ -328,6 +326,43 @@ impl Infix {
             Infix::Ne => "!=",
             Infix::Add => "+",
             Infix::Mul => "*",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ident_accepts_unicode_and_digit_leading_flag_vars() {
+        for valid in ["foo", "_bar", "α", "café", "名前", "2fa", "3d", "v2_α"] {
+            assert!(
+                Ident::new(valid).is_ok(),
+                "expected Ident::new({valid:?}) to pass"
+            );
+        }
+        for invalid in ["", "123", "a-b", "a b", "foo$bar"] {
+            assert!(
+                Ident::new(invalid).is_err(),
+                "expected Ident::new({invalid:?}) to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn flag_name_accepts_digit_leading_and_unicode() {
+        for valid in ["2fa", "3d", "2fa-code", "naïve", "my-flag_1", "名前"] {
+            assert!(
+                FlagName::new(valid).is_ok(),
+                "expected FlagName::new({valid:?}) to pass"
+            );
+        }
+        for invalid in ["", "-foo", "foo bar", "a$b"] {
+            assert!(
+                FlagName::new(invalid).is_err(),
+                "expected FlagName::new({invalid:?}) to fail"
+            );
         }
     }
 }

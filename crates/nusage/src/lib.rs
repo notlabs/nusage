@@ -198,13 +198,6 @@ pub fn check_script_with_context(
 ) -> Result<(), Diagnostic> {
     let abs = std::path::absolute(script)
         .map_err(|err| Diagnostic::new(script, format!("cannot resolve path: {err}")))?;
-    let abs = if abs.is_dir() {
-        abs.join("mod.nu")
-    } else {
-        abs
-    };
-    let source = std::fs::read_to_string(&abs)
-        .map_err(|err| Diagnostic::new(&abs, format!("cannot read: {err}")))?;
 
     let mut nu_lib_dirs: Vec<PathBuf> = Vec::new();
     match explicit_nu_lib_dirs {
@@ -220,16 +213,82 @@ pub fn check_script_with_context(
         }
     }
 
+    let targets = if abs.is_dir() {
+        let root_mod = abs.join("mod.nu");
+        if !root_mod.is_file() {
+            vec![root_mod]
+        } else {
+            let mut scripts = Vec::new();
+            collect_tree_scripts(&abs, &mut scripts)?;
+            scripts
+        }
+    } else {
+        vec![abs.clone()]
+    };
+
+    let mut failures: Vec<Diagnostic> = Vec::new();
+    for target in &targets {
+        if let Err(diag) = check_script_file(target, specs, &nu_lib_dirs, spec_context) {
+            failures.push(diag);
+        }
+    }
+
+    match failures.len() {
+        0 => Ok(()),
+        1 => Err(failures.into_iter().next().unwrap()),
+        _ => {
+            let mut msg = String::from("script check failed:");
+            for diag in failures {
+                msg.push_str("\n  ");
+                msg.push_str(&diag.to_string().replace('\n', "\n  "));
+            }
+            Err(Diagnostic::new(&abs, msg))
+        }
+    }
+}
+
+fn collect_tree_scripts(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Diagnostic> {
+    out.push(dir.join("mod.nu"));
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|err| Diagnostic::new(dir, format!("cannot list: {err}")))?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .collect();
+    entries.sort();
+    for entry in entries {
+        if entry.is_file() {
+            let is_nu = entry.extension().and_then(|e| e.to_str()) == Some("nu");
+            let is_mod = entry.file_name().and_then(|n| n.to_str()) == Some("mod.nu");
+            if is_nu && !is_mod {
+                out.push(entry);
+            }
+        } else if entry.is_dir() && entry.join("mod.nu").is_file() {
+            collect_tree_scripts(&entry, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_script_file(
+    abs: &Path,
+    specs: &[PathBuf],
+    nu_lib_dirs: &[PathBuf],
+    spec_context: Option<&nusage_spec::SpecContext>,
+) -> Result<(), Diagnostic> {
+    let source = std::fs::read_to_string(abs)
+        .map_err(|err| Diagnostic::new(abs, format!("cannot read: {err}")))?;
+
     let mut findings: Vec<String> = Vec::new();
     let error_diags = if calls::names_nusage(&source) {
         let analysis = prelude::analyze_with_context(
-            &abs,
+            abs,
             &source,
             &nusage_spec::Texts::new(),
             specs,
-            Some(&nu_lib_dirs),
+            Some(nu_lib_dirs),
             spec_context,
         )?;
+        let header_failed = analysis.header.is_some();
+        let modules_failed = analysis.modules.is_some();
         if let Some(header) = analysis.header {
             findings.push(format!("header: {header}"));
         }
@@ -243,10 +302,33 @@ pub fn check_script_with_context(
                 + 1;
             findings.push(format!("line {line}: {}", call_finding.message));
         }
+        let check_src = match source.split_once('\n') {
+            Some((_, rest)) => format!("{}\n{rest}", analysis.line),
+            None => analysis.line.clone(),
+        };
+        let check_closed_usage =
+            !header_failed && analysis.line[analysis.usage_span.clone()].contains("args: record<");
+        let allow_external_field = source.contains("external_subcommand");
+        for syntax_err in nusage_nu::check_script_syntax(
+            &check_src,
+            Some(abs),
+            nu_lib_dirs,
+            true,
+            check_closed_usage,
+            allow_external_field,
+        ) {
+            if syntax_err.line == 1 && (header_failed || modules_failed) {
+                continue;
+            }
+            findings.push(format!(
+                "line {} [{}]: {}",
+                syntax_err.line, syntax_err.code, syntax_err.message
+            ));
+        }
         analysis.error_diagnostics
     } else {
-        if calls::has_script_parent(&abs) {
-            let (root, path) = calls::place_in_tree(&abs)?;
+        if calls::has_script_parent(abs) {
+            let (root, path) = calls::place_in_tree(abs)?;
             declared(
                 &root,
                 &path,
@@ -255,6 +337,14 @@ pub fn check_script_with_context(
                 &mut Vec::new(),
             )?;
         }
+        for syntax_err in
+            nusage_nu::check_script_syntax(&source, Some(abs), nu_lib_dirs, false, false, false)
+        {
+            findings.push(format!(
+                "line {} [{}]: {}",
+                syntax_err.line, syntax_err.code, syntax_err.message
+            ));
+        }
         let mut catalog = nusage_nu::plan::EffectCatalog::with_defaults();
         for spec_path in specs {
             catalog.load_spec_file(spec_path);
@@ -262,8 +352,8 @@ pub fn check_script_with_context(
         nusage_nu::plan::check_script_errors_with_header(
             &source,
             &source,
-            Some(&abs),
-            &nu_lib_dirs,
+            Some(abs),
+            nu_lib_dirs,
             &catalog,
         )
     };
@@ -273,6 +363,14 @@ pub fn check_script_with_context(
                 "line {} [{}]: {}",
                 diag.line, diag.code, diag.message
             ));
+        } else if diag.level == "warn" {
+            eprintln!(
+                "warning: {}: line {} [{}]: {}",
+                abs.display(),
+                diag.line,
+                diag.code,
+                diag.message
+            );
         }
     }
 
@@ -280,7 +378,7 @@ pub fn check_script_with_context(
         Ok(())
     } else {
         Err(Diagnostic::new(
-            &abs,
+            abs,
             format!("script check failed:\n  {}", findings.join("\n  ")),
         ))
     }

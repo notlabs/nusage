@@ -14,7 +14,7 @@ use nusage_spec::{EffectKind, InputSpec};
 use serde_json::Value as JVal;
 
 use super::analyze::static_literal_string;
-use super::catalog::{EffectCatalog, classify_effects, lookup_builtin_effect};
+use super::catalog::{EffectCatalog, classify_effects, lookup_builtin_effect_paths};
 use super::{
     ConcreteCall, ParsedProgram, PartialEval, PipelineInput, PlanDiagnostic, RequirementEntry,
     build_engine, parse_program, push_requirement, resolve_run_script,
@@ -73,7 +73,7 @@ impl AbsVal {
 
     fn to_nu_expr(&self) -> String {
         match self {
-            Self::Known(v) => crate::default_text(v),
+            Self::Known(v) => crate::try_default_text(v).unwrap_or_else(|_| "null".to_string()),
             Self::Unknown(Some(s)) if !s.is_empty() => s.clone(),
             Self::Unknown(_) => "null".to_string(),
             Self::Closure { source, .. } => source.clone(),
@@ -292,7 +292,12 @@ pub(crate) fn partial_eval(
             }
             AbsVal::Known(v) if !v.is_nothing() => {
                 // A preceding effect does not consume the return value.
-                state.statements.push(crate::default_text(v));
+                match crate::try_default_text(v) {
+                    Ok(text) => state.statements.push(text),
+                    Err(err) => state.push_unsupported(format!(
+                        "script returns a runtime value that cannot be serialized as NUON: {err}"
+                    )),
+                }
             }
             AbsVal::Known(_) => {}
         }
@@ -1458,12 +1463,16 @@ fn eval_call(
     }
 
     // 4. Builtin effect lookup (FS reads/writes, `http *`, `date now`, `random *`, etc.).
-    let concrete_path = if matches!(name.as_str(), "mv" | "cp") {
-        pos_vals.last().and_then(|v| v.as_string_val())
-    } else {
-        pos_vals.first().and_then(|v| v.as_string_val())
-    };
-    let eff = lookup_builtin_effect(&name, concrete_path.as_deref(), ctx.workspace_root);
+    let pos_paths: Vec<Option<String>> =
+        if matches!(name.as_str(), "path exists" | "path type" | "path expand")
+            && pos_vals.is_empty()
+        {
+            vec![pipe_in.and_then(|v| v.as_string_val())]
+        } else {
+            pos_vals.iter().map(|v| v.as_string_val()).collect()
+        };
+    let path_refs: Vec<Option<&str>> = pos_paths.iter().map(|p| p.as_deref()).collect();
+    let eff = lookup_builtin_effect_paths(&name, &path_refs, ctx.workspace_root);
     let residual_call = format_builtin_call(&name, &pos_vals, &named_vals);
 
     if eff.kind == EffectKind::Unknown && eff.authority == "nu:dynamic" {
@@ -2264,7 +2273,7 @@ def main [--live, --mode: string = "graph"] {
     }
 }
 "#;
-        // Branch 1: --live=false, --mode="graph" -> prunes network & jj branches, refines observe -> pure!
+        // Branch 1: --live=false, --mode="graph" -> prunes network & jj branches, refines mutate -> workspace!
         let mut args = serde_json::Map::new();
         args.insert("live".into(), JVal::Bool(false));
         args.insert("mode".into(), JVal::String("graph".into()));
@@ -2282,7 +2291,8 @@ def main [--live, --mode: string = "graph"] {
             ..PlanInput::default()
         });
 
-        assert_eq!(report.static_audit.verdict, "observe");
+        // Static audit sees `save -f ($env.ARCH_OUT? | default "live.json")` with dynamic path -> mutate.
+        assert_eq!(report.static_audit.verdict, "mutate");
         assert!(
             report
                 .static_audit
@@ -2294,10 +2304,11 @@ def main [--live, --mode: string = "graph"] {
         assert!(report.static_audit.const_functions[0].declared_const);
         assert!(report.static_audit.const_functions[0].inferred_pure);
 
-        assert_eq!(report.partial_eval.verdict, "pure");
+        // `mergiraf merge ... -o merged.toml` writes merged.toml inside the workspace.
+        assert_eq!(report.partial_eval.verdict, "workspace");
         assert_eq!(report.analysis.kind, AnalysisKind::Closed);
-        assert_eq!(report.analysis.effect_status, EffectStatus::EffectFree);
-        assert!(report.analysis.pure);
+        assert_eq!(report.analysis.effect_status, EffectStatus::Effectful);
+        assert!(!report.analysis.pure);
         assert!(report.partial_eval.pruned_branches >= 2);
         assert_eq!(
             report.partial_eval.concrete_reads,
