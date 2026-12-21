@@ -779,3 +779,36 @@ cmd "check" {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn nu_lsp_strips_only_the_parsed_flag_token_not_flag_values() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let fake_kakehashi = dir.path().join("kakehashi");
+    std::fs::write(
+        &fake_kakehashi,
+        "#!/bin/sh\n# Print the generated kakehashi.toml config\ncat \"$2\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_kakehashi, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path = std::env::join_paths(
+        std::iter::once(dir.path().to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .env("PATH", &path)
+        .env("XDG_CACHE_HOME", dir.path().join(".cache"))
+        .env_remove("NUS_LSP")
+        .args(["nu", "-c", "--lsp", "--lsp"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let config = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        config.contains(r#""lsp", "--", "-c", "--lsp"]"#),
+        "expected `-c --lsp` to be preserved in kakehashi cmd:\n{config}"
+    );
+}

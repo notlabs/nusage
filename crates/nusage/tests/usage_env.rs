@@ -95,8 +95,16 @@ $usage
         .output()
         .unwrap();
     assert!(!refused.status.success());
-    assert!(refused.stdout.is_empty(), "{refused:?}");
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("invalid_type"));
+    let event: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(event["event"], "finished");
+    assert_eq!(event["failure"]["kind"], "validation");
+    assert!(
+        event["failure"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("invalid_type"),
+        "{event}"
+    );
     let explicit = inspect("explain", source, &ctx, &["--weight=7"]);
     assert_eq!(explicit["usage"]["flags"]["weight"], 7);
 }
