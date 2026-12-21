@@ -23,6 +23,6 @@ pub mod validate;
 
 pub use shape::{
     Conversion, CountedError, Error, Fill, NuType, Shape, Step, UNITS_OF_DATETIME,
-    UNITS_OF_DURATION, UNITS_OF_FILESIZE, ecma_regex_is_match, shape, shape_of,
+    UNITS_OF_DURATION, UNITS_OF_FILESIZE, ecma_regex_is_match, quote_nu_field, shape, shape_of,
     translate_ecma_regex,
 };

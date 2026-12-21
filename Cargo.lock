@@ -4105,7 +4105,6 @@ dependencies = [
  "fancy-regex",
  "jsonschema",
  "jsonschema-regex",
- "nu-utils",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

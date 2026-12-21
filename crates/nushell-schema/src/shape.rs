@@ -313,6 +313,122 @@ struct ScopedBranch {
     pointer: String,
     resource_ptr: String,
     refs: Vec<String>,
+    /// Active member subschema from a stripped `oneOf`/`anyOf` that supplies evaluation annotations to this branch's `unevaluatedItems`/`unevaluatedProperties`.
+    uneval_children: Vec<ScopedSchema>,
+    /// Alternate sibling members from a stripped `anyOf` that may also validate and dynamically evaluate extra items/properties.
+    uneval_alt_children: Vec<ScopedSchema>,
+}
+
+#[derive(Clone, Default)]
+struct ItemEvalScope {
+    uncond_all: bool,
+    uncond_prefix: usize,
+    dyn_all: bool,
+    dyn_prefix: usize,
+    opaque_or_contains: bool,
+}
+
+impl ItemEvalScope {
+    fn is_dynamic(&self) -> bool {
+        !self.uncond_all
+            && (self.opaque_or_contains || self.dyn_all || self.dyn_prefix > self.uncond_prefix)
+    }
+
+    fn merge_uncond(&mut self, other: &Self) {
+        self.uncond_all |= other.uncond_all;
+        self.uncond_prefix = self.uncond_prefix.max(other.uncond_prefix);
+        self.dyn_all |= other.dyn_all;
+        self.dyn_prefix = self.dyn_prefix.max(other.dyn_prefix);
+        self.opaque_or_contains |= other.opaque_or_contains;
+    }
+
+    fn merge_dyn(&mut self, other: &Self) {
+        self.dyn_all |= other.uncond_all || other.dyn_all;
+        self.dyn_prefix = self
+            .dyn_prefix
+            .max(other.uncond_prefix.max(other.dyn_prefix));
+        self.opaque_or_contains |= other.opaque_or_contains;
+    }
+}
+
+#[derive(Clone, Default)]
+struct PropEvalScope {
+    uncond_all: bool,
+    uncond_props: Vec<String>,
+    uncond_patterns: Vec<String>,
+    dyn_all: bool,
+    dyn_props: Vec<String>,
+    dyn_patterns: Vec<String>,
+    opaque: bool,
+}
+
+impl PropEvalScope {
+    fn push_unique(dst: &mut Vec<String>, item: &str) {
+        if !dst.iter().any(|s| s == item) {
+            dst.push(item.to_string());
+        }
+    }
+
+    fn merge_uncond(&mut self, other: &Self) {
+        self.uncond_all |= other.uncond_all;
+        for p in &other.uncond_props {
+            Self::push_unique(&mut self.uncond_props, p);
+        }
+        for pat in &other.uncond_patterns {
+            Self::push_unique(&mut self.uncond_patterns, pat);
+        }
+        self.dyn_all |= other.dyn_all;
+        for p in &other.dyn_props {
+            Self::push_unique(&mut self.dyn_props, p);
+        }
+        for pat in &other.dyn_patterns {
+            Self::push_unique(&mut self.dyn_patterns, pat);
+        }
+        self.opaque |= other.opaque;
+    }
+
+    fn merge_dyn(&mut self, other: &Self) {
+        self.dyn_all |= other.uncond_all || other.dyn_all;
+        for p in other.uncond_props.iter().chain(&other.dyn_props) {
+            Self::push_unique(&mut self.dyn_props, p);
+        }
+        for pat in other.uncond_patterns.iter().chain(&other.dyn_patterns) {
+            Self::push_unique(&mut self.dyn_patterns, pat);
+        }
+        self.opaque |= other.opaque;
+    }
+
+    fn covers_prop(&self, key: &str, place: &Place) -> Result<bool, Error> {
+        if self.uncond_all || self.uncond_props.iter().any(|k| k == key) {
+            return Ok(true);
+        }
+        for pat in &self.uncond_patterns {
+            if pattern_matches(pat, key, place)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn is_dynamic(&self, place: &Place) -> Result<bool, Error> {
+        if self.uncond_all {
+            return Ok(false);
+        }
+        if self.opaque || self.dyn_all {
+            return Ok(true);
+        }
+        for p in &self.dyn_props {
+            if !self.covers_prop(p, place)? {
+                return Ok(true);
+            }
+        }
+        for pat in &self.dyn_patterns {
+            if !self.uncond_patterns.iter().any(|u| u == pat) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 #[derive(Clone)]
@@ -345,12 +461,15 @@ struct MergedNode {
     unions: Vec<ScopedUnion>,
     properties: Option<Vec<(String, SchemaExpr)>>,
     has_additional_properties: bool,
-    additional_properties: Option<(SchemaExpr, Vec<String>)>,
+    additional_properties: Option<(SchemaExpr, Vec<String>, Vec<String>)>,
     has_pattern_properties: bool,
     pattern_checks: Vec<(String, SchemaExpr)>,
+    dynamic_uneval_props: Vec<ScopedSchema>,
     object_unsatisfiable: Option<&'static str>,
+    array_unsatisfiable: Option<&'static str>,
     prefix_items: Option<Vec<SchemaExpr>>,
     items: Option<MergedItems>,
+    dynamic_uneval_items: Vec<ScopedSchema>,
 }
 
 struct ContainerObjects {
@@ -1110,8 +1229,11 @@ impl Reader<'_> {
             None => {
                 let has_obj = merged.properties.is_some()
                     || merged.has_additional_properties
-                    || merged.has_pattern_properties;
-                let has_arr = merged.items.is_some() || merged.prefix_items.is_some();
+                    || merged.has_pattern_properties
+                    || !merged.dynamic_uneval_props.is_empty();
+                let has_arr = merged.items.is_some()
+                    || merged.prefix_items.is_some()
+                    || !merged.dynamic_uneval_items.is_empty();
                 if has_obj || has_arr {
                     let untyped_place = place.untyped_container();
                     if has_obj {
@@ -1218,7 +1340,6 @@ impl Reader<'_> {
                     Json::String(_) => "string",
                     Json::Object(_) => "object",
                     Json::Array(_) => "array",
-                    Json::Number(n) if n.is_i64() || n.is_u64() => "integer",
                     Json::Number(_) => "number",
                 };
                 if !inferred_types.contains(&kind) {
@@ -1373,6 +1494,15 @@ impl Reader<'_> {
                 });
             }
         }
+        if let Some(keyword) = merged.array_unsatisfiable {
+            active_types.retain(|t| *t != "array");
+            if active_types.is_empty() {
+                return Err(Error::Unsatisfiable {
+                    place: place.describe(),
+                    keyword: keyword.to_string(),
+                });
+            }
+        }
 
         let nullable = active_types.contains(&"null");
         let base_place = place.or_null(nullable);
@@ -1406,6 +1536,7 @@ impl Reader<'_> {
                 one.additional_properties = None;
                 one.has_pattern_properties = false;
                 one.pattern_checks.clear();
+                one.dynamic_uneval_props.clear();
                 one.object_unsatisfiable = None;
             }
             if ty != "array" {
@@ -1413,6 +1544,8 @@ impl Reader<'_> {
                 one.prefix_items = None;
                 one.min_items = None;
                 one.max_items = None;
+                one.dynamic_uneval_items.clear();
+                one.array_unsatisfiable = None;
             }
             let fills_len = self.fills.len();
             let convs_len = self.conversions.len();
@@ -1819,6 +1952,8 @@ impl Reader<'_> {
                         pointer: pointer.to_string(),
                         resource_ptr: active_resource_ptr.to_string(),
                         refs: refs.to_vec(),
+                        uneval_children: Vec::new(),
+                        uneval_alt_children: Vec::new(),
                     });
                 }
                 Ok(true)
@@ -1827,10 +1962,532 @@ impl Reader<'_> {
         }
     }
 
+    fn eval_item_annotations_node(
+        &self,
+        schema: &Json,
+        pointer: &str,
+        resource_ptr: &str,
+        include_own_unevaluated: bool,
+        visited: &mut std::collections::HashSet<(String, bool)>,
+    ) -> ItemEvalScope {
+        match schema {
+            Json::Object(obj) => self.eval_item_annotations_obj(
+                obj,
+                pointer,
+                resource_ptr,
+                &[],
+                &[],
+                include_own_unevaluated,
+                visited,
+            ),
+            _ => ItemEvalScope::default(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_item_annotations_obj(
+        &self,
+        obj: &serde_json::Map<String, Json>,
+        pointer: &str,
+        resource_ptr: &str,
+        uneval_children: &[ScopedSchema],
+        uneval_alt_children: &[ScopedSchema],
+        include_own_unevaluated: bool,
+        visited: &mut std::collections::HashSet<(String, bool)>,
+    ) -> ItemEvalScope {
+        if !visited.insert((pointer.to_string(), include_own_unevaluated)) {
+            return ItemEvalScope {
+                opaque_or_contains: true,
+                ..ItemEvalScope::default()
+            };
+        }
+        let active_res = if embedded_resource_id(obj).is_some() {
+            pointer
+        } else {
+            resource_ptr
+        };
+        let mut scope = ItemEvalScope::default();
+        if let Some(prefix) = obj.get("prefixItems").and_then(Json::as_array) {
+            scope.uncond_prefix = scope.uncond_prefix.max(prefix.len());
+        }
+        if obj.contains_key("items") {
+            scope.uncond_all = true;
+        }
+        if include_own_unevaluated && obj.contains_key("unevaluatedItems") {
+            scope.uncond_all = true;
+        }
+        if obj.contains_key("contains") {
+            scope.opaque_or_contains = true;
+        }
+        if obj.contains_key("$dynamicRef") || obj.contains_key("$recursiveRef") {
+            scope.opaque_or_contains = true;
+        }
+        if let Some(ref_val) = obj.get("$ref") {
+            match ref_val
+                .as_str()
+                .and_then(|r| r.strip_prefix('#'))
+                .and_then(|frag| {
+                    resolve_local_ref(self.root, active_res, &decode_uri_fragment(frag))
+                }) {
+                Some((target, target_ptr, target_res)) => {
+                    let sub = self.eval_item_annotations_node(
+                        target,
+                        &target_ptr,
+                        &target_res,
+                        true,
+                        visited,
+                    );
+                    scope.merge_uncond(&sub);
+                }
+                None => scope.opaque_or_contains = true,
+            }
+        }
+        if let Some(branches) = obj.get("allOf").and_then(Json::as_array) {
+            for (i, sub) in branches.iter().enumerate() {
+                let s = self.eval_item_annotations_node(
+                    sub,
+                    &format!("{pointer}/allOf/{i}"),
+                    active_res,
+                    true,
+                    visited,
+                );
+                scope.merge_uncond(&s);
+            }
+        }
+        for child in uneval_children {
+            let s = self.eval_item_annotations_node(
+                &child.schema,
+                &child.pointer,
+                &child.resource_ptr,
+                true,
+                visited,
+            );
+            scope.merge_uncond(&s);
+        }
+        for alt in uneval_alt_children {
+            if alt.schema == Json::Bool(false) {
+                continue;
+            }
+            let s = self.eval_item_annotations_node(
+                &alt.schema,
+                &alt.pointer,
+                &alt.resource_ptr,
+                true,
+                visited,
+            );
+            scope.merge_dyn(&s);
+        }
+        if let Some(if_val) = obj.get("if") {
+            match if_val {
+                Json::Bool(true) => {
+                    if let Some(then_val) = obj.get("then") {
+                        let s = self.eval_item_annotations_node(
+                            then_val,
+                            &format!("{pointer}/then"),
+                            active_res,
+                            true,
+                            visited,
+                        );
+                        scope.merge_uncond(&s);
+                    }
+                }
+                Json::Bool(false) => {
+                    if let Some(else_val) = obj.get("else") {
+                        let s = self.eval_item_annotations_node(
+                            else_val,
+                            &format!("{pointer}/else"),
+                            active_res,
+                            true,
+                            visited,
+                        );
+                        scope.merge_uncond(&s);
+                    }
+                }
+                _ => {
+                    let mut true_b = self.eval_item_annotations_node(
+                        if_val,
+                        &format!("{pointer}/if"),
+                        active_res,
+                        true,
+                        visited,
+                    );
+                    if let Some(then_val) = obj.get("then") {
+                        let s_then = self.eval_item_annotations_node(
+                            then_val,
+                            &format!("{pointer}/then"),
+                            active_res,
+                            true,
+                            visited,
+                        );
+                        true_b.merge_uncond(&s_then);
+                    }
+                    let false_b = obj
+                        .get("else")
+                        .map(|else_val| {
+                            self.eval_item_annotations_node(
+                                else_val,
+                                &format!("{pointer}/else"),
+                                active_res,
+                                true,
+                                visited,
+                            )
+                        })
+                        .unwrap_or_default();
+                    scope.uncond_all |= true_b.uncond_all && false_b.uncond_all;
+                    scope.uncond_prefix = scope
+                        .uncond_prefix
+                        .max(true_b.uncond_prefix.min(false_b.uncond_prefix));
+                    scope.merge_dyn(&true_b);
+                    scope.merge_dyn(&false_b);
+                }
+            }
+        }
+        for kw in ["anyOf", "oneOf"] {
+            if let Some(members) = obj.get(kw).and_then(Json::as_array) {
+                let mut subs = Vec::new();
+                for (i, m) in members.iter().enumerate() {
+                    if m == &Json::Bool(false) {
+                        continue;
+                    }
+                    subs.push(self.eval_item_annotations_node(
+                        m,
+                        &format!("{pointer}/{kw}/{i}"),
+                        active_res,
+                        true,
+                        visited,
+                    ));
+                }
+                if !subs.is_empty() {
+                    scope.uncond_all |= subs.iter().all(|s| s.uncond_all);
+                    let common_prefix = subs.iter().map(|s| s.uncond_prefix).min().unwrap_or(0);
+                    scope.uncond_prefix = scope.uncond_prefix.max(common_prefix);
+                    for s in &subs {
+                        scope.merge_dyn(s);
+                    }
+                }
+            }
+        }
+        visited.remove(&(pointer.to_string(), include_own_unevaluated));
+        scope
+    }
+
+    fn eval_prop_annotations_node(
+        &self,
+        schema: &Json,
+        pointer: &str,
+        resource_ptr: &str,
+        include_own_unevaluated: bool,
+        visited: &mut std::collections::HashSet<(String, bool)>,
+    ) -> PropEvalScope {
+        match schema {
+            Json::Object(obj) => self.eval_prop_annotations_obj(
+                obj,
+                pointer,
+                resource_ptr,
+                &[],
+                &[],
+                include_own_unevaluated,
+                visited,
+            ),
+            _ => PropEvalScope::default(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_prop_annotations_obj(
+        &self,
+        obj: &serde_json::Map<String, Json>,
+        pointer: &str,
+        resource_ptr: &str,
+        uneval_children: &[ScopedSchema],
+        uneval_alt_children: &[ScopedSchema],
+        include_own_unevaluated: bool,
+        visited: &mut std::collections::HashSet<(String, bool)>,
+    ) -> PropEvalScope {
+        if !visited.insert((pointer.to_string(), include_own_unevaluated)) {
+            return PropEvalScope {
+                opaque: true,
+                ..PropEvalScope::default()
+            };
+        }
+        let active_res = if embedded_resource_id(obj).is_some() {
+            pointer
+        } else {
+            resource_ptr
+        };
+        let mut scope = PropEvalScope::default();
+        if let Some(props) = obj.get("properties").and_then(Json::as_object) {
+            for k in props.keys() {
+                PropEvalScope::push_unique(&mut scope.uncond_props, k);
+            }
+        }
+        if let Some(pats) = obj.get("patternProperties").and_then(Json::as_object) {
+            for pat in pats.keys() {
+                PropEvalScope::push_unique(&mut scope.uncond_patterns, pat);
+            }
+        }
+        if obj.contains_key("additionalProperties") {
+            scope.uncond_all = true;
+        }
+        if include_own_unevaluated && obj.contains_key("unevaluatedProperties") {
+            scope.uncond_all = true;
+        }
+        if obj.contains_key("$dynamicRef") || obj.contains_key("$recursiveRef") {
+            scope.opaque = true;
+        }
+        if let Some(ref_val) = obj.get("$ref") {
+            match ref_val
+                .as_str()
+                .and_then(|r| r.strip_prefix('#'))
+                .and_then(|frag| {
+                    resolve_local_ref(self.root, active_res, &decode_uri_fragment(frag))
+                }) {
+                Some((target, target_ptr, target_res)) => {
+                    let sub = self.eval_prop_annotations_node(
+                        target,
+                        &target_ptr,
+                        &target_res,
+                        true,
+                        visited,
+                    );
+                    scope.merge_uncond(&sub);
+                }
+                None => scope.opaque = true,
+            }
+        }
+        if let Some(branches) = obj.get("allOf").and_then(Json::as_array) {
+            for (i, sub) in branches.iter().enumerate() {
+                let s = self.eval_prop_annotations_node(
+                    sub,
+                    &format!("{pointer}/allOf/{i}"),
+                    active_res,
+                    true,
+                    visited,
+                );
+                scope.merge_uncond(&s);
+            }
+        }
+        for child in uneval_children {
+            let s = self.eval_prop_annotations_node(
+                &child.schema,
+                &child.pointer,
+                &child.resource_ptr,
+                true,
+                visited,
+            );
+            scope.merge_uncond(&s);
+        }
+        for alt in uneval_alt_children {
+            if alt.schema == Json::Bool(false) {
+                continue;
+            }
+            let s = self.eval_prop_annotations_node(
+                &alt.schema,
+                &alt.pointer,
+                &alt.resource_ptr,
+                true,
+                visited,
+            );
+            scope.merge_dyn(&s);
+        }
+        if let Some(if_val) = obj.get("if") {
+            match if_val {
+                Json::Bool(true) => {
+                    if let Some(then_val) = obj.get("then") {
+                        let s = self.eval_prop_annotations_node(
+                            then_val,
+                            &format!("{pointer}/then"),
+                            active_res,
+                            true,
+                            visited,
+                        );
+                        scope.merge_uncond(&s);
+                    }
+                }
+                Json::Bool(false) => {
+                    if let Some(else_val) = obj.get("else") {
+                        let s = self.eval_prop_annotations_node(
+                            else_val,
+                            &format!("{pointer}/else"),
+                            active_res,
+                            true,
+                            visited,
+                        );
+                        scope.merge_uncond(&s);
+                    }
+                }
+                _ => {
+                    let mut true_b = self.eval_prop_annotations_node(
+                        if_val,
+                        &format!("{pointer}/if"),
+                        active_res,
+                        true,
+                        visited,
+                    );
+                    if let Some(then_val) = obj.get("then") {
+                        let s_then = self.eval_prop_annotations_node(
+                            then_val,
+                            &format!("{pointer}/then"),
+                            active_res,
+                            true,
+                            visited,
+                        );
+                        true_b.merge_uncond(&s_then);
+                    }
+                    let false_b = obj
+                        .get("else")
+                        .map(|else_val| {
+                            self.eval_prop_annotations_node(
+                                else_val,
+                                &format!("{pointer}/else"),
+                                active_res,
+                                true,
+                                visited,
+                            )
+                        })
+                        .unwrap_or_default();
+                    scope.uncond_all |= true_b.uncond_all && false_b.uncond_all;
+                    if true_b.uncond_all {
+                        for k in &false_b.uncond_props {
+                            PropEvalScope::push_unique(&mut scope.uncond_props, k);
+                        }
+                        for pat in &false_b.uncond_patterns {
+                            PropEvalScope::push_unique(&mut scope.uncond_patterns, pat);
+                        }
+                    } else if false_b.uncond_all {
+                        for k in &true_b.uncond_props {
+                            PropEvalScope::push_unique(&mut scope.uncond_props, k);
+                        }
+                        for pat in &true_b.uncond_patterns {
+                            PropEvalScope::push_unique(&mut scope.uncond_patterns, pat);
+                        }
+                    } else {
+                        for k in &true_b.uncond_props {
+                            if false_b.uncond_props.iter().any(|o| o == k) {
+                                PropEvalScope::push_unique(&mut scope.uncond_props, k);
+                            }
+                        }
+                        for pat in &true_b.uncond_patterns {
+                            if false_b.uncond_patterns.iter().any(|o| o == pat) {
+                                PropEvalScope::push_unique(&mut scope.uncond_patterns, pat);
+                            }
+                        }
+                    }
+                    scope.merge_dyn(&true_b);
+                    scope.merge_dyn(&false_b);
+                }
+            }
+        }
+        if let Some(deps) = obj.get("dependentSchemas").and_then(Json::as_object) {
+            for (k, dep) in deps {
+                let s = self.eval_prop_annotations_node(
+                    dep,
+                    &format!(
+                        "{pointer}/dependentSchemas/{}",
+                        escape_json_pointer_segment(k)
+                    ),
+                    active_res,
+                    true,
+                    visited,
+                );
+                scope.merge_dyn(&s);
+            }
+        }
+        for kw in ["anyOf", "oneOf"] {
+            if let Some(members) = obj.get(kw).and_then(Json::as_array) {
+                let mut subs = Vec::new();
+                for (i, m) in members.iter().enumerate() {
+                    if m == &Json::Bool(false) {
+                        continue;
+                    }
+                    subs.push(self.eval_prop_annotations_node(
+                        m,
+                        &format!("{pointer}/{kw}/{i}"),
+                        active_res,
+                        true,
+                        visited,
+                    ));
+                }
+                if !subs.is_empty() {
+                    scope.uncond_all |= subs.iter().all(|s| s.uncond_all);
+                    if let Some((first, rest)) = subs.split_first() {
+                        for k in &first.uncond_props {
+                            if rest
+                                .iter()
+                                .all(|s| s.uncond_all || s.uncond_props.iter().any(|o| o == k))
+                            {
+                                PropEvalScope::push_unique(&mut scope.uncond_props, k);
+                            }
+                        }
+                        for pat in &first.uncond_patterns {
+                            if rest
+                                .iter()
+                                .all(|s| s.uncond_all || s.uncond_patterns.iter().any(|o| o == pat))
+                            {
+                                PropEvalScope::push_unique(&mut scope.uncond_patterns, pat);
+                            }
+                        }
+                    }
+                    for s in &subs {
+                        scope.merge_dyn(s);
+                    }
+                }
+            }
+        }
+        visited.remove(&(pointer.to_string(), include_own_unevaluated));
+        scope
+    }
+
+    fn property_names_rejects_all_strings(pn: &Json) -> bool {
+        match pn {
+            Json::Bool(false) => true,
+            Json::Object(obj) => {
+                if let Some(ty) = obj.get("type") {
+                    let allows_string = match ty {
+                        Json::String(s) => s == "string",
+                        Json::Array(arr) => arr.iter().any(|v| v.as_str() == Some("string")),
+                        _ => true,
+                    };
+                    if !allows_string {
+                        return true;
+                    }
+                }
+                if let Some(c) = obj.get("const")
+                    && !c.is_string()
+                {
+                    return true;
+                }
+                if let Some(arr) = obj.get("enum").and_then(Json::as_array)
+                    && !arr.iter().any(Json::is_string)
+                {
+                    return true;
+                }
+                if let (Some(min), Some(max)) = (
+                    obj.get("minLength").and_then(Json::as_u64),
+                    obj.get("maxLength").and_then(Json::as_u64),
+                ) && min > max
+                {
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     fn merge_branches(
         &self,
         branches: &[ScopedBranch],
         place: &Place,
+    ) -> Result<MergedNode, Error> {
+        self.merge_branches_with_depth(branches, place, 0)
+    }
+
+    fn merge_branches_with_depth(
+        &self,
+        branches: &[ScopedBranch],
+        place: &Place,
+        req_sat_depth: usize,
     ) -> Result<MergedNode, Error> {
         let unsatisfiable = |keyword: &str| Error::Unsatisfiable {
             place: place.describe(),
@@ -1839,6 +2496,8 @@ impl Reader<'_> {
 
         let mut ty: Option<Json> = None;
         let mut required: Vec<String> = Vec::new();
+        let mut min_properties: Option<u64> = None;
+        let mut max_properties: Option<u64> = None;
         let mut min_items: Option<u64> = None;
         let mut max_items: Option<u64> = None;
         let mut enum_values: Option<Vec<Json>> = None;
@@ -1866,8 +2525,10 @@ impl Reader<'_> {
                     | "properties"
                     | "patternProperties"
                     | "additionalProperties"
+                    | "unevaluatedProperties"
                     | "items"
-                    | "prefixItems" => {}
+                    | "prefixItems"
+                    | "unevaluatedItems" => {}
                     "required" => {
                         let Some(names) = value.as_array() else {
                             continue;
@@ -1876,6 +2537,16 @@ impl Reader<'_> {
                             if !required.iter().any(|r| r == name) {
                                 required.push(name.to_string());
                             }
+                        }
+                    }
+                    "minProperties" => {
+                        if let Some(n) = value.as_u64() {
+                            min_properties = Some(min_properties.map_or(n, |prev| prev.max(n)));
+                        }
+                    }
+                    "maxProperties" => {
+                        if let Some(n) = value.as_u64() {
+                            max_properties = Some(max_properties.map_or(n, |prev| prev.min(n)));
                         }
                     }
                     "type" => {
@@ -2039,9 +2710,10 @@ impl Reader<'_> {
                 .get("patternProperties")
                 .is_some_and(Json::is_object)
         });
-        let has_additional_properties = branches
-            .iter()
-            .any(|b| b.object.contains_key("additionalProperties"));
+        let has_additional_properties = branches.iter().any(|b| {
+            b.object.contains_key("additionalProperties")
+                || b.object.contains_key("unevaluatedProperties")
+        });
         let mut prop_names: Vec<String> = Vec::new();
         for b in branches {
             if let Some(props) = b.object.get("properties").and_then(Json::as_object) {
@@ -2069,12 +2741,52 @@ impl Reader<'_> {
             }
             Ok(false)
         };
-        let any_addl_false = branches
-            .iter()
-            .any(|b| b.object.get("additionalProperties") == Some(&Json::Bool(false)));
-        let mut addl_schemas: Vec<ScopedSchema> = Vec::new();
-        let mut addl_exclude_patterns: Vec<String> = Vec::new();
+
+        // Compute static vs dynamic evaluation annotation scopes for every branch declaring
+        // `unevaluatedProperties` (per JSON Schema 2020-12 section 11.3).
+        let mut branch_uneval_prop_scopes: Vec<Option<(PropEvalScope, bool)>> =
+            Vec::with_capacity(branches.len());
+        let mut dynamic_uneval_props: Vec<ScopedSchema> = Vec::new();
         for b in branches {
+            if let Some(uneval) = b.object.get("unevaluatedProperties") {
+                let mut visited = std::collections::HashSet::new();
+                let scope = self.eval_prop_annotations_obj(
+                    &b.object,
+                    &b.pointer,
+                    &b.resource_ptr,
+                    &b.uneval_children,
+                    &b.uneval_alt_children,
+                    false,
+                    &mut visited,
+                );
+                let is_dyn = scope.is_dynamic(place)?;
+                if is_dyn && uneval.is_object() {
+                    push_unique_scoped(
+                        &mut dynamic_uneval_props,
+                        uneval.clone(),
+                        format!("{}/unevaluatedProperties", b.pointer),
+                        &b.resource_ptr,
+                        &b.refs,
+                    );
+                }
+                branch_uneval_prop_scopes.push(Some((scope, is_dyn)));
+            } else {
+                branch_uneval_prop_scopes.push(None);
+            }
+        }
+
+        let any_addl_false = branches.iter().enumerate().any(|(bi, b)| {
+            b.object.get("additionalProperties") == Some(&Json::Bool(false))
+                || (b.object.get("unevaluatedProperties") == Some(&Json::Bool(false))
+                    && matches!(
+                        &branch_uneval_prop_scopes[bi],
+                        Some((scope, false)) if !scope.uncond_all
+                    ))
+        });
+        let mut addl_schemas: Vec<ScopedSchema> = Vec::new();
+        let mut addl_exclude_names: Vec<String> = Vec::new();
+        let mut addl_exclude_patterns: Vec<String> = Vec::new();
+        for (bi, b) in branches.iter().enumerate() {
             if let Some(addl) = b.object.get("additionalProperties")
                 && addl.is_object()
             {
@@ -2094,6 +2806,29 @@ impl Reader<'_> {
                     }
                 }
             }
+            if let Some(uneval) = b.object.get("unevaluatedProperties")
+                && uneval.is_object()
+                && let Some((scope, false)) = &branch_uneval_prop_scopes[bi]
+                && !scope.uncond_all
+            {
+                push_unique_scoped(
+                    &mut addl_schemas,
+                    uneval.clone(),
+                    format!("{}/unevaluatedProperties", b.pointer),
+                    &b.resource_ptr,
+                    &b.refs,
+                );
+                for k in &scope.uncond_props {
+                    if !addl_exclude_names.contains(k) {
+                        addl_exclude_names.push(k.clone());
+                    }
+                }
+                for pat in &scope.uncond_patterns {
+                    if !addl_exclude_patterns.contains(pat) {
+                        addl_exclude_patterns.push(pat.clone());
+                    }
+                }
+            }
         }
         let strictly_object = match &ty {
             Some(Json::String(s)) => s == "object",
@@ -2103,23 +2838,79 @@ impl Reader<'_> {
             _ => false,
         };
         let mut object_unsatisfiable: Option<&'static str> = None;
-        if any_addl_false {
+        if let (Some(min), Some(max)) = (min_properties, max_properties)
+            && min > max
+        {
+            object_unsatisfiable.get_or_insert("minProperties");
+        }
+        if let Some(max) = max_properties
+            && (required.len() as u64) > max
+        {
+            object_unsatisfiable.get_or_insert("maxProperties");
+        }
+        if object_unsatisfiable.is_none() {
             for req in &required {
-                let mut forbidden = false;
-                for b in branches {
+                for (bi, b) in branches.iter().enumerate() {
+                    if self.object_branch_rejects_property_name(
+                        &b.object,
+                        &b.pointer,
+                        &b.resource_ptr,
+                        req,
+                    ) {
+                        object_unsatisfiable.get_or_insert("propertyNames");
+                        break;
+                    }
                     if b.object.get("additionalProperties") == Some(&Json::Bool(false))
                         && !branch_has_prop(b, req)
                         && !branch_matches_pattern(b, req)?
                     {
-                        forbidden = true;
+                        object_unsatisfiable.get_or_insert("additionalProperties");
+                        break;
+                    }
+                    if b.object.get("unevaluatedProperties") == Some(&Json::Bool(false))
+                        && let Some((scope, false)) = &branch_uneval_prop_scopes[bi]
+                        && !scope.covers_prop(req, place)?
+                    {
+                        object_unsatisfiable.get_or_insert("unevaluatedProperties");
                         break;
                     }
                 }
-                if forbidden {
-                    if strictly_object {
-                        return Err(unsatisfiable("additionalProperties"));
+                if object_unsatisfiable.is_some() {
+                    break;
+                }
+            }
+        }
+        if min_properties.is_some_and(|min| min > 0) && object_unsatisfiable.is_none() {
+            for (bi, b) in branches.iter().enumerate() {
+                if let Some(pn) = b.object.get("propertyNames")
+                    && Self::property_names_rejects_all_strings(pn)
+                {
+                    object_unsatisfiable.get_or_insert("propertyNames");
+                    break;
+                }
+                if b.object.get("additionalProperties") == Some(&Json::Bool(false)) {
+                    let any_prop_ok = b
+                        .object
+                        .get("properties")
+                        .and_then(Json::as_object)
+                        .is_some_and(|props| props.values().any(|v| v != &Json::Bool(false)));
+                    let any_pat_ok = b
+                        .object
+                        .get("patternProperties")
+                        .and_then(Json::as_object)
+                        .is_some_and(|pats| pats.values().any(|v| v != &Json::Bool(false)));
+                    if !any_prop_ok && !any_pat_ok {
+                        object_unsatisfiable.get_or_insert("minProperties");
+                        break;
                     }
-                    object_unsatisfiable.get_or_insert("additionalProperties");
+                }
+                if b.object.get("unevaluatedProperties") == Some(&Json::Bool(false))
+                    && let Some((scope, false)) = &branch_uneval_prop_scopes[bi]
+                    && !scope.uncond_all
+                    && scope.uncond_props.is_empty()
+                    && scope.uncond_patterns.is_empty()
+                {
+                    object_unsatisfiable.get_or_insert("minProperties");
                     break;
                 }
             }
@@ -2133,9 +2924,6 @@ impl Reader<'_> {
                         for (pat, pat_schema) in patterns {
                             if pat_schema == &Json::Bool(false) && pattern_matches(pat, req, place)?
                             {
-                                if strictly_object {
-                                    return Err(unsatisfiable("patternProperties"));
-                                }
                                 object_unsatisfiable.get_or_insert("patternProperties");
                                 break 'req_pat;
                             }
@@ -2148,10 +2936,17 @@ impl Reader<'_> {
             let mut merged_props = Vec::new();
             for name in prop_names {
                 let mut forbidden_by_addl = false;
-                for b in branches {
+                for (bi, b) in branches.iter().enumerate() {
                     if b.object.get("additionalProperties") == Some(&Json::Bool(false))
                         && !branch_has_prop(b, &name)
                         && !branch_matches_pattern(b, &name)?
+                    {
+                        forbidden_by_addl = true;
+                        break;
+                    }
+                    if b.object.get("unevaluatedProperties") == Some(&Json::Bool(false))
+                        && let Some((scope, false)) = &branch_uneval_prop_scopes[bi]
+                        && !scope.covers_prop(&name, place)?
                     {
                         forbidden_by_addl = true;
                         break;
@@ -2162,7 +2957,7 @@ impl Reader<'_> {
                 }
                 let mut constraints: Vec<ScopedSchema> = Vec::new();
                 let mut prop_false = false;
-                for b in branches {
+                for (bi, b) in branches.iter().enumerate() {
                     let mut matched_local = false;
                     if let Some(prop) = b
                         .object
@@ -2223,13 +3018,37 @@ impl Reader<'_> {
                             &b.refs,
                         );
                     }
+                    if let Some(uneval) = b.object.get("unevaluatedProperties")
+                        && uneval.is_object()
+                        && let Some((scope, false)) = &branch_uneval_prop_scopes[bi]
+                        && !scope.covers_prop(&name, place)?
+                    {
+                        push_unique_scoped(
+                            &mut constraints,
+                            uneval.clone(),
+                            format!("{}/unevaluatedProperties", b.pointer),
+                            &b.resource_ptr,
+                            &b.refs,
+                        );
+                    }
+                }
+                let is_req = required.iter().any(|r| r == &name);
+                if !prop_false && is_req && !constraints.is_empty() && req_sat_depth < 4 {
+                    match self.collect_expr_branches(&SchemaExpr(constraints.clone()), place) {
+                        Ok(None) => prop_false = true,
+                        Ok(Some(sub_bs)) if !sub_bs.is_empty() => {
+                            if matches!(
+                                self.merge_branches_with_depth(&sub_bs, place, req_sat_depth + 1),
+                                Err(Error::Unsatisfiable { .. } | Error::EmptyEnum { .. })
+                            ) {
+                                prop_false = true;
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 if prop_false {
-                    let is_req = required.iter().any(|r| r == &name);
                     if is_req {
-                        if strictly_object {
-                            return Err(unsatisfiable("properties"));
-                        }
                         object_unsatisfiable.get_or_insert("properties");
                     }
                     continue;
@@ -2244,12 +3063,16 @@ impl Reader<'_> {
         let additional_properties = if any_addl_false || addl_schemas.is_empty() {
             None
         } else {
-            Some((SchemaExpr(addl_schemas), addl_exclude_patterns.clone()))
+            Some((
+                SchemaExpr(addl_schemas),
+                addl_exclude_names,
+                addl_exclude_patterns.clone(),
+            ))
         };
 
         // Collect `patternProperties` subschemas to check for unsupported conversions (including
-        // sibling-branch `additionalProperties` that would apply to keys excluded from the merged
-        // `additionalProperties` pass).
+        // sibling-branch `additionalProperties`/`unevaluatedProperties` that would apply to keys
+        // excluded from the merged `additionalProperties` pass).
         let mut pattern_checks = Vec::new();
         for (bi, b) in branches.iter().enumerate() {
             let Some(patterns) = b.object.get("patternProperties").and_then(Json::as_object) else {
@@ -2305,6 +3128,24 @@ impl Reader<'_> {
                                 &other.refs,
                             );
                         }
+                        if let Some(uneval) = other.object.get("unevaluatedProperties")
+                            && let Some((scope, false)) = &branch_uneval_prop_scopes[other_i]
+                            && !scope.uncond_all
+                            && !scope.uncond_patterns.iter().any(|p| p == pat)
+                        {
+                            if uneval == &Json::Bool(false) && scope.uncond_patterns.is_empty() {
+                                forbidden_by_other = true;
+                                break;
+                            } else if uneval.is_object() {
+                                push_unique_scoped(
+                                    &mut constraints,
+                                    uneval.clone(),
+                                    format!("{}/unevaluatedProperties", other.pointer),
+                                    &other.resource_ptr,
+                                    &other.refs,
+                                );
+                            }
+                        }
                     }
                     if forbidden_by_other {
                         continue;
@@ -2314,24 +3155,70 @@ impl Reader<'_> {
             }
         }
 
-        // Intersect `prefixItems` and `items` respecting each branch's own prefix length: a
-        // branch without `prefixItems` (or with a shorter prefix) applies its `items` to every
-        // index from its prefix length onward, including positions covered by another branch's
-        // `prefixItems`.
+        // Compute static vs dynamic evaluation annotation scopes for every branch declaring
+        // `unevaluatedItems` (per JSON Schema 2020-12 section 11.2).
+        let mut branch_uneval_item_scopes: Vec<Option<(ItemEvalScope, bool)>> =
+            Vec::with_capacity(branches.len());
+        let mut dynamic_uneval_items: Vec<ScopedSchema> = Vec::new();
+        for b in branches {
+            if let Some(uneval) = b.object.get("unevaluatedItems") {
+                let mut visited = std::collections::HashSet::new();
+                let scope = self.eval_item_annotations_obj(
+                    &b.object,
+                    &b.pointer,
+                    &b.resource_ptr,
+                    &b.uneval_children,
+                    &b.uneval_alt_children,
+                    false,
+                    &mut visited,
+                );
+                let is_dyn = scope.is_dynamic();
+                if is_dyn && uneval.is_object() {
+                    push_unique_scoped(
+                        &mut dynamic_uneval_items,
+                        uneval.clone(),
+                        format!("{}/unevaluatedItems", b.pointer),
+                        &b.resource_ptr,
+                        &b.refs,
+                    );
+                }
+                branch_uneval_item_scopes.push(Some((scope, is_dyn)));
+            } else {
+                branch_uneval_item_scopes.push(None);
+            }
+        }
+
+        // Intersect `prefixItems`, `items`, and static `unevaluatedItems` respecting each branch's
+        // own prefix length and evaluation annotations.
+        let max_uneval_prefix = branch_uneval_item_scopes
+            .iter()
+            .filter_map(|opt| match opt {
+                Some((scope, false)) if !scope.uncond_all => Some(scope.uncond_prefix),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
         let has_any_prefix = branches
             .iter()
-            .any(|b| b.object.get("prefixItems").is_some_and(Json::is_array));
+            .any(|b| b.object.get("prefixItems").is_some_and(Json::is_array))
+            || max_uneval_prefix > 0;
         let max_prefix_len = branches
             .iter()
             .filter_map(|b| b.object.get("prefixItems").and_then(Json::as_array))
             .map(Vec::len)
             .max()
-            .unwrap_or(0);
-        let tail_false = branches
-            .iter()
-            .any(|b| b.object.get("items") == Some(&Json::Bool(false)));
+            .unwrap_or(0)
+            .max(max_uneval_prefix);
+        let tail_false = branches.iter().enumerate().any(|(bi, b)| {
+            b.object.get("items") == Some(&Json::Bool(false))
+                || (b.object.get("unevaluatedItems") == Some(&Json::Bool(false))
+                    && matches!(
+                        &branch_uneval_item_scopes[bi],
+                        Some((scope, false)) if !scope.uncond_all
+                    ))
+        });
         let mut tail_schemas: Vec<ScopedSchema> = Vec::new();
-        for b in branches {
+        for (bi, b) in branches.iter().enumerate() {
             if let Some(items) = b.object.get("items")
                 && items.is_object()
             {
@@ -2343,13 +3230,26 @@ impl Reader<'_> {
                     &b.refs,
                 );
             }
+            if let Some(uneval) = b.object.get("unevaluatedItems")
+                && uneval.is_object()
+                && let Some((scope, false)) = &branch_uneval_item_scopes[bi]
+                && !scope.uncond_all
+            {
+                push_unique_scoped(
+                    &mut tail_schemas,
+                    uneval.clone(),
+                    format!("{}/unevaluatedItems", b.pointer),
+                    &b.resource_ptr,
+                    &b.refs,
+                );
+            }
         }
         let prefix_items = if has_any_prefix {
             let mut merged_prefix = Vec::new();
             for idx in 0..max_prefix_len {
                 let mut idx_schemas: Vec<ScopedSchema> = Vec::new();
                 let mut forbidden = false;
-                for b in branches {
+                for (bi, b) in branches.iter().enumerate() {
                     let b_prefix = b.object.get("prefixItems").and_then(Json::as_array);
                     let (constraint, child_ptr) = match b_prefix {
                         Some(arr) if idx < arr.len() => {
@@ -2371,6 +3271,26 @@ impl Reader<'_> {
                             &b.refs,
                         ),
                     }
+                    if let Some(uneval) = b.object.get("unevaluatedItems")
+                        && let Some((scope, false)) = &branch_uneval_item_scopes[bi]
+                        && !scope.uncond_all
+                        && idx >= scope.uncond_prefix
+                    {
+                        match uneval {
+                            Json::Bool(false) => {
+                                forbidden = true;
+                                break;
+                            }
+                            Json::Object(_) => push_unique_scoped(
+                                &mut idx_schemas,
+                                uneval.clone(),
+                                format!("{}/unevaluatedItems", b.pointer),
+                                &b.resource_ptr,
+                                &b.refs,
+                            ),
+                            _ => {}
+                        }
+                    }
                 }
                 if forbidden {
                     let limit = idx as u64;
@@ -2391,6 +3311,124 @@ impl Reader<'_> {
             None
         };
 
+        let mut array_unsatisfiable: Option<&'static str> = None;
+        if let (Some(min), Some(max)) = (min_items, max_items)
+            && min > max
+        {
+            array_unsatisfiable.get_or_insert("minItems");
+        }
+        if matches!(items, Some(MergedItems::False)) {
+            let cap = prefix_items.as_ref().map_or(0, Vec::len) as u64;
+            if min_items.is_some_and(|min| min > cap) {
+                array_unsatisfiable.get_or_insert("items");
+            }
+        }
+
+        // Prune unsatisfiable `"object"` / `"array"` types from `ty`, `enum_values`, and
+        // `const_value` so contradictory nullable branches (`type: ["object", "null"]` with
+        // unsatisfiable object constraints) reduce cleanly to `"null"` (and strictly unsatisfiable
+        // branches error with `Unsatisfiable` so enclosing unions prune them).
+        let mut properties = properties;
+        let mut has_additional_properties = has_additional_properties;
+        let mut additional_properties = additional_properties;
+        let mut has_pattern_properties = has_pattern_properties;
+        if let Some(kw) = object_unsatisfiable {
+            if strictly_object {
+                return Err(unsatisfiable(kw));
+            }
+            if let Some(Json::Array(arr)) = &mut ty
+                && arr.iter().any(|v| v.as_str() == Some("object"))
+            {
+                arr.retain(|v| v.as_str() != Some("object"));
+                match arr.len() {
+                    0 => return Err(unsatisfiable(kw)),
+                    1 => ty = Some(arr.remove(0)),
+                    _ => {}
+                }
+                object_unsatisfiable = None;
+                properties = None;
+                required.clear();
+                has_additional_properties = false;
+                additional_properties = None;
+                has_pattern_properties = false;
+                pattern_checks.clear();
+                dynamic_uneval_props.clear();
+            }
+            if let Some(c) = &const_value
+                && c.is_object()
+            {
+                return Err(unsatisfiable(kw));
+            }
+            if let Some(en) = &mut enum_values {
+                en.retain(|v| !v.is_object());
+                if en.is_empty() {
+                    return Err(unsatisfiable(kw));
+                }
+            }
+        }
+        let mut prefix_items = prefix_items;
+        let mut items = items;
+        if let Some(kw) = array_unsatisfiable {
+            let strictly_array = match &ty {
+                Some(Json::String(s)) => s == "array",
+                Some(Json::Array(arr)) => {
+                    !arr.is_empty() && arr.iter().all(|v| v.as_str() == Some("array"))
+                }
+                _ => false,
+            };
+            if strictly_array {
+                return Err(unsatisfiable(kw));
+            }
+            if let Some(Json::Array(arr)) = &mut ty
+                && arr.iter().any(|v| v.as_str() == Some("array"))
+            {
+                arr.retain(|v| v.as_str() != Some("array"));
+                match arr.len() {
+                    0 => return Err(unsatisfiable(kw)),
+                    1 => ty = Some(arr.remove(0)),
+                    _ => {}
+                }
+                array_unsatisfiable = None;
+                prefix_items = None;
+                items = None;
+                min_items = None;
+                max_items = None;
+                dynamic_uneval_items.clear();
+            }
+            if let Some(c) = &const_value
+                && c.is_array()
+            {
+                return Err(unsatisfiable(kw));
+            }
+            if let Some(en) = &mut enum_values {
+                en.retain(|v| !v.is_array());
+                if en.is_empty() {
+                    return Err(unsatisfiable(kw));
+                }
+            }
+        }
+        if let Some(ty_val) = &ty {
+            let allowed: Vec<&str> = match ty_val {
+                Json::String(s) => vec![s.as_str()],
+                Json::Array(arr) => arr.iter().filter_map(Json::as_str).collect(),
+                _ => Vec::new(),
+            };
+            if !allowed.is_empty() {
+                if let Some(c) = &const_value
+                    && !allowed.iter().any(|t| value_matches_json_type(c, t))
+                {
+                    return Err(unsatisfiable("const"));
+                }
+                if let Some(en) = &enum_values
+                    && !en
+                        .iter()
+                        .any(|v| allowed.iter().any(|t| value_matches_json_type(v, t)))
+                {
+                    return Err(unsatisfiable("enum"));
+                }
+            }
+        }
+
         Ok(MergedNode {
             branches: branches.to_vec(),
             ty,
@@ -2408,9 +3446,12 @@ impl Reader<'_> {
             additional_properties,
             has_pattern_properties,
             pattern_checks,
+            dynamic_uneval_props,
             object_unsatisfiable,
+            array_unsatisfiable,
             prefix_items,
             items,
+            dynamic_uneval_items,
         })
     }
 
@@ -2439,7 +3480,7 @@ impl Reader<'_> {
         };
         let mut target_discriminator: Option<&Json> = None;
         let mut unionless_discriminator: Option<&Json> = None;
-        let mut sibling_branches: Vec<ScopedBranch> = Vec::new();
+        let mut sibling_branches: Vec<(bool, ScopedBranch)> = Vec::new();
         for b in &merged.branches {
             let owns_target = b
                 .object
@@ -2469,24 +3510,48 @@ impl Reader<'_> {
                 }
             }
             if !stripped.is_empty() {
-                sibling_branches.push(ScopedBranch {
-                    object: stripped,
-                    pointer: b.pointer.clone(),
-                    resource_ptr: b.resource_ptr.clone(),
-                    refs: b.refs.clone(),
-                });
+                sibling_branches.push((
+                    owns_target,
+                    ScopedBranch {
+                        object: stripped,
+                        pointer: b.pointer.clone(),
+                        resource_ptr: b.resource_ptr.clone(),
+                        refs: b.refs.clone(),
+                        uneval_children: b.uneval_children.clone(),
+                        uneval_alt_children: b.uneval_alt_children.clone(),
+                    },
+                ));
             }
         }
         let disc_for_union = target_discriminator.or(unionless_discriminator);
 
         let mut effective = Vec::new();
-        for member in members {
+        for (member_idx, member) in members.iter().enumerate() {
             let raw_ref = member
                 .schema
                 .get("$ref")
                 .and_then(Json::as_str)
                 .map(str::to_string);
-            let mut combined = sibling_branches.clone();
+            let mut combined: Vec<ScopedBranch> = sibling_branches
+                .iter()
+                .map(|(owns_target, sb)| {
+                    let mut copy = sb.clone();
+                    if *owns_target
+                        && (copy.object.contains_key("unevaluatedProperties")
+                            || copy.object.contains_key("unevaluatedItems"))
+                    {
+                        copy.uneval_children.push(member.clone());
+                        if keyword == "anyOf" {
+                            for (other_idx, other_m) in members.iter().enumerate() {
+                                if other_idx != member_idx && other_m.schema != Json::Bool(false) {
+                                    copy.uneval_alt_children.push(other_m.clone());
+                                }
+                            }
+                        }
+                    }
+                    copy
+                })
+                .collect();
             if !self.collect_scoped_branches(
                 &member.schema,
                 &member.pointer,
@@ -2517,9 +3582,12 @@ impl Reader<'_> {
                         additional_properties: None,
                         has_pattern_properties: false,
                         pattern_checks: Vec::new(),
+                        dynamic_uneval_props: Vec::new(),
                         object_unsatisfiable: None,
+                        array_unsatisfiable: None,
                         prefix_items: None,
                         items: None,
+                        dynamic_uneval_items: Vec::new(),
                     },
                     raw_ref,
                 });
@@ -3003,7 +4071,9 @@ impl Reader<'_> {
             }
         }
         if !matched_pattern
-            && let Some((addl_expr, exclude_patterns)) = &branch.additional_properties
+            && let Some((addl_expr, exclude_names, exclude_patterns)) =
+                &branch.additional_properties
+            && !exclude_names.iter().any(|n| n == prop_name)
             && !exclude_patterns
                 .iter()
                 .any(|pat| pattern_matches(pat, prop_name, &Place::top()).unwrap_or(true))
@@ -3649,6 +4719,8 @@ impl Reader<'_> {
             pointer: pointer.to_string(),
             resource_ptr: active_res.to_string(),
             refs: refs.to_vec(),
+            uneval_children: Vec::new(),
+            uneval_alt_children: Vec::new(),
         };
         if unconditional {
             uncond_objs.push(scoped);
@@ -4793,19 +5865,51 @@ impl Reader<'_> {
                 Err(err) => return Err(err),
             }
         }
-        if let Some((addl_expr, exclude_patterns)) = &merged.additional_properties {
+        for uneval_schema in &merged.dynamic_uneval_props {
+            let fills_len = self.fills.len();
+            let convs_len = self.conversions.len();
+            let probe_place = place.list_item(0).with_opaque_ref(has_opaque_ref);
+            match self.eval_expr(&SchemaExpr(vec![uneval_schema.clone()]), &probe_place) {
+                Ok(_) => {
+                    if self.conversions.len() > convs_len {
+                        let what = self.conversions[convs_len].ty.clone();
+                        self.fills.truncate(fills_len);
+                        self.conversions.truncate(convs_len);
+                        return Err(Error::ConvertedInUnion {
+                            place: place.describe(),
+                            what,
+                        });
+                    }
+                    self.fills.truncate(fills_len);
+                }
+                Err(Error::Unsatisfiable { .. }) => {
+                    self.fills.truncate(fills_len);
+                    self.conversions.truncate(convs_len);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if let Some((addl_expr, extra_exclude_names, exclude_patterns)) =
+            &merged.additional_properties
+        {
+            let mut all_exclude_names = fixed_names;
+            for name in extra_exclude_names {
+                if !all_exclude_names.contains(name) {
+                    all_exclude_names.push(name.clone());
+                }
+            }
             let fills_len = self.fills.len();
             let convs_len = self.conversions.len();
             let (map_uncond_subschemas, map_branch_subschemas) =
                 Self::project_additional_property_subschemas(
                     &uncond_objs,
                     &branch_objs,
-                    &fixed_names,
+                    &all_exclude_names,
                     exclude_patterns,
                     place,
                 );
             let is_dynamic_key = |key: &str| {
-                !fixed_names.iter().any(|n| n == key)
+                !all_exclude_names.iter().any(|n| n == key)
                     && !exclude_patterns
                         .iter()
                         .any(|pat| matches!(pattern_matches(pat, key, place), Ok(true)))
@@ -4836,7 +5940,7 @@ impl Reader<'_> {
                 })
                 .collect();
             let map_place = place
-                .map_values(fixed_names, exclude_patterns.clone())
+                .map_values(all_exclude_names, exclude_patterns.clone())
                 .with_opaque_ref(has_opaque_ref)
                 .with_container_literals(map_lits)
                 .with_branch_container_literals(map_branch_lits)
@@ -4860,6 +5964,12 @@ impl Reader<'_> {
     }
 
     fn array(&mut self, merged: &MergedNode, place: &Place) -> Result<String, Error> {
+        if let Some(keyword) = merged.array_unsatisfiable {
+            return Err(Error::Unsatisfiable {
+                place: place.describe(),
+                keyword: keyword.to_string(),
+            });
+        }
         if let (Some(min), Some(max)) = (merged.min_items, merged.max_items)
             && min > max
         {
@@ -4926,6 +6036,33 @@ impl Reader<'_> {
                 (!arrs.is_empty()).then_some(arrs)
             })
             .collect();
+        for uneval_schema in &merged.dynamic_uneval_items {
+            let fills_len = self.fills.len();
+            let convs_len = self.conversions.len();
+            let probe_place = place
+                .list_item(0)
+                .with_unique_array(has_unique_items)
+                .with_opaque_ref(has_opaque_ref);
+            match self.eval_expr(&SchemaExpr(vec![uneval_schema.clone()]), &probe_place) {
+                Ok(_) => {
+                    if self.conversions.len() > convs_len {
+                        let what = self.conversions[convs_len].ty.clone();
+                        self.fills.truncate(fills_len);
+                        self.conversions.truncate(convs_len);
+                        return Err(Error::ConvertedInUnion {
+                            place: place.describe(),
+                            what,
+                        });
+                    }
+                    self.fills.truncate(fills_len);
+                }
+                Err(Error::Unsatisfiable { .. }) => {
+                    self.fills.truncate(fills_len);
+                    self.conversions.truncate(convs_len);
+                }
+                Err(err) => return Err(err),
+            }
+        }
         if let Some(prefix) = &merged.prefix_items {
             let mut effective_max = merged.max_items.map(|n| n as usize);
             let limit = effective_max.map_or(prefix.len(), |m| prefix.len().min(m));
@@ -5780,8 +6917,7 @@ fn split_top_level(inner: &str) -> Vec<String> {
 fn literal_type(value: &Json) -> String {
     match value {
         Json::String(_) => "string",
-        Json::Number(n) if n.is_i64() || n.is_u64() => "int",
-        Json::Number(_) => "float",
+        Json::Number(_) => "number",
         Json::Bool(_) => "bool",
         Json::Null => "nothing",
         Json::Array(_) => "list<any>",
@@ -5790,35 +6926,72 @@ fn literal_type(value: &Json) -> String {
     .to_string()
 }
 
-/// A record column as a type writes it: bare when it is a word, else double-quoted on a single line.
-fn column(name: &str) -> String {
-    if name
-        .chars()
-        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
-    {
-        let mut out = String::with_capacity(name.len() + 2);
-        out.push('"');
-        for ch in name.chars() {
-            match ch {
-                '\\' => out.push_str("\\\\"),
-                '"' => out.push_str("\\\""),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => {
-                    use std::fmt::Write;
-                    let _ = write!(out, "\\u{{{:x}}}", c as u32);
-                }
-                other => out.push(other),
-            }
-        }
-        out.push('"');
-        out
-    } else if nu_utils::needs_quoting(name) || name.contains(['<', '>', ':', ',']) {
-        nu_utils::escape_quote_string(name)
-    } else {
-        name.to_string()
+/// Format a Nushell record/table column or cell-path field name: bare when it is a plain safe ASCII identifier (`[A-Za-z_][A-Za-z0-9_-]*` and not a Nushell keyword), else single-line double-quoted so redirections (`out>`, `err>`, `o+e>`), delimiters (`<`, `>`, `:`, `,`, `|`), flags (`--kind`), numbers (`123`), keywords (`null`, `true`), and control characters never misparse.
+pub fn quote_nu_field(name: &str) -> String {
+    let mut chars = name.chars();
+    let is_safe = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        && !matches!(
+            name,
+            "null"
+                | "true"
+                | "false"
+                | "in"
+                | "not"
+                | "and"
+                | "or"
+                | "xor"
+                | "mod"
+                | "as"
+                | "if"
+                | "else"
+                | "match"
+                | "let"
+                | "mut"
+                | "const"
+                | "def"
+                | "do"
+                | "for"
+                | "while"
+                | "loop"
+                | "try"
+                | "catch"
+                | "return"
+                | "break"
+                | "continue"
+                | "use"
+                | "export"
+                | "module"
+                | "where"
+        );
+    if is_safe {
+        return name.to_string();
     }
+    let mut out = String::with_capacity(name.len() + 2);
+    out.push('"');
+    for ch in name.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A record column as a type writes it: bare when it is a safe bareword field, else double-quoted on a single line.
+fn column(name: &str) -> String {
+    quote_nu_field(name)
 }
 
 #[cfg(test)]
@@ -6199,7 +7372,7 @@ mod tests {
             "oneof<int, string>"
         );
         assert_eq!(ty(r#"{"enum": ["a", "b"]}"#), "string");
-        assert_eq!(ty(r#"{"const": 3}"#), "int");
+        assert_eq!(ty(r#"{"const": 3}"#), "number");
         let defs = r##"{"$defs": {"id": {"type": "integer"}}, "type": "object", "required": ["id"], "properties": {"id": {"$ref": "#/$defs/id"}}}"##;
         assert_eq!(ty(defs), "record<id: int>");
         let cyclic = r##"{"$defs": {"node": {"type": "object", "required": ["next"], "properties": {"next": {"$ref": "#/$defs/node"}}}}, "$ref": "#/$defs/node"}"##;
@@ -6827,7 +8000,7 @@ mod tests {
                 {"const": 9007199254740992.0}
             ]
         }"#;
-        assert_eq!(ty(same), "int");
+        assert_eq!(ty(same), "number");
 
         let diff_float = r#"{
             "allOf": [
@@ -9342,6 +10515,152 @@ mod tests {
                 matches!(shape(dead_obj), Err(Error::Unsatisfiable { .. })),
                 "{dead_obj} should be unsatisfiable"
             );
+        }
+    }
+
+    #[test]
+    fn re_review_16_unevaluated_contradictory_unions_numeric_literals_and_field_quoting() {
+        // Blocker 1: `unevaluatedItems` and `unevaluatedProperties` derive exact shapes & steps
+        // respecting JSON Schema 2020-12 annotation scoping (`prefixItems`, `properties`, `allOf`,
+        // `if`/`then`/`else`, `$ref`) and fail closed with `ConvertedInUnion` when dynamic
+        // applicators vary which indices/keys are unevaluated.
+        let uneval_items = shape(
+            r#"{"type":"array","unevaluatedItems":{"type":"integer","minimum":1000,"x-nu":{"type":"duration","unit":"ms"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(uneval_items.ty.0, "list<duration>");
+        assert_eq!(uneval_items.conversions.len(), 1);
+        assert_eq!(
+            uneval_items.conversions[0].steps,
+            vec![Step::Each { from: 0 }]
+        );
+
+        let uneval_after_prefix = shape(
+            r#"{"type":"array","allOf":[{"prefixItems":[{"type":"string"}]}],"unevaluatedItems":{"type":"integer","minimum":1000,"x-nu":{"type":"duration","unit":"ms"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(uneval_after_prefix.ty.0, "list<oneof<string, duration>>");
+        assert_eq!(uneval_after_prefix.conversions.len(), 1);
+        assert_eq!(
+            uneval_after_prefix.conversions[0].steps,
+            vec![Step::Each { from: 1 }]
+        );
+
+        let uneval_after_if_true = shape(
+            r#"{"type":"array","if":true,"then":{"prefixItems":[{"type":"string"}]},"unevaluatedItems":{"type":"integer","minimum":1000,"x-nu":{"type":"duration","unit":"ms"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(uneval_after_if_true.conversions.len(), 1);
+        assert_eq!(
+            uneval_after_if_true.conversions[0].steps,
+            vec![Step::Each { from: 1 }]
+        );
+
+        let uneval_props = shape(
+            r#"{"type":"object","unevaluatedProperties":{"type":"integer","minimum":1000,"x-nu":{"type":"duration","unit":"ms"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(uneval_props.ty.0, "record");
+        assert_eq!(uneval_props.conversions.len(), 1);
+        assert_eq!(
+            uneval_props.conversions[0].steps,
+            vec![Step::Values {
+                exclude: vec![],
+                exclude_patterns: vec![],
+            }]
+        );
+
+        let uneval_props_allof = shape(
+            r#"{"type":"object","allOf":[{"properties":{"head":{"type":"string"}}}],"if":{"properties":{"head":{"const":"ok"}}},"then":{"required":["d"]},"unevaluatedProperties":{"type":"integer","minimum":1000,"x-nu":{"type":"duration","unit":"ms"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(uneval_props_allof.conversions.len(), 1);
+        assert_eq!(
+            uneval_props_allof.conversions[0].steps,
+            vec![Step::Values {
+                exclude: vec!["head".into()],
+                exclude_patterns: vec![],
+            }]
+        );
+
+        // Dynamic `if`/`then` changing the evaluated set with a converting `unevaluated*` fails
+        // closed with `ConvertedInUnion`.
+        let dynamic_uneval_items = r#"{"type":"array","if":{"minItems":2},"then":{"prefixItems":[{"type":"string"}]},"unevaluatedItems":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}}"#;
+        assert!(matches!(
+            shape(dynamic_uneval_items),
+            Err(Error::ConvertedInUnion { .. })
+        ));
+        let dynamic_uneval_props = r#"{"type":"object","if":{"properties":{"kind":{"const":"a"}}},"then":{"properties":{"x":{"type":"string"}}},"unevaluatedProperties":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}}"#;
+        assert!(matches!(
+            shape(dynamic_uneval_props),
+            Err(Error::ConvertedInUnion { .. })
+        ));
+
+        // Blocker 2: Contradictory nullable object branches prune `"object"` and reduce cleanly
+        // to `null` inside `oneOf` / `anyOf` unions without triggering `ConvertedInUnion`.
+        for union_kw in ["oneOf", "anyOf"] {
+            for dead_nullable_obj in [
+                r#"{"type":["object","null"],"required":["a"],"additionalProperties":false}"#,
+                r#"{"type":["object","null"],"required":["a"],"properties":{"a":false}}"#,
+                r#"{"type":["object","null"],"required":["a"],"patternProperties":{"^a$":false}}"#,
+                r#"{"type":["object","null"],"required":["a"],"unevaluatedProperties":false}"#,
+                r#"{"type":["object","null"],"minProperties":2,"maxProperties":1}"#,
+                r#"{"type":["object","null"],"propertyNames":false,"minProperties":1}"#,
+            ] {
+                let s = format!(
+                    r#"{{"{union_kw}":[{dead_nullable_obj},{{"type":"array","items":{{"type":"integer","x-nu":{{"type":"duration","unit":"ms"}}}}}}]}}"#
+                );
+                let derived = shape(&s).unwrap_or_else(|e| panic!("{s}: {e}"));
+                assert_eq!(derived.ty.0, "oneof<nothing, list<duration>>", "{s}");
+                assert_eq!(derived.conversions.len(), 1, "{s}");
+                assert_eq!(
+                    derived.conversions[0].steps,
+                    vec![Step::IfNotNull, Step::Each { from: 0 }],
+                    "{s}"
+                );
+            }
+            // Non-nullable dead object branch is pruned completely from the union.
+            let dead_only = format!(
+                r#"{{"{union_kw}":[{{"type":"object","required":["a"],"additionalProperties":false}},{{"type":"array","items":{{"type":"integer","x-nu":{{"type":"duration","unit":"ms"}}}}}}]}}"#
+            );
+            let derived = shape(&dead_only).unwrap_or_else(|e| panic!("{dead_only}: {e}"));
+            assert_eq!(derived.ty.0, "list<duration>", "{dead_only}");
+            assert_eq!(
+                derived.conversions[0].steps,
+                vec![Step::Each { from: 0 }],
+                "{dead_only}"
+            );
+        }
+
+        // Blocker 4: Numeric `const`/`enum` schemas derive `number` so both `1` (`int`) and
+        // `1.0` (`float`) match generated Nu signatures.
+        for schema_src in [
+            r##"{"$defs":{"n":{"type":"number"}},"$ref":"#/$defs/n","const":1}"##,
+            r##"{"$defs":{"n":{"type":"number"}},"$ref":"#/$defs/n","const":1.0}"##,
+            r##"{"$defs":{"n":{"type":"number"}},"$ref":"#/$defs/n","enum":[1,2]}"##,
+            r##"{"$defs":{"n":{"type":"number"}},"$ref":"#/$defs/n","enum":[1.0,2.0]}"##,
+            r#"{"const":1}"#,
+            r#"{"const":1.0}"#,
+            r#"{"enum":[1,2]}"#,
+            r#"{"type":"integer","const":1}"#,
+            r#"{"type":"integer","enum":[1,2]}"#,
+        ] {
+            assert_eq!(ty(schema_src), "number", "{schema_src}");
+        }
+
+        // Blocker 5: Redirection-shaped, delimiter, numeric, and keyword field names are quoted.
+        for name in [
+            "out>", "err>", "o>", "e>", "o+e>", "e+o>", "a>b", "a<b", "a|b", "a:b", "a,b", "a b",
+            "123", "null", "true", "false", "in",
+        ] {
+            let quoted = quote_nu_field(name);
+            assert!(
+                quoted.starts_with('"') && quoted.ends_with('"'),
+                "{name:?} must be quoted, got {quoted:?}"
+            );
+        }
+        for safe in ["ok", "dry-run", "a_1", "_tag"] {
+            assert_eq!(quote_nu_field(safe), safe);
         }
     }
 }

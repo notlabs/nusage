@@ -1764,6 +1764,187 @@ cmd "contradictory-obj-not-null-oneof-null" {
 """#
     }
 }
+
+cmd "uneval-items-dur" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "array",
+  "unevaluatedItems": {"type": "integer", "minimum": 1000, "x-nu": {"type": "duration", "unit": "ms"}}
+}
+"""#
+    }
+}
+
+cmd "uneval-items-allof-prefix" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "array",
+  "allOf": [{"prefixItems": [{"type": "string"}]}],
+  "unevaluatedItems": {"type": "integer", "minimum": 1000, "x-nu": {"type": "duration", "unit": "ms"}}
+}
+"""#
+    }
+}
+
+cmd "uneval-items-if-true" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "array",
+  "if": true,
+  "then": {"prefixItems": [{"type": "string"}]},
+  "unevaluatedItems": {"type": "integer", "minimum": 1000, "x-nu": {"type": "duration", "unit": "ms"}}
+}
+"""#
+    }
+}
+
+cmd "uneval-props-dur" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "object",
+  "unevaluatedProperties": {"type": "integer", "minimum": 1000, "x-nu": {"type": "duration", "unit": "ms"}}
+}
+"""#
+    }
+}
+
+cmd "uneval-props-allof-if" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "object",
+  "allOf": [{"properties": {"head": {"type": "string"}}}],
+  "if": {"properties": {"head": {"const": "ok"}}},
+  "then": {"required": ["d"]},
+  "unevaluatedProperties": {"type": "integer", "minimum": 1000, "x-nu": {"type": "duration", "unit": "ms"}}
+}
+"""#
+    }
+}
+
+cmd "contra-nullable-obj-oneof-addl" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "oneOf": [
+    {"type": ["object", "null"], "required": ["a"], "additionalProperties": false},
+    {"type": "array", "items": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}}
+  ]
+}
+"""#
+    }
+}
+
+cmd "contra-nullable-obj-anyof-prop-false" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "anyOf": [
+    {"type": ["object", "null"], "required": ["a"], "properties": {"a": false}},
+    {"type": "array", "items": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}}
+  ]
+}
+"""#
+    }
+}
+
+cmd "contra-nullable-obj-oneof-pat-false" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "oneOf": [
+    {"type": ["object", "null"], "required": ["a"], "patternProperties": {"^a$": false}},
+    {"type": "array", "items": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}}
+  ]
+}
+"""#
+    }
+}
+
+cmd "unique-num-fs-bytes" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "array",
+  "uniqueItems": true,
+  "items": {"type": "number", "x-nu": {"type": "filesize", "unit": "b"}}
+}
+"""#
+    }
+}
+
+cmd "plain-number-sci" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{"type": "number"}
+"""#
+    }
+}
+
+cmd "ref-num-const-1" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{"$defs": {"n": {"type": "number"}}, "$ref": "#/$defs/n", "const": 1}
+"""#
+    }
+}
+
+cmd "ref-num-const-1-0" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{"$defs": {"n": {"type": "number"}}, "$ref": "#/$defs/n", "const": 1.0}
+"""#
+    }
+}
+
+cmd "ref-num-enum-1-2" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{"$defs": {"n": {"type": "number"}}, "$ref": "#/$defs/n", "enum": [1, 2]}
+"""#
+    }
+}
+
+cmd "int-const-1" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{"type": "integer", "const": 1}
+"""#
+    }
+}
+
+cmd "redir-prop-names" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "object",
+  "required": ["out>", "err>", "o>", "e>", "o+e>", "e+o>", "a>b", "a<b", "a|b", "a:b", "a,b", "a b", "123", "null", "true"],
+  "properties": {
+    "out>": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}},
+    "err>": {"type": "string", "format": "date-time"},
+    "o>": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}},
+    "e>": {"type": "integer"},
+    "o+e>": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}},
+    "e+o>": {"type": "string"},
+    "a>b": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}},
+    "a<b": {"type": "integer"},
+    "a|b": {"type": "string"},
+    "a:b": {"type": "string"},
+    "a,b": {"type": "string"},
+    "a b": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}},
+    "123": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}},
+    "null": {"type": "string"},
+    "true": {"type": "boolean"},
+    "opt_out>": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+  }
+}
+"""#
+    }
+}
 "#####;
 
     let spec_path = dir.path().join("demo.usage.kdl");
@@ -3171,6 +3352,189 @@ cmd "contradictory-obj-not-null-oneof-null" {
             "{cmd_name} null"
         );
     }
+
+    // Re-review #16 blocker 1: `unevaluatedItems` and `unevaluatedProperties` decode cleanly in
+    // generated Nu 0.117 (standalone, with `allOf` + `prefixItems`/`properties`, and `if`/`then`).
+    assert_eq!(
+        run_module_cmd(&bin_dir, &module_path, "demo uneval-items-dur", "[1000]")
+            .as_list()
+            .unwrap()[0]
+            .as_duration()
+            .unwrap(),
+        1_000_000_000
+    );
+    for cmd_name in [
+        "demo uneval-items-allof-prefix",
+        "demo uneval-items-if-true",
+    ] {
+        let v = run_module_cmd(&bin_dir, &module_path, cmd_name, r#"["head", 1000]"#);
+        let items = v.as_list().unwrap();
+        assert_eq!(items[0].as_str().unwrap(), "head", "{cmd_name}");
+        assert_eq!(items[1].as_duration().unwrap(), 1_000_000_000, "{cmd_name}");
+    }
+    assert_eq!(
+        run_module_cmd(
+            &bin_dir,
+            &module_path,
+            "demo uneval-props-dur",
+            r#"{"a": 1000}"#
+        )
+        .as_record()
+        .unwrap()["a"]
+            .as_duration()
+            .unwrap(),
+        1_000_000_000
+    );
+    let v_up = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo uneval-props-allof-if",
+        r#"{"head": "ok", "d": 1000}"#,
+    );
+    let r_up = v_up.as_record().unwrap();
+    assert_eq!(r_up["head"].as_str().unwrap(), "ok");
+    assert_eq!(r_up["d"].as_duration().unwrap(), 1_000_000_000);
+
+    // Re-review #16 blocker 2: contradictory nullable object branches inside `oneOf`/`anyOf`
+    // decode both `null` and `[42]` cleanly in generated Nu 0.117.
+    for cmd_name in [
+        "demo contra-nullable-obj-oneof-addl",
+        "demo contra-nullable-obj-anyof-prop-false",
+        "demo contra-nullable-obj-oneof-pat-false",
+    ] {
+        assert!(
+            run_module_cmd(&bin_dir, &module_path, cmd_name, "null").is_nothing(),
+            "{cmd_name} null"
+        );
+        assert_eq!(
+            run_module_cmd(&bin_dir, &module_path, cmd_name, "[42]")
+                .as_list()
+                .unwrap()[0]
+                .as_duration()
+                .unwrap(),
+            42_000_000,
+            "{cmd_name} [42]"
+        );
+    }
+
+    // Re-review #16 blocker 3: generated Nu 0.117 rejects integers outside `i64` range
+    // (`[9223372036854775808,9223372036854775809]`, `[9223372036854775808]`,
+    // `[-9223372036854775809]`) instead of silently collapsing them to `f64`, while accepting
+    // exact `i64` controls and scientific-notation floats like `1e20`.
+    for bad_big in [
+        "[9223372036854775808,9223372036854775809]",
+        "[9223372036854775808]",
+        "[-9223372036854775809]",
+    ] {
+        let out = run_module_cmd_raw(&bin_dir, &module_path, "demo unique-num-fs-bytes", bad_big);
+        assert!(
+            !out.status.success(),
+            "generated Nu must reject {bad_big}, stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+    let ok_i64 = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo unique-num-fs-bytes",
+        "[9223372036854775807,9223372036854775806]",
+    );
+    assert_eq!(
+        ok_i64.as_list().unwrap()[0].as_int().unwrap(),
+        9_223_372_036_854_775_807
+    );
+    assert_eq!(
+        ok_i64.as_list().unwrap()[1].as_int().unwrap(),
+        9_223_372_036_854_775_806
+    );
+    assert_eq!(
+        run_module_cmd(&bin_dir, &module_path, "demo plain-number-sci", "1e20")
+            .as_float()
+            .unwrap(),
+        1e20
+    );
+
+    // Re-review #16 blocker 4: numeric `const`/`enum` schemas generate `nothing -> number` so
+    // BOTH `1` (`int`) and `1.0` (`float`) pipe cleanly into downstream typed Nu commands.
+    for cmd_name in [
+        "demo ref-num-const-1",
+        "demo ref-num-const-1-0",
+        "demo ref-num-enum-1-2",
+        "demo int-const-1",
+    ] {
+        assert!(
+            module.contains(&format!(r#"export def "{cmd_name}" []: nothing -> number"#)),
+            "expected `nothing -> number` for {cmd_name}"
+        );
+        for json_num in ["1", "1.0"] {
+            let invoke =
+                format!("def add-one []: number -> number {{ $in + 1 }}; {cmd_name} | add-one");
+            let out = run_module_cmd(&bin_dir, &module_path, &invoke, json_num);
+            if json_num == "1" {
+                assert_eq!(out.as_int().unwrap(), 2, "{cmd_name} {json_num}");
+            } else {
+                assert_eq!(out.as_float().unwrap(), 2.0, "{cmd_name} {json_num}");
+            }
+        }
+    }
+
+    // Re-review #16 blocker 5: redirection-shaped, delimiter, numeric, and keyword property names
+    // generate valid Nu 0.117 that compiles and executes cleanly.
+    let redir_json = r#"{
+        "out>": 10,
+        "err>": "2026-03-22T01:02:03Z",
+        "o>": 20,
+        "e>": 3,
+        "o+e>": 30,
+        "e+o>": "x",
+        "a>b": 40,
+        "a<b": 4,
+        "a|b": "p",
+        "a:b": "c",
+        "a,b": "m",
+        "a b": 50,
+        "123": 60,
+        "null": "n",
+        "true": true
+    }"#;
+    // Project fields onto safe test keys before `to nuon` (Nu's own `to nuon` omits quotes on
+    // `out>` record keys), verifying every single converted value and optional fill in live Nu 0.117.
+    let redir_invoke = r#"let r = (demo redir-prop-names); {
+        out: ($r | get "out>"),
+        err: ($r | get "err>"),
+        o: ($r | get "o>"),
+        e: ($r | get "e>"),
+        oe: ($r | get "o+e>"),
+        eo: ($r | get "e+o>"),
+        gt: ($r | get "a>b"),
+        lt: ($r | get "a<b"),
+        pipe: ($r | get "a|b"),
+        colon: ($r | get "a:b"),
+        comma: ($r | get "a,b"),
+        space: ($r | get "a b"),
+        num: ($r | get "123"),
+        kw_null: ($r | get "null"),
+        kw_true: ($r | get "true"),
+        opt_out: ($r | get "opt_out>")
+    }"#;
+    let v_redir = run_module_cmd(&bin_dir, &module_path, redir_invoke, redir_json);
+    let r_redir = v_redir.as_record().unwrap();
+    assert_eq!(r_redir["out"].as_duration().unwrap(), 10_000_000);
+    assert!(r_redir["err"].as_date().is_ok());
+    assert_eq!(r_redir["o"].as_duration().unwrap(), 20_000_000);
+    assert_eq!(r_redir["e"].as_int().unwrap(), 3);
+    assert_eq!(r_redir["oe"].as_duration().unwrap(), 30_000_000);
+    assert_eq!(r_redir["eo"].as_str().unwrap(), "x");
+    assert_eq!(r_redir["gt"].as_duration().unwrap(), 40_000_000);
+    assert_eq!(r_redir["lt"].as_int().unwrap(), 4);
+    assert_eq!(r_redir["pipe"].as_str().unwrap(), "p");
+    assert_eq!(r_redir["colon"].as_str().unwrap(), "c");
+    assert_eq!(r_redir["comma"].as_str().unwrap(), "m");
+    assert_eq!(r_redir["space"].as_duration().unwrap(), 50_000_000);
+    assert_eq!(r_redir["num"].as_duration().unwrap(), 60_000_000);
+    assert_eq!(r_redir["kw_null"].as_str().unwrap(), "n");
+    assert!(r_redir["kw_true"].as_bool().unwrap());
+    assert!(r_redir["opt_out"].is_nothing());
 }
 
 fn run_schema_value_from_json(schema: &str, json_input: &str) -> std::process::Output {
@@ -4975,5 +5339,176 @@ fn schema_value_cli_enforces_all_soundness_boundaries() {
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&arr_midnight_ok.stdout).unwrap(),
         serde_json::json!([1_483_228_800_i64])
+    );
+
+    // Re-review #16 blocker 1: `unevaluatedItems` and `unevaluatedProperties` encode/decode with
+    // bounds enforced, and unauthorized native Nu leaves fail closed instead of emitting raw
+    // nanoseconds/bytes.
+    let uneval_items = r#"{"type":"array","unevaluatedItems":{"type":"integer","minimum":1000,"x-nu":{"type":"duration","unit":"ms"}}}"#;
+    assert_eq!(
+        run_schema_value(uneval_items, "[42ms]").status.code(),
+        Some(1)
+    );
+    let ok_ui = run_schema_value(uneval_items, "[1000ms]");
+    assert!(
+        ok_ui.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_ui.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_ui.stdout).unwrap(),
+        serde_json::json!([1000])
+    );
+    let dec_ui = run_schema_value_from_json(uneval_items, "[1000]");
+    assert!(
+        dec_ui.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dec_ui.stderr)
+    );
+    assert_eq!(
+        nuon::from_nuon(String::from_utf8_lossy(&dec_ui.stdout).trim(), None)
+            .unwrap()
+            .as_list()
+            .unwrap()[0]
+            .as_duration()
+            .unwrap(),
+        1_000_000_000
+    );
+    assert_eq!(
+        run_schema_value_from_json(uneval_items, "[42]")
+            .status
+            .code(),
+        Some(1)
+    );
+
+    let uneval_props = r#"{"type":"object","unevaluatedProperties":{"type":"integer","minimum":1000,"x-nu":{"type":"duration","unit":"ms"}}}"#;
+    assert_eq!(
+        run_schema_value(uneval_props, "{a: 42ms}").status.code(),
+        Some(1)
+    );
+    let ok_up = run_schema_value(uneval_props, "{a: 1000ms}");
+    assert!(
+        ok_up.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_up.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_up.stdout).unwrap(),
+        serde_json::json!({"a": 1000})
+    );
+    let dec_up = run_schema_value_from_json(uneval_props, r#"{"a": 1000}"#);
+    assert!(
+        dec_up.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dec_up.stderr)
+    );
+    assert_eq!(
+        nuon::from_nuon(String::from_utf8_lossy(&dec_up.stdout).trim(), None)
+            .unwrap()
+            .as_record()
+            .unwrap()["a"]
+            .as_duration()
+            .unwrap(),
+        1_000_000_000
+    );
+
+    let uneval_allof_if = r#"{"type":"object","allOf":[{"properties":{"head":{"type":"string"}}}],"if":{"properties":{"head":{"const":"ok"}}},"then":{"required":["d"]},"unevaluatedProperties":{"type":"integer","minimum":1000,"x-nu":{"type":"duration","unit":"ms"}}}"#;
+    assert_eq!(
+        run_schema_value(uneval_allof_if, r#"{head: "ok", d: 42ms}"#)
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_eq!(
+        run_schema_value(uneval_allof_if, r#"{head: 1000ms, d: 1000ms}"#)
+            .status
+            .code(),
+        Some(1)
+    );
+    let ok_uai = run_schema_value(uneval_allof_if, r#"{head: "ok", d: 1000ms}"#);
+    assert!(
+        ok_uai.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_uai.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_uai.stdout).unwrap(),
+        serde_json::json!({"head": "ok", "d": 1000})
+    );
+
+    // Fail closed on unauthorized native leaves under unconstrained / open schemas.
+    for (schema, nuon_in) in [
+        ("{}", "42ms"),
+        (r#"{"type":"array"}"#, "[42ms]"),
+        (r#"{"type":"object"}"#, "{a: 42ms}"),
+        (
+            r#"{"type":"array","unevaluatedItems":{"type":"number","minimum":1000,"x-nu":{"type":"duration","unit":"ms"}}}"#,
+            "[42ms]",
+        ),
+    ] {
+        assert_eq!(
+            run_schema_value(schema, nuon_in).status.code(),
+            Some(1),
+            "{schema} {nuon_in} must fail closed"
+        );
+    }
+
+    // Re-review #16 blocker 2: contradictory nullable object branches inside `oneOf` / `anyOf`
+    // work in BOTH CLI decode and encode.
+    for union_schema in [
+        r#"{"oneOf":[{"type":["object","null"],"required":["a"],"additionalProperties":false},{"type":"array","items":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}}]}"#,
+        r#"{"anyOf":[{"type":["object","null"],"required":["a"],"properties":{"a":false}},{"type":"array","items":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}}]}"#,
+        r#"{"oneOf":[{"type":["object","null"],"required":["a"],"patternProperties":{"^a$":false}},{"type":"array","items":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}}]}"#,
+    ] {
+        let dec_null = run_schema_value_from_json(union_schema, "null");
+        assert!(dec_null.status.success(), "{union_schema} null");
+        assert_eq!(String::from_utf8_lossy(&dec_null.stdout).trim(), "null");
+        let dec_arr = run_schema_value_from_json(union_schema, "[42]");
+        assert!(dec_arr.status.success(), "{union_schema} [42]");
+        assert_eq!(
+            nuon::from_nuon(String::from_utf8_lossy(&dec_arr.stdout).trim(), None)
+                .unwrap()
+                .as_list()
+                .unwrap()[0]
+                .as_duration()
+                .unwrap(),
+            42_000_000
+        );
+        let enc_arr = run_schema_value(union_schema, "[42ms]");
+        assert!(enc_arr.status.success(), "{union_schema} [42ms]");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&enc_arr.stdout).unwrap(),
+            serde_json::json!([42])
+        );
+        let enc_null = run_schema_value(union_schema, "null");
+        assert!(enc_null.status.success(), "{union_schema} enc null");
+        assert_eq!(String::from_utf8_lossy(&enc_null.stdout).trim(), "null");
+    }
+
+    // Re-review #16 blocker 3: CLI `--from-json` rejects integers outside `i64` range instead of
+    // silently rounding them to colliding `f64` values, while accepting `i64` controls and `1e20`.
+    let unique_fs = r#"{"type":"array","uniqueItems":true,"items":{"type":"number","x-nu":{"type":"filesize","unit":"b"}}}"#;
+    for bad_big in [
+        "[9223372036854775808,9223372036854775809]",
+        "[9223372036854775808]",
+        "[-9223372036854775809]",
+    ] {
+        assert_eq!(
+            run_schema_value_from_json(unique_fs, bad_big).status.code(),
+            Some(1),
+            "CLI must reject {bad_big}"
+        );
+    }
+    let ok_big = run_schema_value_from_json(unique_fs, "[9223372036854775807,9223372036854775806]");
+    assert!(
+        ok_big.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_big.stderr)
+    );
+    let ok_sci = run_schema_value_from_json(r#"{"type":"number"}"#, "1e20");
+    assert!(
+        ok_sci.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_sci.stderr)
     );
 }

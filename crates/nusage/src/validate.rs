@@ -218,6 +218,7 @@ pub(crate) fn validate_json_text(
                     .join("; ");
                 return Err(Ok(msg));
             }
+            nusage_plugin::value::check_raw_json_integers(raw).map_err(|why| Ok(loc("", &why)))?;
             nusage_plugin::value::decode_document(document, &shape).map_err(|why| Ok(loc("", &why)))
         };
 

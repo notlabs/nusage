@@ -19,8 +19,91 @@ pub fn to_json(value: &Value) -> Result<serde_json::Value, LabeledError> {
     serde_json::to_value(json).map_err(|e| LabeledError::new(e.to_string()))
 }
 
+/// Verify that raw JSON text contains no integer literal outside Nushell's exact 64-bit signed integer range (`i64::MIN..=i64::MAX`), which would otherwise silently round to a lossy `f64` and collapse distinct large integers.
+/// Floating-point JSON literals (containing `.` or `e`/`E`, such as `1e20`) are left alone.
+pub fn check_raw_json_integers(raw: &str) -> Result<(), String> {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                if bytes[i] == b'-' {
+                    i += 1;
+                }
+                let digits_start = i;
+                while i < len && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i > digits_start {
+                    let is_float = i < len && matches!(bytes[i], b'.' | b'e' | b'E');
+                    if is_float {
+                        while i < len
+                            && (bytes[i].is_ascii_digit()
+                                || matches!(bytes[i], b'.' | b'e' | b'E' | b'+' | b'-'))
+                        {
+                            i += 1;
+                        }
+                    } else if i - digits_start >= 19 {
+                        let tok = &raw[start..i];
+                        if tok.parse::<i64>().is_err() {
+                            return Err(format!(
+                                "JSON integer `{tok}` is outside Nushell's exact 64-bit signed integer range"
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(())
+}
+
+/// Reject any `serde_json::Value` integer outside `i64` range (`u64 > i64::MAX`) so decoding never silently casts distinct large unsigned integers onto the same IEEE-754 `f64`.
+fn check_json_exact_integers(json: &serde_json::Value) -> Result<(), String> {
+    match json {
+        serde_json::Value::Number(n) => {
+            if n.is_u64() && !n.is_i64() {
+                return Err(format!(
+                    "JSON integer `{n}` is outside Nushell's exact 64-bit signed integer range"
+                ));
+            }
+            Ok(())
+        }
+        serde_json::Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                check_json_exact_integers(item).map_err(|e| format!("[{i}]: {e}"))?;
+            }
+            Ok(())
+        }
+        serde_json::Value::Object(fields) => {
+            for (k, v) in fields {
+                check_json_exact_integers(v).map_err(|e| format!("{k}: {e}"))?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Restore a saved field using the handler's declared type, including repeated values.
 pub fn decode_binding(json: serde_json::Value, ty: &Type) -> Result<Value, String> {
+    check_json_exact_integers(&json)?;
     let mut value = from_json(json, Span::unknown());
     restore(&mut value, ty)?;
     Ok(value)
@@ -81,6 +164,7 @@ fn restore_items(items: &mut [Value], ty: &Type) -> Result<(), String> {
 /// Restore the values described by a schema.
 /// The caller validates the wire document before conversion and the bound type afterwards.
 pub fn decode(json: serde_json::Value, conversions: &[Conversion]) -> Result<Value, String> {
+    check_json_exact_integers(&json)?;
     let mut value = from_json(json, Span::unknown());
     for conversion in conversions {
         if conversion.steps.is_empty() {
@@ -196,6 +280,20 @@ pub fn encode_document(
                 &mut converted_order,
             )?;
         }
+    }
+
+    // Phase 1a: fail closed on any native Nu-only leaf (`duration`, `filesize`, `datetime`,
+    // `binary`) that was not converted by an applicable schema conversion, so raw `to_json`
+    // serialization (raw nanoseconds/bytes/RFC3339/byte-arrays) can never bypass schema bounds or
+    // influence conditionals and literal restoration.
+    cur_path.clear();
+    if let Some((leaf_path, leaf_ty)) =
+        first_unconverted_nu_leaf(value, &converted_leaves, &mut cur_path)
+    {
+        return Err(format!(
+            "{}: expected plain JSON value, got {leaf_ty}",
+            format_concrete_path(&leaf_path)
+        ));
     }
 
     // Phase 1b: strip synthetic `null` entries for optional properties whose subschema rejects `null`.
@@ -1481,7 +1579,17 @@ fn collect_container_candidates_inner<'a>(
                     if doc_obj.is_some_and(|m| !m.contains_key(k)) {
                         continue;
                     }
-                    let child_nodes = collect_property_nodes(std::slice::from_ref(&eff), k)?;
+                    let cur_doc = doc_at_path(root_doc, cur_path);
+                    let child_nodes = match (validator.as_deref_mut(), cur_doc) {
+                        (Some(val), Some(doc)) => collect_property_nodes_for_doc(
+                            root,
+                            std::slice::from_ref(&eff),
+                            k,
+                            doc,
+                            val,
+                        )?,
+                        _ => collect_property_nodes(root, std::slice::from_ref(&eff), k)?,
+                    };
                     cur_path.push(ConcreteSegment::Field(k.clone()));
                     let child_res = (|| -> Result<(), String> {
                         for child in child_nodes {
@@ -1514,7 +1622,17 @@ fn collect_container_candidates_inner<'a>(
                     if !matches!(child_nu, Value::Record { .. } | Value::List { .. }) {
                         continue;
                     }
-                    let item_nodes = collect_item_nodes(std::slice::from_ref(&eff), i);
+                    let cur_doc = doc_at_path(root_doc, cur_path);
+                    let item_nodes = match (validator.as_deref_mut(), cur_doc) {
+                        (Some(val), Some(doc)) => collect_item_nodes_for_doc(
+                            root,
+                            std::slice::from_ref(&eff),
+                            i,
+                            doc,
+                            val,
+                        )?,
+                        _ => collect_item_nodes(root, std::slice::from_ref(&eff), i),
+                    };
                     cur_path.push(ConcreteSegment::Index(i));
                     let child_res = (|| -> Result<(), String> {
                         for child in item_nodes {
@@ -1950,7 +2068,13 @@ fn branch_compatible_with_plain_doc_inner<'a>(
                                 return Ok(false);
                             }
                         }
-                        let child_nodes = collect_property_nodes(std::slice::from_ref(eff), k)?;
+                        let child_nodes = collect_property_nodes_for_doc(
+                            root,
+                            std::slice::from_ref(eff),
+                            k,
+                            cur_doc,
+                            validator,
+                        )?;
                         for child in child_nodes {
                             if !branch_compatible_with_plain_doc_inner(
                                 root,
@@ -1993,7 +2117,13 @@ fn branch_compatible_with_plain_doc_inner<'a>(
                     for i in 0..doc_arr.len() {
                         let mut child_path = cur_path.to_vec();
                         child_path.push(ConcreteSegment::Index(i));
-                        let child_nodes = collect_item_nodes(std::slice::from_ref(eff), i);
+                        let child_nodes = collect_item_nodes_for_doc(
+                            root,
+                            std::slice::from_ref(eff),
+                            i,
+                            cur_doc,
+                            validator,
+                        )?;
                         for child in child_nodes {
                             if !branch_compatible_with_plain_doc_inner(
                                 root,
@@ -2427,8 +2557,8 @@ fn collect_unconditional_leaf_constraints_inner<'a>(
             resource_ptr: active_res.to_string(),
         };
         let child_nodes = match seg {
-            ConcreteSegment::Field(k) => collect_property_nodes(&[eff], k)?,
-            ConcreteSegment::Index(i) => collect_item_nodes(&[eff], *i),
+            ConcreteSegment::Field(k) => collect_property_nodes(root, &[eff], k)?,
+            ConcreteSegment::Index(i) => collect_item_nodes(root, &[eff], *i),
         };
         for child in child_nodes {
             collect_unconditional_leaf_constraints_inner(
@@ -3430,8 +3560,10 @@ fn collect_forbid_guard_pointers<'a>(
             resource_ptr: active_res.to_string(),
         };
         let child_nodes = match seg {
-            ConcreteSegment::Field(k) => collect_property_nodes(&[eff], k).unwrap_or_default(),
-            ConcreteSegment::Index(i) => collect_item_nodes(&[eff], *i),
+            ConcreteSegment::Field(k) => {
+                collect_property_nodes(root, &[eff], k).unwrap_or_default()
+            }
+            ConcreteSegment::Index(i) => collect_item_nodes(root, &[eff], *i),
         };
         for child in child_nodes {
             collect_forbid_guard_pointers(
@@ -3608,8 +3740,8 @@ fn array_has_unique_items<'a>(
             resource_ptr: active_res.to_string(),
         };
         let child_nodes = match seg {
-            ConcreteSegment::Field(k) => collect_property_nodes(&[eff], k)?,
-            ConcreteSegment::Index(i) => collect_item_nodes(&[eff], *i),
+            ConcreteSegment::Field(k) => collect_property_nodes(root, &[eff], k)?,
+            ConcreteSegment::Index(i) => collect_item_nodes(root, &[eff], *i),
         };
         for child in child_nodes {
             if array_has_unique_items(
@@ -5190,9 +5322,30 @@ fn restore_correlated_literals_walk<'a>(
             _ => Vec::new(),
         };
         for seg in child_segments {
-            let child_nodes = match &seg {
-                ConcreteSegment::Field(k) => collect_property_nodes(std::slice::from_ref(&eff), k)?,
-                ConcreteSegment::Index(i) => collect_item_nodes(std::slice::from_ref(&eff), *i),
+            let child_nodes = {
+                let cur_doc = doc_at_path(root_doc, cur_path);
+                match (&seg, cur_doc) {
+                    (ConcreteSegment::Field(k), Some(doc)) => collect_property_nodes_for_doc(
+                        root,
+                        std::slice::from_ref(&eff),
+                        k,
+                        doc,
+                        validator,
+                    )?,
+                    (ConcreteSegment::Field(k), None) => {
+                        collect_property_nodes(root, std::slice::from_ref(&eff), k)?
+                    }
+                    (ConcreteSegment::Index(i), Some(doc)) => collect_item_nodes_for_doc(
+                        root,
+                        std::slice::from_ref(&eff),
+                        *i,
+                        doc,
+                        validator,
+                    )?,
+                    (ConcreteSegment::Index(i), None) => {
+                        collect_item_nodes(root, std::slice::from_ref(&eff), *i)
+                    }
+                }
             };
             cur_path.push(seg);
             let mut solved = false;
@@ -6049,9 +6202,16 @@ fn collect_literal_candidates_inner<'a>(
                 pointer: node.pointer.clone(),
                 resource_ptr: active_res.to_string(),
             };
-            let child_nodes = match seg {
-                ConcreteSegment::Field(k) => collect_property_nodes(&[eff], k)?,
-                ConcreteSegment::Index(i) => collect_item_nodes(&[eff], *i),
+            let cur_doc = doc_at_path(root_doc, &full_path[..depth]);
+            let child_nodes = match (seg, validator.as_deref_mut(), cur_doc) {
+                (ConcreteSegment::Field(k), Some(val), Some(doc)) => {
+                    collect_property_nodes_for_doc(root, &[eff], k, doc, val)?
+                }
+                (ConcreteSegment::Field(k), _, _) => collect_property_nodes(root, &[eff], k)?,
+                (ConcreteSegment::Index(i), Some(val), Some(doc)) => {
+                    collect_item_nodes_for_doc(root, &[eff], *i, doc, val)?
+                }
+                (ConcreteSegment::Index(i), _, _) => collect_item_nodes(root, &[eff], *i),
             };
             for child in child_nodes {
                 collect_literal_candidates_inner(
@@ -7062,22 +7222,133 @@ fn single_non_null_branch_indexed<'a>(
     if saw_null { non_null } else { None }
 }
 
+fn objs_object_unsatisfiable(root: &serde_json::Value, objs: &[EffectiveObj<'_>]) -> bool {
+    let mut required: Vec<&str> = Vec::new();
+    let mut min_props: Option<u64> = None;
+    let mut max_props: Option<u64> = None;
+    for eff in objs {
+        if let Some(reqs) = eff.map.get("required").and_then(|v| v.as_array()) {
+            for r in reqs.iter().filter_map(|v| v.as_str()) {
+                if !required.contains(&r) {
+                    required.push(r);
+                }
+            }
+        }
+        if let Some(n) = eff.map.get("minProperties").and_then(|v| v.as_u64()) {
+            min_props = Some(min_props.map_or(n, |p| p.max(n)));
+        }
+        if let Some(n) = eff.map.get("maxProperties").and_then(|v| v.as_u64()) {
+            max_props = Some(max_props.map_or(n, |p| p.min(n)));
+        }
+    }
+    if let (Some(min), Some(max)) = (min_props, max_props)
+        && min > max
+    {
+        return true;
+    }
+    if let Some(max) = max_props
+        && (required.len() as u64) > max
+    {
+        return true;
+    }
+    if min_props.is_some_and(|min| min > 0)
+        && objs
+            .iter()
+            .any(|eff| eff.map.get("propertyNames") == Some(&serde_json::Value::Bool(false)))
+    {
+        return true;
+    }
+    for req in &required {
+        for eff in objs {
+            if eff
+                .map
+                .get("properties")
+                .and_then(|v| v.as_object())
+                .and_then(|p| p.get(*req))
+                == Some(&serde_json::Value::Bool(false))
+            {
+                return true;
+            }
+            if eff.map.get("propertyNames") == Some(&serde_json::Value::Bool(false)) {
+                return true;
+            }
+            let in_props = eff
+                .map
+                .get("properties")
+                .and_then(|v| v.as_object())
+                .is_some_and(|p| p.contains_key(*req));
+            let mut in_pat = false;
+            if let Some(pats) = eff.map.get("patternProperties").and_then(|v| v.as_object()) {
+                for (pat, pat_schema) in pats {
+                    if pattern_matches(pat, req).unwrap_or(false) {
+                        in_pat = true;
+                        if pat_schema == &serde_json::Value::Bool(false) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            if !in_props
+                && !in_pat
+                && eff.map.get("additionalProperties") == Some(&serde_json::Value::Bool(false))
+            {
+                return true;
+            }
+            if eff.map.get("unevaluatedProperties") == Some(&serde_json::Value::Bool(false)) {
+                let mut visited = HashSet::new();
+                if !property_evaluated_statically(
+                    root,
+                    eff.map,
+                    &eff.pointer,
+                    &eff.resource_ptr,
+                    req,
+                    false,
+                    &mut visited,
+                )
+                .unwrap_or(true)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn is_pure_null_schema<'a>(root: &'a serde_json::Value, node: &SchemaNode<'a>) -> bool {
     let Some(objs) = effective_nodes(root, std::slice::from_ref(node)) else {
         return false;
     };
-    !objs.is_empty()
+    if objs.is_empty() {
+        return false;
+    }
+    if objs.iter().any(|eff| {
+        eff.map.get("type").and_then(|v| v.as_str()) == Some("null")
+            || eff.map.get("const").is_some_and(serde_json::Value::is_null)
+            || eff
+                .map
+                .get("enum")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| !arr.is_empty() && arr.iter().all(serde_json::Value::is_null))
+    }) {
+        return true;
+    }
+    if objs_object_unsatisfiable(root, &objs)
         && objs.iter().any(|eff| {
-            eff.map.get("type").and_then(|v| v.as_str()) == Some("null")
-                || eff.map.get("const").is_some_and(serde_json::Value::is_null)
-                || eff
-                    .map
-                    .get("enum")
-                    .and_then(|v| v.as_array())
-                    .is_some_and(|arr| {
-                        !arr.is_empty() && arr.iter().all(serde_json::Value::is_null)
-                    })
+            eff.map
+                .get("type")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| {
+                    arr.iter().any(|t| t.as_str() == Some("null"))
+                        && arr
+                            .iter()
+                            .all(|t| matches!(t.as_str(), Some("null" | "object")))
+                })
         })
+    {
+        return true;
+    }
+    false
 }
 
 fn effective_nodes<'a>(
@@ -7175,7 +7446,509 @@ fn collect_effective_nodes_local<'a>(
     }
 }
 
+fn property_evaluated_statically<'a>(
+    root: &'a serde_json::Value,
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    pointer: &str,
+    resource_ptr: &str,
+    key: &str,
+    include_own_unevaluated: bool,
+    visited: &mut HashSet<(String, bool)>,
+) -> Result<bool, String> {
+    if !visited.insert((pointer.to_string(), include_own_unevaluated)) {
+        return Ok(false);
+    }
+    let active_res = if embedded_resource_id(obj).is_some() {
+        pointer
+    } else {
+        resource_ptr
+    };
+    let res = (|| -> Result<bool, String> {
+        if obj.contains_key("additionalProperties") {
+            return Ok(true);
+        }
+        if include_own_unevaluated && obj.contains_key("unevaluatedProperties") {
+            return Ok(true);
+        }
+        if obj
+            .get("properties")
+            .and_then(|p| p.as_object())
+            .is_some_and(|p| p.contains_key(key))
+        {
+            return Ok(true);
+        }
+        if let Some(patterns) = obj.get("patternProperties").and_then(|p| p.as_object()) {
+            for pat in patterns.keys() {
+                if pattern_matches(pat, key)? {
+                    return Ok(true);
+                }
+            }
+        }
+        if let Some(reference) = obj.get("$ref").and_then(|v| v.as_str())
+            && let Some(raw_frag) = reference.strip_prefix('#')
+            && let Some(target) =
+                resolve_local_ref(root, active_res, &decode_uri_fragment(raw_frag))
+            && let Some(t_obj) = target.value.as_object()
+            && property_evaluated_statically(
+                root,
+                t_obj,
+                &target.pointer,
+                &target.resource_ptr,
+                key,
+                true,
+                visited,
+            )?
+        {
+            return Ok(true);
+        }
+        if let Some(branches) = obj.get("allOf").and_then(|v| v.as_array()) {
+            for (i, b) in branches.iter().enumerate() {
+                if let Some(b_obj) = b.as_object()
+                    && property_evaluated_statically(
+                        root,
+                        b_obj,
+                        &format!("{pointer}/allOf/{i}"),
+                        active_res,
+                        key,
+                        true,
+                        visited,
+                    )?
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        if let Some(serde_json::Value::Bool(cond)) = obj.get("if") {
+            let kw = if *cond { "then" } else { "else" };
+            if let Some(target) = obj.get(kw).and_then(|v| v.as_object())
+                && property_evaluated_statically(
+                    root,
+                    target,
+                    &format!("{pointer}/{kw}"),
+                    active_res,
+                    key,
+                    true,
+                    visited,
+                )?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })();
+    visited.remove(&(pointer.to_string(), include_own_unevaluated));
+    res
+}
+
+fn item_evaluated_statically<'a>(
+    root: &'a serde_json::Value,
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    pointer: &str,
+    resource_ptr: &str,
+    index: usize,
+    include_own_unevaluated: bool,
+    visited: &mut HashSet<(String, bool)>,
+) -> bool {
+    if !visited.insert((pointer.to_string(), include_own_unevaluated)) {
+        return false;
+    }
+    let active_res = if embedded_resource_id(obj).is_some() {
+        pointer
+    } else {
+        resource_ptr
+    };
+    let res = (|| -> bool {
+        if obj.contains_key("items") {
+            return true;
+        }
+        if include_own_unevaluated && obj.contains_key("unevaluatedItems") {
+            return true;
+        }
+        if let Some(prefix) = obj.get("prefixItems").and_then(|v| v.as_array())
+            && index < prefix.len()
+        {
+            return true;
+        }
+        if let Some(reference) = obj.get("$ref").and_then(|v| v.as_str())
+            && let Some(raw_frag) = reference.strip_prefix('#')
+            && let Some(target) =
+                resolve_local_ref(root, active_res, &decode_uri_fragment(raw_frag))
+            && let Some(t_obj) = target.value.as_object()
+            && item_evaluated_statically(
+                root,
+                t_obj,
+                &target.pointer,
+                &target.resource_ptr,
+                index,
+                true,
+                visited,
+            )
+        {
+            return true;
+        }
+        if let Some(branches) = obj.get("allOf").and_then(|v| v.as_array()) {
+            for (i, b) in branches.iter().enumerate() {
+                if let Some(b_obj) = b.as_object()
+                    && item_evaluated_statically(
+                        root,
+                        b_obj,
+                        &format!("{pointer}/allOf/{i}"),
+                        active_res,
+                        index,
+                        true,
+                        visited,
+                    )
+                {
+                    return true;
+                }
+            }
+        }
+        if let Some(serde_json::Value::Bool(cond)) = obj.get("if") {
+            let kw = if *cond { "then" } else { "else" };
+            if let Some(target) = obj.get(kw).and_then(|v| v.as_object())
+                && item_evaluated_statically(
+                    root,
+                    target,
+                    &format!("{pointer}/{kw}"),
+                    active_res,
+                    index,
+                    true,
+                    visited,
+                )
+            {
+                return true;
+            }
+        }
+        false
+    })();
+    visited.remove(&(pointer.to_string(), include_own_unevaluated));
+    res
+}
+
+/// Exact JSON Schema 2020-12 section 11.3 check for whether property `key` of `doc_val` was evaluated within schema object `obj` (including validating `$ref`, `allOf`, `anyOf`, `oneOf`, `if`/`then`/`else`, and `dependentSchemas`).
+#[allow(clippy::too_many_arguments)]
+fn property_evaluated_in_schema<'a>(
+    root: &'a serde_json::Value,
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    pointer: &str,
+    resource_ptr: &str,
+    key: &str,
+    doc_val: &serde_json::Value,
+    include_own_unevaluated: bool,
+    visited: &mut HashSet<(String, bool)>,
+    validator: &mut nushell_schema::validate::SubschemaValidator,
+) -> Result<bool, String> {
+    if !visited.insert((pointer.to_string(), include_own_unevaluated)) {
+        return Ok(false);
+    }
+    let active_res = if embedded_resource_id(obj).is_some() {
+        pointer
+    } else {
+        resource_ptr
+    };
+    let res = (|| -> Result<bool, String> {
+        if obj.contains_key("additionalProperties") {
+            return Ok(true);
+        }
+        if include_own_unevaluated && obj.contains_key("unevaluatedProperties") {
+            return Ok(true);
+        }
+        if obj
+            .get("properties")
+            .and_then(|p| p.as_object())
+            .is_some_and(|p| p.contains_key(key))
+        {
+            return Ok(true);
+        }
+        if let Some(patterns) = obj.get("patternProperties").and_then(|p| p.as_object()) {
+            for pat in patterns.keys() {
+                if pattern_matches(pat, key)? {
+                    return Ok(true);
+                }
+            }
+        }
+        if let Some(reference) = obj.get("$ref").and_then(|v| v.as_str())
+            && let Some(raw_frag) = reference.strip_prefix('#')
+            && let Some(target) =
+                resolve_local_ref(root, active_res, &decode_uri_fragment(raw_frag))
+            && let Some(t_obj) = target.value.as_object()
+            && property_evaluated_in_schema(
+                root,
+                t_obj,
+                &target.pointer,
+                &target.resource_ptr,
+                key,
+                doc_val,
+                true,
+                visited,
+                validator,
+            )?
+        {
+            return Ok(true);
+        }
+        if let Some(branches) = obj.get("allOf").and_then(|v| v.as_array()) {
+            for (i, b) in branches.iter().enumerate() {
+                if let Some(b_obj) = b.as_object()
+                    && property_evaluated_in_schema(
+                        root,
+                        b_obj,
+                        &format!("{pointer}/allOf/{i}"),
+                        active_res,
+                        key,
+                        doc_val,
+                        true,
+                        visited,
+                        validator,
+                    )?
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        if let Some(if_val) = obj.get("if") {
+            let if_ptr = format!("{pointer}/if");
+            let cond = validator
+                .is_valid(&if_ptr, doc_val)
+                .map_err(|e| format!("failed to validate subschema `{if_ptr}`: {e}"))?;
+            if cond {
+                if let Some(if_obj) = if_val.as_object()
+                    && property_evaluated_in_schema(
+                        root, if_obj, &if_ptr, active_res, key, doc_val, true, visited, validator,
+                    )?
+                {
+                    return Ok(true);
+                }
+                if let Some(then_obj) = obj.get("then").and_then(|v| v.as_object())
+                    && property_evaluated_in_schema(
+                        root,
+                        then_obj,
+                        &format!("{pointer}/then"),
+                        active_res,
+                        key,
+                        doc_val,
+                        true,
+                        visited,
+                        validator,
+                    )?
+                {
+                    return Ok(true);
+                }
+            } else if let Some(else_obj) = obj.get("else").and_then(|v| v.as_object())
+                && property_evaluated_in_schema(
+                    root,
+                    else_obj,
+                    &format!("{pointer}/else"),
+                    active_res,
+                    key,
+                    doc_val,
+                    true,
+                    visited,
+                    validator,
+                )?
+            {
+                return Ok(true);
+            }
+        }
+        if let Some(deps) = obj.get("dependentSchemas").and_then(|v| v.as_object())
+            && let Some(doc_obj) = doc_val.as_object()
+        {
+            for (trigger, dep) in deps {
+                if doc_obj.contains_key(trigger)
+                    && let Some(dep_obj) = dep.as_object()
+                    && property_evaluated_in_schema(
+                        root,
+                        dep_obj,
+                        &format!(
+                            "{pointer}/dependentSchemas/{}",
+                            escape_json_pointer(trigger)
+                        ),
+                        active_res,
+                        key,
+                        doc_val,
+                        true,
+                        visited,
+                        validator,
+                    )?
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        for kw in ["anyOf", "oneOf"] {
+            if let Some(branches) = obj.get(kw).and_then(|v| v.as_array()) {
+                for (i, b) in branches.iter().enumerate() {
+                    let b_ptr = format!("{pointer}/{kw}/{i}");
+                    if let Some(b_obj) = b.as_object()
+                        && validator
+                            .is_valid(&b_ptr, doc_val)
+                            .map_err(|e| format!("failed to validate subschema `{b_ptr}`: {e}"))?
+                        && property_evaluated_in_schema(
+                            root, b_obj, &b_ptr, active_res, key, doc_val, true, visited, validator,
+                        )?
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    })();
+    visited.remove(&(pointer.to_string(), include_own_unevaluated));
+    res
+}
+
+/// Exact JSON Schema 2020-12 section 11.2 check for whether array index `index` of `doc_val` was evaluated within schema object `obj` (including `prefixItems`, `items`, `contains`, and validating `$ref`, `allOf`, `anyOf`, `oneOf`, `if`/`then`/`else`).
+#[allow(clippy::too_many_arguments)]
+fn item_evaluated_in_schema<'a>(
+    root: &'a serde_json::Value,
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    pointer: &str,
+    resource_ptr: &str,
+    index: usize,
+    doc_val: &serde_json::Value,
+    include_own_unevaluated: bool,
+    visited: &mut HashSet<(String, bool)>,
+    validator: &mut nushell_schema::validate::SubschemaValidator,
+) -> Result<bool, String> {
+    if !visited.insert((pointer.to_string(), include_own_unevaluated)) {
+        return Ok(false);
+    }
+    let active_res = if embedded_resource_id(obj).is_some() {
+        pointer
+    } else {
+        resource_ptr
+    };
+    let res = (|| -> Result<bool, String> {
+        if obj.contains_key("items") {
+            return Ok(true);
+        }
+        if include_own_unevaluated && obj.contains_key("unevaluatedItems") {
+            return Ok(true);
+        }
+        if let Some(prefix) = obj.get("prefixItems").and_then(|v| v.as_array())
+            && index < prefix.len()
+        {
+            return Ok(true);
+        }
+        if obj.contains_key("contains")
+            && let Some(item_doc) = doc_val.as_array().and_then(|arr| arr.get(index))
+        {
+            let contains_ptr = format!("{pointer}/contains");
+            if validator
+                .is_valid(&contains_ptr, item_doc)
+                .map_err(|e| format!("failed to validate subschema `{contains_ptr}`: {e}"))?
+            {
+                return Ok(true);
+            }
+        }
+        if let Some(reference) = obj.get("$ref").and_then(|v| v.as_str())
+            && let Some(raw_frag) = reference.strip_prefix('#')
+            && let Some(target) =
+                resolve_local_ref(root, active_res, &decode_uri_fragment(raw_frag))
+            && let Some(t_obj) = target.value.as_object()
+            && item_evaluated_in_schema(
+                root,
+                t_obj,
+                &target.pointer,
+                &target.resource_ptr,
+                index,
+                doc_val,
+                true,
+                visited,
+                validator,
+            )?
+        {
+            return Ok(true);
+        }
+        if let Some(branches) = obj.get("allOf").and_then(|v| v.as_array()) {
+            for (i, b) in branches.iter().enumerate() {
+                if let Some(b_obj) = b.as_object()
+                    && item_evaluated_in_schema(
+                        root,
+                        b_obj,
+                        &format!("{pointer}/allOf/{i}"),
+                        active_res,
+                        index,
+                        doc_val,
+                        true,
+                        visited,
+                        validator,
+                    )?
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        if let Some(if_val) = obj.get("if") {
+            let if_ptr = format!("{pointer}/if");
+            let cond = validator
+                .is_valid(&if_ptr, doc_val)
+                .map_err(|e| format!("failed to validate subschema `{if_ptr}`: {e}"))?;
+            if cond {
+                if let Some(if_obj) = if_val.as_object()
+                    && item_evaluated_in_schema(
+                        root, if_obj, &if_ptr, active_res, index, doc_val, true, visited, validator,
+                    )?
+                {
+                    return Ok(true);
+                }
+                if let Some(then_obj) = obj.get("then").and_then(|v| v.as_object())
+                    && item_evaluated_in_schema(
+                        root,
+                        then_obj,
+                        &format!("{pointer}/then"),
+                        active_res,
+                        index,
+                        doc_val,
+                        true,
+                        visited,
+                        validator,
+                    )?
+                {
+                    return Ok(true);
+                }
+            } else if let Some(else_obj) = obj.get("else").and_then(|v| v.as_object())
+                && item_evaluated_in_schema(
+                    root,
+                    else_obj,
+                    &format!("{pointer}/else"),
+                    active_res,
+                    index,
+                    doc_val,
+                    true,
+                    visited,
+                    validator,
+                )?
+            {
+                return Ok(true);
+            }
+        }
+        for kw in ["anyOf", "oneOf"] {
+            if let Some(branches) = obj.get(kw).and_then(|v| v.as_array()) {
+                for (i, b) in branches.iter().enumerate() {
+                    let b_ptr = format!("{pointer}/{kw}/{i}");
+                    if let Some(b_obj) = b.as_object()
+                        && validator
+                            .is_valid(&b_ptr, doc_val)
+                            .map_err(|e| format!("failed to validate subschema `{b_ptr}`: {e}"))?
+                        && item_evaluated_in_schema(
+                            root, b_obj, &b_ptr, active_res, index, doc_val, true, visited,
+                            validator,
+                        )?
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    })();
+    visited.remove(&(pointer.to_string(), include_own_unevaluated));
+    res
+}
+
 fn collect_property_nodes<'a>(
+    root: &'a serde_json::Value,
     objs: &[EffectiveObj<'a>],
     key: &str,
 ) -> Result<Vec<SchemaNode<'a>>, String> {
@@ -7222,11 +7995,111 @@ fn collect_property_nodes<'a>(
                 &eff.resource_ptr,
             ));
         }
+        if let Some(uneval) = eff.map.get("unevaluatedProperties")
+            && (uneval.is_object() || uneval == &serde_json::Value::Bool(false))
+        {
+            let mut visited = HashSet::new();
+            if !property_evaluated_statically(
+                root,
+                eff.map,
+                &eff.pointer,
+                &eff.resource_ptr,
+                key,
+                false,
+                &mut visited,
+            )? {
+                out.push(SchemaNode::child(
+                    uneval,
+                    format!("{}/unevaluatedProperties", eff.pointer),
+                    &eff.resource_ptr,
+                ));
+            }
+        }
     }
     Ok(out)
 }
 
-fn collect_item_nodes<'a>(objs: &[EffectiveObj<'a>], index: usize) -> Vec<SchemaNode<'a>> {
+fn collect_property_nodes_for_doc<'a>(
+    root: &'a serde_json::Value,
+    objs: &[EffectiveObj<'a>],
+    key: &str,
+    doc_val: &serde_json::Value,
+    validator: &mut nushell_schema::validate::SubschemaValidator,
+) -> Result<Vec<SchemaNode<'a>>, String> {
+    let mut out = Vec::new();
+    let escaped = escape_json_pointer(key);
+    for eff in objs {
+        let mut matched = false;
+        if let Some(prop) = eff
+            .map
+            .get("properties")
+            .and_then(|p| p.as_object())
+            .and_then(|p| p.get(key))
+        {
+            matched = true;
+            out.push(SchemaNode::child(
+                prop,
+                format!("{}/properties/{escaped}", eff.pointer),
+                &eff.resource_ptr,
+            ));
+        }
+        if let Some(patterns) = eff.map.get("patternProperties").and_then(|p| p.as_object()) {
+            for (pat, pat_schema) in patterns {
+                if pattern_matches(pat, key)? {
+                    matched = true;
+                    out.push(SchemaNode::child(
+                        pat_schema,
+                        format!(
+                            "{}/patternProperties/{}",
+                            eff.pointer,
+                            escape_json_pointer(pat)
+                        ),
+                        &eff.resource_ptr,
+                    ));
+                }
+            }
+        }
+        if !matched
+            && let Some(addl) = eff.map.get("additionalProperties")
+            && addl.is_object()
+        {
+            out.push(SchemaNode::child(
+                addl,
+                format!("{}/additionalProperties", eff.pointer),
+                &eff.resource_ptr,
+            ));
+        }
+        if let Some(uneval) = eff.map.get("unevaluatedProperties")
+            && (uneval.is_object() || uneval == &serde_json::Value::Bool(false))
+        {
+            let mut visited = HashSet::new();
+            if !property_evaluated_in_schema(
+                root,
+                eff.map,
+                &eff.pointer,
+                &eff.resource_ptr,
+                key,
+                doc_val,
+                false,
+                &mut visited,
+                validator,
+            )? {
+                out.push(SchemaNode::child(
+                    uneval,
+                    format!("{}/unevaluatedProperties", eff.pointer),
+                    &eff.resource_ptr,
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn collect_item_nodes<'a>(
+    root: &'a serde_json::Value,
+    objs: &[EffectiveObj<'a>],
+    index: usize,
+) -> Vec<SchemaNode<'a>> {
     let mut out = Vec::new();
     for eff in objs {
         if let Some(prefix) = eff.map.get("prefixItems").and_then(|v| v.as_array()) {
@@ -7254,8 +8127,125 @@ fn collect_item_nodes<'a>(objs: &[EffectiveObj<'a>], index: usize) -> Vec<Schema
                 &eff.resource_ptr,
             ));
         }
+        if let Some(uneval) = eff.map.get("unevaluatedItems")
+            && (uneval.is_object() || uneval == &serde_json::Value::Bool(false))
+        {
+            let mut visited = HashSet::new();
+            if !item_evaluated_statically(
+                root,
+                eff.map,
+                &eff.pointer,
+                &eff.resource_ptr,
+                index,
+                false,
+                &mut visited,
+            ) {
+                out.push(SchemaNode::child(
+                    uneval,
+                    format!("{}/unevaluatedItems", eff.pointer),
+                    &eff.resource_ptr,
+                ));
+            }
+        }
     }
     out
+}
+
+fn collect_item_nodes_for_doc<'a>(
+    root: &'a serde_json::Value,
+    objs: &[EffectiveObj<'a>],
+    index: usize,
+    doc_val: &serde_json::Value,
+    validator: &mut nushell_schema::validate::SubschemaValidator,
+) -> Result<Vec<SchemaNode<'a>>, String> {
+    let mut out = Vec::new();
+    for eff in objs {
+        if let Some(prefix) = eff.map.get("prefixItems").and_then(|v| v.as_array()) {
+            if let Some(item) = prefix.get(index) {
+                out.push(SchemaNode::child(
+                    item,
+                    format!("{}/prefixItems/{index}", eff.pointer),
+                    &eff.resource_ptr,
+                ));
+            } else if let Some(items) = eff.map.get("items")
+                && items.is_object()
+            {
+                out.push(SchemaNode::child(
+                    items,
+                    format!("{}/items", eff.pointer),
+                    &eff.resource_ptr,
+                ));
+            }
+        } else if let Some(items) = eff.map.get("items")
+            && items.is_object()
+        {
+            out.push(SchemaNode::child(
+                items,
+                format!("{}/items", eff.pointer),
+                &eff.resource_ptr,
+            ));
+        }
+        if let Some(uneval) = eff.map.get("unevaluatedItems")
+            && (uneval.is_object() || uneval == &serde_json::Value::Bool(false))
+        {
+            let mut visited = HashSet::new();
+            if !item_evaluated_in_schema(
+                root,
+                eff.map,
+                &eff.pointer,
+                &eff.resource_ptr,
+                index,
+                doc_val,
+                false,
+                &mut visited,
+                validator,
+            )? {
+                out.push(SchemaNode::child(
+                    uneval,
+                    format!("{}/unevaluatedItems", eff.pointer),
+                    &eff.resource_ptr,
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn first_unconverted_nu_leaf(
+    value: &Value,
+    converted: &ConvertedLeaves,
+    path: &mut Vec<ConcreteSegment>,
+) -> Option<(Vec<ConcreteSegment>, Type)> {
+    if is_nu_only_leaf(value) {
+        if !converted.contains_key(path.as_slice()) {
+            return Some((path.clone(), value.get_type()));
+        }
+        return None;
+    }
+    match value {
+        Value::Record { val, .. } => {
+            for (k, v) in val.iter() {
+                path.push(ConcreteSegment::Field(k.clone()));
+                if let Some(found) = first_unconverted_nu_leaf(v, converted, path) {
+                    path.pop();
+                    return Some(found);
+                }
+                path.pop();
+            }
+        }
+        Value::List { vals, .. } => {
+            for (i, v) in vals.iter().enumerate() {
+                path.push(ConcreteSegment::Index(i));
+                if let Some(found) = first_unconverted_nu_leaf(v, converted, path) {
+                    path.pop();
+                    return Some(found);
+                }
+                path.pop();
+            }
+        }
+        _ => {}
+    }
+    None
 }
 
 #[derive(Default, Clone)]
@@ -7648,7 +8638,8 @@ fn audit_at_path<'a>(
                 if v.is_nothing() && doc_obj.is_some_and(|obj| !obj.contains_key(k)) {
                     continue;
                 }
-                let child_nodes = collect_property_nodes(&state.effs, k)?;
+                let child_nodes =
+                    collect_property_nodes_for_doc(root, &state.effs, k, doc_val, validator)?;
                 path.push(ConcreteSegment::Field(k.clone()));
                 if child_nodes.is_empty() {
                     if let Some(conv_path) = first_converted_under(converted, path) {
@@ -7657,6 +8648,18 @@ fn audit_at_path<'a>(
                             err: format!(
                                 "{}: conversion does not match any validating schema branch",
                                 format_concrete_path(conv_path)
+                            ),
+                            hit_self_cycle,
+                        });
+                    }
+                    if let Some((leaf_path, leaf_ty)) =
+                        first_unconverted_nu_leaf(v, converted, path)
+                    {
+                        path.pop();
+                        return Ok(AuditOutcome::Fail {
+                            err: format!(
+                                "{}: expected plain JSON value, got {leaf_ty}",
+                                format_concrete_path(&leaf_path)
                             ),
                             hit_self_cycle,
                         });
@@ -7692,7 +8695,8 @@ fn audit_at_path<'a>(
         Value::List { vals, .. } => {
             let doc_arr = doc_val.as_array();
             for (i, v) in vals.iter().enumerate() {
-                let item_nodes = collect_item_nodes(&state.effs, i);
+                let item_nodes =
+                    collect_item_nodes_for_doc(root, &state.effs, i, doc_val, validator)?;
                 path.push(ConcreteSegment::Index(i));
                 if item_nodes.is_empty() {
                     if let Some(conv_path) = first_converted_under(converted, path) {
@@ -7701,6 +8705,18 @@ fn audit_at_path<'a>(
                             err: format!(
                                 "{}: conversion does not match any validating schema branch",
                                 format_concrete_path(conv_path)
+                            ),
+                            hit_self_cycle,
+                        });
+                    }
+                    if let Some((leaf_path, leaf_ty)) =
+                        first_unconverted_nu_leaf(v, converted, path)
+                    {
+                        path.pop();
+                        return Ok(AuditOutcome::Fail {
+                            err: format!(
+                                "{}: expected plain JSON value, got {leaf_ty}",
+                                format_concrete_path(&leaf_path)
                             ),
                             hit_self_cycle,
                         });
@@ -7734,14 +8750,7 @@ fn audit_at_path<'a>(
             Ok(AuditOutcome::Ok { hit_self_cycle })
         }
         _ => {
-            if is_nu_only_leaf(value)
-                && (state.constrained_nu_leaf
-                    || state.effs.iter().any(|eff| {
-                        eff.map.contains_key("type")
-                            || eff.map.contains_key("enum")
-                            || eff.map.contains_key("const")
-                    }))
-            {
+            if is_nu_only_leaf(value) {
                 return Ok(AuditOutcome::Fail {
                     err: format!(
                         "{}: expected plain JSON value, got {}",
@@ -7789,8 +8798,8 @@ fn schema_path_requires_integer(
             return Ok(false);
         };
         nodes = match seg {
-            ConcreteSegment::Field(key) => collect_property_nodes(&objs, key)?,
-            ConcreteSegment::Index(idx) => collect_item_nodes(&objs, *idx),
+            ConcreteSegment::Field(key) => collect_property_nodes(root, &objs, key)?,
+            ConcreteSegment::Index(idx) => collect_item_nodes(root, &objs, *idx),
         };
         if nodes.is_empty() {
             return Ok(false);
@@ -8009,10 +9018,10 @@ fn subschemas_allow_null<'a>(
                 .is_some_and(|arr| arr.iter().any(|t| t.as_str() == Some("array")))
             || (eff.map.get("type").is_none()
                 && eff.map.get("properties").is_none()
-                && eff.map.contains_key("items"))
+                && (eff.map.contains_key("items") || eff.map.contains_key("unevaluatedItems")))
     });
     if is_array {
-        let item_nodes: Vec<SchemaNode<'a>> = objs
+        let mut item_nodes: Vec<SchemaNode<'a>> = objs
             .iter()
             .filter_map(|eff| {
                 eff.map
@@ -8027,6 +9036,18 @@ fn subschemas_allow_null<'a>(
                     })
             })
             .collect();
+        for eff in &objs {
+            if let Some(uneval) = eff.map.get("unevaluatedItems")
+                && uneval.is_object()
+                && !eff.map.contains_key("items")
+            {
+                item_nodes.push(SchemaNode::child(
+                    uneval,
+                    format!("{}/unevaluatedItems", eff.pointer),
+                    &eff.resource_ptr,
+                ));
+            }
+        }
         if !item_nodes.is_empty() {
             let elem_lits: Option<Vec<&'a serde_json::Value>> = active_lits.as_ref().map(|lits| {
                 lits.iter()
@@ -8058,7 +9079,7 @@ fn subschemas_allow_null<'a>(
     } else {
         None
     };
-    let child_nodes = collect_property_nodes(&objs, key)?;
+    let child_nodes = collect_property_nodes(root, &objs, key)?;
     if child_nodes.is_empty() {
         return Ok(true);
     }
@@ -8441,7 +9462,13 @@ fn collect_branch_null_hints<'a>(
             for k in doc_map.keys() {
                 cur_path.push(ConcreteSegment::Field(k.clone()));
                 if active_prefixes.contains(cur_path.as_slice()) {
-                    for child in collect_property_nodes(std::slice::from_ref(&eff), k)? {
+                    for child in collect_property_nodes_for_doc(
+                        root,
+                        std::slice::from_ref(&eff),
+                        k,
+                        cur_doc,
+                        validator,
+                    )? {
                         collect_branch_null_hints(
                             root,
                             &child,
@@ -8465,7 +9492,13 @@ fn collect_branch_null_hints<'a>(
             for i in 0..doc_arr.len() {
                 cur_path.push(ConcreteSegment::Index(i));
                 if active_prefixes.contains(cur_path.as_slice()) {
-                    for child in collect_item_nodes(std::slice::from_ref(&eff), i) {
+                    for child in collect_item_nodes_for_doc(
+                        root,
+                        std::slice::from_ref(&eff),
+                        i,
+                        cur_doc,
+                        validator,
+                    )? {
                         collect_branch_null_hints(
                             root,
                             &child,
@@ -8945,7 +9978,13 @@ fn collect_null_strip_hints_inner<'a>(
             for k in doc_map.keys() {
                 cur_path.push(ConcreteSegment::Field(k.clone()));
                 if active_prefixes.contains(cur_path.as_slice()) {
-                    for child in collect_property_nodes(std::slice::from_ref(&eff), k)? {
+                    for child in collect_property_nodes_for_doc(
+                        root,
+                        std::slice::from_ref(&eff),
+                        k,
+                        cur_doc,
+                        validator,
+                    )? {
                         collect_null_strip_hints_inner(
                             root,
                             &child,
@@ -8970,7 +10009,13 @@ fn collect_null_strip_hints_inner<'a>(
             for i in 0..doc_arr.len() {
                 cur_path.push(ConcreteSegment::Index(i));
                 if active_prefixes.contains(cur_path.as_slice()) {
-                    for child in collect_item_nodes(std::slice::from_ref(&eff), i) {
+                    for child in collect_item_nodes_for_doc(
+                        root,
+                        std::slice::from_ref(&eff),
+                        i,
+                        cur_doc,
+                        validator,
+                    )? {
                         collect_null_strip_hints_inner(
                             root,
                             &child,
@@ -10334,20 +11379,21 @@ mod tests {
                 }
             ]
         });
-        // Here `{x: 1ms, y: 2ms}` fails branch 0 on `x` and branch 1 on `y`.
-        // Verify when branch 0 fails on `x` and branch 1 passes (`y` is plain int), `encode_document` succeeds!
-        let branch1_ok = Value::test_record(nu_protocol::record! {
+        // Neither branch authorizes a duration on `x` (`{}` does NOT authorize native Nu leaves),
+        // so `{x: 1ms, y: 2}` fails closed rather than silently emitting raw nanoseconds!
+        let branch1_forged = Value::test_record(nu_protocol::record! {
             "x" => Value::test_duration(1_000_000),
             "y" => Value::test_int(2),
         });
         let rev_shape = nushell_schema::shape_of(&path_schema_rev).unwrap();
-        assert_eq!(
-            encode_document(&branch1_ok, &rev_shape, &path_schema_rev).unwrap(),
-            json!({"x": 1_000_000, "y": 2})
+        let err = encode_document(&branch1_forged, &rev_shape, &path_schema_rev).unwrap_err();
+        assert!(
+            err.starts_with("x:") && err.contains("duration"),
+            "expected fail-closed error on `x`, got: {err}"
         );
 
-        // Nested object: branch 0 fails on `a.x` (leaking `a.x` if not truncated), and a later
-        // sibling `b` outside the `anyOf` must still report `b:`, not `a.x.b:`.
+        // Nested object: branch 0 fails on `a.x` (pushing `a.x`), branch 1 authorizes `a.x` via
+        // `x-nu`, and a later sibling `b` outside the `anyOf` must still report `b:`, not `a.x.b:`.
         let sibling_leak_schema = json!({
             "type": "object",
             "required": ["a", "b"],
@@ -10362,14 +11408,27 @@ mod tests {
                         {
                             "type": "object",
                             "required": ["x"],
-                            "properties": {"x": {}}
+                            "properties": {
+                                "x": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+                            }
                         }
                     ]
                 },
                 "b": {"type": "integer"}
             }
         });
-        let sibling_shape = nushell_schema::shape_of(&sibling_leak_schema).unwrap();
+        let sibling_shape = nusage_model::Shape {
+            ty: nusage_model::NuType("any".into()),
+            fills: vec![],
+            conversions: vec![Conversion {
+                path: vec!["a".into(), "x".into()],
+                ty: "duration".into(),
+                unit: Some("ms".into()),
+                nullable: vec![],
+                tables: vec![],
+                steps: vec![],
+            }],
+        };
         let sibling_val = Value::test_record(nu_protocol::record! {
             "a" => Value::test_record(nu_protocol::record! {
                 "x" => Value::test_duration(1_000_000),
@@ -11374,7 +12433,7 @@ mod tests {
             "y" => Value::test_duration(1_000_000),
         });
         let ok_row = Value::test_record(nu_protocol::record! {
-            "x" => Value::test_duration(1_000_000),
+            "x" => Value::test_int(1),
             "y" => Value::test_int(1),
         });
 
@@ -14804,5 +15863,130 @@ mod tests {
             encode_document(&leap, &s_rfc, &rfc_schema).unwrap(),
             json!("2016-12-31T23:59:60+00:00")
         );
+    }
+
+    #[test]
+    fn re_review_16_unevaluated_fail_closed_contradictory_unions_and_u64_rejection() {
+        // Blocker 1a: `unevaluatedItems` and `unevaluatedProperties` decode/encode properly and
+        // enforce bounds (never falling back to raw nanoseconds).
+        let uneval_items = json!({
+            "type": "array",
+            "unevaluatedItems": {
+                "type": "integer",
+                "minimum": 1000,
+                "x-nu": {"type": "duration", "unit": "ms"}
+            }
+        });
+        let s_items = nushell_schema::shape_of(&uneval_items).unwrap();
+        let v_items = nushell_schema::validate::Schema::new(&uneval_items).unwrap();
+        let enc_ok = encode_document(
+            &Value::test_list(vec![Value::test_duration(1_000_000_000)]),
+            &s_items,
+            &uneval_items,
+        )
+        .unwrap();
+        assert_eq!(enc_ok, json!([1000]));
+        assert!(v_items.is_valid(&enc_ok));
+        let enc_small = encode_document(
+            &Value::test_list(vec![Value::test_duration(42_000_000)]),
+            &s_items,
+            &uneval_items,
+        )
+        .unwrap();
+        assert_eq!(enc_small, json!([42]));
+        assert!(!v_items.is_valid(&enc_small));
+
+        let uneval_props = json!({
+            "type": "object",
+            "unevaluatedProperties": {
+                "type": "integer",
+                "minimum": 1000,
+                "x-nu": {"type": "duration", "unit": "ms"}
+            }
+        });
+        let s_props = nushell_schema::shape_of(&uneval_props).unwrap();
+        let v_props = nushell_schema::validate::Schema::new(&uneval_props).unwrap();
+        let enc_ok_p = encode_document(
+            &Value::test_record(
+                nu_protocol::record! { "a" => Value::test_duration(1_000_000_000) },
+            ),
+            &s_props,
+            &uneval_props,
+        )
+        .unwrap();
+        assert_eq!(enc_ok_p, json!({"a": 1000}));
+        assert!(v_props.is_valid(&enc_ok_p));
+        let enc_small_p = encode_document(
+            &Value::test_record(nu_protocol::record! { "a" => Value::test_duration(42_000_000) }),
+            &s_props,
+            &uneval_props,
+        )
+        .unwrap();
+        assert_eq!(enc_small_p, json!({"a": 42}));
+        assert!(!v_props.is_valid(&enc_small_p));
+
+        // Blocker 1b: Fail closed on unauthorized native Nu leaves even under `{}` / open object /
+        // open array / declined lossy `type: "number"` conversions.
+        for schema in [
+            json!({}),
+            json!(true),
+            json!({"type": "array"}),
+            json!({"type": "object"}),
+            json!({"type": "array", "unevaluatedItems": {"type": "number", "minimum": 1000, "x-nu": {"type": "duration", "unit": "ms"}}}),
+        ] {
+            let s = nushell_schema::shape_of(&schema).unwrap();
+            let sample = if schema.get("type").and_then(|v| v.as_str()) == Some("object") {
+                Value::test_record(nu_protocol::record! { "a" => Value::test_duration(42_000_000) })
+            } else {
+                Value::test_list(vec![Value::test_duration(42_000_000)])
+            };
+            assert!(
+                encode_document(&sample, &s, &schema).is_err(),
+                "unauthorized duration must fail closed for {schema}"
+            );
+        }
+
+        // Blocker 2: Contradictory nullable object branch in `oneOf`/`anyOf` round-trips cleanly.
+        let contra_union = json!({
+            "oneOf": [
+                {"type": ["object", "null"], "required": ["a"], "additionalProperties": false},
+                {"type": "array", "items": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}}
+            ]
+        });
+        let s_cu = nushell_schema::shape_of(&contra_union).unwrap();
+        assert!(decode_document(json!(null), &s_cu).unwrap().is_nothing());
+        let dec_cu = decode_document(json!([42]), &s_cu).unwrap();
+        assert_eq!(
+            dec_cu.as_list().unwrap()[0].as_duration().unwrap(),
+            42_000_000
+        );
+        assert_eq!(
+            encode_document(&dec_cu, &s_cu, &contra_union).unwrap(),
+            json!([42])
+        );
+        assert_eq!(
+            encode_document(&Value::nothing(Span::test_data()), &s_cu, &contra_union).unwrap(),
+            json!(null)
+        );
+
+        // Blocker 3: Distinct integers > `i64::MAX` are rejected rather than collapsed to `f64`.
+        let unique_fs = json!({
+            "type": "array",
+            "uniqueItems": true,
+            "items": {"type": "number", "x-nu": {"type": "filesize", "unit": "b"}}
+        });
+        let s_ufs = nushell_schema::shape_of(&unique_fs).unwrap();
+        let raw_big = "[9223372036854775808,9223372036854775809]";
+        assert!(check_raw_json_integers(raw_big).is_err());
+        let doc_big: serde_json::Value = serde_json::from_str(raw_big).unwrap();
+        assert!(decode_document(doc_big, &s_ufs).is_err());
+        assert!(check_raw_json_integers("[-9223372036854775809]").is_err());
+        assert!(check_raw_json_integers("[9223372036854775807,9223372036854775806]").is_ok());
+        assert!(check_raw_json_integers("[-9223372036854775808,9223372036854775807]").is_ok());
+        assert!(check_raw_json_integers("[1e20, 2e20]").is_ok());
+        assert!(check_raw_json_integers(r#"{"s": "9223372036854775809"}"#).is_ok());
+        let dec_ok = decode_document(json!([i64::MAX, i64::MAX - 1]), &s_ufs).unwrap();
+        assert_eq!(dec_ok.as_list().unwrap()[0].as_int().unwrap(), i64::MAX);
+        assert_eq!(dec_ok.as_list().unwrap()[1].as_int().unwrap(), i64::MAX - 1);
     }
 }

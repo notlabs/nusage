@@ -26,5 +26,13 @@ def "nus decoded-strict" [
             }
         }
     }
+    if ($text =~ '\d{19}') {
+        let stripped = ($text | str replace --all --regex '"(?:\\.|[^"\\])*"' '""')
+        for row in ($stripped | parse --regex '(?<![.\dEe+-])(?<n>-?\d{19,})(?![.\dEe])') {
+            if (try { ($row.n | into int | into string) != $row.n } catch { true }) {
+                error make --unspanned {msg: $"JSON integer ($row.n) is outside Nushell's exact 64-bit signed integer range"}
+            }
+        }
+    }
     $text | do $decode
 }

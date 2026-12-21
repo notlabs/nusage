@@ -608,7 +608,7 @@ pub(crate) fn params_and_argv(
 }
 
 fn row_field(section: &str, param: &Param) -> Expr {
-    Expr::Raw(format!("$row.{section}?.{}?", word(&param.key)))
+    Expr::Raw(format!("$row.{section}?.{}?", field_segment(&param.key)))
 }
 
 /// A flag's value as `nus argv` takes it.
@@ -1183,24 +1183,9 @@ fn nu_string_lit(text: &str) -> String {
     out
 }
 
-/// Format one field segment for cell-path or command-argument positions (`get`, `update`, `default`, `into`): bare when Nushell reads it as a plain field word, else double-quoted on a single line so flag-shaped names (`--kind`), numeric keys (`0`), and newlines are preserved.
+/// Format one field segment for cell-path or command-argument positions (`get`, `update`, `default`, `into`): bare only when it is a safe plain ASCII identifier, else double-quoted on a single line so redirections (`out>`, `err>`, `o+e>`), delimiters, flags (`--kind`), numeric keys (`123`), keywords (`null`, `true`), and control characters never misparse.
 fn field_segment(name: &str) -> String {
-    if name.starts_with('-')
-        || name.is_empty()
-        || name.chars().all(|c| c.is_ascii_digit())
-        || name
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
-    {
-        nu_string_lit(name)
-    } else {
-        let w = word(name);
-        if w.contains('\n') || w.contains('\r') {
-            nu_string_lit(name)
-        } else {
-            w
-        }
-    }
+    nushell_schema::quote_nu_field(name)
 }
 
 fn row_cell(var: &Ident, path: &[String]) -> Expr {
