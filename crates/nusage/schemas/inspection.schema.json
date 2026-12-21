@@ -175,12 +175,72 @@
     },
     "fill": {
       "type": "object",
-      "required": ["path", "nullable"],
+      "required": ["path", "nullable", "tables"],
       "additionalProperties": false,
       "properties": {
         "path": { "type": "array", "items": { "type": "string" } },
-        "nullable": { "type": "array", "items": { "type": "integer", "minimum": 0 } }
+        "nullable": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+        "tables": { "type": "array", "items": { "type": "integer", "minimum": 0 } }
       }
+    },
+    "conversion_step": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind", "name"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "field" },
+            "name": { "type": "string" },
+            "optional": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "each" },
+            "from": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "index"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "index" },
+            "index": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "values" },
+            "exclude": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "if_not_null" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "field", "values"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "when" },
+            "field": { "type": "string" },
+            "values": { "type": "array" }
+          }
+        }
+      ]
     },
     "conversion": {
       "type": "object",
@@ -191,7 +251,8 @@
         "ty": { "type": "string" },
         "unit": { "type": ["string", "null"] },
         "nullable": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
-        "tables": { "type": "array", "items": { "type": "integer", "minimum": 0 } }
+        "tables": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+        "steps": { "type": "array", "items": { "$ref": "#/$defs/conversion_step" } }
       }
     },
     "structured": {
@@ -471,7 +532,8 @@
       "additionalProperties": false,
       "properties": {
         "wire": { "type": "string" },
-        "var": { "type": "string" }
+        "var": { "type": "string" },
+        "json": { "type": "boolean" }
       }
     },
     "resolved_body": {
@@ -481,7 +543,8 @@
       "properties": {
         "wire": { "type": ["string", "null"] },
         "ty": { "type": ["string", "null"] },
-        "required": { "type": "boolean" }
+        "required": { "type": "boolean" },
+        "index": { "type": ["integer", "null"], "minimum": 0 }
       }
     },
     "wire": {
@@ -576,6 +639,7 @@
               "additionalProperties": false,
               "properties": {
                 "operation": { "type": "string" },
+                "operation_name": { "type": ["string", "null"] },
                 "field": { "type": ["string", "null"] },
                 "document": { "type": ["string", "null"] },
                 "default_selection": { "type": ["string", "null"] },
@@ -609,6 +673,8 @@
                 "method": { "type": "string" },
                 "param_structure": { "type": "string", "enum": ["by-name", "by-position"] },
                 "notification": { "type": "boolean" },
+                "streaming": { "type": "boolean" },
+                "event": { "type": "boolean" },
                 "params": { "type": "array", "items": { "$ref": "#/$defs/resolved_param" } },
                 "body": {
                   "oneOf": [
@@ -632,7 +698,14 @@
               "properties": {
                 "kind": {
                   "type": "string",
-                  "enum": ["tool", "resources_list", "resource_read", "prompts_list", "prompt"]
+                  "enum": [
+                    "tool",
+                    "resources_list",
+                    "resource_templates_list",
+                    "resource_read",
+                    "prompts_list",
+                    "prompt"
+                  ]
                 },
                 "target": { "type": ["string", "null"] },
                 "uri_var": { "type": ["string", "null"] },

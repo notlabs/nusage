@@ -778,13 +778,20 @@
           "additionalProperties": false,
           "properties": {
             "protocol": { "const": "mcp" },
-            "transport": { "type": "string", "enum": ["stdio", "http"] },
+            "transport": { "type": "string", "enum": ["stdio", "http", "web_mcp"] },
             "endpoint": { "type": "string" },
             "command": { "type": "string" },
             "args": { "type": "array", "items": { "type": "string" } },
             "op": {
               "type": "string",
-              "enum": ["tool", "resources_list", "resource_read", "prompts_list", "prompt"]
+              "enum": [
+                "tool",
+                "resources_list",
+                "resource_templates_list",
+                "resource_read",
+                "prompts_list",
+                "prompt"
+              ]
             },
             "target": { "type": "string" },
             "uri": {},

@@ -533,6 +533,7 @@ fn wire_preview(tree: &CommandTree, cmd: &Command, out: &ParseOutput) -> Option<
                     command,
                     args,
                     auths,
+                    ..
                 }) => (
                     *transport,
                     endpoint.clone(),
