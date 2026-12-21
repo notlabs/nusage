@@ -619,6 +619,17 @@ fn schema_param_flag(cd: &ContentDescriptor, schema: &Value, flag_name: &str) ->
 }
 
 fn schema_primary_type<'a>(schema: &'a Value, root: &'a Value) -> Option<&'a str> {
+    schema_primary_type_depth(schema, root, 0)
+}
+
+fn schema_primary_type_depth<'a>(
+    schema: &'a Value,
+    root: &'a Value,
+    depth: usize,
+) -> Option<&'a str> {
+    if depth >= 16 {
+        return None;
+    }
     let schema = resolve_local_def(schema, root);
     match schema.get("type") {
         Some(Value::String(s)) if s != "null" => Some(s.as_str()),
@@ -630,7 +641,7 @@ fn schema_primary_type<'a>(schema: &'a Value, root: &'a Value) -> Option<&'a str
             .and_then(Value::as_array)
             .and_then(|arr| {
                 arr.iter()
-                    .filter_map(|s| schema_primary_type(s, root))
+                    .filter_map(|s| schema_primary_type_depth(s, root, depth + 1))
                     .find(|t| *t != "null")
             }),
     }
@@ -1571,5 +1582,43 @@ mod tests {
                 .contains_key("update")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guards_recursive_combinator_schemas_without_stack_overflow() {
+        let recursive = json!({
+            "$defs": {
+                "Node": {
+                    "anyOf": [{ "$ref": "#/$defs/Node" }]
+                }
+            },
+            "$ref": "#/$defs/Node"
+        });
+        assert_eq!(schema_primary_type(&recursive, &recursive), None);
+
+        let doc = json!({
+            "openrpc": "1.3.2",
+            "info": { "title": "Recursive RPC", "version": "1.0.0" },
+            "components": {
+                "schemas": {
+                    "Expr": {
+                        "oneOf": [
+                            { "$ref": "#/components/schemas/Expr" },
+                            { "allOf": [{ "$ref": "#/components/schemas/Expr" }] }
+                        ]
+                    }
+                }
+            },
+            "methods": [{
+                "name": "eval/expr",
+                "params": [{
+                    "name": "expr",
+                    "required": true,
+                    "schema": { "$ref": "#/components/schemas/Expr" }
+                }]
+            }]
+        });
+        let out = transform(&doc, &Options::default()).unwrap();
+        assert!(out.spec.contains(r#"cmd "expr""#), "{}", out.spec);
     }
 }

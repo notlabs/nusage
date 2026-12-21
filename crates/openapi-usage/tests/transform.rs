@@ -426,3 +426,63 @@ components:
     let _ = std::fs::remove_dir_all(&spec_dir);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn rejects_external_ref_path_traversal_and_absolute_or_uri_refs() {
+    use serde_json::json;
+
+    let root = std::env::temp_dir().join(format!("openapi-ref-escape-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let base_dir = root.join("spec");
+    std::fs::create_dir_all(&base_dir).unwrap();
+    let secret = root.join("secret.yaml");
+    std::fs::write(
+        &secret,
+        "components:\n  schemas:\n    Secret:\n      type: object\n      properties:\n        key:\n          type: string\n",
+    )
+    .unwrap();
+
+    let make_doc = |reference: String| {
+        json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Escape Test", "version": "1.0.0" },
+            "paths": {
+                "/item": {
+                    "get": {
+                        "operationId": "getItem",
+                        "responses": {
+                            "200": {
+                                "description": "OK",
+                                "content": {
+                                    "application/json": {
+                                        "schema": { "$ref": reference }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    };
+
+    let cases = [
+        "../secret.yaml#/components/schemas/Secret".to_string(),
+        format!("{}#/components/schemas/Secret", secret.display()),
+        format!("file://{}#/components/schemas/Secret", secret.display()),
+    ];
+    for reference in cases {
+        let err = openapi_usage::transform_with_base(
+            &make_doc(reference.clone()),
+            Some(base_dir.as_path()),
+            &Options::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, openapi_usage::Error::Reference { .. }),
+            "expected Error::Reference for `{reference}`, got {err:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -336,8 +336,13 @@ fn mcp_complete_command(
         let args_json = serde_json::to_string(&options.args).ok()?;
         parts.push(format!("--args-json {}", shell_double_quote(&args_json)));
     }
-    if !options.headers.is_empty() {
-        let headers_json = serde_json::to_string(&options.headers).ok()?;
+    let safe_headers: BTreeMap<&String, &String> = options
+        .headers
+        .iter()
+        .filter(|(k, _)| !is_sensitive_header(k))
+        .collect();
+    if !safe_headers.is_empty() {
+        let headers_json = serde_json::to_string(&safe_headers).ok()?;
         parts.push(format!(
             "--headers-json {}",
             shell_double_quote(&headers_json)
@@ -351,6 +356,28 @@ fn mcp_complete_command(
     parts.push(format!("--arg-name {}", shell_double_quote(arg_name)));
     parts.push("--prefix={{ words[CURRENT] | shell_quote }}".to_string());
     Some(parts.join(" "))
+}
+
+/// Return `true` for header names that commonly carry credentials or secret tokens and must never be serialized into static shell completion commands.
+fn is_sensitive_header(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-api-key"
+            | "api-key"
+            | "x-auth-token"
+            | "x-access-token"
+            | "x-secret"
+    ) || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("api-key")
+        || lower.contains("apikey")
+        || lower.contains("password")
+        || lower.contains("auth")
 }
 
 /// Quote a static command-line argument using double quotes so it parses cleanly under both POSIX `sh -c` and Windows `cmd /c` without POSIX-only single quotes.
@@ -615,6 +642,17 @@ fn schema_is_null_branch(schema: &Value, root: &Value, depth: usize) -> bool {
     let resolved = resolve_ref(schema, root, depth);
     resolved.get("type").and_then(Value::as_str) == Some("null")
         || resolved.get("const").is_some_and(Value::is_null)
+}
+
+/// Resolve `$ref` and `allOf` branches on an MCP tool input schema and return its deterministically ordered properties and required property names.
+pub fn collect_tool_properties<'a>(
+    schema: &'a Value,
+    root: &'a Value,
+) -> (BTreeMap<&'a str, &'a Value>, BTreeSet<&'a str>) {
+    let mut props = BTreeMap::new();
+    let mut required = BTreeSet::new();
+    collect_object_properties(schema, root, &mut props, &mut required, 0);
+    (props, required)
 }
 
 fn collect_object_properties<'a>(
@@ -1439,5 +1477,65 @@ mod tests {
                 .subcommands
                 .contains_key("templates")
         );
+    }
+
+    #[test]
+    fn completion_run_command_never_embeds_sensitive_headers() {
+        let prompt = Prompt::new(
+            "summarize",
+            Some("Summarize item"),
+            Some(vec![
+                rmcp::model::PromptArgument::new("topic").with_required(true),
+            ]),
+        );
+        let catalog = Catalog {
+            prompts: vec![prompt],
+            ..Default::default()
+        };
+        let mut headers = BTreeMap::new();
+        headers.insert("Authorization".into(), "Bearer super-secret-token".into());
+        headers.insert("Proxy-Authorization".into(), "Basic c2VjcmV0".into());
+        headers.insert("Cookie".into(), "sid=top-secret".into());
+        headers.insert("X-Api-Key".into(), "ak_live_12345".into());
+        headers.insert("Api-Key".into(), "ak_alt_67890".into());
+        headers.insert("X-Tenant".into(), "acme".into());
+
+        let out = transform(
+            &catalog,
+            &Options {
+                name: Some("docs".into()),
+                transport: Some("http".into()),
+                endpoint: Some("https://mcp.example.com/mcp".into()),
+                headers,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(
+            out.spec.contains("nus mcp complete --quiet"),
+            "{}",
+            out.spec
+        );
+        assert!(out.spec.contains("X-Tenant"), "{}", out.spec);
+        assert!(out.spec.contains("acme"), "{}", out.spec);
+        for forbidden in [
+            "Authorization",
+            "super-secret-token",
+            "Proxy-Authorization",
+            "c2VjcmV0",
+            "Cookie",
+            "top-secret",
+            "X-Api-Key",
+            "ak_live_12345",
+            "Api-Key",
+            "ak_alt_67890",
+        ] {
+            assert!(
+                !out.spec.contains(forbidden),
+                "sensitive value `{forbidden}` leaked into completion spec:\n{}",
+                out.spec
+            );
+        }
     }
 }

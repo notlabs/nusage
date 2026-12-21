@@ -593,10 +593,6 @@ impl Command {
             if param.required {
                 flag = flag.flag("required");
             }
-            if matches!(param.ty, ParamType::Typed("bool")) {
-                cmd = cmd.child(flag);
-                continue;
-            }
             let (ty, choices) = match &param.ty {
                 ParamType::List(inner) => {
                     flag = flag.flag("var");
@@ -736,28 +732,45 @@ impl Resolver {
     }
 
     fn load_external(&mut self, path: &Path, at: &str, reference: &str) -> Result<PathBuf, Error> {
-        let clean = normalize_path(path);
-        if self.external.contains_key(&clean) {
-            return Ok(clean);
-        }
-        let text = std::fs::read_to_string(&clean).map_err(|_| Error::Reference {
+        let base_dir = self.base_dir.as_deref().ok_or_else(|| Error::Reference {
             at: at.to_string(),
             reference: reference.to_string(),
         })?;
-        let yaml = clean
+        let canonical_base = std::fs::canonicalize(base_dir).map_err(|_| Error::Reference {
+            at: at.to_string(),
+            reference: reference.to_string(),
+        })?;
+        let canonical_target = std::fs::canonicalize(path).map_err(|_| Error::Reference {
+            at: at.to_string(),
+            reference: reference.to_string(),
+        })?;
+        if !canonical_target.starts_with(&canonical_base) {
+            return Err(Error::Reference {
+                at: at.to_string(),
+                reference: reference.to_string(),
+            });
+        }
+        if self.external.contains_key(&canonical_target) {
+            return Ok(canonical_target);
+        }
+        let text = std::fs::read_to_string(&canonical_target).map_err(|_| Error::Reference {
+            at: at.to_string(),
+            reference: reference.to_string(),
+        })?;
+        let yaml = canonical_target
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"));
         let parsed: Value = if yaml {
             serde_saphyr::from_str(&text)
-                .map_err(|e| Error::Document(format!("{}: {e}", clean.display())))?
+                .map_err(|e| Error::Document(format!("{}: {e}", canonical_target.display())))?
         } else {
             serde_json::from_str(&text)
                 .or_else(|_| serde_saphyr::from_str(&text))
-                .map_err(|e| Error::Document(format!("{}: {e}", clean.display())))?
+                .map_err(|e| Error::Document(format!("{}: {e}", canonical_target.display())))?
         };
-        self.external.insert(clean.clone(), parsed);
-        Ok(clean)
+        self.external.insert(canonical_target.clone(), parsed);
+        Ok(canonical_target)
     }
 
     fn resolve_ref(
@@ -771,7 +784,11 @@ impl Resolver {
             Some((f, p)) => (f, p),
             None => (reference, ""),
         };
-        if file_part.contains("://") || file_part.starts_with("urn:") {
+        if has_uri_scheme(file_part)
+            || Path::new(file_part).is_absolute()
+            || file_part.starts_with('/')
+            || file_part.starts_with('\\')
+        {
             return Err(Error::Reference {
                 at: at.to_string(),
                 reference: reference.to_string(),
@@ -1118,21 +1135,16 @@ fn unique_def_key(base: String, used: &mut BTreeSet<String>) -> String {
     }
 }
 
-fn normalize_path(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp);
-                }
-            }
-            other => out.push(other),
-        }
+fn has_uri_scheme(s: &str) -> bool {
+    if s.contains("://") {
+        return true;
     }
-    out
+    let Some((scheme, _)) = s.split_once(':') else {
+        return false;
+    };
+    let mut chars = scheme.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
 // ============================================================================

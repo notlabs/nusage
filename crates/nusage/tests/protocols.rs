@@ -1006,6 +1006,7 @@ fn cli_ws_send_binary_sends_binary_frame() {
     assert_eq!(payload, raw_bytes);
 }
 
+#[cfg(unix)]
 #[test]
 fn protocol_wrappers_cover_graphql_opname_fields_rpc_position_either_events_mcp_templates_and_portable_grpc_descriptor()
  {
@@ -1272,11 +1273,10 @@ exec "{real_nus}" "$@"
     perms.set_mode(0o755);
     std::fs::set_permissions(&shim, perms).unwrap();
 
-    let path_env = format!(
-        "{}:{}",
-        dir.join("bin").display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
+    let path_env = std::env::join_paths(std::iter::once(dir.join("bin")).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .unwrap();
     let script = format!(
         r#"use {gql:?} *
 use {rpc:?} *
@@ -1363,4 +1363,161 @@ let grpc_out = (gsvc ping --msg hi)
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn protocol_helpers_preserve_positional_and_explicit_nulls_and_grpc_streaming_lists() {
+    use std::process::Command;
+
+    if Command::new("nu").arg("--version").output().is_err() {
+        assert!(
+            std::env::var("CI").as_deref() != Ok("true"),
+            "nu is not on PATH"
+        );
+        eprintln!("skipped: nu is not on PATH");
+        return;
+    }
+
+    let dir = temp_dir("nulls-and-grpc-list");
+    let rpc_spec = dir.join("rpc.usage.kdl");
+    let rpc_map = dir.join("rpc.rpc.kdl");
+    std::fs::write(
+        &rpc_spec,
+        r#"name "rpc"
+bin "rpc"
+cmd "stream" {
+    flag "--topic <topic>"
+    output "json" framing="jsonl" default=#true
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &rpc_map,
+        r#"transport "stdio"
+command "fake-rpc"
+cmd "stream" method="demo/stream" streaming=#true {
+    param "topic" flag="topic"
+}
+"#,
+    )
+    .unwrap();
+    let rpc_mod = dir.join("rpc.nu");
+    let rpc_code = nusage::generate_with(&rpc_spec, Some(&rpc_mod), &[], Some(&rpc_map)).unwrap();
+    assert!(rpc_code.contains("jsonl: true"), "{rpc_code}");
+    assert!(rpc_code.contains("--jsonl --raw"), "{rpc_code}");
+    std::fs::write(&rpc_mod, &rpc_code).unwrap();
+
+    let grpc_spec = dir.join("gsvc.usage.kdl");
+    let grpc_map = dir.join("gsvc.grpc.kdl");
+    std::fs::write(
+        &grpc_spec,
+        r#"name "gsvc"
+bin "gsvc"
+cmd "upload" {
+    output "json" framing="json" default=#true
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &grpc_map,
+        r#"endpoint "http://127.0.0.1:50051"
+reflection #true
+cmd "upload" service="demo.Svc" method="Upload" request="demo.Chunk" response="demo.Ack" streaming="client" {
+    body required=#true
+}
+"#,
+    )
+    .unwrap();
+    let grpc_mod = dir.join("gsvc.nu");
+    let grpc_code =
+        nusage::generate_with(&grpc_spec, Some(&grpc_mod), &[], Some(&grpc_map)).unwrap();
+    std::fs::write(&grpc_mod, &grpc_code).unwrap();
+
+    let script = format!(
+        r#"source {rpc:?}
+source {grpc:?}
+let pos = (nus rpc-prepare {{
+    service: "rpc"
+    transport: "http"
+    endpoint: "http://127.0.0.1:1/rpc"
+    method: "pos/call"
+    param_structure: "by-position"
+    param_list: [null "tail"]
+    body: {{a: null, b: [1 null 3]}}
+    body_index: 1
+}} | get params)
+let named = (nus rpc-prepare {{
+    service: "rpc"
+    transport: "http"
+    endpoint: "http://127.0.0.1:1/rpc"
+    method: "named/call"
+    param_structure: "by-name"
+    params: {{omitted_flag: null, kept_flag: "ok", json_opt: ('{{"a":null,"b":[1,null,3]}}' | nus protocol-json-value)}}
+    body: {{explicit_null: null, list_with_null: [null 2]}}
+}} | get params)
+let grpc_stream_table = (nus grpc-prepare {{
+    service_name: "gsvc"
+    endpoint: "http://127.0.0.1:50051"
+    service: "demo.Svc"
+    method: "Upload"
+    streaming: "client"
+    fields: {{}}
+    body: [{{msg: "first"}} {{msg: null}}]
+}} | get payload_json | from json)
+let grpc_stream_list = (nus grpc-prepare {{
+    service_name: "gsvc"
+    endpoint: "http://127.0.0.1:50051"
+    service: "demo.Svc"
+    method: "Upload"
+    streaming: "bidi"
+    fields: {{}}
+    body: [{{msg: "one"}} {{msg: "two", extra: null}}]
+}} | get payload_json | from json)
+{{
+    pos: $pos
+    named: $named
+    grpc_stream_table: $grpc_stream_table
+    grpc_stream_list: $grpc_stream_list
+}} | to json -r
+"#,
+        rpc = rpc_mod.to_string_lossy(),
+        grpc = grpc_mod.to_string_lossy(),
+    );
+
+    let output = Command::new("nu")
+        .args(["-n", "-c", &script])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        parsed["pos"],
+        serde_json::json!([null, { "a": null, "b": [1, null, 3] }, "tail"])
+    );
+    assert_eq!(
+        parsed["named"],
+        serde_json::json!({
+            "kept_flag": "ok",
+            "json_opt": { "a": null, "b": [1, null, 3] },
+            "explicit_null": null,
+            "list_with_null": [null, 2]
+        })
+    );
+    assert!(parsed["named"].get("omitted_flag").is_none());
+    assert_eq!(
+        parsed["grpc_stream_table"],
+        serde_json::json!([{ "msg": "first" }, { "msg": null }])
+    );
+    assert_eq!(
+        parsed["grpc_stream_list"],
+        serde_json::json!([{ "msg": "one" }, { "msg": "two", "extra": null }])
+    );
 }

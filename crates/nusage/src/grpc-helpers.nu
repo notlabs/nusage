@@ -8,6 +8,8 @@ def "nus grpc-prepare" [req: record]: nothing -> record {
     let body = $req.body? | default null
     let payload = if $body == null {
         $base_fields
+    } else if (($body | describe --detailed | get type) in ["list" "table"]) {
+        $body | nus protocol-value
     } else {
         $base_fields | merge ($body | nus protocol-value)
     }

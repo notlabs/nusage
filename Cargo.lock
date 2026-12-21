@@ -3999,6 +3999,7 @@ dependencies = [
  "nusage-plugin",
  "nusage-spec",
  "nushell-schema",
+ "openapi-usage",
  "process-wrap",
  "serde",
  "serde_json",

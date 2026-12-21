@@ -406,19 +406,54 @@ pub(crate) fn mcp_exec_dispatch(
             )
         })?;
 
+    let args_obj = bind_mounted_tool_args(tool, argv, base_body)?;
+
+    pool.block_on(pool.mcp_call_tool(target, tool.name.as_ref(), Value::Object(args_obj)))
+        .map_err(|e| e.to_string())
+}
+
+fn relax_supplied_required(schema: &mut Value, supplied: &Map<String, Value>, depth: usize) {
+    if depth >= 16 {
+        return;
+    }
+    let Some(obj) = schema.as_object_mut() else {
+        return;
+    };
+    if let Some(Value::Array(req)) = obj.get_mut("required") {
+        req.retain(|item| {
+            item.as_str()
+                .is_none_or(|name| !supplied.contains_key(name))
+        });
+    }
+    if let Some(Value::Array(all_of)) = obj.get_mut("allOf") {
+        for branch in all_of {
+            relax_supplied_required(branch, supplied, depth + 1);
+        }
+    }
+    for defs_key in ["$defs", "definitions"] {
+        if let Some(Value::Object(defs)) = obj.get_mut(defs_key) {
+            for def in defs.values_mut() {
+                relax_supplied_required(def, supplied, depth + 1);
+            }
+        }
+    }
+}
+
+fn bind_mounted_tool_args(
+    tool: &nusage_client::mcp::Tool,
+    argv: &[String],
+    base_body: Map<String, Value>,
+) -> Result<Map<String, Value>, String> {
     // If a piped JSON object already supplies required fields, relax those keys in the
     // temporary mount spec used to parse CLI flags so callers can supply complex parameters
     // either via `--<param> <json>` flags or via stdin JSON body (or a combination).
     let mut tool_for_parse = tool.clone();
     if !base_body.is_empty() {
-        let mut schema_map = tool.input_schema.as_ref().clone();
-        if let Some(Value::Array(req)) = schema_map.get_mut("required") {
-            req.retain(|item| {
-                item.as_str()
-                    .is_none_or(|name| !base_body.contains_key(name))
-            });
+        let mut schema_val = Value::Object(tool.input_schema.as_ref().clone());
+        relax_supplied_required(&mut schema_val, &base_body, 0);
+        if let Value::Object(schema_map) = schema_val {
+            tool_for_parse.input_schema = Arc::new(schema_map);
         }
-        tool_for_parse.input_schema = Arc::new(schema_map);
     }
 
     let catalog = mcp_usage::Catalog {
@@ -441,23 +476,18 @@ pub(crate) fn mcp_exec_dispatch(
 
     let mut args_obj = base_body;
     let root_schema = Value::Object(tool.input_schema.as_ref().clone());
-    if let Some(props) = root_schema.get("properties").and_then(Value::as_object) {
-        // Match `mcp-usage`'s deterministic BTreeMap + unique_name flag assignment.
-        let ordered: BTreeMap<&str, &Value> = props.iter().map(|(k, v)| (k.as_str(), v)).collect();
-        let mut used_flags = BTreeSet::new();
-        for (prop_name, prop_schema) in ordered {
-            let flag_name = unique_flag_name(mcp_usage::kebab_case(prop_name), &mut used_flags);
-            if let Some(val) = find_parsed_flag(&parsed, &flag_name) {
-                args_obj.insert(
-                    prop_name.to_string(),
-                    coerce_parse_value_with_root(val, prop_schema, &root_schema)?,
-                );
-            }
+    let (ordered, _) = mcp_usage::collect_tool_properties(&root_schema, &root_schema);
+    let mut used_flags = BTreeSet::new();
+    for (prop_name, prop_schema) in ordered {
+        let flag_name = unique_flag_name(mcp_usage::kebab_case(prop_name), &mut used_flags);
+        if let Some(val) = find_parsed_flag(&parsed, &flag_name) {
+            args_obj.insert(
+                prop_name.to_string(),
+                coerce_parse_value_with_root(val, prop_schema, &root_schema)?,
+            );
         }
     }
-
-    pool.block_on(pool.mcp_call_tool(target, tool.name.as_ref(), Value::Object(args_obj)))
-        .map_err(|e| e.to_string())
+    Ok(args_obj)
 }
 
 fn unique_flag_name(base: String, used: &mut BTreeSet<String>) -> String {
@@ -833,5 +863,50 @@ mod tests {
         assert!(
             coerce_parse_value(&ParseValue::String("not-json".into()), &arr_obj_schema).is_err()
         );
+    }
+
+    #[test]
+    fn bind_mounted_tool_args_resolves_ref_and_allof_properties() {
+        let catalog: mcp_usage::Catalog = serde_json::from_value(json!({
+            "tools": [{
+                "name": "search_docs",
+                "description": "Search with $ref and allOf",
+                "inputSchema": {
+                    "$defs": {
+                        "BaseQuery": {
+                            "type": "object",
+                            "required": ["query"],
+                            "properties": {
+                                "query": { "type": "string" }
+                            }
+                        },
+                        "PageOpts": {
+                            "type": "object",
+                            "properties": {
+                                "maxResults": { "type": "integer" }
+                            }
+                        }
+                    },
+                    "allOf": [
+                        { "$ref": "#/$defs/BaseQuery" },
+                        { "$ref": "#/$defs/PageOpts" }
+                    ]
+                }
+            }],
+            "resources": [],
+            "prompts": []
+        }))
+        .unwrap();
+        let tool = &catalog.tools[0];
+        let argv = vec![
+            "search-docs".to_string(),
+            "--query".to_string(),
+            "rust".to_string(),
+            "--max-results".to_string(),
+            "25".to_string(),
+        ];
+        let bound = bind_mounted_tool_args(tool, &argv, Map::new()).unwrap();
+        assert_eq!(bound.get("query"), Some(&json!("rust")));
+        assert_eq!(bound.get("maxResults"), Some(&json!(25)));
     }
 }

@@ -535,21 +535,43 @@ impl RpcConnection {
                                     return;
                                 }
                             }
-                            Ok(_)
-                            | Err(broadcast::error::RecvError::Lagged(_))
-                            | Err(broadcast::error::RecvError::Closed) => {}
+                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                let _ = tx
+                                    .send(Err(Error::Io(std::io::Error::other(format!(
+                                        "JSON-RPC stream lagged and skipped {skipped} notifications"
+                                    )))))
+                                    .await;
+                                return;
+                            }
+                            Ok(_) | Err(broadcast::error::RecvError::Closed) => {}
                         }
                     }
                 }
             };
-            while let Ok(event) = sub.try_recv() {
-                if event.seq > start_seq
-                    && session_id
-                        .as_deref()
-                        .is_none_or(|sid| event.session_id.as_deref() == Some(sid))
-                    && tx.send(Ok(RpcStreamItem::Event(event))).await.is_err()
-                {
-                    return;
+            loop {
+                match sub.try_recv() {
+                    Ok(event) => {
+                        if event.seq > start_seq
+                            && session_id
+                                .as_deref()
+                                .is_none_or(|sid| event.session_id.as_deref() == Some(sid))
+                            && tx.send(Ok(RpcStreamItem::Event(event))).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                        let _ = tx
+                            .send(Err(Error::Io(std::io::Error::other(format!(
+                                "JSON-RPC stream lagged and skipped {skipped} notifications"
+                            )))))
+                            .await;
+                        return;
+                    }
+                    Err(
+                        broadcast::error::TryRecvError::Empty
+                        | broadcast::error::TryRecvError::Closed,
+                    ) => break,
                 }
             }
             match result {
@@ -1098,7 +1120,7 @@ impl RpcPool {
     ) -> Result<mpsc::Receiver<Result<RpcStreamItem, Error>>, Error> {
         match target {
             Target::Stdio { .. } | Target::Ws { .. } => {
-                let conn = self.connect(target).await?;
+                let conn = self.connect_live_before_dispatch(target).await?;
                 Ok(conn.request_streaming_channel(
                     method.to_string(),
                     params,
@@ -1430,5 +1452,68 @@ mod tests {
             .expect("numeric request 2 channel must resolve")
             .expect("numeric request 2 must receive legitimate result");
         assert_eq!(result, json!({ "ok": "legitimate-numeric-2" }));
+    }
+
+    #[tokio::test]
+    async fn request_streaming_channel_propagates_broadcast_lag_as_error() {
+        let (outbound, mut out_rx) = mpsc::unbounded_channel::<Value>();
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let events = Arc::new(Mutex::new(VecDeque::new()));
+        let next_seq = Arc::new(AtomicU64::new(1));
+        let (event_tx, _) = broadcast::channel(4);
+        let conn = RpcConnection {
+            outbound,
+            next_id: Arc::new(AtomicU64::new(1)),
+            pending: pending.clone(),
+            events: events.clone(),
+            next_seq: next_seq.clone(),
+            event_tx: event_tx.clone(),
+            alive: Arc::new(AtomicBool::new(true)),
+            killer: Arc::new(Mutex::new(None)),
+            omit_jsonrpc: false,
+            request_timeout: Some(Duration::from_secs(5)),
+        };
+
+        let mut rx = conn.request_streaming_channel(
+            "demo/stream".into(),
+            json!({}),
+            None,
+            Some(Duration::from_secs(5)),
+        );
+        let req = out_rx.recv().await.expect("outbound request");
+        let id = req["id"].as_u64().expect("request id");
+
+        // Overflow the 4-slot broadcast channel before the stream task drains it.
+        for i in 0..10 {
+            dispatch_incoming(
+                json!({ "jsonrpc": "2.0", "method": "chunk", "params": { "n": i } }),
+                &pending,
+                &events,
+                &next_seq,
+                &event_tx,
+            )
+            .await;
+        }
+        dispatch_incoming(
+            json!({ "jsonrpc": "2.0", "id": id, "result": { "done": true } }),
+            &pending,
+            &events,
+            &next_seq,
+            &event_tx,
+        )
+        .await;
+
+        let mut saw_lag_err = false;
+        while let Some(item) = rx.recv().await {
+            if let Err(err) = item {
+                assert!(err.to_string().contains("lagged"), "unexpected err: {err}");
+                saw_lag_err = true;
+                break;
+            }
+        }
+        assert!(
+            saw_lag_err,
+            "stream channel must propagate RecvError::Lagged instead of silently dropping chunks"
+        );
     }
 }

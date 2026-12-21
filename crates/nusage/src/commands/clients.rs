@@ -6,13 +6,14 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use nusage_client::ClientPool;
-use nusage_client::grpc::{GrpcCallStream, GrpcOutput};
+use nusage_client::grpc::GrpcCallStream;
 use nusage_client::jsonrpc::Target as RpcTarget;
 use nusage_client::mcp::McpTarget;
 use nusage_client::ws::{WsFrame, WsKey};
 use nusage_plugin::nu_plugin::{Plugin, PluginCommand};
 use nusage_plugin::nu_protocol::{
-    LabeledError, ListStream, PipelineData, Signals, Span, Type, Value,
+    ByteStream, ByteStreamType, LabeledError, ListStream, PipelineData, ShellError, Signals, Span,
+    Type, Value,
 };
 use nusage_plugin::{Adapter, Args, CommandTree, Context, Declared, Run, value};
 use serde_json::Value as JsonValue;
@@ -27,6 +28,28 @@ use crate::client_common::{
 
 fn err_at(msg: impl Into<String>, span: Span) -> LabeledError {
     LabeledError::new(msg.into()).with_label("this call", span)
+}
+
+#[allow(clippy::result_large_err)]
+fn jsonl_byte_stream<T: serde::Serialize + Send + 'static>(
+    mut rx: tokio::sync::mpsc::Receiver<Result<T, nusage_client::Error>>,
+    span: Span,
+) -> PipelineData {
+    let iter = std::iter::from_fn(move || {
+        rx.blocking_recv().map(|item| match item {
+            Ok(v) => serde_json::to_string(&v)
+                .map(|mut line| {
+                    line.push('\n');
+                    line
+                })
+                .map_err(|e| ShellError::from(err_at(e.to_string(), span))),
+            Err(e) => Err(ShellError::from(err_at(e.to_string(), span))),
+        })
+    });
+    PipelineData::byte_stream(
+        ByteStream::from_result_iter(iter, span, Signals::empty(), ByteStreamType::String),
+        None,
+    )
 }
 
 fn req_flag_str(args: &Args, name: &str) -> Result<String, LabeledError> {
@@ -521,6 +544,9 @@ impl Run for Cmd {
                             session_id.as_deref(),
                         ))
                         .map_err(|e| err_at(e.to_string(), span))?;
+                    if raw {
+                        return Ok(jsonl_byte_stream(rx, span));
+                    }
                     let iter = std::iter::from_fn(move || {
                         rx.blocking_recv().map(|item| match item {
                             Ok(v) => match serde_json::to_value(v) {
@@ -810,7 +836,7 @@ impl Run for Cmd {
                     args.get_flag::<String>("descriptor")?.map(|p| cwd.join(p))
                 };
                 let payload = input_to_json(input, span)?;
-                if !envelope && !raw {
+                if !envelope {
                     let stream = pool
                         .block_on(pool.grpc.call_stream(
                             &endpoint,
@@ -822,7 +848,8 @@ impl Run for Cmd {
                         ))
                         .map_err(|e| err_at(e.to_string(), span))?;
                     return match stream {
-                        GrpcCallStream::Unary(v) => json_output(v, false, span),
+                        GrpcCallStream::Unary(v) => json_output(v, raw, span),
+                        GrpcCallStream::Stream(rx) if raw => Ok(jsonl_byte_stream(rx, span)),
                         GrpcCallStream::Stream(mut rx) => {
                             let iter = std::iter::from_fn(move || {
                                 rx.blocking_recv().map(|item| match item {
@@ -847,34 +874,8 @@ impl Run for Cmd {
                     payload,
                     &headers,
                 ));
-                if envelope {
-                    let val = grpc_call_envelope(outcome).map_err(|e| err_at(e, span))?;
-                    return json_output(val, raw, span);
-                }
-                let out = outcome.map_err(|e| err_at(e.to_string(), span))?;
-                match out {
-                    GrpcOutput::Unary(v) => json_output(v, raw, span),
-                    GrpcOutput::Stream(items) => {
-                        if raw {
-                            let lines = items
-                                .into_iter()
-                                .map(|v| serde_json::to_string(&v))
-                                .collect::<Result<Vec<_>, _>>()
-                                .map_err(|e| err_at(e.to_string(), span))?
-                                .join("\n");
-                            Ok(PipelineData::value(Value::string(lines, span), None))
-                        } else {
-                            let vals: Vec<Value> = items
-                                .into_iter()
-                                .map(|v| value::from_json(v, span))
-                                .collect();
-                            Ok(PipelineData::list_stream(
-                                ListStream::new(vals.into_iter(), span, Signals::empty()),
-                                None,
-                            ))
-                        }
-                    }
-                }
+                let val = grpc_call_envelope(outcome).map_err(|e| err_at(e, span))?;
+                json_output(val, raw, span)
             }
             Kind::GrpcServices => {
                 let cwd = PathBuf::from(cx.cwd()?);

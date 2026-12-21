@@ -2,7 +2,7 @@
 def "nus rpc-prepare" [req: record]: nothing -> record {
     let structure = $req.param_structure? | default "by-name"
     let params = if $structure == "by-position" {
-        let base_list = ($req.param_list? | default []) | each { nus protocol-value }
+        let base_list = ($req.param_list? | default []) | each --keep-empty { nus protocol-value }
         let body = $req.body? | default null
         let raw_idx = $req.body_index? | default null
         if $body != null {
@@ -120,6 +120,9 @@ def "nus rpc-invoke" [req: record]: nothing -> string {
         }
         let result = $parsed | get --optional result
         if ($req.streaming? | default false) {
+            if ($req.jsonl? | default false) {
+                return ({type: "result", result: $result} | to json -r)
+            }
             return ({events: [], result: $result} | to json -r)
         }
         return ($result | to json -r)
@@ -139,7 +142,19 @@ def "nus rpc-invoke" [req: record]: nothing -> string {
         }
         "null"
     } else if ($req.streaming? | default false) {
-        if $ctx.session_id != null {
+        if ($req.jsonl? | default false) {
+            if $ctx.session_id != null {
+                if $ctx.omit_jsonrpc {
+                    $params_json | nus rpc stream --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --framing $ctx.framing --headers-json $ctx.headers_json --session-id $ctx.session_id --no-jsonrpc --method $req.method --jsonl --raw
+                } else {
+                    $params_json | nus rpc stream --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --framing $ctx.framing --headers-json $ctx.headers_json --session-id $ctx.session_id --method $req.method --jsonl --raw
+                }
+            } else if $ctx.omit_jsonrpc {
+                $params_json | nus rpc stream --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --framing $ctx.framing --headers-json $ctx.headers_json --no-jsonrpc --method $req.method --jsonl --raw
+            } else {
+                $params_json | nus rpc stream --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --framing $ctx.framing --headers-json $ctx.headers_json --method $req.method --jsonl --raw
+            }
+        } else if $ctx.session_id != null {
             if $ctx.omit_jsonrpc {
                 $params_json | nus rpc stream --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --framing $ctx.framing --headers-json $ctx.headers_json --session-id $ctx.session_id --no-jsonrpc --method $req.method --raw
             } else {

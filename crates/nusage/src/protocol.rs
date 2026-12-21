@@ -237,6 +237,10 @@ fn wrapper(
                     *omit_jsonrpc,
                     auths,
                     rpc_call,
+                    command
+                        .structured
+                        .as_ref()
+                        .is_some_and(|s| s.framing == nusage_model::Framing::Jsonl),
                     carried,
                 )?],
             ),
@@ -534,6 +538,10 @@ fn wrapper(
                             *omit_jsonrpc,
                             auths,
                             rpc_call,
+                            command
+                                .structured
+                                .as_ref()
+                                .is_some_and(|s| s.framing == nusage_model::Framing::Jsonl),
                             carried,
                         )?],
                     )?,
@@ -871,6 +879,7 @@ fn rpc_record(
     omit_jsonrpc: bool,
     auths: &[Auth],
     op: &RpcCall,
+    jsonl: bool,
     carried: Ident,
 ) -> Result<Expr, SyntaxError> {
     let transport_str = match transport {
@@ -917,6 +926,9 @@ fn rpc_record(
     ];
     if op.streaming {
         fields.push(("streaming".to_string(), Expr::Raw("true".to_string())));
+    }
+    if jsonl {
+        fields.push(("jsonl".to_string(), Expr::Raw("true".to_string())));
     }
     if op.event {
         fields.push(("event".to_string(), Expr::Raw("true".to_string())));

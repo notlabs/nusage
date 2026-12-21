@@ -6853,7 +6853,6 @@ fn mcp_client_handler_receives_progress_list_changed_resource_templates_and_oaut
 #[test]
 fn incremental_grpc_and_rpc_streaming_channels_yield_items_without_full_buffering() {
     use nusage_client::grpc::GrpcCallStream;
-    use nusage_client::jsonrpc::RpcStreamItem;
 
     // 1. Incremental gRPC server-streaming channel.
     let bytes = echo_descriptor_bytes();
@@ -6918,27 +6917,34 @@ fn incremental_grpc_and_rpc_streaming_channels_yield_items_without_full_bufferin
     let _ = std::fs::remove_dir_all(&dir);
 
     // 2. Incremental JSON-RPC streaming channel yields notifications before final result.
-    let script = r#"awk '/"method"/ { id = 0; if (match($0, /"id":[0-9]+/)) { id = substr($0, RSTART + 5, RLENGTH - 5) + 0 } print "{\"jsonrpc\":\"2.0\",\"method\":\"chunk\",\"params\":{\"n\":1}}"; print "{\"jsonrpc\":\"2.0\",\"method\":\"chunk\",\"params\":{\"n\":2}}"; print "{\"jsonrpc\":\"2.0\",\"id\":" id ",\"result\":{\"done\":true}}"; fflush() }'"#;
-    let target = RpcTarget::Stdio {
-        command: "sh".into(),
-        args: vec!["-c".into(), script.into()],
-        framing: Framing::Ndjson,
-    };
-    let mut rx = pool
-        .block_on(
-            pool.rpc
-                .call_streaming_channel(&target, "demo/stream", json!({}), None),
-        )
-        .unwrap();
-    let mut items = Vec::new();
-    pool.block_on(async {
-        while let Some(item) = rx.recv().await {
-            items.push(item.unwrap());
-        }
-    });
-    assert_eq!(items.len(), 3, "{items:?}");
-    assert!(matches!(&items[0], RpcStreamItem::Event(e) if e.params["n"] == json!(1)));
-    assert!(matches!(&items[1], RpcStreamItem::Event(e) if e.params["n"] == json!(2)));
-    assert!(matches!(&items[2], RpcStreamItem::Result { result } if result["done"] == json!(true)));
-    let _ = pool.block_on(pool.rpc.close(None));
+    #[cfg(unix)]
+    {
+        use nusage_client::jsonrpc::RpcStreamItem;
+
+        let script = r#"awk '/"method"/ { id = 0; if (match($0, /"id":[0-9]+/)) { id = substr($0, RSTART + 5, RLENGTH - 5) + 0 } print "{\"jsonrpc\":\"2.0\",\"method\":\"chunk\",\"params\":{\"n\":1}}"; print "{\"jsonrpc\":\"2.0\",\"method\":\"chunk\",\"params\":{\"n\":2}}"; print "{\"jsonrpc\":\"2.0\",\"id\":" id ",\"result\":{\"done\":true}}"; fflush() }'"#;
+        let target = RpcTarget::Stdio {
+            command: "sh".into(),
+            args: vec!["-c".into(), script.into()],
+            framing: Framing::Ndjson,
+        };
+        let mut rx = pool
+            .block_on(
+                pool.rpc
+                    .call_streaming_channel(&target, "demo/stream", json!({}), None),
+            )
+            .unwrap();
+        let mut items = Vec::new();
+        pool.block_on(async {
+            while let Some(item) = rx.recv().await {
+                items.push(item.unwrap());
+            }
+        });
+        assert_eq!(items.len(), 3, "{items:?}");
+        assert!(matches!(&items[0], RpcStreamItem::Event(e) if e.params["n"] == json!(1)));
+        assert!(matches!(&items[1], RpcStreamItem::Event(e) if e.params["n"] == json!(2)));
+        assert!(
+            matches!(&items[2], RpcStreamItem::Result { result } if result["done"] == json!(true))
+        );
+        let _ = pool.block_on(pool.rpc.close(None));
+    }
 }

@@ -35,6 +35,7 @@ nuon.workspace = true
 nix = { version = "0.32", features = ["process", "signal", "term"] }
 
 [dev-dependencies]
+openapi-usage = { path = "../openapi-usage" }
 tempfile = "3"
 nu-parser.workspace = true
 nu-protocol.workspace = true

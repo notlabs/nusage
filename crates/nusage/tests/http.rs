@@ -365,3 +365,89 @@ let s2 = (files search --no-color)
     assert_eq!(parsed["bin_type"], serde_json::json!("binary"));
     assert_eq!(parsed["bin_hex"], serde_json::json!("0001FEFF42"));
 }
+
+#[test]
+fn extracted_openapi_boolean_params_send_explicit_false() {
+    if Command::new("nu").arg("--version").output().is_err() {
+        assert!(
+            std::env::var("CI").as_deref() != Ok("true"),
+            "nu is not on PATH"
+        );
+        eprintln!("skipped: nu is not on PATH");
+        return;
+    }
+
+    let doc = serde_json::json!({
+        "openapi": "3.1.0",
+        "info": { "title": "Flags API", "version": "1.0.0" },
+        "paths": {
+            "/items": {
+                "get": {
+                    "operationId": "listItems",
+                    "parameters": [
+                        {
+                            "name": "active",
+                            "in": "query",
+                            "schema": { "type": "boolean" }
+                        },
+                        {
+                            "name": "X-Debug",
+                            "in": "header",
+                            "schema": { "type": "boolean" }
+                        }
+                    ],
+                    "responses": {
+                        "200": { "description": "OK" }
+                    }
+                }
+            }
+        }
+    });
+
+    let transformed = openapi_usage::transform(&doc, &openapi_usage::Options::default()).unwrap();
+    assert!(
+        transformed.spec.contains(r#"arg (bool)"<ACTIVE>""#),
+        "{}",
+        transformed.spec
+    );
+
+    let dir = std::env::temp_dir().join(format!("nusage-openapi-bool-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let spec_path = dir.join("flags.usage.kdl");
+    let http_path = dir.join("flags.http.kdl");
+    let mod_path = dir.join("flags.nu");
+    std::fs::write(&spec_path, &transformed.spec).unwrap();
+    std::fs::write(&http_path, &transformed.http).unwrap();
+    let generated =
+        nusage::generate_with(&spec_path, Some(&mod_path), &[], Some(&http_path)).unwrap();
+    std::fs::write(&mod_path, &generated).unwrap();
+
+    let (url, server) = serve(vec![(200, "ok"), (200, "ok")]);
+    let script = format!(
+        r#"use {mod_lit} *
+let a = (flags-api list-items --active false --x-debug false)
+let b = (flags-api list-items --active true)
+[$a $b] | to json -r
+"#,
+        mod_lit = nuon_string(&mod_path.to_string_lossy())
+    );
+    let output = Command::new("nu")
+        .args(["-n", "-c", &script])
+        .env("FLAGS_API_URL", &url)
+        .output()
+        .unwrap();
+    let seen = server.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(seen[0].line, "GET /items?active=false HTTP/1.1");
+    assert_eq!(seen[0].header("x-debug"), Some("false"));
+    assert_eq!(seen[1].line, "GET /items?active=true HTTP/1.1");
+    assert_eq!(seen[1].header("x-debug"), None);
+}

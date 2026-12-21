@@ -38,14 +38,15 @@ def "nus protocol-auth" [service: string, auth: list, --lowercase]: nothing -> r
     }
 }
 
-# Normalize a protocol payload value: datetimes become RFC3339 strings; nested lists/records recurse.
+# Normalize a protocol payload value: datetimes become RFC3339 strings; nested lists/records recurse
+# while preserving positional `null` list entries and explicit `null` fields inside records/bodies.
 def "nus protocol-value" []: any -> any {
     let value = $in
     match ($value | describe --detailed | get type) {
         "datetime" => ($value | format date "%+")
-        "list" => ($value | each { nus protocol-value })
+        "list" | "table" => ($value | each --keep-empty { nus protocol-value })
         "record" => (
-            $value | transpose k v | where v != null | reduce --fold {} {|row, acc|
+            $value | transpose k v | reduce --fold {} {|row, acc|
                 $acc | insert $row.k ($row.v | nus protocol-value)
             }
         )
