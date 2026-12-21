@@ -405,7 +405,7 @@ cmd "disc-mapping-sibling" {
       "type": "object",
       "required": ["kind", "at"],
       "properties": {
-        "kind": {"type": "string"},
+        "kind": {"const": "evt"},
         "at": {"type": "string", "format": "date-time"}
       }
     },
@@ -413,7 +413,7 @@ cmd "disc-mapping-sibling" {
       "type": "object",
       "required": ["kind", "n"],
       "properties": {
-        "kind": {"type": "string"},
+        "kind": {"const": "cnt"},
         "n": {"type": "integer"}
       }
     }
@@ -581,6 +581,79 @@ cmd "incompat-enum-opt" {
 {
   "type": "object",
   "properties": {"x": {"type": "integer", "enum": ["hello"]}}
+}
+"""#
+    }
+}
+
+cmd "scoped-union-ab" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "allOf": [
+    {"$id":"https://test.example/a","$defs":{"N":{"type":"integer"}},"oneOf":[{"$ref":"#/$defs/N"}]},
+    {"$id":"https://test.example/b","$defs":{"N":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}},"oneOf":[{"$ref":"#/$defs/N"}]}
+  ]
+}
+"""#
+    }
+}
+
+cmd "scoped-union-ba" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "allOf": [
+    {"$id":"https://test.example/b","$defs":{"N":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}},"oneOf":[{"$ref":"#/$defs/N"}]},
+    {"$id":"https://test.example/a","$defs":{"N":{"type":"integer"}},"oneOf":[{"$ref":"#/$defs/N"}]}
+  ]
+}
+"""#
+    }
+}
+
+cmd "container-const-obj" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "object",
+  "properties": {"n": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}},
+  "const": {"n": 1}
+}
+"""#
+    }
+}
+
+cmd "container-enum-obj" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "object",
+  "properties": {"n": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}},
+  "enum": [{"n": 1}]
+}
+"""#
+    }
+}
+
+cmd "container-const-arr" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "array",
+  "items": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}},
+  "const": [1]
+}
+"""#
+    }
+}
+
+cmd "overlap-oneof-opt" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "object",
+  "properties": {"x": {"oneOf": [{"type": ["string", "null"]}, {"type": "null"}]}}
 }
 """#
     }
@@ -997,6 +1070,41 @@ cmd "incompat-enum-opt" {
     // 23. Re-review #2 blocker 8: optional property with incompatible non-empty enum allows `{}`.
     let v = run_module_cmd(&bin_dir, &module_path, "demo incompat-enum-opt", "{}");
     assert!(v.as_record().unwrap().is_empty());
+
+    // 24. Re-review #3 blocker 1: identical unions in different `$id` resources preserve
+    // conversions in both `[a, b]` and `[b, a]` branch orders.
+    let v = run_module_cmd(&bin_dir, &module_path, "demo scoped-union-ab", "1");
+    assert_eq!(v.as_duration().unwrap(), 1_000_000);
+    let v = run_module_cmd(&bin_dir, &module_path, "demo scoped-union-ba", "1");
+    assert_eq!(v.as_duration().unwrap(), 1_000_000);
+
+    // 25. Re-review #3 blocker 4: container-level `const` and `enum` preserve nested conversions.
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo container-const-obj",
+        r#"{"n": 1}"#,
+    );
+    assert_eq!(
+        v.as_record().unwrap()["n"].as_duration().unwrap(),
+        1_000_000
+    );
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo container-enum-obj",
+        r#"{"n": 1}"#,
+    );
+    assert_eq!(
+        v.as_record().unwrap()["n"].as_duration().unwrap(),
+        1_000_000
+    );
+    let v = run_module_cmd(&bin_dir, &module_path, "demo container-const-arr", "[1]");
+    assert_eq!(v.as_list().unwrap()[0].as_duration().unwrap(), 1_000_000);
+
+    // 26. Re-review #3 blocker 5: optional field with overlapping `oneOf` arms decodes `{}` cleanly.
+    let v = run_module_cmd(&bin_dir, &module_path, "demo overlap-oneof-opt", "{}");
+    assert!(v.as_record().unwrap()["x"].is_nothing());
 }
 
 fn run_schema_value(schema: &str, nuon_input: &str) -> std::process::Output {
@@ -1095,8 +1203,10 @@ fn schema_value_cli_enforces_all_soundness_boundaries() {
         );
     }
 
-    // Blocker 3: conversion from invalid discriminator branch A never authorizes native leaf under B.
-    let disc_schema = r##"{
+    // Blocker 3 & Re-review #3 blocker 3:
+    // (a) Ambiguous open-string discriminator is rejected at shape derivation (`ConvertedInUnion`)
+    //     by both `nusage::generate` and `nus schema-value`.
+    let ambiguous_disc = r##"{
         "$defs": {
             "A": {
                 "type": "object",
@@ -1113,6 +1223,52 @@ fn schema_value_cli_enforces_all_soundness_boundaries() {
                 "additionalProperties": false,
                 "properties": {
                     "kind": {"type": "string"},
+                    "n": {"type": "integer"}
+                }
+            }
+        },
+        "discriminator": {
+            "propertyName": "kind",
+            "mapping": {"a": "#/$defs/A", "b": "#/$defs/B"}
+        },
+        "oneOf": [{"$ref": "#/$defs/A"}, {"$ref": "#/$defs/B"}]
+    }"##;
+    let ambig_dir = tempfile::tempdir().unwrap();
+    let ambig_spec = ambig_dir.path().join("ambig-disc.usage.kdl");
+    fs::write(
+        &ambig_spec,
+        format!(
+            "name \"ambig\"\nbin \"ambig\"\ncmd \"x\" {{\n  output \"json\" framing=\"json\" default=#true {{\n    schema #\"\"\"\n{ambiguous_disc}\n\"\"\"#\n  }}\n}}\n"
+        ),
+    )
+    .unwrap();
+    assert!(nusage::generate(&ambig_spec, None).is_err());
+    assert_eq!(
+        run_schema_value(ambiguous_disc, r#"{kind: "a", n: 1}"#)
+            .status
+            .code(),
+        Some(2)
+    );
+
+    // (b) Unambiguous discriminated union (disjoint `const` tags) accepts valid A/B and rejects
+    //     invalid branch combinations.
+    let disc_schema = r##"{
+        "$defs": {
+            "A": {
+                "type": "object",
+                "required": ["kind", "n", "extra"],
+                "properties": {
+                    "kind": {"const": "a"},
+                    "n": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}},
+                    "extra": {"type": "integer"}
+                }
+            },
+            "B": {
+                "type": "object",
+                "required": ["kind", "n"],
+                "additionalProperties": false,
+                "properties": {
+                    "kind": {"const": "b"},
                     "n": {"type": "integer"}
                 }
             }
@@ -1144,6 +1300,16 @@ fn schema_value_cli_enforces_all_soundness_boundaries() {
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&ok_a.stdout).unwrap(),
         serde_json::json!({"kind": "a", "n": 1, "extra": 1})
+    );
+    let ok_b = run_schema_value(disc_schema, r#"{kind: "b", n: 1}"#);
+    assert!(
+        ok_b.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_b.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_b.stdout).unwrap(),
+        serde_json::json!({"kind": "b", "n": 1})
     );
 
     // Blocker 5: converted discriminator is consistently rejected by both `nusage::generate` and
@@ -1419,4 +1585,99 @@ fn schema_value_cli_enforces_all_soundness_boundaries() {
     // Non-blocking RFC 3339 `format: "duration"` rejects fractional and negative durations.
     assert_eq!(run_schema_value(iso_dur, "500ms").status.code(), Some(1));
     assert_eq!(run_schema_value(iso_dur, "-1sec").status.code(), Some(1));
+
+    // Re-review #3 blocker 1: identical unions in different `$id` resources in both orders.
+    let scoped_ab = r##"{"allOf":[{"$id":"https://test.example/a","$defs":{"N":{"type":"integer"}},"oneOf":[{"$ref":"#/$defs/N"}]},{"$id":"https://test.example/b","$defs":{"N":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}},"oneOf":[{"$ref":"#/$defs/N"}]}]}"##;
+    let scoped_ba = r##"{"allOf":[{"$id":"https://test.example/b","$defs":{"N":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}},"oneOf":[{"$ref":"#/$defs/N"}]},{"$id":"https://test.example/a","$defs":{"N":{"type":"integer"}},"oneOf":[{"$ref":"#/$defs/N"}]}]}"##;
+    for s in [scoped_ab, scoped_ba] {
+        let ok = run_schema_value(s, "1ms");
+        assert!(
+            ok.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&ok.stdout).trim(), "1");
+        assert_eq!(run_schema_value(s, "1").status.code(), Some(1));
+    }
+
+    // Re-review #3 blocker 2: conditional literal restoration against provisional wire JSON.
+    let b64_if = r#"{"type":"string","contentEncoding":"base64url","if":{"type":"string"},"then":{"const":"AQ=="}}"#;
+    let ok_b64_if = run_schema_value(b64_if, "0x[01]");
+    assert!(
+        ok_b64_if.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_b64_if.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ok_b64_if.stdout).trim(),
+        r#""AQ==""#
+    );
+
+    let sibling_dur_if = r#"{"type":"object","required":["ms","tok"],"properties":{"ms":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}},"tok":{"type":"string","contentEncoding":"base64url"}},"if":{"properties":{"ms":{"const":5}}},"then":{"properties":{"tok":{"const":"AQ=="}}}}"#;
+    let ok_sib_if = run_schema_value(sibling_dur_if, "{ms: 5ms, tok: 0x[01]}");
+    assert!(
+        ok_sib_if.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_sib_if.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_sib_if.stdout).unwrap(),
+        serde_json::json!({"ms": 5, "tok": "AQ=="})
+    );
+
+    // Re-review #3 blocker 4: container-level `const`/`enum` preserve nested conversions.
+    for container_obj in [
+        r#"{"type":"object","properties":{"n":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}},"const":{"n":1}}"#,
+        r#"{"type":"object","properties":{"n":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}},"enum":[{"n":1}]}"#,
+    ] {
+        let ok = run_schema_value(container_obj, "{n: 1ms}");
+        assert!(
+            ok.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&ok.stdout).unwrap(),
+            serde_json::json!({"n": 1})
+        );
+        assert_eq!(
+            run_schema_value(container_obj, "{n: 1}").status.code(),
+            Some(1)
+        );
+    }
+    let container_arr = r#"{"type":"array","items":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}},"const":[1]}"#;
+    let ok_arr = run_schema_value(container_arr, "[1ms]");
+    assert!(
+        ok_arr.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_arr.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_arr.stdout).unwrap(),
+        serde_json::json!([1])
+    );
+
+    // Re-review #3 blocker 5: optional field with overlapping `oneOf` strips synthetic `null`.
+    let overlap_oneof = r#"{"type":"object","properties":{"x":{"oneOf":[{"type":["string","null"]},{"type":"null"}]}}}"#;
+    let ok_overlap = run_schema_value(overlap_oneof, "{x: null}");
+    assert!(
+        ok_overlap.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_overlap.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ok_overlap.stdout).trim(), "{}");
+
+    // Re-review #3 blocker 6: 100 rows of `{x: 1ms, y: 1ms}` against `items.anyOf` rejects promptly.
+    let items_anyof = r#"{"type":"array","items":{"anyOf":[{"properties":{"x":{"type":"integer"}}},{"properties":{"y":{"type":"integer"}}}]}}"#;
+    let rows_nuon = format!("[{}]", vec!["{x: 1ms, y: 1ms}"; 100].join(", "));
+    let start = std::time::Instant::now();
+    assert_eq!(
+        run_schema_value(items_anyof, &rows_nuon).status.code(),
+        Some(1)
+    );
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "100-row schema-value took {:?}",
+        start.elapsed()
+    );
 }

@@ -320,6 +320,15 @@ enum MergedItems {
 }
 
 #[derive(Clone)]
+struct ScopedUnion {
+    keyword: &'static str,
+    raw: Json,
+    resource_ptr: String,
+    refs: Vec<String>,
+    members: Vec<ScopedSchema>,
+}
+
+#[derive(Clone)]
 struct MergedNode {
     branches: Vec<ScopedBranch>,
     ty: Option<Json>,
@@ -331,9 +340,7 @@ struct MergedNode {
     x_nu: Option<Json>,
     format: Option<String>,
     content_encoding: Option<String>,
-    discriminator: Option<Json>,
-    any_of: Option<(Json, Vec<ScopedSchema>)>,
-    one_of: Option<(Json, Vec<ScopedSchema>)>,
+    unions: Vec<ScopedUnion>,
     properties: Option<Vec<(String, SchemaExpr)>>,
     has_additional_properties: bool,
     additional_properties: Option<(SchemaExpr, Vec<String>)>,
@@ -752,11 +759,8 @@ impl Reader<'_> {
     }
 
     fn eval_merged(&mut self, merged: &MergedNode, place: &Place) -> Result<String, Error> {
-        if let Some((_, members)) = &merged.any_of {
-            return self.union("anyOf", members, merged, place);
-        }
-        if let Some((_, members)) = &merged.one_of {
-            return self.union("oneOf", members, merged, place);
+        if let Some(target_union) = merged.unions.iter().min_by_key(|u| u.members.len()) {
+            return self.union(target_union, merged, place);
         }
         let mut types: Vec<&str> = Vec::new();
         match merged.ty.as_ref() {
@@ -800,15 +804,7 @@ impl Reader<'_> {
             if matched.iter().all(|val| val.is_null()) {
                 return Ok("nothing".to_string());
             }
-            if let Some(nu) = &merged.x_nu {
-                return self.counted(nu, ty, place);
-            }
-            if let Some(converted) =
-                self.string_conversion_for_literals(merged, ty, &matched, place)?
-            {
-                return Ok(converted);
-            }
-            return Ok(oneof(matched.into_iter().map(literal_type).collect()));
+            return self.eval_literals(merged, ty, &matched, "enum", place);
         }
         if let Some(value) = &merged.const_value {
             if let Some(t) = ty
@@ -822,15 +818,7 @@ impl Reader<'_> {
             if value.is_null() {
                 return Ok("nothing".to_string());
             }
-            if let Some(nu) = &merged.x_nu {
-                return self.counted(nu, ty, place);
-            }
-            if let Some(converted) =
-                self.string_conversion_for_literals(merged, ty, &[value], place)?
-            {
-                return Ok(converted);
-            }
-            return Ok(literal_type(value));
+            return self.eval_literals(merged, ty, &[value], "const", place);
         }
         if let Some(nu) = &merged.x_nu {
             if ty == Some("null") {
@@ -861,6 +849,143 @@ impl Reader<'_> {
             }
             None => Ok("any".to_string()),
         }
+    }
+
+    /// Evaluate `enum`/`const` schemas without short-circuiting structural derivation on objects or arrays, so nested conversions and fills are preserved while structurally unsatisfiable container literals are still rejected.
+    fn eval_literals(
+        &mut self,
+        merged: &MergedNode,
+        ty: Option<&str>,
+        matched: &[&Json],
+        keyword: &str,
+        place: &Place,
+    ) -> Result<String, Error> {
+        let has_null = matched.iter().any(|val| val.is_null());
+        let has_obj = matched.iter().any(|val| val.is_object());
+        let has_arr = matched.iter().any(|val| val.is_array());
+        let has_scalar = matched
+            .iter()
+            .any(|val| !val.is_null() && !val.is_object() && !val.is_array());
+
+        if has_obj && !has_arr && !has_scalar {
+            let any_valid_obj = matched.iter().any(|val| {
+                val.as_object()
+                    .is_some_and(|obj| self.object_literal_compatible(merged, obj, place))
+            });
+            if !any_valid_obj {
+                if has_null {
+                    return Ok("nothing".to_string());
+                }
+                return Err(Error::Unsatisfiable {
+                    place: place.describe(),
+                    keyword: keyword.to_string(),
+                });
+            }
+            let obj_ty = self.object(merged, &place.or_null(has_null))?;
+            return Ok(if has_null {
+                oneof(vec![obj_ty, "nothing".to_string()])
+            } else {
+                obj_ty
+            });
+        }
+
+        if has_arr && !has_obj && !has_scalar {
+            let prefix_len = merged.prefix_items.as_ref().map_or(0, Vec::len);
+            let any_valid_arr = matched.iter().any(|val| {
+                val.as_array().is_some_and(|arr| {
+                    merged.min_items.is_none_or(|min| (arr.len() as u64) >= min)
+                        && merged.max_items.is_none_or(|max| (arr.len() as u64) <= max)
+                        && !(matches!(merged.items, Some(MergedItems::False))
+                            && arr.len() > prefix_len)
+                })
+            });
+            if !any_valid_arr {
+                if has_null {
+                    return Ok("nothing".to_string());
+                }
+                return Err(Error::Unsatisfiable {
+                    place: place.describe(),
+                    keyword: keyword.to_string(),
+                });
+            }
+            let arr_ty = self.array(merged, &place.or_null(has_null))?;
+            return Ok(if has_null {
+                oneof(vec![arr_ty, "nothing".to_string()])
+            } else {
+                arr_ty
+            });
+        }
+
+        if has_obj || has_arr {
+            let mut inferred_types: Vec<&str> = Vec::new();
+            for val in matched {
+                let kind = match val {
+                    Json::Null => "null",
+                    Json::Bool(_) => "boolean",
+                    Json::String(_) => "string",
+                    Json::Object(_) => "object",
+                    Json::Array(_) => "array",
+                    Json::Number(n) if n.is_i64() || n.is_u64() => "integer",
+                    Json::Number(_) => "number",
+                };
+                if !inferred_types.contains(&kind) {
+                    inferred_types.push(kind);
+                }
+            }
+            if inferred_types.contains(&"number") && inferred_types.contains(&"integer") {
+                inferred_types.retain(|t| *t != "integer");
+            }
+            return self.multi_type(merged, &inferred_types, place);
+        }
+
+        if let Some(nu) = &merged.x_nu {
+            return self.counted(nu, ty, place);
+        }
+        if let Some(converted) = self.string_conversion_for_literals(merged, ty, matched, place)? {
+            return Ok(converted);
+        }
+        Ok(oneof(matched.iter().map(|val| literal_type(val)).collect()))
+    }
+
+    fn object_literal_compatible(
+        &self,
+        merged: &MergedNode,
+        obj: &serde_json::Map<String, Json>,
+        place: &Place,
+    ) -> bool {
+        if !merged.required.iter().all(|req| obj.contains_key(req)) {
+            return false;
+        }
+        for key in obj.keys() {
+            for b in &merged.branches {
+                let prop = b
+                    .object
+                    .get("properties")
+                    .and_then(Json::as_object)
+                    .and_then(|props| props.get(key));
+                if prop == Some(&Json::Bool(false)) {
+                    return false;
+                }
+                let mut matched_local = prop.is_some();
+                if let Some(patterns) = b.object.get("patternProperties").and_then(Json::as_object)
+                {
+                    for (pat, pat_schema) in patterns {
+                        if pattern_matches(pat, key, place).unwrap_or(false) {
+                            matched_local = true;
+                            if pat_schema == &Json::Bool(false) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                if !matched_local
+                    && b.object.get("additionalProperties") == Some(&Json::Bool(false))
+                {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     fn multi_type(
@@ -1187,9 +1312,7 @@ impl Reader<'_> {
         let mut x_nu: Option<Json> = None;
         let mut format: Option<String> = None;
         let mut content_encoding: Option<String> = None;
-        let mut discriminator: Option<Json> = None;
-        let mut any_of: Option<(Json, Vec<ScopedSchema>)> = None;
-        let mut one_of: Option<(Json, Vec<ScopedSchema>)> = None;
+        let mut unions: Vec<ScopedUnion> = Vec::new();
 
         for branch in branches {
             validate_local_x_nu(&branch.object, place)?;
@@ -1320,50 +1443,33 @@ impl Reader<'_> {
                             }
                         }
                     }
-                    "discriminator" => match &discriminator {
-                        None => discriminator = Some(value.clone()),
-                        Some(before) if before == value => {}
-                        Some(_) => return Err(unsatisfiable("discriminator")),
-                    },
-                    "anyOf" => {
+                    "anyOf" | "oneOf" => {
+                        let kw: &'static str = if keyword == "anyOf" { "anyOf" } else { "oneOf" };
                         if let Some(arr) = value.as_array() {
-                            match &any_of {
-                                None => {
-                                    let scoped = arr
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(i, m)| ScopedSchema {
-                                            schema: m.clone(),
-                                            pointer: format!("{}/anyOf/{i}", branch.pointer),
-                                            resource_ptr: branch.resource_ptr.clone(),
-                                            refs: branch.refs.clone(),
-                                        })
-                                        .collect();
-                                    any_of = Some((value.clone(), scoped));
-                                }
-                                Some((before, _)) if before == value => {}
-                                Some(_) => return Err(unsatisfiable("anyOf")),
-                            }
-                        }
-                    }
-                    "oneOf" => {
-                        if let Some(arr) = value.as_array() {
-                            match &one_of {
-                                None => {
-                                    let scoped = arr
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(i, m)| ScopedSchema {
-                                            schema: m.clone(),
-                                            pointer: format!("{}/oneOf/{i}", branch.pointer),
-                                            resource_ptr: branch.resource_ptr.clone(),
-                                            refs: branch.refs.clone(),
-                                        })
-                                        .collect();
-                                    one_of = Some((value.clone(), scoped));
-                                }
-                                Some((before, _)) if before == value => {}
-                                Some(_) => return Err(unsatisfiable("oneOf")),
+                            let duplicate = unions.iter().any(|existing| {
+                                existing.keyword == kw
+                                    && existing.raw == *value
+                                    && existing.resource_ptr == branch.resource_ptr
+                                    && existing.refs == branch.refs
+                            });
+                            if !duplicate {
+                                let members = arr
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, m)| ScopedSchema {
+                                        schema: m.clone(),
+                                        pointer: format!("{}/{kw}/{i}", branch.pointer),
+                                        resource_ptr: branch.resource_ptr.clone(),
+                                        refs: branch.refs.clone(),
+                                    })
+                                    .collect();
+                                unions.push(ScopedUnion {
+                                    keyword: kw,
+                                    raw: value.clone(),
+                                    resource_ptr: branch.resource_ptr.clone(),
+                                    refs: branch.refs.clone(),
+                                    members,
+                                });
                             }
                         }
                     }
@@ -1739,9 +1845,7 @@ impl Reader<'_> {
             x_nu,
             format,
             content_encoding,
-            discriminator,
-            any_of,
-            one_of,
+            unions,
             properties,
             has_additional_properties,
             additional_properties,
@@ -1754,24 +1858,55 @@ impl Reader<'_> {
 
     fn union(
         &mut self,
-        keyword: &str,
-        members: &[ScopedSchema],
+        target: &ScopedUnion,
         merged: &MergedNode,
         place: &Place,
     ) -> Result<String, Error> {
+        let keyword = target.keyword;
+        let members = &target.members;
         if members.is_empty() {
             return Err(Error::EmptyUnion {
                 place: place.describe(),
                 keyword: keyword.to_string(),
             });
         }
-        // Apply constraining sibling keywords sitting beside `anyOf`/`oneOf` to each member while
-        // preserving each member's original `$ref` identity and per-branch ref ancestry.
+        // Apply constraining sibling keywords sitting beside this union to each member while
+        // preserving each member's original `$ref` identity, per-branch ref ancestry, and any
+        // distinct sibling unions (including identical raw unions in different `$id` resources).
+        let matches_target = |b: &ScopedBranch, k: &str, v: &Json| -> bool {
+            k == keyword
+                && v == &target.raw
+                && b.resource_ptr == target.resource_ptr
+                && b.refs == target.refs
+        };
+        let mut target_discriminator: Option<&Json> = None;
+        let mut unionless_discriminator: Option<&Json> = None;
         let mut sibling_branches: Vec<ScopedBranch> = Vec::new();
         for b in &merged.branches {
+            let owns_target = b
+                .object
+                .get(keyword)
+                .is_some_and(|v| matches_target(b, keyword, v));
+            let has_other_union = b
+                .object
+                .iter()
+                .any(|(k, v)| (k == "anyOf" || k == "oneOf") && !matches_target(b, k, v));
+            if let Some(disc) = b.object.get("discriminator") {
+                if owns_target {
+                    target_discriminator = Some(disc);
+                } else if !has_other_union {
+                    unionless_discriminator = Some(disc);
+                }
+            }
             let mut stripped = serde_json::Map::new();
             for (k, v) in &b.object {
-                if k != keyword && k != "discriminator" && is_constraining_keyword(k) {
+                if matches_target(b, k, v) {
+                    continue;
+                }
+                if k == "discriminator" && !has_other_union {
+                    continue;
+                }
+                if is_constraining_keyword(k) {
                     stripped.insert(k.clone(), v.clone());
                 }
             }
@@ -1784,6 +1919,7 @@ impl Reader<'_> {
                 });
             }
         }
+        let disc_for_union = target_discriminator.or(unionless_discriminator);
 
         let mut effective = Vec::new();
         for member in members {
@@ -1817,9 +1953,7 @@ impl Reader<'_> {
                         x_nu: None,
                         format: None,
                         content_encoding: None,
-                        discriminator: None,
-                        any_of: None,
-                        one_of: None,
+                        unions: Vec::new(),
                         properties: None,
                         has_additional_properties: false,
                         additional_properties: None,
@@ -1888,7 +2022,7 @@ impl Reader<'_> {
         }
 
         if let Some((disc_field, branch_tags)) =
-            self.detect_discriminator(merged.discriminator.as_ref(), &effective, &non_null_indices)
+            self.detect_discriminator(disc_for_union, &effective, &non_null_indices)
         {
             let mut types = Vec::new();
             let mut first_unsat = None;
@@ -1922,14 +2056,19 @@ impl Reader<'_> {
         }
 
         let member_place = base_place.undiscriminated_member();
+        let fills_before = self.fills.len();
         let before = self.conversions.len();
         let mut types = Vec::new();
+        let mut surviving_indices = Vec::new();
         let mut first_unsat = None;
-        for member in &effective {
+        for (idx, member) in effective.iter().enumerate() {
             let fills_len = self.fills.len();
             let convs_len = self.conversions.len();
             match self.eval_merged(&member.merged, &member_place) {
-                Ok(t) => types.push(t),
+                Ok(t) => {
+                    types.push(t);
+                    surviving_indices.push(idx);
+                }
                 Err(err @ Error::Unsatisfiable { .. }) => {
                     self.fills.truncate(fills_len);
                     self.conversions.truncate(convs_len);
@@ -1946,8 +2085,321 @@ impl Reader<'_> {
                 keyword: keyword.to_string(),
             }));
         }
+        let surviving_non_null = surviving_indices
+            .iter()
+            .filter(|&&idx| !is_null_merged(&effective[idx].merged))
+            .count();
+        if surviving_indices.len() < effective.len() && surviving_non_null <= 1 {
+            // Other members collapsed to `Unsatisfiable` (e.g. via nested union intersection),
+            // leaving at most one non-null shape; re-evaluate cleanly without undiscriminated-union restriction.
+            self.fills.truncate(fills_before);
+            self.conversions.truncate(before);
+            let surviving_nullable = surviving_indices
+                .iter()
+                .any(|&idx| is_null_merged(&effective[idx].merged));
+            let single_place = place.or_null(surviving_nullable);
+            let mut single_types = Vec::new();
+            for idx in surviving_indices {
+                single_types.push(self.eval_merged(&effective[idx].merged, &single_place)?);
+            }
+            return Ok(oneof(single_types));
+        }
         self.converted_in_union(&member_place, before)?;
         Ok(oneof(types))
+    }
+
+    /// Whether `branch` emits any post-decode conversion anywhere inside it (probed in isolation).
+    fn branch_has_conversions(&self, branch: &MergedNode) -> bool {
+        let mut probe = Reader {
+            root: self.root,
+            fills: Vec::new(),
+            conversions: Vec::new(),
+        };
+        match probe.eval_merged(branch, &Place::top()) {
+            Ok(_) => !probe.conversions.is_empty(),
+            Err(_) => true,
+        }
+    }
+
+    /// Collect all `ScopedSchema` constraints applying to property `prop_name` on `branch`, returning `None` when `branch` unconditionally forbids `prop_name`.
+    fn property_constraints_on_branch(
+        &self,
+        branch: &MergedNode,
+        prop_name: &str,
+    ) -> Option<SchemaExpr> {
+        let mut constraints: Vec<ScopedSchema> = Vec::new();
+        for b in &branch.branches {
+            let mut matched_local = false;
+            if let Some(prop) = b
+                .object
+                .get("properties")
+                .and_then(Json::as_object)
+                .and_then(|props| props.get(prop_name))
+            {
+                matched_local = true;
+                if prop == &Json::Bool(false) {
+                    return None;
+                }
+                if prop != &Json::Bool(true) {
+                    push_unique_scoped(
+                        &mut constraints,
+                        prop.clone(),
+                        format!(
+                            "{}/properties/{}",
+                            b.pointer,
+                            escape_json_pointer_segment(prop_name)
+                        ),
+                        &b.resource_ptr,
+                        &b.refs,
+                    );
+                }
+            }
+            if let Some(patterns) = b.object.get("patternProperties").and_then(Json::as_object) {
+                for (pat, pat_schema) in patterns {
+                    if pattern_matches(pat, prop_name, &Place::top()).unwrap_or(false) {
+                        matched_local = true;
+                        if pat_schema == &Json::Bool(false) {
+                            return None;
+                        }
+                        if pat_schema != &Json::Bool(true) {
+                            push_unique_scoped(
+                                &mut constraints,
+                                pat_schema.clone(),
+                                format!(
+                                    "{}/patternProperties/{}",
+                                    b.pointer,
+                                    escape_json_pointer_segment(pat)
+                                ),
+                                &b.resource_ptr,
+                                &b.refs,
+                            );
+                        }
+                    }
+                }
+            }
+            if !matched_local {
+                match b.object.get("additionalProperties") {
+                    Some(Json::Bool(false)) => return None,
+                    Some(addl) if addl.is_object() => {
+                        push_unique_scoped(
+                            &mut constraints,
+                            addl.clone(),
+                            format!("{}/additionalProperties", b.pointer),
+                            &b.resource_ptr,
+                            &b.refs,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some(SchemaExpr(constraints))
+    }
+
+    /// Whether `expr` unconditionally rejects the primitive JSON literal `value`.
+    fn expr_rejects_value(&self, expr: &SchemaExpr, value: &Json) -> bool {
+        let Ok(branches_opt) = self.collect_expr_branches(expr, &Place::top()) else {
+            return false;
+        };
+        let Some(branches) = branches_opt else {
+            return true;
+        };
+        if branches.is_empty() {
+            return false;
+        }
+        let merged = match self.merge_branches(&branches, &Place::top()) {
+            Ok(m) => m,
+            Err(Error::Unsatisfiable { .. } | Error::EmptyEnum { .. }) => return true,
+            Err(_) => return false,
+        };
+        if let Some(ty_val) = &merged.ty {
+            let matches_ty = match ty_val {
+                Json::String(t) => value_matches_json_type(value, t),
+                Json::Array(arr) => arr
+                    .iter()
+                    .filter_map(Json::as_str)
+                    .any(|t| value_matches_json_type(value, t)),
+                _ => true,
+            };
+            if !matches_ty {
+                return true;
+            }
+        }
+        if let Some(c) = &merged.const_value
+            && !json_values_equal(c, value)
+        {
+            return true;
+        }
+        if let Some(en) = &merged.enum_values
+            && !en.iter().any(|e| json_values_equal(e, value))
+        {
+            return true;
+        }
+        for u in &merged.unions {
+            if u.members.is_empty()
+                || u.members
+                    .iter()
+                    .all(|m| self.expr_rejects_value(&SchemaExpr(vec![m.clone()]), value))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether `branch` unconditionally rejects every object whose `prop_name` equals `value`.
+    fn branch_rejects_property_value(
+        &self,
+        branch: &MergedNode,
+        prop_name: &str,
+        value: &Json,
+    ) -> bool {
+        if let Some(c) = &branch.const_value {
+            let compatible = c
+                .as_object()
+                .and_then(|o| o.get(prop_name))
+                .is_some_and(|v| json_values_equal(v, value));
+            if !compatible {
+                return true;
+            }
+        }
+        if let Some(en) = &branch.enum_values {
+            let compatible = en.iter().any(|item| {
+                item.as_object()
+                    .and_then(|o| o.get(prop_name))
+                    .is_some_and(|v| json_values_equal(v, value))
+            });
+            if !compatible {
+                return true;
+            }
+        }
+        match self.property_constraints_on_branch(branch, prop_name) {
+            None => return true,
+            Some(prop_expr) => {
+                if !prop_expr.0.is_empty() && self.expr_rejects_value(&prop_expr, value) {
+                    return true;
+                }
+            }
+        }
+        for u in &branch.unions {
+            if u.members.is_empty() {
+                return true;
+            }
+            let all_reject = u.members.iter().all(|m| {
+                let expr = SchemaExpr(vec![m.clone()]);
+                match self.collect_expr_branches(&expr, &Place::top()) {
+                    Ok(None) => true,
+                    Ok(Some(bs)) if !bs.is_empty() => {
+                        match self.merge_branches(&bs, &Place::top()) {
+                            Ok(sub) => self.branch_rejects_property_value(&sub, prop_name, value),
+                            Err(Error::Unsatisfiable { .. } | Error::EmptyEnum { .. }) => true,
+                            Err(_) => false,
+                        }
+                    }
+                    _ => false,
+                }
+            });
+            if all_reject {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// When every valid instance of `branch` MUST contain `prop_name` equal to one of a finite set of primitive JSON literals, return that exact set.
+    fn branch_required_literal_values(
+        &self,
+        branch: &MergedNode,
+        prop_name: &str,
+    ) -> Option<Vec<Json>> {
+        if let Some(Json::Object(o)) = &branch.const_value
+            && let Some(v) = o.get(prop_name)
+            && is_primitive_json(v)
+        {
+            return Some(vec![v.clone()]);
+        }
+        if let Some(en) = &branch.enum_values
+            && !en.is_empty()
+        {
+            let mut vals = Vec::new();
+            let mut all_ok = true;
+            for item in en {
+                if let Some(v) = item.as_object().and_then(|o| o.get(prop_name))
+                    && is_primitive_json(v)
+                {
+                    if !vals.iter().any(|prev| json_values_equal(prev, v)) {
+                        vals.push(v.clone());
+                    }
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok && !vals.is_empty() {
+                return Some(vals);
+            }
+        }
+        if !branch.required.iter().any(|r| r == prop_name) {
+            return None;
+        }
+        let prop_expr = self.property_constraints_on_branch(branch, prop_name)?;
+        if prop_expr.0.is_empty() {
+            return None;
+        }
+        self.extract_literal_values(&prop_expr)
+    }
+
+    /// Verify that `tags` on `prop_name` unambiguously identify branch membership across all non-null members:
+    ///
+    /// 1. Tag sets are pairwise disjoint across branches.
+    /// 2. For every branch `idx` and tag value `T` in `tags[idx]`, EVERY OTHER branch in the union unconditionally rejects `prop_name == T` (via `const`, `enum`, type exclusion, or forbidding the property).
+    /// 3. Every branch carrying conversions MUST require `prop_name` and restrict it to a subset of `tags[idx]`, so `Step::When` never misses or mis-triggers on a valid document.
+    fn discriminator_is_unambiguous(
+        &self,
+        prop_name: &str,
+        members: &[UnionMember],
+        non_null_indices: &[usize],
+        tags: &[Option<Vec<Json>>],
+    ) -> bool {
+        if !tag_sets_disjoint(tags) {
+            return false;
+        }
+        for &idx in non_null_indices {
+            let Some(branch_tags) = &tags[idx] else {
+                return false;
+            };
+            if branch_tags.is_empty() {
+                return false;
+            }
+            for &other_idx in non_null_indices {
+                if other_idx == idx {
+                    continue;
+                }
+                for tag in branch_tags {
+                    if !self.branch_rejects_property_value(
+                        &members[other_idx].merged,
+                        prop_name,
+                        tag,
+                    ) {
+                        return false;
+                    }
+                }
+            }
+            if self.branch_has_conversions(&members[idx].merged) {
+                let Some(allowed) =
+                    self.branch_required_literal_values(&members[idx].merged, prop_name)
+                else {
+                    return false;
+                };
+                if !allowed
+                    .iter()
+                    .all(|v| branch_tags.iter().any(|t| json_values_equal(t, v)))
+                {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Whether `expr` emits any post-decode conversion (probed in isolation).
@@ -1991,7 +2443,7 @@ impl Reader<'_> {
         false
     }
 
-    /// Detect whether all non-null branches of a union are object schemas discriminated by a single unconverted property with pairwise-disjoint literal values (either via an explicit OpenAPI `discriminator` or via a common required property constrained by `const`/`enum`).
+    /// Detect whether all non-null branches of a union are object schemas unambiguously discriminated by a single unconverted property with pairwise-disjoint literal values (either via an explicit OpenAPI `discriminator` or via a common required property constrained by `const`/`enum`).
     fn detect_discriminator(
         &self,
         discriminator: Option<&Json>,
@@ -2034,9 +2486,8 @@ impl Reader<'_> {
                     }
                 }
                 if branch_vals.is_empty()
-                    && let Some(props) = &members[idx].merged.properties
-                    && let Some((_, prop_expr)) = props.iter().find(|(k, _)| k == prop_name)
-                    && let Some(lits) = self.extract_literal_values(prop_expr)
+                    && let Some(lits) =
+                        self.branch_required_literal_values(&members[idx].merged, prop_name)
                 {
                     branch_vals = lits;
                 }
@@ -2053,7 +2504,9 @@ impl Reader<'_> {
                 }
                 tags[idx] = Some(branch_vals);
             }
-            if all_valid && tag_sets_disjoint(&tags) {
+            if all_valid
+                && self.discriminator_is_unambiguous(prop_name, members, non_null_indices, &tags)
+            {
                 return Some((prop_name.to_string(), tags));
             }
         }
@@ -2072,27 +2525,16 @@ impl Reader<'_> {
             let mut tags: Vec<Option<Vec<Json>>> = vec![None; members.len()];
             let mut ok = true;
             for &idx in non_null_indices {
-                let m = &members[idx].merged;
-                if !m.required.iter().any(|r| r == candidate) {
-                    ok = false;
-                    break;
-                }
-                let Some(prop_expr) = m
-                    .properties
-                    .as_ref()
-                    .and_then(|props| props.iter().find(|(k, _)| k == candidate))
-                    .map(|(_, expr)| expr)
+                let Some(lits) =
+                    self.branch_required_literal_values(&members[idx].merged, candidate)
                 else {
-                    ok = false;
-                    break;
-                };
-                let Some(lits) = self.extract_literal_values(prop_expr) else {
                     ok = false;
                     break;
                 };
                 tags[idx] = Some(lits);
             }
-            if ok && tag_sets_disjoint(&tags) {
+            if ok && self.discriminator_is_unambiguous(candidate, members, non_null_indices, &tags)
+            {
                 return Some((candidate.clone(), tags));
             }
         }
@@ -2102,17 +2544,56 @@ impl Reader<'_> {
     fn extract_literal_values(&self, expr: &SchemaExpr) -> Option<Vec<Json>> {
         let branches = self.collect_expr_branches(expr, &Place::top()).ok()??;
         let merged = self.merge_branches(&branches, &Place::top()).ok()?;
+        let matches_ty = |val: &Json| -> bool {
+            match &merged.ty {
+                None => true,
+                Some(Json::String(t)) => value_matches_json_type(val, t),
+                Some(Json::Array(arr)) => arr
+                    .iter()
+                    .filter_map(Json::as_str)
+                    .any(|t| value_matches_json_type(val, t)),
+                _ => true,
+            }
+        };
         if let Some(c) = merged.const_value {
-            if is_primitive_json(&c) {
+            if is_primitive_json(&c) && matches_ty(&c) {
                 return Some(vec![c]);
             }
             return None;
         }
-        if let Some(arr) = merged.enum_values
-            && !arr.is_empty()
-            && arr.iter().all(is_primitive_json)
-        {
-            return Some(arr);
+        if let Some(arr) = merged.enum_values {
+            let kept: Vec<Json> = arr
+                .into_iter()
+                .filter(|v| is_primitive_json(v) && matches_ty(v))
+                .collect();
+            if !kept.is_empty() {
+                return Some(kept);
+            }
+            return None;
+        }
+        for u in &merged.unions {
+            if u.members.is_empty() {
+                return None;
+            }
+            let mut union_vals: Vec<Json> = Vec::new();
+            let mut all_ok = true;
+            for m in &u.members {
+                if let Some(lits) = self.extract_literal_values(&SchemaExpr(vec![m.clone()])) {
+                    for lit in lits {
+                        if matches_ty(&lit)
+                            && !union_vals.iter().any(|prev| json_values_equal(prev, &lit))
+                        {
+                            union_vals.push(lit);
+                        }
+                    }
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok && !union_vals.is_empty() {
+                return Some(union_vals);
+            }
         }
         None
     }
@@ -2397,7 +2878,7 @@ impl Reader<'_> {
         let Ok(merged) = self.merge_branches(&branches, &Place::top()) else {
             return false;
         };
-        if merged.any_of.is_some() || merged.one_of.is_some() {
+        if !merged.unions.is_empty() {
             return false;
         }
         match &merged.ty {
@@ -3452,14 +3933,15 @@ mod tests {
 
     #[test]
     fn explicit_discriminator_mapping_survives_union_sibling_constraints() {
-        // Blocker 5: `"type": "object"` beside `discriminator.mapping` + `oneOf` of `$ref` branches.
+        // Blocker 5 / Re-review #3 blocker 3: `"type": "object"` beside `discriminator.mapping` +
+        // `oneOf` of `$ref` branches succeeds when each branch constrains `kind` unambiguously.
         let schema = r##"{
             "$defs": {
                 "Event": {
                     "type": "object",
                     "required": ["kind", "at"],
                     "properties": {
-                        "kind": {"type": "string"},
+                        "kind": {"const": "evt"},
                         "at": {"type": "string", "format": "date-time"}
                     }
                 },
@@ -3467,7 +3949,7 @@ mod tests {
                     "type": "object",
                     "required": ["kind", "n"],
                     "properties": {
-                        "kind": {"type": "string"},
+                        "kind": {"const": "cnt"},
                         "n": {"type": "integer"}
                     }
                 }
@@ -3504,6 +3986,141 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn ambiguous_discriminator_branches_are_rejected_as_converted_in_union() {
+        // Re-review #3 blocker 3: when another branch declares open `"kind": {"type": "string"}`,
+        // `{"kind": "a", "n": 1}` validates under B while `Step::When` would mis-convert it as A.
+        let both_open = r##"{
+            "$defs": {
+                "A": {
+                    "type": "object",
+                    "required": ["kind", "n", "extra"],
+                    "properties": {
+                        "kind": {"type": "string"},
+                        "n": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}},
+                        "extra": {"type": "integer"}
+                    }
+                },
+                "B": {
+                    "type": "object",
+                    "required": ["kind", "n"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "kind": {"type": "string"},
+                        "n": {"type": "integer"}
+                    }
+                }
+            },
+            "discriminator": {
+                "propertyName": "kind",
+                "mapping": {"a": "#/$defs/A", "b": "#/$defs/B"}
+            },
+            "oneOf": [{"$ref": "#/$defs/A"}, {"$ref": "#/$defs/B"}]
+        }"##;
+        assert!(matches!(
+            shape(both_open),
+            Err(Error::ConvertedInUnion { .. })
+        ));
+
+        // Even when A constrains `kind: {"const": "a"}`, an open `kind: {"type": "string"}` on B
+        // still accepts `"a"` and makes the tag ambiguous.
+        let b_open = r##"{
+            "$defs": {
+                "A": {
+                    "type": "object",
+                    "required": ["kind", "n", "extra"],
+                    "properties": {
+                        "kind": {"const": "a"},
+                        "n": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}},
+                        "extra": {"type": "integer"}
+                    }
+                },
+                "B": {
+                    "type": "object",
+                    "required": ["kind", "n"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "kind": {"type": "string"},
+                        "n": {"type": "integer"}
+                    }
+                }
+            },
+            "discriminator": {
+                "propertyName": "kind",
+                "mapping": {"a": "#/$defs/A", "b": "#/$defs/B"}
+            },
+            "oneOf": [{"$ref": "#/$defs/A"}, {"$ref": "#/$defs/B"}]
+        }"##;
+        assert!(matches!(shape(b_open), Err(Error::ConvertedInUnion { .. })));
+
+        // Disjoint `const`/`enum` on every branch is unambiguous and succeeds.
+        let disjoint = r##"{
+            "$defs": {
+                "A": {
+                    "type": "object",
+                    "required": ["kind", "n", "extra"],
+                    "properties": {
+                        "kind": {"const": "a"},
+                        "n": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}},
+                        "extra": {"type": "integer"}
+                    }
+                },
+                "B": {
+                    "type": "object",
+                    "required": ["kind", "n"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "kind": {"enum": ["b", "b2"]},
+                        "n": {"type": "integer"}
+                    }
+                }
+            },
+            "discriminator": {
+                "propertyName": "kind",
+                "mapping": {"a": "#/$defs/A", "b": "#/$defs/B"}
+            },
+            "oneOf": [{"$ref": "#/$defs/A"}, {"$ref": "#/$defs/B"}]
+        }"##;
+        let s = shape(disjoint).unwrap();
+        assert_eq!(s.conversions.len(), 1);
+        assert_eq!(
+            s.conversions[0].steps,
+            vec![
+                Step::When {
+                    field: "kind".into(),
+                    values: vec![Json::String("a".into())],
+                },
+                Step::Field {
+                    name: "n".into(),
+                    optional: false,
+                },
+            ]
+        );
+
+        // Plain-JSON unions with open discriminator strings and NO conversions still succeed.
+        let plain = r##"{
+            "$defs": {
+                "A": {
+                    "type": "object",
+                    "required": ["kind", "a"],
+                    "properties": {"kind": {"type": "string"}, "a": {"type": "integer"}}
+                },
+                "B": {
+                    "type": "object",
+                    "required": ["kind", "b"],
+                    "properties": {"kind": {"type": "string"}, "b": {"type": "string"}}
+                }
+            },
+            "discriminator": {
+                "propertyName": "kind",
+                "mapping": {"a": "#/$defs/A", "b": "#/$defs/B"}
+            },
+            "oneOf": [{"$ref": "#/$defs/A"}, {"$ref": "#/$defs/B"}]
+        }"##;
+        let p = shape(plain).unwrap();
+        assert!(p.conversions.is_empty());
     }
 
     #[test]
@@ -3992,6 +4609,86 @@ mod tests {
         assert!(matches!(
             shape(empty_enum_opt),
             Err(Error::EmptyEnum { .. })
+        ));
+    }
+
+    #[test]
+    fn identical_unions_in_different_id_resources_preserve_conversions_in_both_orders() {
+        // Re-review #3 blocker 1: identical raw `oneOf: [{"$ref": "#/$defs/N"}]` in two different
+        // `$id` resources must not deduplicate across resource scopes in either `[a, b]` or `[b, a]` order.
+        let ab = r##"{
+            "allOf": [
+                {"$id":"https://test.example/a","$defs":{"N":{"type":"integer"}},"oneOf":[{"$ref":"#/$defs/N"}]},
+                {"$id":"https://test.example/b","$defs":{"N":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}},"oneOf":[{"$ref":"#/$defs/N"}]}
+            ]
+        }"##;
+        let ba = r##"{
+            "allOf": [
+                {"$id":"https://test.example/b","$defs":{"N":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}},"oneOf":[{"$ref":"#/$defs/N"}]},
+                {"$id":"https://test.example/a","$defs":{"N":{"type":"integer"}},"oneOf":[{"$ref":"#/$defs/N"}]}
+            ]
+        }"##;
+        for schema in [ab, ba] {
+            let s = shape(schema).unwrap();
+            assert_eq!(s.ty.0, "duration", "{schema}");
+            assert_eq!(s.conversions.len(), 1, "{schema}");
+            assert_eq!(s.conversions[0].ty, "duration");
+            assert_eq!(s.conversions[0].unit.as_deref(), Some("ms"));
+        }
+    }
+
+    #[test]
+    fn container_level_const_and_enum_preserve_nested_conversions() {
+        // Re-review #3 blocker 4: object `const`, object `enum`, and array `const` must continue
+        // structural derivation rather than short-circuiting to bare `record`/`list<any>`.
+        let obj_const = r#"{
+            "type": "object",
+            "properties": {
+                "n": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+            },
+            "const": {"n": 1}
+        }"#;
+        let s = shape(obj_const).unwrap();
+        assert_eq!(s.ty.0, "record<n: oneof<duration, nothing>>");
+        assert_eq!(s.conversions.len(), 1);
+        assert_eq!(s.conversions[0].path, vec!["n"]);
+        assert_eq!(s.conversions[0].ty, "duration");
+        assert_eq!(s.conversions[0].unit.as_deref(), Some("ms"));
+
+        let obj_enum = r#"{
+            "type": "object",
+            "properties": {
+                "n": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+            },
+            "enum": [{"n": 1}]
+        }"#;
+        let s = shape(obj_enum).unwrap();
+        assert_eq!(s.ty.0, "record<n: oneof<duration, nothing>>");
+        assert_eq!(s.conversions.len(), 1);
+        assert_eq!(s.conversions[0].path, vec!["n"]);
+        assert_eq!(s.conversions[0].unit.as_deref(), Some("ms"));
+
+        let arr_const = r#"{
+            "type": "array",
+            "items": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}},
+            "const": [1]
+        }"#;
+        let s = shape(arr_const).unwrap();
+        assert_eq!(s.ty.0, "list<duration>");
+        assert_eq!(s.conversions.len(), 1);
+        assert_eq!(s.conversions[0].steps, vec![Step::Each { from: 0 }]);
+        assert_eq!(s.conversions[0].unit.as_deref(), Some("ms"));
+
+        // Unsatisfiable container `const` (missing required field or violating `minItems`) is still rejected.
+        assert!(matches!(
+            shape(
+                r#"{"type":"object","required":["a"],"properties":{"a":{"type":"integer"}},"const":{"b":1}}"#
+            ),
+            Err(Error::Unsatisfiable { .. })
+        ));
+        assert!(matches!(
+            shape(r#"{"type":"array","minItems":2,"const":[1]}"#),
+            Err(Error::Unsatisfiable { .. })
         ));
     }
 }
