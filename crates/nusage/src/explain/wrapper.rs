@@ -68,7 +68,9 @@ pub(crate) fn wrapper(
     wrapper_with_mode(source, overlays, mapping, args, facts, false)
 }
 
-/// Evaluate a binary wrapper with Usage's live parser enabled so strict `choices run=` providers are executed before spawning the wrapped binary.
+/// Evaluate a binary wrapper with Usage's live parser enabled so live mounts and strict `choices run=` providers are executed before spawning the wrapped binary.
+///
+/// Draft-only `usage_env` and `mount_outputs` are always stripped so synthetic offline facts can never reach live execution.
 pub(crate) fn wrapper_live(
     source: &Path,
     overlays: &[PathBuf],
@@ -76,7 +78,64 @@ pub(crate) fn wrapper_live(
     args: &[String],
     facts: &SpecContext,
 ) -> Result<Value, Diagnostic> {
-    wrapper_with_mode(source, overlays, mapping, args, facts, true)
+    let mut live_facts = facts.clone();
+    live_facts.usage_env = None;
+    live_facts.mount_outputs.clear();
+    wrapper_with_mode(source, overlays, mapping, args, &live_facts, true)
+}
+
+fn injected_strict_choice_flags(
+    out: &ParseOutput,
+    range: &std::ops::Range<usize>,
+) -> std::collections::BTreeSet<String> {
+    let mut names = std::collections::BTreeSet::new();
+    for token in out.tokens.iter().filter(|t| range.contains(&t.index)) {
+        for role in &token.roles {
+            if let TokenRole::Value { flag, values, .. } = role
+                && let Some(choices) = flag
+                    .arg
+                    .as_ref()
+                    .and_then(|a| a.choices.as_ref())
+                    .filter(|c| c.strict && c.run().is_some())
+                && values.iter().any(|v| !choices.matches(v))
+            {
+                names.insert(flag.name.clone());
+            }
+        }
+    }
+    names
+}
+
+fn strip_choices_except(
+    cmd: &mut usage::SpecCommand,
+    keep_flags: &std::collections::BTreeSet<String>,
+) {
+    for arg in cmd
+        .args
+        .iter_mut()
+        .chain(cmd.clause.iter_mut().flat_map(|c| &mut c.args))
+    {
+        if let Some(choices) = &mut arg.choices {
+            choices.run = None;
+            choices.strict = false;
+        }
+    }
+    for flag in cmd
+        .flags
+        .iter_mut()
+        .chain(cmd.clause.iter_mut().flat_map(|c| &mut c.flags))
+    {
+        if !keep_flags.contains(&flag.name)
+            && let Some(arg) = &mut flag.arg
+            && let Some(choices) = &mut arg.choices
+        {
+            choices.run = None;
+            choices.strict = false;
+        }
+    }
+    for sub in cmd.subcommands.values_mut() {
+        strip_choices_except(sub, keep_flags);
+    }
 }
 
 fn wrapper_with_mode(
@@ -99,12 +158,7 @@ fn wrapper_with_mode(
             words,
             || {
                 if live {
-                    let parser = usage::parse::Parser::new(spec);
-                    if facts.mount_outputs.is_empty() {
-                        parser
-                    } else {
-                        parser.with_mount_outputs(facts.mount_outputs.clone().into_iter().collect())
-                    }
+                    usage::parse::Parser::new(spec)
                 } else {
                     facts.offline_parser(spec)
                 }
@@ -127,7 +181,41 @@ fn wrapper_with_mode(
         let mut proposed = argv.clone();
         let range = at..at + words.len();
         proposed.splice(at..at, words);
-        let candidate = read(&assembled.spec, &proposed);
+        let candidate = if live {
+            // Pass 1 already resolved live mounts and validated caller-supplied strict
+            // `choices run=` providers. Re-parse without running commands so caller
+            // providers execute at most once, and only validate live if the injected
+            // selector flag itself carries an unchecked strict `choices run=` provider.
+            let mut candidate = Trace::read_with_mode(
+                &proposed,
+                || {
+                    usage::parse::Parser::new(&assembled.spec)
+                        .without_running_commands()
+                        .with_mount_outputs(std::collections::HashMap::new())
+                },
+                |run| Diagnostic::new(source, format!("unresolved mount `{run}`")),
+                true,
+            );
+            if let Some(next) = candidate.complete() {
+                let injected_dynamic = injected_strict_choice_flags(next, &range);
+                if !injected_dynamic.is_empty() {
+                    let mut selector_spec = assembled.spec.clone();
+                    strip_choices_except(&mut selector_spec.cmd, &injected_dynamic);
+                    candidate = Trace::read_with_mode(
+                        &proposed,
+                        || {
+                            usage::parse::Parser::new(&selector_spec)
+                                .with_mount_outputs(std::collections::HashMap::new())
+                        },
+                        |run| Diagnostic::new(source, format!("unresolved mount `{run}`")),
+                        true,
+                    );
+                }
+            }
+            candidate
+        } else {
+            read(&assembled.spec, &proposed)
+        };
         if let Some(next) = candidate.complete()
             && crate::route::command_path(next) == crate::route::command_path(out)
             && out.flags.keys().all(|flag| next.flags.contains_key(flag))

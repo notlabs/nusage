@@ -371,7 +371,7 @@ impl Context<'_> {
                         usage.hidden_flags.push(Arc::unwrap_or_clone(flag));
                         continue;
                     }
-                    let mut param = self.flag_param(&flag, *owner)?;
+                    let mut param = self.flag_param(&flag, *owner, clause)?;
                     param.inherited = owner.path != &path;
                     param.clause = clause;
                     flags.push(param);
@@ -382,7 +382,7 @@ impl Context<'_> {
                 if flag.hide && !flag.builtin {
                     usage.hidden_flags.push(Arc::unwrap_or_clone(flag));
                 } else if !flag.builtin {
-                    flags.push(self.flag_param(&flag, here)?);
+                    flags.push(self.flag_param(&flag, here, false)?);
                 }
             }
             flags
@@ -909,8 +909,13 @@ impl Context<'_> {
     }
 
     /// A flag as declared at `level`, the command that declares it.
-    fn flag_param(&self, flag: &Arc<SpecFlag>, level: Level<'_>) -> Result<Param, Diagnostic> {
-        let node = flag_node(level.header, flag);
+    fn flag_param(
+        &self,
+        flag: &Arc<SpecFlag>,
+        level: Level<'_>,
+        clause: bool,
+    ) -> Result<Param, Diagnostic> {
+        let node = flag_node(level.header, flag, clause);
         let long = flag.long.first().cloned();
         let short = flag.short.first().copied();
         let script = matches!(self.assembled.source, Source::Scripts { .. });
@@ -1373,8 +1378,10 @@ fn arg_node<'a>(header: &'a Header, arg: &SpecArg) -> Option<&'a HeaderNode> {
     header.all_nodes().find(|node| node.matches_arg(arg))
 }
 
-fn flag_node<'a>(header: &'a Header, flag: &SpecFlag) -> Option<&'a HeaderNode> {
-    header.all_nodes().find(|node| node.matches_flag(flag))
+fn flag_node<'a>(header: &'a Header, flag: &SpecFlag, clause: bool) -> Option<&'a HeaderNode> {
+    header
+        .find_scoped_flag_node(flag, clause)
+        .or_else(|| header.find_flag_node(flag))
 }
 
 /// The output a command produces unasked: the default one, else the only one.

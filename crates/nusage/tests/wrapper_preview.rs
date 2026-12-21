@@ -691,3 +691,124 @@ fn wrapper_preview_validates_value_names_and_sigil_typed_args_on_visible_and_hid
         }
     }
 }
+
+#[test]
+fn wrapper_preview_resolves_shared_long_aliases_by_canonical_flag_name() {
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path();
+
+    for (visibility, hide_attr) in [("visible", ""), ("hidden", " hide=#true")] {
+        let spec_name = format!("shared-alias-{visibility}.usage.kdl");
+        std::fs::write(
+            dir.join(&spec_name),
+            format!(
+                r#"name "echo"
+bin "echo"
+cmd "sentinel"{hide_attr} {{
+    flag (string)"--left <x>" {{ alias "--value" }}
+    flag (int)"--right <x>" {{ alias "--value" }}
+}}
+"#
+            ),
+        )
+        .unwrap();
+
+        let bad = preview(dir, &spec_name, &[], &["sentinel", "--right", "nope"]);
+        assert_eq!(bad["valid"], false, "{visibility}: {bad}");
+        let issue = bad["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["code"] == "invalid_type")
+            .unwrap_or_else(|| panic!("{visibility}: missing invalid_type in {bad}"));
+        assert_eq!(issue["path"], json!(["flags", "right"]), "{visibility}");
+        assert_eq!(issue["expected"], "int", "{visibility}");
+        assert_eq!(issue["value"], "nope", "{visibility}");
+
+        let ok_left = preview(dir, &spec_name, &[], &["sentinel", "--left", "nope"]);
+        assert_eq!(ok_left["valid"], true, "{visibility}: {ok_left}");
+
+        let ok_both = preview(
+            dir,
+            &spec_name,
+            &[],
+            &["sentinel", "--left", "nope", "--right", "42"],
+        );
+        assert_eq!(ok_both["valid"], true, "{visibility}: {ok_both}");
+
+        if visibility == "visible" {
+            let bad_draft = preview(
+                dir,
+                &spec_name,
+                &["--draft-json", &bad["draft"].to_string()],
+                &[],
+            );
+            assert_eq!(bad_draft["valid"], false, "{bad_draft}");
+            let draft_issue = bad_draft["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["code"] == "invalid_type")
+                .unwrap_or_else(|| panic!("draft replay missing invalid_type: {bad_draft}"));
+            assert_eq!(draft_issue["path"], json!(["flags", "right"]));
+            assert_eq!(draft_issue["expected"], "int");
+
+            let ok_draft = preview(
+                dir,
+                &spec_name,
+                &["--draft-json", &ok_both["draft"].to_string()],
+                &[],
+            );
+            assert_eq!(ok_draft["valid"], true, "{ok_draft}");
+        }
+    }
+}
+
+#[test]
+fn hidden_binary_subcommands_never_advertise_unreplayable_drafts() {
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path();
+    let spec = "hidden-choices.usage.kdl";
+    std::fs::write(
+        dir.join(spec),
+        r#"name "echo"
+bin "echo"
+cmd "sentinel" hide=#true {
+    arg "<item>" { choices run="echo allowed" }
+}
+cmd "typed" hide=#true {
+    arg (int)"[limit]"
+}
+"#,
+    )
+    .unwrap();
+
+    for words in [
+        &["sentinel", "allowed"][..],
+        &["sentinel", "nope"][..],
+        &["typed", "5"][..],
+        &["typed", "nope"][..],
+    ] {
+        let report = preview(dir, spec, &[], words);
+        assert!(report["contract"].is_null(), "{words:?}: {report}");
+        assert_eq!(report["editable"], false, "{words:?}: {report}");
+        assert!(report["draft"].is_null(), "{words:?}: {report}");
+    }
+
+    // Replaying a manually constructed draft for the hidden binary subcommand fails consistently
+    // with `unknown_command`.
+    let forged = json!({
+        "version": 1,
+        "command": ["sentinel"],
+        "fields": [{"path": ["args", "item"], "value": "allowed"}],
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .args(["explain", "--draft-json", &forged.to_string(), spec])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let replay: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(replay["valid"], false, "{replay}");
+    assert_eq!(replay["diagnostics"][0]["code"], "unknown_command");
+}

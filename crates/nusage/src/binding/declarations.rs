@@ -63,39 +63,18 @@ pub(crate) fn is_task_type_annotation(raw: &str) -> bool {
     nusage_spec::is_task_type_name(inner[start..].trim())
 }
 
-/// Match a `flag` header node against `flag` by canonical `SpecFlag` identity (`name` or shared `--long` alias).
-///
-/// Never matches two distinct flags solely because they share a `-s` short alias (e.g. `-p --port` vs `-p --path`).
-fn header_flag_matches(node: &HeaderNode, flag: &SpecFlag) -> bool {
-    node.matches_flag(flag)
-}
-
 /// Match an `arg` header node against `arg` by canonical `SpecArg` identity.
 fn header_arg_matches(node: &HeaderNode, arg: &SpecArg) -> bool {
     node.matches_arg(arg)
 }
 
-/// Find the KDL `flag` [`HeaderNode`] in `header` matching `flag`, scoped to top-level vs clause declarations.
+/// Find the KDL `flag` [`HeaderNode`] in `header` matching `flag`, scoped to top-level vs clause declarations, in two passes (exact canonical `flag.name` first, then unambiguous `--long` alias fallback).
 pub(crate) fn flag_header_node<'a>(
     header: &'a Header,
     flag: &SpecFlag,
     is_clause: bool,
 ) -> Option<&'a HeaderNode> {
-    if is_clause {
-        header
-            .nodes
-            .iter()
-            .chain(&header.extra_nodes)
-            .filter(|node| node.name == "clause")
-            .flat_map(|node| &node.members)
-            .find(|node| header_flag_matches(node, flag))
-    } else {
-        header
-            .nodes
-            .iter()
-            .chain(&header.extra_nodes)
-            .find(|node| header_flag_matches(node, flag))
-    }
+    header.find_scoped_flag_node(flag, is_clause)
 }
 
 /// Find the KDL `arg` [`HeaderNode`] in `header` matching `arg`, scoped to top-level vs clause declarations.

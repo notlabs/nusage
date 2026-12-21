@@ -159,7 +159,15 @@ impl Trace {
                 } else {
                     Some(err.to_string())
                 };
-                (parser().explain_refused(argv), refused)
+                let refused_parser = if live {
+                    // Never re-execute failing live mounts or `choices run=` providers when collecting error tokens.
+                    parser()
+                        .without_running_commands()
+                        .with_mount_outputs(std::collections::HashMap::new())
+                } else {
+                    parser()
+                };
+                (refused_parser.explain_refused(argv), refused)
             }
         };
         Self {
@@ -322,7 +330,7 @@ impl Trace {
         json!({
             "argv": argv, "prefix_len": prefix_len, "command": command,
             "contract":selected.map(draft::fingerprint),
-            "editable":fallbacks_applied && builtin.is_none() && occurrences::editable(tokens,parsed),
+            "editable":selected.is_some() && fallbacks_applied && builtin.is_none() && occurrences::editable(tokens,parsed),
             "result": selected.zip(parsed).map(|(cmd,out)|results::inspect(cmd,out)),
             "tokens": tokens.iter().map(token).collect::<Vec<_>>(),
             "origins": origins(tokens, parsed),

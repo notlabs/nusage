@@ -37,6 +37,60 @@ impl Header {
             .chain(&self.extra_nodes)
             .flat_map(|node| std::iter::once(node).chain(&node.members))
     }
+
+    /// Find the `flag` [`HeaderNode`] declaring `flag` across all nodes in two passes.
+    ///
+    /// 1. Exact canonical `flag.name` match (`HeaderNode::matches_flag_name`).
+    /// 2. Unambiguous `--long` alias match (`HeaderNode::matches_flag_long_alias`, returning `None` when multiple flags share an alias).
+    pub fn find_flag_node(&self, flag: &usage::SpecFlag) -> Option<&HeaderNode> {
+        select_flag_node(self.all_nodes(), flag)
+    }
+
+    /// Find the `flag` [`HeaderNode`] declaring `flag` scoped strictly to clause members (`is_clause = true`) or top-level nodes (`is_clause = false`), using the same two-pass canonical-name then unambiguous-long-alias matching as [`Header::find_flag_node`].
+    pub fn find_scoped_flag_node(
+        &self,
+        flag: &usage::SpecFlag,
+        is_clause: bool,
+    ) -> Option<&HeaderNode> {
+        if is_clause {
+            select_flag_node(
+                self.nodes
+                    .iter()
+                    .chain(&self.extra_nodes)
+                    .filter(|node| node.name == "clause")
+                    .flat_map(|node| &node.members),
+                flag,
+            )
+        } else {
+            select_flag_node(self.nodes.iter().chain(&self.extra_nodes), flag)
+        }
+    }
+}
+
+/// Select the `flag` [`HeaderNode`] declaring `flag` with two-pass precedence.
+///
+/// 1. Exact canonical `flag.name` match only.
+/// 2. Fallback `--long` alias match only when Pass 1 finds zero matches and the alias identifies a single unambiguous declaration.
+fn select_flag_node<'a>(
+    nodes: impl IntoIterator<Item = &'a HeaderNode>,
+    flag: &usage::SpecFlag,
+) -> Option<&'a HeaderNode> {
+    let mut alias_match: Option<&'a HeaderNode> = None;
+    let mut alias_ambiguous = false;
+    for node in nodes {
+        if node.matches_flag_name(flag) {
+            return Some(node);
+        }
+        if !alias_ambiguous && node.matches_flag_long_alias(flag) {
+            if alias_match.is_some() {
+                alias_ambiguous = true;
+                alias_match = None;
+            } else {
+                alias_match = Some(node);
+            }
+        }
+    }
+    alias_match
 }
 
 /// Canonical Usage identity parsed from a complete `arg` or `flag` KDL node (including child nodes such as `value_names`, `sigil`, and `alias`).
@@ -95,19 +149,41 @@ impl HeaderNode {
         self.nested_arg_ty.as_deref().or(self.ty.as_deref())
     }
 
-    /// Whether this `flag` header node declares `flag`, matching by canonical [`usage::SpecFlag`] identity (`name` or shared `--long` alias).
-    ///
-    /// Never matches two distinct flags solely because they share a `-s` short alias (e.g. `-p --port` vs `-p --path`).
-    pub fn matches_flag(&self, flag: &usage::SpecFlag) -> bool {
+    /// Canonical Usage flag name parsed from this `flag` node, when available.
+    pub fn canonical_flag_name(&self) -> Option<&str> {
+        match &self.identity {
+            Some(NodeIdentity::Flag { name, .. }) => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Whether this `flag` header node matches `flag` by exact canonical `flag.name`.
+    pub fn matches_flag_name(&self, flag: &usage::SpecFlag) -> bool {
         if self.name != "flag" {
             return false;
         }
-        if let Some(NodeIdentity::Flag { name, long }) = &self.identity {
-            return name == &flag.name
-                || (!long.is_empty()
-                    && long
-                        .iter()
-                        .any(|alias| flag.long.iter().any(|candidate| candidate == alias)));
+        if let Some(name) = self.canonical_flag_name() {
+            return name == flag.name;
+        }
+        let Some(first) = self.first.as_deref() else {
+            return false;
+        };
+        first
+            .parse::<usage::SpecFlag>()
+            .is_ok_and(|decl| decl.name == flag.name)
+    }
+
+    /// Whether this `flag` header node shares a `--long` alias with `flag`.
+    ///
+    /// Never matches two distinct flags solely because they share a `-s` short alias (e.g. `-p --port` vs `-p --path`).
+    pub fn matches_flag_long_alias(&self, flag: &usage::SpecFlag) -> bool {
+        if self.name != "flag" || flag.long.is_empty() {
+            return false;
+        }
+        if let Some(NodeIdentity::Flag { long, .. }) = &self.identity {
+            return long
+                .iter()
+                .any(|alias| flag.long.iter().any(|candidate| candidate == alias));
         }
         let Some(first) = self.first.as_deref() else {
             return false;
@@ -115,14 +191,9 @@ impl HeaderNode {
         let Ok(decl) = first.parse::<usage::SpecFlag>() else {
             return false;
         };
-        if decl.name == flag.name {
-            return true;
-        }
-        !decl.long.is_empty()
-            && decl
-                .long
-                .iter()
-                .any(|long| flag.long.iter().any(|candidate| candidate == long))
+        decl.long
+            .iter()
+            .any(|long| flag.long.iter().any(|candidate| candidate == long))
     }
 
     /// Whether this `arg` header node declares `arg`, matching by canonical [`usage::SpecArg`] identity.
@@ -1301,15 +1372,77 @@ mod tests {
             assert_eq!(node.value_type(), Some("int"), "{label}");
         }
 
-        // Flag child `alias` nodes are retained in canonical `SpecFlag` identity without
-        // ever cross-matching distinct flags that merely share a `-s` short alias.
+        // Flag matching runs in two distinct passes: exact canonical `flag.name` first, then
+        // unambiguous `--long` alias fallback. Distinct flags sharing a long alias or `-s` short
+        // alias never cross-match.
         let alias_kdl = r#"flag (int)"-p --port <n>" { alias "--listen-port" }"#;
         let alias_spec: usage::Spec = alias_kdl.parse().unwrap();
         let alias_node = parse_single(alias_kdl);
-        assert!(alias_node.matches_flag(&alias_spec.cmd.flags[0]));
+        assert_eq!(alias_node.canonical_flag_name(), Some("port"));
+        assert!(alias_node.matches_flag_name(&alias_spec.cmd.flags[0]));
         let alt_long = usage::SpecFlag::builder().long("listen-port").build();
-        assert!(alias_node.matches_flag(&alt_long));
+        assert!(!alias_node.matches_flag_name(&alt_long));
+        assert!(alias_node.matches_flag_long_alias(&alt_long));
         let same_short_other_long = usage::SpecFlag::builder().short('p').long("path").build();
-        assert!(!alias_node.matches_flag(&same_short_other_long));
+        assert!(!alias_node.matches_flag_name(&same_short_other_long));
+        assert!(!alias_node.matches_flag_long_alias(&same_short_other_long));
+
+        let shared_kdl = r#"
+flag (string)"--left <x>" { alias "--value" }
+flag (int)"--right <x>" { alias "--value" }
+"#;
+        let shared_spec: usage::Spec = shared_kdl.parse().unwrap();
+        let shared_doc: KdlDocument = shared_kdl.parse().unwrap();
+        let shared_header = Header {
+            path: PathBuf::from("shared.usage.kdl"),
+            declaration_span: None,
+            alias_spans: Vec::new(),
+            nodes: shared_doc
+                .nodes()
+                .iter()
+                .map(|node| header_node(node, shared_kdl, |_| 1))
+                .collect(),
+            extra_nodes: Vec::new(),
+            about: None,
+            about_long: None,
+        };
+        let left = shared_spec
+            .cmd
+            .flags
+            .iter()
+            .find(|f| f.name == "left")
+            .unwrap();
+        let right = shared_spec
+            .cmd
+            .flags
+            .iter()
+            .find(|f| f.name == "right")
+            .unwrap();
+        assert_eq!(
+            shared_header
+                .find_flag_node(left)
+                .and_then(HeaderNode::value_type),
+            Some("string")
+        );
+        assert_eq!(
+            shared_header
+                .find_flag_node(right)
+                .and_then(HeaderNode::value_type),
+            Some("int")
+        );
+        // An ambiguous long-alias-only lookup returns None rather than selecting the first flag.
+        let ambiguous = usage::SpecFlag::builder().long("value").build();
+        assert_eq!(shared_header.find_flag_node(&ambiguous), None);
+        // An unambiguous long-alias-only lookup falls back cleanly when Pass 1 finds no exact match.
+        let single_header = Header {
+            nodes: vec![alias_node],
+            ..shared_header
+        };
+        assert_eq!(
+            single_header
+                .find_flag_node(&alt_long)
+                .and_then(HeaderNode::value_type),
+            Some("int")
+        );
     }
 }

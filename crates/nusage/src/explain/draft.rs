@@ -44,6 +44,7 @@ fn digest(value: &Value) -> String {
 pub(crate) fn attach(report: &mut Value) {
     report["draft"] = Value::Null;
     if report["command"].is_null()
+        || report["contract"].is_null()
         || !report["builtin"].is_null()
         || !report["refused"].is_null()
         || report["fallbacks_applied"] != true

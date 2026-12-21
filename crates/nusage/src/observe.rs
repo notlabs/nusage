@@ -438,12 +438,20 @@ fn is_at_line_start(bytes: &[u8], start: usize, pos: usize) -> bool {
     while i > start {
         i -= 1;
         match bytes[i] {
-            b'\n' | b'\r' => return true,
-            b' ' | b'\t' => continue,
+            b'\n' => return true,
+            b' ' | b'\t' | b'\r' => continue,
             _ => return false,
         }
     }
     true
+}
+
+fn is_at_column_zero(bytes: &[u8], start: usize, pos: usize) -> bool {
+    pos == start || bytes[pos - 1] == b'\n'
+}
+
+fn is_nuon_continuation_delimiter(byte: u8) -> bool {
+    matches!(byte, b':' | b',' | b'[' | b'{' | b'(')
 }
 
 fn next_line_start(bytes: &[u8], after: usize) -> Option<usize> {
@@ -452,41 +460,118 @@ fn next_line_start(bytes: &[u8], after: usize) -> Option<usize> {
         if bytes[i] == b'\n' {
             return (i + 1 < bytes.len()).then_some(i + 1);
         }
-        if bytes[i] == b'\r' {
-            let next = if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                i + 2
-            } else {
-                i + 1
-            };
-            return (next < bytes.len()).then_some(next);
-        }
         i += 1;
     }
     None
 }
 
+/// Suffix frontier of raw-string closing runs (`'` followed by consecutive `#`s), strictly increasing in byte offset and strictly decreasing in hash count.
+/// Built lazily at most once per buffer in O(N) so arbitrarily many unclosed `r#*'...` openers across arbitrary hash counts skip in O(log(sqrt(N))).
+fn build_raw_close_frontier(bytes: &[u8]) -> Vec<(usize, usize)> {
+    let mut frontier = Vec::new();
+    let mut best = 0usize;
+    let mut hashes = 0usize;
+    for pos in (0..bytes.len()).rev() {
+        match bytes[pos] {
+            b'#' => hashes += 1,
+            b'\'' => {
+                if hashes > best {
+                    best = hashes;
+                    frontier.push((pos, hashes));
+                }
+                hashes = 0;
+            }
+            _ => hashes = 0,
+        }
+    }
+    frontier.reverse();
+    frontier
+}
+
+/// Memoized EOF-unclosed string bounds shared across scan passes so no delimiter kind scans to EOF more than once (strict O(N) even across 50,000+ broken quoted/raw-string lines or distinct raw-string hash counts).
+struct UnclosedBounds {
+    double_from: usize,
+    single_from: usize,
+    backtick_from: usize,
+    raw_frontier: Option<Vec<(usize, usize)>>,
+}
+
+impl Default for UnclosedBounds {
+    fn default() -> Self {
+        Self {
+            double_from: usize::MAX,
+            single_from: usize::MAX,
+            backtick_from: usize::MAX,
+            raw_frontier: None,
+        }
+    }
+}
+
+impl UnclosedBounds {
+    fn is_raw_unclosed(&self, body_start: usize, hashes: usize) -> bool {
+        let Some(frontier) = self.raw_frontier.as_deref() else {
+            return false;
+        };
+        let idx = frontier.partition_point(|&(pos, _)| pos < body_start);
+        let max_hashes = frontier.get(idx).map_or(0, |&(_, count)| count);
+        hashes > max_hashes
+    }
+
+    fn ensure_raw_frontier(&mut self, bytes: &[u8]) {
+        if self.raw_frontier.is_none() {
+            self.raw_frontier = Some(build_raw_close_frontier(bytes));
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MultilineGroup {
+    first: usize,
+    last: usize,
+}
+
+impl MultilineGroup {
+    fn record(slot: &mut Option<Self>, open_pos: usize) {
+        match slot {
+            Some(group) => group.last = open_pos,
+            None => {
+                *slot = Some(Self {
+                    first: open_pos,
+                    last: open_pos,
+                });
+            }
+        }
+    }
+}
+
 enum ForwardScan {
     Candidate { start: usize, end: usize },
-    RestartAfter(usize),
+    RestartAfter(MultilineGroup),
     NoMatch,
 }
 
 /// Forward stack-based NUON/JSON lexer over `bytes[start..]` in one strict O(N) pass.
 ///
-/// Tracks `{`/`}` nesting, skips Nu `# ...` line comments (start-of-input or preceded by ASCII whitespace) everywhere outside strings, ignores bare prose quotes while `open_stack` is empty, and lexes `"..."`, `'...'`, `` `...` ``, and `r#*'...'#*` raw strings strictly left-to-right inside `{...}` so embedded raw-string openers, quotes, and `}` characters never disrupt matching.
-fn scan_trailing_record_from(bytes: &[u8], start: usize) -> ForwardScan {
-    let mut open_stack: Vec<usize> = Vec::new();
-    let mut last_closed: Option<(usize, usize)> = None;
+/// Tracks `{`/`}` nesting, skips Nu `# ...` line comments (start-of-input or preceded by ASCII whitespace, terminating strictly on `\n` per Nu 0.117's lexer) everywhere outside strings, ignores bare prose quotes while `open_stack` is empty, and lexes `"..."`, `'...'`, `` `...` ``, and `r#*'...'#*` raw strings strictly left-to-right inside `{...}` with memoized EOF-unclosed skipping so arbitrarily many broken diagnostic lines remain strict O(N).
+fn scan_trailing_record_from(
+    bytes: &[u8],
+    start: usize,
+    unclosed: &mut UnclosedBounds,
+) -> ForwardScan {
+    let mut open_stack: Vec<(usize, bool)> = Vec::new();
+    let mut last_closed: Option<(usize, usize, bool)> = None;
     let mut trailing_non_ws = false;
-    let mut current_group_multiline_string: Option<usize> = None;
+    let mut last_sig_byte: Option<u8> = None;
+    let mut current_group_multiline_string: Option<MultilineGroup> = None;
 
     let mut i = start;
     while i < bytes.len() {
         let b = bytes[i];
-        // Nu/NUON line comment: `#` at start of scan or preceded by ASCII whitespace.
+        // Nu/NUON line comment: `#` at start of scan or preceded by ASCII whitespace,
+        // terminating only on `\n` (never bare `\r`; CRLF `\r\n` terminates at `\n`).
         if b == b'#' && (i == start || bytes[i - 1].is_ascii_whitespace()) {
             i += 1;
-            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+            while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
             continue;
@@ -497,20 +582,31 @@ fn scan_trailing_record_from(bytes: &[u8], start: usize) -> ForwardScan {
         }
         if b == b'{' {
             if open_stack.is_empty() {
-                current_group_multiline_string = None;
+                if is_at_line_start(bytes, start, i) {
+                    current_group_multiline_string = None;
+                    open_stack.push((i, true));
+                }
+            } else {
+                // Only promote a `{` nested inside an unclosed outer `{` as an independent
+                // top-level envelope when it begins at column 0 (no indentation) AND the last
+                // non-whitespace, non-comment byte before it is not a NUON continuation delimiter.
+                let can_promote = is_at_column_zero(bytes, start, i)
+                    && !last_sig_byte.is_some_and(is_nuon_continuation_delimiter);
+                open_stack.push((i, can_promote));
             }
-            open_stack.push(i);
             trailing_non_ws = true;
+            last_sig_byte = Some(b'{');
             i += 1;
             continue;
         }
         if b == b'}' {
-            if let Some(open) = open_stack.pop() {
-                last_closed = Some((open, i + 1));
+            if let Some((open, can_promote)) = open_stack.pop() {
+                last_closed = Some((open, i + 1, can_promote));
                 trailing_non_ws = false;
             } else {
                 trailing_non_ws = true;
             }
+            last_sig_byte = Some(b'}');
             i += 1;
             continue;
         }
@@ -518,6 +614,7 @@ fn scan_trailing_record_from(bytes: &[u8], start: usize) -> ForwardScan {
         trailing_non_ws = true;
         if open_stack.is_empty() {
             // Outside `{...}`: ignore bare prose quotes such as `warning: can't read`.
+            last_sig_byte = Some(b);
             i += 1;
             continue;
         }
@@ -526,14 +623,23 @@ fn scan_trailing_record_from(bytes: &[u8], start: usize) -> ForwardScan {
         match b {
             b'"' => {
                 let open_pos = i;
-                i += 1;
+                let body_start = i + 1;
+                if body_start >= unclosed.double_from {
+                    if let Some(group) = current_group_multiline_string {
+                        return ForwardScan::RestartAfter(group);
+                    }
+                    last_sig_byte = Some(b'"');
+                    i = body_start;
+                    continue;
+                }
+                i = body_start;
                 let mut crossed_nl = false;
                 let mut closed = false;
                 while i < bytes.len() {
                     match bytes[i] {
                         b'\\' => {
                             if i + 1 < bytes.len() {
-                                if bytes[i + 1] == b'\n' || bytes[i + 1] == b'\r' {
+                                if bytes[i + 1] == b'\n' {
                                     crossed_nl = true;
                                 }
                                 i += 2;
@@ -547,26 +653,45 @@ fn scan_trailing_record_from(bytes: &[u8], start: usize) -> ForwardScan {
                             closed = true;
                             break;
                         }
-                        b'\n' | b'\r' => {
+                        b'\n' => {
                             crossed_nl = true;
                             i += 1;
                         }
                         _ => i += 1,
                     }
                 }
-                if crossed_nl && current_group_multiline_string.is_none() {
-                    current_group_multiline_string = Some(open_pos);
-                }
-                if !closed {
-                    return ForwardScan::RestartAfter(
-                        current_group_multiline_string.unwrap_or(open_pos),
-                    );
+                if closed {
+                    if crossed_nl {
+                        MultilineGroup::record(&mut current_group_multiline_string, open_pos);
+                    }
+                    last_sig_byte = Some(b'"');
+                } else {
+                    unclosed.double_from = unclosed.double_from.min(body_start);
+                    if let Some(group) = current_group_multiline_string {
+                        return ForwardScan::RestartAfter(group);
+                    }
+                    last_sig_byte = Some(b'"');
+                    i = body_start;
                 }
             }
             b'\'' | b'`' => {
                 let quote = b;
                 let open_pos = i;
-                i += 1;
+                let body_start = i + 1;
+                let unclosed_from = if quote == b'\'' {
+                    &mut unclosed.single_from
+                } else {
+                    &mut unclosed.backtick_from
+                };
+                if body_start >= *unclosed_from {
+                    if let Some(group) = current_group_multiline_string {
+                        return ForwardScan::RestartAfter(group);
+                    }
+                    last_sig_byte = Some(quote);
+                    i = body_start;
+                    continue;
+                }
+                i = body_start;
                 let mut crossed_nl = false;
                 let mut closed = false;
                 while i < bytes.len() {
@@ -575,18 +700,23 @@ fn scan_trailing_record_from(bytes: &[u8], start: usize) -> ForwardScan {
                         closed = true;
                         break;
                     }
-                    if bytes[i] == b'\n' || bytes[i] == b'\r' {
+                    if bytes[i] == b'\n' {
                         crossed_nl = true;
                     }
                     i += 1;
                 }
-                if crossed_nl && current_group_multiline_string.is_none() {
-                    current_group_multiline_string = Some(open_pos);
-                }
-                if !closed {
-                    return ForwardScan::RestartAfter(
-                        current_group_multiline_string.unwrap_or(open_pos),
-                    );
+                if closed {
+                    if crossed_nl {
+                        MultilineGroup::record(&mut current_group_multiline_string, open_pos);
+                    }
+                    last_sig_byte = Some(quote);
+                } else {
+                    *unclosed_from = (*unclosed_from).min(body_start);
+                    if let Some(group) = current_group_multiline_string {
+                        return ForwardScan::RestartAfter(group);
+                    }
+                    last_sig_byte = Some(quote);
+                    i = body_start;
                 }
             }
             b'r' if is_raw_string_opener_boundary(bytes, start, i) => {
@@ -596,7 +726,16 @@ fn scan_trailing_record_from(bytes: &[u8], start: usize) -> ForwardScan {
                     k += 1;
                 }
                 if k > 0 && i + 1 + k < bytes.len() && bytes[i + 1 + k] == b'\'' {
-                    let mut j = i + 1 + k + 1;
+                    let body_start = i + 1 + k + 1;
+                    if unclosed.is_raw_unclosed(body_start, k) {
+                        if let Some(group) = current_group_multiline_string {
+                            return ForwardScan::RestartAfter(group);
+                        }
+                        last_sig_byte = Some(b'\'');
+                        i = body_start;
+                        continue;
+                    }
+                    let mut j = body_start;
                     let mut crossed_nl = false;
                     let mut closed = None;
                     while j < bytes.len() {
@@ -615,62 +754,84 @@ fn scan_trailing_record_from(bytes: &[u8], start: usize) -> ForwardScan {
                             // visits every byte at most once (strict O(N)).
                             j = p;
                         } else {
-                            if bytes[j] == b'\n' || bytes[j] == b'\r' {
+                            if bytes[j] == b'\n' {
                                 crossed_nl = true;
                             }
                             j += 1;
                         }
                     }
-                    if crossed_nl && current_group_multiline_string.is_none() {
-                        current_group_multiline_string = Some(open_pos);
-                    }
                     if let Some(end_pos) = closed {
+                        if crossed_nl {
+                            MultilineGroup::record(&mut current_group_multiline_string, open_pos);
+                        }
+                        last_sig_byte = Some(b'#');
                         i = end_pos;
                     } else {
-                        return ForwardScan::RestartAfter(
-                            current_group_multiline_string.unwrap_or(open_pos),
-                        );
+                        unclosed.ensure_raw_frontier(bytes);
+                        if let Some(group) = current_group_multiline_string {
+                            return ForwardScan::RestartAfter(group);
+                        }
+                        last_sig_byte = Some(b'\'');
+                        i = body_start;
                     }
                 } else {
+                    last_sig_byte = Some(if k > 0 { b'#' } else { b'r' });
                     i += 1 + k;
                 }
             }
             _ => {
+                last_sig_byte = Some(b);
                 i += 1;
             }
         }
     }
 
-    if let Some((rec_start, rec_end)) = last_closed
+    if let Some((rec_start, rec_end, can_promote)) = last_closed
         && !trailing_non_ws
-        && (open_stack.is_empty() || is_at_line_start(bytes, start, rec_start))
     {
-        return ForwardScan::Candidate {
-            start: rec_start,
-            end: rec_end,
-        };
+        if open_stack.is_empty() || can_promote {
+            return ForwardScan::Candidate {
+                start: rec_start,
+                end: rec_end,
+            };
+        }
+        // Cleanly balanced nested record inside an unclosed outer structure that is not an
+        // independent column-0 envelope: do not restart past earlier multiline fields to bypass it.
+        return ForwardScan::NoMatch;
     }
-    if let Some(q) = current_group_multiline_string {
-        return ForwardScan::RestartAfter(q);
+    if let Some(group) = current_group_multiline_string {
+        return ForwardScan::RestartAfter(group);
     }
     ForwardScan::NoMatch
 }
 
-/// Locate the trailing balanced JSON/NUON record in `text` (allowing trailing whitespace and Nu `#` line comments) in strict O(N) time with at most [`MAX_ENVELOPE_SCAN_RESTARTS`] restarts.
+/// Locate the trailing balanced JSON/NUON record in `text` (allowing trailing whitespace and Nu `#` line comments) in strict O(N) time with memoized EOF-unclosed string skipping and bounded restarts.
 fn trailing_record_span(text: &str) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
-    let mut start = 0usize;
+    let mut unclosed = UnclosedBounds::default();
+    let mut pending_starts = VecDeque::from([0usize]);
+    let mut tried = Vec::with_capacity(MAX_ENVELOPE_SCAN_RESTARTS + 1);
+
     for _ in 0..=MAX_ENVELOPE_SCAN_RESTARTS {
-        match scan_trailing_record_from(bytes, start) {
+        let start = pending_starts.pop_front()?;
+        if tried.contains(&start) {
+            continue;
+        }
+        tried.push(start);
+        match scan_trailing_record_from(bytes, start, &mut unclosed) {
             ForwardScan::Candidate { start: s, end: e } => return Some((s, e)),
-            ForwardScan::RestartAfter(q) => {
-                let next = next_line_start(bytes, q)?;
-                if next <= start {
-                    return None;
+            ForwardScan::RestartAfter(group) => {
+                for anchor in [group.last, group.first] {
+                    if let Some(next) = next_line_start(bytes, anchor)
+                        && next > start
+                        && !tried.contains(&next)
+                        && !pending_starts.contains(&next)
+                    {
+                        pending_starts.push_back(next);
+                    }
                 }
-                start = next;
             }
-            ForwardScan::NoMatch => return None,
+            ForwardScan::NoMatch => {}
         }
     }
     None
@@ -2228,6 +2389,34 @@ mod tests {
                 "many-balanced-multiline-records-then-open-brace-apostrophe",
                 "{a: \"1\n2\"}\n{a: \"1\n2\"}\n{a: \"1\n2\"}\n{a: \"1\n2\"}\n{a: \"1\n2\"}\n{ can't\n{_tag: Err, error: {_tag: Fail, data: \"ok\"}}\n",
             ),
+            (
+                "trailing-comment-with-bare-cr-keeps-discard-inside-comment",
+                "{_tag: Err, error: {_tag: Fail, data: ok}} # text\rdiscard",
+            ),
+            (
+                "unclosed-prefix-then-envelope-with-trailing-bare-cr-comment",
+                "{ unclosed\n{_tag: Err, error: {_tag: Fail, data: ok}} # text\rdiscard",
+            ),
+            (
+                "leading-comment-terminated-by-crlf-before-envelope",
+                "# ignore\r\n{_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
+            (
+                "leading-bare-cr-whitespace-before-envelope",
+                "\r{_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
+            (
+                "eleven-odd-unclosed-double-quote-lines-before-envelope",
+                "{ \"broken\n{ \"broken\n{ \"broken\n{ \"broken\n{ \"broken\n{ \"broken\n{ \"broken\n{ \"broken\n{ \"broken\n{ \"broken\n{ \"broken\n{_tag: Err, error: {_tag: Fail, data: \"ok\"}}\n",
+            ),
+            (
+                "eleven-odd-unclosed-single-quote-lines-before-single-quoted-envelope",
+                "{ can't\n{ can't\n{ can't\n{ can't\n{ can't\n{ can't\n{ can't\n{ can't\n{ can't\n{ can't\n{ can't\n{_tag: Err, error: {_tag: Fail, data: 'single } quote'}}\n",
+            ),
+            (
+                "twelve-broken-raw-string-lines-before-envelope",
+                "{ r#'broken\n{ r#'broken\n{ r#'broken\n{ r#'broken\n{ r#'broken\n{ r#'broken\n{ r#'broken\n{ r#'broken\n{ r#'broken\n{ r#'broken\n{ r#'broken\n{ r#'broken\n{_tag: Err, error: {_tag: Fail, data: \"ok\"}}\n",
+            ),
         ] {
             let mut tail = StderrTail::new();
             tail.push(raw.as_bytes());
@@ -2237,7 +2426,7 @@ mod tests {
             );
         }
 
-        // Commented-out envelopes, trailing non-comment tokens, and unclosed enclosing records must NEVER match.
+        // Commented-out envelopes, trailing non-comment tokens, bare-CR comment traps, and unclosed enclosing records must NEVER match.
         for (label, raw) in [
             (
                 "garbage-record-with-commented-envelope",
@@ -2248,8 +2437,24 @@ mod tests {
                 r#"# {_tag: Err, error: {_tag: Fail, data: "ok"}}"#,
             ),
             (
+                "comment-with-bare-cr-swallows-following-envelope",
+                "# ignore\r{_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
+            (
+                "prose-then-bare-cr-before-envelope",
+                "warning\r{_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
+            (
                 "trailing-text-after-comment",
                 "{_tag: Err, error: {_tag: Fail, data: \"ok\"}} # comment\nextra",
+            ),
+            (
+                "trailing-text-after-crlf-comment",
+                "{_tag: Err, error: {_tag: Fail, data: ok}} # text\r\ndiscard",
+            ),
+            (
+                "trailing-text-on-next-line-after-bare-cr-comment",
+                "{_tag: Err, error: {_tag: Fail, data: ok}} # text\rdiscard\nmore",
             ),
             (
                 "hash-without-whitespace-after-close-brace",
@@ -2264,6 +2469,46 @@ mod tests {
                 r#"{_tag: Err, garbage: {_tag: Err, error: {_tag: Fail, data: "ok"}}"#,
             ),
             (
+                "unclosed-outer-record-colon-newline-indented-envelope",
+                "{_tag: Err, garbage:\n  {_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
+            (
+                "unclosed-outer-record-colon-newline-col0-envelope",
+                "{_tag: Err, garbage:\n{_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
+            (
+                "unclosed-outer-record-colon-comment-newline-col0-envelope",
+                "{_tag: Err, garbage: # comment\n{_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
+            (
+                "unclosed-outer-record-colon-newline-comment-line-col0-envelope",
+                "{_tag: Err, garbage:\n# comment\n{_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
+            (
+                "unclosed-outer-record-comma-newline-col0-envelope",
+                "{_tag: Err, a: 1,\n{_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
+            (
+                "unclosed-outer-record-list-newline-col0-envelope",
+                "{_tag: Err, items: [\n{_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
+            (
+                "unclosed-outer-record-brace-newline-col0-envelope",
+                "{\n{_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
+            (
+                "unclosed-outer-record-paren-newline-col0-envelope",
+                "{_tag: Err, x: (\n{_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
+            (
+                "unclosed-outer-record-with-multiline-string-and-comma-before-nested-envelope",
+                "{_tag: Err, garbage: \"foo\nbar\",\n  {_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
+            (
+                "six-fake-lines-then-indented-envelope",
+                "{_tag: Err, error: fake\n{_tag: Err, error: fake\n{_tag: Err, error: fake\n{_tag: Err, error: fake\n{_tag: Err, error: fake\n{_tag: Err, error: fake\n  {_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
+            (
                 "complete-garbage-record-with-envelope-in-multiline-string",
                 "{_tag: Err, garbage: \"foo\n{_tag: Err, error: {_tag: Fail, data: 'ok'}}\"}",
             ),
@@ -2275,6 +2520,36 @@ mod tests {
                 "{label}: expected non-match for {raw:?}"
             );
         }
+
+        // Strict O(N) recovery past 20,000 broken raw-string lines and past 500 distinct hash counts.
+        let mut many_raw_lines = StderrTail::new();
+        let broken_raw_block = "{ r#'broken\n".repeat(20_000);
+        many_raw_lines.push(broken_raw_block.as_bytes());
+        many_raw_lines.push(b"{_tag: Err, error: {_tag: Fail, data: \"ok\"}}\n");
+        let started = std::time::Instant::now();
+        assert!(many_raw_lines.is_typed_error_envelope());
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "20k broken raw-string recovery took {:?}",
+            started.elapsed()
+        );
+
+        let mut distinct_hash_raw = StderrTail::new();
+        let mut distinct_buf = Vec::new();
+        for hashes in 1..=500 {
+            distinct_buf.extend_from_slice(b"{ r");
+            distinct_buf.resize(distinct_buf.len() + hashes, b'#');
+            distinct_buf.extend_from_slice(b"'broken\n");
+        }
+        distinct_buf.extend_from_slice(b"{_tag: Err, error: {_tag: Fail, data: \"ok\"}}\n");
+        distinct_hash_raw.push(&distinct_buf);
+        let started = std::time::Instant::now();
+        assert!(distinct_hash_raw.is_typed_error_envelope());
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "500 distinct raw-string hash counts recovery took {:?}",
+            started.elapsed()
+        );
 
         // Adversarial large-hash raw string and repeated unclosed-quote lines stay strict O(N).
         let mut big_raw = StderrTail::new();

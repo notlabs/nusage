@@ -661,6 +661,39 @@ impl Observe {
             if !target.is_file() {
                 return Err(format!("expected a spec file: {}", target.display()));
             }
+            if draft.is_none() && mapping.is_none() {
+                // Direct binary-wrapper observation evaluates once against Usage's live parser
+                // so live mounts and strict `choices run=` providers run at most once before spawn.
+                let live = crate::explain::wrapper::wrapper_live(
+                    &target,
+                    &self.overlay,
+                    None,
+                    &self.args,
+                    &crate::SpecContext::default(),
+                )
+                .map_err(|e| e.to_string())?;
+                if live["valid"] != true
+                    || live["fallbacks_applied"] != true
+                    || !live["builtin"].is_null()
+                {
+                    return Err(format!(
+                        "invalid wrapper arguments: {}",
+                        live["diagnostics"]
+                    ));
+                }
+                let argv: Vec<String> = serde_json::from_value(live["argv"].clone())
+                    .map_err(|why| format!("missing wrapper argv: {why}"))?;
+                let Some((bin, args)) = argv.split_first() else {
+                    return Err("wrapper spec resolved no command".into());
+                };
+                if bin.is_empty() {
+                    return Err("wrapper spec declares no executable `bin`".into());
+                }
+                return Ok(crate::observe::Prepared::BinaryWrapper {
+                    bin: bin.clone(),
+                    args: args.to_vec(),
+                });
+            }
             let validation_facts = context
                 .as_ref()
                 .map(crate::MiseContext::spec_context)
@@ -719,12 +752,17 @@ impl Observe {
                     options.stdin_null,
                 );
             }
-            // Re-evaluate binary wrapper selector injection, declaration-aware typed checks, and
-            // any pending strict dynamic choices (`valid: null`, e.g. `choices run=...`) against
-            // Usage's live parser without draft-only `usage_env` before launching the binary.
-            let live_report = if validation_facts.usage_env.is_some() || report["valid"] != true {
+            // Re-evaluate binary wrapper selector injection, live mounts, declaration-aware
+            // typed checks, and any pending strict dynamic choices (`valid: null`, e.g.
+            // `choices run=...`) against Usage's live parser without draft-only `usage_env`
+            // or `mount_outputs` before launching the binary.
+            let live_report = if validation_facts.usage_env.is_some()
+                || !validation_facts.mount_outputs.is_empty()
+                || report["valid"] != true
+            {
                 let mut live_facts = validation_facts;
                 live_facts.usage_env = None;
+                live_facts.mount_outputs.clear();
                 let live = crate::explain::wrapper::wrapper_live(
                     &target,
                     &self.overlay,
