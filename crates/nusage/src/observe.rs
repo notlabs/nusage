@@ -235,9 +235,7 @@ pub(crate) fn prepare_protocol_wrapper(
         Execution::Grpc(call) if call.body.is_some() => Some("application/json"),
         _ => None,
     };
-    let has_stdin = !stdin_null
-        && (crate::interpret::stdin_is_stream()
-            || (!cfg!(unix) && !std::io::IsTerminal::is_terminal(&io::stdin())));
+    let has_stdin = !stdin_null && crate::interpret::stdin_is_stream();
     let pass_stdin = body_media.is_some() && has_stdin;
     let pipe_prefix = match body_media {
         Some(media) if pass_stdin && media.to_ascii_lowercase().contains("json") => {
@@ -344,7 +342,6 @@ const GROUP_POLL_INTERVAL: Duration = Duration::from_millis(15);
 #[cfg(unix)]
 const POST_KILL_DRAIN_LIMIT: Duration = Duration::from_millis(500);
 const STDERR_TAIL_MAX_BYTES: usize = 1024 * 1024;
-const MAX_ENVELOPE_PARSE_BYTES: usize = 4 * STDERR_TAIL_MAX_BYTES;
 
 /// Bounded tracker for trailing stderr bytes.
 ///
@@ -383,102 +380,183 @@ impl StderrTail {
         if !trimmed.ends_with(b"}") {
             return false;
         }
+        let utf8_tail = longest_valid_utf8_suffix(trimmed);
+        if !utf8_tail.ends_with('}') {
+            return false;
+        }
+        let Some(start) = trailing_record_start(utf8_tail) else {
+            return false;
+        };
+        let candidate = &utf8_tail[start..];
+        match try_typed_error_json(candidate) {
+            Some(matched) => matched,
+            None => is_typed_error_nuon(candidate),
+        }
+    }
+}
 
-        // Single O(N) forward pass over line slices (never rescanning past `line_end`)
-        // so large blank-line tails classify in linear time.
-        let mut structural = Vec::new();
-        let mut loose = Vec::new();
-        let mut line_start = 0usize;
-        while line_start < trimmed.len() {
-            let line_end = trimmed[line_start..]
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(trimmed.len(), |off| line_start + off);
-            let line = &trimmed[line_start..line_end];
-            if let Some(off) = line.iter().position(|b| !b.is_ascii_whitespace()) {
-                let start = line_start + off;
-                let rest = &trimmed[start..line_end];
-                if rest.starts_with(b"{")
-                    && let Ok(first_line) = std::str::from_utf8(rest)
-                {
-                    if is_typed_error_structural_header(first_line) {
-                        structural.push(start);
-                    } else if is_typed_error_header(first_line) {
-                        loose.push(start);
+/// Return the longest valid trailing UTF-8 suffix of `bytes` in a single linear backward pass.
+fn longest_valid_utf8_suffix(bytes: &[u8]) -> &str {
+    let mut pos = bytes.len();
+    while pos > 0 {
+        let last = bytes[pos - 1];
+        if last < 0x80 {
+            pos -= 1;
+        } else if (last & 0xC0) == 0x80 {
+            // Walk backward over at most 3 continuation bytes to reach the leading byte.
+            let mut start = pos - 1;
+            let mut conts = 1usize;
+            while start > 0 && conts < 4 && (bytes[start - 1] & 0xC0) == 0x80 {
+                start -= 1;
+                conts += 1;
+            }
+            if start == 0 || conts > 3 {
+                break;
+            }
+            start -= 1;
+            if std::str::from_utf8(&bytes[start..pos]).is_ok() {
+                pos = start;
+            } else {
+                break;
+            }
+        } else {
+            // Orphaned leading byte or invalid UTF-8 byte (`0xC0..=0xFF`).
+            break;
+        }
+    }
+    std::str::from_utf8(&bytes[pos..]).unwrap_or("")
+}
+
+fn is_raw_string_opener_boundary(bytes: &[u8], r_idx: usize) -> bool {
+    r_idx == 0
+        || matches!(
+            bytes[r_idx - 1],
+            b' ' | b'\t' | b'\n' | b'\r' | b':' | b',' | b'[' | b'{' | b';'
+        )
+}
+
+/// Locate the opening `{` of the trailing balanced JSON/NUON record in one O(N) backward scan.
+///
+/// Skips double-quoted (`"..."`), single-quoted (`'...'`), backtick-quoted (`` `...` ``), and NUON raw (`r#...'...'#...`) strings while tracking `{` / `}` depth, stopping immediately when depth returns to zero without inspecting earlier stderr lines.
+fn trailing_record_start(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if !bytes.ends_with(b"}") {
+        return None;
+    }
+    let mut i = bytes.len();
+    let mut depth = 0usize;
+    while i > 0 {
+        match bytes[i - 1] {
+            b'}' => {
+                depth += 1;
+                i -= 1;
+            }
+            b'{' => {
+                depth = depth.checked_sub(1)?;
+                i -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            b'"' => {
+                let mut j = i - 1;
+                let mut found = None;
+                while j > 0 {
+                    j -= 1;
+                    if bytes[j] == b'"' {
+                        let mut k = j;
+                        while k > 0 && bytes[k - 1] == b'\\' {
+                            k -= 1;
+                        }
+                        if (j - k).is_multiple_of(2) {
+                            found = Some(j);
+                            break;
+                        }
+                        // Skip the scanned backslash run so every byte is visited at most once.
+                        j = k;
                     }
                 }
+                i = found?;
             }
-            line_start = line_end.saturating_add(1);
-        }
-
-        // Probe structural (`{_tag: Err, error:` / `{"_tag":"Err","error":`) candidates before
-        // looser headers, alternating from both ends so single-line envelopes hit on the first
-        // check while multiline envelopes with many inner `{_tag: Err` lines hit from the outer
-        // edge without unbounded quadratic reparsing.
-        let mut parsed_bytes = 0usize;
-        for tier in [&structural, &loose] {
-            let mut left = 0usize;
-            let mut right = tier.len();
-            let mut take_right = true;
-            while left < right {
-                let start = if take_right {
-                    right -= 1;
-                    tier[right]
+            b'\'' => {
+                let mut j = i - 1;
+                let mut found = None;
+                while j > 0 {
+                    j -= 1;
+                    if bytes[j] == b'\'' {
+                        found = Some(j);
+                        break;
+                    }
+                }
+                i = found?;
+            }
+            b'`' => {
+                let mut j = i - 1;
+                let mut found = None;
+                while j > 0 {
+                    j -= 1;
+                    if bytes[j] == b'`' {
+                        found = Some(j);
+                        break;
+                    }
+                }
+                i = found?;
+            }
+            b'#' => {
+                let hash_end = i;
+                let mut hash_start = i - 1;
+                while hash_start > 0 && bytes[hash_start - 1] == b'#' {
+                    hash_start -= 1;
+                }
+                let hashes = hash_end - hash_start;
+                if hash_start > 0 && bytes[hash_start - 1] == b'\'' {
+                    // Closing delimiter `'<k#>` of a NUON raw string `r<k#>'...'<k#>`.
+                    let mut j = hash_start - 1;
+                    let mut found = None;
+                    while j > 0 {
+                        j -= 1;
+                        if bytes[j] == b'\''
+                            && j > hashes
+                            && bytes[j - hashes..j].iter().rev().all(|&b| b == b'#')
+                            && bytes[j - hashes - 1] == b'r'
+                            && is_raw_string_opener_boundary(bytes, j - hashes - 1)
+                        {
+                            found = Some(j - hashes - 1);
+                            break;
+                        }
+                    }
+                    i = found?;
                 } else {
-                    let s = tier[left];
-                    left += 1;
-                    s
-                };
-                take_right = !take_right;
-
-                let Ok(candidate) = std::str::from_utf8(&trimmed[start..]) else {
-                    continue;
-                };
-                if parsed_bytes > 0
-                    && parsed_bytes.saturating_add(candidate.len()) > MAX_ENVELOPE_PARSE_BYTES
-                {
-                    break;
-                }
-                parsed_bytes = parsed_bytes.saturating_add(candidate.len());
-                if is_typed_error_json(candidate) || is_typed_error_nuon(candidate) {
-                    return true;
+                    i = hash_start;
                 }
             }
+            _ => {
+                i -= 1;
+            }
         }
-        false
     }
+    None
 }
 
-fn is_typed_error_structural_header(first_line: &str) -> bool {
-    first_line.starts_with(r#"{"_tag":"Err","error":"#)
-        || first_line.starts_with(r#"{"_tag": "Err", "error":"#)
-        || first_line.starts_with("{_tag: Err, error:")
-        || first_line.starts_with(r#"{_tag: "Err", error:"#)
-}
-
-fn is_typed_error_header(first_line: &str) -> bool {
-    first_line.starts_with(r#"{"_tag":"Err""#)
-        || first_line.starts_with(r#"{"_tag": "Err""#)
-        || first_line.starts_with("{_tag: Err")
-        || first_line.starts_with(r#"{_tag: "Err""#)
-}
-
-fn is_typed_error_json(trimmed: &str) -> bool {
-    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(trimmed) else {
-        return false;
+fn try_typed_error_json(trimmed: &str) -> Option<bool> {
+    let value = serde_json::from_str::<Value>(trimmed).ok()?;
+    let Value::Object(root) = value else {
+        return Some(false);
     };
     if root.len() != 2 || root.get("_tag").and_then(Value::as_str) != Some("Err") {
-        return false;
+        return Some(false);
     }
     let Some(Value::Object(err)) = root.get("error") else {
-        return false;
+        return Some(false);
     };
-    err.len() == 2
-        && err
-            .get("_tag")
-            .and_then(Value::as_str)
-            .is_some_and(|tag| !tag.is_empty())
-        && err.contains_key("data")
+    Some(
+        err.len() == 2
+            && err
+                .get("_tag")
+                .and_then(Value::as_str)
+                .is_some_and(|tag| !tag.is_empty())
+            && err.contains_key("data"),
+    )
 }
 
 fn is_typed_error_nuon(trimmed: &str) -> bool {
@@ -1156,11 +1234,12 @@ async fn observe_async(
     .await
     {
         Ok((sink, status, cancelled, incomplete, mut stderr_tail)) => {
+            let result = finish(sink, status, cancelled, incomplete, kind, &mut stderr_tail).await;
             #[cfg(windows)]
-            if cancelled.is_none() {
+            if result.is_ok() && cancelled.is_none() {
                 proc.allow_detach();
             }
-            finish(sink, status, cancelled, incomplete, kind, &mut stderr_tail).await
+            result
         }
         Err(error) => {
             // A failed reader or event sink must not orphan the workload.
@@ -1870,5 +1949,124 @@ mod tests {
         oversized_garbage.push(&pad);
         oversized_garbage.push(b"\"}\n");
         assert!(!oversized_garbage.is_typed_error_envelope());
+
+        // Blocker 2 exact reproducer: 1,000,000 bytes of `"{_tag: Err\n"` + invalid UTF-8 `[0xff, 0x7d]`
+        // must classify in strict O(N) time (well under 150ms) and return false.
+        let mut invalid_utf8_flood = StderrTail::new();
+        let line = b"{_tag: Err\n";
+        let mut flood = Vec::with_capacity(1_000_002);
+        while flood.len() + line.len() <= 1_000_000 {
+            flood.extend_from_slice(line);
+        }
+        flood.resize(1_000_000, b' ');
+        flood.extend_from_slice(&[0xff, b'}']);
+        assert_eq!(flood.len(), 1_000_002);
+        invalid_utf8_flood.push(&flood);
+        let started = std::time::Instant::now();
+        assert!(!invalid_utf8_flood.is_typed_error_envelope());
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "invalid-UTF-8 flood took {:?}",
+            started.elapsed()
+        );
+
+        // Adversarial `'` + `#` flood ending with `}` must also run in strict O(N) time.
+        let mut hash_flood = StderrTail::new();
+        let mut raw_noise = Vec::with_capacity(500_001);
+        for _ in 0..250_000 {
+            raw_noise.extend_from_slice(b"'#");
+        }
+        raw_noise.push(b'}');
+        hash_flood.push(&raw_noise);
+        let started = std::time::Instant::now();
+        assert!(!hash_flood.is_typed_error_envelope());
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "raw-string noise flood took {:?}",
+            started.elapsed()
+        );
+
+        // Blocker 3 exact reproducer: 6 fake `{_tag: Err, error: fake` diagnostic lines printed
+        // before a 500 KB NUON typed-error envelope whose `data` payload also contains those 6 lines.
+        let fake_lines = "{_tag: Err, error: fake\n".repeat(6);
+        let big_pad = "x".repeat(500 * 1024);
+        let mut large_envelope = StderrTail::new();
+        large_envelope.push(fake_lines.as_bytes());
+        large_envelope.push(
+            format!("{{_tag: Err, error: {{_tag: Fail, data: \"{fake_lines}{big_pad}\"}}}}\n")
+                .as_bytes(),
+        );
+        assert!(large_envelope.is_typed_error_envelope());
+
+        // Binary garbage followed by a valid trailing NUON typed error.
+        let mut binary_prefix = StderrTail::new();
+        binary_prefix.push(&[0xff, 0xfe, 0x80, 0xc3, 0x28, b'\n']);
+        binary_prefix.push(b"{_tag: Err, error: {_tag: Fail, data: \"after-binary\"}}\n");
+        assert!(binary_prefix.is_typed_error_envelope());
+
+        // All NUON and JSON string literal forms with embedded braces, quotes, and escapes.
+        for (label, raw) in [
+            (
+                "escaped-quote-and-brace",
+                r#"{_tag: Err, error: {_tag: Fail, data: "with \" } inside"}}"#,
+            ),
+            (
+                "trailing-escaped-backslash",
+                r#"{_tag: Err, error: {_tag: Fail, data: "ends with \\"}}"#,
+            ),
+            (
+                "escaped-backslash-before-quote-and-brace",
+                r#"{_tag: Err, error: {_tag: Fail, data: "a\\\"}"}}"#,
+            ),
+            (
+                "single-quoted-with-brace",
+                "{_tag: Err, error: {_tag: Fail, data: 'single } quote'}}",
+            ),
+            (
+                "backtick-quoted-with-brace",
+                "{_tag: Err, error: {_tag: Fail, data: `backtick } quote`}}",
+            ),
+            (
+                "raw-string-single-hash",
+                r#"{_tag: Err, error: {_tag: Fail, data: r#'raw " } ' string'#}}"#,
+            ),
+            (
+                "raw-string-double-hash",
+                r##"{_tag: Err, error: {_tag: Fail, data: r##'raw '# } " ' string'##}}"##,
+            ),
+            (
+                "json-unicode-escape",
+                r#"{"_tag":"Err","error":{"_tag":"Fail","data":"esc \u001b } ok"}}"#,
+            ),
+            (
+                "unmatched-quote-in-earlier-stderr",
+                "broken diagnostic line with \" and ' and {\n{_tag: Err, error: {_tag: Fail, data: \"ok\"}}\n",
+            ),
+        ] {
+            let mut tail = StderrTail::new();
+            tail.push(raw.as_bytes());
+            assert!(
+                tail.is_typed_error_envelope(),
+                "{label}: expected typed-error envelope match for {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn longest_valid_utf8_suffix_matches_exact_boundary() {
+        assert_eq!(longest_valid_utf8_suffix(b""), "");
+        assert_eq!(longest_valid_utf8_suffix(b"hello}"), "hello}");
+        assert_eq!(longest_valid_utf8_suffix(b"\xff}"), "}");
+        // Orphaned lead byte before valid 2-byte UTF-8 `é`.
+        assert_eq!(longest_valid_utf8_suffix(b"\xc3\xc3\xa9}"), "é}");
+        // 3-byte `€` and 4-byte `😀` after invalid bytes.
+        let mut mixed = vec![0x80, 0x80, 0x80, 0x80];
+        mixed.extend_from_slice("€😀}".as_bytes());
+        assert_eq!(longest_valid_utf8_suffix(&mixed), "€😀}");
+        // Overlong 2-byte sequence `[0xc0, 0xaf]` and UTF-16 surrogate `[0xed, 0xa0, 0x80]`.
+        assert_eq!(longest_valid_utf8_suffix(b"\xc0\xaf}"), "}");
+        assert_eq!(longest_valid_utf8_suffix(b"\xed\xa0\x80}"), "}");
+        // Stray continuation byte right before `}`.
+        assert_eq!(longest_valid_utf8_suffix(b"\xc2\x80\x80}"), "}");
     }
 }

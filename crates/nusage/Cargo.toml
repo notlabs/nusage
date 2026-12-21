@@ -40,6 +40,7 @@ libproc = "0.14"
 
 [target.'cfg(windows)'.dependencies]
 uucore = { version = "0.12", default-features = false, features = ["process"] }
+winapi-util = "0.1"
 
 [dev-dependencies]
 tempfile = "3"

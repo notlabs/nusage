@@ -1370,47 +1370,11 @@ fn list_default(
 }
 
 fn arg_node<'a>(header: &'a Header, arg: &SpecArg) -> Option<&'a HeaderNode> {
-    header.all_nodes().find(|node| {
-        node.name == "arg"
-            && node
-                .first
-                .as_deref()
-                .map(|first| placeholder_name(first) == arg.name)
-                .unwrap_or(false)
-    })
-}
-
-/// `<file>...`, `[file]`, `<-- file>`, `file` → `file`.
-fn placeholder_name(first: &str) -> String {
-    first
-        .trim()
-        .trim_end_matches("...")
-        .trim_matches(|c| c == '<' || c == '>' || c == '[' || c == ']')
-        .trim_start_matches("-- ")
-        .trim()
-        .to_string()
+    header.all_nodes().find(|node| node.matches_arg(arg))
 }
 
 fn flag_node<'a>(header: &'a Header, flag: &SpecFlag) -> Option<&'a HeaderNode> {
-    header.all_nodes().find(|node| {
-        if node.name != "flag" {
-            return false;
-        }
-        let Some(first) = node.first.as_deref() else {
-            return false;
-        };
-        let Ok(decl) = first.parse::<SpecFlag>() else {
-            return false;
-        };
-        if decl.name == flag.name {
-            return true;
-        }
-        !decl.long.is_empty()
-            && decl
-                .long
-                .iter()
-                .any(|long| flag.long.iter().any(|candidate| candidate == long))
-    })
+    header.all_nodes().find(|node| node.matches_flag(flag))
 }
 
 /// The output a command produces unasked: the default one, else the only one.

@@ -5,7 +5,6 @@
 //! A script inside a tree (a `mod.nu` beside it) is parsed as that tree's command, with its siblings as providers and its ancestors' globals; a script on its own is its own root.
 //! The interpreter becomes that `nu`, so the script's value is shown as Nushell shows it, an error reported as Nushell reports it, and the exit code the script's.
 
-use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
 
@@ -173,7 +172,7 @@ pub fn interpret(script: &Path, args: &[String]) -> Result<i32, Diagnostic> {
         }
         Parsed::Record(record) => record,
     };
-    let has_stdin = stdin_is_stream() || (!cfg!(unix) && !std::io::stdin().is_terminal());
+    let has_stdin = stdin_is_stream();
     if let Some(input) = command.as_ref().and_then(|c| c.input.as_ref())
         && input.required
         && !has_stdin
@@ -656,7 +655,7 @@ fn is_binary_text_input(input: &StructuredInput) -> bool {
     }
 }
 
-/// Whether standard input is a pipe, regular file, or Unix socket: what `/dev/stdin` exposes as a readable stream.
+/// Whether standard input is a readable stream (a pipe, regular file, or socket) rather than a terminal, character device (such as `/dev/null` or `NUL`), or closed descriptor.
 #[cfg(unix)]
 pub(crate) fn stdin_is_stream() -> bool {
     use std::os::unix::fs::FileTypeExt;
@@ -668,9 +667,23 @@ pub(crate) fn stdin_is_stream() -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(not(unix))]
+/// Whether standard input is a readable stream (a pipe/socket or disk file) rather than a console, `NUL` character device (`FILE_TYPE_CHAR`), or closed handle.
+#[cfg(windows)]
 pub(crate) fn stdin_is_stream() -> bool {
-    false
+    use std::os::windows::io::AsRawHandle;
+    let raw = std::io::stdin().as_raw_handle();
+    if raw.is_null() || raw == uucore::windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+        return false;
+    }
+    winapi_util::file::typ(winapi_util::HandleRef::stdin())
+        .map(|ty| ty.is_pipe() || ty.is_disk())
+        .unwrap_or(false)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn stdin_is_stream() -> bool {
+    use std::io::IsTerminal;
+    !std::io::stdin().is_terminal()
 }
 
 /// The `$usage` record: `{cmd, args, flags}`, as the shim builds it.

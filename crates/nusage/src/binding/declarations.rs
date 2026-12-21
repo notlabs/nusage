@@ -67,36 +67,12 @@ pub(crate) fn is_task_type_annotation(raw: &str) -> bool {
 ///
 /// Never matches two distinct flags solely because they share a `-s` short alias (e.g. `-p --port` vs `-p --path`).
 fn header_flag_matches(node: &HeaderNode, flag: &SpecFlag) -> bool {
-    if node.name != "flag" {
-        return false;
-    }
-    let Some(first) = node.first.as_deref() else {
-        return false;
-    };
-    let Ok(decl) = first.parse::<SpecFlag>() else {
-        return false;
-    };
-    if decl.name == flag.name {
-        return true;
-    }
-    !decl.long.is_empty()
-        && decl
-            .long
-            .iter()
-            .any(|long| flag.long.iter().any(|candidate| candidate == long))
+    node.matches_flag(flag)
 }
 
+/// Match an `arg` header node against `arg` by canonical `SpecArg` identity.
 fn header_arg_matches(node: &HeaderNode, arg: &SpecArg) -> bool {
-    node.name == "arg"
-        && node.first.as_deref().is_some_and(|first| {
-            first
-                .trim()
-                .trim_end_matches("...")
-                .trim_matches(|c| matches!(c, '<' | '>' | '[' | ']'))
-                .trim_start_matches("-- ")
-                .trim()
-                == arg.name
-        })
+    node.matches_arg(arg)
 }
 
 /// Find the KDL `flag` [`HeaderNode`] in `header` matching `flag`, scoped to top-level vs clause declarations.

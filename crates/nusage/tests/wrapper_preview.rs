@@ -553,3 +553,52 @@ cmd "ls" {
     );
     assert_eq!(shadow_ok["valid"], true, "{shadow_ok}");
 }
+
+#[test]
+fn wrapper_preview_validates_all_variadic_positional_spellings_on_hidden_and_visible_subcommands() {
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path();
+
+    for (index, spelling) in [
+        "[limit]...",
+        "[limit...]",
+        "<limit...>",
+        "[limit]…",
+        "<limit>…",
+    ]
+    .iter()
+    .enumerate()
+    {
+        for (visibility, hide_attr) in [("hidden", " hide=#true"), ("visible", "")] {
+            let spec_name = format!("var-{visibility}-{index}.usage.kdl");
+            std::fs::write(
+                dir.join(&spec_name),
+                format!(
+                    "name \"echo\"\nbin \"echo\"\ncmd \"ls\"{hide_attr} {{\n    arg (int)\"{spelling}\"\n}}\n"
+                ),
+            )
+            .unwrap();
+
+            let bad = preview(dir, &spec_name, &[], &["ls", "1", "nope"]);
+            assert_eq!(bad["valid"], false, "{visibility} {spelling}: {bad}");
+            let issue = bad["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["code"] == "invalid_type")
+                .unwrap_or_else(|| {
+                    panic!("{visibility} {spelling}: missing invalid_type in {bad}")
+                });
+            assert_eq!(
+                issue["path"],
+                json!(["args", "limit"]),
+                "{spelling}: {issue}"
+            );
+            assert_eq!(issue["expected"], "int", "{spelling}: {issue}");
+            assert_eq!(issue["value"], "nope", "{spelling}: {issue}");
+
+            let ok = preview(dir, &spec_name, &[], &["ls", "1", "2"]);
+            assert_eq!(ok["valid"], true, "{visibility} {spelling}: {ok}");
+        }
+    }
+}

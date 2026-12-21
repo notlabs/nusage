@@ -66,6 +66,48 @@ impl HeaderNode {
     pub fn value_type(&self) -> Option<&str> {
         self.nested_arg_ty.as_deref().or(self.ty.as_deref())
     }
+
+    /// Whether this `flag` header node declares `flag`, matching by canonical [`usage::SpecFlag`] identity (`name` or shared `--long` alias).
+    ///
+    /// Never matches two distinct flags solely because they share a `-s` short alias (e.g. `-p --port` vs `-p --path`).
+    pub fn matches_flag(&self, flag: &usage::SpecFlag) -> bool {
+        if self.name != "flag" {
+            return false;
+        }
+        let Some(first) = self.first.as_deref() else {
+            return false;
+        };
+        let Ok(decl) = first.parse::<usage::SpecFlag>() else {
+            return false;
+        };
+        if decl.name == flag.name {
+            return true;
+        }
+        !decl.long.is_empty()
+            && decl
+                .long
+                .iter()
+                .any(|long| flag.long.iter().any(|candidate| candidate == long))
+    }
+
+    /// Whether this `arg` header node declares `arg`, matching by canonical [`usage::SpecArg`] identity.
+    pub fn matches_arg(&self, arg: &usage::SpecArg) -> bool {
+        if self.name != "arg" {
+            return false;
+        }
+        let Some(first) = self.first.as_deref() else {
+            return false;
+        };
+        let Ok(decl) = first.parse::<usage::SpecArg>() else {
+            return false;
+        };
+        let name = arg
+            .sigil
+            .as_deref()
+            .and_then(|sigil| decl.name.strip_prefix(sigil))
+            .unwrap_or(&decl.name);
+        name == arg.name
+    }
 }
 
 /// A script's header: the declaration plus usage's reading of the same text.
@@ -1148,5 +1190,51 @@ mod tests {
         assert_eq!(ok.cmd.flags.len(), 1);
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn header_node_matches_arg_uses_canonical_usage_spec_arg_identity() {
+        let arg = usage::SpecArg::builder().name("limit").var(true).build();
+        for spelling in [
+            "[limit]...",
+            "[limit...]",
+            "<limit...>",
+            "<limit>...",
+            "[limit]…",
+            "<limit>…",
+            "[limit…]",
+            "<limit…>",
+            "[-- limit...]",
+            "-- [limit...]",
+        ] {
+            let node = HeaderNode {
+                members: Vec::new(),
+                name: "arg".into(),
+                text: format!("arg (int)\"{spelling}\""),
+                first: Some(spelling.into()),
+                ty: Some("int".into()),
+                nested_arg_ty: None,
+                decode: None,
+                line: 1,
+            };
+            assert!(
+                node.matches_arg(&arg),
+                "expected `{spelling}` to match `limit`"
+            );
+        }
+
+        let mut sigil_arg = usage::SpecArg::builder().name("rev").build();
+        sigil_arg.sigil = Some("@".into());
+        let sigil_node = HeaderNode {
+            members: Vec::new(),
+            name: "arg".into(),
+            text: "arg (int)\"[@rev]\" sigil=\"@\"".into(),
+            first: Some("[@rev]".into()),
+            ty: Some("int".into()),
+            nested_arg_ty: None,
+            decode: None,
+            line: 1,
+        };
+        assert!(sigil_node.matches_arg(&sigil_arg));
     }
 }

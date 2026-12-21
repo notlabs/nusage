@@ -1205,7 +1205,9 @@ fn windows_cancellation_honors_grace_and_terminates_job_descendants() {
         "descendant {descendant_pid} should be alive before cancellation"
     );
 
-    // Start cancellation only after readiness is confirmed.
+    // Start cancellation only after readiness is confirmed, measuring elapsed grace from the
+    // moment `CTRL_BREAK_EVENT` is sent so scheduling latency on `caught-break` cannot flake.
+    let before_break = Instant::now();
     uucore::process::sys::generate_console_ctrl_event(
         uucore::windows_sys::Win32::System::Console::CTRL_BREAK_EVENT,
         observer.id(),
@@ -1213,7 +1215,6 @@ fn windows_cancellation_honors_grace_and_terminates_job_descendants() {
     .unwrap();
 
     let mut saw_caught_break = String::from_utf8_lossy(&stdout_bytes).contains("caught-break");
-    let mut after_break: Option<Instant> = saw_caught_break.then(Instant::now);
     for event in lines {
         if event["event"] == "stdout" {
             let decoded = STANDARD.decode(event["base64"].as_str().unwrap()).unwrap();
@@ -1221,15 +1222,12 @@ fn windows_cancellation_honors_grace_and_terminates_job_descendants() {
             if !saw_caught_break && String::from_utf8_lossy(&stdout_bytes).contains("caught-break")
             {
                 saw_caught_break = true;
-                after_break = Some(Instant::now());
             }
         }
         observed.push(event);
     }
-    let grace_elapsed = after_break
-        .expect("leader did not emit caught-break on CTRL_BREAK_EVENT")
-        .elapsed();
     let status = observer.wait().unwrap();
+    let grace_elapsed = before_break.elapsed();
     assert_eq!(status.code(), Some(143), "{observed:?}");
     assert!(grace_elapsed < Duration::from_secs(5), "{grace_elapsed:?}");
     let finished = observed.last().unwrap();
@@ -1509,6 +1507,115 @@ let payload = (1..33 | each { "{_tag: Err" } | str join (char nl))
         let fin_flood = evs_flood.last().unwrap();
         assert_eq!(fin_flood["reason"], "exited", "{label}: {fin_flood}");
         assert_eq!(fin_flood["exit_code"], exit_code, "{label}: {fin_flood}");
+    }
+
+    // Blocker 2 exact reproducer: 1,000,000 bytes of `"{_tag: Err\n"` + invalid UTF-8 `0x[ff 7d]`
+    // exiting 3 must classify in linear time as ordinary `exited` (never quadratic).
+    let Some((_dir_bad_utf8, mut cmd_bad_utf8)) = project(
+        "invalid-utf8-flood-3",
+        r#"let prefix = (1..90910 | each { "{_tag: Err" } | str join (char nl) | str substring 0..<1000000 | encode utf8)
+($prefix ++ 0x[ff 7d]) | print -e -n
+exit 3"#,
+    ) else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    let out_bad_utf8 = cmd_bad_utf8.arg("run.nu").output().unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(out_bad_utf8.status.code(), Some(3), "{out_bad_utf8:?}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(3),
+        "invalid-UTF-8 flood delayed completion: {elapsed:?}"
+    );
+    let evs_bad_utf8 = events(&out_bad_utf8.stdout);
+    let fin_bad_utf8 = evs_bad_utf8.last().unwrap();
+    assert_eq!(fin_bad_utf8["reason"], "exited", "{fin_bad_utf8}");
+    assert_eq!(fin_bad_utf8["failure"]["kind"], "exit", "{fin_bad_utf8}");
+
+    // Binary garbage BEFORE a valid trailing NUON typed error must still classify as `typed_error`.
+    let Some((_dir_bin_before, mut cmd_bin_before)) = project(
+        "typed-err-nuon-after-binary",
+        r#"#USAGE output (int)"nuon" default=#true
+#NUSAGE nusage-error ("string")"Fail"
+0x[ff fe 80 c3 0a] | print -e -n
+{_tag: "Err", error: {_tag: "Fail", data: "after binary"}}"#,
+    ) else {
+        return;
+    };
+    let out_bin_before = cmd_bin_before.arg("run.nu").output().unwrap();
+    assert_eq!(out_bin_before.status.code(), Some(3), "{out_bin_before:?}");
+    let evs_bin_before = events(&out_bin_before.stdout);
+    let fin_bin_before = evs_bin_before.last().unwrap();
+    assert_eq!(fin_bin_before["reason"], "typed_error", "{fin_bin_before}");
+    assert_eq!(
+        fin_bin_before["failure"]["kind"], "typed_error",
+        "{fin_bin_before}"
+    );
+
+    // Blocker 3 exact reproducer: 6+ fake `{_tag: Err, error: fake` lines on stderr before AND
+    // inside a 500 KB NUON `data` payload must classify as `typed_error`.
+    let Some((_dir_500k, mut cmd_500k)) = project(
+        "typed-err-nuon-500kb-fake-lines",
+        r#"#USAGE output (int)"nuon" default=#true
+#NUSAGE nusage-error ("string")"Fail"
+let fakes = (1..6 | each { "{_tag: Err, error: fake" } | str join (char nl))
+print -e $fakes
+let pad = ("" | fill -w 512000 -c "x")
+{_tag: "Err", error: {_tag: "Fail", data: $"($fakes)\n($pad)"}}"#,
+    ) else {
+        return;
+    };
+    let out_500k = cmd_500k.arg("run.nu").output().unwrap();
+    assert_eq!(out_500k.status.code(), Some(3), "{out_500k:?}");
+    let evs_500k = events(&out_500k.stdout);
+    let fin_500k = evs_500k.last().unwrap();
+    assert_eq!(fin_500k["reason"], "typed_error", "{fin_500k}");
+    assert_eq!(fin_500k["failure"]["kind"], "typed_error", "{fin_500k}");
+
+    // NUON typed errors with escaped quotes/braces, backslashes, single-quoted strings, and raw strings.
+    let Some((_dir_quotes, mut cmd_quotes)) = project(
+        "typed-err-nuon-escaped-strings",
+        r#"#USAGE output (int)"nuon" default=#true
+#NUSAGE nusage-error ("string")"Fail"
+print -e "broken diagnostic \" and { and ' before envelope"
+{_tag: "Err", error: {_tag: "Fail", data: "one\ntwo \" } \\\\ 'single } quote' r#'raw \" } ' string'#"}}"#,
+    ) else {
+        return;
+    };
+    let out_quotes = cmd_quotes.arg("run.nu").output().unwrap();
+    assert_eq!(out_quotes.status.code(), Some(3), "{out_quotes:?}");
+    let evs_quotes = events(&out_quotes.stdout);
+    let fin_quotes = evs_quotes.last().unwrap();
+    assert_eq!(fin_quotes["reason"], "typed_error", "{fin_quotes}");
+    assert_eq!(fin_quotes["failure"]["kind"], "typed_error", "{fin_quotes}");
+
+    // Hand-emitted NUON envelopes using single-quoted and raw-string literals exiting 3.
+    for (label, envelope) in [
+        (
+            "nuon-single-quoted-literal",
+            r#"{_tag: Err, error: {_tag: Fail, data: 'single } quote'}}"#,
+        ),
+        (
+            "nuon-raw-string-literal",
+            r#"{_tag: Err, error: {_tag: Fail, data: r#'raw " } ' string'#}}"#,
+        ),
+    ] {
+        let body = format!(
+            "print -e 'noise \" with {{ unmatched'\nprint -e r##'{}'##\nexit 3",
+            envelope
+        );
+        let Some((_dir_lit, mut cmd_lit)) = project(label, &body) else {
+            return;
+        };
+        let out_lit = cmd_lit.arg("run.nu").output().unwrap();
+        assert_eq!(out_lit.status.code(), Some(3), "{label}: {out_lit:?}");
+        let evs_lit = events(&out_lit.stdout);
+        let fin_lit = evs_lit.last().unwrap();
+        assert_eq!(fin_lit["reason"], "typed_error", "{label}: {fin_lit}");
+        assert_eq!(
+            fin_lit["failure"]["kind"], "typed_error",
+            "{label}: {fin_lit}"
+        );
     }
 }
 
@@ -2436,4 +2543,87 @@ cmd "ls" {
     assert!(ok_shadow.status.success(), "{ok_shadow:?}");
     let evs = events(&ok_shadow.stdout);
     assert_eq!(stream(&evs, "stdout"), b"ls -p /tmp/x --port 42\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn observe_binary_wrapper_validates_hidden_variadic_positional_spellings_without_spawning() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let bin_dir = dir.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let fake = bin_dir.join("vartool");
+    fs::write(
+        &fake,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\"\nprintf 'ran' > invoked\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path = std::env::join_paths(
+        std::iter::once(bin_dir).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+
+    for (index, spelling) in [
+        "[limit]...",
+        "[limit...]",
+        "<limit...>",
+        "[limit]…",
+        "<limit>…",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let spec_name = format!("hidden-var-{index}.usage.kdl");
+        fs::write(
+            dir.join(&spec_name),
+            format!(
+                "name \"vartool\"\nbin \"vartool\"\ncmd \"ls\" hide=#true {{\n    arg (int)\"{spelling}\"\n}}\n"
+            ),
+        )
+        .unwrap();
+
+        let _ = fs::remove_file(dir.join("invoked"));
+        let bad = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .current_dir(dir)
+            .env("PATH", &path)
+            .args(["observe", &spec_name, "--", "ls", "1", "nope"])
+            .output()
+            .unwrap();
+        assert_eq!(bad.status.code(), Some(1), "{spelling}: {bad:?}");
+        let lines: Vec<Value> = std::str::from_utf8(&bad.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 1, "{spelling}: {lines:?}");
+        assert_eq!(
+            lines[0]["reason"], "validation",
+            "{spelling}: {:?}",
+            lines[0]
+        );
+        assert_eq!(
+            lines[0]["failure"]["kind"], "validation",
+            "{spelling}: {:?}",
+            lines[0]
+        );
+        assert!(
+            !dir.join("invoked").exists(),
+            "{spelling}: invalid hidden variadic positional must never spawn binary"
+        );
+
+        let _ = fs::remove_file(dir.join("invoked"));
+        let ok = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .current_dir(dir)
+            .env("PATH", &path)
+            .args(["observe", &spec_name, "--", "ls", "1", "2"])
+            .output()
+            .unwrap();
+        assert!(ok.status.success(), "{spelling}: {ok:?}");
+        let evs = events(&ok.stdout);
+        assert_eq!(stream(&evs, "stdout"), b"ls 1 2\n", "{spelling}");
+        assert!(dir.join("invoked").exists(), "{spelling}");
+    }
 }
