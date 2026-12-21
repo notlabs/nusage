@@ -327,6 +327,11 @@ fn build_tool_nodes(
             if is_req {
                 complex_required = true;
             }
+            if mount {
+                let flag_name = unique_name(kebab_case(prop_name), &mut used_flags);
+                s_cmd.push(complex_schema_flag(prop_schema, &flag_name, is_req));
+                m_cmd.push(Node::new("arg").arg(*prop_name).prop("flag", &flag_name));
+            }
             continue;
         }
         let flag_name = unique_name(kebab_case(prop_name), &mut used_flags);
@@ -394,12 +399,35 @@ fn schema_primary_type(schema: &Value) -> Option<&str> {
 fn is_complex_schema(schema: &Value) -> bool {
     match schema_primary_type(schema) {
         Some("object") => true,
-        Some("array") => schema
-            .get("items")
-            .and_then(schema_primary_type)
-            .is_some_and(|t| t == "object" || t == "array"),
+        Some("array") => schema.get("items").is_some_and(|items| {
+            matches!(schema_primary_type(items), Some("object" | "array"))
+                || items.get("properties").is_some()
+        }),
         _ => schema.get("properties").is_some(),
     }
+}
+
+fn complex_schema_flag(schema: &Value, flag_name: &str, required: bool) -> Node {
+    let mut f = Node::new("flag").arg(format!("--{flag_name} <json>"));
+    if required {
+        f = f.prop_bool("required", true);
+    }
+    let kind = if schema_primary_type(schema) == Some("array") {
+        "JSON array"
+    } else {
+        "JSON object"
+    };
+    let help = match schema
+        .get("description")
+        .and_then(Value::as_str)
+        .map(one_line)
+        .filter(|s| !s.is_empty())
+    {
+        Some(desc) => format!("{desc} ({kind})"),
+        None => kind.to_string(),
+    };
+    f = f.prop("help", help);
+    f
 }
 
 fn schema_flag(schema: &Value, flag_name: &str, required: bool) -> Node {
@@ -710,5 +738,91 @@ mod tests {
         assert!(!mounted.spec.contains("schemas/"));
         let mounted_parsed: usage::Spec = mounted.spec.parse().expect("self-contained mount KDL");
         assert!(mounted_parsed.cmd.subcommands.contains_key("search-pages"));
+    }
+
+    #[test]
+    fn mount_mode_emits_json_flags_for_complex_object_and_array_params() {
+        let input_schema = serde_json::from_value(json!({
+            "type": "object",
+            "required": ["name", "filter", "items"],
+            "properties": {
+                "name": { "type": "string" },
+                "filter": {
+                    "type": "object",
+                    "description": "Query filter",
+                    "properties": {
+                        "tag": { "type": "string" }
+                    }
+                },
+                "items": {
+                    "type": "array",
+                    "description": "Batch entries",
+                    "items": {
+                        "type": "object",
+                        "properties": { "id": { "type": "integer" } }
+                    }
+                },
+                "extraMeta": {
+                    "type": ["object", "null"],
+                    "properties": { "owner": { "type": "string" } }
+                }
+            }
+        }))
+        .unwrap();
+        let tool = Tool::new("batch_update", "Update batch", Arc::new(input_schema));
+        let cat = Catalog {
+            tools: vec![tool],
+            ..Default::default()
+        };
+
+        let mounted = transform(
+            &cat,
+            &Options {
+                name: Some("svc".into()),
+                mount: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(mounted.schemas.is_empty());
+        assert!(mounted.spec.contains("--filter <json>"), "{}", mounted.spec);
+        assert!(mounted.spec.contains("--items <json>"), "{}", mounted.spec);
+        assert!(
+            mounted.spec.contains("--extra-meta <json>"),
+            "{}",
+            mounted.spec
+        );
+
+        let full_spec = format!("bin \"svc\"\n{}", mounted.spec);
+        let parsed: usage::Spec = full_spec
+            .parse()
+            .expect("valid mount KDL with complex flags");
+        let cmd = parsed.cmd.subcommands.get("batch-update").expect("cmd");
+        let flag_names: Vec<&str> = cmd.flags.iter().map(|f| f.name.as_str()).collect();
+        assert!(flag_names.contains(&"name"), "{flag_names:?}");
+        assert!(flag_names.contains(&"filter"), "{flag_names:?}");
+        assert!(flag_names.contains(&"items"), "{flag_names:?}");
+        assert!(flag_names.contains(&"extra-meta"), "{flag_names:?}");
+        let filter_flag = cmd.flags.iter().find(|f| f.name == "filter").unwrap();
+        assert!(filter_flag.required);
+        let extra_flag = cmd.flags.iter().find(|f| f.name == "extra-meta").unwrap();
+        assert!(!extra_flag.required);
+
+        // Non-mount mode keeps body schema behavior and does not emit complex flags.
+        let standard = transform(
+            &cat,
+            &Options {
+                name: Some("svc".into()),
+                mount: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!standard.spec.contains("--filter <json>"));
+        assert!(
+            standard
+                .mcp
+                .contains("body schema=\"schemas/batch-update.input.schema.json\"")
+        );
     }
 }

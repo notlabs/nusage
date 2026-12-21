@@ -4,11 +4,10 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::Duration;
 
 use nusage_client::ClientPool;
 use nusage_client::grpc::GrpcOutput;
-use nusage_client::jsonrpc::{Framing, Target as RpcTarget, is_cdp_ws_url};
+use nusage_client::jsonrpc::Target as RpcTarget;
 use nusage_client::mcp::McpTarget;
 use nusage_client::ws::{WsFrame, WsKey};
 use nusage_plugin::nu_plugin::{Plugin, PluginCommand};
@@ -17,6 +16,13 @@ use nusage_plugin::nu_protocol::{
 };
 use nusage_plugin::{Adapter, Args, CommandTree, Context, Declared, Run, value};
 use serde_json::Value as JsonValue;
+
+use crate::client_common::{
+    build_mcp_target as build_mcp_target_shared, build_rpc_target as build_rpc_target_shared,
+    build_ws_key as build_ws_key_shared, clamp_events_after, clamp_events_limit, clamp_wait_after,
+    clamp_wait_timeout, clamp_ws_count, clamp_ws_timeout, grpc_call_envelope, mcp_exec_dispatch,
+    mcp_mount_renderer, parse_headers_json as parse_headers_json_shared, rpc_call_value,
+};
 
 fn err_at(msg: impl Into<String>, span: Span) -> LabeledError {
     LabeledError::new(msg.into()).with_label("this call", span)
@@ -27,20 +33,9 @@ fn req_flag_str(args: &Args, name: &str) -> Result<String, LabeledError> {
         .ok_or_else(|| err_at(format!("missing required flag `--{name}`"), args.head))
 }
 
-fn parse_args_json(args: &Args) -> Result<Vec<String>, LabeledError> {
-    match args.get_flag::<String>("args-json")? {
-        Some(s) if !s.trim().is_empty() => serde_json::from_str(&s)
-            .map_err(|e| err_at(format!("invalid --args-json: {e}"), args.head)),
-        _ => Ok(Vec::new()),
-    }
-}
-
 fn parse_headers_json(args: &Args) -> Result<BTreeMap<String, String>, LabeledError> {
-    match args.get_flag::<String>("headers-json")? {
-        Some(s) if !s.trim().is_empty() => serde_json::from_str(&s)
-            .map_err(|e| err_at(format!("invalid --headers-json: {e}"), args.head)),
-        _ => Ok(BTreeMap::new()),
-    }
+    let raw = args.get_flag::<String>("headers-json")?;
+    parse_headers_json_shared(raw.as_deref()).map_err(|e| err_at(e, args.head))
 }
 
 fn input_to_json(input: PipelineData, span: Span) -> Result<JsonValue, LabeledError> {
@@ -101,59 +96,41 @@ fn json_output(val: JsonValue, raw: bool, span: Span) -> Result<PipelineData, La
 fn build_rpc_target(args: &Args) -> Result<RpcTarget, LabeledError> {
     let transport = req_flag_str(args, "transport")?;
     let target = req_flag_str(args, "target")?;
-    let cmd_args = parse_args_json(args)?;
-    let headers = parse_headers_json(args)?;
-    let framing_str = args
-        .get_flag::<String>("framing")?
-        .unwrap_or_else(|| "ndjson".to_string());
+    let args_json = args.get_flag::<String>("args-json")?;
+    let headers_json = args.get_flag::<String>("headers-json")?;
+    let framing = args.get_flag::<String>("framing")?;
     let no_jsonrpc = args.has_flag("no-jsonrpc");
-    match transport.as_str() {
-        "http" => Ok(RpcTarget::Http {
-            url: target,
-            headers,
-        }),
-        "stdio" => Ok(RpcTarget::Stdio {
-            command: target,
-            args: cmd_args,
-            framing: Framing::parse(&framing_str).map_err(|e| err_at(e.to_string(), args.head))?,
-        }),
-        "ws" | "websocket" => Ok(RpcTarget::Ws {
-            omit_jsonrpc: no_jsonrpc || is_cdp_ws_url(&target),
-            url: target,
-            headers,
-        }),
-        other => Err(err_at(
-            format!("unsupported RPC transport `{other}` (expected http, stdio, or ws)"),
-            args.head,
-        )),
-    }
+    build_rpc_target_shared(
+        &transport,
+        &target,
+        args_json.as_deref(),
+        framing.as_deref(),
+        headers_json.as_deref(),
+        no_jsonrpc,
+    )
+    .map_err(|e| err_at(e, args.head))
 }
 
 fn build_mcp_target(args: &Args) -> Result<McpTarget, LabeledError> {
     let transport = req_flag_str(args, "transport")?;
     let target = req_flag_str(args, "target")?;
-    let cmd_args = parse_args_json(args)?;
-    let headers = parse_headers_json(args)?;
+    let args_json = args.get_flag::<String>("args-json")?;
+    let headers_json = args.get_flag::<String>("headers-json")?;
     let session_id = args.get_flag::<String>("session-id")?;
-    match transport.as_str() {
-        "stdio" => Ok(McpTarget::Stdio {
-            command: target,
-            args: cmd_args,
-        }),
-        "http" | "streamable-http" => Ok(McpTarget::Http {
-            url: target,
-            headers,
-        }),
-        "webmcp" | "cdp" => Ok(McpTarget::WebMcp {
-            cdp_url: target,
-            headers,
-            session_id,
-        }),
-        other => Err(err_at(
-            format!("unsupported MCP transport `{other}` (expected stdio, http, or webmcp)"),
-            args.head,
-        )),
-    }
+    build_mcp_target_shared(
+        &transport,
+        &target,
+        args_json.as_deref(),
+        headers_json.as_deref(),
+        session_id.as_deref(),
+    )
+    .map_err(|e| err_at(e, args.head))
+}
+
+fn build_ws_key(args: &Args) -> Result<WsKey, LabeledError> {
+    let url = req_flag_str(args, "url")?;
+    let headers_json = args.get_flag::<String>("headers-json")?;
+    build_ws_key_shared(url, headers_json.as_deref()).map_err(|e| err_at(e, args.head))
 }
 
 // ============================================================================
@@ -513,19 +490,7 @@ impl Run for Cmd {
                     params,
                     session_id.as_deref(),
                 ));
-                let res = match outcome {
-                    Ok(v) if envelope => serde_json::json!({ "ok": true, "result": v }),
-                    Ok(v) => v,
-                    Err(nusage_client::Error::Rpc {
-                        code,
-                        message,
-                        data,
-                    }) if envelope => serde_json::json!({
-                        "ok": false,
-                        "error": { "code": code, "message": message, "data": data },
-                    }),
-                    Err(e) => return Err(err_at(e.to_string(), span)),
-                };
+                let res = rpc_call_value(outcome, envelope).map_err(|e| err_at(e, span))?;
                 json_output(res, raw, span)
             }
             Kind::RpcStream => {
@@ -562,8 +527,8 @@ impl Run for Cmd {
                 let target = build_rpc_target(args)?;
                 let session_id = args.get_flag::<String>("session-id")?;
                 let method = args.get_flag::<String>("method")?;
-                let after = args.get_flag::<i64>("after")?.unwrap_or(0).max(0) as u64;
-                let limit = args.get_flag::<i64>("limit")?.unwrap_or(200).clamp(1, 2048) as usize;
+                let after = clamp_events_after(args.get_flag::<i64>("after")?);
+                let limit = clamp_events_limit(args.get_flag::<i64>("limit")?);
                 let events = pool
                     .block_on(pool.rpc_events(
                         &target,
@@ -580,10 +545,8 @@ impl Run for Cmd {
                 let target = build_rpc_target(args)?;
                 let method = req_flag_str(args, "method")?;
                 let session_id = args.get_flag::<String>("session-id")?;
-                let after = args.get_flag::<i64>("after")?.map(|n| n.max(0) as u64);
-                let timeout = Duration::from_millis(
-                    args.get_flag::<i64>("timeout-ms")?.unwrap_or(30_000).max(1) as u64,
-                );
+                let after = clamp_wait_after(args.get_flag::<i64>("after")?);
+                let timeout = clamp_wait_timeout(args.get_flag::<i64>("timeout-ms")?);
                 let event = pool
                     .block_on(pool.rpc_wait_event(
                         &target,
@@ -611,32 +574,34 @@ impl Run for Cmd {
                 Ok(PipelineData::value(Value::int(n as i64, span), None))
             }
             Kind::WsSend => {
-                let url = req_flag_str(args, "url")?;
-                let headers = parse_headers_json(args)?;
-                let key = WsKey { url, headers };
+                let key = build_ws_key(args)?;
+                let binary = args.has_flag("binary");
                 let msg_arg = args.opt::<String>(0)?;
-                if let Some(text) = msg_arg {
-                    self.pool
-                        .block_on(self.pool.ws_send_text(&key, text))
+                if binary {
+                    let bytes = match msg_arg {
+                        Some(text) => text.into_bytes(),
+                        None => input_to_bytes(input, span)?,
+                    };
+                    pool.block_on(pool.ws_send_binary(&key, bytes))
+                        .map_err(|e| err_at(e.to_string(), span))?;
+                } else if let Some(text) = msg_arg {
+                    pool.block_on(pool.ws_send_text(&key, text))
                         .map_err(|e| err_at(e.to_string(), span))?;
                 } else {
                     match input {
                         PipelineData::Value(Value::Binary { val, .. }, _) => {
-                            self.pool
-                                .block_on(self.pool.ws_send_binary(&key, val.to_vec()))
+                            pool.block_on(pool.ws_send_binary(&key, val.to_vec()))
                                 .map_err(|e| err_at(e.to_string(), span))?;
                         }
                         PipelineData::Value(Value::String { val, .. }, _) => {
-                            self.pool
-                                .block_on(self.pool.ws_send_text(&key, val))
+                            pool.block_on(pool.ws_send_text(&key, val))
                                 .map_err(|e| err_at(e.to_string(), span))?;
                         }
                         other => {
                             let j = input_to_json(other, span)?;
                             let text = serde_json::to_string(&j)
                                 .map_err(|e| err_at(e.to_string(), span))?;
-                            self.pool
-                                .block_on(self.pool.ws_send_text(&key, text))
+                            pool.block_on(pool.ws_send_text(&key, text))
                                 .map_err(|e| err_at(e.to_string(), span))?;
                         }
                     }
@@ -644,16 +609,11 @@ impl Run for Cmd {
                 Ok(PipelineData::Empty)
             }
             Kind::WsRecv => {
-                let url = req_flag_str(args, "url")?;
-                let headers = parse_headers_json(args)?;
-                let key = WsKey { url, headers };
-                let count = args.get_flag::<i64>("count")?.unwrap_or(1).max(1) as usize;
-                let timeout = args
-                    .get_flag::<i64>("timeout-ms")?
-                    .map(|ms| ms.max(0) as u64);
-                let frames = self
-                    .pool
-                    .block_on(self.pool.ws_recv(&key, count, timeout))
+                let key = build_ws_key(args)?;
+                let count = clamp_ws_count(args.get_flag::<i64>("count")?);
+                let timeout = clamp_ws_timeout(args.get_flag::<i64>("timeout-ms")?);
+                let frames = pool
+                    .block_on(pool.ws_recv(&key, count, timeout))
                     .map_err(|e| err_at(e.to_string(), span))?;
                 let vals: Vec<Value> = frames
                     .into_iter()
@@ -669,18 +629,16 @@ impl Run for Cmd {
                 ))
             }
             Kind::WsSessions => {
-                let list = self
-                    .pool
-                    .block_on(self.pool.ws_sessions())
+                let list = pool
+                    .block_on(pool.ws_sessions())
                     .map_err(|e| err_at(e.to_string(), span))?;
                 let j = serde_json::to_value(list).map_err(|e| err_at(e.to_string(), span))?;
                 Ok(PipelineData::value(value::from_json(j, span), None))
             }
             Kind::WsClose => {
                 let filter = args.get_flag::<String>("filter")?;
-                let n = self
-                    .pool
-                    .block_on(self.pool.ws_close(filter.as_deref()))
+                let n = pool
+                    .block_on(pool.ws_close(filter.as_deref()))
                     .map_err(|e| err_at(e.to_string(), span))?;
                 Ok(PipelineData::value(Value::int(n as i64, span), None))
             }
@@ -696,7 +654,7 @@ impl Run for Cmd {
             Kind::McpSpec => {
                 let target = build_mcp_target(args)?;
                 let name = args.get_flag::<String>("name")?;
-                let renderer = crate::cli_clients::mcp_mount_renderer(name);
+                let renderer = mcp_mount_renderer(name);
                 let kdl = pool
                     .block_on(pool.mcp_usage_kdl(&target, renderer))
                     .map_err(|e| err_at(e.to_string(), span))?;
@@ -705,7 +663,8 @@ impl Run for Cmd {
             Kind::McpExec => {
                 let target = build_mcp_target(args)?;
                 let argv = args.rest::<String>(0)?;
-                let res = crate::cli_clients::mcp_exec_dispatch(&pool, &target, &argv)
+                let stdin_body = input_to_json(input, span)?;
+                let res = mcp_exec_dispatch(&pool, &target, &argv, stdin_body)
                     .map_err(|e| err_at(e, span))?;
                 json_output(res, raw, span)
             }
@@ -758,18 +717,16 @@ impl Run for Cmd {
                 ))
             }
             Kind::McpSessions => {
-                let list = self
-                    .pool
-                    .block_on(self.pool.mcp_sessions())
+                let list = pool
+                    .block_on(pool.mcp_sessions())
                     .map_err(|e| err_at(e.to_string(), span))?;
                 let j = serde_json::to_value(list).map_err(|e| err_at(e.to_string(), span))?;
                 Ok(PipelineData::value(value::from_json(j, span), None))
             }
             Kind::McpClose => {
                 let filter = args.get_flag::<String>("filter")?;
-                let n = self
-                    .pool
-                    .block_on(self.pool.mcp_close(filter.as_deref()))
+                let n = pool
+                    .block_on(pool.mcp_close(filter.as_deref()))
                     .map_err(|e| err_at(e.to_string(), span))?;
                 Ok(PipelineData::value(Value::int(n as i64, span), None))
             }
@@ -778,8 +735,7 @@ impl Run for Cmd {
                 let desc = cwd.join(req_flag_str(args, "descriptor")?);
                 let message = req_flag_str(args, "message")?;
                 let json = input_to_json(input, span)?;
-                let bytes = self
-                    .pool
+                let bytes = pool
                     .proto
                     .encode_json(&desc, &message, &json)
                     .map_err(|e| err_at(e.to_string(), span))?;
@@ -790,8 +746,7 @@ impl Run for Cmd {
                 let desc = cwd.join(req_flag_str(args, "descriptor")?);
                 let message = req_flag_str(args, "message")?;
                 let bytes = input_to_bytes(input, span)?;
-                let val = self
-                    .pool
+                let val = pool
                     .proto
                     .decode_bytes(&desc, &message, &bytes)
                     .map_err(|e| err_at(e.to_string(), span))?;
@@ -811,7 +766,7 @@ impl Run for Cmd {
                     args.get_flag::<String>("descriptor")?.map(|p| cwd.join(p))
                 };
                 let payload = input_to_json(input, span)?;
-                let outcome = self.pool.block_on(self.pool.grpc.call(
+                let outcome = pool.block_on(pool.grpc.call(
                     &endpoint,
                     desc_path.as_deref(),
                     &service,
@@ -820,19 +775,7 @@ impl Run for Cmd {
                     &headers,
                 ));
                 if envelope {
-                    let val = match outcome {
-                        Ok(GrpcOutput::Unary(v)) => serde_json::json!({ "ok": true, "result": v }),
-                        Ok(GrpcOutput::Stream(items)) => {
-                            serde_json::json!({ "ok": true, "result": items })
-                        }
-                        Err(nusage_client::Error::GrpcStatus { status, message }) => {
-                            serde_json::json!({
-                                "ok": false,
-                                "error": { "status": status, "message": message },
-                            })
-                        }
-                        Err(e) => return Err(err_at(e.to_string(), span)),
-                    };
+                    let val = grpc_call_envelope(outcome).map_err(|e| err_at(e, span))?;
                     return json_output(val, raw, span);
                 }
                 let out = outcome.map_err(|e| err_at(e.to_string(), span))?;
@@ -865,9 +808,8 @@ impl Run for Cmd {
                 let endpoint = args.get_flag::<String>("endpoint")?;
                 let desc_path = args.get_flag::<String>("descriptor")?.map(|p| cwd.join(p));
                 let headers = parse_headers_json(args)?;
-                let services = self
-                    .pool
-                    .block_on(self.pool.grpc.list_services(
+                let services = pool
+                    .block_on(pool.grpc.list_services(
                         endpoint.as_deref(),
                         desc_path.as_deref(),
                         &headers,
