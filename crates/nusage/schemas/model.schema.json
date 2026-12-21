@@ -128,7 +128,7 @@
           "additionalProperties": false,
           "properties": {
             "kind": { "const": "mcp" },
-            "transport": { "type": "string", "enum": ["stdio", "http", "web_mcp"] },
+            "transport": { "type": "string", "enum": ["stdio", "http", "webmcp"] },
             "endpoint": { "type": ["string", "null"] },
             "command": { "type": ["string", "null"] },
             "args": { "type": "array", "items": { "type": "string" } },
@@ -624,7 +624,7 @@
       "required": ["location", "name", "var"],
       "additionalProperties": false,
       "properties": {
-        "location": { "type": "string", "enum": ["path", "query", "header"] },
+        "location": { "type": "string", "enum": ["path", "query", "header", "cookie"] },
         "name": { "type": "string" },
         "var": { "type": "string" }
       }

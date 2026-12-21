@@ -39,6 +39,8 @@ pub enum WirePreview {
         query: BTreeMap<String, Value>,
         #[serde(skip_serializing_if = "BTreeMap::is_empty")]
         headers: BTreeMap<String, Value>,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        cookies: BTreeMap<String, Value>,
         #[serde(skip_serializing_if = "Option::is_none")]
         body: Option<WireBody>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -385,6 +387,7 @@ fn wire_preview(tree: &CommandTree, cmd: &Command, out: &ParseOutput) -> Option<
             let mut resolved_path = req.path.clone();
             let mut query = BTreeMap::new();
             let mut headers = BTreeMap::new();
+            let mut cookies = BTreeMap::new();
             for wire in &req.params {
                 let Some(val) = vars.get(&wire.var) else {
                     continue;
@@ -399,6 +402,9 @@ fn wire_preview(tree: &CommandTree, cmd: &Command, out: &ParseOutput) -> Option<
                     }
                     Location::Header => {
                         headers.insert(wire.name.clone(), val.clone());
+                    }
+                    Location::Cookie => {
+                        cookies.insert(wire.name.clone(), val.clone());
                     }
                 }
             }
@@ -419,6 +425,7 @@ fn wire_preview(tree: &CommandTree, cmd: &Command, out: &ParseOutput) -> Option<
                 resolved_path,
                 query,
                 headers,
+                cookies,
                 body,
                 auths,
             })
