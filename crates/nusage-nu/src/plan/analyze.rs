@@ -11,10 +11,10 @@ use nu_protocol::{BlockId, DeclId, Type, VarId};
 use nusage_spec::EffectKind;
 
 use super::catalog::{
-    EffectCatalog, FsNamedFlag, UNKNOWN_SPREAD_ARG, accepts_optional_closure_callback,
-    classify_effects, classify_fs_named_flag, decode_encoded_arg, encode_glob_arg,
-    encode_tilde_arg, has_nu_glob_wildcards, has_nu_multidot_segment, is_external_fs_path,
-    is_external_glob_pattern, is_nu_tilde_path, lookup_builtin_effect_io,
+    BuiltinPath, EffectCatalog, FsNamedFlag, OwnedBuiltinPath, UNKNOWN_SPREAD_ARG,
+    accepts_optional_closure_callback, classify_effects, classify_fs_named_flag,
+    decode_encoded_arg, encode_glob_arg, encode_tilde_arg, has_nu_glob_wildcards,
+    has_nu_multidot_segment, is_nu_tilde_path, lookup_builtin_effect_typed,
 };
 use super::{
     ConstFunction, EffectEntry, EnvRead, Gate, MiseTaskCall, ParsedProgram, PlanDiagnostic,
@@ -335,10 +335,11 @@ fn walk_redirection(
     for target in &targets[..count] {
         if let RedirectionTarget::File { expr, span, .. } = target {
             walk_expr(ctx, expr, guard, state);
-            let path = static_literal_string(expr);
-            let ext = path
-                .as_deref()
-                .is_none_or(|p| is_external_fs_path(p, ctx.workspace_root));
+            let typed_path = static_builtin_path(expr);
+            let ext = typed_path
+                .as_ref()
+                .is_external("redirection", ctx.workspace_root);
+            let path = typed_path.as_str().map(str::to_string);
             let writes = path.clone().into_iter().collect();
             state.push_effect(
                 EffectEntry {
@@ -582,6 +583,78 @@ pub(crate) fn static_literal_string(expr: &Expression) -> Option<String> {
     }
 }
 
+pub(crate) fn static_builtin_path(expr: &Expression) -> OwnedBuiltinPath {
+    match &expr.expr {
+        Expr::Keyword(kw) => static_builtin_path(&kw.expr),
+        Expr::AttributeBlock(ab) => static_builtin_path(&ab.item),
+        Expr::Collect(_, inner) => static_builtin_path(inner),
+        Expr::GlobPattern(s, false) if has_nu_glob_wildcards(s) => {
+            OwnedBuiltinPath::Glob(s.clone())
+        }
+        Expr::GlobInterpolation(_, false) => OwnedBuiltinPath::Dynamic,
+        _ => {
+            static_literal_string(expr).map_or(OwnedBuiltinPath::Dynamic, OwnedBuiltinPath::Literal)
+        }
+    }
+}
+
+/// Render a Nushell [`Type`] into valid `let`/`mut` type-annotation syntax, returning `None` for types that cannot be faithfully emitted as a Nu binding annotation (such as `Type::Block`, `Type::Custom`, or records/tables with non-identifier column names).
+pub(crate) fn try_format_nu_type(ty: &Type) -> Option<String> {
+    let format_cols = |kind: &str, cols: &nu_protocol::CollectionColumns<Type>| -> Option<String> {
+        if cols.is_empty() {
+            return Some(kind.to_string());
+        }
+        let mut rendered = Vec::with_capacity(cols.len());
+        for (col_name, col_ty) in cols.iter() {
+            let valid_ident = !col_name.is_empty()
+                && !col_name.starts_with('-')
+                && col_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+            if !valid_ident {
+                return None;
+            }
+            let ty_str = try_format_nu_type(col_ty)?;
+            rendered.push(format!("{col_name}: {ty_str}"));
+        }
+        Some(format!("{kind}<{}>", rendered.join(", ")))
+    };
+
+    match ty {
+        Type::Any => Some("any".into()),
+        Type::Binary => Some("binary".into()),
+        Type::Bool => Some("bool".into()),
+        Type::CellPath => Some("cell-path".into()),
+        Type::Closure => Some("closure".into()),
+        Type::Date => Some("datetime".into()),
+        Type::Duration => Some("duration".into()),
+        Type::Error => Some("error".into()),
+        Type::Filesize => Some("filesize".into()),
+        Type::Float => Some("float".into()),
+        Type::Glob => Some("glob".into()),
+        Type::Int => Some("int".into()),
+        Type::Nothing => Some("nothing".into()),
+        Type::Number => Some("number".into()),
+        Type::Range => Some("range".into()),
+        Type::String => Some("string".into()),
+        Type::List(inner) => Some(format!("list<{}>", try_format_nu_type(inner)?)),
+        Type::OneOf(variants) => {
+            let mut parts = Vec::new();
+            for v in variants.iter() {
+                parts.push(try_format_nu_type(v)?);
+            }
+            if parts.is_empty() {
+                None
+            } else {
+                Some(format!("oneof<{}>", parts.join(", ")))
+            }
+        }
+        Type::Record(cols) => format_cols("record", cols),
+        Type::Table(cols) => format_cols("table", cols),
+        Type::Block | Type::Custom(_) => None,
+    }
+}
+
 /// Return `true` only when a static Nushell `Type` is guaranteed to pass as a single non-glob scalar token to external commands (never `Type::Any`, `Type::Glob`, lists, etc., which can expand to 0..N argv tokens or enumerate the filesystem inside Nu).
 pub(crate) fn type_is_single_non_glob(ty: &Type) -> bool {
     match ty {
@@ -600,7 +673,7 @@ pub(crate) fn type_is_single_non_glob(ty: &Type) -> bool {
     }
 }
 
-/// Return `true` only when an AST expression is statically proven to evaluate to a single non-expanding argv token when passed to an external command (excluding `Type::Any`, `Type::Glob`, expanding globs, and spreads).
+/// Return `true` only when an AST expression is statically proven to evaluate to a single non-expanding argv token when passed to an external command (excluding `Type::Any`, `Type::Glob`, expanding globs, spreads, user `def` return types that Nu does not enforce at runtime, and variables whose runtime type annotation cannot be preserved in residuals).
 ///
 /// Cell-path projections of the host-injected immutable `$usage` and `$mise` records (`prog.usage_id` / `prog.mise_id`) are also strictly non-glob (Usage/Mise bindings never construct `Value::Glob`, and a shadowed `let usage = ...` receives a distinct `VarId`).
 pub(crate) fn expr_is_single_non_glob_token(prog: &ParsedProgram<'_>, expr: &Expression) -> bool {
@@ -622,16 +695,48 @@ pub(crate) fn expr_is_single_non_glob_token(prog: &ParsedProgram<'_>, expr: &Exp
         | Expr::GlobInterpolation(_, true) => true,
         Expr::GlobPattern(s, false) => !has_nu_glob_wildcards(s),
         Expr::GlobInterpolation(_, false) => false,
-        Expr::FullCellPath(fcp)
+        Expr::Var(vid) => {
+            let var_ty = &prog.working_set.get_variable(*vid).ty;
+            type_is_single_non_glob(&expr.ty) && try_format_nu_type(var_ty).is_some()
+        }
+        Expr::FullCellPath(fcp) => {
             if !fcp.tail.is_empty()
                 && matches!(
                     fcp.head.expr,
                     Expr::Var(vid) if vid == prog.usage_id || vid == prog.mise_id
-                ) =>
-        {
-            true
+                )
+            {
+                return true;
+            }
+            if fcp.tail.is_empty() {
+                return expr_is_single_non_glob_token(prog, &fcp.head);
+            }
+            match fcp.head.expr {
+                Expr::Var(vid) => {
+                    let var_ty = &prog.working_set.get_variable(vid).ty;
+                    type_is_single_non_glob(&expr.ty) && try_format_nu_type(var_ty).is_some()
+                }
+                _ => {
+                    type_is_single_non_glob(&expr.ty)
+                        && expr_is_single_non_glob_token(prog, &fcp.head)
+                }
+            }
         }
-        _ => type_is_single_non_glob(&expr.ty),
+        Expr::Call(call) => {
+            prog.working_set.get_decl(call.decl_id).block_id().is_none()
+                && type_is_single_non_glob(&expr.ty)
+        }
+        Expr::Subexpression(bid) | Expr::Block(bid) => prog
+            .working_set
+            .get_block(*bid)
+            .pipelines
+            .last()
+            .and_then(|p| p.elements.last())
+            .is_some_and(|e| expr_is_single_non_glob_token(prog, &e.expr)),
+        Expr::BinaryOp(..) | Expr::UnaryNot(..) | Expr::UnaryMinus(..) => {
+            type_is_single_non_glob(&expr.ty)
+        }
+        _ => false,
     }
 }
 
@@ -1270,25 +1375,16 @@ fn walk_call(
 
     // Otherwise Nushell builtin: look up static builtin effect table including positional spreads and named path flags (such as `save --stderr` or `touch --reference`).
     let sig = decl.signature();
-    let mut pos_paths: Vec<Option<String>> = Vec::new();
-    let mut extra_reads: Vec<Option<String>> = Vec::new();
-    let mut extra_writes: Vec<Option<String>> = Vec::new();
+    let mut pos_paths: Vec<OwnedBuiltinPath> = Vec::new();
+    let mut extra_reads: Vec<OwnedBuiltinPath> = Vec::new();
+    let mut extra_writes: Vec<OwnedBuiltinPath> = Vec::new();
     let mut arg_closures: Vec<BlockId> = Vec::new();
     let mut has_callable_arg = false;
     let mut may_have_callable_arg = false;
     for arg in &call.arguments {
         match arg {
             Argument::Positional(e) | Argument::Unknown(e) => {
-                let pos_path = match &e.expr {
-                    Expr::GlobPattern(s, false)
-                        if has_nu_glob_wildcards(s)
-                            && is_external_glob_pattern(s, ctx.workspace_root) =>
-                    {
-                        None
-                    }
-                    _ => static_literal_string(e),
-                };
-                pos_paths.push(pos_path);
+                pos_paths.push(static_builtin_path(e));
                 for bid in collect_expr_closures(ctx, e) {
                     if !arg_closures.contains(&bid) {
                         arg_closures.push(bid);
@@ -1302,7 +1398,7 @@ fn walk_call(
                 }
             }
             Argument::Spread(e) => {
-                pos_paths.push(None);
+                pos_paths.push(OwnedBuiltinPath::Dynamic);
                 for bid in collect_expr_closures(ctx, e) {
                     if !arg_closures.contains(&bid) {
                         arg_closures.push(bid);
@@ -1333,7 +1429,9 @@ fn walk_call(
                     &long.item,
                     short.as_ref().map(|s| s.item.as_str()),
                 ) {
-                    let path = val.as_ref().and_then(static_literal_string);
+                    let path = val
+                        .as_ref()
+                        .map_or(OwnedBuiltinPath::Dynamic, static_builtin_path);
                     match flag_kind {
                         FsNamedFlag::Read => extra_reads.push(path),
                         FsNamedFlag::Write => extra_writes.push(path),
@@ -1345,10 +1443,12 @@ fn walk_call(
     if !arg_closures.is_empty() {
         has_callable_arg = true;
     }
-    let path_refs: Vec<Option<&str>> = pos_paths.iter().map(|p| p.as_deref()).collect();
-    let read_refs: Vec<Option<&str>> = extra_reads.iter().map(|p| p.as_deref()).collect();
-    let write_refs: Vec<Option<&str>> = extra_writes.iter().map(|p| p.as_deref()).collect();
-    let mut eff = lookup_builtin_effect_io(
+    let path_refs: Vec<BuiltinPath<'_>> = pos_paths.iter().map(OwnedBuiltinPath::as_ref).collect();
+    let read_refs: Vec<BuiltinPath<'_>> =
+        extra_reads.iter().map(OwnedBuiltinPath::as_ref).collect();
+    let write_refs: Vec<BuiltinPath<'_>> =
+        extra_writes.iter().map(OwnedBuiltinPath::as_ref).collect();
+    let mut eff = lookup_builtin_effect_typed(
         &name,
         &path_refs,
         &read_refs,
@@ -1371,9 +1471,13 @@ fn walk_call(
         eff.authority = format!("nu:higher-order:{name}");
     }
     let args_summary = if matches!(name.as_str(), "mv" | "cp") {
-        pos_paths.last().and_then(|p| p.clone())
+        pos_paths
+            .last()
+            .and_then(|p| p.as_str().map(str::to_string))
     } else {
-        pos_paths.first().and_then(|p| p.clone())
+        pos_paths
+            .first()
+            .and_then(|p| p.as_str().map(str::to_string))
     };
     if eff.kind == EffectKind::Unknown && eff.authority == "nu:dynamic" {
         state.push_unsupported(format!(

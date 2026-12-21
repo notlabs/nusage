@@ -3676,5 +3676,297 @@ cmd "plugin" effect="read" {
         String::from_utf8_lossy(&orig_lec_run.stdout)
     );
 
+    // 34. Re-review #10 Blocker 1: bare `git rev-parse` operands & `--prefix` enforce workspace
+    //     containment (`observe`/`external-fs`) while `--short HEAD` and post-`--` stay `workspace`.
+    for (file, body, expected_verdict, expected_auth) in [
+        (
+            "rev_parse_bare_ext.nu",
+            "#!/usr/bin/env nus\n^git rev-parse /tmp/nusage-probe/foo\n",
+            "observe",
+            "external-fs",
+        ),
+        (
+            "rev_parse_prefix_space.nu",
+            "#!/usr/bin/env nus\n^git rev-parse --prefix /tmp/nusage-probe/ foo\n",
+            "observe",
+            "external-fs",
+        ),
+        (
+            "rev_parse_prefix_eq.nu",
+            "#!/usr/bin/env nus\n^git rev-parse --prefix=/tmp/nusage-probe/ foo\n",
+            "observe",
+            "external-fs",
+        ),
+        (
+            "rev_parse_short_head.nu",
+            "#!/usr/bin/env nus\n^git rev-parse --short HEAD\n",
+            "workspace",
+            "workspace",
+        ),
+        (
+            "rev_parse_post_dd_literal.nu",
+            "#!/usr/bin/env nus\n^git rev-parse -- /tmp/nusage-probe/foo\n",
+            "workspace",
+            "workspace",
+        ),
+    ] {
+        let p = dir.join(file);
+        std::fs::write(&p, body).unwrap();
+        let cli = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args([
+                "plan",
+                "--strict",
+                "--tool",
+                "git",
+                "--workspace",
+                workspace_root.to_str().unwrap(),
+                p.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            cli.status.success(),
+            "Re-review #10 Blocker 1 ({file}): stderr={}",
+            String::from_utf8_lossy(&cli.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&cli.stdout).unwrap();
+        assert_eq!(
+            parsed["static_audit"]["verdict"],
+            json!(expected_verdict),
+            "{file} static_audit"
+        );
+        assert_eq!(
+            parsed["partial_eval"]["verdict"],
+            json!(expected_verdict),
+            "{file} partial_eval"
+        );
+        assert_eq!(
+            parsed["partial_eval"]["concrete_calls"][0]["authority"],
+            json!(expected_auth),
+            "{file} authority"
+        );
+    }
+
+    // 35. Re-review #10 Blocker 2: residual preserves binding runtime type checks (`: any`,
+    //     `: string`), so BOTH original and residual fail with `type_mismatch` exit 1 (zero
+    //     enumeration) on a glob while succeeding identically on a real string.
+    let probe_b2 = dir.join("probe-b2");
+    std::fs::create_dir_all(&probe_b2).unwrap();
+    std::fs::write(probe_b2.join("sentinel.txt"), "outside").unwrap();
+    let type_check_fail_script = dir.join("type_check_glob_fail.nu");
+    std::fs::write(
+        &type_check_fail_script,
+        format!(
+            "#!/usr/bin/env nus\nlet g: any = (\"{}/*\" | into glob)\nlet pat: string = $g\n^git rev-parse -- $pat\n",
+            probe_b2.display()
+        ),
+    )
+    .unwrap();
+    let b2_cli = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "plan",
+            "--strict",
+            "--tool",
+            "git",
+            "--workspace",
+            workspace_root.to_str().unwrap(),
+            type_check_fail_script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        b2_cli.status.success(),
+        "Re-review #10 Blocker 2: stderr={}",
+        String::from_utf8_lossy(&b2_cli.stderr)
+    );
+    let b2_json: serde_json::Value = serde_json::from_slice(&b2_cli.stdout).unwrap();
+    assert_eq!(b2_json["partial_eval"]["verdict"], json!("workspace"));
+    assert_eq!(b2_json["partial_eval"]["residual_parses"], json!(true));
+    let b2_res = b2_json["partial_eval"]["residual_script"].as_str().unwrap();
+    assert!(b2_res.contains("let pat: string = $g"), "{b2_res}");
+    let orig_b2 = Command::new("nu")
+        .current_dir(workspace_root)
+        .args(["-n", type_check_fail_script.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let res_b2 = Command::new("nu")
+        .current_dir(workspace_root)
+        .args(["-n", "-c", b2_res])
+        .output()
+        .unwrap();
+    assert_eq!(orig_b2.status.code(), Some(1));
+    assert_eq!(res_b2.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&orig_b2.stderr).contains("type_mismatch"));
+    assert!(String::from_utf8_lossy(&res_b2.stderr).contains("type_mismatch"));
+    assert!(!String::from_utf8_lossy(&res_b2.stdout).contains("sentinel.txt"));
+
+    let type_check_ok_script = dir.join("type_check_string_ok.nu");
+    std::fs::write(
+        &type_check_ok_script,
+        "#!/usr/bin/env nus\nlet g: any = $env.GOOD_PAT\nlet pat: string = $g\n^git rev-parse -- $pat\n",
+    )
+    .unwrap();
+    let b2_ok_cli = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "plan",
+            "--strict",
+            "--tool",
+            "git",
+            "--workspace",
+            workspace_root.to_str().unwrap(),
+            type_check_ok_script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(b2_ok_cli.status.success());
+    let b2_ok_json: serde_json::Value = serde_json::from_slice(&b2_ok_cli.stdout).unwrap();
+    let b2_ok_res = b2_ok_json["partial_eval"]["residual_script"]
+        .as_str()
+        .unwrap();
+    let orig_b2_ok = Command::new("nu")
+        .current_dir(workspace_root)
+        .env("GOOD_PAT", "real-string")
+        .args(["-n", type_check_ok_script.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let res_b2_ok = Command::new("nu")
+        .current_dir(workspace_root)
+        .env("GOOD_PAT", "real-string")
+        .args(["-n", "-c", b2_ok_res])
+        .output()
+        .unwrap();
+    assert!(orig_b2_ok.status.success() && res_b2_ok.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&res_b2_ok.stdout),
+        String::from_utf8_lossy(&orig_b2_ok.stdout)
+    );
+
+    // 36. Re-review #10 Blocker 3: competing direct subcommand (`@item`) MUST NOT suppress a
+    //     sigil route to external dispatch in `(A)`, `(A, B)`, or `(B, A)`, while single-spec
+    //     direct-over-sigil precedence stays precise (`workspace`).
+    let gql_b3_a = dir.join("gql_b3_a.usage.kdl");
+    std::fs::write(
+        &gql_b3_a,
+        "bin \"gql\"\ncmd \"plugin\" effect=\"read\" {\n    arg \"[env]\" sigil=\"@\"\n    cmd \"viewer\" effect=\"read\" { external_subcommand #true }\n}\n",
+    )
+    .unwrap();
+    let gql_b3_b = dir.join("gql_b3_b.usage.kdl");
+    std::fs::write(
+        &gql_b3_b,
+        "bin \"gql\"\ncmd \"plugin\" effect=\"read\" {\n    cmd \"@item\" effect=\"read\" { arg \"[name]…\" }\n}\n",
+    )
+    .unwrap();
+    let gql_b3_single = dir.join("gql_b3_single.usage.kdl");
+    std::fs::write(
+        &gql_b3_single,
+        "bin \"gql\"\ncmd \"plugin\" effect=\"read\" {\n    arg \"[env]\" sigil=\"@\"\n    cmd \"@item\" effect=\"read\" { arg \"[name]…\" }\n    cmd \"viewer\" effect=\"read\" { external_subcommand #true }\n}\n",
+    )
+    .unwrap();
+    let gql_b3_script = dir.join("gql_b3_call.nu");
+    std::fs::write(
+        &gql_b3_script,
+        "#!/usr/bin/env nus\n^gql plugin @item viewer other\n",
+    )
+    .unwrap();
+    for (label, specs) in [
+        ("only_a", vec![&gql_b3_a]),
+        ("a_then_b", vec![&gql_b3_a, &gql_b3_b]),
+        ("b_then_a", vec![&gql_b3_b, &gql_b3_a]),
+    ] {
+        let mut args = vec!["plan", "--strict", "--tool", "gql"];
+        for s in specs {
+            args.push("--spec");
+            args.push(s.to_str().unwrap());
+        }
+        args.push(gql_b3_script.to_str().unwrap());
+        let strict = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            strict.status.code(),
+            Some(1),
+            "Re-review #10 Blocker 3 ({label}): must fail strict mode: stdout={}",
+            String::from_utf8_lossy(&strict.stdout)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&strict.stdout).unwrap();
+        assert_eq!(
+            parsed["partial_eval"]["verdict"],
+            json!("unknown"),
+            "{label}"
+        );
+    }
+    let b3_single_cli = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "plan",
+            "--strict",
+            "--tool",
+            "gql",
+            "--spec",
+            gql_b3_single.to_str().unwrap(),
+            gql_b3_script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        b3_single_cli.status.success(),
+        "Re-review #10 Blocker 3 single-spec direct precedence: stdout={}",
+        String::from_utf8_lossy(&b3_single_cli.stdout)
+    );
+    let b3_single_json: serde_json::Value = serde_json::from_slice(&b3_single_cli.stdout).unwrap();
+    assert_eq!(
+        b3_single_json["partial_eval"]["verdict"],
+        json!("workspace")
+    );
+
+    // 37. Re-review #10 Blocker 4: builtin glob expansion (`open --raw .[.]/foo`,
+    //     `glob ".[.]/foo" | str join`, `ls .[.]/foo`) reports `observe`/`external-fs` in BOTH
+    //     Phase A and Phase B!
+    for (file, body) in [
+        (
+            "builtin_open_glob.nu",
+            "#!/usr/bin/env nus\nopen --raw .[.]/foo\n",
+        ),
+        (
+            "builtin_glob_quoted.nu",
+            "#!/usr/bin/env nus\nglob \".[.]/foo\" | str join\n",
+        ),
+        ("builtin_ls_glob.nu", "#!/usr/bin/env nus\nls .[.]/foo\n"),
+    ] {
+        let p = dir.join(file);
+        std::fs::write(&p, body).unwrap();
+        let cli = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args([
+                "plan",
+                "--strict",
+                "--workspace",
+                workspace_root.to_str().unwrap(),
+                p.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            cli.status.success(),
+            "Re-review #10 Blocker 4 ({file}): stderr={}",
+            String::from_utf8_lossy(&cli.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&cli.stdout).unwrap();
+        assert_eq!(
+            parsed["static_audit"]["verdict"],
+            json!("observe"),
+            "{file} static_audit"
+        );
+        assert_eq!(
+            parsed["partial_eval"]["verdict"],
+            json!("observe"),
+            "{file} partial_eval"
+        );
+        assert_eq!(
+            parsed["partial_eval"]["concrete_calls"][0]["authority"],
+            json!("external-fs"),
+            "{file} authority"
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

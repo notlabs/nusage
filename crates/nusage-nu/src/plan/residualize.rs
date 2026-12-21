@@ -10,16 +10,16 @@ use nu_protocol::ast::{
     RedirectionSource, RedirectionTarget,
 };
 use nu_protocol::engine::StateWorkingSet;
-use nu_protocol::{BlockId, DeclId, Record, Span, Value, VarId};
+use nu_protocol::{BlockId, CompareTypes, DeclId, Record, Span, Type, Value, VarId};
 use nusage_spec::{EffectKind, InputSpec};
 use serde_json::Value as JVal;
 
-use super::analyze::expr_is_single_non_glob_token;
+use super::analyze::{expr_is_single_non_glob_token, try_format_nu_type};
 use super::catalog::{
-    EffectCatalog, FsNamedFlag, UNKNOWN_SPREAD_ARG, accepts_optional_closure_callback,
-    classify_effects, classify_fs_named_flag, decode_encoded_arg, encode_glob_arg,
-    encode_tilde_arg, has_nu_glob_wildcards, has_nu_multidot_segment, is_external_fs_path,
-    is_nu_tilde_path, lookup_builtin_effect_io,
+    BuiltinPath, EffectCatalog, FsNamedFlag, OwnedBuiltinPath, UNKNOWN_SPREAD_ARG,
+    accepts_optional_closure_callback, classify_effects, classify_fs_named_flag,
+    decode_encoded_arg, encode_glob_arg, encode_tilde_arg, has_nu_glob_wildcards,
+    has_nu_multidot_segment, is_nu_tilde_path, lookup_builtin_effect_typed,
 };
 use super::{
     ConcreteCall, ParsedProgram, PartialEval, PipelineInput, PlanDiagnostic, RequirementEntry,
@@ -862,31 +862,88 @@ fn eval_pipeline(
                     (call.positional_iter().next(), call.positional_iter().nth(1))
                 {
                     let (vid, vname) = var_decl_info(ctx, lhs);
+                    let (declared_ty, is_explicit_ty) =
+                        binding_type_annotation(ctx, lhs, rhs.span.start, vid);
+                    let enforced_ty = declared_ty.as_ref().filter(|t| **t != Type::Any);
                     let calls_before = state.calls.len();
                     let stmts_before = state.statements.len();
-                    let val = eval_expr(ctx, rhs, initial_pipe_in, scope, guard, state, false);
+                    let mut val = eval_expr(ctx, rhs, initial_pipe_in, scope, guard, state, false);
                     let had_effects = state.calls.len() > calls_before;
                     let emitted_inlined = state.statements.len() > stmts_before;
                     let is_mut = name == "mut";
-                    if is_mut || had_effects || val.contains_unknown() {
-                        let mut emitted_binding = emitted_inlined;
+
+                    // Apply Nu's runtime `StoreVariable` type check and `: glob` coercion on
+                    // concrete values so folding never erases a `type_mismatch` or drops glob
+                    // conversion.
+                    let mut known_type_rejected = false;
+                    if let AbsVal::Known(ref v) = val
+                        && let Some(ty) = enforced_ty
+                    {
+                        if *ty == Type::Glob {
+                            match v {
+                                Value::String { val: s, .. } | Value::Glob { val: s, .. } => {
+                                    val = AbsVal::Known(Value::glob(s.clone(), false, v.span()));
+                                }
+                                _ => {
+                                    known_type_rejected = true;
+                                }
+                            }
+                        } else if !v.is_assignable_to(ty) {
+                            known_type_rejected = true;
+                        }
+                    }
+                    if known_type_rejected {
+                        let label = vname.as_deref().unwrap_or("_");
+                        let ty_display =
+                            enforced_ty.map_or_else(|| "unknown".into(), ToString::to_string);
+                        let actual = val
+                            .as_known()
+                            .map_or_else(|| "unknown".into(), |v| v.get_type().to_string());
+                        state.push_unsupported(format!(
+                            "binding `${label}: {ty_display}` rejects concrete value of type `{actual}` at runtime"
+                        ));
+                        scope.set(vid, AbsVal::Unknown(None));
+                        return AbsVal::Known(Value::nothing(Span::unknown()));
+                    }
+
+                    let needs_runtime_type_check =
+                        enforced_ty.is_some() && !matches!(&val, AbsVal::Known(_));
+                    if is_mut || had_effects || val.contains_unknown() || needs_runtime_type_check {
+                        let mut emitted_binding =
+                            emitted_inlined && !needs_runtime_type_check && !is_mut;
                         let mut expr_binding: Option<String> = None;
+                        let type_suffix: Option<String> = match declared_ty.as_ref() {
+                            Some(ty) if is_explicit_ty || *ty != Type::Any => {
+                                match try_format_nu_type(ty) {
+                                    Some(rendered) => Some(format!(": {rendered}")),
+                                    None => {
+                                        let label = vname.as_deref().unwrap_or("_");
+                                        state.push_unsupported(format!(
+                                            "binding `${label}` requires runtime type `{ty}` that cannot be faithfully preserved in a residual"
+                                        ));
+                                        None
+                                    }
+                                }
+                            }
+                            _ => Some(String::new()),
+                        };
                         if !emitted_inlined
+                            && let Some(suffix) = type_suffix.as_deref()
                             && let Some(vn) = vname.as_deref()
                             && let Ok(s) = val.try_to_nu_expr()
                             && !s.is_empty()
                         {
-                            let stmt = format!("{name} {vn} = {s}");
+                            let stmt = format!("{name} {vn}{suffix} = {s}");
                             if emit_stmt {
                                 state.statements.push(stmt);
                                 emitted_binding = true;
-                            } else if is_mut || had_effects {
+                            } else if is_mut || had_effects || needs_runtime_type_check {
                                 expr_binding = Some(format!("({stmt}; null)"));
                                 emitted_binding = true;
                             }
                         }
-                        if (emit_stmt || is_mut || had_effects)
-                            && (is_mut || had_effects)
+                        if (emit_stmt || is_mut || had_effects || needs_runtime_type_check)
+                            && (is_mut || had_effects || needs_runtime_type_check)
                             && !emitted_binding
                         {
                             let label = vname.as_deref().unwrap_or("_");
@@ -894,13 +951,19 @@ fn eval_pipeline(
                                 "binding `${label}` depends on effectful/runtime computation that could not be reduced into a self-contained residual"
                             ));
                         }
-                        if is_mut {
+                        if type_suffix.is_none() {
+                            scope.set(vid, AbsVal::Unknown(None));
+                        } else if is_mut {
                             if let Some(vn) = vname.as_ref() {
                                 scope.set(vid, AbsVal::Unknown(Some(format!("${vn}"))));
                             } else {
                                 scope.set(vid, AbsVal::Unknown(None));
                             }
-                        } else if !emitted_binding && !had_effects && val.try_to_nu_expr().is_ok() {
+                        } else if !emitted_binding
+                            && !had_effects
+                            && !needs_runtime_type_check
+                            && val.try_to_nu_expr().is_ok()
+                        {
                             scope.set(vid, val);
                         } else if let Some(vn) = vname.as_ref() {
                             scope.set(vid, val.with_source(format!("${vn}")));
@@ -1900,19 +1963,29 @@ fn eval_call(
         _ => {}
     }
 
+    if name == "let"
+        && call.positional_iter().nth(1).is_none()
+        && let Some(lhs) = call.positional_iter().next()
+    {
+        return eval_piped_let(ctx, expr, lhs, pipe_in, scope, state);
+    }
+
     // Evaluate arguments once.
     let mut pos_vals: Vec<AbsVal> = Vec::new();
     let mut pos_is_spread: Vec<bool> = Vec::new();
     let mut pos_is_cell_path: Vec<bool> = Vec::new();
     let mut pos_is_single_non_glob: Vec<bool> = Vec::new();
+    let mut pos_arg_types: Vec<Type> = Vec::new();
     let mut named_vals: BTreeMap<String, Option<AbsVal>> = BTreeMap::new();
     let mut named_is_cell_path: BTreeSet<String> = BTreeSet::new();
     let mut named_is_single_non_glob: BTreeMap<String, bool> = BTreeMap::new();
+    let mut named_arg_types: BTreeMap<String, Type> = BTreeMap::new();
     for arg in &call.arguments {
         match arg {
             Argument::Positional(e) | Argument::Unknown(e) => {
                 pos_is_cell_path.push(is_literal_cell_path_expr(e));
                 pos_is_single_non_glob.push(expr_is_single_non_glob_token(ctx.prog, e));
+                pos_arg_types.push(e.ty.clone());
                 pos_vals.push(eval_expr(ctx, e, None, scope, guard, state, false));
                 pos_is_spread.push(false);
             }
@@ -1927,6 +2000,7 @@ fn eval_call(
                                 ..
                             }
                         ));
+                        pos_arg_types.push(item.get_type());
                         pos_vals.push(AbsVal::Known(item.clone()));
                         pos_is_spread.push(false);
                         pos_is_cell_path.push(false);
@@ -1936,6 +2010,7 @@ fn eval_call(
                     pos_is_spread.push(true);
                     pos_is_cell_path.push(false);
                     pos_is_single_non_glob.push(false);
+                    pos_arg_types.push(Type::Any);
                 }
             }
             Argument::Named((long, short, val_e)) => {
@@ -1955,6 +2030,9 @@ fn eval_call(
                         .as_ref()
                         .is_some_and(|e| expr_is_single_non_glob_token(ctx.prog, e)),
                 );
+                if let Some(e) = val_e {
+                    named_arg_types.insert(key.clone(), e.ty.clone());
+                }
                 let evaluated = val_e
                     .as_ref()
                     .map(|e| eval_expr(ctx, e, None, scope, guard, state, false));
@@ -2090,42 +2168,119 @@ fn eval_call(
 
         let sig = decl.signature();
         let mut fn_scope = EnvScope::default();
+        let mut param_checks: Vec<String> = Vec::new();
+        let mut bind_checked_param = |var_id: Option<VarId>,
+                                      param_label: &str,
+                                      mut val: AbsVal,
+                                      arg_ty: Option<&Type>,
+                                      fn_scope: &mut EnvScope,
+                                      state: &mut PevalState| {
+            let param_ty = var_id.map(|id| ctx.prog.working_set.get_variable(id).ty.clone());
+            if let Some(ty) = param_ty
+                && ty != Type::Any
+            {
+                if let AbsVal::Known(ref v) = val {
+                    if ty == Type::Glob {
+                        match v {
+                            Value::String { val: s, .. } | Value::Glob { val: s, .. } => {
+                                val = AbsVal::Known(Value::glob(s.clone(), false, v.span()));
+                            }
+                            _ => {
+                                state.push_unsupported(format!(
+                                        "helper `{name}` parameter `{param_label}: glob` rejects concrete value of type `{}` at runtime",
+                                        v.get_type()
+                                    ));
+                                val = AbsVal::Unknown(None);
+                            }
+                        }
+                    } else if !v.is_assignable_to(&ty) {
+                        state.push_unsupported(format!(
+                                "helper `{name}` parameter `{param_label}: {ty}` rejects concrete value of type `{}` at runtime",
+                                v.get_type()
+                            ));
+                        val = AbsVal::Unknown(None);
+                    }
+                } else {
+                    let caller_satisfies =
+                        arg_ty.is_some_and(|t| *t != Type::Any && t.is_subtype_of(&ty));
+                    if !caller_satisfies {
+                        match (try_format_nu_type(&ty), val.try_to_nu_expr()) {
+                            (Some(ty_str), Ok(arg_src)) if !arg_src.is_empty() => {
+                                let check_var = format!("__nusage_arg_{}", param_checks.len());
+                                param_checks.push(format!("let {check_var}: {ty_str} = {arg_src}"));
+                                val = val.with_source(format!("${check_var}"));
+                            }
+                            (None, _) => {
+                                state.push_unsupported(format!(
+                                        "helper `{name}` parameter `{param_label}` requires runtime type `{ty}` that cannot be faithfully preserved in a residual"
+                                    ));
+                                val = AbsVal::Unknown(None);
+                            }
+                            (_, Err(reason)) => {
+                                state.push_unsupported(reason);
+                                val = AbsVal::Unknown(None);
+                            }
+                            (_, Ok(_)) => {
+                                state.push_unsupported(format!(
+                                        "helper `{name}` parameter `{param_label}: {ty}` could not preserve runtime type check in residual"
+                                    ));
+                                val = AbsVal::Unknown(None);
+                            }
+                        }
+                    }
+                }
+            }
+            fn_scope.set(var_id, val);
+        };
         for (p_idx, p) in sig
             .required_positional
             .iter()
             .chain(sig.optional_positional.iter())
             .enumerate()
         {
-            let val = pos_vals
-                .get(p_idx)
-                .cloned()
-                .or_else(|| p.default_value.clone().map(AbsVal::Known))
-                .unwrap_or(AbsVal::Known(Value::nothing(Span::unknown())));
-            fn_scope.set(p.var_id, val);
+            let (val, arg_ty) = match pos_vals.get(p_idx) {
+                Some(v) => (v.clone(), pos_arg_types.get(p_idx)),
+                None => (
+                    p.default_value
+                        .clone()
+                        .map(AbsVal::Known)
+                        .unwrap_or(AbsVal::Known(Value::nothing(Span::unknown()))),
+                    None,
+                ),
+            };
+            bind_checked_param(p.var_id, &p.name, val, arg_ty, &mut fn_scope, state);
         }
         for f in &sig.named {
             if f.long == "help" {
                 continue;
             }
-            let val = match named_vals
+            let short_key = f.short.map(|c| c.to_string());
+            let (val, arg_ty) = match named_vals
                 .get(&f.long)
-                .or_else(|| f.short.and_then(|c| named_vals.get(&c.to_string())))
+                .or_else(|| short_key.as_ref().and_then(|s| named_vals.get(s)))
             {
-                Some(Some(v)) => v.clone(),
-                Some(None) => AbsVal::Known(Value::bool(true, Span::unknown())),
-                None => f
-                    .default_value
-                    .clone()
-                    .map(AbsVal::Known)
-                    .unwrap_or_else(|| {
-                        if f.arg.is_none() {
-                            AbsVal::Known(Value::bool(false, Span::unknown()))
-                        } else {
-                            AbsVal::Known(Value::nothing(Span::unknown()))
-                        }
-                    }),
+                Some(Some(v)) => (
+                    v.clone(),
+                    named_arg_types
+                        .get(&f.long)
+                        .or_else(|| short_key.as_ref().and_then(|s| named_arg_types.get(s))),
+                ),
+                Some(None) => (AbsVal::Known(Value::bool(true, Span::unknown())), None),
+                None => (
+                    f.default_value
+                        .clone()
+                        .map(AbsVal::Known)
+                        .unwrap_or_else(|| {
+                            if f.arg.is_none() {
+                                AbsVal::Known(Value::bool(false, Span::unknown()))
+                            } else {
+                                AbsVal::Known(Value::nothing(Span::unknown()))
+                            }
+                        }),
+                    None,
+                ),
             };
-            fn_scope.set(f.var_id, val);
+            bind_checked_param(f.var_id, &f.long, val, arg_ty, &mut fn_scope, state);
         }
 
         let helper_block = ctx.prog.working_set.get_block(bid).clone();
@@ -2142,7 +2297,8 @@ fn eval_call(
         }
 
         let is_pure = ctx.pure_decls.contains(&call.decl_id);
-        let all_known = pos_vals.iter().all(|v| v.as_known().is_some())
+        let all_known = param_checks.is_empty()
+            && pos_vals.iter().all(|v| v.as_known().is_some())
             && named_vals
                 .values()
                 .all(|v| v.as_ref().is_none_or(|a| a.as_known().is_some()))
@@ -2174,6 +2330,27 @@ fn eval_call(
         ctx.inlining.remove(&call.decl_id);
         let produced_calls = state.calls.len() > calls_before;
         let emitted = state.statements.len() > stmts_before;
+        if !param_checks.is_empty() {
+            match res.try_to_nu_expr() {
+                Ok(body_src) => {
+                    let mut parts = param_checks;
+                    parts.push(if body_src.is_empty() {
+                        "null".into()
+                    } else {
+                        body_src
+                    });
+                    let wrapped = format!("({})", parts.join("; "));
+                    if emit_stmt && !produced_calls && !emitted {
+                        state.statements.push(wrapped.clone());
+                    }
+                    return AbsVal::Unknown(Some(wrapped));
+                }
+                Err(reason) => {
+                    state.push_unsupported(reason);
+                    return AbsVal::Unknown(None);
+                }
+            }
+        }
         if produced_calls && !emitted && !emit_stmt {
             state.push_unsupported(format!(
                 "helper `{name}` performs effects that could not be faithfully emitted into a self-contained residual"
@@ -2349,34 +2526,44 @@ fn eval_call(
 
     // 4. Builtin effect lookup (FS reads/writes, named path flags, `http *`, `date now`, higher-order callbacks, etc.).
     let sig = decl.signature();
-    let pos_paths: Vec<Option<String>> =
+    let pos_paths: Vec<OwnedBuiltinPath> =
         if matches!(name.as_str(), "path exists" | "path type" | "path expand")
             && pos_vals.is_empty()
         {
-            vec![pipe_in.and_then(|v| v.as_string_val())]
+            vec![pipe_in.map_or(OwnedBuiltinPath::Dynamic, abs_val_builtin_path)]
         } else {
             pos_vals
                 .iter()
                 .zip(pos_is_spread.iter().copied())
-                .map(|(v, is_spread)| (!is_spread).then(|| v.as_string_val()).flatten())
+                .map(|(v, is_spread)| {
+                    if is_spread {
+                        OwnedBuiltinPath::Dynamic
+                    } else {
+                        abs_val_builtin_path(v)
+                    }
+                })
                 .collect()
         };
-    let mut extra_reads: Vec<Option<String>> = Vec::new();
-    let mut extra_writes: Vec<Option<String>> = Vec::new();
+    let mut extra_reads: Vec<OwnedBuiltinPath> = Vec::new();
+    let mut extra_writes: Vec<OwnedBuiltinPath> = Vec::new();
     for (k, v_opt) in &named_vals {
         let short = (k.len() == 1).then_some(k.as_str());
         if let Some(flag_kind) = classify_fs_named_flag(&name, &sig, k, short) {
-            let path = v_opt.as_ref().and_then(AbsVal::as_string_val);
+            let path = v_opt
+                .as_ref()
+                .map_or(OwnedBuiltinPath::Dynamic, abs_val_builtin_path);
             match flag_kind {
                 FsNamedFlag::Read => extra_reads.push(path),
                 FsNamedFlag::Write => extra_writes.push(path),
             }
         }
     }
-    let path_refs: Vec<Option<&str>> = pos_paths.iter().map(|p| p.as_deref()).collect();
-    let read_refs: Vec<Option<&str>> = extra_reads.iter().map(|p| p.as_deref()).collect();
-    let write_refs: Vec<Option<&str>> = extra_writes.iter().map(|p| p.as_deref()).collect();
-    let mut eff = lookup_builtin_effect_io(
+    let path_refs: Vec<BuiltinPath<'_>> = pos_paths.iter().map(OwnedBuiltinPath::as_ref).collect();
+    let read_refs: Vec<BuiltinPath<'_>> =
+        extra_reads.iter().map(OwnedBuiltinPath::as_ref).collect();
+    let write_refs: Vec<BuiltinPath<'_>> =
+        extra_writes.iter().map(OwnedBuiltinPath::as_ref).collect();
+    let mut eff = lookup_builtin_effect_typed(
         &name,
         &path_refs,
         &read_refs,
@@ -2577,10 +2764,11 @@ fn eval_redirection_target(
         return None;
     };
     let val = eval_expr(ctx, expr, None, scope, guard, state, false);
-    let path = val.as_string_val();
-    let ext = path
-        .as_deref()
-        .is_none_or(|p| is_external_fs_path(p, ctx.workspace_root));
+    let typed_path = abs_val_builtin_path(&val);
+    let ext = typed_path
+        .as_ref()
+        .is_external("redirection", ctx.workspace_root);
+    let path = typed_path.as_str().map(str::to_string);
     if let Some(ref p) = path {
         state.writes.insert(p.clone());
     }
@@ -3763,6 +3951,125 @@ fn format_builtin_call(
         }
     }
     Some(parts.join(" "))
+}
+
+fn abs_val_builtin_path(v: &AbsVal) -> OwnedBuiltinPath {
+    match v {
+        AbsVal::Known(Value::Glob {
+            val,
+            no_expand: false,
+            ..
+        }) if has_nu_glob_wildcards(val) => OwnedBuiltinPath::Glob(val.clone()),
+        AbsVal::Known(Value::Glob { val, .. }) => OwnedBuiltinPath::Literal(val.clone()),
+        AbsVal::GlobInterp(_) => OwnedBuiltinPath::Dynamic,
+        _ => v
+            .as_string_val()
+            .map_or(OwnedBuiltinPath::Dynamic, OwnedBuiltinPath::Literal),
+    }
+}
+
+/// Extract a binding's declared or inferred Nu type `(ty, is_explicit)` for `let`/`mut`/`const`.
+///
+/// Preserves explicit `: any` annotations (which prevent parse-time `TypeMismatch` in residuals when a subsequent binding narrows the variable with `: string`) as well as any non-`Any` type enforced at runtime by Nu's `StoreVariable`.
+fn binding_type_annotation(
+    ctx: &PevalCtx<'_>,
+    lhs: &Expression,
+    after_lhs_end: usize,
+    vid: Option<VarId>,
+) -> (Option<Type>, bool) {
+    if lhs.ty != Type::Any {
+        return (Some(lhs.ty.clone()), true);
+    }
+    // `nu_parser::parse_var_with_opt_type` trims the trailing `:` from `lhs.span` whenever an
+    // explicit type annotation (including `: any`) was written in source.
+    if lhs.span.end < after_lhs_end
+        && ctx
+            .prog
+            .span_text(Span::new(lhs.span.end, after_lhs_end))
+            .starts_with(':')
+    {
+        return (Some(Type::Any), true);
+    }
+    if let Some(id) = vid {
+        let var_ty = ctx.prog.working_set.get_variable(id).ty.clone();
+        if var_ty != Type::Any {
+            return (Some(var_ty), false);
+        }
+    }
+    (None, false)
+}
+
+fn eval_piped_let(
+    ctx: &PevalCtx<'_>,
+    expr: &Expression,
+    lhs: &Expression,
+    pipe_in: Option<&AbsVal>,
+    scope: &mut EnvScope,
+    state: &mut PevalState,
+) -> AbsVal {
+    let (vid, vname) = var_decl_info(ctx, lhs);
+    let (declared_ty, is_explicit_ty) = binding_type_annotation(ctx, lhs, expr.span.end, vid);
+    let enforced_ty = declared_ty.as_ref().filter(|t| **t != Type::Any);
+
+    if let Some(AbsVal::Known(v)) = pipe_in {
+        if let Some(ty) = enforced_ty {
+            if *ty == Type::Glob {
+                match v {
+                    Value::String { val: s, .. } | Value::Glob { val: s, .. } => {
+                        let coerced = AbsVal::Known(Value::glob(s.clone(), false, v.span()));
+                        scope.set(vid, coerced.clone());
+                        return coerced;
+                    }
+                    _ => {
+                        let label = vname.as_deref().unwrap_or("_");
+                        state.push_unsupported(format!(
+                            "binding `${label}: glob` rejects concrete value of type `{}` at runtime",
+                            v.get_type()
+                        ));
+                        scope.set(vid, AbsVal::Unknown(None));
+                        return AbsVal::Unknown(None);
+                    }
+                }
+            } else if !v.is_assignable_to(ty) {
+                let label = vname.as_deref().unwrap_or("_");
+                state.push_unsupported(format!(
+                    "binding `${label}: {ty}` rejects concrete value of type `{}` at runtime",
+                    v.get_type()
+                ));
+                scope.set(vid, AbsVal::Unknown(None));
+                return AbsVal::Unknown(None);
+            }
+        }
+        let known = AbsVal::Known(v.clone());
+        scope.set(vid, known.clone());
+        return known;
+    }
+
+    let type_suffix: Option<String> = match declared_ty.as_ref() {
+        Some(ty) if is_explicit_ty || *ty != Type::Any => match try_format_nu_type(ty) {
+            Some(rendered) => Some(format!(": {rendered}")),
+            None => {
+                let label = vname.as_deref().unwrap_or("_");
+                state.push_unsupported(format!(
+                    "binding `${label}` requires runtime type `{ty}` that cannot be faithfully preserved in a residual"
+                ));
+                None
+            }
+        },
+        _ => Some(String::new()),
+    };
+
+    if let (Some(vn), Some(suffix)) = (vname.as_deref(), type_suffix.as_deref()) {
+        let bound = match pipe_in {
+            Some(p) => p.with_source(format!("${vn}")),
+            None => AbsVal::Unknown(Some(format!("${vn}"))),
+        };
+        scope.set(vid, bound);
+        AbsVal::Unknown(Some(format!("let {vn}{suffix}")))
+    } else {
+        scope.set(vid, AbsVal::Unknown(None));
+        AbsVal::Unknown(None)
+    }
 }
 
 fn var_decl_info(ctx: &PevalCtx<'_>, expr: &Expression) -> (Option<VarId>, Option<String>) {
@@ -6669,5 +6976,266 @@ def main [] {
         let res_out = run_in_ws(&diff_plan.partial_eval.residual_script);
         assert_eq!(orig_out.lines().last(), Some("0"));
         assert_eq!(res_out, orig_out);
+    }
+
+    #[test]
+    fn residual_preserves_runtime_type_checks_in_live_nu() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let probe_dir =
+            std::env::temp_dir().join(format!("nusage-probe-type-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&probe_dir);
+        std::fs::create_dir_all(&probe_dir).unwrap();
+        std::fs::write(probe_dir.join("secret-sentinel"), "do-not-enumerate").unwrap();
+        let probe_glob = format!("{}/*", probe_dir.display());
+
+        // Exact Blocker 2 reproducer: BOTH original AND emitted residual MUST fail with
+        // `nu::shell::type_mismatch` (exit 1) and perform ZERO directory enumeration!
+        let src = format!(
+            "let g: any = (\"{probe_glob}\" | into glob)\nlet pat: string = $g\n^git rev-parse -- $pat"
+        );
+        let plan = plan_script(&PlanInput {
+            source: src.clone(),
+            workspace_root: Some(workspace_root.to_path_buf()),
+            declared_tools: vec!["git".into()],
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(plan.static_audit.verdict, "workspace");
+        assert_eq!(plan.partial_eval.verdict, "workspace");
+        assert_eq!(plan.analysis.kind, AnalysisKind::Closed);
+        assert!(
+            plan.partial_eval.residual_parses,
+            "residual must parse cleanly:\n{}",
+            plan.partial_eval.residual_script
+        );
+        assert!(
+            plan.partial_eval
+                .residual_script
+                .contains("let pat: string = $g"),
+            "residual must preserve `: string` annotation:\n{}",
+            plan.partial_eval.residual_script
+        );
+        assert!(
+            plan.partial_eval.residual_script.contains("let g: any = "),
+            "residual must preserve `: any` annotation:\n{}",
+            plan.partial_eval.residual_script
+        );
+
+        let run_raw = |code: &str, env: Option<(&str, &str)>| {
+            let mut cmd = std::process::Command::new("nu");
+            cmd.current_dir(workspace_root).args(["-n", "-c", code]);
+            if let Some((k, v)) = env {
+                cmd.env(k, v);
+            }
+            cmd.output().expect("failed to execute `nu`")
+        };
+
+        let orig = run_raw(&src, None);
+        let res = run_raw(&plan.partial_eval.residual_script, None);
+        assert_eq!(orig.status.code(), Some(1), "original must fail");
+        assert_eq!(res.status.code(), Some(1), "residual must fail");
+        let orig_err = String::from_utf8_lossy(&orig.stderr);
+        let res_err = String::from_utf8_lossy(&res.stderr);
+        let orig_out = String::from_utf8_lossy(&orig.stdout);
+        let res_out = String::from_utf8_lossy(&res.stdout);
+        assert!(
+            orig_err.contains("type_mismatch"),
+            "original stderr={orig_err}"
+        );
+        assert!(
+            res_err.contains("type_mismatch"),
+            "residual stderr={res_err}"
+        );
+        assert!(
+            !orig_out.contains("secret-sentinel") && !res_out.contains("secret-sentinel"),
+            "must NOT enumerate probe directory! orig={orig_out:?} res={res_out:?}"
+        );
+
+        // Positive test: when `$pat: string` receives a real string, BOTH original and residual
+        // succeed (exit 0) with identical stdout!
+        let pos_src = "let g: any = $env.PAT_VAL\nlet pat: string = $g\n^git rev-parse -- $pat";
+        let pos_open = plan_script(&PlanInput {
+            source: pos_src.into(),
+            workspace_root: Some(workspace_root.to_path_buf()),
+            declared_tools: vec!["git".into()],
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(pos_open.partial_eval.verdict, "workspace");
+        assert!(pos_open.partial_eval.residual_parses);
+        assert!(
+            pos_open
+                .partial_eval
+                .residual_script
+                .contains("let pat: string = $g")
+        );
+        let pos_orig = run_raw(pos_src, Some(("PAT_VAL", "literal-arg")));
+        let pos_res = run_raw(
+            &pos_open.partial_eval.residual_script,
+            Some(("PAT_VAL", "literal-arg")),
+        );
+        assert!(pos_orig.status.success() && pos_res.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&pos_res.stdout),
+            String::from_utf8_lossy(&pos_orig.stdout)
+        );
+        assert!(String::from_utf8_lossy(&pos_res.stdout).contains("literal-arg"));
+
+        // Additional runtime type-check paths: `mut pat: string`, piped `$g | let pat: string`,
+        // and typed helper `def f [pat: string]`.
+        for (label, code) in [
+            (
+                "mut_binding",
+                format!(
+                    "let g: any = (\"{probe_glob}\" | into glob)\nmut pat: string = \"ok\"\n$pat = $g\n^git rev-parse -- $pat"
+                ),
+            ),
+            (
+                "piped_let",
+                format!(
+                    "let g: any = (\"{probe_glob}\" | into glob)\n$g | let pat: string\n^git rev-parse -- $pat"
+                ),
+            ),
+            (
+                "typed_helper_param",
+                format!(
+                    "def f [pat: string] {{ ^git rev-parse -- $pat }}\nlet g: any = (\"{probe_glob}\" | into glob)\nf $g"
+                ),
+            ),
+        ] {
+            let p = plan_script(&PlanInput {
+                source: code.clone(),
+                workspace_root: Some(workspace_root.to_path_buf()),
+                declared_tools: vec!["git".into()],
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert!(
+                p.partial_eval.residual_parses,
+                "{label}: residual failed to parse:\n{}",
+                p.partial_eval.residual_script
+            );
+            let o = run_raw(&code, None);
+            let r = run_raw(&p.partial_eval.residual_script, None);
+            assert_eq!(o.status.code(), Some(1), "{label}: original must fail");
+            assert_eq!(r.status.code(), Some(1), "{label}: residual must fail");
+            assert!(
+                !String::from_utf8_lossy(&r.stdout).contains("secret-sentinel"),
+                "{label}: residual must not enumerate probe dir"
+            );
+        }
+
+        // User `def` with an unverified return type (`nothing -> string` returning a glob) must
+        // fail closed as `observe`/`external-fs` when called directly without `let`.
+        let unverified_def = format!(
+            "def f []: nothing -> string {{ let g: any = (\"{probe_glob}\" | into glob); $g }}\n^git rev-parse -- (f)"
+        );
+        let unverified_plan = plan_script(&PlanInput {
+            source: unverified_def,
+            workspace_root: Some(workspace_root.to_path_buf()),
+            declared_tools: vec!["git".into()],
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(unverified_plan.static_audit.verdict, "observe");
+        assert_eq!(unverified_plan.partial_eval.verdict, "observe");
+
+        let _ = std::fs::remove_dir_all(&probe_dir);
+    }
+
+    #[test]
+    fn builtin_glob_expansion_and_git_rev_parse_containment_match_in_both_phases() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+
+        // Blocker 4 reproducers: `open --raw .[.]/foo`, `glob ".[.]/foo" | str join`, `ls .[.]/foo`,
+        // plus `: glob` coercion and `wax` brace/repetition escapes.
+        for src in [
+            "open --raw .[.]/foo",
+            "glob \".[.]/foo\" | str join",
+            "ls .[.]/foo",
+            "glob \"../*\" | str join",
+            "glob \"/tmp/*\" | str join",
+            "glob \"{..}/foo\" | str join",
+            "glob \"<.:2>/foo\" | str join",
+            "let p: glob = \".[.]/foo\"\nopen --raw $p",
+            "let p = (\".[.]\" | path join \"foo\")\nglob $p | str join",
+        ] {
+            let plan = plan_script(&PlanInput {
+                source: src.into(),
+                workspace_root: Some(workspace_root.to_path_buf()),
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert_eq!(
+                plan.static_audit.verdict, "observe",
+                "Phase A `{src}`: {plan:?}"
+            );
+            assert_eq!(
+                plan.partial_eval.verdict, "observe",
+                "Phase B `{src}`: {plan:?}"
+            );
+            assert!(
+                plan.partial_eval
+                    .concrete_calls
+                    .iter()
+                    .any(|c| c.authority == "external-fs"),
+                "Phase B expected external-fs authority for `{src}`: {:?}",
+                plan.partial_eval.concrete_calls
+            );
+        }
+
+        // Write builtins with escaping globs escalate to `mutate`/`external-fs` in both phases.
+        for src in ["cp .[.]/foo dst.txt", "mv .[.]/foo dst.txt", "rm .[.]/foo"] {
+            let plan = plan_script(&PlanInput {
+                source: src.into(),
+                workspace_root: Some(workspace_root.to_path_buf()),
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert_eq!(plan.static_audit.verdict, "mutate", "Phase A `{src}`");
+            assert_eq!(plan.partial_eval.verdict, "mutate", "Phase B `{src}`");
+        }
+
+        // Blocker 1: `git rev-parse` bare external operands and `--prefix` in BOTH phases.
+        for src in [
+            "^git rev-parse /tmp/nusage-probe/foo",
+            "^git rev-parse --prefix /tmp/nusage-probe/ foo",
+            "^git rev-parse --prefix=/tmp/nusage-probe/ foo",
+            "^git rev-parse --prefix=/tmp/nusage-probe/",
+        ] {
+            let plan = plan_script(&PlanInput {
+                source: src.into(),
+                workspace_root: Some(workspace_root.to_path_buf()),
+                declared_tools: vec!["git".into()],
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert_eq!(plan.static_audit.verdict, "observe", "Phase A `{src}`");
+            assert_eq!(plan.partial_eval.verdict, "observe", "Phase B `{src}`");
+            assert_eq!(
+                plan.partial_eval.concrete_calls[0].authority, "external-fs",
+                "`{src}`"
+            );
+            assert!(
+                !plan.partial_eval.concrete_reads.is_empty(),
+                "expected concrete reads for `{src}`"
+            );
+        }
+
+        let safe_rev_parse = plan_script(&PlanInput {
+            source: "^git rev-parse --short HEAD".into(),
+            workspace_root: Some(workspace_root.to_path_buf()),
+            declared_tools: vec!["git".into()],
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(safe_rev_parse.static_audit.verdict, "workspace");
+        assert_eq!(safe_rev_parse.partial_eval.verdict, "workspace");
     }
 }

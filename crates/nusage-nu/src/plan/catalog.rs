@@ -160,12 +160,82 @@ pub fn lookup_builtin_effect_paths(
     lookup_builtin_effect_io(cmd_name, paths, &[], &[], workspace_root)
 }
 
+/// Filesystem path argument passed to a Nushell builtin, preserving glob-expansion provenance (`Value::Glob { no_expand: false }` / unquoted `Expr::GlobPattern(_, false)`) so builtin workspace-containment checks never confuse expanding glob patterns with literal filenames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BuiltinPath<'a> {
+    Literal(&'a str),
+    Glob(&'a str),
+    Dynamic,
+}
+
+impl<'a> BuiltinPath<'a> {
+    pub(crate) fn as_str(self) -> Option<&'a str> {
+        match self {
+            Self::Literal(s) | Self::Glob(s) => Some(s),
+            Self::Dynamic => None,
+        }
+    }
+
+    pub(crate) fn is_external(self, cmd_name: &str, workspace_root: &str) -> bool {
+        match self {
+            Self::Dynamic => true,
+            Self::Glob(pat) => is_external_glob_pattern(pat, workspace_root),
+            Self::Literal(path) if cmd_name == "glob" => {
+                is_external_glob_pattern(path, workspace_root)
+            }
+            Self::Literal(path) => is_external_fs_path(path, workspace_root),
+        }
+    }
+}
+
+/// Owned counterpart of [`BuiltinPath`] used by AST and partial-evaluation collectors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OwnedBuiltinPath {
+    Literal(String),
+    Glob(String),
+    Dynamic,
+}
+
+impl OwnedBuiltinPath {
+    pub(crate) fn as_ref(&self) -> BuiltinPath<'_> {
+        match self {
+            Self::Literal(s) => BuiltinPath::Literal(s.as_str()),
+            Self::Glob(s) => BuiltinPath::Glob(s.as_str()),
+            Self::Dynamic => BuiltinPath::Dynamic,
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        self.as_ref().as_str()
+    }
+}
+
 /// Static effect table for Nushell built-in commands with positional paths plus any named read/write path flag arguments (such as `save --stderr <path>` or `touch --reference <path>`).
 pub fn lookup_builtin_effect_io(
     cmd_name: &str,
     paths: &[Option<&str>],
     extra_reads: &[Option<&str>],
     extra_writes: &[Option<&str>],
+    workspace_root: &str,
+) -> BuiltinEffect {
+    fn to_typed<'a>(items: &[Option<&'a str>]) -> Vec<BuiltinPath<'a>> {
+        items
+            .iter()
+            .map(|p| p.map_or(BuiltinPath::Dynamic, BuiltinPath::Literal))
+            .collect()
+    }
+    let pos = to_typed(paths);
+    let reads = to_typed(extra_reads);
+    let writes = to_typed(extra_writes);
+    lookup_builtin_effect_typed(cmd_name, &pos, &reads, &writes, workspace_root)
+}
+
+/// Static effect table for Nushell built-in commands preserving glob-expansion metadata (`BuiltinPath::Glob`) alongside literal and dynamic paths.
+pub(crate) fn lookup_builtin_effect_typed(
+    cmd_name: &str,
+    paths: &[BuiltinPath<'_>],
+    extra_reads: &[BuiltinPath<'_>],
+    extra_writes: &[BuiltinPath<'_>],
     workspace_root: &str,
 ) -> BuiltinEffect {
     let impure = match cmd_name {
@@ -260,20 +330,24 @@ pub fn lookup_builtin_effect_io(
         } else {
             paths
                 .iter()
-                .any(|p| p.is_none_or(|path| is_external_fs_path(path, workspace_root)))
+                .any(|p| p.is_external(cmd_name, workspace_root))
         };
         let extra_ext = extra_reads
             .iter()
             .chain(extra_writes.iter())
-            .any(|p| p.is_none_or(|path| is_external_fs_path(path, workspace_root)));
+            .any(|p| p.is_external(cmd_name, workspace_root));
         let ext = pos_ext || extra_ext;
         let has_writes = !extra_writes.is_empty();
         let mut reads = Vec::new();
-        for p in paths.iter().chain(extra_reads.iter()).flatten() {
+        for p in paths
+            .iter()
+            .chain(extra_reads.iter())
+            .filter_map(|p| p.as_str())
+        {
             push_unique(&mut reads, p);
         }
         let mut writes = Vec::new();
-        for p in extra_writes.iter().flatten() {
+        for p in extra_writes.iter().filter_map(|p| p.as_str()) {
             push_unique(&mut writes, p);
         }
         return BuiltinEffect {
@@ -298,26 +372,26 @@ pub fn lookup_builtin_effect_io(
                 .iter()
                 .chain(extra_reads.iter())
                 .chain(extra_writes.iter())
-                .any(|p| p.is_none_or(|path| is_external_fs_path(path, workspace_root)));
+                .any(|p| p.is_external(cmd_name, workspace_root));
         let mut reads = Vec::new();
         let mut writes = Vec::new();
         if matches!(cmd_name, "mv" | "cp") && paths.len() >= 2 {
             let (sources, dest) = paths.split_at(paths.len() - 1);
-            for src in sources.iter().flatten() {
+            for src in sources.iter().filter_map(|p| p.as_str()) {
                 push_unique(&mut reads, src);
             }
-            if let Some(dst) = dest[0] {
+            if let Some(dst) = dest[0].as_str() {
                 push_unique(&mut writes, dst);
             }
         } else {
-            for p in paths.iter().flatten() {
+            for p in paths.iter().filter_map(|p| p.as_str()) {
                 push_unique(&mut writes, p);
             }
         }
-        for p in extra_reads.iter().flatten() {
+        for p in extra_reads.iter().filter_map(|p| p.as_str()) {
             push_unique(&mut reads, p);
         }
-        for p in extra_writes.iter().flatten() {
+        for p in extra_writes.iter().filter_map(|p| p.as_str()) {
             push_unique(&mut writes, p);
         }
         return BuiltinEffect {
@@ -792,7 +866,57 @@ pub(crate) fn decode_encoded_arg(arg: &str) -> &str {
         .unwrap_or(arg)
 }
 
-/// Return `true` when an expanding Nushell glob pattern could match paths outside `workspace_root` (including absolute/tilde/`..` paths, character classes that can match `.`/`/`/`~` such as `.[.]/*`, or dot-prefixed wildcards such as `.*/*`).
+/// Return `true` when a brace-containing path segment (`{..}`, `.{.}`, `{.}{.}`, `{..,a}`, `{~,a}`, unbalanced `{/tmp,a}`, etc.) could expand to a parent-traversal, home-directory, drive, or rooted path while allowing safe workspace brace globs such as `*.{rs,toml}` or `{foo,bar}.rs`.
+fn brace_segment_may_escape(seg: &str) -> bool {
+    let mut depth = 0usize;
+    let mut outside_only_dot_or_wild = true;
+    let mut current_group = String::new();
+    let mut groups: Vec<String> = Vec::new();
+    for ch in seg.chars() {
+        match ch {
+            '{' => {
+                if depth > 0 {
+                    // Nested braces: conservatively treat as potentially escaping.
+                    return true;
+                }
+                depth += 1;
+                current_group.clear();
+            }
+            '}' => {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+                groups.push(std::mem::take(&mut current_group));
+            }
+            _ if depth > 0 => {
+                if matches!(ch, '~' | ':') {
+                    return true;
+                }
+                current_group.push(ch);
+            }
+            _ => {
+                if !matches!(ch, '.' | '*' | '?') {
+                    outside_only_dot_or_wild = false;
+                }
+            }
+        }
+    }
+    if depth != 0 {
+        // Unbalanced `{`/`}` inside a path segment means `/` or `\` appeared inside braces.
+        return true;
+    }
+    if !outside_only_dot_or_wild {
+        return false;
+    }
+    groups.iter().any(|group| {
+        group
+            .split(',')
+            .any(|alt| alt.chars().all(|c| matches!(c, '.' | '*' | '?')))
+    })
+}
+
+/// Return `true` when an expanding Nushell glob pattern (or `wax` pattern passed to the `glob` builtin) could match paths outside `workspace_root` (including absolute/tilde/`..` paths, character classes `[...]` such as `.[.]/foo`, `wax` repetition `<...>` such as `<.:2>/foo`, escaping brace groups such as `{..}/foo` or `.{.}/foo`, or dot-prefixed wildcards such as `.*/foo` / `.?/foo`).
 pub(crate) fn is_external_glob_pattern(pattern: &str, workspace_root: &str) -> bool {
     if is_external_fs_path(pattern, workspace_root) {
         return true;
@@ -800,7 +924,10 @@ pub(crate) fn is_external_glob_pattern(pattern: &str, workspace_root: &str) -> b
     pattern.split(['/', '\\']).any(|seg| {
         seg.contains('[')
             || seg.contains(']')
+            || seg.contains('<')
+            || seg.contains('>')
             || (seg.starts_with('.') && (seg.contains('*') || seg.contains('?')))
+            || ((seg.contains('{') || seg.contains('}')) && brace_segment_may_escape(seg))
     })
 }
 
@@ -923,14 +1050,22 @@ struct ExternalSubcommandDecl {
     known_sigils: BTreeSet<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SigilScopeDecl {
+    /// Direct child subcommand names and aliases declared on this command in the spec that has these sigils active.
+    known_siblings: BTreeSet<String>,
+    /// Positional argument sigil prefixes declared on this command or its ancestors in that same spec.
+    sigils: BTreeSet<String>,
+}
+
 /// Merged CLI effect, requirement, and declared-error catalog keyed by command word sequence (e.g. `["jj", "git", "fetch"]`).
 #[derive(Debug, Clone, Default)]
 pub struct EffectCatalog {
     entries: BTreeMap<CommandPath, EffectSpec>,
     entry_sources: BTreeMap<CommandPath, EntrySource>,
     flag_arities: BTreeMap<CommandPath, FlagArities>,
-    /// Command paths whose loaded spec declares `subcommand_precedence_over_arg #true`.
-    subcommand_precedence_over_arg: BTreeSet<CommandPath>,
+    /// Command paths whose loaded spec declares `subcommand_precedence_over_arg #true`, storing each spec's own direct subcommands/aliases so a competing spec's subcommand cannot suppress skipping to a deeper command.
+    subcommand_precedence_over_arg: BTreeMap<CommandPath, Vec<BTreeSet<String>>>,
     /// Default subcommand declarations on a command path across all loaded specs.
     default_subcommands: BTreeMap<CommandPath, Vec<DefaultSubcommandDecl>>,
     /// Command paths whose loaded spec declares `default_subcommand_flags #true`.
@@ -939,6 +1074,8 @@ pub struct EffectCatalog {
     default_subcommand_on_empty: BTreeSet<CommandPath>,
     /// Positional argument sigil prefixes declared on a command path (skipped during Usage subcommand routing without terminating subcommand lookup).
     sigil_prefixes: BTreeMap<CommandPath, BTreeSet<String>>,
+    /// Per-spec active sigil scopes (including inherited ancestor sigils and that spec's own direct subcommands/aliases at each command path), so a competing spec's direct subcommand/alias never masks another spec's sigil-consuming route.
+    sigil_scopes: BTreeMap<CommandPath, Vec<SigilScopeDecl>>,
     /// Command paths declaring `external_subcommand #true` (unmatched words forward externally), storing per-spec sibling and sigil ownership so a competing spec's subcommand or sigil never masks external dispatch.
     external_subcommands: BTreeMap<CommandPath, Vec<ExternalSubcommandDecl>>,
     /// Subcommand aliases keyed by `(canonical_parent_path, alias_word) -> canonical_subcommands`.
@@ -1255,9 +1392,6 @@ impl EffectCatalog {
                         );
                     }
                     let cmd_path = CommandPath(words.clone());
-                    if cmd.subcommand_precedence_over_arg {
-                        self.subcommand_precedence_over_arg.insert(cmd_path.clone());
-                    }
                     for arg in &cmd.args {
                         if let Some(sigil) = arg.sigil.as_deref()
                             && !sigil.is_empty()
@@ -1269,14 +1403,41 @@ impl EffectCatalog {
                                 .insert(sigil.to_string());
                         }
                     }
-                    if cmd.external_subcommand {
-                        let mut siblings = BTreeSet::new();
+                    let siblings: BTreeSet<String> = if cmd.subcommand_precedence_over_arg
+                        || cmd.external_subcommand
+                        || !spec_sigils.is_empty()
+                    {
+                        let mut set = BTreeSet::new();
                         for (sub_name, sub_cmd) in &cmd.subcommands {
-                            siblings.insert(sub_name.clone());
+                            set.insert(sub_name.clone());
                             for alias in sub_cmd.aliases.iter().chain(&sub_cmd.hidden_aliases) {
-                                siblings.insert(alias.clone());
+                                set.insert(alias.clone());
                             }
                         }
+                        set
+                    } else {
+                        BTreeSet::new()
+                    };
+                    if cmd.subcommand_precedence_over_arg {
+                        let entry = self
+                            .subcommand_precedence_over_arg
+                            .entry(cmd_path.clone())
+                            .or_default();
+                        if !entry.contains(&siblings) {
+                            entry.push(siblings.clone());
+                        }
+                    }
+                    if !spec_sigils.is_empty() {
+                        let decl = SigilScopeDecl {
+                            known_siblings: siblings.clone(),
+                            sigils: spec_sigils.clone(),
+                        };
+                        let entry = self.sigil_scopes.entry(cmd_path.clone()).or_default();
+                        if !entry.contains(&decl) {
+                            entry.push(decl);
+                        }
+                    }
+                    if cmd.external_subcommand {
                         let decl = ExternalSubcommandDecl {
                             known_siblings: siblings,
                             known_sigils: spec_sigils.clone(),
@@ -1624,7 +1785,7 @@ impl EffectCatalog {
             || self.errors.keys().any(matches)
             || self.authoritative_errors.iter().any(matches)
             || self.default_subcommands.keys().any(matches)
-            || self.subcommand_precedence_over_arg.iter().any(matches)
+            || self.subcommand_precedence_over_arg.keys().any(matches)
             || self.external_subcommands.keys().any(matches)
     }
 
@@ -1733,7 +1894,7 @@ impl EffectCatalog {
             if is_multi_value
                 && !self
                     .subcommand_precedence_over_arg
-                    .contains(&CommandPath(key.to_vec()))
+                    .contains_key(&CommandPath(key.to_vec()))
             {
                 // Multi-value flags without `subcommand_precedence_over_arg #true` can stop
                 // subcommand dispatch in Usage while advancing in clap/other CLIs; fail closed.
@@ -1892,15 +2053,38 @@ impl EffectCatalog {
         targets.into_iter().collect()
     }
 
-    /// Return `true` when `key` has an `external_subcommand #true` spec that did NOT declare `matched_tok` as a direct child subcommand or alias.
+    /// Return `true` when `key` has an `external_subcommand #true` spec that neither declared `matched_tok` as a direct child subcommand/alias nor matches `matched_tok` via its own active sigils.
     fn has_competing_external_subcommand(&self, key: &[String], matched_tok: &str) -> bool {
         self.external_subcommands
             .get(&CommandPath(key.to_vec()))
             .is_some_and(|specs| {
-                specs
-                    .iter()
-                    .any(|decl| !decl.known_siblings.contains(matched_tok))
+                specs.iter().any(|decl| {
+                    !decl.known_siblings.contains(matched_tok)
+                        && !decl
+                            .known_sigils
+                            .iter()
+                            .any(|sigil| matched_tok.starts_with(sigil.as_str()))
+                })
             })
+    }
+
+    /// Return `true` when a competing spec at `key` would skip `matched_tok` as a positional argument (either via an active sigil matching `matched_tok` or `subcommand_precedence_over_arg #true`) because that spec did NOT declare `matched_tok` as a direct child subcommand or alias.
+    fn has_competing_arg_skip(&self, key: &[String], matched_tok: &str) -> bool {
+        let path = CommandPath(key.to_vec());
+        if self.sigil_scopes.get(&path).is_some_and(|decls| {
+            decls.iter().any(|decl| {
+                !decl.known_siblings.contains(matched_tok)
+                    && decl
+                        .sigils
+                        .iter()
+                        .any(|sigil| matched_tok.starts_with(sigil.as_str()))
+            })
+        }) {
+            return true;
+        }
+        self.subcommand_precedence_over_arg
+            .get(&path)
+            .is_some_and(|specs| specs.iter().any(|siblings| !siblings.contains(matched_tok)))
     }
 
     /// Return `true` when `key` has an `external_subcommand #true` spec whose own command/ancestor sigil declarations do NOT match `tok` (so a competing spec's `arg sigil="..."` cannot suppress external dispatch).
@@ -2227,6 +2411,17 @@ impl EffectCatalog {
                                 }
                             }
                         }
+                        if self.has_competing_arg_skip(&st.key, tok) {
+                            if pushed_branches < MAX_BRANCHES {
+                                let mut skip_st = st.clone();
+                                skip_st.prefix_flags.push(args[skip_st.i].clone());
+                                skip_st.i += 1;
+                                worklist.push(skip_st);
+                                pushed_branches += 1;
+                            } else {
+                                ambiguous_before_dd = true;
+                            }
+                        }
                         if self.has_competing_external_subcommand(&st.key, tok) {
                             results.push(ResolvedCommandPath {
                                 checkpoints: st.checkpoints.clone(),
@@ -2269,6 +2464,17 @@ impl EffectCatalog {
                                 }
                             }
                         }
+                        if self.has_competing_arg_skip(&st.key, tok) {
+                            if pushed_branches < MAX_BRANCHES {
+                                let mut skip_st = st.clone();
+                                skip_st.prefix_flags.push(args[skip_st.i].clone());
+                                skip_st.i += 1;
+                                worklist.push(skip_st);
+                                pushed_branches += 1;
+                            } else {
+                                ambiguous_before_dd = true;
+                            }
+                        }
                         if self.has_competing_external_subcommand(&st.key, tok) {
                             results.push(ResolvedCommandPath {
                                 checkpoints: st.checkpoints.clone(),
@@ -2287,7 +2493,8 @@ impl EffectCatalog {
                         continue;
                     }
                     (false, []) => {
-                        let has_precedence = self.subcommand_precedence_over_arg.contains(&parent);
+                        let has_precedence =
+                            self.subcommand_precedence_over_arg.contains_key(&parent);
                         let is_external = self.external_subcommands.contains_key(&parent);
                         let defaults: Vec<String> = self
                             .default_targets_for(&st.key)
@@ -2941,6 +3148,8 @@ enum GitOptEffect {
     BranchList,
     /// `git branch` mutation flag (`-d`, `-D`, `-m`, `-c`, `-f`, `-u`, `--edit-description`, etc.).
     BranchMutate,
+    /// `git rev-parse --prefix <dir>`: prefixes subsequent pre-`--` positional path lookups (and escalates when external or dynamic).
+    RevParsePrefix,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3011,7 +3220,9 @@ enum GitPositionalMode {
     BranchOperands,
     /// `git clone`: second positional operand (destination dir) is a write path.
     CloneDest,
-    /// Ref/metadata-only commands (`rev-parse`, `describe`, `cat-file`, `merge-base`, `switch`, `rebase`, `merge`, `cherry-pick`, `revert`, `tag`, `ls-remote`, `fetch`, `pull`, `push`).
+    /// `git rev-parse`: pre-`--` positional operands (and any active `--prefix <dir>`) are checked against the filesystem as candidate paths (`lstat`/`newfstatat`); post-`--` operands perform no filesystem lookup.
+    RevParseOperands,
+    /// Ref/metadata-only commands (`describe`, `cat-file`, `merge-base`, `switch`, `rebase`, `merge`, `cherry-pick`, `revert`, `tag`, `ls-remote`, `fetch`, `pull`, `push`).
     None,
 }
 
@@ -3153,8 +3364,16 @@ fn scan_git_subcommand_tail(
     let mut escalate_unknown: Option<&'static str> = None;
     let mut positional_reads_enabled = false;
     let mut grep_has_explicit_pattern = false;
+    #[derive(Default)]
+    struct RevParsePrefixState {
+        prefix: Option<String>,
+        used: bool,
+        dynamic: bool,
+    }
+
     let mut branch_list_mode = false;
     let mut branch_mutating = false;
+    let mut rev_parse_prefix_state = RevParsePrefixState::default();
     let mut after_dd = false;
     let mut positional_idx = 0usize;
 
@@ -3168,6 +3387,7 @@ fn scan_git_subcommand_tail(
                           val: &str,
                           reads: &mut BoundIo,
                           writes: &mut BoundIo,
+                          rev_prefix: &mut RevParsePrefixState,
                           escalate: &mut Option<&'static str>| {
         if val == UNKNOWN_SPREAD_ARG || decode_glob_arg(val).is_some() {
             set_escalate(escalate, "external-fs");
@@ -3189,6 +3409,25 @@ fn scan_git_subcommand_tail(
                     writes.has_unknown = true;
                 } else {
                     push_unique(&mut writes.values, clean_val);
+                }
+            }
+            GitOptEffect::RevParsePrefix => {
+                if let Some(ref prev) = rev_prefix.prefix
+                    && !rev_prefix.used
+                    && is_external_fs_path(prev, workspace_root)
+                {
+                    reads.matched = true;
+                    push_unique(&mut reads.values, prev);
+                }
+                if clean_val.is_empty() || clean_val == "<unknown>" {
+                    rev_prefix.prefix = None;
+                    rev_prefix.used = false;
+                    rev_prefix.dynamic = true;
+                    reads.matched = true;
+                    reads.has_unknown = true;
+                } else {
+                    rev_prefix.prefix = Some(clean_val.to_string());
+                    rev_prefix.used = false;
                 }
             }
             GitOptEffect::Dangerous => set_escalate(escalate, "external:git"),
@@ -3319,7 +3558,7 @@ fn scan_git_subcommand_tail(
                         }
                     }
                 }
-                GitPositionalMode::None => {}
+                GitPositionalMode::RevParseOperands | GitPositionalMode::None => {}
             }
             positional_idx += 1;
             i += 1;
@@ -3364,7 +3603,10 @@ fn scan_git_subcommand_tail(
                         GitOptEffect::GrepPatternFile => grep_has_explicit_pattern = true,
                         GitOptEffect::BranchList => branch_list_mode = true,
                         GitOptEffect::BranchMutate => branch_mutating = true,
-                        GitOptEffect::Safe | GitOptEffect::ReadPath | GitOptEffect::WritePath => {}
+                        GitOptEffect::Safe
+                        | GitOptEffect::ReadPath
+                        | GitOptEffect::WritePath
+                        | GitOptEffect::RevParsePrefix => {}
                     }
                     match opt.syntax {
                         GitOptSyntax::Bool => {
@@ -3380,6 +3622,7 @@ fn scan_git_subcommand_tail(
                                     val,
                                     &mut reads,
                                     &mut writes,
+                                    &mut rev_parse_prefix_state,
                                     &mut escalate_unknown,
                                 );
                             }
@@ -3392,6 +3635,7 @@ fn scan_git_subcommand_tail(
                                     val,
                                     &mut reads,
                                     &mut writes,
+                                    &mut rev_parse_prefix_state,
                                     &mut escalate_unknown,
                                 );
                             } else {
@@ -3409,6 +3653,7 @@ fn scan_git_subcommand_tail(
                                     val,
                                     &mut reads,
                                     &mut writes,
+                                    &mut rev_parse_prefix_state,
                                     &mut escalate_unknown,
                                 );
                                 i += 1;
@@ -3419,6 +3664,7 @@ fn scan_git_subcommand_tail(
                                     next.as_str(),
                                     &mut reads,
                                     &mut writes,
+                                    &mut rev_parse_prefix_state,
                                     &mut escalate_unknown,
                                 );
                                 i += 2;
@@ -3460,7 +3706,10 @@ fn scan_git_subcommand_tail(
                     GitOptEffect::GrepPatternFile => grep_has_explicit_pattern = true,
                     GitOptEffect::BranchList => branch_list_mode = true,
                     GitOptEffect::BranchMutate => branch_mutating = true,
-                    GitOptEffect::Safe | GitOptEffect::ReadPath | GitOptEffect::WritePath => {}
+                    GitOptEffect::Safe
+                    | GitOptEffect::ReadPath
+                    | GitOptEffect::WritePath
+                    | GitOptEffect::RevParsePrefix => {}
                 }
                 match opt.syntax {
                     GitOptSyntax::Bool => {
@@ -3477,6 +3726,7 @@ fn scan_git_subcommand_tail(
                                 val,
                                 &mut reads,
                                 &mut writes,
+                                &mut rev_parse_prefix_state,
                                 &mut escalate_unknown,
                             );
                         }
@@ -3490,6 +3740,7 @@ fn scan_git_subcommand_tail(
                                 val,
                                 &mut reads,
                                 &mut writes,
+                                &mut rev_parse_prefix_state,
                                 &mut escalate_unknown,
                             );
                         } else {
@@ -3505,6 +3756,7 @@ fn scan_git_subcommand_tail(
                                 val,
                                 &mut reads,
                                 &mut writes,
+                                &mut rev_parse_prefix_state,
                                 &mut escalate_unknown,
                             );
                         } else if let Some(next) = tail.get(i + 1) {
@@ -3514,6 +3766,7 @@ fn scan_git_subcommand_tail(
                                 next.as_str(),
                                 &mut reads,
                                 &mut writes,
+                                &mut rev_parse_prefix_state,
                                 &mut escalate_unknown,
                             );
                             consumed_next = true;
@@ -3591,10 +3844,39 @@ fn scan_git_subcommand_tail(
                     push_unique(&mut writes.values, pos_tok);
                 }
             }
+            GitPositionalMode::RevParseOperands => {
+                if rev_parse_prefix_state.dynamic {
+                    reads.matched = true;
+                    reads.has_unknown = true;
+                }
+                if is_external_fs_path(pos_tok, workspace_root) {
+                    reads.matched = true;
+                    push_unique(&mut reads.values, pos_tok);
+                } else if let Some(ref prefix) = rev_parse_prefix_state.prefix {
+                    let combined = format!("{prefix}{pos_tok}");
+                    if is_external_fs_path(&combined, workspace_root) {
+                        reads.matched = true;
+                        push_unique(&mut reads.values, &combined);
+                        rev_parse_prefix_state.used = true;
+                    } else if is_external_fs_path(prefix, workspace_root) {
+                        reads.matched = true;
+                        push_unique(&mut reads.values, prefix);
+                        rev_parse_prefix_state.used = true;
+                    }
+                }
+            }
             GitPositionalMode::None => {}
         }
         positional_idx += 1;
         i += 1;
+    }
+
+    if let Some(ref prefix) = rev_parse_prefix_state.prefix
+        && !rev_parse_prefix_state.used
+        && is_external_fs_path(prefix, workspace_root)
+    {
+        reads.matched = true;
+        push_unique(&mut reads.values, prefix);
     }
 
     GitScanResult {
@@ -4308,7 +4590,7 @@ const GIT_REV_PARSE_OPTS: &[GitOptDef] = &[
     git_opt("--no-revs", None, GSyn::Bool, GEff::Safe, false),
     git_opt("--flags", None, GSyn::Bool, GEff::Safe, true),
     git_opt("--default", None, GSyn::Value, GEff::Safe, false),
-    git_opt("--prefix", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--prefix", None, GSyn::Value, GEff::RevParsePrefix, false),
     git_opt("--verify", None, GSyn::Bool, GEff::Safe, false),
     git_opt("--quiet", Some('q'), GSyn::Bool, GEff::Safe, false),
     git_opt("--sq", None, GSyn::Bool, GEff::Safe, false),
@@ -5311,7 +5593,7 @@ fn git_subcommand_spec(subcmd: &str) -> Option<&'static GitSubcommandSpec> {
     };
     static REV_PARSE: GitSubcommandSpec = GitSubcommandSpec {
         options: GIT_REV_PARSE_OPTS,
-        positionals: GitPositionalMode::None,
+        positionals: GitPositionalMode::RevParseOperands,
         allow_numeric_short: false,
         allow_abbreviations: false,
     };
@@ -9581,5 +9863,245 @@ cmd "plugin" effect="read" {
             "/repo",
         );
         assert_eq!(jj_pre_dd_spread.kind, EffectKind::Unknown);
+    }
+
+    #[test]
+    fn git_rev_parse_pre_dd_operands_and_prefix_enforce_workspace_containment() {
+        let cat = EffectCatalog::with_defaults();
+
+        // Bare pre-`--` external operand and `--prefix` (space or `=`) escalate to
+        // `Observe`/`external-fs` with concrete reads recorded.
+        for (args, expected_read) in [
+            (
+                &["rev-parse", "/tmp/nusage-probe/foo"][..],
+                "/tmp/nusage-probe/foo",
+            ),
+            (&["rev-parse", "../outside"][..], "../outside"),
+            (&["rev-parse", "~/secret"][..], "~/secret"),
+            (
+                &["rev-parse", "--prefix", "/tmp/nusage-probe/", "foo"][..],
+                "/tmp/nusage-probe/foo",
+            ),
+            (
+                &["rev-parse", "--prefix=/tmp/nusage-probe/", "foo"][..],
+                "/tmp/nusage-probe/foo",
+            ),
+            (
+                &["rev-parse", "--prefix=/tmp/nusage-probe/"][..],
+                "/tmp/nusage-probe/",
+            ),
+            (&["rev-parse", "--prefix", "../", "foo"][..], "../foo"),
+            (&["rev-parse", "--prefix", "..", "foo"][..], ".."),
+            (
+                &["rev-parse", "--prefix", "sub/", "../outside"][..],
+                "../outside",
+            ),
+            (
+                &["rev-parse", "--prefix", "/repo", "2/foo"][..],
+                "/repo2/foo",
+            ),
+        ] {
+            let res = cat.resolve_in("git", &s(args), "/repo");
+            assert_eq!(res.kind, EffectKind::Observe, "git {args:?}: {res:?}");
+            assert_eq!(res.authority, "external-fs", "git {args:?}: {res:?}");
+            assert!(
+                res.reads.contains(&expected_read.to_string()),
+                "git {args:?}: expected `{expected_read}` in {:?}",
+                res.reads
+            );
+        }
+
+        // Dynamic pre-`--` operand or spread/glob `--prefix` fails closed to `Unknown`, while a
+        // single dynamic string consumed by `--prefix` escalates to `Observe`/`external-fs`.
+        for args in [
+            &["rev-parse", "<unknown>"][..],
+            &["rev-parse", "--prefix", UNKNOWN_SPREAD_ARG, "foo"][..],
+        ] {
+            let res = cat.resolve_in("git", &s(args), "/repo");
+            assert_eq!(res.kind, EffectKind::Unknown, "git {args:?}: {res:?}");
+            assert_eq!(res.authority, "external-fs", "git {args:?}: {res:?}");
+        }
+        let dyn_prefix = cat.resolve_in(
+            "git",
+            &s(&["rev-parse", "--prefix", "<unknown>", "foo"]),
+            "/repo",
+        );
+        assert_eq!(dyn_prefix.kind, EffectKind::Observe, "{dyn_prefix:?}");
+        assert_eq!(dyn_prefix.authority, "external-fs", "{dyn_prefix:?}");
+
+        // Post-`--` literal operands (no Git `lstat`) and workspace-contained revisions stay `Read`/`workspace`.
+        for args in [
+            &["rev-parse", "--short", "HEAD"][..],
+            &["rev-parse", "HEAD~1..HEAD"][..],
+            &["rev-parse", "--prefix", "sub/", "foo"][..],
+            &["rev-parse", "--prefix", "/repo/sub/", "foo"][..],
+            &["rev-parse", "--", "/tmp/nusage-probe/foo"][..],
+        ] {
+            let res = cat.resolve_in("git", &s(args), "/repo");
+            assert_eq!(res.kind, EffectKind::Read, "git {args:?}: {res:?}");
+            assert_eq!(res.authority, "workspace", "git {args:?}: {res:?}");
+        }
+    }
+
+    #[test]
+    fn competing_direct_subcommand_never_suppresses_sigil_route_to_external_dispatch() {
+        let dir = std::env::temp_dir().join(format!(
+            "nusage-catalog-competing-direct-sigil-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let spec_a = dir.join("gql-sigil-ext.usage.kdl");
+        fs::write(
+            &spec_a,
+            r#"
+bin "gql"
+cmd "plugin" effect="read" {
+    arg "[env]" sigil="@"
+    cmd "viewer" effect="read" { external_subcommand #true }
+}
+"#,
+        )
+        .unwrap();
+
+        let spec_b = dir.join("gql-direct-at.usage.kdl");
+        fs::write(
+            &spec_b,
+            r#"
+bin "gql"
+cmd "plugin" effect="read" {
+    cmd "@item" effect="read" { arg "[name]…" }
+}
+"#,
+        )
+        .unwrap();
+
+        let spec_b_alias = dir.join("gql-alias-at.usage.kdl");
+        fs::write(
+            &spec_b_alias,
+            r#"
+bin "gql"
+cmd "plugin" effect="read" {
+    cmd "item" effect="read" {
+        alias "@item"
+        arg "[name]…"
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        // Spec A alone, (A, B), (B, A), and alias variants ALL resolve `plugin @item viewer other`
+        // to `Unknown` by exploring Spec A's sigil-consuming route!
+        for (label, specs) in [
+            ("only_a", vec![&spec_a]),
+            ("a_then_b", vec![&spec_a, &spec_b]),
+            ("b_then_a", vec![&spec_b, &spec_a]),
+            ("a_then_alias_b", vec![&spec_a, &spec_b_alias]),
+            ("alias_b_then_a", vec![&spec_b_alias, &spec_a]),
+        ] {
+            let mut cat = EffectCatalog::with_defaults();
+            for p in specs {
+                cat.load_spec_file(p).unwrap();
+            }
+            let res = cat.resolve("gql", &s(&["plugin", "@item", "viewer", "other"]));
+            assert_eq!(
+                res.kind,
+                EffectKind::Unknown,
+                "{label}: competing direct/alias subcommand must not suppress sigil route: {res:?}"
+            );
+            // Known safe viewer invocation without extra external subcommand stays `Read`/`workspace`.
+            let safe = cat.resolve("gql", &s(&["plugin", "@item", "viewer"]));
+            assert_eq!(safe.kind, EffectKind::Read, "{label}: {safe:?}");
+            assert_eq!(safe.authority, "workspace", "{label}: {safe:?}");
+        }
+
+        // Single-spec direct-over-sigil precedence: when ONE spec declares both `arg sigil="@"`
+        // and `cmd "@item"`, direct `@item` takes precedence (`Read`/`workspace`), while another
+        // sigil token `@prod` still skips to `viewer` and hits external dispatch (`Unknown`).
+        let spec_single = dir.join("gql-single-direct-sigil.usage.kdl");
+        fs::write(
+            &spec_single,
+            r#"
+bin "gql"
+cmd "plugin" effect="read" {
+    arg "[env]" sigil="@"
+    cmd "@item" effect="read" { arg "[name]…" }
+    cmd "viewer" effect="read" { external_subcommand #true }
+}
+"#,
+        )
+        .unwrap();
+        let mut single = EffectCatalog::with_defaults();
+        single.load_spec_file(&spec_single).unwrap();
+        let direct = single.resolve("gql", &s(&["plugin", "@item", "viewer", "other"]));
+        assert_eq!(direct.kind, EffectKind::Read, "single direct: {direct:?}");
+        assert_eq!(direct.authority, "workspace", "single direct: {direct:?}");
+        let sigil_ext = single.resolve("gql", &s(&["plugin", "@prod", "viewer", "other"]));
+        assert_eq!(
+            sigil_ext.kind,
+            EffectKind::Unknown,
+            "single sigil external: {sigil_ext:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builtin_glob_and_typed_glob_paths_enforce_workspace_containment() {
+        // `glob` builtin ALWAYS evaluates patterns with `is_external_glob_pattern`, even when
+        // passed as quoted string literals!
+        for pat in [
+            ".[.] /foo".replace(' ', ""),
+            "../*".into(),
+            "/tmp/*".into(),
+            "{..}/foo".into(),
+            ".{.}/foo".into(),
+            "{.}{.}/foo".into(),
+            "<.:2>/foo".into(),
+            ".*/foo".into(),
+            "~/*".into(),
+        ] {
+            let eff = lookup_builtin_effect("glob", Some(&pat), "/repo");
+            assert_eq!(eff.kind, EffectKind::Observe, "glob `{pat}`: {eff:?}");
+            assert_eq!(eff.authority, "external-fs", "glob `{pat}`: {eff:?}");
+        }
+        for safe in ["*.toml", "src/*.rs", "src/**/*.{rs,toml}", "{foo,bar}.rs"] {
+            let eff = lookup_builtin_effect("glob", Some(safe), "/repo");
+            assert_eq!(eff.kind, EffectKind::Read, "glob `{safe}`: {eff:?}");
+            assert_eq!(eff.authority, "workspace", "glob `{safe}`: {eff:?}");
+        }
+
+        // Typed `BuiltinPath::Glob` catches escaping globs on read and write builtins alike,
+        // while `BuiltinPath::Literal` keeps literal non-escaping strings in `workspace`.
+        let open_glob = lookup_builtin_effect_typed(
+            "open",
+            &[BuiltinPath::Glob(".[.]/foo")],
+            &[],
+            &[],
+            "/repo",
+        );
+        assert_eq!(open_glob.kind, EffectKind::Observe);
+        assert_eq!(open_glob.authority, "external-fs");
+        assert_eq!(open_glob.reads, vec![".[.] /foo".replace(' ', "")]);
+
+        let ls_glob =
+            lookup_builtin_effect_typed("ls", &[BuiltinPath::Glob(".[.]/foo")], &[], &[], "/repo");
+        assert_eq!(ls_glob.kind, EffectKind::Observe);
+        assert_eq!(ls_glob.authority, "external-fs");
+
+        let cp_glob = lookup_builtin_effect_typed(
+            "cp",
+            &[
+                BuiltinPath::Glob(".[.]/foo"),
+                BuiltinPath::Literal("dst.txt"),
+            ],
+            &[],
+            &[],
+            "/repo",
+        );
+        assert_eq!(cp_glob.kind, EffectKind::Mutate);
+        assert_eq!(cp_glob.authority, "external-fs");
     }
 }
