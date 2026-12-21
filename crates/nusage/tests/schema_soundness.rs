@@ -796,6 +796,20 @@ cmd "flag-shaped-opt-fill" {
 """#
     }
 }
+
+cmd "angle-bracket-col" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "object",
+  "required": ["a>b"],
+  "properties": {
+    "a>b": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+  }
+}
+"""#
+    }
+}
 "#####;
 
     let spec_path = dir.path().join("demo.usage.kdl");
@@ -1352,6 +1366,25 @@ cmd "flag-shaped-opt-fill" {
     let rec = v.as_record().unwrap();
     assert!(rec["--at"].as_date().is_ok());
     assert!(rec["--opt"].is_nothing());
+
+    // Re-review #6 note: angle-bracket column names (`a>b`) quote cleanly in `record<"a>b": duration>`
+    // and execute through Nushell without syntax errors.
+    assert!(
+        module.contains(
+            r#"export def "demo angle-bracket-col" []: nothing -> record<"a>b": duration>"#
+        ),
+        "{module}"
+    );
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo angle-bracket-col",
+        r#"{"a>b": 25}"#,
+    );
+    assert_eq!(
+        v.as_record().unwrap()["a>b"].as_duration().unwrap(),
+        25_000_000
+    );
 }
 
 fn run_schema_value(schema: &str, nuon_input: &str) -> std::process::Output {
@@ -2136,5 +2169,60 @@ fn schema_value_cli_enforces_all_soundness_boundaries() {
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&ok_joint.stdout).unwrap(),
         serde_json::json!({"a": "AQ=="})
+    );
+
+    // Re-review #6 blocker 1: 7 optional nullable fields with `maxProperties: 5` and conditional
+    // `required: ["b", "d", "f", "h"]` strip `{c, e, g}` order-independently.
+    let seven_opt = r#"{"type":"object","required":["a"],"properties":{"a":{"type":"string","contentEncoding":"base64url"},"b":{"type":["string","null"]},"c":{"type":["string","null"]},"d":{"type":["string","null"]},"e":{"type":["string","null"]},"f":{"type":["string","null"]},"g":{"type":["string","null"]},"h":{"type":["string","null"]}},"maxProperties":5,"if":{"required":["a"]},"then":{"required":["b","d","f","h"],"properties":{"a":{"const":"AQ=="}}}}"#;
+    let ok_seven = run_schema_value(
+        seven_opt,
+        "{a: 0x[01], b: null, c: null, d: null, e: null, f: null, g: null, h: null}",
+    );
+    assert!(
+        ok_seven.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_seven.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_seven.stdout).unwrap(),
+        serde_json::json!({"a": "AQ==", "b": null, "d": null, "f": null, "h": null})
+    );
+
+    // Re-review #6 blocker 2: conditional `if: true` -> `then: {enum: [{}, {"x": null}]}` keeps
+    // `{}` and `{"x": null}` distinct through `nus schema-value`.
+    let cond_enum = r#"{"type":"object","properties":{"x":{"type":["string","null"]}},"if":true,"then":{"enum":[{},{"x":null}]}}"#;
+    let ok_ce_empty = run_schema_value(cond_enum, "{}");
+    assert!(
+        ok_ce_empty.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_ce_empty.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_ce_empty.stdout).unwrap(),
+        serde_json::json!({})
+    );
+    let ok_ce_null = run_schema_value(cond_enum, "{x: null}");
+    assert!(
+        ok_ce_null.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_ce_null.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_ce_null.stdout).unwrap(),
+        serde_json::json!({"x": null})
+    );
+
+    // Re-review #6 blocker 3: discriminated `oneOf` restores correlated sibling `base64url`
+    // literals together regardless of branch order.
+    let oneof_sibs = r#"{"type":"object","required":["id","a","b"],"properties":{"id":{"type":"integer"},"a":{"type":"string","contentEncoding":"base64url"},"b":{"type":"string","contentEncoding":"base64url"}},"oneOf":[{"properties":{"id":{"const":2},"a":{"const":"AQ"},"b":{"const":"AQ"}}},{"properties":{"id":{"const":1},"a":{"const":"AQ=="},"b":{"const":"AQ=="}}}]}"#;
+    let ok_oneof = run_schema_value(oneof_sibs, "{id: 1, a: 0x[01], b: 0x[01]}");
+    assert!(
+        ok_oneof.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_oneof.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_oneof.stdout).unwrap(),
+        serde_json::json!({"id": 1, "a": "AQ==", "b": "AQ=="})
     );
 }

@@ -361,7 +361,7 @@ struct Reader<'a> {
     conversions: Vec<Conversion>,
 }
 
-/// Where in the value a schema node sits: its cell path, whether a list, union, or unfilled optional property stands between it and the top (where no fill reaches), whether an undiscriminated union stands above it (where conversions cannot run), the prefixes of its path that may be null or are tables, any container literals constraining this position, and the full navigation steps when crossing lists, tuples, dynamic maps, or discriminated unions.
+/// Where in the value a schema node sits: its cell path, whether a list, union, or unfilled optional property stands between it and the top (where no fill reaches), whether an undiscriminated union stands above it (where conversions cannot run), the prefixes of its path that may be null or are tables, any unconditional or conditional container literals constraining this position, and the full navigation steps when crossing lists, tuples, dynamic maps, or discriminated unions.
 #[derive(Clone)]
 struct Place {
     path: Vec<String>,
@@ -374,6 +374,7 @@ struct Place {
     steps: Vec<Step>,
     needs_steps: bool,
     container_literals: Option<Vec<Json>>,
+    branch_container_literals: Vec<Vec<Json>>,
 }
 
 impl Place {
@@ -389,11 +390,17 @@ impl Place {
             steps: Vec::new(),
             needs_steps: false,
             container_literals: None,
+            branch_container_literals: Vec::new(),
         }
     }
 
     fn with_container_literals(mut self, container_literals: Option<Vec<Json>>) -> Self {
         self.container_literals = container_literals;
+        self
+    }
+
+    fn with_branch_container_literals(mut self, branch_container_literals: Vec<Vec<Json>>) -> Self {
+        self.branch_container_literals = branch_container_literals;
         self
     }
 
@@ -428,6 +435,7 @@ impl Place {
             steps,
             needs_steps: self.needs_steps || (optional && !filled),
             container_literals: None,
+            branch_container_literals: Vec::new(),
         }
     }
 
@@ -454,6 +462,7 @@ impl Place {
             steps,
             needs_steps: self.needs_steps,
             container_literals: self.container_literals.clone(),
+            branch_container_literals: self.branch_container_literals.clone(),
         }
     }
 
@@ -471,6 +480,7 @@ impl Place {
             steps,
             needs_steps: true,
             container_literals: None,
+            branch_container_literals: Vec::new(),
         }
     }
 
@@ -488,6 +498,7 @@ impl Place {
             steps,
             needs_steps: true,
             container_literals: None,
+            branch_container_literals: Vec::new(),
         }
     }
 
@@ -508,6 +519,7 @@ impl Place {
             steps,
             needs_steps: true,
             container_literals: None,
+            branch_container_literals: Vec::new(),
         }
     }
 
@@ -530,6 +542,7 @@ impl Place {
             steps,
             needs_steps: self.needs_steps,
             container_literals: None,
+            branch_container_literals: Vec::new(),
         }
     }
 
@@ -548,6 +561,7 @@ impl Place {
             steps,
             needs_steps: true,
             container_literals: self.container_literals.clone(),
+            branch_container_literals: self.branch_container_literals.clone(),
         }
     }
 
@@ -564,6 +578,7 @@ impl Place {
             steps: self.steps.clone(),
             needs_steps: self.needs_steps,
             container_literals: self.container_literals.clone(),
+            branch_container_literals: self.branch_container_literals.clone(),
         }
     }
 
@@ -2667,6 +2682,194 @@ impl Reader<'_> {
         Ok(kind.to_string())
     }
 
+    /// Collect unconditional and conditional/branch container literal pools (`const`/`enum`) reachable from `branches` through local `$ref`, `allOf`, `if`/`then`/`else` (treating literal `if: true` -> `then` and `if: false` -> `else` as unconditional), `dependentSchemas`, `oneOf`, and `anyOf`.
+    fn collect_container_literal_pools(
+        &self,
+        branches: &[ScopedBranch],
+    ) -> (Vec<Vec<Json>>, Vec<Vec<Json>>) {
+        let mut unconditional_pools = Vec::new();
+        let mut branch_pools = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        for b in branches {
+            self.collect_container_literal_pools_obj(
+                &b.object,
+                &b.pointer,
+                &b.resource_ptr,
+                true,
+                &mut visited,
+                &mut unconditional_pools,
+                &mut branch_pools,
+            );
+        }
+        (unconditional_pools, branch_pools)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_container_literal_pools_node(
+        &self,
+        schema: &Json,
+        pointer: &str,
+        resource_ptr: &str,
+        unconditional: bool,
+        visited: &mut std::collections::HashSet<(String, bool)>,
+        unconditional_pools: &mut Vec<Vec<Json>>,
+        branch_pools: &mut Vec<Vec<Json>>,
+    ) {
+        let Some(obj) = schema.as_object() else {
+            return;
+        };
+        self.collect_container_literal_pools_obj(
+            obj,
+            pointer,
+            resource_ptr,
+            unconditional,
+            visited,
+            unconditional_pools,
+            branch_pools,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_container_literal_pools_obj(
+        &self,
+        obj: &serde_json::Map<String, Json>,
+        pointer: &str,
+        resource_ptr: &str,
+        unconditional: bool,
+        visited: &mut std::collections::HashSet<(String, bool)>,
+        unconditional_pools: &mut Vec<Vec<Json>>,
+        branch_pools: &mut Vec<Vec<Json>>,
+    ) {
+        if !visited.insert((pointer.to_string(), unconditional)) {
+            return;
+        }
+        let active_res = if embedded_resource_id(obj).is_some() {
+            pointer
+        } else {
+            resource_ptr
+        };
+        let target_pools = if unconditional {
+            &mut *unconditional_pools
+        } else {
+            &mut *branch_pools
+        };
+        if let Some(c) = obj.get("const") {
+            target_pools.push(vec![c.clone()]);
+        }
+        if let Some(arr) = obj.get("enum").and_then(Json::as_array)
+            && !arr.is_empty()
+        {
+            target_pools.push(arr.clone());
+        }
+        if let Some(reference) = obj.get("$ref").and_then(Json::as_str)
+            && let Some(raw_frag) = reference.strip_prefix('#')
+        {
+            let local_pointer = decode_uri_fragment(raw_frag);
+            if let Some((target, target_ptr, target_res)) =
+                resolve_local_ref(self.root, active_res, &local_pointer)
+            {
+                self.collect_container_literal_pools_node(
+                    target,
+                    &target_ptr,
+                    &target_res,
+                    unconditional,
+                    visited,
+                    unconditional_pools,
+                    branch_pools,
+                );
+            }
+        }
+        if let Some(sub_branches) = obj.get("allOf").and_then(Json::as_array) {
+            for (i, sub) in sub_branches.iter().enumerate() {
+                self.collect_container_literal_pools_node(
+                    sub,
+                    &format!("{pointer}/allOf/{i}"),
+                    active_res,
+                    unconditional,
+                    visited,
+                    unconditional_pools,
+                    branch_pools,
+                );
+            }
+        }
+        if let Some(if_val) = obj.get("if") {
+            match if_val {
+                Json::Bool(true) => {
+                    if let Some(then_val) = obj.get("then") {
+                        self.collect_container_literal_pools_node(
+                            then_val,
+                            &format!("{pointer}/then"),
+                            active_res,
+                            unconditional,
+                            visited,
+                            unconditional_pools,
+                            branch_pools,
+                        );
+                    }
+                }
+                Json::Bool(false) => {
+                    if let Some(else_val) = obj.get("else") {
+                        self.collect_container_literal_pools_node(
+                            else_val,
+                            &format!("{pointer}/else"),
+                            active_res,
+                            unconditional,
+                            visited,
+                            unconditional_pools,
+                            branch_pools,
+                        );
+                    }
+                }
+                _ => {
+                    for kw in ["then", "else"] {
+                        if let Some(target) = obj.get(kw) {
+                            self.collect_container_literal_pools_node(
+                                target,
+                                &format!("{pointer}/{kw}"),
+                                active_res,
+                                false,
+                                visited,
+                                unconditional_pools,
+                                branch_pools,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(deps) = obj.get("dependentSchemas").and_then(Json::as_object) {
+            for (k, dep) in deps {
+                self.collect_container_literal_pools_node(
+                    dep,
+                    &format!(
+                        "{pointer}/dependentSchemas/{}",
+                        escape_json_pointer_segment(k)
+                    ),
+                    active_res,
+                    false,
+                    visited,
+                    unconditional_pools,
+                    branch_pools,
+                );
+            }
+        }
+        for kw in ["oneOf", "anyOf"] {
+            if let Some(members) = obj.get(kw).and_then(Json::as_array) {
+                for (i, m) in members.iter().enumerate() {
+                    self.collect_container_literal_pools_node(
+                        m,
+                        &format!("{pointer}/{kw}/{i}"),
+                        active_res,
+                        false,
+                        visited,
+                        unconditional_pools,
+                        branch_pools,
+                    );
+                }
+            }
+        }
+    }
+
     fn object(&mut self, merged: &MergedNode, place: &Place) -> Result<String, Error> {
         let mut literal_pool: Option<Vec<Json>> = place.container_literals.clone();
         let intersect_pool = |pool: &mut Option<Vec<Json>>, incoming: Vec<Json>| match pool {
@@ -2679,6 +2882,13 @@ impl Reader<'_> {
         if let Some(values) = &merged.enum_values {
             intersect_pool(&mut literal_pool, values.clone());
         }
+        let (uncond_pools, mut branch_pools) =
+            self.collect_container_literal_pools(&merged.branches);
+        for pool in uncond_pools {
+            intersect_pool(&mut literal_pool, pool);
+        }
+        branch_pools.extend(place.branch_container_literals.iter().cloned());
+
         let allowed_literal_objs: Option<Vec<&serde_json::Map<String, Json>>> =
             literal_pool.as_ref().and_then(|values| {
                 let objs: Vec<&serde_json::Map<String, Json>> = values
@@ -2688,6 +2898,18 @@ impl Reader<'_> {
                     .collect();
                 (!objs.is_empty()).then_some(objs)
             });
+        let compatible_branch_pools: Vec<Vec<&serde_json::Map<String, Json>>> = branch_pools
+            .iter()
+            .filter_map(|values| {
+                let objs: Vec<&serde_json::Map<String, Json>> = values
+                    .iter()
+                    .filter_map(Json::as_object)
+                    .filter(|obj| self.object_literal_compatible(merged, obj, place))
+                    .collect();
+                (!objs.is_empty()).then_some(objs)
+            })
+            .collect();
+
         let mut columns = Vec::new();
         let mut fixed_names = Vec::new();
         if let Some(properties) = &merged.properties {
@@ -2698,18 +2920,33 @@ impl Reader<'_> {
                     && allowed_literal_objs
                         .as_ref()
                         .is_some_and(|objs| !objs.iter().any(|obj| obj.contains_key(name)));
-                // When one admissible container literal omits `name` and another sets `name: null`,
-                // filling missing `name` with `null` would erase the distinction on round trip.
-                let ambiguous_absent_vs_null = optional
-                    && allowed_literal_objs.as_ref().is_some_and(|objs| {
-                        objs.iter().any(|obj| !obj.contains_key(name))
-                            && objs
-                                .iter()
-                                .any(|obj| obj.get(name).is_some_and(Json::is_null))
+                let forbidden_by_branch_literal = optional
+                    && compatible_branch_pools
+                        .iter()
+                        .any(|objs| !objs.iter().any(|obj| obj.contains_key(name)));
+                // When one admissible container literal (root or conditional/branch) omits `name`
+                // and another sets `name: null`, filling missing `name` with `null` would erase
+                // the distinction on round trip.
+                let ambiguous_absent_vs_null = optional && {
+                    let any_absent = allowed_literal_objs
+                        .as_ref()
+                        .is_some_and(|objs| objs.iter().any(|obj| !obj.contains_key(name)))
+                        || compatible_branch_pools
+                            .iter()
+                            .any(|objs| objs.iter().any(|obj| !obj.contains_key(name)));
+                    let any_null = allowed_literal_objs.as_ref().is_some_and(|objs| {
+                        objs.iter()
+                            .any(|obj| obj.get(name).is_some_and(Json::is_null))
+                    }) || compatible_branch_pools.iter().any(|objs| {
+                        objs.iter()
+                            .any(|obj| obj.get(name).is_some_and(Json::is_null))
                     });
+                    any_absent && any_null
+                };
                 let filled = optional
                     && place.reached()
                     && !forbidden_by_container_literal
+                    && !forbidden_by_branch_literal
                     && !ambiguous_absent_vs_null;
                 let projected_literals = allowed_literal_objs.as_ref().and_then(|objs| {
                     let vals: Vec<Json> = objs
@@ -2718,9 +2955,20 @@ impl Reader<'_> {
                         .collect();
                     (!vals.is_empty()).then_some(vals)
                 });
+                let projected_branch_literals: Vec<Vec<Json>> = compatible_branch_pools
+                    .iter()
+                    .filter_map(|objs| {
+                        let vals: Vec<Json> = objs
+                            .iter()
+                            .filter_map(|obj| obj.get(name).cloned())
+                            .collect();
+                        (!vals.is_empty()).then_some(vals)
+                    })
+                    .collect();
                 let field = place
                     .field(name, optional, filled)
-                    .with_container_literals(projected_literals);
+                    .with_container_literals(projected_literals)
+                    .with_branch_container_literals(projected_branch_literals);
                 let fills_len = self.fills.len();
                 let convs_len = self.conversions.len();
                 if filled {
@@ -2826,11 +3074,24 @@ impl Reader<'_> {
         if let Some(values) = &merged.enum_values {
             intersect_pool(&mut literal_pool, values.clone());
         }
+        let (uncond_pools, mut branch_pools) =
+            self.collect_container_literal_pools(&merged.branches);
+        for pool in uncond_pools {
+            intersect_pool(&mut literal_pool, pool);
+        }
+        branch_pools.extend(place.branch_container_literals.iter().cloned());
         let allowed_literal_arrs: Option<Vec<&Vec<Json>>> =
             literal_pool.as_ref().and_then(|values| {
                 let arrs: Vec<&Vec<Json>> = values.iter().filter_map(Json::as_array).collect();
                 (!arrs.is_empty()).then_some(arrs)
             });
+        let branch_literal_arrs: Vec<Vec<&Vec<Json>>> = branch_pools
+            .iter()
+            .filter_map(|values| {
+                let arrs: Vec<&Vec<Json>> = values.iter().filter_map(Json::as_array).collect();
+                (!arrs.is_empty()).then_some(arrs)
+            })
+            .collect();
         if let Some(prefix) = &merged.prefix_items {
             let mut effective_max = merged.max_items.map(|n| n as usize);
             let limit = effective_max.map_or(prefix.len(), |m| prefix.len().min(m));
@@ -2840,7 +3101,18 @@ impl Reader<'_> {
                     let vals: Vec<Json> = arrs.iter().filter_map(|a| a.get(idx).cloned()).collect();
                     (!vals.is_empty()).then_some(vals)
                 });
-                let elem_place = place.tuple_item(idx).with_container_literals(idx_lits);
+                let idx_branch_lits: Vec<Vec<Json>> = branch_literal_arrs
+                    .iter()
+                    .filter_map(|arrs| {
+                        let vals: Vec<Json> =
+                            arrs.iter().filter_map(|a| a.get(idx).cloned()).collect();
+                        (!vals.is_empty()).then_some(vals)
+                    })
+                    .collect();
+                let elem_place = place
+                    .tuple_item(idx)
+                    .with_container_literals(idx_lits)
+                    .with_branch_container_literals(idx_branch_lits);
                 let fills_len = self.fills.len();
                 let convs_len = self.conversions.len();
                 match self.eval_expr(item_expr, &elem_place) {
@@ -2884,9 +3156,20 @@ impl Reader<'_> {
                         .collect();
                     (!vals.is_empty()).then_some(vals)
                 });
+                let tail_branch_lits: Vec<Vec<Json>> = branch_literal_arrs
+                    .iter()
+                    .filter_map(|arrs| {
+                        let vals: Vec<Json> = arrs
+                            .iter()
+                            .flat_map(|a| a.iter().skip(prefix.len()).cloned())
+                            .collect();
+                        (!vals.is_empty()).then_some(vals)
+                    })
+                    .collect();
                 let tail_place = place
                     .list_item(prefix.len())
-                    .with_container_literals(tail_lits);
+                    .with_container_literals(tail_lits)
+                    .with_branch_container_literals(tail_branch_lits);
                 let fills_len = self.fills.len();
                 let convs_len = self.conversions.len();
                 match self.eval_expr(tail_expr, &tail_place) {
@@ -2939,6 +3222,13 @@ impl Reader<'_> {
                     let vals: Vec<Json> = arrs.iter().flat_map(|a| a.iter().cloned()).collect();
                     (!vals.is_empty()).then_some(vals)
                 });
+                let item_branch_lits: Vec<Vec<Json>> = branch_literal_arrs
+                    .iter()
+                    .filter_map(|arrs| {
+                        let vals: Vec<Json> = arrs.iter().flat_map(|a| a.iter().cloned()).collect();
+                        (!vals.is_empty()).then_some(vals)
+                    })
+                    .collect();
                 // A column of a table is a cell path, as a record's field is, where the table is
                 // reached; the items of any other list use explicit `Step::Each` navigation.
                 let rows = self.is_structured_object(items_expr);
@@ -2947,7 +3237,8 @@ impl Reader<'_> {
                 } else {
                     place.list_item(0)
                 }
-                .with_container_literals(item_lits);
+                .with_container_literals(item_lits)
+                .with_branch_container_literals(item_branch_lits);
                 let fills_len = self.fills.len();
                 let convs_len = self.conversions.len();
                 let ty = match self.eval_expr(items_expr, &item_place) {
@@ -3210,15 +3501,29 @@ fn oneof(members: Vec<String>) -> String {
     }
 }
 
-/// The members of a `oneof<…>` body, split at the commas outside any nested `<…>`.
+/// The members of a `oneof<…>` body, split at the commas outside any nested `<…>` or quoted column names.
 fn split_top_level(inner: &str) -> Vec<String> {
     let mut parts = Vec::new();
-    let mut depth = 0;
+    let mut depth = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
     let mut current = String::new();
     for c in inner.chars() {
+        if in_quotes {
+            current.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
         match c {
+            '"' => in_quotes = true,
             '<' => depth += 1,
-            '>' => depth -= 1,
+            '>' => depth = depth.saturating_sub(1),
             ',' if depth == 0 => {
                 parts.push(current.trim().to_string());
                 current.clear();
@@ -3271,7 +3576,7 @@ fn column(name: &str) -> String {
         }
         out.push('"');
         out
-    } else if nu_utils::needs_quoting(name) {
+    } else if nu_utils::needs_quoting(name) || name.contains(['<', '>', ':', ',']) {
         nu_utils::escape_quote_string(name)
     } else {
         name.to_string()
@@ -5090,5 +5395,103 @@ mod tests {
         }"#;
         let s = shape(nested_enum).unwrap();
         assert!(s.fills.is_empty(), "{:?}", s.fills);
+
+        // Re-review #6 blocker 2: unconditional boolean `if: true` -> `then` container `enum`
+        // suppresses synthetic `null` fill when absent `x` and explicit `x: null` are distinct.
+        let if_true_enum = r#"{
+            "type": "object",
+            "properties": {"x": {"type": ["string", "null"]}},
+            "if": true,
+            "then": {"enum": [{}, {"x": null}]}
+        }"#;
+        let s = shape(if_true_enum).unwrap();
+        assert_eq!(s.ty.0, "record");
+        assert!(s.fills.is_empty(), "{:?}", s.fills);
+
+        // Unconditional `if: false` -> `else` container `enum` likewise suppresses the fill.
+        let if_false_else_enum = r#"{
+            "type": "object",
+            "properties": {"x": {"type": ["string", "null"]}},
+            "if": false,
+            "else": {"enum": [{}, {"x": null}]}
+        }"#;
+        let s = shape(if_false_else_enum).unwrap();
+        assert_eq!(s.ty.0, "record");
+        assert!(s.fills.is_empty(), "{:?}", s.fills);
+
+        // Non-boolean conditional `if`/`then` container `enum` also suppresses synthetic `null`
+        // fill for `x` while preserving optional conversions on `x` if present.
+        let cond_if_enum = r#"{
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string"},
+                "x": {"type": ["string", "null"]}
+            },
+            "if": {"properties": {"kind": {"const": "a"}}},
+            "then": {"enum": [{"kind": "a"}, {"kind": "a", "x": null}]}
+        }"#;
+        let s = shape(cond_if_enum).unwrap();
+        assert_eq!(s.fills, vec![fill(&["kind"], &[], &[])]);
+
+        // Nested `oneOf` inside `if: true` -> `then` distinguishing `{}` vs `{"x": null}`.
+        let if_oneof_enum = r#"{
+            "type": "object",
+            "properties": {"x": {"type": ["string", "null"]}},
+            "if": true,
+            "then": {"oneOf": [{"const": {}}, {"const": {"x": null}}]}
+        }"#;
+        let s = shape(if_oneof_enum).unwrap();
+        assert_eq!(s.ty.0, "record");
+        assert!(s.fills.is_empty(), "{:?}", s.fills);
+
+        // Nested object inside conditional `if`/`then` container `enum`.
+        let nested_cond_enum = r#"{
+            "type": "object",
+            "required": ["a"],
+            "properties": {
+                "a": {
+                    "type": "object",
+                    "properties": {"x": {"type": ["string", "null"]}}
+                }
+            },
+            "if": {"type": "object"},
+            "then": {"enum": [{"a": {}}, {"a": {"x": null}}]}
+        }"#;
+        let s = shape(nested_cond_enum).unwrap();
+        assert!(s.fills.is_empty(), "{:?}", s.fills);
+    }
+
+    #[test]
+    fn column_names_with_angle_brackets_or_type_delimiters_are_quoted() {
+        let angle = r#"{
+            "type": "object",
+            "required": ["a>b", "c<d"],
+            "properties": {
+                "a>b": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}},
+                "c<d": {"type": "integer"}
+            }
+        }"#;
+        let s = shape(angle).unwrap();
+        assert_eq!(s.ty.0, r#"record<"a>b": duration, "c<d": int>"#);
+
+        // Nullable union containing quoted `<`/`>`/`,` column names flattens cleanly in `oneof`.
+        let nullable_angle = r#"{
+            "oneOf": [
+                {
+                    "type": "object",
+                    "required": ["a>b", "e,f"],
+                    "properties": {
+                        "a>b": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}},
+                        "e,f": {"type": "string"}
+                    }
+                },
+                {"type": "null"}
+            ]
+        }"#;
+        let s = shape(nullable_angle).unwrap();
+        assert_eq!(
+            s.ty.0,
+            r#"oneof<record<"a>b": duration, "e,f": string>, nothing>"#
+        );
     }
 }
