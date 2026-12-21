@@ -309,8 +309,10 @@ pub struct Invocation {
 pub struct PlanInput {
     /// Script path on disk (used for `PWD`, `use` resolution, and report labeling).
     pub file: Option<PathBuf>,
-    /// Raw Nushell script source text.
+    /// Raw Nushell script source text (or source with line 1 replaced by a synthetic script prelude).
     pub source: String,
+    /// Original un-prefixed script source used to parse `#NUSAGE` / `#USAGE` / `#MISE` headers when line 1 of `source` was replaced with a synthetic prelude.
+    pub header_source: Option<String>,
     pub invocation: Option<Invocation>,
     /// Concrete invocation arguments: either `$usage` record `{args: ..., flags: ...}` or `main` params.
     pub args: serde_json::Map<String, serde_json::Value>,
@@ -357,9 +359,84 @@ pub struct PlanReport {
     pub static_audit: StaticAudit,
     pub partial_eval: PartialEval,
     pub diagnostics: Vec<PlanDiagnostic>,
+    /// Optional canonical content digest (`sha256:<hex>`) over the plan's normalized call, analysis, and residual content for caching and verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_digest: Option<String>,
     /// Folded return value when Phase B partial evaluation reduced the script's return value to a constant.
     #[serde(skip)]
     pub known_output: Option<Value>,
+}
+
+impl PlanReport {
+    /// Compute a deterministic SHA-256 canonical content digest over the plan's normalized call, analysis, and residual content.
+    pub fn compute_content_digest(&self) -> Option<String> {
+        let payload = serde_json::json!({
+            "schema_version": self.schema_version,
+            "entrypoint": self.entrypoint,
+            "call": {
+                "bound_arguments": canonicalize_json(&serde_json::Value::Object(self.call.bound_arguments.clone())),
+                "pipeline_input": canonicalize_json(&serde_json::to_value(&self.call.pipeline_input).ok()?),
+            },
+            "analysis": {
+                "kind": self.analysis.kind,
+                "effect_status": self.analysis.effect_status,
+                "pure": self.analysis.pure,
+                "still_requires": self.analysis.still_requires,
+                "remaining_effects": self.analysis.remaining_effects,
+                "unsupported_reasons": self.analysis.unsupported_reasons,
+            },
+            "partial_eval": {
+                "verdict": self.partial_eval.verdict,
+                "concrete_tools": self.partial_eval.concrete_tools,
+                "concrete_env": canonicalize_json(&serde_json::to_value(&self.partial_eval.concrete_env).ok()?),
+                "concrete_reads": self.partial_eval.concrete_reads,
+                "concrete_writes": self.partial_eval.concrete_writes,
+                "concrete_mise_tasks": self.partial_eval.concrete_mise_tasks,
+                "residual_script": self.partial_eval.residual_script,
+                "residual_parses": self.partial_eval.residual_parses,
+            },
+        });
+        let bytes = serde_json::to_vec(&payload).ok()?;
+        let hex = sha256_hex(&bytes)?;
+        Some(format!("sha256:{hex}"))
+    }
+
+    /// Recompute and store [`Self::content_digest`].
+    pub fn refresh_content_digest(&mut self) {
+        self.content_digest = self.compute_content_digest();
+    }
+}
+
+fn canonicalize_json(val: &serde_json::Value) -> serde_json::Value {
+    match val {
+        serde_json::Value::Object(map) => {
+            let sorted: BTreeMap<&String, serde_json::Value> =
+                map.iter().map(|(k, v)| (k, canonicalize_json(v))).collect();
+            let mut out = serde_json::Map::with_capacity(sorted.len());
+            for (k, v) in sorted {
+                out.insert(k.clone(), v);
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(canonicalize_json).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> Option<String> {
+    use nu_protocol::engine::Stack;
+    use nu_protocol::{PipelineData, ir};
+    let span = Span::unknown();
+    let decl_id = ENGINE.find_decl(b"hash sha256", &[])?;
+    let cmd = ENGINE.get_decl(decl_id);
+    let mut stack = Stack::new();
+    let input = PipelineData::value(Value::binary(bytes.to_vec(), span), None);
+    let out = ir::Call::build(decl_id, span).with(&mut stack, |stack, call| {
+        cmd.run(&ENGINE, stack, call, input).ok()
+    })?;
+    out.into_value(span).ok()?.as_str().ok().map(str::to_string)
 }
 
 /// Preserved call binding (`CallRepresentation` / `BoundCall`), keeping public Mise task identity separate from any underlying helper script.
@@ -581,10 +658,12 @@ pub(crate) struct ParsedProgram<'a> {
     pub working_set: StateWorkingSet<'a>,
     pub usage_id: VarId,
     pub mise_id: VarId,
+    pub nus_mise_id: Option<VarId>,
     pub root_block: Arc<Block>,
     pub base_offset: usize,
     pub preamble_len: usize,
     pub orig_source: String,
+    pub has_synthetic_prelude: bool,
     pub file: Option<PathBuf>,
     pub entrypoint_name: String,
     pub entrypoint_decl: Option<DeclId>,
@@ -616,6 +695,22 @@ impl<'a> ParsedProgram<'a> {
         }
         let prev = Span::new(span.start - 1, span.start);
         self.working_set.get_span_contents(prev) == b"^"
+    }
+
+    /// Whether `decl_id` was synthesized on line 1 as part of a script prelude.
+    pub fn is_prelude_decl(&self, decl_id: DeclId) -> bool {
+        self.has_synthetic_prelude
+            && self
+                .working_set
+                .get_decl(decl_id)
+                .block_id()
+                .and_then(|bid| self.working_set.get_block(bid).span)
+                .is_some_and(|s| self.line_of(s) == 1)
+    }
+
+    /// Whether `vid` refers to the host `$mise` binding (directly or via prelude `__nus_mise`).
+    pub fn is_mise_var(&self, vid: VarId) -> bool {
+        vid == self.mise_id || self.nus_mise_id == Some(vid)
     }
 }
 
@@ -734,10 +829,21 @@ pub(crate) fn parse_program<'a>(
     source: &str,
     file: Option<&Path>,
 ) -> ParsedProgram<'a> {
+    parse_program_with_header(engine_state, source, source, file)
+}
+
+/// Parse a script whose line 1 may contain a synthetic prelude while reading header metadata from `header_source`.
+pub(crate) fn parse_program_with_header<'a>(
+    engine_state: &'a EngineState,
+    source: &str,
+    header_source: &str,
+    file: Option<&Path>,
+) -> ParsedProgram<'a> {
     let preamble =
         "alias \"attr const\" = echo\nalias \"attr usage\" = echo\nalias \"attr mise\" = echo\n";
     let preamble_len = preamble.len();
     let full_source = format!("{preamble}{source}");
+    let has_synthetic_prelude = source != header_source;
 
     let mut working_set = StateWorkingSet::new(engine_state);
     let usage_id = host_record(&mut working_set, "usage");
@@ -750,6 +856,21 @@ pub(crate) fn parse_program<'a>(
         full_source.as_bytes(),
         false,
     );
+
+    let line_of_span = |span: Span| -> usize {
+        if span.start >= base_offset + preamble_len {
+            let rel = span.start - (base_offset + preamble_len);
+            let clamped = rel.min(source.len());
+            source[..clamped].matches('\n').count() + 1
+        } else {
+            1
+        }
+    };
+
+    let mut nus_mise_id = None;
+    if has_synthetic_prelude {
+        nus_mise_id = find_prelude_nus_mise_var(&working_set, &root_block, mise_id, &line_of_span);
+    }
 
     let engine_decls = engine_state.num_decls();
     let mut local_decls = Vec::new();
@@ -764,7 +885,9 @@ pub(crate) fn parse_program<'a>(
                 s.start >= base_offset && s.end <= base_offset + full_source.len()
             });
             if in_this_file {
-                if decl.name() == "main" {
+                let is_prelude =
+                    has_synthetic_prelude && blk.span.is_some_and(|s| line_of_span(s) == 1);
+                if decl.name() == "main" && !is_prelude {
                     entrypoint_decl = Some(decl_id);
                 }
                 local_decls.push(decl_id);
@@ -782,27 +905,73 @@ pub(crate) fn parse_program<'a>(
         working_set,
         usage_id,
         mise_id,
+        nus_mise_id,
         root_block,
         base_offset,
         preamble_len,
         orig_source: source.to_string(),
+        has_synthetic_prelude,
         file: file.map(Path::to_path_buf),
         entrypoint_name,
         entrypoint_decl,
         local_decls,
-        mise_header: parse_mise_header(source),
+        mise_header: parse_mise_header(header_source),
     }
+}
+
+fn find_prelude_nus_mise_var(
+    working_set: &StateWorkingSet<'_>,
+    block: &Block,
+    mise_id: VarId,
+    line_of_span: &impl Fn(Span) -> usize,
+) -> Option<VarId> {
+    use nu_protocol::ast::Expr;
+    for pipeline in &block.pipelines {
+        for elem in &pipeline.elements {
+            if let Expr::Collect(_, inner) = &elem.expr.expr
+                && let Expr::Block(bid) | Expr::Subexpression(bid) = inner.expr
+                && let Some(found) = find_prelude_nus_mise_var(
+                    working_set,
+                    working_set.get_block(bid),
+                    mise_id,
+                    line_of_span,
+                )
+            {
+                return Some(found);
+            }
+            if line_of_span(elem.expr.span) != 1 {
+                continue;
+            }
+            if let Expr::Call(call) = &elem.expr.expr
+                && working_set.get_decl(call.decl_id).name() == "let"
+                && let (Some(lhs), Some(rhs)) =
+                    (call.positional_iter().next(), call.positional_iter().nth(1))
+                && let Expr::VarDecl(vid) = lhs.expr
+                && matches!(rhs.expr, Expr::Var(rvid) if rvid == mise_id)
+                && working_set.get_span_contents(lhs.span) == b"__nus_mise"
+            {
+                return Some(vid);
+            }
+        }
+    }
+    None
 }
 
 /// Run the full Phase A static audit + Phase B partial evaluation, tri-state `Analysis`, and residualization on a script.
 pub fn plan_script(input: &PlanInput) -> PlanReport {
     let engine_state = build_engine(input.file.as_deref(), &input.nu_lib_dirs);
-    let mut program = parse_program(&engine_state, &input.source, input.file.as_deref());
+    let header_source = input.header_source.as_deref().unwrap_or(&input.source);
+    let mut program = parse_program_with_header(
+        &engine_state,
+        &input.source,
+        header_source,
+        input.file.as_deref(),
+    );
     if let Some(handler) = input.invocation.as_ref().and_then(|i| i.handler.as_ref()) {
         program.entrypoint_decl = program
             .working_set
             .find_decl(handler.as_bytes())
-            .filter(|id| program.local_decls.contains(id));
+            .filter(|id| program.local_decls.contains(id) && !program.is_prelude_decl(*id));
         program.entrypoint_name = handler.clone();
     }
     let workspace_root = input
@@ -818,23 +987,28 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
     let (declared_input, declared_reqs) = match &input.invocation {
         Some(invocation) => (invocation.input.clone(), invocation.requirements.clone()),
         None => (
-            nusage_spec::input::parse_script_header_input(&input.source, file_ref)
+            nusage_spec::input::parse_script_header_input(header_source, file_ref)
                 .ok()
                 .flatten(),
-            nusage_spec::require::parse_script_header_requirements(&input.source, file_ref)
+            nusage_spec::require::parse_script_header_requirements(header_source, file_ref)
                 .unwrap_or_default(),
         ),
     };
 
-    let (mut static_audit, pure_decls, mut diagnostics, static_unsupported, reads_top_level_in) =
-        analyze::analyze_static(
-            &program,
-            &input.catalog,
-            &input.declared_tools,
-            &workspace_root,
-            &input.nu_lib_dirs,
-            declared_input.is_some(),
-        );
+    let (
+        mut static_audit,
+        pure_decls,
+        mut diagnostics,
+        static_unsupported,
+        static_reads_top_level_in,
+    ) = analyze::analyze_static(
+        &program,
+        &input.catalog,
+        &input.declared_tools,
+        &workspace_root,
+        &input.nu_lib_dirs,
+        declared_input.is_some(),
+    );
 
     for req in &declared_reqs {
         push_requirement(
@@ -849,8 +1023,9 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
         );
     }
 
-    diagnostics.extend(errors::check_program_errors(
+    diagnostics.extend(errors::check_program_errors_with_header(
         &program,
+        header_source,
         &input.catalog,
         input.file.as_deref(),
     ));
@@ -914,15 +1089,10 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
     };
 
     let mise = input.context.as_ref().and_then(|ctx| ctx.binding.as_ref());
-    let missing_mise = static_audit
-        .requirements
-        .iter()
-        .find(|r| mise.is_none() && r.source.as_deref() == Some("mise_binding"));
     let peval_out = residualize::partial_eval(
         &program,
         &pure_decls,
         input,
-        missing_mise.is_some(),
         &effective_pipeline_input,
         &workspace_root,
         declared_input.as_ref(),
@@ -949,6 +1119,7 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
     for r in input_unsupported {
         push_unsupported(r);
     }
+    let has_static_unsupported = !static_unsupported.is_empty();
     for r in static_unsupported {
         push_unsupported(r);
     }
@@ -996,10 +1167,10 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
         false
     };
 
-    // Collect unsatisfied requirements (stillRequires).
+    // Collect unsatisfied requirements (stillRequires) from live Phase B execution.
     let mut still_requires: Vec<RequirementEntry> = Vec::new();
-    if let Some(req) = missing_mise {
-        push_requirement(&mut still_requires, req.clone());
+    if let Some(req) = peval_out.missing_mise {
+        push_requirement(&mut still_requires, req);
     }
     for req in &input.external_requirements {
         if !is_satisfied(req) {
@@ -1043,15 +1214,26 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
         );
     }
     // Undeclared `$in` read is NEVER silently treated as a declared input.
-    if reads_top_level_in && declared_input.is_none() {
+    if static_reads_top_level_in && declared_input.is_none() {
+        push_requirement(
+            &mut static_audit.requirements,
+            RequirementEntry {
+                capability: "stdin:undeclared".into(),
+                env: None,
+                source: Some("undeclared_in".into()),
+                detail: Some("script reads `$in` without declaring `nusage-input`".into()),
+                line: 1,
+            },
+        );
+    }
+    if peval_out.reads_top_level_in && declared_input.is_none() {
         let entry = RequirementEntry {
             capability: "stdin:undeclared".into(),
             env: None,
             source: Some("undeclared_in".into()),
             detail: Some("script reads `$in` without declaring `nusage-input`".into()),
-            line: 1,
+            line: peval_out.top_level_in_line.unwrap_or(1),
         };
-        push_requirement(&mut static_audit.requirements, entry.clone());
         if !is_satisfied(&entry) {
             push_requirement(&mut still_requires, entry);
         }
@@ -1158,13 +1340,13 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
     }
 
     let mut partial_eval = partial_eval;
-    if input.file.is_none() && effect_status == EffectStatus::Unknown {
-        if static_audit.verdict == "pure" {
-            static_audit.verdict = "unknown".into();
-        }
-        if partial_eval.verdict == "pure" {
-            partial_eval.verdict = "unknown".into();
-        }
+    if effect_status == EffectStatus::Unknown && partial_eval.verdict == "pure" {
+        partial_eval.verdict = "unknown".into();
+    }
+    if ((input.file.is_none() && effect_status == EffectStatus::Unknown) || has_static_unsupported)
+        && static_audit.verdict == "pure"
+    {
+        static_audit.verdict = "unknown".into();
     }
 
     let script_label = input
@@ -1240,7 +1422,7 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
         cwd,
     };
 
-    PlanReport {
+    let mut report = PlanReport {
         schema_version: PLAN_REPORT_SCHEMA_VERSION,
         script: script_label,
         entrypoint: program.entrypoint_name.clone(),
@@ -1257,8 +1439,11 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
         static_audit,
         partial_eval,
         diagnostics,
+        content_digest: None,
         known_output,
-    }
+    };
+    report.refresh_content_digest();
+    report
 }
 
 pub(crate) fn push_requirement(list: &mut Vec<RequirementEntry>, entry: RequirementEntry) {
