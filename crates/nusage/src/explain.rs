@@ -64,6 +64,7 @@ pub(crate) fn script(
         record,
         pending,
         tree.as_ref(),
+        Some(&route.assembled.headers),
     ))
 }
 
@@ -112,8 +113,16 @@ pub(crate) fn task(
     let headers = script
         .map(|path| nusage_spec::declare_in(path, &nusage_spec::Texts::new(), facts))
         .transpose()?;
+    let header_map = headers.as_ref().map(|assembled| assembled.headers.clone());
     let tree = usage.model(facts, headers)?;
-    Ok(trace.document(&usage.argv, 1, record, pending, Some(&tree)))
+    Ok(trace.document(
+        &usage.argv,
+        1,
+        record,
+        pending,
+        Some(&tree),
+        header_map.as_ref(),
+    ))
 }
 
 struct Trace {
@@ -165,6 +174,7 @@ impl Trace {
         binding: Option<Result<Value, String>>,
         mut pending: Vec<crate::route::Pending>,
         tree: Option<&CommandTree>,
+        headers: Option<&BTreeMap<nusage_spec::CommandPath, nusage_spec::Header>>,
     ) -> Value {
         let Self {
             result,
@@ -219,11 +229,13 @@ impl Trace {
         if let Some(cmd) = selected
             && builtin.is_none()
         {
-            let mut typed = diagnostics::types(cmd, &fields);
+            let mut typed = diagnostics::types(cmd, &fields, tree, headers);
             if let Some(out) = parsed
                 && fallbacks_applied
             {
-                typed.extend(diagnostics::fallback_types(cmd, out, &fields));
+                typed.extend(diagnostics::fallback_types(
+                    cmd, out, &fields, tree, headers,
+                ));
             }
             if !typed.is_empty() {
                 // The binder stops at the first conversion failure. Keep

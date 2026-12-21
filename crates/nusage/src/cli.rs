@@ -539,15 +539,16 @@ impl Run for Explain {
             if let Some(draft) = &draft {
                 // Drafts edit the public flags, including selectors that the
                 // generated Nu wrapper supplies on behalf of its caller.
-                let tree = crate::explain::wrapper::model_declarations(
+                let assembled = crate::explain::wrapper::model_declarations(
                     &self.script,
                     &self.overlay,
                     mapping,
                     &facts,
                 )
-                .and_then(|assembled| nusage_model::task_model(&assembled, &facts))
                 .map_err(|e| e.to_string())?;
-                draft.preview(&tree, &[], explain)
+                let tree =
+                    nusage_model::task_model(&assembled, &facts).map_err(|e| e.to_string())?;
+                draft.preview(&tree, &[], Some(&assembled.headers), explain)
             } else {
                 explain(&self.args)
             }
@@ -614,16 +615,24 @@ pub struct Observe {
     #[usage(long)]
     stdin_null: bool,
     /// Script file, `.kdl` spec file, or, with --mise, a public task name
-    target: PathBuf,
+    target: Option<PathBuf>,
     /// Original argument words
     args: Vec<String>,
 }
 
 impl Observe {
     fn prepare(self, options: crate::observe::Options) -> Result<crate::observe::Prepared, String> {
+        let target = self.target.ok_or_else(|| {
+            if self.mise {
+                "missing required Mise task name".to_string()
+            } else {
+                "missing required target (expected a script file, `.kdl` spec file, or `--mise <task>`)"
+                    .to_string()
+            }
+        })?;
         let (draft, context) = self.input.read(&self.args)?;
         let mapping = self.protocol.as_deref().or(self.http.as_deref());
-        let is_kdl = !self.mise && self.target.extension().is_some_and(|ext| ext == "kdl");
+        let is_kdl = !self.mise && target.extension().is_some_and(|ext| ext == "kdl");
 
         if self.mise && (!self.overlay.is_empty() || mapping.is_some()) {
             return Err("overlays and protocol mappings cannot be combined with --mise".into());
@@ -636,24 +645,21 @@ impl Observe {
         }
 
         if self.mise {
-            crate::task::task_name(&self.target).map_err(|why| why.to_string())?;
+            crate::task::task_name(&target).map_err(|why| why.to_string())?;
             let args = if let Some(draft) = draft {
-                let task = crate::task_surface::Surface::named(&self.target, context.as_ref())
+                let task = crate::task_surface::Surface::named(&target, context.as_ref())
                     .map_err(|e| e.to_string())?;
                 draft.mise_words(task)?
             } else {
                 self.args
             };
             crate::task::single_task(&args)?;
-            return Ok(crate::observe::Prepared::Mise {
-                target: self.target,
-                args,
-            });
+            return Ok(crate::observe::Prepared::Mise { target, args });
         }
 
         if is_kdl {
-            if !self.target.is_file() {
-                return Err(format!("expected a spec file: {}", self.target.display()));
+            if !target.is_file() {
+                return Err(format!("expected a spec file: {}", target.display()));
             }
             let validation_facts = context
                 .as_ref()
@@ -661,7 +667,7 @@ impl Observe {
                 .unwrap_or_default();
             let explain = |words: &[String]| {
                 crate::explain::wrapper::wrapper(
-                    &self.target,
+                    &target,
                     &self.overlay,
                     mapping,
                     words,
@@ -669,16 +675,17 @@ impl Observe {
                 )
             };
             let report = if let Some(draft) = &draft {
-                let tree = crate::explain::wrapper::model_declarations(
-                    &self.target,
+                let assembled = crate::explain::wrapper::model_declarations(
+                    &target,
                     &self.overlay,
                     mapping,
                     &validation_facts,
                 )
-                .and_then(|assembled| nusage_model::task_model(&assembled, &validation_facts))
                 .map_err(|e| e.to_string())?;
+                let tree = nusage_model::task_model(&assembled, &validation_facts)
+                    .map_err(|e| e.to_string())?;
                 draft
-                    .preview(&tree, &[], explain)
+                    .preview(&tree, &[], Some(&assembled.headers), explain)
                     .map_err(|e| e.to_string())?
             } else {
                 explain(&self.args).map_err(|e| e.to_string())?
@@ -705,20 +712,20 @@ impl Observe {
             }
             if let Some(mapping) = mapping {
                 return crate::observe::prepare_protocol_wrapper(
-                    &self.target,
+                    &target,
                     &self.overlay,
                     mapping,
                     &original_argv,
                     options.stdin_null,
                 );
             }
-            // Re-evaluate binary wrapper selector injection without draft-only `usage_env`
-            // so validation context facts never leak into live execution.
+            // Re-evaluate binary wrapper selector injection and declaration-aware typed checks
+            // without draft-only `usage_env` so validation context facts never leak into live execution.
             let live_report = if validation_facts.usage_env.is_some() {
                 let mut live_facts = validation_facts;
                 live_facts.usage_env = None;
                 let live = crate::explain::wrapper::wrapper(
-                    &self.target,
+                    &target,
                     &self.overlay,
                     None,
                     explicit_args,
@@ -753,16 +760,16 @@ impl Observe {
         }
 
         // A missing file must never be reinterpreted as a nus subcommand.
-        if !self.target.is_file() {
-            return Err(format!("expected a script file: {}", self.target.display()));
+        if !target.is_file() {
+            return Err(format!("expected a script file: {}", target.display()));
         }
         let args = if let Some(draft) = draft {
-            draft.words(&self.target, context.as_ref(), None)?
+            draft.words(&target, context.as_ref(), None)?
         } else {
             self.args
         };
         Ok(crate::observe::Prepared::Script {
-            target: std::path::absolute(&self.target).map_err(|e| e.to_string())?,
+            target: std::path::absolute(&target).map_err(|e| e.to_string())?,
             args,
         })
     }

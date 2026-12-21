@@ -658,6 +658,12 @@ fn pre_spawn_validation_failures_emit_jsonl_finished() {
     let script_str = script.to_str().unwrap();
 
     for (label, args, needle) in [
+        ("missing_target", vec!["observe"], "missing required target"),
+        (
+            "missing_mise_target",
+            vec!["observe", "--mise"],
+            "missing required Mise task name",
+        ),
         ("missing_file", vec!["observe", "missing.nu"], "script file"),
         (
             "context_without_draft",
@@ -913,31 +919,419 @@ wait
     );
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "linux")]
 #[test]
-fn windows_cancellation_honors_grace_and_terminates_job_descendants() {
-    use std::time::{Duration, Instant};
+fn cancellation_kills_same_group_descendant_with_truncated_non_utf8_comm() {
+    use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::fs::symlink,
+        time::{Duration, Instant},
+    };
+    let sleep_path = Command::new("sh")
+        .args(["-c", "command -v sleep"])
+        .output()
+        .unwrap();
+    assert!(sleep_path.status.success(), "{sleep_path:?}");
+    let sleep_bin = Path::new(std::str::from_utf8(&sleep_path.stdout).unwrap().trim()).to_owned();
+
+    // 14 ASCII 'a' + 2-byte UTF-8 'é' = 16 bytes; Linux truncates task->comm at 15 bytes,
+    // leaving an orphaned 0xc3 lead byte in `/proc/<pid>/stat`.
+    let non_utf8_name = "aaaaaaaaaaaaaaé";
     let Some((dir, mut cmd)) = project(
-        "win-grace-job",
-        r#"^$env.OBSERVE_NU -n -c 'sleep 10sec; "late" | save escaped'"#,
+        "non-utf8-comm",
+        r#"exec sh -c '
+sh -c "trap \"\" TERM; echo \$\$ > descendant.pid; exec ./aaaaaaaaaaaaaaé 30" </dev/null >/dev/null 2>&1 &
+while [ ! -s descendant.pid ]; do sleep 0.01; done
+trap "exit 0" TERM
+echo ready
+sleep 20 &
+wait
+'"#,
     ) else {
         return;
     };
-    let before = Instant::now();
-    let out = cmd
-        .args(["--timeout-ms", "150", "--grace-ms", "200", "run.nu"])
-        .output()
+    symlink(&sleep_bin, dir.path().join(non_utf8_name)).unwrap();
+
+    let mut child = cmd
+        .args(["--grace-ms", "150", "--timeout-ms", "15000", "run.nu"])
+        .stdout(Stdio::piped())
+        .spawn()
         .unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap());
+    assert_eq!(reader.next().unwrap()["event"], "started");
+    let first_out = reader.next().unwrap();
+    assert_eq!(first_out["event"], "stdout", "{first_out}");
+
+    let descendant_pid: i32 = fs::read_to_string(dir.path().join("descendant.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let stat_path = format!("/proc/{descendant_pid}/stat");
+    let wait_exec = Instant::now() + Duration::from_secs(2);
+    loop {
+        let raw = fs::read(&stat_path).unwrap();
+        if raw.windows(15).any(|w| w == b"aaaaaaaaaaaaaa\xc3") {
+            break;
+        }
+        assert!(
+            Instant::now() < wait_exec,
+            "descendant never exec'd truncated non-UTF-8 comm: {:?}",
+            String::from_utf8_lossy(&raw)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        fs::read_to_string(&stat_path).is_err(),
+        "expected /proc/<pid>/stat to be invalid UTF-8"
+    );
+    assert!(kill(Pid::from_raw(descendant_pid), None).is_ok());
+
+    let before = Instant::now();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let rest: Vec<Value> = reader.collect();
     let elapsed = before.elapsed();
-    assert_eq!(out.status.code(), Some(124), "{out:?}");
-    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
-    let evs = events(&out.stdout);
-    let finished = evs.last().unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(143));
+    assert!(
+        elapsed >= Duration::from_millis(120),
+        "observer skipped grace period on non-UTF-8 comm descendant: {elapsed:?}"
+    );
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    let finished = rest.last().unwrap();
+    assert_eq!(finished["reason"], "terminate");
+    assert_eq!(finished["failure"]["kind"], "cancelled");
+    assert_eq!(
+        kill(Pid::from_raw(descendant_pid), None),
+        Err(Errno::ESRCH),
+        "non-UTF-8 comm descendant {descendant_pid} survived after observe exited"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn broken_event_sink_during_forward_kills_lingering_same_group_descendant() {
+    use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+    use std::{
+        io::{BufRead, BufReader},
+        time::{Duration, Instant},
+    };
+    // Leader exits cleanly while a TERM-ignoring same-group descendant keeps writing to stdout.
+    // Dropping the event reader triggers EPIPE during drain while the leader zombie still pins PGID.
+    let Some((dir, mut cmd)) = project(
+        "epipe-drain-descendant",
+        r#"exec sh -c '
+sh -c "trap \"\" TERM; echo \$\$ > descendant.pid; echo ready; i=0; while [ \$i -lt 40 ]; do sleep 0.03; echo tick-\$i; i=\$((i+1)); done; exec sleep 30" </dev/null &
+while [ ! -s descendant.pid ]; do sleep 0.01; done
+exit 0
+'"#,
+    ) else {
+        return;
+    };
+    let mut child = cmd
+        .args(["--drain-ms", "2000", "--timeout-ms", "15000", "run.nu"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).unwrap()["event"],
+        "started"
+    );
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let ev: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(ev["event"], "stdout", "{ev}");
+
+    let descendant_pid: i32 = fs::read_to_string(dir.path().join("descendant.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        kill(Pid::from_raw(descendant_pid), None).is_ok(),
+        "descendant {descendant_pid} should be alive before closing event pipe"
+    );
+
+    // Close the event sink so the next write inside `forward` fails with EPIPE.
+    drop(reader);
+    let before = Instant::now();
+    let status = child.wait().unwrap();
+    assert!(!status.success(), "{status:?}");
+    assert!(before.elapsed() < Duration::from_secs(3));
+    assert_eq!(
+        kill(Pid::from_raw(descendant_pid), None),
+        Err(Errno::ESRCH),
+        "same-group descendant {descendant_pid} survived forward EPIPE cleanup"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_cancellation_honors_grace_and_terminates_job_descendants() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        time::{Duration, Instant},
+    };
+    if let Ok(role) = std::env::var("NUS_TEST_WIN_HELPER") {
+        uucore::process::enable_ctrl_forwarding().unwrap();
+        match role.as_str() {
+            "descendant" => {
+                fs::write("descendant.pid", std::process::id().to_string()).unwrap();
+                for _ in 0..300 {
+                    // Explicitly consume and ignore CTRL_BREAK so only Job termination stops us.
+                    let _ = uucore::process::take_last_ctrl_signal();
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                let _ = fs::write("escaped", "late");
+            }
+            "leader" => {
+                let mut desc = Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "windows_cancellation_honors_grace_and_terminates_job_descendants",
+                    ])
+                    .env("NUS_TEST_WIN_HELPER", "descendant")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                let wait_pid = Instant::now() + Duration::from_secs(5);
+                while fs::read_to_string("descendant.pid")
+                    .map(|s| s.trim().is_empty())
+                    .unwrap_or(true)
+                {
+                    assert!(Instant::now() < wait_pid, "descendant did not write pid");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                println!("ready");
+                std::io::stdout().flush().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while Instant::now() < deadline {
+                    if uucore::process::take_last_ctrl_signal().is_some() {
+                        fs::write("ctrl_break.seen", "yes").unwrap();
+                        println!("caught-break");
+                        std::io::stdout().flush().unwrap();
+                        std::process::exit(0);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let _ = desc.kill();
+                let _ = desc.wait();
+                std::process::exit(1);
+            }
+            _ => panic!("unknown helper role: {role}"),
+        }
+        return;
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let exe = std::env::current_exe().unwrap();
+    let spec = format!(
+        "name \"winhelper\"\nbin {}\nflag \"--exact\"\nflag \"--nocapture\"\narg \"[filter]\"\n",
+        serde_json::to_string(&exe.to_string_lossy()).unwrap()
+    );
+    fs::write(dir.join("winhelper.usage.kdl"), spec).unwrap();
+
+    let mut observer = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("NUS_TEST_WIN_HELPER", "leader")
+        .args([
+            "observe",
+            "--timeout-ms",
+            "1500",
+            "--grace-ms",
+            "300",
+            "winhelper.usage.kdl",
+            "--",
+            "--exact",
+            "--nocapture",
+            "windows_cancellation_honors_grace_and_terminates_job_descendants",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(observer.stdout.take().unwrap())
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap());
+    assert_eq!(lines.next().unwrap()["event"], "started");
+
+    // Readiness handshake: wait until leader reports ready after spawning descendant.
+    let mut saw_ready = false;
+    let mut saw_caught_break = false;
+    let mut after_break: Option<Instant> = None;
+    let mut observed = Vec::new();
+    for event in lines.by_ref() {
+        let text = if event["event"] == "stdout" {
+            String::from_utf8_lossy(&STANDARD.decode(event["base64"].as_str().unwrap()).unwrap())
+                .into_owned()
+        } else {
+            String::new()
+        };
+        observed.push(event);
+        if text.contains("ready") {
+            saw_ready = true;
+            if text.contains("caught-break") {
+                saw_caught_break = true;
+                after_break = Some(Instant::now());
+            }
+            break;
+        }
+    }
+    assert!(
+        saw_ready,
+        "did not receive readiness handshake: {observed:?}"
+    );
+
+    let descendant_pid: u32 = fs::read_to_string(dir.join("descendant.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        uucore::process::send_signal_to_pid(descendant_pid, 0).is_ok(),
+        "descendant {descendant_pid} should be alive before timeout"
+    );
+
+    for event in lines {
+        if !saw_caught_break && event["event"] == "stdout" {
+            let text = String::from_utf8_lossy(
+                &STANDARD.decode(event["base64"].as_str().unwrap()).unwrap(),
+            );
+            if text.contains("caught-break") {
+                saw_caught_break = true;
+                after_break = Some(Instant::now());
+            }
+        }
+        observed.push(event);
+    }
+    let grace_elapsed = after_break
+        .expect("leader did not emit caught-break on CTRL_BREAK_EVENT")
+        .elapsed();
+    let status = observer.wait().unwrap();
+    assert_eq!(status.code(), Some(124), "{observed:?}");
+    assert!(grace_elapsed < Duration::from_secs(5), "{grace_elapsed:?}");
+    let finished = observed.last().unwrap();
+    assert_eq!(finished["event"], "finished");
     assert_eq!(finished["reason"], "timeout");
     assert_eq!(finished["exit_code"], 124);
     assert_eq!(finished["failure"]["kind"], "cancelled");
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(!dir.path().join("escaped").exists());
+
+    // Both leader CTRL_BREAK handling AND grace wait + forced job termination must have happened.
+    assert!(saw_caught_break, "{observed:?}");
+    assert!(
+        dir.join("ctrl_break.seen").exists(),
+        "leader did not receive CTRL_BREAK_EVENT before forced job termination"
+    );
+    assert!(
+        grace_elapsed >= Duration::from_millis(180),
+        "observer terminated immediately after CTRL_BREAK without honoring grace period: {grace_elapsed:?}"
+    );
+    assert!(
+        uucore::process::send_signal_to_pid(descendant_pid, 0).is_err(),
+        "job descendant {descendant_pid} survived after observe exited"
+    );
+    assert!(!dir.join("escaped").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_normal_exit_with_background_descendant_finishes_within_drain_limit() {
+    use std::{
+        io::Write,
+        time::{Duration, Instant},
+    };
+    if let Ok(role) = std::env::var("NUS_TEST_WIN_NORMAL_HELPER") {
+        match role.as_str() {
+            "descendant" => {
+                fs::write("descendant.pid", std::process::id().to_string()).unwrap();
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            "leader" => {
+                let _desc = Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "--nocapture",
+                        "windows_normal_exit_with_background_descendant_finishes_within_drain_limit",
+                    ])
+                    .env("NUS_TEST_WIN_NORMAL_HELPER", "descendant")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit())
+                    .spawn()
+                    .unwrap();
+                let wait_pid = Instant::now() + Duration::from_secs(5);
+                while fs::read_to_string("descendant.pid")
+                    .map(|s| s.trim().is_empty())
+                    .unwrap_or(true)
+                {
+                    assert!(Instant::now() < wait_pid, "descendant did not write pid");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                println!("done");
+                std::io::stdout().flush().unwrap();
+                std::process::exit(0);
+            }
+            _ => panic!("unknown helper role: {role}"),
+        }
+        return;
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let exe = std::env::current_exe().unwrap();
+    let spec = format!(
+        "name \"winbg\"\nbin {}\nflag \"--exact\"\nflag \"--nocapture\"\narg \"[filter]\"\n",
+        serde_json::to_string(&exe.to_string_lossy()).unwrap()
+    );
+    fs::write(dir.join("winbg.usage.kdl"), spec).unwrap();
+
+    // No `--timeout-ms`: normal leader exit must start `--drain-ms` immediately instead of
+    // blocking on the Job Object until the 30-second background descendant exits.
+    let before = Instant::now();
+    let out = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("NUS_TEST_WIN_NORMAL_HELPER", "leader")
+        .args([
+            "observe",
+            "--drain-ms",
+            "100",
+            "winbg.usage.kdl",
+            "--",
+            "--exact",
+            "--nocapture",
+            "windows_normal_exit_with_background_descendant_finishes_within_drain_limit",
+        ])
+        .output()
+        .unwrap();
+    let elapsed = before.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "normal exit hung waiting for background job descendant: {elapsed:?}"
+    );
+    assert!(out.status.success(), "{out:?}");
+    let evs = events(&out.stdout);
+    let stdout = String::from_utf8(stream(&evs, "stdout")).unwrap();
+    assert!(stdout.contains("done"), "{stdout:?}");
+    let finished = evs.last().unwrap();
+    assert_eq!(finished["reason"], "exited");
+    assert_eq!(finished["exit_code"], 0);
+    assert_eq!(finished["output_incomplete"], true);
+    assert!(finished["failure"].is_null(), "{finished}");
 }
 
 #[test]
@@ -981,6 +1375,46 @@ print -e "diagnostic note"
     assert_eq!(fin_nuon["exit_code"], 3);
     assert_eq!(fin_nuon["reason"], "typed_error");
     assert_eq!(fin_nuon["failure"]["kind"], "typed_error");
+
+    // Multiline NUON typed errors (Nu 0.117 preserves literal newlines inside `to nuon` strings)
+    // must still be recognized as `typed_error` rather than plain exit 3.
+    let Some((_dir_multi, mut cmd_multi)) = project(
+        "typed-err-nuon-multiline",
+        r#"#USAGE output (int)"nuon" default=#true
+#NUSAGE nusage-error ("string")"Fail"
+print -e "diagnostic note"
+{_tag: "Err", error: {_tag: "Fail", data: "one\ntwo"}}"#,
+    ) else {
+        return;
+    };
+    let out_multi = cmd_multi.arg("run.nu").output().unwrap();
+    assert_eq!(out_multi.status.code(), Some(3), "{out_multi:?}");
+    let evs_multi = events(&out_multi.stdout);
+    let fin_multi = evs_multi.last().unwrap();
+    assert_eq!(fin_multi["exit_code"], 3, "{fin_multi}");
+    assert_eq!(fin_multi["reason"], "typed_error", "{fin_multi}");
+    assert_eq!(fin_multi["failure"]["kind"], "typed_error", "{fin_multi}");
+    assert_eq!(fin_multi["failure"]["code"], 3, "{fin_multi}");
+    let multi_stderr = String::from_utf8(stream(&evs_multi, "stderr")).unwrap();
+    let multi_envelope = multi_stderr
+        .strip_prefix("diagnostic note\n")
+        .unwrap_or(&multi_stderr)
+        .trim();
+    assert!(
+        multi_envelope.contains('\n'),
+        "expected Nu 0.117 `to nuon` to emit a multiline envelope: {multi_envelope:?}"
+    );
+    let parsed_multi = nuon::from_nuon(multi_envelope, None).unwrap();
+    assert_eq!(
+        parsed_multi
+            .get_data_by_key("error")
+            .unwrap()
+            .get_data_by_key("data")
+            .unwrap()
+            .as_str()
+            .unwrap(),
+        "one\ntwo"
+    );
 
     // Plain `exit 3` without a typed-error stderr envelope stays an ordinary exit failure.
     for (label, body) in [
@@ -1165,6 +1599,184 @@ cmd "ls" {
         !dir.join("invoked").exists(),
         "invalid binary wrapper arguments must not spawn the executable"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn observe_binary_wrapper_rejects_invalid_hidden_ancestor_and_positional_typed_args() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let bin_dir = dir.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let fake = bin_dir.join("wraptool");
+    fs::write(
+        &fake,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\"\nprintf 'ran' > invoked\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        dir.join("wraptool.usage.kdl"),
+        r#"name "wraptool"
+bin "wraptool"
+flag (int)"--port <p>" env="WRAPTOOL_TEST_PORT"
+flag (int)"--hidden-root <h>" hide=#true
+flag (int)"--global-hidden <g>" global=#true hide=#true env="WRAPTOOL_TEST_GLOBAL_HIDDEN"
+arg (int)"[root_count]"
+cmd "ls" {
+    flag (int)"--secret <n>" hide=#true env="WRAPTOOL_TEST_SECRET"
+    arg (int)"[limit]"
+}
+"#,
+    )
+    .unwrap();
+
+    let path = std::env::join_paths(
+        std::iter::once(bin_dir).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+
+    for (label, args, env_pair) in [
+        (
+            "hidden_subcommand_flag",
+            vec![
+                "observe",
+                "wraptool.usage.kdl",
+                "--",
+                "ls",
+                "--secret",
+                "nope",
+            ],
+            None,
+        ),
+        (
+            "ancestor_flag",
+            vec![
+                "observe",
+                "wraptool.usage.kdl",
+                "--",
+                "--port",
+                "nope",
+                "ls",
+            ],
+            None,
+        ),
+        (
+            "hidden_ancestor_flag",
+            vec![
+                "observe",
+                "wraptool.usage.kdl",
+                "--",
+                "--hidden-root",
+                "nope",
+                "ls",
+            ],
+            None,
+        ),
+        (
+            "hidden_global_flag",
+            vec![
+                "observe",
+                "wraptool.usage.kdl",
+                "--",
+                "ls",
+                "--global-hidden",
+                "nope",
+            ],
+            None,
+        ),
+        (
+            "invalid_subcommand_positional",
+            vec!["observe", "wraptool.usage.kdl", "--", "ls", "nope"],
+            None,
+        ),
+        (
+            "invalid_root_positional",
+            vec!["observe", "wraptool.usage.kdl", "--", "nope"],
+            None,
+        ),
+        (
+            "root_env_fallback",
+            vec!["observe", "wraptool.usage.kdl"],
+            Some(("WRAPTOOL_TEST_PORT", "nope")),
+        ),
+        (
+            "hidden_global_env_fallback",
+            vec!["observe", "wraptool.usage.kdl", "--", "ls"],
+            Some(("WRAPTOOL_TEST_GLOBAL_HIDDEN", "nope")),
+        ),
+        (
+            "hidden_subcommand_env_fallback",
+            vec!["observe", "wraptool.usage.kdl", "--", "ls"],
+            Some(("WRAPTOOL_TEST_SECRET", "nope")),
+        ),
+    ] {
+        let _ = fs::remove_file(dir.join("invoked"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_nus"));
+        cmd.current_dir(dir)
+            .env("PATH", &path)
+            .env_remove("WRAPTOOL_TEST_PORT")
+            .env_remove("WRAPTOOL_TEST_GLOBAL_HIDDEN")
+            .env_remove("WRAPTOOL_TEST_SECRET")
+            .args(&args);
+        if let Some((k, v)) = env_pair {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{label}: {out:?}");
+        let lines: Vec<Value> = std::str::from_utf8(&out.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 1, "{label}: {lines:?}");
+        assert_eq!(lines[0]["event"], "finished", "{label}: {:?}", lines[0]);
+        assert_eq!(lines[0]["reason"], "validation", "{label}: {:?}", lines[0]);
+        assert_eq!(
+            lines[0]["failure"]["kind"], "validation",
+            "{label}: {:?}",
+            lines[0]
+        );
+        assert!(
+            !dir.join("invoked").exists(),
+            "{label}: invalid binary wrapper invocation must never spawn the executable"
+        );
+    }
+
+    // Valid typed arguments across ancestor, hidden, global-hidden, and positional parameters run.
+    let _ = fs::remove_file(dir.join("invoked"));
+    let ok = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .env_remove("WRAPTOOL_TEST_PORT")
+        .env_remove("WRAPTOOL_TEST_GLOBAL_HIDDEN")
+        .env_remove("WRAPTOOL_TEST_SECRET")
+        .args([
+            "observe",
+            "wraptool.usage.kdl",
+            "--",
+            "--port",
+            "8080",
+            "--hidden-root",
+            "2",
+            "ls",
+            "--secret",
+            "3",
+            "--global-hidden",
+            "4",
+            "5",
+        ])
+        .output()
+        .unwrap();
+    assert!(ok.status.success(), "{ok:?}");
+    let evs = events(&ok.stdout);
+    assert_eq!(
+        stream(&evs, "stdout"),
+        b"--port 8080 --hidden-root 2 ls --secret 3 --global-hidden 4 5\n"
+    );
+    assert!(dir.join("invoked").exists());
 }
 
 #[test]

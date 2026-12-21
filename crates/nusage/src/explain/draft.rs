@@ -100,8 +100,9 @@ impl Draft {
             return self.for_task(task).map(|(report, _)| report);
         }
         let facts = context.map(MiseContext::spec_context).unwrap_or_default();
-        let (tree, prefix) = crate::route::script_tree(target, &facts, Some(&self.command))?;
-        self.preview(&tree, prefix.words(), |args| {
+        let (tree, prefix, headers) =
+            crate::route::script_tree(target, &facts, Some(&self.command))?;
+        self.preview(&tree, prefix.words(), Some(&headers), |args| {
             super::script(target, args, &facts)
         })
     }
@@ -118,8 +119,10 @@ impl Draft {
         &self,
         task: crate::task_surface::Surface,
     ) -> Result<(Value, Option<Command>), Diagnostic> {
-        let (tree, prefix) = task.tree(Some(&self.command))?;
-        let report = self.preview(&tree, prefix.words(), |args| task.explain(args))?;
+        let (tree, prefix, headers) = task.tree(Some(&self.command))?;
+        let report = self.preview(&tree, prefix.words(), Some(&headers), |args| {
+            task.explain(args)
+        })?;
         let selected = self.command_or(prefix.words());
         let cmd = tree
             .commands
@@ -171,6 +174,7 @@ impl Draft {
         &self,
         tree: &CommandTree,
         prefix: &[String],
+        headers: Option<&std::collections::BTreeMap<nusage_spec::CommandPath, nusage_spec::Header>>,
         explain: impl FnOnce(&[String]) -> Result<Value, Diagnostic>,
     ) -> Result<Value, Diagnostic> {
         let command = self.command_or(prefix);
@@ -227,7 +231,7 @@ impl Draft {
             )]);
         }
         let (fields, encoded) = encode::encode(tree, cmd, &self.fields);
-        let mut typed = diagnostics::types(cmd, &fields);
+        let mut typed = diagnostics::types(cmd, &fields, Some(tree), headers);
         let words = match encoded {
             Ok(words) => words,
             Err(mut issues) => {

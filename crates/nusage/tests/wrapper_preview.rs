@@ -314,3 +314,80 @@ cmd "render" {
     assert!(!dir.join("looked-up").exists());
     assert!(!dir.join("selected").exists());
 }
+
+#[test]
+fn wrapper_preview_validates_hidden_and_ancestor_typed_flags() {
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path();
+    let spec = "wraptool.usage.kdl";
+    std::fs::write(
+        dir.join(spec),
+        r#"name "wraptool"
+bin "wraptool"
+flag (int)"--port <p>"
+flag (int)"--hidden-root <h>" hide=#true
+flag (int)"--global-hidden <g>" global=#true hide=#true
+cmd "ls" {
+    flag (int)"--secret <n>" hide=#true
+    arg (int)"[limit]"
+}
+"#,
+    )
+    .unwrap();
+
+    for (words, expected_path, expected_owner) in [
+        (
+            &["ls", "--secret", "nope"][..],
+            json!(["flags", "secret"]),
+            Value::Null,
+        ),
+        (
+            &["--port", "nope", "ls"][..],
+            json!(["flags", "port"]),
+            json!([]),
+        ),
+        (
+            &["--hidden-root", "nope", "ls"][..],
+            json!(["flags", "hidden_root"]),
+            json!([]),
+        ),
+        (
+            &["ls", "--global-hidden", "nope"][..],
+            json!(["flags", "global_hidden"]),
+            Value::Null,
+        ),
+        (&["ls", "nope"][..], json!(["args", "limit"]), Value::Null),
+    ] {
+        let report = preview(dir, spec, &[], words);
+        assert_eq!(report["valid"], false, "{words:?}: {report}");
+        let issue = report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["code"] == "invalid_type")
+            .unwrap_or_else(|| panic!("{words:?}: missing invalid_type in {report}"));
+        assert_eq!(issue["path"], expected_path, "{words:?}: {issue}");
+        assert_eq!(issue["owner"], expected_owner, "{words:?}: {issue}");
+        assert_eq!(issue["expected"], "int", "{words:?}: {issue}");
+        assert_eq!(issue["value"], "nope", "{words:?}: {issue}");
+    }
+
+    let ok = preview(
+        dir,
+        spec,
+        &[],
+        &[
+            "--port",
+            "80",
+            "--hidden-root",
+            "1",
+            "ls",
+            "--secret",
+            "2",
+            "--global-hidden",
+            "3",
+            "4",
+        ],
+    );
+    assert_eq!(ok["valid"], true, "{ok}");
+}

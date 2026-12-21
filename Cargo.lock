@@ -3987,6 +3987,7 @@ version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
+ "libproc",
  "mcp-usage",
  "nix 0.32.0",
  "nu-cmd-lang",
@@ -4001,6 +4002,7 @@ dependencies = [
  "nusage-spec",
  "nushell-schema",
  "process-wrap",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

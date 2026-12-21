@@ -255,7 +255,14 @@ pub(crate) fn script_tree(
     script: &Path,
     facts: &SpecContext,
     draft: Option<&[String]>,
-) -> Result<(CommandTree, CommandPath), Diagnostic> {
+) -> Result<
+    (
+        CommandTree,
+        CommandPath,
+        std::collections::BTreeMap<CommandPath, nusage_spec::Header>,
+    ),
+    Diagnostic,
+> {
     let (root, prefix) = crate::calls::place_in_tree(script)?;
     let texts = Texts::new();
     let assembled = if let Some(command) = draft {
@@ -270,7 +277,8 @@ pub(crate) fn script_tree(
     } else {
         declare_in(&root, &texts, facts)?
     };
-    Ok((model_with_context(&assembled, Some(facts))?, prefix))
+    let tree = model_with_context(&assembled, Some(facts))?;
+    Ok((tree, prefix, assembled.headers))
 }
 
 /// A saved record already names a canonical path, so no argv probe is needed.

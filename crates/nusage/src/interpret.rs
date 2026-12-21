@@ -736,7 +736,7 @@ pub(crate) fn usage_record(
 }
 
 /// Command paths from `selected` up to the root, innermost first.
-fn path_chain(selected: &nusage_spec::CommandPath) -> Vec<nusage_spec::CommandPath> {
+pub(crate) fn path_chain(selected: &nusage_spec::CommandPath) -> Vec<nusage_spec::CommandPath> {
     let words = selected.words();
     (0..=words.len())
         .rev()
@@ -806,7 +806,7 @@ fn declared_nu_type(node: &nusage_spec::HeaderNode) -> Option<nusage_model::NuTy
     Some(nusage_model::NuType(raw.to_string()))
 }
 
-fn is_task_type_annotation(raw: &str) -> bool {
+pub(crate) fn is_task_type_annotation(raw: &str) -> bool {
     if nusage_spec::is_task_type_name(raw) {
         return true;
     }
@@ -831,11 +831,11 @@ fn is_task_type_annotation(raw: &str) -> bool {
     nusage_spec::is_task_type_name(inner[start..].trim())
 }
 
-fn arg_header_node<'a>(
+pub(crate) fn arg_header_node<'a>(
     header: &'a nusage_spec::Header,
     arg: &usage::SpecArg,
 ) -> Option<&'a nusage_spec::HeaderNode> {
-    header.all_nodes().find(|node| {
+    let matches = |node: &&nusage_spec::HeaderNode| {
         node.name == "arg"
             && node.first.as_deref().is_some_and(|first| {
                 first
@@ -846,14 +846,20 @@ fn arg_header_node<'a>(
                     .trim()
                     == arg.name
             })
-    })
+    };
+    header
+        .nodes
+        .iter()
+        .chain(&header.extra_nodes)
+        .find(matches)
+        .or_else(|| header.all_nodes().find(matches))
 }
 
-fn flag_header_node<'a>(
+pub(crate) fn flag_header_node<'a>(
     header: &'a nusage_spec::Header,
     flag: &usage::SpecFlag,
 ) -> Option<&'a nusage_spec::HeaderNode> {
-    header.all_nodes().find(|node| {
+    let matches = |node: &&nusage_spec::HeaderNode| {
         node.name == "flag"
             && node.first.as_deref().is_some_and(|first| {
                 first.split_whitespace().any(|word| {
@@ -862,7 +868,13 @@ fn flag_header_node<'a>(
                         || flag.short.iter().any(|short| word == format!("-{short}"))
                 })
             })
-    })
+    };
+    header
+        .nodes
+        .iter()
+        .chain(&header.extra_nodes)
+        .find(matches)
+        .or_else(|| header.all_nodes().find(matches))
 }
 
 fn as_bound_arg(

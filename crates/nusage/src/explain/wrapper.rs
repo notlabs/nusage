@@ -100,7 +100,14 @@ pub(crate) fn wrapper(
             trace = candidate;
         }
     }
-    let mut report = trace.document(&argv, 1, None, Vec::new(), Some(&tree));
+    let mut report = trace.document(
+        &argv,
+        1,
+        None,
+        Vec::new(),
+        Some(&tree),
+        Some(&assembled.headers),
+    );
     report["mode"] = json!("wrapper");
     report["original_argv"] = json!(original);
     report["injected"] = json!(injected.clone().collect::<Vec<_>>());

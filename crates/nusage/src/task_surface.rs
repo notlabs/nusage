@@ -81,7 +81,17 @@ impl Surface {
             .filter(|_| self.task.usage_spec.is_none())
     }
 
-    pub fn tree(&self, draft: Option<&[String]>) -> Result<(CommandTree, CommandPath), Diagnostic> {
+    pub fn tree(
+        &self,
+        draft: Option<&[String]>,
+    ) -> Result<
+        (
+            CommandTree,
+            CommandPath,
+            std::collections::BTreeMap<CommandPath, nusage_spec::Header>,
+        ),
+        Diagnostic,
+    > {
         if let Some(script) = self.script_contract() {
             return crate::route::script_tree(script, &self.facts, draft);
         }
@@ -90,13 +100,17 @@ impl Surface {
             .as_deref()
             .map(|path| nusage_spec::declare_in(path, &nusage_spec::Texts::new(), &self.facts))
             .transpose()?;
+        let headers = script
+            .as_ref()
+            .map(|assembled| assembled.headers.clone())
+            .unwrap_or_default();
         let tree = TaskUsage::new(&self.task, &[])?.model(&self.facts, script)?;
-        Ok((tree, CommandPath::root()))
+        Ok((tree, CommandPath::root(), headers))
     }
 
     pub fn model(self) -> Result<String, Diagnostic> {
         let target = Path::new(&self.task.name);
-        let (mut tree, prefix) = self.tree(None)?;
+        let (mut tree, prefix, _) = self.tree(None)?;
         // The encoder needs ancestors but the task only exposes its own subtree.
         tree.commands
             .retain(|c| c.path.words().starts_with(prefix.words()));

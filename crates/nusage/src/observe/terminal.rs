@@ -2,10 +2,9 @@
 
 use nix::{
     errno::Errno,
-    sys::signal::{SigSet, SigmaskHow, Signal},
+    sys::signal::{SigSet, SigmaskHow, Signal, killpg},
     unistd::{Pid, getpgrp, tcgetpgrp, tcsetpgrp},
 };
-use process_wrap::tokio::ChildWrapper;
 use std::io::{self, stdin};
 
 pub(super) struct Foreground(Pid);
@@ -22,22 +21,21 @@ fn group_available(result: io::Result<()>) -> io::Result<bool> {
     }
 }
 
-pub(super) fn give_to(child: &dyn ChildWrapper) -> io::Result<Option<Foreground>> {
+pub(super) fn give_to(group: Option<Pid>) -> io::Result<Option<Foreground>> {
     let observer = getpgrp();
     // A pipe, a separate terminal or a background invocation grants us no control.
     if tcgetpgrp(stdin()) != Ok(observer) {
         return Ok(None);
     }
-    let Some(id) = child.id() else {
+    let Some(group) = group else {
         return Ok(None);
     };
-    let group = Pid::from_raw(id as i32);
     if !group_available(tcsetpgrp(stdin(), group).map_err(Into::into))? {
         return Ok(None);
     }
     let guard = Foreground(observer);
     // An early read can already have stopped this group with SIGTTIN.
-    Ok(group_available(child.signal(Signal::SIGCONT as i32))?.then_some(guard))
+    Ok(group_available(killpg(group, Signal::SIGCONT).map_err(Into::into))?.then_some(guard))
 }
 
 impl Drop for Foreground {
