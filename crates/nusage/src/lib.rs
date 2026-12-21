@@ -312,20 +312,7 @@ fn check_script_file(
                 + 1;
             findings.push(format!("line {line}: {}", call_finding.message));
         }
-        let check_src = match source.split_once('\n') {
-            Some((_, rest)) => format!("{}\n{rest}", analysis.line),
-            None => analysis.line.clone(),
-        };
-        let check_closed_usage =
-            !header_failed && analysis.line[analysis.usage_span.clone()].contains("args: record<");
-        for syntax_err in nusage_nu::check_script_syntax(
-            &check_src,
-            Some(abs),
-            nu_lib_dirs,
-            true,
-            check_closed_usage,
-            &analysis.usage_check_fields,
-        ) {
+        for syntax_err in analysis.syntax_errors {
             if syntax_err.line == 1 && (header_failed || modules_failed) {
                 continue;
             }
@@ -347,25 +334,30 @@ fn check_script_file(
             )?;
         }
         let no_extra = nusage_nu::UsageCheckFields::default();
-        for syntax_err in
-            nusage_nu::check_script_syntax(&source, Some(abs), nu_lib_dirs, false, false, &no_extra)
-        {
+        let mut catalog = nusage_nu::plan::EffectCatalog::with_defaults();
+        for spec_path in specs {
+            catalog.load_spec_file(spec_path);
+        }
+        let static_analysis =
+            nusage_nu::plan::analyze_script_static(&nusage_nu::plan::StaticScriptCheck {
+                parse_source: &source,
+                header_source: &source,
+                file: Some(abs),
+                nu_lib_dirs,
+                catalog: &catalog,
+                has_synthetic_prelude: false,
+                check_closed_usage: false,
+                extra_usage: &no_extra,
+                output_handlers: Vec::new(),
+                collect_calls: false,
+            });
+        for syntax_err in static_analysis.syntax_errors {
             findings.push(format!(
                 "line {} [{}]: {}",
                 syntax_err.line, syntax_err.code, syntax_err.message
             ));
         }
-        let mut catalog = nusage_nu::plan::EffectCatalog::with_defaults();
-        for spec_path in specs {
-            catalog.load_spec_file(spec_path);
-        }
-        nusage_nu::plan::check_script_errors_with_header(
-            &source,
-            &source,
-            Some(abs),
-            nu_lib_dirs,
-            &catalog,
-        )
+        static_analysis.error_diagnostics
     };
     for diag in error_diags {
         if diag.level == "error" {
@@ -500,7 +492,12 @@ fn prelude_with_context(
 /// Serve Nushell's language server for the scripts nusage runs, on standard input and output: `nu --lsp`, with `args` after it, sees a script whose shebang names `nus` with the line [`prelude`] writes in place of its first.
 /// The exit code is Nushell's.
 pub fn lsp(args: &[String]) -> std::io::Result<i32> {
-    lsp::serve(args)
+    lsp::serve_with_specs(args, &[])
+}
+
+/// [`lsp`], pre-loading additional `.usage.kdl` error-catalog spec files into the language server's static analysis.
+pub fn lsp_with_specs(args: &[String], specs: &[PathBuf]) -> std::io::Result<i32> {
+    lsp::serve_with_specs(args, specs)
 }
 
 /// Run as `nu`, as a command wrapper standing in Nushell's place starts it: `nu --lsp` is nusage's language server, through kakehashi when it is on PATH, and anything else is `nu` itself.

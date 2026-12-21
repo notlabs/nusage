@@ -845,21 +845,22 @@ pub(crate) fn parse_mise_header(source: &str) -> MiseHeader {
     header
 }
 
-/// Parse a script in the same lexical scope as the interpreter.
-pub(crate) fn parse_program<'a>(
-    engine_state: &'a EngineState,
-    source: &str,
-    file: Option<&Path>,
-) -> ParsedProgram<'a> {
-    parse_program_with_header(engine_state, source, source, file)
-}
-
 /// Parse a script whose line 1 may contain a synthetic prelude while reading header metadata from `header_source`.
 pub(crate) fn parse_program_with_header<'a>(
     engine_state: &'a EngineState,
     source: &str,
     header_source: &str,
     file: Option<&Path>,
+) -> ParsedProgram<'a> {
+    parse_program_inner(engine_state, source, header_source, file, true)
+}
+
+fn parse_program_inner<'a>(
+    engine_state: &'a EngineState,
+    source: &str,
+    header_source: &str,
+    file: Option<&Path>,
+    bind_host_records: bool,
 ) -> ParsedProgram<'a> {
     let preamble =
         "alias \"attr const\" = echo\nalias \"attr usage\" = echo\nalias \"attr mise\" = echo\n";
@@ -868,8 +869,18 @@ pub(crate) fn parse_program_with_header<'a>(
     let has_synthetic_prelude = source != header_source;
 
     let mut working_set = StateWorkingSet::new(engine_state);
-    let usage_id = host_record(&mut working_set, "usage");
-    let mise_id = host_record(&mut working_set, "mise");
+    if let Some(path) = file {
+        let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let _ = working_set.files.push(abs, Span::unknown());
+    }
+    let (usage_id, mise_id) = if bind_host_records {
+        (
+            host_record(&mut working_set, "usage"),
+            host_record(&mut working_set, "mise"),
+        )
+    } else {
+        (VarId::new(usize::MAX), VarId::new(usize::MAX))
+    };
     let base_offset = working_set.next_span_start();
     let fname = file.map(|f| f.to_string_lossy().into_owned());
     let root_block = nu_parser::parse(
@@ -890,7 +901,7 @@ pub(crate) fn parse_program_with_header<'a>(
     };
 
     let mut nus_mise_id = None;
-    if has_synthetic_prelude {
+    if bind_host_records && has_synthetic_prelude {
         nus_mise_id = find_prelude_nus_mise_var(&working_set, &root_block, mise_id, &line_of_span);
     }
 
@@ -939,6 +950,304 @@ pub(crate) fn parse_program_with_header<'a>(
         local_decls,
         mise_header: parse_mise_header(header_source),
     }
+}
+
+/// Request parameters for a single-pass static analysis over one shared `ParsedProgram`.
+#[derive(Debug, Clone)]
+pub struct StaticScriptCheck<'a> {
+    pub parse_source: &'a str,
+    pub header_source: &'a str,
+    pub file: Option<&'a Path>,
+    pub nu_lib_dirs: &'a [PathBuf],
+    pub catalog: &'a EffectCatalog,
+    pub has_synthetic_prelude: bool,
+    pub check_closed_usage: bool,
+    pub extra_usage: &'a crate::UsageCheckFields,
+    pub output_handlers: Vec<Option<String>>,
+    pub collect_calls: bool,
+}
+
+/// Combined results from a single-pass static analysis over one shared `ParsedProgram`.
+#[derive(Debug, Clone, Default)]
+pub struct StaticScriptAnalysis {
+    pub syntax_errors: Vec<crate::ScriptCheckError>,
+    pub error_diagnostics: Vec<PlanDiagnostic>,
+    pub handler_exits: Vec<(Option<String>, Vec<ExitReturn>)>,
+    pub script_calls: Vec<crate::ScriptCall>,
+}
+
+/// Parse a script once into a shared `ParsedProgram` and run syntax/type checks, `$usage` field checks, typed-error exhaustiveness/propagation checks, per-handler exit-return collection, and optional script-call extraction.
+pub fn analyze_script_static(req: &StaticScriptCheck<'_>) -> StaticScriptAnalysis {
+    let engine = build_engine(req.file, req.nu_lib_dirs);
+    let prog = parse_program_inner(
+        &engine,
+        req.parse_source,
+        req.header_source,
+        req.file,
+        false,
+    );
+    let syntax_errors = check_program_syntax(
+        &prog,
+        req.has_synthetic_prelude,
+        req.check_closed_usage,
+        req.extra_usage,
+    );
+    let error_diagnostics =
+        errors::check_program_errors_with_header(&prog, req.header_source, req.catalog, req.file);
+    let mut handler_exits = Vec::with_capacity(req.output_handlers.len());
+    if prog.working_set.parse_errors.is_empty() {
+        let has_prelude = req.has_synthetic_prelude || req.parse_source != req.header_source;
+        for handler in &req.output_handlers {
+            let exits = outputs::collect_from_program(&prog, handler.as_deref(), has_prelude);
+            handler_exits.push((handler.clone(), exits));
+        }
+    }
+    let script_calls = if req.collect_calls {
+        crate::calls::script_calls_in_block(
+            &prog.working_set,
+            &prog.root_block,
+            &prog.orig_source,
+            prog.base_offset + prog.preamble_len,
+        )
+    } else {
+        Vec::new()
+    };
+    StaticScriptAnalysis {
+        syntax_errors,
+        error_diagnostics,
+        handler_exits,
+        script_calls,
+    }
+}
+
+/// Extract script calls using explicit `NU_LIB_DIRS` instead of ambient process environment variables.
+pub fn script_calls_with_lib_dirs(
+    source: &str,
+    file: &Path,
+    nu_lib_dirs: &[PathBuf],
+) -> Vec<crate::ScriptCall> {
+    crate::calls::script_calls_with_lib_dirs(source, file, nu_lib_dirs)
+}
+
+fn check_program_syntax(
+    prog: &ParsedProgram<'_>,
+    has_synthetic_prelude: bool,
+    check_closed_usage: bool,
+    extra_usage: &crate::UsageCheckFields,
+) -> Vec<crate::ScriptCheckError> {
+    use nu_protocol::Type;
+    use nu_protocol::ast::{CellPath, Expr, Expression, PathMember, Traverse};
+
+    let working_set = &prog.working_set;
+    let content_start = prog.base_offset + prog.preamble_len;
+    let mut errors = Vec::new();
+    for err in &working_set.parse_errors {
+        let span = err.span();
+        if let Some(origin) = working_set.find_file_by_span(span)
+            && origin.covered_span.start != prog.base_offset
+        {
+            let rel = span
+                .start
+                .saturating_sub(origin.covered_span.start)
+                .min(origin.content.len());
+            let imp_line = origin.content[..rel]
+                .iter()
+                .filter(|b| **b == b'\n')
+                .count()
+                + 1;
+            errors.push(crate::ScriptCheckError {
+                line: 1,
+                code: "nu_parse_error",
+                message: format!("{}:{imp_line}: {err}", origin.name),
+            });
+        } else {
+            errors.push(crate::ScriptCheckError {
+                line: prog.line_of(span),
+                code: "nu_parse_error",
+                message: err.to_string(),
+            });
+        }
+    }
+
+    if !has_synthetic_prelude || !check_closed_usage {
+        return errors;
+    }
+
+    let effective_block: &Block = if let [pipe] = prog.root_block.pipelines.as_slice()
+        && let [elem] = pipe.elements.as_slice()
+        && let Expr::Collect(_, inner) = &elem.expr.expr
+        && let Expr::Block(bid) = inner.expr
+    {
+        working_set.get_block(bid)
+    } else {
+        &prog.root_block
+    };
+
+    let mut usage_binding: Option<(VarId, Type)> = None;
+    let mut user_pipelines = Vec::new();
+    for pipe in &effective_block.pipelines {
+        let first_span = pipe.elements.first().map(|e| e.expr.span);
+        let is_preamble = first_span.is_some_and(|s| s.end <= content_start);
+        if is_preamble {
+            continue;
+        }
+        if first_span.is_some_and(|s| prog.line_of(s) == 1) {
+            for elem in &pipe.elements {
+                if let Expr::Call(call) = &elem.expr.expr
+                    && working_set.get_decl(call.decl_id).name() == "let"
+                    && let Some(lhs) = call.positional_iter().next()
+                    && let Some(vid) = lhs.as_var()
+                    && working_set.get_span_contents(lhs.span) == b"usage"
+                {
+                    let ty = working_set.get_variable(vid).ty.clone();
+                    if matches!(ty, Type::Record(_)) {
+                        usage_binding = Some((vid, ty));
+                    }
+                }
+            }
+        } else {
+            user_pipelines.push(pipe.clone());
+        }
+    }
+
+    fn alias_path(
+        ws: &StateWorkingSet<'_>,
+        expr: &Expression,
+        aliases: &BTreeMap<VarId, CellPath>,
+    ) -> Option<CellPath> {
+        match &expr.expr {
+            Expr::Block(id) | Expr::Subexpression(id) => {
+                let [pipe] = ws.get_block(*id).pipelines.as_slice() else {
+                    return None;
+                };
+                let [element] = pipe.elements.as_slice() else {
+                    return None;
+                };
+                alias_path(ws, &element.expr, aliases)
+            }
+            Expr::Collect(_, expr) => alias_path(ws, expr, aliases),
+            Expr::Var(id) => aliases.get(id).cloned(),
+            Expr::FullCellPath(path) => {
+                let mut base = alias_path(ws, &path.head, aliases)?;
+                base.members.extend_from_slice(&path.tail);
+                Some(base)
+            }
+            _ => None,
+        }
+    }
+
+    fn declaration_path(path: &mut CellPath) {
+        let names = match path.members.first() {
+            Some(PathMember::String { val, .. }) if val == "clauses" => 4,
+            Some(PathMember::String { val, .. }) if matches!(val.as_str(), "args" | "flags") => 2,
+            _ => 1,
+        };
+        if let Some((index, _)) = path
+            .members
+            .iter()
+            .enumerate()
+            .filter(|(_, part)| matches!(part, PathMember::String { .. }))
+            .nth(names - 1)
+        {
+            path.members.truncate(index + 1);
+        }
+    }
+
+    fn collect_reads(
+        ws: &StateWorkingSet<'_>,
+        body: &Block,
+        usage: VarId,
+    ) -> Vec<(CellPath, Span)> {
+        let mut aliases = BTreeMap::from([(usage, CellPath::empty())]);
+        let mut nodes = Vec::new();
+        body.flat_map(
+            ws,
+            &|expr| match &expr.expr {
+                Expr::Call(call) if ws.get_decl(call.decl_id).name() == "let" => vec![&expr.expr],
+                Expr::FullCellPath(_) => vec![&expr.expr],
+                _ => Vec::new(),
+            },
+            &mut nodes,
+        );
+        let mut reads = Vec::new();
+        for expr in nodes {
+            if let Expr::Call(call) = expr {
+                let mut args = call.positional_iter();
+                if let Some(id) = args.next().and_then(Expression::as_var)
+                    && let Some(path) = args.next().and_then(|expr| alias_path(ws, expr, &aliases))
+                {
+                    aliases.insert(id, path);
+                }
+            } else if let Expr::FullCellPath(path) = expr
+                && let Some(mut parts) = alias_path(ws, &path.head, &aliases)
+            {
+                let base_len = parts.members.len();
+                parts.members.extend_from_slice(&path.tail);
+                declaration_path(&mut parts);
+                if parts.members.len() > base_len {
+                    let span = parts.members.last().unwrap().span();
+                    reads.push((parts, span));
+                }
+            }
+        }
+        reads
+    }
+
+    if let Some((usage_vid, usage_ty)) = usage_binding {
+        let mut user_block = Block::new();
+        user_block.pipelines = user_pipelines;
+        let mut reads = collect_reads(working_set, &user_block, usage_vid);
+
+        if let Some(main_id) = working_set.find_decl(b"main") {
+            let decl = working_set.get_decl(main_id);
+            let sig = decl.signature();
+            if let [param] = sig.required_positional.as_slice()
+                && sig.optional_positional.is_empty()
+                && sig.rest_positional.is_none()
+                && sig.named.iter().all(|f| f.long == "help")
+                && matches!(param.shape.to_type(), Type::Any | Type::Record(_))
+                && let Some(param_vid) = param.var_id
+                && let Some(bid) = decl.block_id()
+            {
+                let main_block = working_set.get_block(bid);
+                if main_block
+                    .span
+                    .is_some_and(|s| s.start >= content_start && prog.line_of(s) > 1)
+                {
+                    reads.extend(collect_reads(working_set, main_block, param_vid));
+                }
+            }
+        }
+
+        let mut seen = BTreeSet::new();
+        for (field, span) in reads {
+            let valid = usage_ty.follow_cell_path(&field.members).is_some()
+                || (extra_usage.allow_external
+                    && matches!(field.members.as_slice(), [PathMember::String { val, .. }] if val == "external"))
+                || matches!(
+                    field.members.as_slice(),
+                    [
+                        PathMember::String { val: section, .. },
+                        PathMember::String { val: key, .. }
+                    ] if (section == "args" && extra_usage.extra_args.iter().any(|k| k == key))
+                        || (section == "flags"
+                            && extra_usage.extra_flags.iter().any(|k| k == key))
+                );
+            if !valid {
+                let line = prog.line_of(span);
+                let col = field.to_column_name();
+                if seen.insert((line, col.clone())) {
+                    errors.push(crate::ScriptCheckError {
+                        line,
+                        code: "undeclared_usage_field",
+                        message: format!("undeclared field `$usage.{col}`"),
+                    });
+                }
+            }
+        }
+    }
+
+    errors
 }
 
 fn find_prelude_nus_mise_var(
@@ -1623,5 +1932,60 @@ mod input_type_tests {
             check_pipeline_input_type(&json!({}), "closure"),
             InputTypeCheck::Unprovable(_)
         ));
+    }
+
+    #[test]
+    fn analyze_script_static_shares_one_parse_across_checks() {
+        let mut catalog = EffectCatalog::with_defaults();
+        catalog.insert_errors(&["gate", "check"], &["Missing"]);
+        let prelude = "let usage: record<cmd: list<string>, args: record<id: int>, flags: record<>> = ($env.NUS_USAGE? | default \"{}\" | from nuon); let mise: record = {}; let __nus_mise = $mise";
+        let header = "#!/usr/bin/env nus\n#USAGE arg (int)\"<id>\"\nlet _ = $usage.args.typo\nmatch (gate check) {\n  { _tag: \"Ok\", value: $v } => $v\n}\n./helper.nu\n42\n";
+        let parse_src = format!("{prelude}\n{}", header.split_once('\n').unwrap().1);
+        let result = analyze_script_static(&StaticScriptCheck {
+            parse_source: &parse_src,
+            header_source: header,
+            file: Some(Path::new("/tmp/shared-check.nu")),
+            nu_lib_dirs: &[],
+            catalog: &catalog,
+            has_synthetic_prelude: true,
+            check_closed_usage: true,
+            extra_usage: &crate::UsageCheckFields::default(),
+            output_handlers: vec![None],
+            collect_calls: true,
+        });
+        assert!(
+            result
+                .syntax_errors
+                .iter()
+                .any(|e| e.code == "undeclared_usage_field"
+                    && e.message.contains("$usage.args.typo")),
+            "expected undeclared_usage_field: {:?}",
+            result.syntax_errors
+        );
+        assert!(
+            result
+                .error_diagnostics
+                .iter()
+                .any(|d| d.code == "non_exhaustive_result_match" && d.message.contains("Missing")),
+            "expected non_exhaustive_result_match: {:?}",
+            result.error_diagnostics
+        );
+        assert_eq!(result.handler_exits.len(), 1);
+        assert!(
+            result.handler_exits[0]
+                .1
+                .iter()
+                .any(|e| e.ty == nu_protocol::Type::Int),
+            "expected int exit return: {:?}",
+            result.handler_exits
+        );
+        assert!(
+            result
+                .script_calls
+                .iter()
+                .any(|c| matches!(c, crate::ScriptCall::External { head, .. } if head.text == "./helper.nu")),
+            "expected ./helper.nu call: {:?}",
+            result.script_calls
+        );
     }
 }

@@ -392,6 +392,27 @@ fn check_unique_exports(
 const ATTR_PREAMBLE: &str =
     "alias \"attr const\" = echo\nalias \"attr usage\" = echo\nalias \"attr mise\" = echo\n";
 
+fn relative_between(base: &Path, target: &Path) -> Option<PathBuf> {
+    let base_comps: Vec<_> = base.components().collect();
+    let target_comps: Vec<_> = target.components().collect();
+    let common = base_comps
+        .iter()
+        .zip(&target_comps)
+        .take_while(|(a, b)| a == b)
+        .count();
+    if common == 0 {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for _ in common..base_comps.len() {
+        out.push("..");
+    }
+    for comp in &target_comps[common..] {
+        out.push(comp.as_os_str());
+    }
+    Some(out)
+}
+
 /// Parse the module as [`check_module`] describes and hand the parsed state to `read`, or all parse errors attributed to their originating file and line.
 fn with_module<T>(
     name: &str,
@@ -418,6 +439,12 @@ fn with_module<T>(
             let name = path.to_string_lossy();
             let id = working_set.add_file(&name, contents.as_bytes());
             let _ = working_set.add_virtual_path(name.into_owned(), VirtualPath::File(id));
+            if let Some(rel) = relative_between(&dir, &path)
+                && rel.starts_with("..")
+            {
+                let alias = dir.join(rel).to_string_lossy().into_owned();
+                let _ = working_set.add_virtual_path(alias, VirtualPath::File(id));
+            }
         }
     }
     let prefix = format!("module {} {{\n", crate::word(name));
@@ -555,6 +582,7 @@ pub(crate) fn host_record(working_set: &mut StateWorkingSet<'_>, name: &str) -> 
 }
 
 /// What a wrapper needs to supply when it runs a script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScriptBindings {
     pub has_main: bool,
     pub main_takes_arg: bool,
@@ -568,6 +596,23 @@ pub fn script_bindings(source: &str) -> ScriptBindings {
 
 /// Stage the actual file so Nu resolves nested `use`, `source`, and `run` paths relative to it and active `NU_LIB_DIRS`, with attribute aliases enabled.
 pub fn script_bindings_at(path: &Path, source: &str) -> Result<ScriptBindings, SyntaxError> {
+    let mut nu_lib_dirs = Vec::new();
+    if let Some(raw_dirs) = std::env::var_os("NU_LIB_DIRS") {
+        for dir in std::env::split_paths(&raw_dirs) {
+            if !dir.as_os_str().is_empty() && !nu_lib_dirs.contains(&dir) {
+                nu_lib_dirs.push(dir);
+            }
+        }
+    }
+    script_bindings_at_with_lib_dirs(path, source, &nu_lib_dirs)
+}
+
+/// Like [`script_bindings_at`], with explicit `NU_LIB_DIRS` instead of reading the ambient environment.
+pub fn script_bindings_at_with_lib_dirs(
+    path: &Path,
+    source: &str,
+    nu_lib_dirs: &[PathBuf],
+) -> Result<ScriptBindings, SyntaxError> {
     let path = std::path::absolute(path).map_err(|err| SyntaxError(err.to_string()))?;
     let mut engine_state = ENGINE.clone();
     let dir = path
@@ -579,14 +624,13 @@ pub fn script_bindings_at(path: &Path, source: &str) -> Result<ScriptBindings, S
         "PWD".into(),
         Value::string(dir.to_string_lossy(), Span::unknown()),
     );
-    if let Some(raw_dirs) = std::env::var_os("NU_LIB_DIRS") {
-        let dirs: Vec<Value> = std::env::split_paths(&raw_dirs)
-            .filter(|d| !d.as_os_str().is_empty() && d.is_dir())
-            .map(|d| Value::string(d.to_string_lossy(), Span::unknown()))
-            .collect();
-        if !dirs.is_empty() {
-            engine_state.add_env_var("NU_LIB_DIRS".into(), Value::list(dirs, Span::unknown()));
-        }
+    let dirs: Vec<Value> = nu_lib_dirs
+        .iter()
+        .filter(|d| !d.as_os_str().is_empty() && d.is_dir())
+        .map(|d| Value::string(d.to_string_lossy(), Span::unknown()))
+        .collect();
+    if !dirs.is_empty() {
+        engine_state.add_env_var("NU_LIB_DIRS".into(), Value::list(dirs, Span::unknown()));
     }
     let mut working_set = StateWorkingSet::new(&engine_state);
     working_set

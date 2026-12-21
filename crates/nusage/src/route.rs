@@ -227,7 +227,11 @@ impl Route {
 
     /// Resolve only the providers reached by a nested command's literal prefix.
     /// The remaining arguments belong to Nu, so they may be absent from this partial parse.
-    pub fn shadows(&mut self, texts: &Texts) -> Result<CommandTree, Diagnostic> {
+    pub fn shadows(
+        &mut self,
+        texts: &Texts,
+        views: &mut Vec<nusage_model::HandlerView>,
+    ) -> Result<CommandTree, Diagnostic> {
         if self
             .assembled
             .unresolved
@@ -250,12 +254,7 @@ impl Route {
                 }
             }
         }
-        nusage_model::model_with_handlers(
-            &self.assembled,
-            Some(&self.facts),
-            texts,
-            &mut Vec::new(),
-        )
+        nusage_model::model_with_handlers(&self.assembled, Some(&self.facts), texts, views)
     }
 }
 

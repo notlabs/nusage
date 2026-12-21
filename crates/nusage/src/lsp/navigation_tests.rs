@@ -34,7 +34,7 @@ fn assert_definition(
             "position": {"line": line, "character": character},
         },
     }));
-    assert!(routed.to_nu.is_none(), "forwarded {:?}", routed.to_nu);
+    assert!(routed.to_nu.is_empty(), "forwarded {:?}", routed.to_nu);
     assert_eq!(
         routed.to_editor,
         [json!({

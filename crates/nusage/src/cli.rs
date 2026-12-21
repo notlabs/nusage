@@ -854,6 +854,9 @@ pub struct Inspect {
     /// Supply template, task type and mount facts as JSON
     #[usage(long)]
     context_json: Option<String>,
+    /// Additional `.usage.kdl` spec files declaring `nusage-error` contracts
+    #[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("kdl"))]
+    spec: Vec<PathBuf>,
     /// The script whose shebang names `nus`
     #[usage(value_hint = usage_rs::ValueHint::FilePath)]
     script: PathBuf,
@@ -863,9 +866,12 @@ impl Run for Inspect {
     type Output = Result<(), String>;
 
     fn run(self) -> Self::Output {
-        let inspection =
-            crate::inspect::with_context(&self.script, &facts(self.context_json.as_deref())?)
-                .map_err(|e| e.to_string())?;
+        let inspection = crate::inspect::with_context(
+            &self.script,
+            &facts(self.context_json.as_deref())?,
+            &self.spec,
+        )
+        .map_err(|e| e.to_string())?;
         println!(
             "{}",
             serde_json::to_string_pretty(&inspection).map_err(|e| e.to_string())?
@@ -1101,6 +1107,9 @@ impl Run for Search {
 /// Arguments after `--` go to `nu --lsp`.
 #[derive(Args)]
 pub struct Lsp {
+    /// Additional `.usage.kdl` spec files declaring `nusage-error` contracts
+    #[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("kdl"))]
+    spec: Vec<PathBuf>,
     /// Arguments for `nu --lsp`, such as `--config <file>`
     args: Vec<String>,
 }
@@ -1109,7 +1118,7 @@ impl Run for Lsp {
     type Output = Result<(), String>;
 
     fn run(self) -> Self::Output {
-        let code = crate::lsp(&self.args).map_err(|err| err.to_string())?;
+        let code = crate::lsp_with_specs(&self.args, &self.spec).map_err(|err| err.to_string())?;
         std::process::exit(code)
     }
 }

@@ -970,6 +970,7 @@ pub(crate) fn plan_with_draft_in(
             &source,
             &mod_ctx,
             explicit_spec_ctx.as_ref(),
+            &nu_lib_dirs,
             &mut catalog,
             &mut callee_sources,
             &mut visited,
@@ -1292,30 +1293,34 @@ fn validate_pipeline_input_schema(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_script_preludes(
     script: &Path,
     source: &str,
     mod_ctx: &crate::modules::Context,
     explicit_spec_ctx: Option<&nusage_spec::SpecContext>,
+    nu_lib_dirs: &[PathBuf],
     catalog: &mut EffectCatalog,
     callee_sources: &mut BTreeMap<PathBuf, nusage_nu::plan::CalleeSource>,
     visited: &mut std::collections::HashSet<PathBuf>,
 ) -> String {
-    let parsed_calls = nusage_nu::script_calls(source, script);
+    let parsed_calls = nusage_nu::script_calls_with_lib_dirs(source, script, nu_lib_dirs);
     let implicit_mods = mod_ctx
         .implicit_from_calls(&parsed_calls)
         .unwrap_or_default();
     let mut host = crate::mise_host::Resolver::default();
     let mut scanned = crate::calls::scan_from_calls(
         script,
+        source,
         &parsed_calls,
         &Texts::new(),
         explicit_spec_ctx,
         &mut host,
+        None,
     );
     let mut shadow_targets: Vec<PathBuf> = Vec::new();
     for shadow in &scanned.shadows {
-        let words: Vec<&str> = shadow.name.split_whitespace().collect();
+        let words: Vec<&str> = shadow.words.iter().map(String::as_str).collect();
         let tags: Vec<&str> = shadow
             .command
             .errors
@@ -1337,6 +1342,8 @@ fn collect_script_preludes(
         explicit_spec_ctx,
         &mut host,
         &mut needs_mise_output,
+        Some(nu_lib_dirs),
+        None,
     )
     .unwrap_or_default();
     let parse_source = if !implicit_mods.is_empty() || !shadow_defs.is_empty() {
@@ -1369,6 +1376,7 @@ fn collect_script_preludes(
                 &child_raw,
                 mod_ctx,
                 explicit_spec_ctx,
+                nu_lib_dirs,
                 catalog,
                 callee_sources,
                 visited,
@@ -1422,4 +1430,72 @@ pub fn parse_kv(raw: &str) -> Result<(String, JVal), String> {
     };
     let val = serde_json::from_str::<JVal>(v).unwrap_or_else(|_| JVal::String(v.to_string()));
     Ok((k.to_string(), val))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_respects_explicit_nu_lib_dirs_and_spaced_shadow_errors() {
+        let dir = std::env::temp_dir().join(format!("nusage-plan-libdirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        // Module in `lib` defines a local command named `./shadowed.nu` so when `lib` is in `nu_lib_dirs`,
+        // `./shadowed.nu` is NOT treated as an external script call.
+        std::fs::write(
+            lib.join("override.nu"),
+            "export def \"./shadowed.nu\" [] { 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("shadowed.nu"),
+            "#!/usr/bin/env nus\n#NUSAGE nusage-error \"RealScriptFail\"\n{_tag: \"Ok\", value: 1}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("my helper.nu"),
+            "#!/usr/bin/env nus\n#NUSAGE nusage-error \"SpacedHelperFail\"\n{_tag: \"Ok\", value: 2}\n",
+        )
+        .unwrap();
+        let caller = dir.join("caller.nu");
+        std::fs::write(
+            &caller,
+            "#!/usr/bin/env nus\nuse override.nu *\n./shadowed.nu\nmatch (nu \"./my helper.nu\") {\n    { _tag: \"Ok\", value: $v } => $v\n}\n",
+        )
+        .unwrap();
+
+        let ctx = MiseContext {
+            nu_lib_dirs: vec![lib],
+            ..MiseContext::default()
+        };
+        let report = plan(
+            &caller,
+            &PlanOptions {
+                context: Some(ctx),
+                ..PlanOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "non_exhaustive_result_match"
+                    && d.message.contains("SpacedHelperFail")),
+            "expected SpacedHelperFail via shadow.words: {:?}",
+            report.diagnostics
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .all(|d| !d.message.contains("RealScriptFail")),
+            "explicit nu_lib_dirs must resolve `use override.nu *` and prevent shadowing `./shadowed.nu`: {:?}",
+            report.diagnostics
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

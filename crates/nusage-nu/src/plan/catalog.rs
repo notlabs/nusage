@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use nusage_spec::effect::parse_catalog_kdl;
 use nusage_spec::errors::{effective_errors, parse_catalog_kdl as parse_errors_catalog_kdl};
@@ -660,15 +661,24 @@ pub struct EffectCatalog {
     authoritative_errors: std::collections::BTreeSet<CommandPath>,
 }
 
+static DEFAULT_CATALOG: LazyLock<EffectCatalog> = LazyLock::new(|| {
+    let mut cat = EffectCatalog::default();
+    let _ = cat.load_kdl(
+        DEFAULT_CATALOG_KDL,
+        Path::new("<builtin-catalog.usage.kdl>"),
+    );
+    cat
+});
+
 impl EffectCatalog {
     /// Create a catalog pre-seeded with standard workspace & core CLI effects.
     pub fn with_defaults() -> Self {
-        let mut cat = Self::default();
-        let _ = cat.load_kdl(
-            DEFAULT_CATALOG_KDL,
-            Path::new("<builtin-catalog.usage.kdl>"),
-        );
-        cat
+        DEFAULT_CATALOG.clone()
+    }
+
+    /// Borrow the cached built-in default effect catalog without cloning.
+    pub fn defaults() -> &'static Self {
+        &DEFAULT_CATALOG
     }
 
     /// Merge `nusage-effect`, `nusage-require`, and `nusage-error` declarations from a KDL string (either a multi-tool catalog or a single binary's `.usage.kdl`).
@@ -966,16 +976,7 @@ impl EffectCatalog {
         if self.errors.is_empty() && self.authoritative_errors.is_empty() {
             return None;
         }
-        let subwords: Vec<String> = args
-            .iter()
-            .take_while(|a| !a.starts_with('-') && !a.starts_with('$') && *a != "<unknown>")
-            .take(4)
-            .cloned()
-            .collect();
-        let mut full = Vec::with_capacity(subwords.len() + 1);
-        full.push(bin.to_string());
-        full.extend(subwords);
-        let path = CommandPath(full);
+        let path = self.match_error_command_path(bin, args);
         let resolved: Vec<String> =
             match effective_errors(&self.errors, &path, Path::new("<catalog>")) {
                 Ok(specs) => specs.into_iter().map(|e| e.tag).collect(),
@@ -991,6 +992,58 @@ impl EffectCatalog {
             }
         }
         None
+    }
+
+    fn has_error_path_prefix(&self, prefix: &[String]) -> bool {
+        self.errors
+            .keys()
+            .chain(self.authoritative_errors.iter())
+            .any(|p| p.words().starts_with(prefix))
+    }
+
+    fn match_error_command_path(&self, bin: &str, args: &[String]) -> CommandPath {
+        let mut path = vec![bin.to_string()];
+        let mut i = 0;
+        let mut matched_subwords = 0usize;
+        while i < args.len() && matched_subwords < 4 {
+            let tok = &args[i];
+            if tok == "--" || tok == "<unknown>" || tok.starts_with('$') {
+                break;
+            }
+            if tok.starts_with('-') && tok != "-" {
+                if tok.contains('=') {
+                    i += 1;
+                    continue;
+                }
+                if let Some(next) = args.get(i + 1)
+                    && next != "--"
+                    && next != "<unknown>"
+                    && !next.starts_with('-')
+                    && !next.starts_with('$')
+                {
+                    let mut candidate = path.clone();
+                    candidate.push(next.clone());
+                    if self.has_error_path_prefix(&candidate) {
+                        i += 1;
+                    } else {
+                        i += 2;
+                    }
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            let mut candidate = path.clone();
+            candidate.push(tok.clone());
+            if self.has_error_path_prefix(&candidate) {
+                path = candidate;
+                matched_subwords += 1;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        CommandPath(path)
     }
 
     /// Insert declared capability requirements for a command path directly (useful in tests).
@@ -2107,5 +2160,47 @@ cmd "custom" effect="read" {
         assert_eq!(cat.resolve("mounted", &s(&["ok"])).kind, EffectKind::Read);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_catalog_is_cached_in_lazylock() {
+        assert!(std::ptr::eq(
+            EffectCatalog::defaults(),
+            EffectCatalog::defaults()
+        ));
+        let cloned = EffectCatalog::with_defaults();
+        assert_eq!(
+            EffectCatalog::defaults().resolve("git", &s(&["status"])),
+            cloned.resolve("git", &s(&["status"]))
+        );
+    }
+
+    #[test]
+    fn lookup_errors_resolves_across_leading_flags_and_spaced_script_paths() {
+        let mut cat = EffectCatalog::default();
+        cat.set_errors(&["./tool/mod.nu", "deploy"], &["DeployFailed"]);
+        cat.set_errors(&["nu", "./my script.nu"], &["SpacedFailed"]);
+
+        assert_eq!(
+            cat.lookup_errors("./tool/mod.nu", &s(&["-v", "deploy", "prod"])),
+            Some(s(&["DeployFailed"]))
+        );
+        assert_eq!(
+            cat.lookup_errors("./tool/mod.nu", &s(&["-c", "prod.toml", "deploy", "prod"])),
+            Some(s(&["DeployFailed"]))
+        );
+        assert_eq!(
+            cat.lookup_errors("./tool/mod.nu", &s(&["--config=prod.toml", "deploy"])),
+            Some(s(&["DeployFailed"]))
+        );
+        // After `--`, tokens are positionals and never match subcommands.
+        assert_eq!(
+            cat.lookup_errors("./tool/mod.nu", &s(&["--", "deploy"])),
+            None
+        );
+        assert_eq!(
+            cat.lookup_errors("nu", &s(&["./my script.nu", "world"])),
+            Some(s(&["SpacedFailed"]))
+        );
     }
 }

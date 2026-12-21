@@ -338,3 +338,64 @@ fn nus_check_usage_external_hidden_and_ancestor_bindings() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn nus_check_and_inspect_share_error_and_output_diagnostics() {
+    let dir = temp_dir("shared-pipeline");
+    let spec = dir.join("gate.usage.kdl");
+    fs::write(
+        &spec,
+        "name \"gate\"\nbin \"gate\"\ncmd \"check\" {\n    nusage-error \"Blocked\" code=2 channel=\"none\"\n}\n",
+    )
+    .unwrap();
+
+    let script = dir.join("check_shared.nu");
+    fs::write(
+        &script,
+        "#!/usr/bin/env nus\n#USAGE output (int)\"nuon\" default=#true\nmatch (gate check) {\n    { _tag: \"Ok\", value: $v } => $v\n}\n\"not_an_int\"\n",
+    )
+    .unwrap();
+
+    let nus = env!("CARGO_BIN_EXE_nus");
+    let check_out = Command::new(nus)
+        .args(["check", "--spec"])
+        .arg(&spec)
+        .arg(&script)
+        .output()
+        .unwrap();
+    assert!(!check_out.status.success());
+    let check_stderr = String::from_utf8_lossy(&check_out.stderr);
+    assert!(
+        check_stderr.contains("non_exhaustive_result_match") && check_stderr.contains("Blocked"),
+        "{check_stderr}"
+    );
+    assert!(
+        check_stderr.contains("output_type_mismatch"),
+        "{check_stderr}"
+    );
+
+    let inspect_out = Command::new(nus)
+        .args(["inspect", "--spec"])
+        .arg(&spec)
+        .arg(&script)
+        .output()
+        .unwrap();
+    assert!(
+        inspect_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inspect_out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&inspect_out.stdout).unwrap();
+    let codes: Vec<&str> = report["error_diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["code"].as_str())
+        .collect();
+    assert!(
+        codes.contains(&"non_exhaustive_result_match") && codes.contains(&"output_type_mismatch"),
+        "expected nus inspect to report the exact same error_diagnostics as nus check: {report}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
