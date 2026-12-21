@@ -1437,5 +1437,257 @@ fn plan_strict_rejects_graphql_usage_generated_raw_query_mutations_and_honors_sp
             .contains(&"/tmp/spec.kdl".to_string())
     );
 
+    // 5. Global flags (`--verbose`, `--endpoint <url>`) on a raw GraphQL spec combined with a
+    //    weaker root `nusage-effect "read" authority="workspace"` (in EITHER load order) must
+    //    NEVER weaken `^gql --verbose query "mutation { deleteAll }"` below `unknown`/`network`.
+    let gql_global_spec = dir.join("gql-global.usage.kdl");
+    std::fs::write(
+        &gql_global_spec,
+        r#"bin "gql"
+flag "-v --verbose" global=#true
+flag "--endpoint <url>" global=#true
+cmd "query" {
+    arg "<query>"
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("gql-global.graphql.kdl"),
+        "endpoint \"https://api.example.com/graphql\"\ncmd \"query\" raw=#true {\n    query_arg \"query\"\n}\n",
+    )
+    .unwrap();
+    let gql_root_weak = dir.join("gql-root-weak.usage.kdl");
+    std::fs::write(
+        &gql_root_weak,
+        "bin \"gql\"\nnusage-effect \"read\" authority=\"workspace\"\n",
+    )
+    .unwrap();
+    let gql_verbose_script = dir.join("gql_verbose_mutate.nu");
+    std::fs::write(
+        &gql_verbose_script,
+        "#!/usr/bin/env nus\n^gql --verbose query \"mutation { deleteAll }\"\n",
+    )
+    .unwrap();
+    let gql_endpoint_script = dir.join("gql_endpoint_mutate.nu");
+    std::fs::write(
+        &gql_endpoint_script,
+        "#!/usr/bin/env nus\n^gql --endpoint https://api.example.com/graphql query \"mutation { deleteAll }\"\n",
+    )
+    .unwrap();
+    for (label, spec_order) in [
+        ("global_then_root", [&gql_global_spec, &gql_root_weak]),
+        ("root_then_global", [&gql_root_weak, &gql_global_spec]),
+    ] {
+        for (script_label, script_path) in [
+            ("verbose", &gql_verbose_script),
+            ("endpoint", &gql_endpoint_script),
+        ] {
+            let rep = plan(
+                script_path,
+                &PlanOptions {
+                    specs: spec_order.iter().map(|p| (*p).clone()).collect(),
+                    tools: vec!["gql".into()],
+                    workspace_root: Some(dir.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                rep.static_audit.verdict, "unknown",
+                "{label}/{script_label}"
+            );
+            assert_eq!(
+                rep.partial_eval.verdict, "unknown",
+                "{label}/{script_label}"
+            );
+            assert_eq!(
+                rep.analysis.effect_status,
+                EffectStatus::Unknown,
+                "{label}/{script_label}"
+            );
+            assert_eq!(
+                rep.partial_eval.concrete_calls[0].authority, "network",
+                "{label}/{script_label}"
+            );
+
+            let strict = Command::new(env!("CARGO_BIN_EXE_nus"))
+                .args([
+                    "plan",
+                    "--strict",
+                    "--tool",
+                    "gql",
+                    "--spec",
+                    spec_order[0].to_str().unwrap(),
+                    "--spec",
+                    spec_order[1].to_str().unwrap(),
+                    script_path.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                !strict.status.success(),
+                "{label}/{script_label}: nus plan --strict must reject global-flagged raw GraphQL mutation: stdout={}",
+                String::from_utf8_lossy(&strict.stdout)
+            );
+        }
+    }
+
+    // 6. Implicit `git diff` external paths without `--no-index` escalate as external-fs reads,
+    //    while pure git refspecs (`HEAD~ HEAD`, `main..HEAD`) remain workspace reads.
+    let git_implicit_ext = dir.join("git_diff_implicit_ext.nu");
+    std::fs::write(
+        &git_implicit_ext,
+        "#!/usr/bin/env nus\n^git diff /etc/hosts /dev/null\n",
+    )
+    .unwrap();
+    let git_ext_rep = plan(
+        &git_implicit_ext,
+        &PlanOptions {
+            tools: vec!["git".into()],
+            workspace_root: Some(dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(git_ext_rep.static_audit.verdict, "observe");
+    assert_eq!(git_ext_rep.partial_eval.verdict, "observe");
+    assert_eq!(
+        git_ext_rep.partial_eval.concrete_calls[0].authority,
+        "external-fs"
+    );
+    assert!(
+        git_ext_rep
+            .partial_eval
+            .concrete_reads
+            .contains(&"/etc/hosts".to_string())
+    );
+    assert!(
+        git_ext_rep
+            .partial_eval
+            .concrete_reads
+            .contains(&"/dev/null".to_string())
+    );
+    let git_ext_cli = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "plan",
+            "--strict",
+            "--tool",
+            "git",
+            "--workspace",
+            dir.to_str().unwrap(),
+            git_implicit_ext.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        git_ext_cli.status.success(),
+        "external-fs observe has known effects: stderr={}",
+        String::from_utf8_lossy(&git_ext_cli.stderr)
+    );
+    let git_ext_json: serde_json::Value = serde_json::from_slice(&git_ext_cli.stdout).unwrap();
+    assert_eq!(git_ext_json["partial_eval"]["verdict"], json!("observe"));
+    assert_eq!(
+        git_ext_json["partial_eval"]["concrete_calls"][0]["authority"],
+        json!("external-fs")
+    );
+    assert_eq!(
+        git_ext_json["partial_eval"]["concrete_reads"],
+        json!(["/dev/null", "/etc/hosts"])
+    );
+
+    for (file, body) in [
+        (
+            "git_diff_refs.nu",
+            "#!/usr/bin/env nus\n^git diff HEAD~ HEAD\n",
+        ),
+        (
+            "git_diff_range.nu",
+            "#!/usr/bin/env nus\n^git diff main..HEAD\n",
+        ),
+    ] {
+        let p = dir.join(file);
+        std::fs::write(&p, body).unwrap();
+        let rep = plan(
+            &p,
+            &PlanOptions {
+                tools: vec!["git".into()],
+                workspace_root: Some(dir.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.static_audit.verdict, "workspace", "{file}");
+        assert_eq!(rep.partial_eval.verdict, "workspace", "{file}");
+        assert_eq!(
+            rep.partial_eval.concrete_calls[0].authority, "workspace",
+            "{file}"
+        );
+        assert!(rep.partial_eval.concrete_reads.is_empty(), "{file}");
+
+        let strict = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args([
+                "plan",
+                "--strict",
+                "--tool",
+                "git",
+                "--workspace",
+                dir.to_str().unwrap(),
+                p.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            strict.status.success(),
+            "{file}: workspace-safe git diff should pass strict mode: stderr={}",
+            String::from_utf8_lossy(&strict.stderr)
+        );
+    }
+
+    // 7. Computed dynamic `usage generate` flags before `--` must escalate to `unknown` and fail `--strict`.
+    for (file, body) in [
+        (
+            "usage_gen_json_dyn.nu",
+            "#!/usr/bin/env nus\n^usage generate json -f spec.kdl ([\"--view=demo\"] | reverse | first)\n",
+        ),
+        (
+            "usage_gen_comp_dyn.nu",
+            "#!/usr/bin/env nus\n^usage generate completion bash demo -f spec.kdl ([\"--install\"] | reverse | first)\n",
+        ),
+    ] {
+        let p = dir.join(file);
+        std::fs::write(&p, body).unwrap();
+        let rep = plan(
+            &p,
+            &PlanOptions {
+                tools: vec!["usage".into()],
+                workspace_root: Some(dir.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.static_audit.verdict, "unknown", "{file}");
+        assert_eq!(rep.partial_eval.verdict, "unknown", "{file}");
+        assert_eq!(rep.analysis.effect_status, EffectStatus::Unknown, "{file}");
+
+        let strict = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args([
+                "plan",
+                "--strict",
+                "--tool",
+                "usage",
+                "--workspace",
+                dir.to_str().unwrap(),
+                p.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !strict.status.success(),
+            "{file}: nus plan --strict must reject computed dynamic usage generate flags: stdout={}",
+            String::from_utf8_lossy(&strict.stdout)
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

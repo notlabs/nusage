@@ -62,6 +62,7 @@ struct AuditCtx<'a> {
     workspace_root: &'a str,
     nu_lib_dirs: &'a [PathBuf],
     visiting: HashSet<DeclId>,
+    visiting_blocks: HashSet<BlockId>,
     visited_files: HashSet<PathBuf>,
     closure_vars: HashMap<VarId, Vec<BlockId>>,
     at_entrypoint_pipeline_head: bool,
@@ -111,6 +112,7 @@ pub(crate) fn analyze_static(
             workspace_root,
             nu_lib_dirs,
             visiting: HashSet::from([decl_id]),
+            visiting_blocks: HashSet::new(),
             visited_files: initial_files.clone(),
             closure_vars: HashMap::new(),
             at_entrypoint_pipeline_head: false,
@@ -187,6 +189,7 @@ pub(crate) fn analyze_static(
         workspace_root,
         nu_lib_dirs,
         visiting: HashSet::new(),
+        visiting_blocks: HashSet::new(),
         visited_files: initial_files,
         closure_vars: HashMap::new(),
         at_entrypoint_pipeline_head: false,
@@ -264,13 +267,6 @@ fn walk_entrypoint_block(
     state: &mut AuditState,
 ) {
     let block = ctx.prog.working_set.get_block(bid).clone();
-    if block.pipelines.len() == 1
-        && block.pipelines[0].elements.len() == 1
-        && let Expr::Closure(inner) = block.pipelines[0].elements[0].expr.expr
-    {
-        walk_entrypoint_block(ctx, inner, guard, state);
-        return;
-    }
     walk_block_ref(ctx, &block, guard, state, false, true);
 }
 
@@ -1057,13 +1053,75 @@ fn walk_call(
         return;
     }
 
-    // Handle `do <closure>` — walk any statically bound closure target (literal or tracked via
-    // `closure_vars`); dynamic closure values cannot be bounded statically.
+    // Handle `do <closure>` — bind closure arguments to the target's parameters and walk any
+    // statically bound closure target (literal or tracked via `closure_vars`); dynamic closure
+    // values cannot be bounded statically.
     if name == "do" {
-        let target_expr = call.positional_iter().next();
+        let mut target_expr: Option<&Expression> = None;
+        let mut extra_pos_args: Vec<&Expression> = Vec::new();
+        let mut extra_spread_args: Vec<&Expression> = Vec::new();
+        for arg in &call.arguments {
+            match arg {
+                Argument::Positional(e) | Argument::Unknown(e) => {
+                    if target_expr.is_none() {
+                        target_expr = Some(e);
+                    } else {
+                        extra_pos_args.push(e);
+                    }
+                }
+                Argument::Spread(e) => {
+                    if target_expr.is_none() {
+                        target_expr = Some(e);
+                    } else {
+                        extra_spread_args.push(e);
+                    }
+                }
+                Argument::Named(_) => {}
+            }
+        }
         if let Some(e) = target_expr {
             for cb_bid in collect_expr_closures(ctx, e) {
-                walk_block(ctx, cb_bid, guard, state);
+                if ctx.visiting_blocks.insert(cb_bid) {
+                    let sig = ctx.prog.working_set.get_block(cb_bid).signature.clone();
+                    let saved_closures = ctx.closure_vars.clone();
+                    let mut rest_closures: Vec<BlockId> = Vec::new();
+                    for (p_idx, arg_expr) in extra_pos_args.iter().enumerate() {
+                        let closures = collect_expr_closures(ctx, arg_expr);
+                        if closures.is_empty() {
+                            continue;
+                        }
+                        if let Some(var_id) = sig
+                            .required_positional
+                            .iter()
+                            .chain(sig.optional_positional.iter())
+                            .nth(p_idx)
+                            .and_then(|p| p.var_id)
+                        {
+                            ctx.closure_vars.insert(var_id, closures);
+                        } else {
+                            for bid in closures {
+                                if !rest_closures.contains(&bid) {
+                                    rest_closures.push(bid);
+                                }
+                            }
+                        }
+                    }
+                    for spread_expr in &extra_spread_args {
+                        for bid in collect_expr_closures(ctx, spread_expr) {
+                            if !rest_closures.contains(&bid) {
+                                rest_closures.push(bid);
+                            }
+                        }
+                    }
+                    if !rest_closures.is_empty()
+                        && let Some(rest_var) = sig.rest_positional.as_ref().and_then(|p| p.var_id)
+                    {
+                        ctx.closure_vars.insert(rest_var, rest_closures);
+                    }
+                    walk_block(ctx, cb_bid, guard, state);
+                    ctx.closure_vars = saved_closures;
+                    ctx.visiting_blocks.remove(&cb_bid);
+                }
             }
         }
         let is_literal_closure =
@@ -1383,6 +1441,7 @@ fn audit_run_child(
         workspace_root: ctx.workspace_root,
         nu_lib_dirs: ctx.nu_lib_dirs,
         visiting: HashSet::new(),
+        visiting_blocks: HashSet::new(),
         visited_files: ctx.visited_files.clone(),
         closure_vars: HashMap::new(),
         at_entrypoint_pipeline_head: false,

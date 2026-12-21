@@ -755,6 +755,44 @@ enum EntrySource {
 struct FlagArities {
     bool_flags: BTreeSet<String>,
     value_flags: BTreeSet<String>,
+    /// Flags whose arity disagreed across multiple loaded specs (treated as unrecognized/ambiguous).
+    ambiguous_flags: BTreeSet<String>,
+}
+
+impl FlagArities {
+    fn merge(&mut self, other: Self) {
+        self.ambiguous_flags.extend(other.ambiguous_flags);
+        for f in other.bool_flags {
+            if self.ambiguous_flags.contains(&f) {
+                continue;
+            }
+            if self.value_flags.remove(&f) {
+                self.ambiguous_flags.insert(f);
+            } else {
+                self.bool_flags.insert(f);
+            }
+        }
+        for f in other.value_flags {
+            if self.ambiguous_flags.contains(&f) {
+                continue;
+            }
+            if self.bool_flags.remove(&f) {
+                self.ambiguous_flags.insert(f);
+            } else {
+                self.value_flags.insert(f);
+            }
+        }
+        for f in &self.ambiguous_flags {
+            self.bool_flags.remove(f);
+            self.value_flags.remove(f);
+        }
+    }
+}
+
+struct ResolvedCommandPath {
+    checkpoints: Vec<(Vec<String>, usize, usize)>,
+    prefix_flags: Vec<String>,
+    ambiguous_before_dd: bool,
 }
 
 /// Merged CLI effect, requirement, and declared-error catalog keyed by command word sequence (e.g. `["jj", "git", "fetch"]`).
@@ -934,6 +972,8 @@ impl EffectCatalog {
             }
         }
 
+        let mut command_aliases: Vec<(CommandPath, CommandPath)> = Vec::new();
+
         if let (Some(assembled), Some(bin_name)) = (&assembled, &bin) {
             let mut stack = vec![(vec![bin_name.clone()], &assembled.spec.cmd, Vec::new())];
             while let Some((words, cmd, inherited_globals)) = stack.pop() {
@@ -960,7 +1000,9 @@ impl EffectCatalog {
                 }
                 if !arities.bool_flags.is_empty() || !arities.value_flags.is_empty() {
                     self.flag_arities
-                        .insert(CommandPath(words.clone()), arities);
+                        .entry(CommandPath(words.clone()))
+                        .or_default()
+                        .merge(arities);
                 }
 
                 let cmd_path = CommandPath(words.clone());
@@ -1010,6 +1052,17 @@ impl EffectCatalog {
                 for (sub_name, sub_cmd) in &cmd.subcommands {
                     let mut child_words = words.clone();
                     child_words.push(sub_name.clone());
+                    let canonical = CommandPath(child_words.clone());
+                    for alias in &sub_cmd.aliases {
+                        let mut alias_words = words.clone();
+                        alias_words.push(alias.clone());
+                        let alias_path = CommandPath(alias_words.clone());
+                        if self.raw_graphql_cmds.contains(&canonical) {
+                            self.register_raw_graphql_cmd(alias_path.clone());
+                        }
+                        command_aliases.push((canonical.clone(), alias_path));
+                        stack.push((alias_words, sub_cmd, globals.clone()));
+                    }
                     stack.push((child_words, sub_cmd, globals.clone()));
                 }
             }
@@ -1118,6 +1171,21 @@ impl EffectCatalog {
                 }
             }
         }
+
+        // Propagate canonical command entries (including sidecar and raw GraphQL floors) to any declared Usage subcommand aliases.
+        for (canonical, alias_path) in command_aliases {
+            if self.raw_graphql_cmds.contains(&canonical) {
+                self.register_raw_graphql_cmd(alias_path.clone());
+            }
+            if let Some(spec) = self.entries.get(&canonical).cloned() {
+                let source = self
+                    .entry_sources
+                    .get(&canonical)
+                    .copied()
+                    .unwrap_or(EntrySource::Sidecar);
+                self.insert_with_source(alias_path, spec, source);
+            }
+        }
         Ok(())
     }
 
@@ -1183,20 +1251,12 @@ impl EffectCatalog {
         if self.errors.is_empty() && self.authoritative_errors.is_empty() {
             return None;
         }
-        let subwords: Vec<String> = args
-            .iter()
-            .take_while(|a| {
-                !a.starts_with('-')
-                    && !a.starts_with('$')
-                    && *a != "<unknown>"
-                    && *a != UNKNOWN_SPREAD_ARG
-            })
-            .take(4)
-            .cloned()
-            .collect();
-        let mut full = Vec::with_capacity(subwords.len() + 1);
-        full.push(bin.to_string());
-        full.extend(subwords);
+        let resolved_path = self.resolve_command_path(bin, args);
+        let full = resolved_path
+            .checkpoints
+            .last()
+            .map(|(k, _, _)| k.clone())
+            .unwrap_or_else(|| vec![bin.to_string()]);
         let path = CommandPath(full);
         let resolved: Vec<String> =
             match effective_errors(&self.errors, &path, Path::new("<catalog>")) {
@@ -1221,25 +1281,17 @@ impl EffectCatalog {
         self.requirements.entry(path).or_default().extend(reqs);
     }
 
-    /// Resolve effective declared `nusage-require` capabilities for `(bin, args)` using ancestor inheritance (up to 4 leading non-flag subcommand words).
+    /// Resolve effective declared `nusage-require` capabilities for `(bin, args)` using ancestor inheritance (skipping declared global/parent flags).
     pub fn resolve_requirements(&self, bin: &str, args: &[String]) -> Vec<RequirementSpec> {
         if self.requirements.is_empty() {
             return Vec::new();
         }
-        let subwords: Vec<String> = args
-            .iter()
-            .take_while(|a| {
-                !a.starts_with('-')
-                    && !a.starts_with('$')
-                    && *a != "<unknown>"
-                    && *a != UNKNOWN_SPREAD_ARG
-            })
-            .take(4)
-            .cloned()
-            .collect();
-        let mut full = Vec::with_capacity(subwords.len() + 1);
-        full.push(bin.to_string());
-        full.extend(subwords);
+        let resolved_path = self.resolve_command_path(bin, args);
+        let full = resolved_path
+            .checkpoints
+            .last()
+            .map(|(k, _, _)| k.clone())
+            .unwrap_or_else(|| vec![bin.to_string()]);
         effective_requirements(&self.requirements, &CommandPath(full))
     }
 
@@ -1248,6 +1300,148 @@ impl EffectCatalog {
         self.entries
             .keys()
             .any(|p| p.words().first().is_some_and(|w| w == bin))
+    }
+
+    fn has_subcommand_prefix(&self, prefix: &[String]) -> bool {
+        let matches = |p: &CommandPath| {
+            p.words().len() >= prefix.len() && p.words()[..prefix.len()] == *prefix
+        };
+        self.entries.keys().any(matches)
+            || self.flag_arities.keys().any(matches)
+            || self.raw_graphql_cmds.iter().any(matches)
+            || self.requirements.keys().any(matches)
+            || self.errors.keys().any(matches)
+            || self.authoritative_errors.iter().any(matches)
+    }
+
+    /// Walk leading command words while skipping declared global/parent flags (both boolean and value-taking, long, short, attached, and clustered) using loaded spec flag arities.
+    fn resolve_command_path(&self, bin: &str, args: &[String]) -> ResolvedCommandPath {
+        let mut key = vec![bin.to_string()];
+        let mut prefix_flags = Vec::new();
+        let mut checkpoints = vec![(key.clone(), 0usize, 0usize)];
+        let mut ambiguous_before_dd = false;
+        let mut i = 0usize;
+
+        while i < args.len() {
+            let tok = args[i].as_str();
+            if tok == "--" {
+                break;
+            }
+            if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG || tok.starts_with('$') {
+                ambiguous_before_dd = true;
+                break;
+            }
+            if tok.starts_with("--") {
+                let arities = self.flag_arities.get(&CommandPath(key.clone()));
+                if let Some((flag_name, _)) = tok.split_once('=') {
+                    if arities.is_some_and(|a| {
+                        a.value_flags.contains(flag_name) || a.bool_flags.contains(flag_name)
+                    }) {
+                        prefix_flags.push(args[i].clone());
+                        i += 1;
+                        continue;
+                    }
+                    ambiguous_before_dd = true;
+                    break;
+                }
+                if arities.is_some_and(|a| a.bool_flags.contains(tok)) {
+                    prefix_flags.push(args[i].clone());
+                    i += 1;
+                    continue;
+                }
+                if arities.is_some_and(|a| a.value_flags.contains(tok)) {
+                    if let Some(next) = args.get(i + 1)
+                        && next != UNKNOWN_SPREAD_ARG
+                    {
+                        prefix_flags.push(args[i].clone());
+                        prefix_flags.push(next.clone());
+                        i += 2;
+                        continue;
+                    }
+                    ambiguous_before_dd = true;
+                    break;
+                }
+                ambiguous_before_dd = true;
+                break;
+            }
+            if tok.starts_with('-') && tok != "-" {
+                let Some(arities) = self.flag_arities.get(&CommandPath(key.clone())) else {
+                    ambiguous_before_dd = true;
+                    break;
+                };
+                if arities.bool_flags.contains(tok) {
+                    prefix_flags.push(args[i].clone());
+                    i += 1;
+                    continue;
+                }
+                if arities.value_flags.contains(tok) {
+                    if let Some(next) = args.get(i + 1)
+                        && next != UNKNOWN_SPREAD_ARG
+                    {
+                        prefix_flags.push(args[i].clone());
+                        prefix_flags.push(next.clone());
+                        i += 2;
+                        continue;
+                    }
+                    ambiguous_before_dd = true;
+                    break;
+                }
+                let rest = &tok[1..];
+                let mut valid = !rest.is_empty();
+                let mut takes_next = false;
+                for (byte_pos, ch) in rest.char_indices() {
+                    let flag = format!("-{ch}");
+                    let after = &rest[byte_pos + ch.len_utf8()..];
+                    if arities.bool_flags.contains(&flag) {
+                        continue;
+                    }
+                    if arities.value_flags.contains(&flag) {
+                        if after.is_empty() {
+                            takes_next = true;
+                        }
+                        break;
+                    }
+                    valid = false;
+                    break;
+                }
+                if valid {
+                    if takes_next {
+                        if let Some(next) = args.get(i + 1)
+                            && next != UNKNOWN_SPREAD_ARG
+                        {
+                            prefix_flags.push(args[i].clone());
+                            prefix_flags.push(next.clone());
+                            i += 2;
+                            continue;
+                        }
+                        ambiguous_before_dd = true;
+                        break;
+                    }
+                    prefix_flags.push(args[i].clone());
+                    i += 1;
+                    continue;
+                }
+                ambiguous_before_dd = true;
+                break;
+            }
+            if key.len() < 5 {
+                let mut candidate = key.clone();
+                candidate.push(tok.to_string());
+                if self.has_subcommand_prefix(&candidate) {
+                    key = candidate;
+                    i += 1;
+                    checkpoints.push((key.clone(), prefix_flags.len(), i));
+                    continue;
+                }
+            }
+            break;
+        }
+
+        ResolvedCommandPath {
+            checkpoints,
+            prefix_flags,
+            ambiguous_before_dd,
+        }
     }
 
     /// Resolve a CLI invocation `(bin, args)` using longest subcommand prefix match and bind any `reads`/`writes` argument/flag selectors against concrete `args` (with an empty workspace root).
@@ -1262,25 +1456,14 @@ impl EffectCatalog {
         args: &[String],
         workspace_root: &str,
     ) -> ResolvedCliEffect {
-        let subwords: Vec<String> = args
-            .iter()
-            .take_while(|a| {
-                !a.starts_with('-')
-                    && !a.starts_with('$')
-                    && *a != "<unknown>"
-                    && *a != UNKNOWN_SPREAD_ARG
-            })
-            .take(4)
-            .cloned()
-            .collect();
+        let resolved_path = self.resolve_command_path(bin, args);
 
-        for depth in (0..=subwords.len()).rev() {
-            let mut key = Vec::with_capacity(depth + 1);
-            key.push(bin.to_string());
-            key.extend(subwords[..depth].iter().cloned());
+        for (key, pf_len, tail_idx) in resolved_path.checkpoints.into_iter().rev() {
             let path = CommandPath(key.clone());
             if let Some(spec) = self.entries.get(&path) {
-                let tail = &args[depth..];
+                let mut tail = Vec::with_capacity(pf_len + args.len().saturating_sub(tail_idx));
+                tail.extend(resolved_path.prefix_flags[..pf_len].iter().cloned());
+                tail.extend(args[tail_idx..].iter().cloned());
                 let mut value_flags = collect_flag_selectors(&spec.reads, &spec.writes);
                 let mut bool_flags = BTreeSet::new();
                 if let Some(arities) = self.flag_arities.get(&path) {
@@ -1300,8 +1483,23 @@ impl EffectCatalog {
                     read_selectors.push("arg:0..".into());
                 }
 
-                let mut reads = bind_io_specs(&read_selectors, tail, &value_flags, &bool_flags);
-                let writes = bind_io_specs(&spec.writes, tail, &value_flags, &bool_flags);
+                let is_usage_generate = key.len() >= 2 && key[0] == "usage" && key[1] == "generate";
+                if is_usage_generate {
+                    value_flags.insert("--template".into());
+                }
+
+                let mut reads = bind_io_specs(&read_selectors, &tail, &value_flags, &bool_flags);
+                if is_git_diff {
+                    // Git implicitly enters `--no-index` mode when given external filesystem paths
+                    // even without `--no-index` (and with or without `--`).
+                    collect_git_diff_external_operands(
+                        &tail,
+                        &value_flags,
+                        workspace_root,
+                        &mut reads,
+                    );
+                }
+                let writes = bind_io_specs(&spec.writes, &tail, &value_flags, &bool_flags);
                 let mut kind =
                     if writes.matched && matches!(spec.kind, EffectKind::Pure | EffectKind::Read) {
                         EffectKind::Write
@@ -1310,15 +1508,38 @@ impl EffectCatalog {
                     };
                 let mut authority = spec.authority.clone();
 
+                // When command-path resolution stopped at an unresolved flag/dynamic token before
+                // `--`, any reachable descendant subcommand (especially a `raw=#true` GraphQL
+                // runner or a stricter subcommand effect) remains reachable at runtime.
+                if resolved_path.ambiguous_before_dd {
+                    if self.raw_graphql_cmds.iter().any(|raw_path| {
+                        raw_path.words().len() >= key.len()
+                            && raw_path.words()[..key.len()] == key[..]
+                    }) {
+                        kind = EffectKind::Unknown;
+                        if authority.is_empty() || authority == "workspace" {
+                            authority = "network".into();
+                        }
+                    }
+                    for (desc_path, desc_spec) in &self.entries {
+                        if desc_path.words().len() > key.len()
+                            && desc_path.words()[..key.len()] == key[..]
+                            && desc_spec.kind.rank(&desc_spec.authority) > kind.rank(&authority)
+                        {
+                            kind = desc_spec.kind;
+                            authority = desc_spec.authority.clone();
+                        }
+                    }
+                }
+
                 // Restrict `git branch` read classification strictly to proven read-only forms.
                 let is_git_branch = key.len() == 2 && key[0] == "git" && key[1] == "branch";
-                if is_git_branch && kind == EffectKind::Read && !is_git_branch_read_only(tail) {
+                if is_git_branch && kind == EffectKind::Read && !is_git_branch_read_only(&tail) {
                     kind = EffectKind::Write;
                 }
 
                 // Escalate `usage generate` flags that execute commands (`--usage-cmd`, `--view`),
                 // install files outside the workspace (`--install`), or read template files (`--template`).
-                let is_usage_generate = key.len() >= 2 && key[0] == "usage" && key[1] == "generate";
                 if is_usage_generate {
                     let mut i = 0;
                     while i < tail.len() && tail[i] != "--" {
@@ -1360,18 +1581,19 @@ impl EffectCatalog {
                     }
                 }
 
-                // Unresolved spreads before `--` on commands with write options or mutating modes
-                // can supply arbitrary write/output/mode flags and must escalate conservatively.
-                let has_spread_before_dd = tail
-                    .iter()
-                    .take_while(|t| *t != "--")
-                    .any(|t| *t == UNKNOWN_SPREAD_ARG);
-                if has_spread_before_dd
+                // Unresolved spreads or unconsumed dynamic arguments before `--` on commands with
+                // write/mutating/escalating flags can inject arbitrary flags (`--view=...`,
+                // `--install`, `--output=...`, `--edit-description`, etc.) and must escalate.
+                if has_option_capable_unknown_before_dd(&tail, &value_flags, &bool_flags)
                     && (!spec.writes.is_empty() || is_git_branch || is_usage_generate)
                 {
                     kind = EffectKind::Unknown;
                     if authority == "workspace" {
-                        authority = "external-fs".into();
+                        authority = if is_usage_generate {
+                            "external:usage".into()
+                        } else {
+                            "external-fs".into()
+                        };
                     }
                 }
 
@@ -1551,6 +1773,172 @@ fn is_git_branch_read_only(tail: &[String]) -> bool {
     true
 }
 
+/// Return `true` when an unresolved spread (`<spread>`) or an unconsumed dynamic argument (`<unknown>`) appears before `--` in an option-capable position (not demonstrably consumed as the value of a recognized option flag).
+fn has_option_capable_unknown_before_dd(
+    tail: &[String],
+    value_flags: &BTreeSet<String>,
+    bool_flags: &BTreeSet<String>,
+) -> bool {
+    let mut i = 0;
+    while i < tail.len() {
+        let tok = tail[i].as_str();
+        if tok == "--" {
+            return false;
+        }
+        if tok == UNKNOWN_SPREAD_ARG || tok == "<unknown>" {
+            return true;
+        }
+        if tok.starts_with("--") {
+            if tok.contains('=') {
+                i += 1;
+            } else if value_flags.contains(tok) {
+                if let Some(next) = tail.get(i + 1) {
+                    if next == UNKNOWN_SPREAD_ARG {
+                        return true;
+                    }
+                    if !next.starts_with('-') || next == "-" {
+                        i += 2;
+                        continue;
+                    }
+                }
+                i += 1;
+            } else {
+                // Known bool flag or unrecognized flag: never swallow a following `<unknown>`.
+                i += 1;
+            }
+        } else if tok.starts_with('-') && tok != "-" {
+            if value_flags.contains(tok) {
+                if let Some(next) = tail.get(i + 1) {
+                    if next == UNKNOWN_SPREAD_ARG {
+                        return true;
+                    }
+                    if !next.starts_with('-') || next == "-" {
+                        i += 2;
+                        continue;
+                    }
+                }
+                i += 1;
+            } else if bool_flags.contains(tok) {
+                i += 1;
+            } else {
+                let rest = &tok[1..];
+                let mut saw_unknown = false;
+                let mut consumed_next = false;
+                for (byte_pos, ch) in rest.char_indices() {
+                    let flag = format!("-{ch}");
+                    let after = &rest[byte_pos + ch.len_utf8()..];
+                    if value_flags.contains(&flag) {
+                        if after.is_empty()
+                            && !saw_unknown
+                            && let Some(next) = tail.get(i + 1)
+                        {
+                            if next == UNKNOWN_SPREAD_ARG {
+                                return true;
+                            }
+                            if !next.starts_with('-') || next == "-" {
+                                consumed_next = true;
+                            }
+                        }
+                        break;
+                    } else if !bool_flags.contains(&flag) {
+                        saw_unknown = true;
+                        if ch == '/' || ch == '\\' || after.starts_with('=') {
+                            break;
+                        }
+                    }
+                }
+                i += if consumed_next { 2 } else { 1 };
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Inspect `git diff` positional operands (both before and after `--`) for external filesystem paths that trigger Git's implicit `--no-index` comparison, while preserving workspace-safe git refspecs (`HEAD~`, `main..HEAD`, `origin/main`).
+fn collect_git_diff_external_operands(
+    tail: &[String],
+    value_flags: &BTreeSet<String>,
+    workspace_root: &str,
+    reads: &mut BoundIo,
+) {
+    let mut after_dd = false;
+    let mut i = 0;
+    while i < tail.len() {
+        let tok = tail[i].as_str();
+        if after_dd {
+            if tok != "<unknown>"
+                && tok != UNKNOWN_SPREAD_ARG
+                && is_external_fs_path(tok, workspace_root)
+            {
+                reads.matched = true;
+                push_unique(&mut reads.values, tok);
+            }
+            i += 1;
+            continue;
+        }
+        if tok == "--" {
+            after_dd = true;
+            i += 1;
+            continue;
+        }
+        if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG {
+            i += 1;
+            continue;
+        }
+        if tok.starts_with("--") {
+            if !tok.contains('=')
+                && value_flags.contains(tok)
+                && tail
+                    .get(i + 1)
+                    .is_some_and(|next| !next.starts_with('-') || next == "-")
+            {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if tok.starts_with('-') && tok != "-" {
+            if value_flags.contains(tok)
+                && tail
+                    .get(i + 1)
+                    .is_some_and(|next| !next.starts_with('-') || next == "-")
+            {
+                i += 2;
+                continue;
+            }
+            let rest = &tok[1..];
+            let mut consumes_next = false;
+            for (byte_pos, ch) in rest.char_indices() {
+                let flag = format!("-{ch}");
+                let after = &rest[byte_pos + ch.len_utf8()..];
+                if value_flags.contains(&flag) {
+                    if after.is_empty()
+                        && tail
+                            .get(i + 1)
+                            .is_some_and(|next| !next.starts_with('-') || next == "-")
+                    {
+                        consumes_next = true;
+                    }
+                    break;
+                }
+                if ch == '/' || ch == '\\' || after.starts_with('=') {
+                    break;
+                }
+            }
+            i += if consumes_next { 2 } else { 1 };
+            continue;
+        }
+        if is_external_fs_path(tok, workspace_root) {
+            reads.matched = true;
+            push_unique(&mut reads.values, tok);
+        }
+        i += 1;
+    }
+}
+
 struct BoundIo {
     values: Vec<String>,
     matched: bool,
@@ -1676,12 +2064,21 @@ fn bind_io_specs(
                 } else if bool_flags.contains(tok) {
                     i += 1;
                 } else if let Some(next) = tail.get(i + 1)
+                    && next != "<unknown>"
+                    && next != UNKNOWN_SPREAD_ARG
                     && (!next.starts_with('-') || next == "-")
                 {
                     positional_tainted_from.get_or_insert(positionals.len());
                     saw_tainted_non_flag = true;
                     i += 2;
                 } else {
+                    if tail
+                        .get(i + 1)
+                        .is_some_and(|next| next == "<unknown>" || next == UNKNOWN_SPREAD_ARG)
+                    {
+                        positional_tainted_from.get_or_insert(positionals.len());
+                        saw_tainted_non_flag = true;
+                    }
                     i += 1;
                 }
             }
@@ -1779,12 +2176,21 @@ fn bind_io_specs(
                     i += 2;
                 } else if !consumed_rest && saw_unknown {
                     if let Some(next) = tail.get(i + 1)
+                        && next != "<unknown>"
+                        && next != UNKNOWN_SPREAD_ARG
                         && (!next.starts_with('-') || next == "-")
                     {
                         positional_tainted_from.get_or_insert(positionals.len());
                         saw_tainted_non_flag = true;
                         i += 2;
                     } else {
+                        if tail
+                            .get(i + 1)
+                            .is_some_and(|next| next == "<unknown>" || next == UNKNOWN_SPREAD_ARG)
+                        {
+                            positional_tainted_from.get_or_insert(positionals.len());
+                            saw_tainted_non_flag = true;
+                        }
                         i += 1;
                     }
                 } else {
@@ -2478,11 +2884,16 @@ mod tests {
             &["branch", "-u", "origin/main"][..],
             &["branch", "--unset-upstream"][..],
             &["branch", "--edit-description"][..],
-            &["branch", "<unknown>"][..],
         ] {
             let res = cat.resolve("git", &s(mut_args));
             assert_eq!(res.kind, EffectKind::Write, "git {mut_args:?}");
         }
+        // Unconsumed dynamic argument before `--` on `git branch` can supply escalating flags
+        // (such as `--edit-description`), so it conservatively escalates to Unknown.
+        assert_eq!(
+            cat.resolve("git", &s(&["branch", "<unknown>"])).kind,
+            EffectKind::Unknown
+        );
         // `git diff`, `git log`, `git show`, `git rev-list`, `git shortlog`, and `git blame`
         // all accept `--output=<file>` in native Git and escalate outside the workspace.
         for args in [
@@ -3198,5 +3609,224 @@ cmd "custom" effect="read" {
                 .kind,
             EffectKind::Unknown
         );
+    }
+
+    #[test]
+    fn global_flags_and_ambiguous_prefixes_preserve_raw_graphql_floor_in_both_orders() {
+        let dir = std::env::temp_dir().join(format!(
+            "nusage-catalog-global-flags-gql-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let gql_spec = dir.join("gql.usage.kdl");
+        fs::write(
+            &gql_spec,
+            r#"
+bin "gql"
+flag "-v --verbose" global=#true
+flag "-e --endpoint <url>" global=#true
+cmd "viewer"
+cmd "query" {
+    arg "<query>"
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("gql.graphql.kdl"),
+            r#"
+endpoint "https://api.example.com/graphql"
+cmd "viewer" operation="query" field="viewer" {
+    document "query { viewer { id } }"
+}
+cmd "query" raw=#true {
+    query_arg "query"
+}
+"#,
+        )
+        .unwrap();
+
+        let weak_root = dir.join("gql-root.usage.kdl");
+        fs::write(
+            &weak_root,
+            "bin \"gql\"\nnusage-effect \"read\" authority=\"workspace\"\n",
+        )
+        .unwrap();
+
+        for (label, order) in [
+            ("gql_then_root", [&gql_spec, &weak_root]),
+            ("root_then_gql", [&weak_root, &gql_spec]),
+        ] {
+            let mut cat = EffectCatalog::with_defaults();
+            for p in order {
+                cat.load_spec_file(p).unwrap();
+            }
+
+            // Declared global bool & value flags (long, short, `=`, clustered) resolve past flags to `gql query`.
+            for args in [
+                &["--verbose", "query", "mutation { deleteAll }"][..],
+                &["-v", "query", "mutation { deleteAll }"][..],
+                &[
+                    "--endpoint",
+                    "https://api.example.com/graphql",
+                    "query",
+                    "mutation { deleteAll }",
+                ][..],
+                &[
+                    "--endpoint=https://api.example.com/graphql",
+                    "query",
+                    "mutation { deleteAll }",
+                ][..],
+                &[
+                    "-ve",
+                    "https://api.example.com/graphql",
+                    "query",
+                    "mutation { deleteAll }",
+                ][..],
+                &["--unknown-flag", "query", "mutation { deleteAll }"][..],
+                &["<unknown>", "mutation { deleteAll }"][..],
+                &["--verbose", "<unknown>", "mutation { deleteAll }"][..],
+            ] {
+                let res = cat.resolve("gql", &s(args));
+                assert_eq!(
+                    res.kind,
+                    EffectKind::Unknown,
+                    "{label}: gql {args:?} -> {res:?}"
+                );
+                assert_eq!(res.authority, "network", "{label}: gql {args:?} -> {res:?}");
+            }
+
+            // Declared global flags still resolve non-raw GraphQL queries accurately.
+            let viewer = cat.resolve("gql", &s(&["--verbose", "viewer"]));
+            assert_eq!(viewer.kind, EffectKind::Observe, "{label}: {viewer:?}");
+            assert_eq!(viewer.authority, "network", "{label}: {viewer:?}");
+
+            // Root invocation with only a known global bool flag stays at root effect.
+            let root_only = cat.resolve("gql", &s(&["--verbose"]));
+            assert_eq!(root_only.kind, EffectKind::Read, "{label}: {root_only:?}");
+            assert_eq!(root_only.authority, "workspace", "{label}: {root_only:?}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_diff_implicit_external_files_and_workspace_safe_refspecs() {
+        let cat = EffectCatalog::with_defaults();
+
+        // Implicit external file comparisons (with or without `--` or options) escalate as external reads.
+        for (args, expected_reads) in [
+            (
+                &["diff", "/etc/hosts", "/dev/null"][..],
+                &["/etc/hosts", "/dev/null"][..],
+            ),
+            (
+                &["diff", "--", "/etc/hosts", "/dev/null"][..],
+                &["/etc/hosts", "/dev/null"][..],
+            ),
+            (
+                &["diff", "--stat", "/etc/hosts", "/dev/null"][..],
+                &["/etc/hosts", "/dev/null"][..],
+            ),
+            (&["diff", "../secret", "local.txt"][..], &["../secret"][..]),
+            (&["diff", "~/foo", "bar.txt"][..], &["~/foo"][..]),
+            (&["diff", ".../probe", "local.txt"][..], &[".../probe"][..]),
+            (
+                &["diff", "a/../../secret", "local.txt"][..],
+                &["a/../../secret"][..],
+            ),
+        ] {
+            let res = cat.resolve_in("git", &s(args), "/repo");
+            assert_eq!(res.kind, EffectKind::Observe, "git {args:?}: {res:?}");
+            assert_eq!(res.authority, "external-fs", "git {args:?}: {res:?}");
+            for expected in expected_reads {
+                assert!(
+                    res.reads.contains(&(*expected).to_string()),
+                    "git {args:?}: expected `{expected}` in {:?}",
+                    res.reads
+                );
+            }
+        }
+
+        // Pure git refspecs and in-workspace paths stay workspace reads with empty external reads.
+        for args in [
+            &["diff", "HEAD~", "HEAD"][..],
+            &["diff", "main..HEAD"][..],
+            &["diff", "origin/main...HEAD"][..],
+            &["diff", "--stat", "HEAD~", "HEAD"][..],
+            &["diff", "/repo/a.rs", "/repo/b.rs"][..],
+        ] {
+            let res = cat.resolve_in("git", &s(args), "/repo");
+            assert_eq!(res.kind, EffectKind::Read, "git {args:?}: {res:?}");
+            assert_eq!(res.authority, "workspace", "git {args:?}: {res:?}");
+            assert!(res.reads.is_empty(), "git {args:?}: {res:?}");
+        }
+    }
+
+    #[test]
+    fn option_capable_dynamic_args_escalate_usage_generate_and_write_flag_commands() {
+        let cat = EffectCatalog::with_defaults();
+
+        // Unconsumed `<unknown>` before `--` on `usage generate *` can supply `--view=...` or `--install`.
+        let gen_json_dyn = cat.resolve_in(
+            "usage",
+            &s(&["generate", "json", "-f", "spec.kdl", "<unknown>"]),
+            "/repo",
+        );
+        assert_eq!(gen_json_dyn.kind, EffectKind::Unknown);
+        assert_eq!(gen_json_dyn.authority, "external:usage");
+
+        let gen_comp_dyn = cat.resolve_in(
+            "usage",
+            &s(&[
+                "generate",
+                "completion",
+                "bash",
+                "demo",
+                "-f",
+                "spec.kdl",
+                "<unknown>",
+            ]),
+            "/repo",
+        );
+        assert_eq!(gen_comp_dyn.kind, EffectKind::Unknown);
+        assert_eq!(gen_comp_dyn.authority, "external:usage");
+
+        // Dynamic value demonstrably consumed by `-f` stays external read (not option-capable).
+        let gen_json_dyn_file = cat.resolve_in(
+            "usage",
+            &s(&["generate", "json", "-f", "<unknown>"]),
+            "/repo",
+        );
+        assert_eq!(gen_json_dyn_file.kind, EffectKind::Observe);
+        assert_eq!(gen_json_dyn_file.authority, "external-fs");
+
+        // Unconsumed `<unknown>` before `--` on git/mergiraf commands with write/escalating flags escalates to Unknown.
+        for (bin, args) in [
+            ("git", &["diff", "<unknown>"][..]),
+            ("git", &["log", "<unknown>"][..]),
+            ("git", &["show", "<unknown>"][..]),
+            ("git", &["branch", "<unknown>"][..]),
+            ("mergiraf", &["merge", "<unknown>", "b.kdl", "c.kdl"][..]),
+        ] {
+            let res = cat.resolve_in(bin, &s(args), "/repo");
+            assert_eq!(res.kind, EffectKind::Unknown, "{bin} {args:?}: {res:?}");
+        }
+
+        // Dynamic values demonstrably consumed by recognized value flags stay Read/Write-scoped.
+        let git_diff_order_dyn =
+            cat.resolve_in("git", &s(&["diff", "-O", "<unknown>", "HEAD"]), "/repo");
+        assert_eq!(git_diff_order_dyn.kind, EffectKind::Observe);
+        assert_eq!(git_diff_order_dyn.authority, "external-fs");
+
+        let git_diff_out_dyn = cat.resolve_in(
+            "git",
+            &s(&["diff", "--output", "<unknown>", "HEAD"]),
+            "/repo",
+        );
+        assert_eq!(git_diff_out_dyn.kind, EffectKind::Mutate);
+        assert_eq!(git_diff_out_dyn.authority, "external-fs");
     }
 }

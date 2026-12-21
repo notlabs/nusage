@@ -166,10 +166,10 @@ impl AbsVal {
             match self.try_to_nu_expr() {
                 Ok(expr_text) => {
                     // A bare NUON unit literal would become text in an external call, and a
-                    // compound expression/pipeline must stay parenthesized as a single argument.
+                    // command/subexpression/pipeline must stay parenthesized as a single argument.
                     residual.push(match self {
                         Self::Known(_) => format!("({expr_text})"),
-                        _ => format_arg_expr(&expr_text),
+                        _ => format_arg_val(self, &expr_text),
                     });
                 }
                 Err(reason) => {
@@ -255,6 +255,7 @@ struct PevalCtx<'a> {
     workspace_root: &'a str,
     nu_lib_dirs: &'a [PathBuf],
     inlining: HashSet<DeclId>,
+    inlining_blocks: HashSet<BlockId>,
     visited_files: HashSet<PathBuf>,
 }
 
@@ -370,6 +371,7 @@ pub(crate) fn partial_eval(
         workspace_root,
         nu_lib_dirs,
         inlining: HashSet::new(),
+        inlining_blocks: HashSet::new(),
         visited_files: initial_files,
     };
 
@@ -559,7 +561,7 @@ fn bind_signature_params(
     }
 }
 
-/// Evaluate a custom `def` body block, unwrapping Nu 0.117+'s single-element `Expr::Closure(inner)` wrapper and binding incoming pipeline input (`$in`) into `scope`.
+/// Evaluate a custom `def` or closure body block, binding incoming pipeline input (`$in`) into `scope` without unwrapping a returned closure value.
 fn eval_def_body(
     ctx: &mut PevalCtx<'_>,
     bid: BlockId,
@@ -573,12 +575,6 @@ fn eval_def_body(
         scope.set(Some(nu_protocol::IN_VARIABLE_ID), pin.clone());
     }
     let block = ctx.prog.working_set.get_block(bid).clone();
-    if block.pipelines.len() == 1
-        && block.pipelines[0].elements.len() == 1
-        && let Expr::Closure(inner) = block.pipelines[0].elements[0].expr.expr
-    {
-        return eval_def_body(ctx, inner, scope, pipe_in, guard, state, emit_stmt);
-    }
     eval_block_ref(ctx, &block, scope, pipe_in, guard, state, false, emit_stmt)
 }
 
@@ -1568,7 +1564,7 @@ fn eval_call(
 
     match name.as_str() {
         "if" => return eval_if(ctx, call, scope, guard, state),
-        "match" => return eval_match(ctx, call, scope, guard, state, emit_stmt),
+        "match" => return eval_match(ctx, call, scope, guard, state),
         "for" => return eval_for(ctx, call, scope, guard, state, emit_stmt),
         "try" => return eval_try(ctx, call, scope, guard, state, emit_stmt),
         "while" | "loop" => {
@@ -1800,10 +1796,12 @@ fn eval_call(
         }
 
         // Specialize helper inline so callers see live calls, env reads, and effects cleanly.
+        // Evaluate with `emit_stmt = false` so multi-statement helpers stay scoped and never drop
+        // their final value expression behind preceding emitted statements.
         let calls_before = state.calls.len();
         let stmts_before = state.statements.len();
         ctx.inlining.insert(call.decl_id);
-        let (res, _) = eval_def_body(ctx, bid, &mut fn_scope, pipe_in, guard, state, emit_stmt);
+        let (res, _) = eval_def_body(ctx, bid, &mut fn_scope, pipe_in, guard, state, false);
         ctx.inlining.remove(&call.decl_id);
         let produced_calls = state.calls.len() > calls_before;
         let emitted = state.statements.len() > stmts_before;
@@ -1865,31 +1863,68 @@ fn eval_call(
         ));
     }
 
-    // 2c. Handle dynamic closure invocation (`do`).
+    // 2c. Handle dynamic closure invocation (`do`), binding closure arguments to the target's parameters.
     if name == "do" {
-        if let Some(target) = pos_vals.first() {
-            match target {
-                AbsVal::Closure { bid, .. } => {
-                    let mut closure_scope = scope.clone();
-                    let _ =
-                        eval_def_body(ctx, *bid, &mut closure_scope, pipe_in, guard, state, false);
-                }
-                AbsVal::Known(Value::Closure { val, .. })
-                    if val.block_id.get() < ctx.prog.working_set.num_blocks() =>
-                {
-                    let mut closure_scope = scope.clone();
-                    let _ = eval_def_body(
-                        ctx,
-                        val.block_id,
-                        &mut closure_scope,
-                        pipe_in,
-                        guard,
-                        state,
-                        false,
-                    );
-                }
-                _ => {}
+        let target_bid = pos_vals.first().and_then(|target| match target {
+            AbsVal::Closure { bid, .. } => Some(*bid),
+            AbsVal::Known(Value::Closure { val, .. })
+                if val.block_id.get() < ctx.prog.working_set.num_blocks() =>
+            {
+                Some(val.block_id)
             }
+            _ => None,
+        });
+        if let Some(bid) = target_bid
+            && ctx.inlining_blocks.insert(bid)
+        {
+            let sig = ctx.prog.working_set.get_block(bid).signature.clone();
+            let mut closure_scope = scope.clone();
+            let extra_vals = pos_vals.get(1..).unwrap_or(&[]);
+            let extra_spreads = pos_is_spread.get(1..).unwrap_or(&[]);
+            let first_spread = extra_spreads.iter().position(|&s| s);
+            let param_count = sig.required_positional.len() + sig.optional_positional.len();
+            for (p_idx, p) in sig
+                .required_positional
+                .iter()
+                .chain(sig.optional_positional.iter())
+                .enumerate()
+            {
+                let val = if first_spread.is_some_and(|sp| p_idx >= sp) {
+                    AbsVal::Unknown(None)
+                } else {
+                    extra_vals
+                        .get(p_idx)
+                        .cloned()
+                        .or_else(|| p.default_value.clone().map(AbsVal::Known))
+                        .unwrap_or(AbsVal::Known(Value::nothing(Span::unknown())))
+                };
+                closure_scope.set(p.var_id, val);
+            }
+            if let Some(rest) = &sig.rest_positional {
+                if first_spread.is_some() {
+                    closure_scope.set(rest.var_id, AbsVal::Unknown(None));
+                } else {
+                    let rest_items: Vec<AbsVal> =
+                        extra_vals.iter().skip(param_count).cloned().collect();
+                    let rest_val = if rest_items.iter().all(|v| v.as_known().is_some()) {
+                        AbsVal::Known(Value::list(
+                            rest_items
+                                .iter()
+                                .filter_map(|v| v.as_known().cloned())
+                                .collect(),
+                            Span::unknown(),
+                        ))
+                    } else {
+                        AbsVal::List {
+                            items: rest_items,
+                            source: None,
+                        }
+                    };
+                    closure_scope.set(rest.var_id, rest_val);
+                }
+            }
+            let _ = eval_def_body(ctx, bid, &mut closure_scope, pipe_in, guard, state, false);
+            ctx.inlining_blocks.remove(&bid);
         }
         state.calls.push(ConcreteCall {
             phase: if guard.is_none() { "must" } else { "may" }.into(),
@@ -2156,7 +2191,7 @@ fn eval_redirection_target(
         (RedirectionSource::StdoutAndStderr, true) => "o+e>>",
     };
     match val.try_to_nu_expr() {
-        Ok(dest) => Some(format!("{op} {dest}")),
+        Ok(dest) => Some(format!("{op} {}", format_arg_val(&val, &dest))),
         Err(reason) => {
             state.push_unsupported(reason);
             None
@@ -2310,7 +2345,6 @@ fn eval_match(
     scope: &mut EnvScope,
     guard: Option<&str>,
     state: &mut PevalState,
-    emit_stmt: bool,
 ) -> AbsVal {
     let Some(scrut_e) = call.positional_iter().next() else {
         return AbsVal::Known(Value::nothing(Span::unknown()));
@@ -2338,7 +2372,7 @@ fn eval_match(
                             || state.statements.len() > stmts_before;
                         if !guard_effectful && gval.as_bool() == Some(true) {
                             state.pruned_branches += arms.len().saturating_sub(1);
-                            return eval_expr(ctx, body, None, &mut bound, guard, state, emit_stmt);
+                            return eval_expr(ctx, body, None, &mut bound, guard, state, false);
                         }
                         if !guard_effectful && gval.as_bool() == Some(false) {
                             continue;
@@ -2381,7 +2415,7 @@ fn eval_match(
                         return AbsVal::Unknown(None);
                     }
                     state.pruned_branches += arms.len().saturating_sub(1);
-                    return eval_expr(ctx, body, None, &mut bound, guard, state, emit_stmt);
+                    return eval_expr(ctx, body, None, &mut bound, guard, state, false);
                 }
                 MatchOutcome::Unknown => {
                     for (rem_pat, rem_body) in &arms[idx..] {
@@ -2547,10 +2581,26 @@ fn eval_for(
     if let Some(items) = iter_val.as_known().and_then(|v| v.as_list().ok())
         && items.len() <= 16
     {
+        let start = state.statements.len();
         for item in items {
+            let iter_before = state.statements.len();
             let mut iter_scope = scope.clone();
             iter_scope.set(vid, AbsVal::Known(item.clone()));
-            eval_expr(ctx, body_e, None, &mut iter_scope, guard, state, emit_stmt);
+            let val = eval_expr(ctx, body_e, None, &mut iter_scope, guard, state, true);
+            if state.statements.len() == iter_before {
+                match val {
+                    AbsVal::Unknown(Some(text)) if !text.is_empty() => state.statements.push(text),
+                    AbsVal::Unknown(None) => state.push_unsupported(
+                        "an unrolled `for` loop body could not be preserved in the residual".into(),
+                    ),
+                    _ => {}
+                }
+            }
+        }
+        if !emit_stmt && state.statements.len() > start {
+            let mut stmts = state.statements.split_off(start);
+            stmts.push("null".into());
+            return AbsVal::Unknown(Some(format!("({})", stmts.join("; "))));
         }
         return AbsVal::Known(Value::nothing(Span::unknown()));
     }
@@ -2787,8 +2837,7 @@ fn try_fold_builtin(
         .ok()
 }
 
-fn is_atomic_nu_expr(text: &str) -> bool {
-    let trimmed = text.trim();
+fn is_single_nu_item(trimmed: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
@@ -2812,9 +2861,51 @@ fn is_atomic_nu_expr(text: &str) -> bool {
     }
 }
 
-fn format_arg_expr(text: &str) -> String {
+fn is_balanced_delimited(trimmed: &str, open: char, close: char) -> bool {
+    if !trimmed.starts_with(open) || !trimmed.ends_with(close) || trimmed.len() < 2 {
+        return false;
+    }
+    let inner = &trimmed[open.len_utf8()..trimmed.len() - close.len_utf8()];
+    nu_parser::lex(inner.as_bytes(), 0, &[], &[], false)
+        .1
+        .is_none()
+}
+
+/// Return `true` only when `text` is a genuinely atomic non-command Nu expression (already-parenthesized subexpression, variable/cell-path, quoted/interpolated/raw string, list, record/closure, binary literal, or `true`/`false`/`null`).
+/// Bare command names such as `whoami`, `version`, or `^whoami` MUST return `false` so argument formatting preserves their parentheses `(...)` instead of turning them into literal strings.
+fn is_atomic_nu_expr(text: &str) -> bool {
     let trimmed = text.trim();
-    if is_atomic_nu_expr(trimmed) {
+    if !is_single_nu_item(trimmed) {
+        return false;
+    }
+    if is_balanced_delimited(trimmed, '(', ')')
+        || is_balanced_delimited(trimmed, '[', ']')
+        || is_balanced_delimited(trimmed, '{', '}')
+    {
+        return true;
+    }
+    if trimmed.starts_with('$') {
+        return true;
+    }
+    if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+        || (trimmed.starts_with('`') && trimmed.ends_with('`') && trimmed.len() >= 2)
+        || (trimmed.starts_with("r#") && trimmed.ends_with('#'))
+    {
+        return true;
+    }
+    if (trimmed.starts_with("0x[") || trimmed.starts_with("0b[") || trimmed.starts_with("0o["))
+        && trimmed.ends_with(']')
+    {
+        return true;
+    }
+    matches!(trimmed, "true" | "false" | "null")
+}
+
+fn format_arg_val(val: &AbsVal, text: &str) -> String {
+    let trimmed = text.trim();
+    if (matches!(val, AbsVal::Known(_)) && is_single_nu_item(trimmed)) || is_atomic_nu_expr(trimmed)
+    {
         trimmed.to_string()
     } else {
         format!("({trimmed})")
@@ -2849,7 +2940,7 @@ fn format_builtin_call(
         match v_opt {
             None => parts.push(flag),
             Some(v) => match v.try_to_nu_expr() {
-                Ok(text) => parts.push(format!("{flag}={}", format_arg_expr(&text))),
+                Ok(text) => parts.push(format!("{flag}={}", format_arg_val(v, &text))),
                 Err(reason) => {
                     state.push_unsupported(reason);
                     return None;
@@ -2863,7 +2954,7 @@ fn format_builtin_call(
                 if is_spread {
                     parts.push(format_spread_arg(&text));
                 } else {
-                    parts.push(format_arg_expr(&text));
+                    parts.push(format_arg_val(v, &text));
                 }
             }
             Err(reason) => {
@@ -3017,6 +3108,7 @@ fn eval_run_child(
         workspace_root: ctx.workspace_root,
         nu_lib_dirs: ctx.nu_lib_dirs,
         inlining: HashSet::new(),
+        inlining_blocks: HashSet::new(),
         visited_files: ctx.visited_files.clone(),
     };
     if let Some(main_id) = child_prog.entrypoint_decl {
@@ -4202,5 +4294,290 @@ def main [] {
             "must not silently substitute `null` for unserializable value: {}",
             report.partial_eval.residual_script
         );
+    }
+
+    #[test]
+    fn single_token_command_subexpressions_keep_parens_in_nu_execution() {
+        let run_nu_in = |src: &str, cwd: &Path| {
+            let out = std::process::Command::new("nu")
+                .current_dir(cwd)
+                .args(["-n", "-c", src])
+                .output()
+                .expect("failed to execute `nu`");
+            assert!(
+                out.status.success(),
+                "nu failed on `{src}`: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        // 1. `touch (whoami)` MUST stay `touch (whoami)`, creating `<username>` and NEVER literal `whoami`.
+        let touch_src = "touch (whoami)";
+        let touch_plan = plan_script(&PlanInput {
+            source: touch_src.into(),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert!(touch_plan.partial_eval.residual_parses);
+        assert!(
+            touch_plan
+                .partial_eval
+                .residual_script
+                .contains("touch (whoami)"),
+            "expected parenthesized `(whoami)`, got: {}",
+            touch_plan.partial_eval.residual_script
+        );
+
+        let base =
+            std::env::temp_dir().join(format!("nusage-peval-atomic-cmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir_orig = base.join("orig");
+        let dir_res = base.join("res");
+        std::fs::create_dir_all(&dir_orig).unwrap();
+        std::fs::create_dir_all(&dir_res).unwrap();
+
+        let _ = run_nu_in(touch_src, &dir_orig);
+        let _ = run_nu_in(&touch_plan.partial_eval.residual_script, &dir_res);
+
+        let list_entries = |d: &Path| -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(d)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let orig_files = list_entries(&dir_orig);
+        let res_files = list_entries(&dir_res);
+        assert_eq!(orig_files.len(), 1, "orig created: {orig_files:?}");
+        assert_eq!(orig_files, res_files, "residual created wrong filename");
+        assert!(
+            !dir_res.join("whoami").exists(),
+            "residual must not create literal `whoami` file"
+        );
+
+        // 2. `[] | append (version) | first | describe` MUST keep `(version)` so result stays `record<...>`.
+        let ver_src = "[] | append (version) | first | describe";
+        let ver_plan = plan_script(&PlanInput {
+            source: ver_src.into(),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert!(ver_plan.partial_eval.residual_parses);
+        assert!(
+            ver_plan.partial_eval.residual_script.contains("(version)"),
+            "expected parenthesized `(version)`, got: {}",
+            ver_plan.partial_eval.residual_script
+        );
+
+        let orig_ver = run_nu_in(ver_src, &base);
+        let res_ver = run_nu_in(&ver_plan.partial_eval.residual_script, &base);
+        assert!(
+            orig_ver.starts_with("record<"),
+            "expected record type, got: {orig_ver}"
+        );
+        assert_eq!(
+            orig_ver, res_ver,
+            "residual diverged from original for `{ver_src}`:\n  residual: {}",
+            ver_plan.partial_eval.residual_script
+        );
+
+        // 3. External single-token subexpression `touch (^whoami)` also keeps parentheses.
+        let ext_plan = plan_script(&PlanInput {
+            source: "touch (^whoami)".into(),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert!(ext_plan.partial_eval.residual_parses);
+        assert!(
+            ext_plan
+                .partial_eval
+                .residual_script
+                .contains("touch (^whoami)"),
+            "expected parenthesized `(^whoami)`, got: {}",
+            ext_plan.partial_eval.residual_script
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn selected_match_arm_preserves_final_value_after_preceding_statement_in_nu() {
+        let run_nu = |src: &str| {
+            let out = std::process::Command::new("nu")
+                .args(["-n", "-c", src])
+                .output()
+                .expect("failed to execute `nu`");
+            assert!(
+                out.status.success(),
+                "nu failed on `{src}`: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        for src in [
+            "match 2 { 1..3 => { print ok; 7 }, _ => 0 }",
+            "match 2 { 1..3 => { ^git rev-parse --is-inside-work-tree | ignore; 7 }, _ => 0 }",
+            "match 2 { 1..3 => { ^git rev-parse --is-inside-work-tree; 7 }, _ => 0 }",
+            "def f [] { print ok; 7 }\nf",
+        ] {
+            let report = plan_script(&PlanInput {
+                source: src.into(),
+                declared_tools: vec!["git".into()],
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert_eq!(
+                report.analysis.kind,
+                AnalysisKind::Closed,
+                "{src}: {:?}",
+                report.analysis.unsupported_reasons
+            );
+            assert!(
+                report.partial_eval.residual_parses,
+                "{src}: {}",
+                report.partial_eval.residual_script
+            );
+            let orig_out = run_nu(src);
+            let res_out = run_nu(&report.partial_eval.residual_script);
+            assert!(
+                orig_out.trim_end().ends_with('7'),
+                "expected `7` in original output for `{src}`, got: {orig_out:?}"
+            );
+            assert_eq!(
+                res_out, orig_out,
+                "residual lost final value for `{src}`:\n  residual: {}",
+                report.partial_eval.residual_script
+            );
+        }
+    }
+
+    #[test]
+    fn returning_closure_never_unwraps_into_executed_write() {
+        let base = std::env::temp_dir().join(format!(
+            "nusage-peval-returned-closure-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        for src in [
+            "def mk [] { {|| touch new-marker } }\nmk",
+            "def main [] { {|| touch new-marker } }",
+        ] {
+            let report = plan_script(&PlanInput {
+                source: src.into(),
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert!(
+                report.static_audit.must_effects.is_empty()
+                    && report.static_audit.may_effects.is_empty(),
+                "must not record execution of returned closure in Phase A for `{src}`: {:#?}",
+                report.static_audit
+            );
+            assert!(
+                report.partial_eval.concrete_calls.is_empty(),
+                "must not execute returned closure calls in Phase B for `{src}`: {:?}",
+                report.partial_eval.concrete_calls
+            );
+            assert!(
+                report.partial_eval.concrete_writes.is_empty(),
+                "must not execute returned closure write for `{src}`: {:?}",
+                report.partial_eval.concrete_writes
+            );
+            assert!(
+                !report
+                    .partial_eval
+                    .residual_script
+                    .contains("touch \"new-marker\""),
+                "must not emit executable `touch \"new-marker\"` for `{src}`, got: {}",
+                report.partial_eval.residual_script
+            );
+            assert_eq!(
+                report.analysis.kind,
+                AnalysisKind::Unsupported,
+                "unrepresentable returned closure must stay Unsupported for `{src}`"
+            );
+            assert!(!report.analysis.pure, "{src}");
+
+            if !report.partial_eval.residual_script.trim().is_empty() {
+                let out = std::process::Command::new("nu")
+                    .current_dir(&base)
+                    .args(["-n", "-c", &report.partial_eval.residual_script])
+                    .output()
+                    .expect("failed to execute `nu`");
+                assert!(
+                    out.status.success(),
+                    "residual execution failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            assert!(
+                !base.join("new-marker").exists(),
+                "executing residual for `{src}` MUST NEVER create `new-marker`"
+            );
+        }
+
+        // Passing a returned closure through `describe` stays inert and returns `"closure"`.
+        let desc_src = "def mk [] { {|| touch new-marker } }\nmk | describe";
+        let desc_plan = plan_script(&PlanInput {
+            source: desc_src.into(),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(desc_plan.static_audit.verdict, "pure");
+        assert!(desc_plan.partial_eval.concrete_writes.is_empty());
+        assert!(desc_plan.partial_eval.residual_parses);
+        let desc_out = std::process::Command::new("nu")
+            .current_dir(&base)
+            .args(["-n", "-c", &desc_plan.partial_eval.residual_script])
+            .output()
+            .expect("failed to execute `nu`");
+        assert!(desc_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&desc_out.stdout).trim(), "closure");
+        assert!(!base.join("new-marker").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn do_binds_closure_arguments_to_parameters_in_both_phases() {
+        let src = "let cb = {|| touch marker }; do {|f| do $f} $cb";
+        let report = plan_script(&PlanInput {
+            source: src.into(),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert!(!report.analysis.pure);
+        assert!(
+            report
+                .static_audit
+                .must_effects
+                .iter()
+                .chain(report.static_audit.may_effects.iter())
+                .any(|e| e.command == "touch" && e.writes.contains(&"marker".to_string())),
+            "Phase A should capture `touch marker` via bound closure param: {:?}",
+            report.static_audit
+        );
+        assert!(
+            report
+                .partial_eval
+                .concrete_writes
+                .contains(&"marker".to_string()),
+            "Phase B should capture `marker` write via bound closure param: {:?}",
+            report.partial_eval.concrete_writes
+        );
+
+        // Self-applying closures terminate cleanly without stack overflow.
+        let rec = plan_script(&PlanInput {
+            source: "do {|f| do $f $f} {|f| do $f $f}".into(),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(rec.analysis.kind, AnalysisKind::Unsupported);
+        assert!(!rec.analysis.pure);
     }
 }
