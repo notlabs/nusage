@@ -4,37 +4,24 @@
 //!
 //! Stateful stdio/WebSocket targets (`mcp`, `rpc`, `ws`) delegate supervision and session lifecycle to self-expiring `nus bridge` daemons managed by Pitchfork when Pitchfork's supervisor is running — keeping `nu_plugin_nus` free of long-lived child processes while sharing sessions across shells, subshells, `usage complete-word`, `mise` tasks, and agents.
 
-use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
 
 use nusage_client::ClientPool;
 use nusage_client::bridge::{
-    BridgeConfig, KdlRenderer, parse_idle_duration, start_mcp, start_rpc, start_webmcp, start_ws,
+    BridgeConfig, parse_idle_duration, start_mcp, start_rpc, start_webmcp, start_ws,
 };
-use nusage_client::grpc::GrpcOutput;
-use nusage_client::jsonrpc::{Framing, Target as RpcTarget, is_cdp_ws_url};
-use nusage_client::mcp::{Introspected, McpTarget};
 use nusage_client::ws::{WsFrame, WsKey};
-use serde_json::{Map, Value};
-use usage::parse::{ParseOutput, ParseValue, Parser};
+use serde_json::Value;
 use usage_rs::{Args, Run, Subcommands};
 
-fn parse_args_json(raw: Option<&str>) -> Result<Vec<String>, String> {
-    match raw.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(s) => serde_json::from_str(s).map_err(|e| format!("invalid --args-json: {e}")),
-        None => Ok(Vec::new()),
-    }
-}
-
-fn parse_headers_json(raw: Option<&str>) -> Result<BTreeMap<String, String>, String> {
-    match raw.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(s) => serde_json::from_str(s).map_err(|e| format!("invalid --headers-json: {e}")),
-        None => Ok(BTreeMap::new()),
-    }
-}
+use crate::client_common::{
+    build_mcp_target, build_mcp_target_with_headers, build_rpc_target,
+    build_rpc_target_with_headers, build_ws_key, clamp_events_after, clamp_events_limit,
+    clamp_wait_after, clamp_wait_timeout, clamp_ws_count, clamp_ws_timeout, format_cli_grpc_output,
+    format_cli_json, grpc_call_envelope, load_bridge_headers, mcp_exec_dispatch,
+    mcp_mount_renderer, parse_headers_json, rpc_call_value,
+};
 
 fn read_stdin_json() -> Result<Value, String> {
     let mut text = String::new();
@@ -57,289 +44,6 @@ fn read_stdin_bytes() -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-fn build_rpc_target(
-    transport: &str,
-    target: &str,
-    args_json: Option<&str>,
-    framing: Option<&str>,
-    headers_json: Option<&str>,
-    no_jsonrpc: bool,
-) -> Result<RpcTarget, String> {
-    let args = parse_args_json(args_json)?;
-    let headers = parse_headers_json(headers_json)?;
-    match transport {
-        "http" => Ok(RpcTarget::Http {
-            url: target.to_string(),
-            headers,
-        }),
-        "stdio" => Ok(RpcTarget::Stdio {
-            command: target.to_string(),
-            args,
-            framing: Framing::parse(framing.unwrap_or("ndjson")).map_err(|e| e.to_string())?,
-        }),
-        "ws" | "websocket" => Ok(RpcTarget::Ws {
-            omit_jsonrpc: no_jsonrpc || is_cdp_ws_url(target),
-            url: target.to_string(),
-            headers,
-        }),
-        other => Err(format!(
-            "unsupported RPC transport `{other}` (expected http, stdio, or ws)"
-        )),
-    }
-}
-
-fn build_mcp_target(
-    transport: &str,
-    target: &str,
-    args_json: Option<&str>,
-    headers_json: Option<&str>,
-    session_id: Option<&str>,
-) -> Result<McpTarget, String> {
-    let args = parse_args_json(args_json)?;
-    let headers = parse_headers_json(headers_json)?;
-    match transport {
-        "stdio" => Ok(McpTarget::Stdio {
-            command: target.to_string(),
-            args,
-        }),
-        "http" | "streamable-http" => Ok(McpTarget::Http {
-            url: target.to_string(),
-            headers,
-        }),
-        "webmcp" | "cdp" => Ok(McpTarget::WebMcp {
-            cdp_url: target.to_string(),
-            headers,
-            session_id: session_id.map(ToOwned::to_owned),
-        }),
-        other => Err(format!(
-            "unsupported MCP transport `{other}` (expected stdio, http, or webmcp)"
-        )),
-    }
-}
-
-/// Build the callback that projects an introspected MCP catalog into self-contained `mount` KDL.
-pub(crate) fn mcp_mount_renderer(name: Option<String>) -> KdlRenderer {
-    Arc::new(move |intro: &Introspected| {
-        let catalog = mcp_usage::Catalog {
-            tools: intro.tools.clone(),
-            resources: intro.resources.clone(),
-            prompts: intro.prompts.clone(),
-        };
-        let options = mcp_usage::Options {
-            name: name.clone(),
-            mount: true,
-            ..Default::default()
-        };
-        mcp_usage::transform(&catalog, &options)
-            .map(|t| t.spec)
-            .unwrap_or_default()
-    })
-}
-
-/// Dynamically dispatch an MCP tool/resource/prompt invocation parsed against the server's live mounted Usage spec.
-/// Used by `nus mcp exec` (both CLI and `nu_plugin_nus`).
-pub(crate) fn mcp_exec_dispatch(
-    pool: &ClientPool,
-    target: &McpTarget,
-    argv: &[String],
-) -> Result<Value, String> {
-    let Some(first) = argv.first() else {
-        return Err("missing MCP tool or subcommand name (e.g. `-- <tool> [flags...]`)".into());
-    };
-    if first == "resources" {
-        return match argv.get(1).map(String::as_str) {
-            Some("list") | None => pool
-                .block_on(pool.mcp_list_resources(target))
-                .map_err(|e| e.to_string()),
-            Some("read") => {
-                let uri = argv
-                    .get(2)
-                    .ok_or_else(|| "missing resource URI for `resources read <uri>`".to_string())?;
-                pool.block_on(pool.mcp_read_resource(target, uri))
-                    .map_err(|e| e.to_string())
-            }
-            Some(other) => Err(format!(
-                "unknown resources subcommand `{other}` (expected `list` or `read`)"
-            )),
-        };
-    }
-
-    let intro = pool
-        .block_on(pool.mcp_introspect(target))
-        .map_err(|e| e.to_string())?;
-
-    if first == "prompts" {
-        return match argv.get(1).map(String::as_str) {
-            Some("list") | None => pool
-                .block_on(pool.mcp_list_prompts(target))
-                .map_err(|e| e.to_string()),
-            Some(prompt_cli) => {
-                let prompt = intro
-                    .prompts
-                    .iter()
-                    .find(|p| {
-                        p.name == *prompt_cli || mcp_usage::kebab_case(&p.name) == *prompt_cli
-                    })
-                    .ok_or_else(|| format!("unknown MCP prompt `{prompt_cli}`"))?;
-                let catalog = mcp_usage::Catalog {
-                    prompts: vec![prompt.clone()],
-                    ..Default::default()
-                };
-                let kdl = mcp_usage::transform(
-                    &catalog,
-                    &mcp_usage::Options {
-                        mount: true,
-                        ..Default::default()
-                    },
-                )
-                .map_err(|e| e.to_string())?
-                .spec;
-                let parsed = parse_mounted_argv(&kdl, argv)?;
-                let mut args_obj = Map::new();
-                for arg in prompt.arguments.as_deref().unwrap_or_default() {
-                    let flag_name = mcp_usage::kebab_case(&arg.name);
-                    if let Some(val) = find_parsed_flag(&parsed, &flag_name) {
-                        args_obj.insert(arg.name.clone(), parse_value_to_string_json(val));
-                    }
-                }
-                pool.block_on(pool.mcp_get_prompt(target, &prompt.name, Value::Object(args_obj)))
-                    .map_err(|e| e.to_string())
-            }
-        };
-    }
-
-    let tool = intro
-        .tools
-        .iter()
-        .find(|t| {
-            t.name.as_ref() == first.as_str() || mcp_usage::kebab_case(t.name.as_ref()) == *first
-        })
-        .ok_or_else(|| {
-            let names: Vec<String> = intro
-                .tools
-                .iter()
-                .map(|t| mcp_usage::kebab_case(t.name.as_ref()))
-                .collect();
-            format!(
-                "unknown MCP tool `{first}` (available: {})",
-                names.join(", ")
-            )
-        })?;
-
-    let catalog = mcp_usage::Catalog {
-        tools: vec![tool.clone()],
-        ..Default::default()
-    };
-    let kdl = mcp_usage::transform(
-        &catalog,
-        &mcp_usage::Options {
-            mount: true,
-            ..Default::default()
-        },
-    )
-    .map_err(|e| e.to_string())?
-    .spec;
-
-    let mut normalized_argv = argv.to_vec();
-    normalized_argv[0] = mcp_usage::kebab_case(tool.name.as_ref());
-    let parsed = parse_mounted_argv(&kdl, &normalized_argv)?;
-
-    let mut args_obj = Map::new();
-    if let Some(props) = tool
-        .input_schema
-        .get("properties")
-        .and_then(Value::as_object)
-    {
-        for (prop_name, prop_schema) in props {
-            let flag_name = mcp_usage::kebab_case(prop_name);
-            if let Some(val) = find_parsed_flag(&parsed, &flag_name) {
-                args_obj.insert(prop_name.clone(), coerce_parse_value(val, prop_schema)?);
-            }
-        }
-    }
-
-    pool.block_on(pool.mcp_call_tool(target, tool.name.as_ref(), Value::Object(args_obj)))
-        .map_err(|e| e.to_string())
-}
-
-fn parse_mounted_argv(mount_kdl: &str, argv: &[String]) -> Result<ParseOutput, String> {
-    let spec_text = format!("bin \"mcp\"\n{mount_kdl}");
-    let spec: usage::Spec = spec_text
-        .parse()
-        .map_err(|e| format!("invalid mounted MCP spec: {e}"))?;
-    let mut full = Vec::with_capacity(argv.len() + 1);
-    full.push("mcp".to_string());
-    full.extend(argv.iter().cloned());
-    Parser::new(&spec)
-        .without_running_commands()
-        .parse(&full)
-        .map_err(|e| e.to_string())
-}
-
-fn find_parsed_flag<'a>(parsed: &'a ParseOutput, flag_name: &str) -> Option<&'a ParseValue> {
-    parsed
-        .flags
-        .iter()
-        .find(|(f, _)| f.name == flag_name || f.long.iter().any(|l| l == flag_name))
-        .map(|(_, v)| v)
-}
-
-fn parse_value_to_string_json(val: &ParseValue) -> Value {
-    match val {
-        ParseValue::String(s) => Value::String(s.clone()),
-        ParseValue::MultiString(v) => Value::String(v.join(",")),
-        ParseValue::Bool(b) => Value::String(b.to_string()),
-        ParseValue::MultiBool(v) => Value::String(v.len().to_string()),
-    }
-}
-
-fn coerce_parse_value(val: &ParseValue, schema: &Value) -> Result<Value, String> {
-    let ty = schema.get("type").and_then(Value::as_str);
-    match val {
-        ParseValue::Bool(b) => Ok(Value::Bool(*b)),
-        ParseValue::MultiBool(v) => Ok(Value::from(v.len() as i64)),
-        ParseValue::MultiString(items) => {
-            let item_schema = schema.get("items").unwrap_or(&Value::Null);
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                out.push(coerce_scalar(item, item_schema)?);
-            }
-            Ok(Value::Array(out))
-        }
-        ParseValue::String(text) => match ty {
-            Some("array") => {
-                if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(text) {
-                    Ok(Value::Array(arr))
-                } else {
-                    let item_schema = schema.get("items").unwrap_or(&Value::Null);
-                    Ok(Value::Array(vec![coerce_scalar(text, item_schema)?]))
-                }
-            }
-            Some("object") => serde_json::from_str(text)
-                .map_err(|e| format!("expected JSON object, got `{text}`: {e}")),
-            _ => coerce_scalar(text, schema),
-        },
-    }
-}
-
-fn coerce_scalar(text: &str, schema: &Value) -> Result<Value, String> {
-    match schema.get("type").and_then(Value::as_str) {
-        Some("integer") => text
-            .parse::<i64>()
-            .map(Value::from)
-            .map_err(|_| format!("expected integer, got `{text}`")),
-        Some("number") => text
-            .parse::<f64>()
-            .map(Value::from)
-            .map_err(|_| format!("expected number, got `{text}`")),
-        Some("boolean") => text
-            .parse::<bool>()
-            .map(Value::Bool)
-            .map_err(|_| format!("expected boolean, got `{text}`")),
-        _ => Ok(Value::String(text.to_string())),
-    }
-}
-
 // ============================================================================
 // nus bridge (Self-expiring local HTTP bridge daemon supervised by Pitchfork)
 // ============================================================================
@@ -359,9 +63,12 @@ pub struct Bridge {
     /// JSON array of arguments passed to a `stdio` command
     #[usage(long)]
     args_json: Option<String>,
-    /// JSON object of extra HTTP/WS headers
+    /// JSON object of extra HTTP/WS headers (prefer `--headers-file` for sensitive tokens)
     #[usage(long)]
     headers_json: Option<String>,
+    /// Path to a `0600` JSON file of extra HTTP/WS headers (read once at startup and unlinked)
+    #[usage(long, value_hint = usage_rs::ValueHint::FilePath)]
+    headers_file: Option<PathBuf>,
     /// Stdio JSON-RPC framing: `ndjson` (default) or `content-length`
     #[usage(long)]
     framing: Option<String>,
@@ -392,6 +99,8 @@ impl Run for Bridge {
     type Output = Result<(), String>;
 
     fn run(self) -> Self::Output {
+        let headers =
+            load_bridge_headers(self.headers_file.as_deref(), self.headers_json.as_deref())?;
         let listen = self.listen.unwrap_or_else(|| match std::env::var("PORT") {
             Ok(port) if !port.trim().is_empty() => format!("127.0.0.1:{}", port.trim()),
             _ => "127.0.0.1:0".to_string(),
@@ -409,11 +118,11 @@ impl Run for Bridge {
         let pool = ClientPool::new().map_err(|e| e.to_string())?;
         let running = match self.kind.as_str() {
             "mcp" => {
-                let target = build_mcp_target(
+                let target = build_mcp_target_with_headers(
                     &self.transport,
                     &self.target,
                     self.args_json.as_deref(),
-                    self.headers_json.as_deref(),
+                    headers,
                     self.session_id.as_deref(),
                 )?;
                 let renderer = mcp_mount_renderer(self.name);
@@ -421,7 +130,6 @@ impl Run for Bridge {
                     .map_err(|e| e.to_string())?
             }
             "webmcp" => {
-                let headers = parse_headers_json(self.headers_json.as_deref())?;
                 let renderer = mcp_mount_renderer(self.name);
                 pool.block_on(start_webmcp(
                     self.target,
@@ -433,19 +141,18 @@ impl Run for Bridge {
                 .map_err(|e| e.to_string())?
             }
             "rpc" => {
-                let target = build_rpc_target(
+                let target = build_rpc_target_with_headers(
                     &self.transport,
                     &self.target,
                     self.args_json.as_deref(),
                     self.framing.as_deref(),
-                    self.headers_json.as_deref(),
+                    headers,
                     self.no_jsonrpc,
                 )?;
                 pool.block_on(start_rpc(target, config))
                     .map_err(|e| e.to_string())?
             }
             "ws" | "websocket" => {
-                let headers = parse_headers_json(self.headers_json.as_deref())?;
                 let key = WsKey {
                     url: self.target,
                     headers,
@@ -557,23 +264,8 @@ impl Run for RpcCall {
         if !pool.uses_pitchfork().unwrap_or(false) {
             let _ = pool.block_on(pool.rpc.close(None));
         }
-        let value = match outcome {
-            Ok(result) if self.envelope => serde_json::json!({ "ok": true, "result": result }),
-            Ok(result) => result,
-            Err(nusage_client::Error::Rpc {
-                code,
-                message,
-                data,
-            }) if self.envelope => serde_json::json!({
-                "ok": false,
-                "error": { "code": code, "message": message, "data": data },
-            }),
-            Err(err) => return Err(err.to_string()),
-        };
-        println!(
-            "{}",
-            serde_json::to_string(&value).map_err(|e| e.to_string())?
-        );
+        let value = rpc_call_value(outcome, self.envelope)?;
+        println!("{}", format_cli_json(&value, self.raw)?);
         Ok(())
     }
 }
@@ -634,10 +326,7 @@ impl Run for RpcStream {
         if !pool.uses_pitchfork().unwrap_or(false) {
             let _ = pool.block_on(pool.rpc.close(None));
         }
-        println!(
-            "{}",
-            serde_json::to_string(&streamed).map_err(|e| e.to_string())?
-        );
+        println!("{}", format_cli_json(&streamed, self.raw)?);
         Ok(())
     }
 }
@@ -744,8 +433,8 @@ impl Run for RpcEvents {
             self.headers_json.as_deref(),
             self.no_jsonrpc,
         )?;
-        let after = self.after.unwrap_or(0).max(0) as u64;
-        let limit = self.limit.unwrap_or(200).clamp(1, 2048) as usize;
+        let after = clamp_events_after(self.after);
+        let limit = clamp_events_limit(self.limit);
         let pool = ClientPool::new().map_err(|e| e.to_string())?;
         let events = pool
             .block_on(pool.rpc_events(
@@ -813,8 +502,8 @@ impl Run for RpcWaitEvent {
             self.headers_json.as_deref(),
             self.no_jsonrpc,
         )?;
-        let after = self.after.map(|n| n.max(0) as u64);
-        let timeout = Duration::from_millis(self.timeout_ms.unwrap_or(30_000).max(1) as u64);
+        let after = clamp_wait_after(self.after);
+        let timeout = clamp_wait_timeout(self.timeout_ms);
         let pool = ClientPool::new().map_err(|e| e.to_string())?;
         let event = pool
             .block_on(pool.rpc_wait_event(
@@ -902,7 +591,7 @@ impl Run for Ws {
     }
 }
 
-/// Send a text or JSON message on a WebSocket connection
+/// Send a text, JSON, or binary message on a WebSocket connection
 #[derive(Args)]
 pub struct WsSend {
     /// WebSocket URL (`ws://...` or `wss://...`)
@@ -911,6 +600,9 @@ pub struct WsSend {
     /// JSON object of extra HTTP headers
     #[usage(long)]
     headers_json: Option<String>,
+    /// Send a WebSocket binary frame instead of text (reads raw bytes from stdin when message is omitted)
+    #[usage(long)]
+    binary: bool,
     /// Message text to send (reads stdin when omitted)
     message: Option<String>,
 }
@@ -918,24 +610,29 @@ pub struct WsSend {
 impl Run for WsSend {
     type Output = Result<(), String>;
     fn run(self) -> Self::Output {
-        let headers = parse_headers_json(self.headers_json.as_deref())?;
-        let text = match self.message {
-            Some(m) => m,
-            None => {
-                let mut s = String::new();
-                std::io::stdin()
-                    .read_to_string(&mut s)
-                    .map_err(|e| e.to_string())?;
-                s
-            }
-        };
-        let key = WsKey {
-            url: self.url,
-            headers,
-        };
+        let key = build_ws_key(self.url, self.headers_json.as_deref())?;
         let pool = ClientPool::new().map_err(|e| e.to_string())?;
-        pool.block_on(pool.ws_send_text(&key, text))
-            .map_err(|e| e.to_string())?;
+        if self.binary {
+            let bytes = match self.message {
+                Some(m) => m.into_bytes(),
+                None => read_stdin_bytes()?,
+            };
+            pool.block_on(pool.ws_send_binary(&key, bytes))
+                .map_err(|e| e.to_string())?;
+        } else {
+            let text = match self.message {
+                Some(m) => m,
+                None => {
+                    let mut s = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut s)
+                        .map_err(|e| e.to_string())?;
+                    s
+                }
+            };
+            pool.block_on(pool.ws_send_text(&key, text))
+                .map_err(|e| e.to_string())?;
+        }
         if !pool.uses_pitchfork().unwrap_or(false) {
             let _ = pool.block_on(pool.ws.close(None));
         }
@@ -963,13 +660,9 @@ pub struct WsRecv {
 impl Run for WsRecv {
     type Output = Result<(), String>;
     fn run(self) -> Self::Output {
-        let headers = parse_headers_json(self.headers_json.as_deref())?;
-        let key = WsKey {
-            url: self.url,
-            headers,
-        };
-        let max_frames = self.count.unwrap_or(1).max(1) as usize;
-        let timeout = self.timeout_ms.map(|ms| ms.max(0) as u64);
+        let key = build_ws_key(self.url, self.headers_json.as_deref())?;
+        let max_frames = clamp_ws_count(self.count);
+        let timeout = clamp_ws_timeout(self.timeout_ms);
         let pool = ClientPool::new().map_err(|e| e.to_string())?;
         let frames = pool
             .block_on(pool.ws_recv(&key, max_frames, timeout))
@@ -1106,10 +799,7 @@ impl Run for McpCallCmd {
         if !pool.uses_pitchfork().unwrap_or(false) {
             let _ = pool.block_on(pool.mcp.close(None));
         }
-        println!(
-            "{}",
-            serde_json::to_string(&res).map_err(|e| e.to_string())?
-        );
+        println!("{}", format_cli_json(&res, self.raw)?);
         Ok(())
     }
 }
@@ -1195,15 +885,17 @@ impl Run for McpExecCmd {
             self.headers_json.as_deref(),
             self.session_id.as_deref(),
         )?;
+        let stdin_body = if std::io::stdin().is_terminal() {
+            Value::Null
+        } else {
+            read_stdin_json()?
+        };
         let pool = ClientPool::new().map_err(|e| e.to_string())?;
-        let res = mcp_exec_dispatch(&pool, &target, &self.args)?;
+        let res = mcp_exec_dispatch(&pool, &target, &self.args, stdin_body)?;
         if !pool.uses_pitchfork().unwrap_or(false) {
             let _ = pool.block_on(pool.mcp.close(None));
         }
-        println!(
-            "{}",
-            serde_json::to_string(&res).map_err(|e| e.to_string())?
-        );
+        println!("{}", format_cli_json(&res, self.raw)?);
         Ok(())
     }
 }
@@ -1211,10 +903,10 @@ impl Run for McpExecCmd {
 /// List resources exposed by an MCP server
 #[derive(Args)]
 pub struct McpResourcesCmd {
-    /// Transport: `stdio` or `http`
+    /// Transport: `stdio`, `http`, or `webmcp`
     #[usage(long)]
     transport: String,
-    /// Stdio executable or Streamable HTTP URL
+    /// Stdio executable, Streamable HTTP URL, or CDP WebSocket URL (for `webmcp`)
     #[usage(long)]
     target: String,
     /// JSON array of arguments passed to a `stdio` server
@@ -1223,6 +915,9 @@ pub struct McpResourcesCmd {
     /// JSON object of extra HTTP headers
     #[usage(long)]
     headers_json: Option<String>,
+    /// Optional CDP flat-session `sessionId` (for `--transport webmcp`)
+    #[usage(long)]
+    session_id: Option<String>,
     /// Emit raw compact JSON text
     #[usage(long)]
     raw: bool,
@@ -1236,7 +931,7 @@ impl Run for McpResourcesCmd {
             &self.target,
             self.args_json.as_deref(),
             self.headers_json.as_deref(),
-            None,
+            self.session_id.as_deref(),
         )?;
         let pool = ClientPool::new().map_err(|e| e.to_string())?;
         let res = pool
@@ -1245,10 +940,7 @@ impl Run for McpResourcesCmd {
         if !pool.uses_pitchfork().unwrap_or(false) {
             let _ = pool.block_on(pool.mcp.close(None));
         }
-        println!(
-            "{}",
-            serde_json::to_string(&res).map_err(|e| e.to_string())?
-        );
+        println!("{}", format_cli_json(&res, self.raw)?);
         Ok(())
     }
 }
@@ -1256,10 +948,10 @@ impl Run for McpResourcesCmd {
 /// Read an MCP resource by URI
 #[derive(Args)]
 pub struct McpReadResourceCmd {
-    /// Transport: `stdio` or `http`
+    /// Transport: `stdio`, `http`, or `webmcp`
     #[usage(long)]
     transport: String,
-    /// Stdio executable or Streamable HTTP URL
+    /// Stdio executable, Streamable HTTP URL, or CDP WebSocket URL (for `webmcp`)
     #[usage(long)]
     target: String,
     /// JSON array of arguments passed to a `stdio` server
@@ -1268,6 +960,9 @@ pub struct McpReadResourceCmd {
     /// JSON object of extra HTTP headers
     #[usage(long)]
     headers_json: Option<String>,
+    /// Optional CDP flat-session `sessionId` (for `--transport webmcp`)
+    #[usage(long)]
+    session_id: Option<String>,
     /// Resource URI to read
     #[usage(long)]
     uri: String,
@@ -1284,7 +979,7 @@ impl Run for McpReadResourceCmd {
             &self.target,
             self.args_json.as_deref(),
             self.headers_json.as_deref(),
-            None,
+            self.session_id.as_deref(),
         )?;
         let pool = ClientPool::new().map_err(|e| e.to_string())?;
         let res = pool
@@ -1293,10 +988,7 @@ impl Run for McpReadResourceCmd {
         if !pool.uses_pitchfork().unwrap_or(false) {
             let _ = pool.block_on(pool.mcp.close(None));
         }
-        println!(
-            "{}",
-            serde_json::to_string(&res).map_err(|e| e.to_string())?
-        );
+        println!("{}", format_cli_json(&res, self.raw)?);
         Ok(())
     }
 }
@@ -1304,10 +996,10 @@ impl Run for McpReadResourceCmd {
 /// List prompts exposed by an MCP server
 #[derive(Args)]
 pub struct McpPromptsCmd {
-    /// Transport: `stdio` or `http`
+    /// Transport: `stdio`, `http`, or `webmcp`
     #[usage(long)]
     transport: String,
-    /// Stdio executable or Streamable HTTP URL
+    /// Stdio executable, Streamable HTTP URL, or CDP WebSocket URL (for `webmcp`)
     #[usage(long)]
     target: String,
     /// JSON array of arguments passed to a `stdio` server
@@ -1316,6 +1008,9 @@ pub struct McpPromptsCmd {
     /// JSON object of extra HTTP headers
     #[usage(long)]
     headers_json: Option<String>,
+    /// Optional CDP flat-session `sessionId` (for `--transport webmcp`)
+    #[usage(long)]
+    session_id: Option<String>,
     /// Emit raw compact JSON text
     #[usage(long)]
     raw: bool,
@@ -1329,7 +1024,7 @@ impl Run for McpPromptsCmd {
             &self.target,
             self.args_json.as_deref(),
             self.headers_json.as_deref(),
-            None,
+            self.session_id.as_deref(),
         )?;
         let pool = ClientPool::new().map_err(|e| e.to_string())?;
         let res = pool
@@ -1338,10 +1033,7 @@ impl Run for McpPromptsCmd {
         if !pool.uses_pitchfork().unwrap_or(false) {
             let _ = pool.block_on(pool.mcp.close(None));
         }
-        println!(
-            "{}",
-            serde_json::to_string(&res).map_err(|e| e.to_string())?
-        );
+        println!("{}", format_cli_json(&res, self.raw)?);
         Ok(())
     }
 }
@@ -1349,10 +1041,10 @@ impl Run for McpPromptsCmd {
 /// Render a named prompt from an MCP server (reading arguments JSON from stdin)
 #[derive(Args)]
 pub struct McpPromptCmd {
-    /// Transport: `stdio` or `http`
+    /// Transport: `stdio`, `http`, or `webmcp`
     #[usage(long)]
     transport: String,
-    /// Stdio executable or Streamable HTTP URL
+    /// Stdio executable, Streamable HTTP URL, or CDP WebSocket URL (for `webmcp`)
     #[usage(long)]
     target: String,
     /// JSON array of arguments passed to a `stdio` server
@@ -1361,6 +1053,9 @@ pub struct McpPromptCmd {
     /// JSON object of extra HTTP headers
     #[usage(long)]
     headers_json: Option<String>,
+    /// Optional CDP flat-session `sessionId` (for `--transport webmcp`)
+    #[usage(long)]
+    session_id: Option<String>,
     /// Prompt name on the MCP server
     #[usage(long)]
     name: String,
@@ -1377,7 +1072,7 @@ impl Run for McpPromptCmd {
             &self.target,
             self.args_json.as_deref(),
             self.headers_json.as_deref(),
-            None,
+            self.session_id.as_deref(),
         )?;
         let args = read_stdin_json()?;
         let pool = ClientPool::new().map_err(|e| e.to_string())?;
@@ -1387,10 +1082,7 @@ impl Run for McpPromptCmd {
         if !pool.uses_pitchfork().unwrap_or(false) {
             let _ = pool.block_on(pool.mcp.close(None));
         }
-        println!(
-            "{}",
-            serde_json::to_string(&res).map_err(|e| e.to_string())?
-        );
+        println!("{}", format_cli_json(&res, self.raw)?);
         Ok(())
     }
 }
@@ -1398,10 +1090,10 @@ impl Run for McpPromptCmd {
 /// Fetch completion candidates from an MCP server (`completion/complete`)
 #[derive(Args)]
 pub struct McpCompleteCmd {
-    /// Transport: `stdio` or `http`
+    /// Transport: `stdio`, `http`, or `webmcp`
     #[usage(long)]
     transport: String,
-    /// Stdio executable or Streamable HTTP URL
+    /// Stdio executable, Streamable HTTP URL, or CDP WebSocket URL (for `webmcp`)
     #[usage(long)]
     target: String,
     /// JSON array of arguments passed to a `stdio` server
@@ -1410,6 +1102,9 @@ pub struct McpCompleteCmd {
     /// JSON object of extra HTTP headers
     #[usage(long)]
     headers_json: Option<String>,
+    /// Optional CDP flat-session `sessionId` (for `--transport webmcp`)
+    #[usage(long)]
+    session_id: Option<String>,
     /// Reference kind: `prompt` or `resource`
     #[usage(long)]
     ref_kind: String,
@@ -1432,7 +1127,7 @@ impl Run for McpCompleteCmd {
             &self.target,
             self.args_json.as_deref(),
             self.headers_json.as_deref(),
-            None,
+            self.session_id.as_deref(),
         )?;
         let pool = ClientPool::new().map_err(|e| e.to_string())?;
         let vals = pool
@@ -1646,38 +1341,14 @@ impl Run for GrpcCallCmd {
             &headers,
         ));
         if self.envelope {
-            let val = match outcome {
-                Ok(GrpcOutput::Unary(v)) => serde_json::json!({ "ok": true, "result": v }),
-                Ok(GrpcOutput::Stream(items)) => {
-                    serde_json::json!({ "ok": true, "result": items })
-                }
-                Err(nusage_client::Error::GrpcStatus { status, message }) => {
-                    serde_json::json!({
-                        "ok": false,
-                        "error": { "status": status, "message": message },
-                    })
-                }
-                Err(err) => return Err(err.to_string()),
-            };
-            println!(
-                "{}",
-                serde_json::to_string(&val).map_err(|e| e.to_string())?
-            );
+            let val = grpc_call_envelope(outcome)?;
+            println!("{}", format_cli_json(&val, self.raw)?);
             return Ok(());
         }
         let out = outcome.map_err(|e| e.to_string())?;
-        match out {
-            GrpcOutput::Unary(v) => {
-                println!("{}", serde_json::to_string(&v).map_err(|e| e.to_string())?);
-            }
-            GrpcOutput::Stream(items) => {
-                for item in items {
-                    println!(
-                        "{}",
-                        serde_json::to_string(&item).map_err(|e| e.to_string())?
-                    );
-                }
-            }
+        let formatted = format_cli_grpc_output(&out, self.raw)?;
+        if !formatted.is_empty() {
+            println!("{formatted}");
         }
         Ok(())
     }

@@ -11,17 +11,28 @@
 
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio::process::Command as AsyncCommand;
+use tokio::time::Instant as TokioInstant;
+use uuid::Uuid;
 
 use crate::Error;
-use crate::bridge::BridgeEndpoint;
+use crate::bridge::{BRIDGE_MARKER_HEADER, BridgeEndpoint, is_loopback_http_origin};
 use crate::jsonrpc::{Framing, Target as RpcTarget};
 use crate::mcp::McpTarget;
+use crate::private_fs::{
+    TempFileGuard, create_private_file_in_subdir, ensure_private_dir, is_verified_non_symlink_dir,
+    read_verified_private_file_in_subdir, unique_json_name,
+};
 use crate::ws::WsKey;
+
+const DEFAULT_BRIDGE_START_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Supervision mode controlled by `NUSAGE_SUPERVISOR`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,6 +166,22 @@ impl BridgeSpec {
         Some(std::fs::canonicalize(&raw).unwrap_or(raw))
     }
 
+    fn headers(&self) -> Option<&BTreeMap<String, String>> {
+        let headers = match self {
+            BridgeSpec::Mcp { target, .. } => match target {
+                McpTarget::Stdio { .. } => return None,
+                McpTarget::Http { headers, .. } | McpTarget::WebMcp { headers, .. } => headers,
+            },
+            BridgeSpec::WebMcp { headers, .. } => headers,
+            BridgeSpec::Rpc { target, .. } => match target {
+                RpcTarget::Stdio { .. } => return None,
+                RpcTarget::Ws { headers, .. } | RpcTarget::Http { headers, .. } => headers,
+            },
+            BridgeSpec::Ws { key } => &key.headers,
+        };
+        (!headers.is_empty()).then_some(headers)
+    }
+
     fn canonical_key(&self) -> String {
         let cwd = self
             .effective_stdio_cwd()
@@ -212,12 +239,15 @@ pub struct PitchforkSupervisor {
     namespace: String,
     idle: String,
     nus_bin: PathBuf,
+    pitchfork_bin: PathBuf,
+    start_timeout: Duration,
 }
 
 impl PitchforkSupervisor {
     /// Construct from environment overrides or standard XDG state paths.
     pub fn from_env() -> Self {
         let state_dir = std::env::var_os("NUSAGE_BRIDGE_DIR")
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(default_state_dir);
         let namespace = std::env::var("NUSAGE_BRIDGE_NAMESPACE")
@@ -231,11 +261,14 @@ impl PitchforkSupervisor {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "10m".to_string());
         let nus_bin = resolve_nus_bin();
+        let start_timeout = default_bridge_start_timeout();
         Self {
             state_dir,
             namespace,
             idle,
             nus_bin,
+            pitchfork_bin: PathBuf::from("pitchfork"),
+            start_timeout,
         }
     }
 
@@ -251,7 +284,25 @@ impl PitchforkSupervisor {
             namespace: namespace.into(),
             idle: idle.into(),
             nus_bin,
+            pitchfork_bin: PathBuf::from("pitchfork"),
+            start_timeout: default_bridge_start_timeout(),
         }
+    }
+
+    /// Override the `pitchfork` executable path (useful for isolated tests).
+    pub fn with_pitchfork_bin(mut self, pitchfork_bin: PathBuf) -> Self {
+        self.pitchfork_bin = pitchfork_bin;
+        self
+    }
+
+    /// Override the cold-start readiness timeout (defaults to `NUSAGE_BRIDGE_START_TIMEOUT` or 10s).
+    pub fn with_start_timeout(mut self, timeout: Duration) -> Self {
+        self.start_timeout = timeout;
+        self
+    }
+
+    pub fn start_timeout(&self) -> Duration {
+        self.start_timeout
     }
 
     pub fn namespace(&self) -> &str {
@@ -270,6 +321,10 @@ impl PitchforkSupervisor {
         self.state_dir.join("locks")
     }
 
+    fn headers_dir(&self) -> PathBuf {
+        self.state_dir.join("headers")
+    }
+
     fn endpoint_file(&self, daemon_name: &str) -> PathBuf {
         self.endpoints_dir().join(format!("{daemon_name}.json"))
     }
@@ -280,11 +335,22 @@ impl PitchforkSupervisor {
 
     /// Check whether `pitchfork` is installed and its supervisor is currently running.
     pub fn is_available(&self) -> bool {
-        Command::new("pitchfork")
+        Command::new(&self.pitchfork_bin)
             .args(["supervisor", "status"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    /// Non-blocking async check for whether `pitchfork` is installed and its supervisor is running.
+    pub async fn is_available_async(&self) -> bool {
+        AsyncCommand::new(&self.pitchfork_bin)
+            .args(["supervisor", "status"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await
             .is_ok_and(|s| s.success())
     }
 
@@ -305,50 +371,132 @@ impl PitchforkSupervisor {
         }
     }
 
+    fn read_verified_endpoint(
+        &self,
+        daemon_name: &str,
+        expected_kind: Option<&str>,
+    ) -> Option<BridgeEndpoint> {
+        let file_name = format!("{daemon_name}.json");
+        let bytes = read_verified_private_file_in_subdir(&self.state_dir, "endpoints", &file_name)
+            .ok()
+            .flatten()?;
+        let ep: BridgeEndpoint = serde_json::from_slice(&bytes).ok()?;
+        if !is_loopback_http_origin(&ep.url) {
+            return None;
+        }
+        if expected_kind.is_some_and(|kind| ep.kind != kind) {
+            return None;
+        }
+        Some(ep)
+    }
+
     /// Ensure a dynamic Pitchfork-supervised bridge daemon is running via `pitchfork run`.
     pub async fn ensure_bridge(&self, spec: &BridgeSpec) -> Result<BridgeEndpoint, Error> {
         let name = spec.daemon_name();
+        let expected_kind = spec.kind();
         let ep_file = self.endpoint_file(&name);
 
-        // Lock-free hot path: endpoint file exists and authenticated `/health` returns 200 OK.
-        if let Some(ep) = read_endpoint(&ep_file)
-            && probe_health(&ep.url, ep.token.as_deref()).await
+        // Lock-free hot path: verified private endpoint file exists, points to a loopback origin
+        // of the expected bridge kind, and authenticated `/health` returns 200 OK with matching
+        // `X-Nusage-Bridge` marker and JSON kind.
+        if let Some(ep) = self.read_verified_endpoint(&name, Some(expected_kind))
+            && probe_health(&ep.url, ep.token.as_deref(), Some(expected_kind)).await
         {
             return Ok(ep);
         }
 
-        // Cold path: serialize concurrent cold starts for the same daemon via advisory file lock.
-        std::fs::create_dir_all(self.endpoints_dir())?;
-        std::fs::create_dir_all(self.locks_dir())?;
+        let qualified = format!("{}/{name}", self.namespace);
+        let timed_out = |stage: &str| {
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "timed out {stage} for Pitchfork bridge `{qualified}` after {:?}",
+                    self.start_timeout
+                ),
+            ))
+        };
+
+        // Cold path: start the startup deadline BEFORE acquiring the advisory lock so a stalled
+        // lock holder cannot exceed the configured startup timeout budget.
+        let deadline = TokioInstant::now() + self.start_timeout;
+        ensure_private_dir(&self.state_dir)?;
+        ensure_private_dir(&self.endpoints_dir())?;
+        ensure_private_dir(&self.locks_dir())?;
         let lock_path = self.lock_file(&name);
-        let _lock_guard = tokio::task::spawn_blocking(move || acquire_lock(&lock_path))
-            .await
-            .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))??;
+        let _lock_guard = acquire_lock_before(&lock_path, deadline, self.start_timeout).await?;
+
+        if TokioInstant::now() >= deadline {
+            return Err(timed_out("after acquiring cold-start lock"));
+        }
 
         // Re-check after acquiring lock in case a concurrent caller just finished starting it.
-        if let Some(ep) = read_endpoint(&ep_file)
-            && probe_health(&ep.url, ep.token.as_deref()).await
-        {
-            return Ok(ep);
+        // Distinguish deadline expiry from an actually unhealthy endpoint so an expired budget
+        // never deletes a healthy endpoint file or forces a replacement daemon.
+        if let Some(ep) = self.read_verified_endpoint(&name, Some(expected_kind)) {
+            match tokio::time::timeout_at(
+                deadline,
+                probe_health(&ep.url, ep.token.as_deref(), Some(expected_kind)),
+            )
+            .await
+            {
+                Ok(true) => return Ok(ep),
+                Ok(false) => {}
+                Err(_) => return Err(timed_out("while verifying existing bridge health")),
+            }
+        }
+
+        if TokioInstant::now() >= deadline {
+            return Err(timed_out("before replacing stale bridge endpoint"));
         }
 
         let _ = std::fs::remove_file(&ep_file);
-        self.sweep_stopped();
 
-        let qualified = format!("{}/{name}", self.namespace);
-        let bridge_argv = self.bridge_argv(spec, &ep_file);
+        if tokio::time::timeout_at(deadline, self.sweep_stopped())
+            .await
+            .is_err()
+            || TokioInstant::now() >= deadline
+        {
+            return Err(timed_out("while sweeping stopped bridges"));
+        }
 
-        let mut cmd = Command::new("pitchfork");
+        let (bridge_argv, headers_guard) = self.prepare_bridge_argv(spec, &name, &ep_file)?;
+
+        if TokioInstant::now() >= deadline {
+            return Err(timed_out("before spawning `pitchfork run`"));
+        }
+
+        let mut cmd = AsyncCommand::new(&self.pitchfork_bin);
+        cmd.kill_on_drop(true);
         if let Some(cwd) = spec.effective_stdio_cwd() {
             cmd.current_dir(cwd);
         }
-        let output = cmd
-            .args([
+        let output = match tokio::time::timeout_at(
+            deadline,
+            cmd.args([
                 "run", &qualified, "--force", "--retry", "0", "--delay", "0", "--quiet", "--",
             ])
             .args(&bridge_argv)
-            .output()
-            .map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("pitchfork run: {e}"))))?;
+            .output(),
+        )
+        .await
+        {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => {
+                return Err(Error::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("pitchfork run: {e}"),
+                )));
+            }
+            Err(_) => {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "timed out waiting for `pitchfork run {qualified}` after {:?}",
+                        self.start_timeout
+                    ),
+                )));
+            }
+        };
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -358,14 +506,29 @@ impl PitchforkSupervisor {
         }
 
         // Cross-platform readiness poll directly in Rust (avoids POSIX `test -s` shell command).
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            if let Some(ep) = read_endpoint(&ep_file)
-                && probe_health(&ep.url, ep.token.as_deref()).await
-            {
-                return Ok(ep);
+        while TokioInstant::now() < deadline {
+            if let Some(ep) = self.read_verified_endpoint(&name, Some(expected_kind)) {
+                match tokio::time::timeout_at(
+                    deadline,
+                    probe_health(&ep.url, ep.token.as_deref(), Some(expected_kind)),
+                )
+                .await
+                {
+                    Ok(true) => {
+                        if let Some(guard) = headers_guard {
+                            let _ = guard.disarm();
+                        }
+                        return Ok(ep);
+                    }
+                    Ok(false) => {}
+                    Err(_) => break,
+                }
             }
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            let remaining = deadline.saturating_duration_since(TokioInstant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            tokio::time::sleep(remaining.min(Duration::from_millis(30))).await;
         }
         Err(Error::Io(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
@@ -375,8 +538,8 @@ impl PitchforkSupervisor {
 
     /// List running Pitchfork-supervised bridge sessions, sweeping any exited ghosts first.
     pub async fn sessions(&self, kind: Option<&str>) -> Result<Vec<SupervisedSession>, Error> {
-        self.sweep_stopped();
-        let entries = self.pitchfork_list()?;
+        self.sweep_stopped().await;
+        let entries = self.pitchfork_list().await?;
         let mut out = Vec::new();
         for entry in entries {
             if entry.namespace != self.namespace {
@@ -388,12 +551,13 @@ impl PitchforkSupervisor {
             {
                 continue;
             }
-            let ep = read_endpoint(&self.endpoint_file(&entry.name));
+            let ep = self.read_verified_endpoint(&entry.name, Some(&entry_kind));
             let mut idle_ms = None;
             let mut idle_timeout_ms = ep.as_ref().and_then(|e| e.idle_timeout_ms);
             if entry.status == "running"
                 && let Some(ref endpoint) = ep
-                && let Some(health) = fetch_health(&endpoint.url, endpoint.token.as_deref()).await
+                && let Some(health) =
+                    fetch_health(&endpoint.url, endpoint.token.as_deref(), Some(&entry_kind)).await
             {
                 idle_ms = health.get("idle_ms").and_then(|v| v.as_u64());
                 if let Some(t) = health.get("idle_timeout_ms").and_then(|v| v.as_u64()) {
@@ -417,7 +581,7 @@ impl PitchforkSupervisor {
 
     /// Stop and clean Pitchfork-supervised bridge daemons matching `kind` and optional `filter`.
     pub async fn close(&self, kind: Option<&str>, filter: Option<&str>) -> Result<usize, Error> {
-        let entries = self.pitchfork_list()?;
+        let entries = self.pitchfork_list().await?;
         let mut closed = 0;
         for entry in entries {
             if entry.namespace != self.namespace {
@@ -430,7 +594,7 @@ impl PitchforkSupervisor {
                 continue;
             }
             let ep_file = self.endpoint_file(&entry.name);
-            let ep = read_endpoint(&ep_file);
+            let ep = self.read_verified_endpoint(&entry.name, Some(entry_kind));
             if let Some(f) = filter {
                 let target_matches = ep
                     .as_ref()
@@ -440,49 +604,53 @@ impl PitchforkSupervisor {
                 }
             }
 
-            let _ = Command::new("pitchfork")
+            let _ = AsyncCommand::new(&self.pitchfork_bin)
                 .args(["stop", &entry.id])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .status();
-            let _ = Command::new("pitchfork")
+                .status()
+                .await;
+            let _ = AsyncCommand::new(&self.pitchfork_bin)
                 .args(["clean", "--daemon", &entry.id])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .status();
+                .status()
+                .await;
             let _ = std::fs::remove_file(&ep_file);
+            self.cleanup_headers_files(&entry.name);
             closed += 1;
         }
         Ok(closed)
     }
 
     /// Clean stopped/errored one-off ghosts left in our namespace after idle expiry.
-    fn sweep_stopped(&self) {
-        let Ok(entries) = self.pitchfork_list() else {
+    async fn sweep_stopped(&self) {
+        let Ok(entries) = self.pitchfork_list().await else {
             return;
         };
         for entry in entries {
             if entry.namespace == self.namespace && entry.status != "running" {
-                let _ = Command::new("pitchfork")
+                let _ = AsyncCommand::new(&self.pitchfork_bin)
                     .args(["clean", "--daemon", &entry.id])
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
-                    .status();
+                    .status()
+                    .await;
                 let _ = std::fs::remove_file(self.endpoint_file(&entry.name));
+                self.cleanup_headers_files(&entry.name);
             }
         }
     }
 
-    fn pitchfork_list(&self) -> Result<Vec<PitchforkListEntry>, Error> {
-        let out = Command::new("pitchfork")
-            .args(["list", "--json"])
-            .output()
-            .map_err(|e| {
-                Error::Io(std::io::Error::new(
-                    e.kind(),
-                    format!("pitchfork list: {e}"),
-                ))
-            })?;
+    async fn pitchfork_list(&self) -> Result<Vec<PitchforkListEntry>, Error> {
+        let mut cmd = AsyncCommand::new(&self.pitchfork_bin);
+        cmd.kill_on_drop(true);
+        let out = cmd.args(["list", "--json"]).output().await.map_err(|e| {
+            Error::Io(std::io::Error::new(
+                e.kind(),
+                format!("pitchfork list: {e}"),
+            ))
+        })?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             return Err(Error::Io(std::io::Error::other(format!(
@@ -492,7 +660,65 @@ impl PitchforkSupervisor {
         serde_json::from_slice(&out.stdout).map_err(Error::Json)
     }
 
-    fn bridge_argv(&self, spec: &BridgeSpec, ep_file: &Path) -> Vec<String> {
+    fn write_headers_file(
+        &self,
+        daemon_name: &str,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<TempFileGuard, Error> {
+        let bytes = serde_json::to_vec(headers)?;
+        let file_name = unique_json_name(daemon_name);
+        create_private_file_in_subdir(&self.state_dir, "headers", &file_name, |file| {
+            file.write_all(&bytes)?;
+            Ok(())
+        })
+    }
+
+    fn cleanup_headers_files(&self, daemon_name: &str) {
+        let dir = self.headers_dir();
+        if !is_verified_non_symlink_dir(&dir) {
+            return;
+        }
+        let prefix = format!("{daemon_name}-");
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+                continue;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with(&prefix) && name_str.ends_with(".json") {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
+    fn prepare_bridge_argv(
+        &self,
+        spec: &BridgeSpec,
+        daemon_name: &str,
+        ep_file: &Path,
+    ) -> Result<(Vec<String>, Option<TempFileGuard>), Error> {
+        let headers_file = match spec.headers() {
+            Some(headers) => Some(self.write_headers_file(daemon_name, headers)?),
+            None => None,
+        };
+        let argv = self.bridge_argv(
+            spec,
+            ep_file,
+            headers_file.as_ref().map(TempFileGuard::path),
+        );
+        Ok((argv, headers_file))
+    }
+
+    fn bridge_argv(
+        &self,
+        spec: &BridgeSpec,
+        ep_file: &Path,
+        headers_file: Option<&Path>,
+    ) -> Vec<String> {
         let mut argv = vec![
             self.nus_bin.to_string_lossy().into_owned(),
             "bridge".to_string(),
@@ -523,17 +749,16 @@ impl PitchforkSupervisor {
                             argv.push(serde_json::to_string(args).unwrap_or_default());
                         }
                     }
-                    McpTarget::Http { url, headers } => {
+                    McpTarget::Http { url, .. } => {
                         argv.push("--transport".to_string());
                         argv.push("http".to_string());
                         argv.push("--target".to_string());
                         argv.push(url.clone());
-                        push_headers_arg(&mut argv, headers);
                     }
                     McpTarget::WebMcp {
                         cdp_url,
-                        headers,
                         session_id,
+                        ..
                     } => {
                         argv.push("--transport".to_string());
                         argv.push("ws".to_string());
@@ -543,15 +768,14 @@ impl PitchforkSupervisor {
                             argv.push("--session-id".to_string());
                             argv.push(sid.clone());
                         }
-                        push_headers_arg(&mut argv, headers);
                     }
                 }
             }
             BridgeSpec::WebMcp {
                 cdp_url,
-                headers,
                 session_id,
                 name,
+                ..
             } => {
                 if let Some(n) = name {
                     argv.push("--name".to_string());
@@ -565,7 +789,6 @@ impl PitchforkSupervisor {
                     argv.push("--session-id".to_string());
                     argv.push(sid.clone());
                 }
-                push_headers_arg(&mut argv, headers);
             }
             BridgeSpec::Rpc { target, .. } => match target {
                 RpcTarget::Stdio {
@@ -591,9 +814,7 @@ impl PitchforkSupervisor {
                     );
                 }
                 RpcTarget::Ws {
-                    url,
-                    headers,
-                    omit_jsonrpc,
+                    url, omit_jsonrpc, ..
                 } => {
                     argv.push("--transport".to_string());
                     argv.push("ws".to_string());
@@ -602,14 +823,12 @@ impl PitchforkSupervisor {
                     if *omit_jsonrpc || crate::jsonrpc::is_cdp_ws_url(url) {
                         argv.push("--no-jsonrpc".to_string());
                     }
-                    push_headers_arg(&mut argv, headers);
                 }
-                RpcTarget::Http { url, headers } => {
+                RpcTarget::Http { url, .. } => {
                     argv.push("--transport".to_string());
                     argv.push("http".to_string());
                     argv.push("--target".to_string());
                     argv.push(url.clone());
-                    push_headers_arg(&mut argv, headers);
                 }
             },
             BridgeSpec::Ws { key } => {
@@ -617,47 +836,136 @@ impl PitchforkSupervisor {
                 argv.push("ws".to_string());
                 argv.push("--target".to_string());
                 argv.push(key.url.clone());
-                push_headers_arg(&mut argv, &key.headers);
             }
+        }
+
+        if let Some(path) = headers_file {
+            argv.push("--headers-file".to_string());
+            argv.push(path.to_string_lossy().into_owned());
         }
 
         argv
     }
 }
 
-fn acquire_lock(path: &Path) -> Result<std::fs::File, Error> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
-    file.lock()?;
-    Ok(file)
+fn default_bridge_start_timeout() -> Duration {
+    crate::parse_duration_env("NUSAGE_BRIDGE_START_TIMEOUT").unwrap_or(DEFAULT_BRIDGE_START_TIMEOUT)
 }
 
-fn push_headers_arg(argv: &mut Vec<String>, headers: &BTreeMap<String, String>) {
-    if !headers.is_empty() {
-        argv.push("--headers-json".to_string());
-        argv.push(serde_json::to_string(headers).unwrap_or_default());
+async fn acquire_lock_before(
+    path: &Path,
+    deadline: TokioInstant,
+    timeout: Duration,
+) -> Result<std::fs::File, Error> {
+    if TokioInstant::now() >= deadline {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "timed out before opening Pitchfork cold-start lock `{}` after {timeout:?}",
+                path.display()
+            ),
+        )));
+    }
+    let open_path = path.to_path_buf();
+    let file = match tokio::time::timeout_at(
+        deadline,
+        tokio::task::spawn_blocking(move || {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&open_path)
+        }),
+    )
+    .await
+    {
+        Ok(Ok(Ok(file))) => file,
+        Ok(Ok(Err(err))) => return Err(Error::Io(err)),
+        Ok(Err(join_err)) => return Err(Error::Io(std::io::Error::other(join_err.to_string()))),
+        Err(_) => {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "timed out opening Pitchfork cold-start lock `{}` after {timeout:?}",
+                    path.display()
+                ),
+            )));
+        }
+    };
+
+    loop {
+        if TokioInstant::now() >= deadline {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "timed out waiting for Pitchfork cold-start lock `{}` after {timeout:?}",
+                    path.display()
+                ),
+            )));
+        }
+        match file.try_lock() {
+            Ok(()) => {
+                if TokioInstant::now() >= deadline {
+                    return Err(Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "timed out after acquiring Pitchfork cold-start lock `{}` after {timeout:?}",
+                            path.display()
+                        ),
+                    )));
+                }
+                return Ok(file);
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(TokioInstant::now());
+                if remaining.is_zero() {
+                    return Err(Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "timed out waiting for Pitchfork cold-start lock `{}` after {timeout:?}",
+                            path.display()
+                        ),
+                    )));
+                }
+                tokio::time::sleep(remaining.min(Duration::from_millis(20))).await;
+            }
+            Err(std::fs::TryLockError::Error(err)) => return Err(Error::Io(err)),
+        }
     }
 }
 
-fn read_endpoint(path: &Path) -> Option<BridgeEndpoint> {
-    let bytes = std::fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
+async fn probe_health(base_url: &str, token: Option<&str>, expected_kind: Option<&str>) -> bool {
+    fetch_health(base_url, token, expected_kind).await.is_some()
 }
 
-async fn probe_health(base_url: &str, token: Option<&str>) -> bool {
-    fetch_health(base_url, token).await.is_some()
+fn header_matches_bridge_kind(
+    headers: &reqwest::header::HeaderMap,
+    expected_kind: Option<&str>,
+) -> bool {
+    let Some(actual) = headers
+        .get(BRIDGE_MARKER_HEADER)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    match expected_kind {
+        Some(kind) => actual == kind,
+        None => matches!(actual, "mcp" | "webmcp" | "rpc" | "ws"),
+    }
 }
 
-async fn fetch_health(base_url: &str, token: Option<&str>) -> Option<serde_json::Value> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(800))
-        .build()
-        .ok()?;
-    let mut req = client.get(format!("{}/health", base_url.trim_end_matches('/')));
+async fn fetch_health(
+    base_url: &str,
+    token: Option<&str>,
+    expected_kind: Option<&str>,
+) -> Option<serde_json::Value> {
+    if !is_loopback_http_origin(base_url) {
+        return None;
+    }
+    let mut req = crate::bridge_http_client()
+        .get(format!("{}/health", base_url.trim_end_matches('/')))
+        .timeout(Duration::from_millis(800));
     if let Some(t) = token
         && !t.is_empty()
     {
@@ -667,21 +975,66 @@ async fn fetch_health(base_url: &str, token: Option<&str>) -> Option<serde_json:
     if !resp.status().is_success() {
         return None;
     }
-    resp.json().await.ok()
+    if !header_matches_bridge_kind(resp.headers(), expected_kind) {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().await.ok()?;
+    if body.get("ok") != Some(&serde_json::Value::Bool(true)) {
+        return None;
+    }
+    if let Some(kind) = expected_kind
+        && body.get("kind").and_then(|v| v.as_str()) != Some(kind)
+    {
+        return None;
+    }
+    Some(body)
 }
 
-fn default_state_dir() -> PathBuf {
-    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME") {
+fn default_state_dir_from(
+    xdg_state: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    xdg_runtime: Option<std::ffi::OsString>,
+    local_app_data: Option<std::ffi::OsString>,
+) -> PathBuf {
+    if let Some(xdg) = xdg_state.filter(|v| !v.is_empty()) {
         return PathBuf::from(xdg).join("nusage").join("bridges");
     }
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(home) = home.filter(|v| !v.is_empty()) {
         return PathBuf::from(home)
             .join(".local")
             .join("state")
             .join("nusage")
             .join("bridges");
     }
-    std::env::temp_dir().join("nusage-bridges")
+    if let Some(runtime) = xdg_runtime.filter(|v| !v.is_empty()) {
+        return PathBuf::from(runtime).join("nusage").join("bridges");
+    }
+    if let Some(local) = local_app_data.filter(|v| !v.is_empty()) {
+        return PathBuf::from(local).join("nusage").join("bridges");
+    }
+    static FALLBACK_DIR: OnceLock<PathBuf> = OnceLock::new();
+    FALLBACK_DIR
+        .get_or_init(|| {
+            std::env::temp_dir().join(format!("nusage-bridges-{}", Uuid::new_v4().simple()))
+        })
+        .clone()
+}
+
+fn default_state_dir() -> PathBuf {
+    default_state_dir_from(
+        std::env::var_os("XDG_STATE_HOME"),
+        std::env::var_os("HOME"),
+        if cfg!(unix) {
+            std::env::var_os("XDG_RUNTIME_DIR")
+        } else {
+            None
+        },
+        if cfg!(windows) {
+            std::env::var_os("LOCALAPPDATA")
+        } else {
+            None
+        },
+    )
 }
 
 fn resolve_nus_bin() -> PathBuf {
@@ -759,11 +1112,449 @@ mod tests {
             "5m",
             PathBuf::from("/usr/local/bin/nus"),
         );
-        let argv = sup.bridge_argv(&spec_a, Path::new("/tmp/pf-test/ep.json"));
+        let argv = sup.bridge_argv(&spec_a, Path::new("/tmp/pf-test/ep.json"), None);
         assert_eq!(argv[0], "/usr/local/bin/nus");
         assert_eq!(argv[1], "bridge");
         assert!(argv.contains(&"--idle".to_string()));
         assert!(argv.contains(&"5m".to_string()));
         assert!(argv.contains(&"agy".to_string()));
+        assert!(!argv.contains(&"--headers-file".to_string()));
+        assert!(!argv.contains(&"--headers-json".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bridge_headers_are_written_to_0600_file_never_passed_on_argv() {
+        let dir = std::env::temp_dir().join(format!(
+            "nusage-pf-headers-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let sup = PitchforkSupervisor::new(
+            dir.clone(),
+            "nusage-pool",
+            "5m",
+            PathBuf::from("/usr/local/bin/nus"),
+        )
+        .with_start_timeout(Duration::from_secs(25));
+        assert_eq!(sup.start_timeout(), Duration::from_secs(25));
+
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "Authorization".to_string(),
+            "Bearer top-secret-token-123".to_string(),
+        );
+        headers.insert("X-Api-Key".to_string(), "super-secret-key".to_string());
+
+        let specs = vec![
+            BridgeSpec::Ws {
+                key: WsKey {
+                    url: "wss://example.com/ws".into(),
+                    headers: headers.clone(),
+                },
+            },
+            BridgeSpec::Rpc {
+                target: RpcTarget::Ws {
+                    url: "wss://example.com/rpc".into(),
+                    headers: headers.clone(),
+                    omit_jsonrpc: false,
+                },
+                cwd: None,
+            },
+            BridgeSpec::WebMcp {
+                cdp_url: "ws://127.0.0.1:9222/devtools/browser/1".into(),
+                headers: headers.clone(),
+                session_id: Some("tab-1".into()),
+                name: Some("browser".into()),
+            },
+            BridgeSpec::Mcp {
+                target: McpTarget::Http {
+                    url: "https://example.com/mcp".into(),
+                    headers: headers.clone(),
+                },
+                name: Some("remote".into()),
+                cwd: None,
+            },
+        ];
+
+        for spec in specs {
+            let name = spec.daemon_name();
+            let (argv, hfile) = sup
+                .prepare_bridge_argv(&spec, &name, &dir.join("ep.json"))
+                .expect("prepare argv");
+            assert!(
+                !argv.iter().any(|a| a == "--headers-json"),
+                "must never pass --headers-json on pitchfork argv: {argv:?}"
+            );
+            assert!(
+                !argv
+                    .iter()
+                    .any(|a| a.contains("top-secret-token-123") || a.contains("super-secret-key")),
+                "credentials leaked onto argv: {argv:?}"
+            );
+            let hguard = hfile.expect("headers file created");
+            let hpath = hguard.path();
+            assert!(argv.contains(&"--headers-file".to_string()));
+            assert!(argv.contains(&hpath.to_string_lossy().into_owned()));
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let dir_mode = std::fs::metadata(sup.headers_dir())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(dir_mode, 0o700, "headers dir must be 0700");
+                let mode = std::fs::metadata(hpath).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "headers file must be 0600");
+            }
+            let parsed: BTreeMap<String, String> =
+                serde_json::from_slice(&std::fs::read(hpath).unwrap()).unwrap();
+            assert_eq!(parsed, headers);
+            let removed_path = hpath.to_path_buf();
+            drop(hguard);
+            assert!(
+                !removed_path.exists(),
+                "dropping RAII headers guard must unlink credential file"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fallback_state_dir_is_unpredictable() {
+        let fallback = default_state_dir_from(None, None, None, None);
+        let name = fallback
+            .file_name()
+            .and_then(|s| s.to_str())
+            .expect("dir name");
+        assert!(
+            name.starts_with("nusage-bridges-") && name.len() > "nusage-bridges-".len() + 16,
+            "fallback state dir must include random suffix, got: {}",
+            fallback.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ensure_bridge_startup_deadline_includes_pitchfork_run_and_cleans_headers_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "nusage-pf-deadline-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut headers = BTreeMap::new();
+        headers.insert("Authorization".to_string(), "Bearer secret-cleanup".into());
+        let spec = BridgeSpec::Ws {
+            key: WsKey {
+                url: "ws://127.0.0.1:9999/ws".into(),
+                headers,
+            },
+        };
+
+        // 1. Spawn error (missing pitchfork binary) cleans up the headers file via RAII guard.
+        let sup_missing = PitchforkSupervisor::new(
+            dir.join("state-missing"),
+            "nusage-pool",
+            "5m",
+            PathBuf::from("/usr/local/bin/nus"),
+        )
+        .with_pitchfork_bin(dir.join("definitely-missing-pitchfork"))
+        .with_start_timeout(Duration::from_millis(500));
+        let err = sup_missing.ensure_bridge(&spec).await.unwrap_err();
+        assert!(err.to_string().contains("pitchfork run"), "{err}");
+        let leftover: Vec<_> = std::fs::read_dir(sup_missing.headers_dir())
+            .unwrap()
+            .flatten()
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "headers file must be cleaned up on spawn failure: {leftover:?}"
+        );
+
+        // 2. Slow `pitchfork run` is bounded by start_timeout started BEFORE spawn and cleans up.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let fake_pf = dir.join("fake-pitchfork");
+            std::fs::write(
+                &fake_pf,
+                "#!/bin/sh\nif [ \"$1\" = \"list\" ]; then printf '[]\\n'; exit 0; fi\nsleep 5\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake_pf, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let sup_slow = PitchforkSupervisor::new(
+                dir.join("state-slow"),
+                "nusage-pool",
+                "5m",
+                PathBuf::from("/usr/local/bin/nus"),
+            )
+            .with_pitchfork_bin(fake_pf)
+            .with_start_timeout(Duration::from_millis(250));
+
+            let started = std::time::Instant::now();
+            let err = sup_slow.ensure_bridge(&spec).await.unwrap_err();
+            let elapsed = started.elapsed();
+            assert!(
+                matches!(err, Error::Io(ref io) if io.kind() == std::io::ErrorKind::TimedOut),
+                "expected TimedOut, got: {err:?}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "deadline must bound pitchfork run itself, took {elapsed:?}"
+            );
+            let leftover: Vec<_> = std::fs::read_dir(sup_slow.headers_dir())
+                .unwrap()
+                .flatten()
+                .collect();
+            assert!(
+                leftover.is_empty(),
+                "headers file must be cleaned up on startup timeout: {leftover:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ensure_bridge_times_out_when_cold_start_lock_is_held() {
+        let dir = std::env::temp_dir().join(format!(
+            "nusage-pf-lock-timeout-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let state_dir = dir.join("state");
+        let spec = BridgeSpec::Ws {
+            key: WsKey {
+                url: "ws://127.0.0.1:9999/ws".into(),
+                headers: BTreeMap::new(),
+            },
+        };
+        let sup = PitchforkSupervisor::new(
+            state_dir.clone(),
+            "nusage-pool",
+            "5m",
+            PathBuf::from("/usr/local/bin/nus"),
+        )
+        .with_start_timeout(Duration::from_millis(200));
+
+        ensure_private_dir(&state_dir).unwrap();
+        ensure_private_dir(&sup.endpoints_dir()).unwrap();
+        ensure_private_dir(&sup.locks_dir()).unwrap();
+        let lock_path = sup.lock_file(&spec.daemon_name());
+        let holder = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        holder.lock().unwrap();
+
+        let started = std::time::Instant::now();
+        let err = sup.ensure_bridge(&spec).await.unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(err, Error::Io(ref io) if io.kind() == std::io::ErrorKind::TimedOut),
+            "expected TimedOut while advisory lock is held, got: {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "lock acquisition must respect start_timeout, took {elapsed:?}"
+        );
+
+        drop(holder);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ensure_bridge_deadline_expiry_during_health_recheck_preserves_endpoint_and_skips_spawn()
+     {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nusage-pf-health-deadline-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let state_dir = dir.join("state");
+        let spawn_marker = dir.join("pitchfork-was-spawned");
+        let fake_pf = dir.join("fake-pitchfork");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            &fake_pf,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"list\" ]; then printf '[]\\n'; exit 0; fi\ntouch \"{}\"\nexit 1\n",
+                spawn_marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_pf, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let health_entered = Arc::new(Notify::new());
+        let health_release = Arc::new(Notify::new());
+        let health_stall = Arc::new(AtomicBool::new(true));
+
+        let entered_srv = health_entered.clone();
+        let release_srv = health_release.clone();
+        let stall_srv = health_stall.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/health",
+            axum::routing::get(move || {
+                let entered = entered_srv.clone();
+                let release = release_srv.clone();
+                let stall = stall_srv.clone();
+                async move {
+                    if stall.load(Ordering::SeqCst) {
+                        entered.notify_waiters();
+                        release.notified().await;
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        [(BRIDGE_MARKER_HEADER, "ws")],
+                        axum::Json(serde_json::json!({ "ok": true, "kind": "ws" })),
+                    )
+                }
+            }),
+        );
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let spec = BridgeSpec::Ws {
+            key: WsKey {
+                url: "ws://127.0.0.1:9999/ws-health-deadline".into(),
+                headers: BTreeMap::new(),
+            },
+        };
+        let sup = PitchforkSupervisor::new(
+            state_dir.clone(),
+            "nusage-pool",
+            "5m",
+            PathBuf::from("/usr/local/bin/nus"),
+        )
+        .with_pitchfork_bin(fake_pf)
+        .with_start_timeout(Duration::from_millis(220));
+
+        ensure_private_dir(&state_dir).unwrap();
+        ensure_private_dir(&sup.endpoints_dir()).unwrap();
+        ensure_private_dir(&sup.locks_dir()).unwrap();
+
+        let daemon_name = spec.daemon_name();
+        let ep_file = sup.endpoint_file(&daemon_name);
+        let lock_path = sup.lock_file(&daemon_name);
+        let holder = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        holder.lock().unwrap();
+
+        let ep_bytes = serde_json::to_vec(&BridgeEndpoint {
+            kind: "ws".into(),
+            url: format!("http://{addr}"),
+            target: "ws://127.0.0.1:9999/ws-health-deadline".into(),
+            pid: std::process::id(),
+            idle_timeout_ms: Some(60_000),
+            token: Some("healthy-token".into()),
+        })
+        .unwrap();
+
+        // Caller 2 starts cold while caller 1 holds the lock (no endpoint file yet).
+        let sup_caller2 = sup.clone();
+        let spec_caller2 = spec.clone();
+        let entered_wait = health_entered.notified();
+        tokio::pin!(entered_wait);
+        let caller2 = tokio::spawn(async move { sup_caller2.ensure_bridge(&spec_caller2).await });
+
+        // Caller 1 publishes the healthy endpoint and releases the lock before caller 2's deadline.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        std::fs::write(&ep_file, &ep_bytes).unwrap();
+        std::fs::set_permissions(&ep_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        drop(holder);
+
+        // Confirm caller 2 acquired the lock and entered the post-lock health recheck.
+        tokio::time::timeout(Duration::from_secs(2), entered_wait)
+            .await
+            .expect("caller 2 should enter post-lock health recheck");
+
+        // Keep `/health` stalled until caller 2 hits its startup deadline.
+        let err = tokio::time::timeout(Duration::from_secs(2), caller2)
+            .await
+            .expect("caller 2 must finish promptly at deadline")
+            .unwrap()
+            .expect_err("caller 2 must time out when health recheck hits deadline");
+        assert!(
+            matches!(err, Error::Io(ref io) if io.kind() == std::io::ErrorKind::TimedOut),
+            "expected TimedOut on deadline expiry during health recheck, got: {err:?}"
+        );
+        assert!(
+            ep_file.exists(),
+            "expired health recheck must NEVER delete a healthy endpoint file"
+        );
+        assert_eq!(
+            std::fs::read(&ep_file).unwrap(),
+            ep_bytes,
+            "healthy endpoint file contents must remain untouched"
+        );
+        assert!(
+            !spawn_marker.exists(),
+            "expired health recheck must NEVER invoke `pitchfork run --force`"
+        );
+
+        // Once `/health` responds normally, a subsequent caller reuses the preserved endpoint.
+        health_stall.store(false, Ordering::SeqCst);
+        health_release.notify_waiters();
+        let reused = sup
+            .with_start_timeout(Duration::from_secs(2))
+            .ensure_bridge(&spec)
+            .await
+            .expect("preserved healthy endpoint should be reused");
+        assert_eq!(reused.url, format!("http://{addr}"));
+        assert!(!spawn_marker.exists());
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acquire_lock_before_rejects_already_expired_deadline_immediately() {
+        let dir = std::env::temp_dir().join(format!(
+            "nusage-pf-expired-lock-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join("expired.lock");
+
+        let err = acquire_lock_before(&lock_path, TokioInstant::now(), Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Io(ref io) if io.kind() == std::io::ErrorKind::TimedOut),
+            "expected TimedOut for already-expired deadline, got: {err:?}"
+        );
+        assert!(
+            !lock_path.exists(),
+            "expired deadline must not open/create the lock file"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

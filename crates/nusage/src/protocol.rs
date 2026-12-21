@@ -219,6 +219,10 @@ fn wrapper(
                     *reflection,
                     auths,
                     grpc_call,
+                    command
+                        .structured
+                        .as_ref()
+                        .is_some_and(|s| s.framing == nusage_model::Framing::Jsonl),
                     carried,
                 )?],
             ),
@@ -354,6 +358,10 @@ fn wrapper(
                             *reflection,
                             auths,
                             grpc_call,
+                            command
+                                .structured
+                                .as_ref()
+                                .is_some_and(|s| s.framing == nusage_model::Framing::Jsonl),
                             carried,
                         )?],
                     )?,
@@ -385,7 +393,7 @@ fn wrapper(
                 arms.push((
                     "$status".to_string(),
                     defect_expr(&format!(
-                        r#"$"gRPC error ($status) in {rpc_label}: ($grpc_err | get --optional message | default \"\")""#
+                        r#"$"gRPC error ($status) in {rpc_label}: ($grpc_err | get --optional message | default "")""#
                     ))?,
                 ));
                 let err_branch = Expr::Block(vec![
@@ -700,6 +708,7 @@ fn mcp_record(
     Ok(Expr::Record(fields))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn grpc_record(
     tree: &CommandTree,
     endpoint: &Option<String>,
@@ -707,8 +716,15 @@ fn grpc_record(
     reflection: bool,
     auths: &[Auth],
     op: &GrpcCall,
+    jsonl: bool,
     carried: Ident,
 ) -> Result<Expr, SyntaxError> {
+    let streaming_str = match op.streaming {
+        nusage_model::GrpcStreaming::Unary => "unary",
+        nusage_model::GrpcStreaming::Server => "server",
+        nusage_model::GrpcStreaming::Client => "client",
+        nusage_model::GrpcStreaming::Bidi => "bidi",
+    };
     let mut fields = vec![
         ("service_name".to_string(), Expr::Str(tree.bin.clone())),
         ("endpoint".to_string(), opt_str(endpoint)),
@@ -720,8 +736,15 @@ fn grpc_record(
         ("auth".to_string(), auths_expr(auths)),
         ("service".to_string(), Expr::Str(op.service.clone())),
         ("method".to_string(), Expr::Str(op.method.clone())),
+        (
+            "streaming".to_string(),
+            Expr::Str(streaming_str.to_string()),
+        ),
         ("fields".to_string(), param_record(&op.fields)?),
     ];
+    if jsonl {
+        fields.push(("jsonl".to_string(), Expr::Raw("true".to_string())));
+    }
     if op.body.is_some() {
         fields.push(("body".to_string(), Expr::Var(carried)));
     }

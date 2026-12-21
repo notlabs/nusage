@@ -4024,6 +4024,7 @@ dependencies = [
  "prost-types",
  "reqwest 0.13.5",
  "rmcp",
+ "rustix",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -4032,6 +4033,7 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "tonic",
+ "usage-lib",
  "uuid",
 ]
 
