@@ -539,11 +539,13 @@ impl Run for Explain {
             if let Some(draft) = &draft {
                 // Drafts edit the public flags, including selectors that the
                 // generated Nu wrapper supplies on behalf of its caller.
-                let assembled = crate::explain::wrapper::model_declarations(
+                let selected = nusage_spec::CommandPath(draft.command().to_vec());
+                let assembled = crate::explain::wrapper::model_declarations_for(
                     &self.script,
                     &self.overlay,
                     mapping,
                     &facts,
+                    Some(&selected),
                 )
                 .map_err(|e| e.to_string())?;
                 let tree =
@@ -708,11 +710,13 @@ impl Observe {
                 )
             };
             let report = if let Some(draft) = &draft {
-                let assembled = crate::explain::wrapper::model_declarations(
+                let selected = nusage_spec::CommandPath(draft.command().to_vec());
+                let assembled = crate::explain::wrapper::model_declarations_for(
                     &target,
                     &self.overlay,
                     mapping,
                     &validation_facts,
+                    Some(&selected),
                 )
                 .map_err(|e| e.to_string())?;
                 let tree = nusage_model::task_model(&assembled, &validation_facts)

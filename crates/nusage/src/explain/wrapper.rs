@@ -30,9 +30,20 @@ pub(crate) fn model_declarations(
     mapping: Option<&Path>,
     facts: &SpecContext,
 ) -> Result<nusage_spec::Assembled, Diagnostic> {
+    model_declarations_for(source, overlays, mapping, facts, None)
+}
+
+/// Resolve declarations for a specific command route (or the whole tree when `selected` is `None`), preserving declared mount metadata across supplied-output resolution so contract fingerprints stay identical between `explain` and draft replay.
+pub(crate) fn model_declarations_for(
+    source: &Path,
+    overlays: &[PathBuf],
+    mapping: Option<&Path>,
+    facts: &SpecContext,
+    selected: Option<&nusage_spec::CommandPath>,
+) -> Result<nusage_spec::Assembled, Diagnostic> {
     let mut assembled = declarations(source, overlays, mapping, facts)?;
     if !facts.mount_outputs.is_empty() {
-        assembled.apply_supplied(facts, None)?;
+        assembled.apply_supplied(facts, selected)?;
     }
     Ok(assembled)
 }
@@ -89,39 +100,6 @@ type ChoiceCache = std::collections::HashMap<String, Result<Vec<String>, String>
 struct ChoiceCheck {
     choices: usage::SpecChoices,
     values: Vec<String>,
-}
-
-fn clear_subcommand_mounts(cmd: &mut usage::SpecCommand) {
-    for sub in cmd.subcommands.values_mut() {
-        sub.mounts.clear();
-        clear_subcommand_mounts(sub);
-    }
-}
-
-/// Ask Usage's own parser (offline, zero subprocesses) whether `argv` triggers root-level mount discovery on the pre-expansion `spec`.
-///
-/// Using Usage itself handles every Phase 1 trigger (positionals, sigils, variadic flag continuations, terminators, clause separators, restarts, external subcommands, and `overrides_default`) without duplicating parser heuristics, including when a live root mount succeeds with an empty spec.
-fn root_mount_triggered(pre_expansion_spec: &usage::Spec, argv: &[String]) -> bool {
-    const PROBE_SENTINEL: &str = "__nusage_root_mount_probe__";
-    if pre_expansion_spec.cmd.mounts.is_empty() {
-        return false;
-    }
-    let mut probe = pre_expansion_spec.clone();
-    for mount in &mut probe.cmd.mounts {
-        mount.run = PROBE_SENTINEL.to_owned();
-    }
-    clear_subcommand_mounts(&mut probe.cmd);
-    matches!(
-        usage::parse::Parser::new(&probe)
-            .without_running_commands()
-            .with_mount_outputs(std::collections::HashMap::new())
-            .explain(argv),
-        Err(err)
-            if matches!(
-                err.downcast_ref::<usage::error::UsageErr>(),
-                Some(usage::error::UsageErr::MissingMountOutput(run)) if run == PROBE_SENTINEL
-            )
-    )
 }
 
 /// Clone `spec` with already-expanded live `mount` nodes cleared along `out.cmds`.
@@ -389,6 +367,7 @@ fn wrapper_with_mode(
     live: bool,
 ) -> Result<Value, Diagnostic> {
     let mut assembled = declarations(source, overlays, mapping, facts)?;
+    let pre_expansion_spec = assembled.spec.clone();
     if live {
         crate::route::prepare_choices(&mut assembled, true);
     }
@@ -414,89 +393,168 @@ fn wrapper_with_mode(
         )
     };
     let root_expanded =
-        live && trace.result.is_ok() && root_mount_triggered(&assembled.spec, &argv);
+        trace.result.is_ok() && super::root_mount_triggered(&pre_expansion_spec, &original);
     let mut frozen_spec = if let Ok(out) = &trace.result {
         assembled.apply_route(&out.cmds)?;
-        live.then(|| freeze_expanded_mounts(&assembled.spec, out, root_expanded))
+        Some(freeze_expanded_mounts(&assembled.spec, out, root_expanded))
     } else {
         None
     };
     if live && let Some(frozen) = frozen_spec.as_mut() {
         validate_live_choices(source, frozen, &argv, &mut trace, &mut choice_cache);
     }
-    let tree = nusage_model::task_model(&assembled, facts)?;
+    let canonical_model = if !live
+        && !facts.mount_outputs.is_empty()
+        && let Ok(out) = &trace.result
+    {
+        let selected_path = crate::route::command_path(out);
+        model_declarations_for(source, overlays, mapping, facts, Some(&selected_path))
+            .ok()
+            .and_then(|supplied| {
+                let tree = nusage_model::task_model(&supplied, facts).ok()?;
+                tree.commands
+                    .iter()
+                    .any(|cmd| cmd.path == selected_path)
+                    .then_some((tree, supplied.headers))
+            })
+    } else {
+        None
+    };
+    let (tree, model_headers) = match canonical_model {
+        Some((tree, headers)) => (tree, headers),
+        None => (
+            nusage_model::task_model(&assembled, facts)?,
+            assembled.headers.clone(),
+        ),
+    };
     let mut injected = 0..0;
     let mut caller_snapshot: Option<(Vec<Value>, bool)> = None;
-    if let Some(out) = trace.complete()
-        && let Some((at, words)) = selector(&tree, out)
-    {
-        // Let Usage decide whether this proposal conflicts with or overrides
-        // caller inputs. A declined proposal leaves the original trace intact.
-        let mut proposed = argv.clone();
-        let range = at..at + words.len();
-        proposed.splice(at..at, words);
-        let candidate = if live {
-            // Reparse against `frozen_spec` so already-expanded live mounts and
-            // already-resolved `choices run=` outputs are reused without re-running
-            // commands, while any newly bound flag/positional/sigil dynamic choice
-            // validates live through `choice_cache`.
-            let frozen = frozen_spec
-                .as_mut()
-                .expect("complete live trace froze expanded mounts");
-            let mut candidate = Trace::read_with_mode(
-                &proposed,
-                || {
-                    usage::parse::Parser::new(frozen)
-                        .without_running_commands()
-                        .with_mount_outputs(std::collections::HashMap::new())
-                },
-                |run| Diagnostic::new(source, format!("unresolved mount `{run}`")),
-                true,
-            );
-            let structurally_acceptable = candidate.complete().is_some_and(|next| {
-                crate::route::command_path(next) == crate::route::command_path(out)
-                    && out.flags.keys().all(|flag| next.flags.contains_key(flag))
-            });
-            if structurally_acceptable {
-                validate_live_choices(source, frozen, &proposed, &mut candidate, &mut choice_cache);
-            }
-            candidate
-        } else {
-            Trace::read_with_mode(
-                &proposed,
-                || facts.offline_parser(&assembled.spec),
-                |run| Diagnostic::new(source, format!("unresolved mount `{run}`")),
-                false,
-            )
-        };
-        if let Some(next) = candidate.complete()
-            && crate::route::command_path(next) == crate::route::command_path(out)
-            && out.flags.keys().all(|flag| next.flags.contains_key(flag))
+    if let Some(out) = trace.complete() {
+        // Validate the original caller fields against their declared types BEFORE
+        // considering selector injection so injected positionals/clauses can never
+        // shift an invalid caller value into a differently typed slot.
+        let caller_path = crate::route::command_path(out);
+        let caller_cmd = tree.commands.iter().find(|c| c.path == caller_path);
+        let caller_fields = super::occurrences::collect(&out.tokens, Some(out));
+        let mut caller_typed = super::diagnostics::types(
+            caller_cmd,
+            Some(out),
+            &caller_fields,
+            Some(&tree),
+            Some(&model_headers),
+        );
+        caller_typed.extend(super::diagnostics::fallback_types(
+            out,
+            &caller_fields,
+            Some(&tree),
+            Some(&model_headers),
+        ));
+        if caller_typed.is_empty()
+            && let Some((at, words)) = selector(&tree, out)
         {
-            // Derive editable caller occurrences and editability from the original
-            // pre-injection parse so injected clauses, positionals, or repeated flags
-            // never shift caller row indices, positional slots, or occurrence counts.
-            let mut fields = super::occurrences::collect(&out.tokens, Some(out));
-            for field in &mut fields {
-                if let Some(tokens) = field["tokens"].as_array_mut() {
-                    for tok in tokens {
-                        if let Some(index) = tok.as_u64() {
-                            let index = index as usize;
-                            let mapped = if index >= range.start {
-                                index + range.len()
-                            } else {
-                                index
-                            };
-                            *tok = json!(mapped);
+            // Let Usage decide whether this proposal conflicts with or overrides
+            // caller inputs. A declined proposal leaves the original trace intact.
+            let mut proposed = argv.clone();
+            let range = at..at + words.len();
+            proposed.splice(at..at, words);
+            let candidate = if live {
+                // Reparse against `frozen_spec` so already-expanded live mounts and
+                // already-resolved `choices run=` outputs are reused without re-running
+                // commands, while any newly bound flag/positional/sigil dynamic choice
+                // validates live through `choice_cache`.
+                let frozen = frozen_spec
+                    .as_mut()
+                    .expect("complete live trace froze expanded mounts");
+                let mut candidate = Trace::read_with_mode(
+                    &proposed,
+                    || {
+                        usage::parse::Parser::new(frozen)
+                            .without_running_commands()
+                            .with_mount_outputs(std::collections::HashMap::new())
+                    },
+                    |run| Diagnostic::new(source, format!("unresolved mount `{run}`")),
+                    true,
+                );
+                let structurally_acceptable = candidate.complete().is_some_and(|next| {
+                    crate::route::command_path(next) == caller_path
+                        && out.flags.keys().all(|flag| next.flags.contains_key(flag))
+                });
+                if structurally_acceptable {
+                    validate_live_choices(
+                        source,
+                        frozen,
+                        &proposed,
+                        &mut candidate,
+                        &mut choice_cache,
+                    );
+                }
+                candidate
+            } else {
+                let frozen = frozen_spec
+                    .as_ref()
+                    .expect("complete offline trace froze expanded mounts");
+                Trace::read_with_mode(
+                    &proposed,
+                    || {
+                        let mut parser = usage::parse::Parser::new(frozen)
+                            .without_running_commands()
+                            .with_mount_outputs(std::collections::HashMap::new());
+                        if let Some(env) = &facts.usage_env {
+                            parser = parser.with_env(env.clone().into_iter().collect());
+                        }
+                        parser
+                    },
+                    |run| Diagnostic::new(source, format!("unresolved mount `{run}`")),
+                    false,
+                )
+            };
+            let effective_type_ok = candidate.complete().is_some_and(|next| {
+                let next_fields = super::occurrences::collect(&next.tokens, Some(next));
+                let mut next_typed = super::diagnostics::types(
+                    caller_cmd,
+                    Some(next),
+                    &next_fields,
+                    Some(&tree),
+                    Some(&model_headers),
+                );
+                next_typed.extend(super::diagnostics::fallback_types(
+                    next,
+                    &next_fields,
+                    Some(&tree),
+                    Some(&model_headers),
+                ));
+                next_typed.is_empty()
+            });
+            if let Some(next) = candidate.complete()
+                && crate::route::command_path(next) == caller_path
+                && out.flags.keys().all(|flag| next.flags.contains_key(flag))
+                && effective_type_ok
+            {
+                // Derive editable caller occurrences and editability from the original
+                // pre-injection parse so injected clauses, positionals, or repeated flags
+                // never shift caller row indices, positional slots, or occurrence counts.
+                let mut fields = caller_fields;
+                for field in &mut fields {
+                    if let Some(tokens) = field["tokens"].as_array_mut() {
+                        for tok in tokens {
+                            if let Some(index) = tok.as_u64() {
+                                let index = index as usize;
+                                let mapped = if index >= range.start {
+                                    index + range.len()
+                                } else {
+                                    index
+                                };
+                                *tok = json!(mapped);
+                            }
                         }
                     }
                 }
+                let caller_editable = super::occurrences::editable(&out.tokens, Some(out));
+                caller_snapshot = Some((fields, caller_editable));
+                injected = range;
+                argv = proposed;
+                trace = candidate;
             }
-            let caller_editable = super::occurrences::editable(&out.tokens, Some(out));
-            caller_snapshot = Some((fields, caller_editable));
-            injected = range;
-            argv = proposed;
-            trace = candidate;
         }
     }
     let mut report = trace.document(
@@ -505,7 +563,7 @@ fn wrapper_with_mode(
         None,
         Vec::new(),
         Some(&tree),
-        Some(&assembled.headers),
+        Some(&model_headers),
     );
     report["mode"] = json!("wrapper");
     report["original_argv"] = json!(original);
@@ -519,6 +577,12 @@ fn wrapper_with_mode(
             && report["builtin"].is_null()
             && caller_editable;
         report["editable"] = json!(editable);
+    }
+    if !live
+        && report["editable"] == true
+        && !super::preserves_mount_discovery(&pre_expansion_spec, facts, &tree, &original, &report)
+    {
+        report["editable"] = json!(false);
     }
     Ok(report)
 }

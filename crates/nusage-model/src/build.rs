@@ -302,7 +302,7 @@ impl Context<'_> {
         // A binary mount supplies its subcommands in the caller's directory. Keep
         // their argv open and let Usage discover them at completion time.
         if matches!(execution, Execution::External)
-            && !cmd.mounts.is_empty()
+            && self.assembled.has_mount(&path)
             && cmd.args.is_empty()
             && cmd.clause.is_none()
         {

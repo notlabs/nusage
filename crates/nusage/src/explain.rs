@@ -36,6 +36,8 @@ pub(crate) fn script(
         false,
     )?
     .for_binding();
+    let pre_expansion_spec = route.assembled.spec.clone();
+    let original_argv = route.argv.clone();
     let trace = Trace::read(
         &route.argv,
         || route.parser(),
@@ -58,14 +60,21 @@ pub(crate) fn script(
     } else {
         None
     };
-    Ok(trace.document(
+    let mut report = trace.document(
         &route.argv,
         path.words().len() + 1,
         record,
         pending,
         tree.as_ref(),
         Some(&route.assembled.headers),
-    ))
+    );
+    if report["editable"] == true
+        && let Some(tree) = tree.as_ref()
+        && !preserves_mount_discovery(&pre_expansion_spec, facts, tree, &original_argv, &report)
+    {
+        report["editable"] = json!(false);
+    }
+    Ok(report)
 }
 
 pub(crate) fn task(
@@ -115,14 +124,140 @@ pub(crate) fn task(
         .transpose()?;
     let header_map = headers.as_ref().map(|assembled| assembled.headers.clone());
     let tree = usage.model(facts, headers)?;
-    Ok(trace.document(
+    let mut report = trace.document(
         &usage.argv,
         1,
         record,
         pending,
         Some(&tree),
         header_map.as_ref(),
-    ))
+    );
+    if report["editable"] == true
+        && !preserves_mount_discovery(&usage.spec, facts, &tree, &usage.argv, &report)
+    {
+        report["editable"] = json!(false);
+    }
+    Ok(report)
+}
+
+fn spec_has_mounts(cmd: &usage::SpecCommand) -> bool {
+    !cmd.mounts.is_empty() || cmd.subcommands.values().any(spec_has_mounts)
+}
+
+/// Ask Usage's offline parser (zero subprocesses) which mount commands `argv` triggers on `pre_expansion_spec`, incrementally unlocking supplied outputs from `facts.mount_outputs` in exact discovery order.
+pub(crate) fn triggered_mounts(
+    pre_expansion_spec: &usage::Spec,
+    facts: &SpecContext,
+    argv: &[String],
+) -> Vec<String> {
+    if !spec_has_mounts(&pre_expansion_spec.cmd) {
+        return Vec::new();
+    }
+    let mut known: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut triggered = Vec::new();
+    let max_steps = facts.mount_outputs.len() + 4;
+    for _ in 0..max_steps {
+        let mut parser = usage::parse::Parser::new(pre_expansion_spec)
+            .without_running_commands()
+            .with_mount_outputs(known.clone());
+        if let Some(env) = &facts.usage_env {
+            parser = parser.with_env(env.clone().into_iter().collect());
+        }
+        match parser.explain(argv) {
+            Err(err) => {
+                if let Some(UsageErr::MissingMountOutput(run)) = err.downcast_ref::<UsageErr>() {
+                    let run = run.clone();
+                    if !triggered.contains(&run) {
+                        triggered.push(run.clone());
+                    }
+                    if let Some(output) = facts.mount_outputs.get(&run) {
+                        if known.insert(run, output.clone()).is_some() {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                break;
+            }
+            Ok(_) => break,
+        }
+    }
+    triggered
+}
+
+fn clear_subcommand_mounts(cmd: &mut usage::SpecCommand) {
+    for sub in cmd.subcommands.values_mut() {
+        sub.mounts.clear();
+        clear_subcommand_mounts(sub);
+    }
+}
+
+/// Ask Usage's own parser (offline, zero subprocesses) whether `argv` triggers root-level mount discovery on the pre-expansion `spec`.
+///
+/// Using Usage itself handles every Phase 1 trigger (positionals, sigils, variadic flag continuations, terminators, clause separators, restarts, external subcommands, and `overrides_default`) without duplicating parser heuristics, including when a live root mount succeeds with an empty spec or shares its `run` command with a subcommand mount.
+pub(crate) fn root_mount_triggered(pre_expansion_spec: &usage::Spec, argv: &[String]) -> bool {
+    const PROBE_SENTINEL: &str = "__nusage_root_mount_probe__";
+    if pre_expansion_spec.cmd.mounts.is_empty() {
+        return false;
+    }
+    let mut probe = pre_expansion_spec.clone();
+    for mount in &mut probe.cmd.mounts {
+        mount.run = PROBE_SENTINEL.to_owned();
+    }
+    clear_subcommand_mounts(&mut probe.cmd);
+    matches!(
+        usage::parse::Parser::new(&probe)
+            .without_running_commands()
+            .with_mount_outputs(std::collections::HashMap::new())
+            .explain(argv),
+        Err(err)
+            if matches!(
+                err.downcast_ref::<UsageErr>(),
+                Some(UsageErr::MissingMountOutput(run)) if run == PROBE_SENTINEL
+            )
+    )
+}
+
+/// Verify that re-encoding `report`'s draft occurrences into canonical argv triggers the exact same sequence of mounts as the caller's original argv.
+///
+/// Whenever canonical encoding would drop a mount that the caller triggered (e.g. `overrides_default` with an implicit `default_subcommand`, or detached variadic flag values `--include a b` re-encoded as `--include=a --include=b`) or introduce a mount that the caller avoided (e.g. an explicit `--` before an ordinary positional), decline `editable` so draft replay can never alter mount discovery.
+pub(crate) fn preserves_mount_discovery(
+    pre_expansion_spec: &usage::Spec,
+    facts: &SpecContext,
+    tree: &CommandTree,
+    original_argv: &[String],
+    report: &Value,
+) -> bool {
+    if !spec_has_mounts(&pre_expansion_spec.cmd) {
+        return true;
+    }
+    let Some(bin) = original_argv.first() else {
+        return false;
+    };
+    let Ok(command) = serde_json::from_value::<Vec<String>>(report["command"].clone()) else {
+        return false;
+    };
+    let Some(selected) = tree
+        .commands
+        .iter()
+        .find(|cmd| cmd.path.words() == command.as_slice())
+    else {
+        return false;
+    };
+    let Ok(fields) = serde_json::from_value::<Vec<Occurrence>>(report["occurrences"].clone())
+    else {
+        return false;
+    };
+    let (_, Ok(words)) = encode::encode(tree, selected, &fields) else {
+        return false;
+    };
+    let mut reencoded = Vec::with_capacity(words.argv.len() + 1);
+    reencoded.push(bin.clone());
+    reencoded.extend(words.argv);
+    root_mount_triggered(pre_expansion_spec, original_argv)
+        == root_mount_triggered(pre_expansion_spec, &reencoded)
+        && triggered_mounts(pre_expansion_spec, facts, original_argv)
+            == triggered_mounts(pre_expansion_spec, facts, &reencoded)
 }
 
 struct Trace {

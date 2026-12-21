@@ -97,6 +97,8 @@ pub struct Assembled {
     pub source: Source,
     /// Each command's declaration, for its node text and annotations.
     pub headers: BTreeMap<CommandPath, Header>,
+    /// Command paths that declared a `mount`, retained even after supplied mount outputs clear `SpecCommand::mounts`.
+    pub declared_mounts: BTreeSet<CommandPath>,
     /// Completion providers resolved to commands in the tree.
     pub providers: Vec<Provider>,
     /// The words that ask for an output where usage's `select` cannot say them: each `nusage-args`, by the command whose `output` declared it.
@@ -174,10 +176,13 @@ impl Assembled {
             },
         );
         fill_headers(&spec.cmd, &root, path, &mut headers);
+        let mut declared_mounts = BTreeSet::new();
+        collect_mounted_paths(&spec.cmd, &root, &mut declared_mounts);
         Self {
             spec,
             source: Source::Binary,
             headers,
+            declared_mounts,
             unresolved: Vec::new(),
             providers: Vec::new(),
             output_args: OutputArgs::new(),
@@ -468,11 +473,14 @@ fn read_directory(
     headers.insert(root.clone(), root_header.header);
     let source = script_source(&mut spec, bodies, texts)?;
     fill_headers(&spec.cmd, &root, &file, &mut headers);
+    let mut declared_mounts = BTreeSet::new();
+    collect_mounted_paths(&spec.cmd, &root, &mut declared_mounts);
     Ok(Assembled {
         unresolved,
         spec,
         source,
         headers,
+        declared_mounts,
         providers: Vec::new(),
         output_args,
         effects,
@@ -506,11 +514,14 @@ fn assemble_single(
     let bodies = BTreeMap::from([(root.clone(), path.to_path_buf())]);
     let source = script_source(&mut spec, bodies, texts)?;
     fill_headers(&spec.cmd, &root, &file, &mut headers);
+    let mut declared_mounts = BTreeSet::new();
+    collect_mounted_paths(&spec.cmd, &root, &mut declared_mounts);
     Ok(Assembled {
         unresolved,
         spec,
         source,
         headers,
+        declared_mounts,
         providers: Vec::new(),
         output_args: script.output_args,
         effects: script.effects,
@@ -643,11 +654,14 @@ fn assemble_spec_text(
     // A spec's `mount` runs the binary for the mounted commands; here they are unknown, and
     // the node rides along as an attribute like any other.
     fill_headers(&spec.cmd, &CommandPath::root(), path, &mut headers);
+    let mut declared_mounts = BTreeSet::new();
+    collect_mounted_paths(&spec.cmd, &CommandPath::root(), &mut declared_mounts);
     Ok(Assembled {
         unresolved: Vec::new(),
         spec,
         source: Source::Binary,
         headers,
+        declared_mounts,
         providers: Vec::new(),
         output_args,
         effects,
@@ -1017,6 +1031,12 @@ impl Assembled {
         Ok(self)
     }
 
+    /// Whether `path` declared a `mount`, even after supplied mount outputs were resolved and cleared from `SpecCommand::mounts`.
+    pub fn has_mount(&self, path: &CommandPath) -> bool {
+        self.declared_mounts.contains(path)
+            || command_at(&self.spec.cmd, path).is_some_and(|cmd| !cmd.mounts.is_empty())
+    }
+
     /// Adopt the exact commands Usage expanded along one invocation.
     /// A mount may depend on prefix flags and can itself contain deferred providers.
     pub fn apply_route(&mut self, commands: &[SpecCommand]) -> Result<(), Diagnostic> {
@@ -1038,6 +1058,11 @@ impl Assembled {
             }
         }
         self.spec.restamp();
+        collect_mounted_paths(
+            &self.spec.cmd,
+            &CommandPath::root(),
+            &mut self.declared_mounts,
+        );
         self.finish_scripts()
     }
 
@@ -1058,9 +1083,15 @@ impl Assembled {
         context: &SpecContext,
         selected: Option<&CommandPath>,
     ) -> Result<(), Diagnostic> {
+        collect_mounted_paths(
+            &self.spec.cmd,
+            &CommandPath::root(),
+            &mut self.declared_mounts,
+        );
         // Usage joins complete sets of mounts. Keep incomplete sites intact
         // so its argv parser can report exactly which provider a route needs.
         let mut deferred = BTreeMap::new();
+        let mut expanded_sites: Vec<(CommandPath, Vec<String>)> = Vec::new();
         let declared_child = selected
             .and_then(|path| path.words().first())
             .is_some_and(|first| self.spec.cmd.subcommands.contains_key(first));
@@ -1098,6 +1129,11 @@ impl Assembled {
             }
             if deferred.contains_key(path) {
                 cmd.mounts.clear();
+            } else if !cmd.mounts.is_empty() {
+                expanded_sites.push((
+                    path.clone(),
+                    cmd.mounts.iter().map(|m| m.run.clone()).collect(),
+                ));
             }
             for (name, line) in header_task_types(header) {
                 if !context.task_types.contains_key(&name) {
@@ -1119,6 +1155,18 @@ impl Assembled {
                     format!("cannot resolve supplied mounts: {why}"),
                 )
             })?;
+            let mut seen_runs = BTreeSet::new();
+            for (site, runs) in expanded_sites {
+                for run in runs {
+                    collect_supplied_nested_mounts(
+                        &site,
+                        &run,
+                        &context.mount_outputs,
+                        &mut self.declared_mounts,
+                        &mut seen_runs,
+                    );
+                }
+            }
         }
         for (path, mounts) in deferred {
             if let Some(cmd) = path
@@ -1133,6 +1181,53 @@ impl Assembled {
         }
         self.finish_scripts()
     }
+}
+
+fn collect_mounted_paths(cmd: &SpecCommand, path: &CommandPath, out: &mut BTreeSet<CommandPath>) {
+    if !cmd.mounts.is_empty() {
+        out.insert(path.clone());
+    }
+    for (name, sub) in &cmd.subcommands {
+        collect_mounted_paths(sub, &path.child(name), out);
+    }
+}
+
+fn collect_supplied_nested_mounts(
+    site: &CommandPath,
+    run: &str,
+    outputs: &BTreeMap<String, String>,
+    out: &mut BTreeSet<CommandPath>,
+    seen: &mut BTreeSet<(CommandPath, String)>,
+) {
+    if !seen.insert((site.clone(), run.to_owned())) {
+        return;
+    }
+    let Some(raw) = outputs.get(run) else {
+        return;
+    };
+    let Ok(mounted) = raw.parse::<usage::Spec>() else {
+        return;
+    };
+    let mut nested = BTreeSet::new();
+    collect_mounted_paths(&mounted.cmd, site, &mut nested);
+    for path in &nested {
+        out.insert(path.clone());
+    }
+    fn walk_nested(
+        cmd: &SpecCommand,
+        path: &CommandPath,
+        outputs: &BTreeMap<String, String>,
+        out: &mut BTreeSet<CommandPath>,
+        seen: &mut BTreeSet<(CommandPath, String)>,
+    ) {
+        for mount in &cmd.mounts {
+            collect_supplied_nested_mounts(path, &mount.run, outputs, out, seen);
+        }
+        for (name, sub) in &cmd.subcommands {
+            walk_nested(sub, &path.child(name), outputs, out, seen);
+        }
+    }
+    walk_nested(&mounted.cmd, site, outputs, out, seen);
 }
 
 /// Run each provider once and let Usage join its results.

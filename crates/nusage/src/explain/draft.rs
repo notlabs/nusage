@@ -108,6 +108,10 @@ impl Draft {
         })
     }
 
+    pub(crate) fn command(&self) -> &[String] {
+        &self.command
+    }
+
     fn command_or<'a>(&'a self, prefix: &'a [String]) -> &'a [String] {
         if self.command.is_empty() {
             prefix
@@ -284,8 +288,10 @@ impl Draft {
                     "The emitted words introduced additional fields",
                 ));
             }
-        } else {
-            // A hard refusal may stop the parser before unrelated typed fields.
+        }
+        // Always retain caller type diagnostics even when reconstruction succeeds
+        // (e.g. wrapper selector injection or a hard refusal that stopped Usage early).
+        if report["builtin"].is_null() {
             for d in typed {
                 if !report["diagnostics"]
                     .as_array()
