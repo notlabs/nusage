@@ -3220,18 +3220,20 @@ impl Reader<'_> {
                     }
                 }
                 _ => {
-                    for kw in ["then", "else"] {
-                        if let Some(target) = obj.get(kw) {
-                            self.collect_container_objects_node(
-                                target,
-                                &format!("{pointer}/{kw}"),
-                                active_res,
-                                refs,
-                                false,
-                                visited,
-                                uncond_objs,
-                                branch_objs,
-                            );
+                    if obj.contains_key("then") || obj.contains_key("else") {
+                        for kw in ["if", "then", "else"] {
+                            if let Some(target) = obj.get(kw) {
+                                self.collect_container_objects_node(
+                                    target,
+                                    &format!("{pointer}/{kw}"),
+                                    active_res,
+                                    refs,
+                                    false,
+                                    visited,
+                                    uncond_objs,
+                                    branch_objs,
+                                );
+                            }
                         }
                     }
                 }
@@ -3321,22 +3323,30 @@ impl Reader<'_> {
             }
             if let Some(patterns) = b.object.get("patternProperties").and_then(Json::as_object) {
                 for (pat, pat_schema) in patterns {
-                    if pattern_matches(pat, name, place).unwrap_or(false) {
-                        matched_local = true;
-                        if pat_schema == &Json::Bool(false) {
-                            forbidden = true;
-                        } else if pat_schema != &Json::Bool(true) {
-                            push_unique_scoped(
-                                &mut out,
-                                pat_schema.clone(),
-                                format!(
-                                    "{}/patternProperties/{}",
-                                    b.pointer,
-                                    escape_json_pointer_segment(pat)
-                                ),
-                                &b.resource_ptr,
-                                &b.refs,
-                            );
+                    match pattern_matches(pat, name, place) {
+                        Ok(true) => {
+                            matched_local = true;
+                            if pat_schema == &Json::Bool(false) {
+                                forbidden = true;
+                            } else if pat_schema != &Json::Bool(true) {
+                                push_unique_scoped(
+                                    &mut out,
+                                    pat_schema.clone(),
+                                    format!(
+                                        "{}/patternProperties/{}",
+                                        b.pointer,
+                                        escape_json_pointer_segment(pat)
+                                    ),
+                                    &b.resource_ptr,
+                                    &b.refs,
+                                );
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(_) => {
+                            // Conservatively treat an uncheckable pattern as matching so
+                            // `additionalProperties` is never projected outside its scope.
+                            matched_local = true;
                         }
                     }
                 }
@@ -3360,22 +3370,110 @@ impl Reader<'_> {
         (out, forbidden)
     }
 
-    fn project_additional_property_subschemas(objs: &[ScopedBranch]) -> Vec<ScopedSchema> {
-        let mut out = Vec::new();
-        for b in objs {
+    /// Project subschemas applicable to keys matched by an object's `additionalProperties` map.
+    ///
+    /// A branch's own `additionalProperties` is only unconditional when every key in that branch's `properties` and every pattern in its `patternProperties` is already excluded by the enclosing map; otherwise it applies only to unmatched keys and stays in branch scope.
+    fn project_additional_property_subschemas(
+        uncond_objs: &[ScopedBranch],
+        branch_objs: &[ScopedBranch],
+        fixed_names: &[String],
+        exclude_patterns: &[String],
+        place: &Place,
+    ) -> (Vec<ScopedSchema>, Vec<ScopedSchema>) {
+        let mut uncond_out = Vec::new();
+        let mut branch_out = Vec::new();
+        let key_excluded = |key: &str| {
+            fixed_names.iter().any(|n| n == key)
+                || exclude_patterns
+                    .iter()
+                    .any(|pat| matches!(pattern_matches(pat, key, place), Ok(true)))
+        };
+        let addl_covers_all_map_keys = |b: &ScopedBranch| {
+            let props_excluded = b
+                .object
+                .get("properties")
+                .and_then(Json::as_object)
+                .is_none_or(|props| props.keys().all(|k| key_excluded(k)));
+            let pats_excluded = b
+                .object
+                .get("patternProperties")
+                .and_then(Json::as_object)
+                .is_none_or(|pats| {
+                    pats.keys()
+                        .all(|pat| exclude_patterns.iter().any(|p| p == pat))
+                });
+            props_excluded && pats_excluded
+        };
+        let push_partial_members = |b: &ScopedBranch, out: &mut Vec<ScopedSchema>| {
+            if let Some(props) = b.object.get("properties").and_then(Json::as_object) {
+                for (k, prop) in props {
+                    if !key_excluded(k) && prop.is_object() {
+                        push_unique_scoped(
+                            out,
+                            prop.clone(),
+                            format!(
+                                "{}/properties/{}",
+                                b.pointer,
+                                escape_json_pointer_segment(k)
+                            ),
+                            &b.resource_ptr,
+                            &b.refs,
+                        );
+                    }
+                }
+            }
+            if let Some(pats) = b.object.get("patternProperties").and_then(Json::as_object) {
+                for (pat, pat_schema) in pats {
+                    if !exclude_patterns.iter().any(|p| p == pat) && pat_schema.is_object() {
+                        push_unique_scoped(
+                            out,
+                            pat_schema.clone(),
+                            format!(
+                                "{}/patternProperties/{}",
+                                b.pointer,
+                                escape_json_pointer_segment(pat)
+                            ),
+                            &b.resource_ptr,
+                            &b.refs,
+                        );
+                    }
+                }
+            }
+        };
+        for b in uncond_objs {
             if let Some(addl) = b.object.get("additionalProperties")
                 && addl.is_object()
             {
+                let dst = if addl_covers_all_map_keys(b) {
+                    &mut uncond_out
+                } else {
+                    &mut branch_out
+                };
                 push_unique_scoped(
-                    &mut out,
+                    dst,
                     addl.clone(),
                     format!("{}/additionalProperties", b.pointer),
                     &b.resource_ptr,
                     &b.refs,
                 );
             }
+            push_partial_members(b, &mut branch_out);
         }
-        out
+        for b in branch_objs {
+            if let Some(addl) = b.object.get("additionalProperties")
+                && addl.is_object()
+            {
+                push_unique_scoped(
+                    &mut branch_out,
+                    addl.clone(),
+                    format!("{}/additionalProperties", b.pointer),
+                    &b.resource_ptr,
+                    &b.refs,
+                );
+            }
+            push_partial_members(b, &mut branch_out);
+        }
+        (uncond_out, branch_out)
     }
 
     fn project_prefix_item_subschemas(objs: &[ScopedBranch], idx: usize) -> Vec<ScopedSchema> {
@@ -3403,32 +3501,40 @@ impl Reader<'_> {
         out
     }
 
-    fn project_tail_item_subschemas(objs: &[ScopedBranch]) -> Vec<ScopedSchema> {
-        let mut out = Vec::new();
-        for b in objs {
+    /// Project subschemas applicable to array elements at indices `>= tail_start`.
+    ///
+    /// A branch's `items` is only unconditional across `>= tail_start` when its own `prefixItems` length is at most `tail_start`; otherwise it applies only to later indices and stays in branch scope alongside any `prefixItems` entries at indices `>= tail_start`.
+    fn project_tail_item_subschemas(
+        uncond_objs: &[ScopedBranch],
+        branch_objs: &[ScopedBranch],
+        tail_start: usize,
+    ) -> (Vec<ScopedSchema>, Vec<ScopedSchema>) {
+        let mut uncond_out = Vec::new();
+        let mut branch_out = Vec::new();
+        for b in uncond_objs {
+            let b_prefix = b.object.get("prefixItems").and_then(Json::as_array);
+            let b_prefix_len = b_prefix.map_or(0, Vec::len);
             if let Some(items) = b.object.get("items")
                 && items.is_object()
             {
+                let dst = if b_prefix_len <= tail_start {
+                    &mut uncond_out
+                } else {
+                    &mut branch_out
+                };
                 push_unique_scoped(
-                    &mut out,
+                    dst,
                     items.clone(),
                     format!("{}/items", b.pointer),
                     &b.resource_ptr,
                     &b.refs,
                 );
             }
-        }
-        out
-    }
-
-    fn project_any_prefix_item_subschemas(objs: &[ScopedBranch]) -> Vec<ScopedSchema> {
-        let mut out = Vec::new();
-        for b in objs {
-            if let Some(arr) = b.object.get("prefixItems").and_then(Json::as_array) {
-                for (idx, schema) in arr.iter().enumerate() {
+            if let Some(arr) = b_prefix {
+                for (idx, schema) in arr.iter().enumerate().skip(tail_start) {
                     if schema.is_object() {
                         push_unique_scoped(
-                            &mut out,
+                            &mut branch_out,
                             schema.clone(),
                             format!("{}/prefixItems/{idx}", b.pointer),
                             &b.resource_ptr,
@@ -3438,7 +3544,33 @@ impl Reader<'_> {
                 }
             }
         }
-        out
+        for b in branch_objs {
+            if let Some(items) = b.object.get("items")
+                && items.is_object()
+            {
+                push_unique_scoped(
+                    &mut branch_out,
+                    items.clone(),
+                    format!("{}/items", b.pointer),
+                    &b.resource_ptr,
+                    &b.refs,
+                );
+            }
+            if let Some(arr) = b.object.get("prefixItems").and_then(Json::as_array) {
+                for (idx, schema) in arr.iter().enumerate().skip(tail_start) {
+                    if schema.is_object() {
+                        push_unique_scoped(
+                            &mut branch_out,
+                            schema.clone(),
+                            format!("{}/prefixItems/{idx}", b.pointer),
+                            &b.resource_ptr,
+                            &b.refs,
+                        );
+                    }
+                }
+            }
+        }
+        (uncond_out, branch_out)
     }
 
     fn object(&mut self, merged: &MergedNode, place: &Place) -> Result<String, Error> {
@@ -3642,10 +3774,18 @@ impl Reader<'_> {
         if let Some((addl_expr, exclude_patterns)) = &merged.additional_properties {
             let fills_len = self.fills.len();
             let convs_len = self.conversions.len();
+            let (map_uncond_subschemas, map_branch_subschemas) =
+                Self::project_additional_property_subschemas(
+                    &uncond_objs,
+                    &branch_objs,
+                    &fixed_names,
+                    exclude_patterns,
+                    place,
+                );
             let map_place = place
                 .map_values(fixed_names, exclude_patterns.clone())
-                .with_uncond_subschemas(Self::project_additional_property_subschemas(&uncond_objs))
-                .with_branch_subschemas(Self::project_additional_property_subschemas(&branch_objs));
+                .with_uncond_subschemas(map_uncond_subschemas)
+                .with_branch_subschemas(map_branch_subschemas);
             match self.eval_expr(addl_expr, &map_place) {
                 Ok(_) => {}
                 Err(Error::Unsatisfiable { .. }) => {
@@ -3782,12 +3922,14 @@ impl Reader<'_> {
                         (!vals.is_empty()).then_some(vals)
                     })
                     .collect();
+                let (tail_uncond_subschemas, tail_branch_subschemas) =
+                    Self::project_tail_item_subschemas(&uncond_objs, &branch_objs, prefix.len());
                 let tail_place = place
                     .list_item(prefix.len())
                     .with_container_literals(tail_lits)
                     .with_branch_container_literals(tail_branch_lits)
-                    .with_uncond_subschemas(Self::project_tail_item_subschemas(&uncond_objs))
-                    .with_branch_subschemas(Self::project_tail_item_subschemas(&branch_objs));
+                    .with_uncond_subschemas(tail_uncond_subschemas)
+                    .with_branch_subschemas(tail_branch_subschemas);
                 let fills_len = self.fills.len();
                 let convs_len = self.conversions.len();
                 match self.eval_expr(tail_expr, &tail_place) {
@@ -3847,20 +3989,8 @@ impl Reader<'_> {
                         (!vals.is_empty()).then_some(vals)
                     })
                     .collect();
-                let item_uncond_subschemas = Self::project_tail_item_subschemas(&uncond_objs);
-                let mut item_branch_subschemas = Self::project_tail_item_subschemas(&branch_objs);
-                for s in Self::project_any_prefix_item_subschemas(&uncond_objs)
-                    .into_iter()
-                    .chain(Self::project_any_prefix_item_subschemas(&branch_objs))
-                {
-                    push_unique_scoped(
-                        &mut item_branch_subschemas,
-                        s.schema,
-                        s.pointer,
-                        &s.resource_ptr,
-                        &s.refs,
-                    );
-                }
+                let (item_uncond_subschemas, item_branch_subschemas) =
+                    Self::project_tail_item_subschemas(&uncond_objs, &branch_objs, 0);
                 // A column of a table is a cell path, as a record's field is, where the table is
                 // reached; the items of any other list use explicit `Step::Each` navigation.
                 let rows = self.is_structured_object(items_expr);
@@ -6257,5 +6387,125 @@ mod tests {
             s.ty.0,
             r#"oneof<record<"a>b": duration, "e,f": string>, nothing>"#
         );
+    }
+
+    #[test]
+    fn container_enums_inside_if_guard_suppress_ambiguous_fills() {
+        // Re-review #8 blocker 3: root `if: {"enum": [{}, {"x": null}]}` suppresses synthetic
+        // `null` fill for `x` so `{}` and `{"x": null}` remain distinct.
+        let root_if_enum = r#"{
+            "type": "object",
+            "properties": {"x": {"type": ["string", "null"]}},
+            "if": {"enum": [{}, {"x": null}]},
+            "else": false
+        }"#;
+        let s = shape(root_if_enum).unwrap();
+        assert_eq!(s.ty.0, "record");
+        assert!(s.fills.is_empty(), "{:?}", s.fills);
+
+        // Nested `if.properties.o: {"enum": [{}, {"x": null}]}` propagates through `o` so `o.x`
+        // is not synthetically filled.
+        let nested_if_enum = r#"{
+            "type": "object",
+            "properties": {
+                "o": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}}
+            },
+            "if": {"properties": {"o": {"enum": [{}, {"x": null}]}}},
+            "else": false
+        }"#;
+        let s = shape(nested_if_enum).unwrap();
+        assert_eq!(s.fills, vec![fill(&["o"], &[], &[])]);
+
+        // Nested `if.items: {"enum": [{}, {"x": null}]}` propagates through array items too.
+        let array_if_enum = r#"{
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"x": {"type": ["string", "null"]}}
+            },
+            "if": {"items": {"enum": [{}, {"x": null}]}},
+            "else": false
+        }"#;
+        let s = shape(array_if_enum).unwrap();
+        assert!(s.fills.is_empty(), "{:?}", s.fills);
+    }
+
+    #[test]
+    fn conditional_tail_constraints_preserve_conversions_outside_their_scope() {
+        // Re-review #8 blocker 4 reproducer 1: `then.prefixItems: [true]` restricts `then.items`
+        // to indices `>= 1`, so index 0 keeps `x`'s `base64url` conversion.
+        let arr_tail = r#"{
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"x": {"type": "string", "contentEncoding": "base64url"}}
+            },
+            "if": true,
+            "then": {
+                "prefixItems": [true],
+                "items": {"propertyNames": false}
+            }
+        }"#;
+        let s = shape(arr_tail).unwrap();
+        assert_eq!(s.conversions.len(), 1, "{:?}", s.conversions);
+        assert_eq!(s.conversions[0].ty, "base64url");
+        assert_eq!(s.conversions[0].path, vec!["x"]);
+
+        // Re-review #8 blocker 4 reproducer 2: map `additionalProperties` keeps `x`'s conversion
+        // when `then` matches key `"a"` via `then.properties.a: true`.
+        let map_tail = r#"{
+            "type": "object",
+            "additionalProperties": {
+                "type": "object",
+                "properties": {"x": {"type": "string", "contentEncoding": "base64url"}}
+            },
+            "if": true,
+            "then": {
+                "properties": {"a": true},
+                "additionalProperties": {"propertyNames": false}
+            }
+        }"#;
+        let s = shape(map_tail).unwrap();
+        assert_eq!(s.conversions.len(), 1, "{:?}", s.conversions);
+        assert_eq!(s.conversions[0].ty, "base64url");
+
+        // `patternProperties` in `then` likewise keeps `then.additionalProperties` scoped to
+        // unmatched keys only.
+        let pattern_tail = r#"{
+            "type": "object",
+            "additionalProperties": {
+                "type": "object",
+                "properties": {"x": {"type": "string", "contentEncoding": "base64url"}}
+            },
+            "if": true,
+            "then": {
+                "patternProperties": {"^a": true},
+                "additionalProperties": {"propertyNames": false}
+            }
+        }"#;
+        let s = shape(pattern_tail).unwrap();
+        assert_eq!(s.conversions.len(), 1, "{:?}", s.conversions);
+        assert_eq!(s.conversions[0].ty, "base64url");
+
+        // Tuple with 1 root `prefixItems` + `items`, where `then` has 2 `prefixItems` + tail
+        // `items: {"propertyNames": false}`: index 1 is still outside `then.items`.
+        let tuple_tail = r#"{
+            "type": "array",
+            "prefixItems": [{
+                "type": "object",
+                "properties": {"x": {"type": "string", "contentEncoding": "base64url"}}
+            }],
+            "items": {
+                "type": "object",
+                "properties": {"x": {"type": "string", "contentEncoding": "base64url"}}
+            },
+            "if": true,
+            "then": {
+                "prefixItems": [true, true],
+                "items": {"propertyNames": false}
+            }
+        }"#;
+        let s = shape(tuple_tail).unwrap();
+        assert_eq!(s.conversions.len(), 2, "{:?}", s.conversions);
     }
 }
