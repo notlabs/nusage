@@ -2154,5 +2154,321 @@ cmd "admin query" raw=#true {
         String::from_utf8_lossy(&git_init_dyn_cli.stdout)
     );
 
+    // 13. Abbreviated & unrecognized `git init` / global Git options MUST preserve containment,
+    //     while safe `git init` boolean flags (`-q`, `--quiet`, `--bare`) keep `workspace`.
+    for (file, body, expected_verdict, expected_auth) in [
+        (
+            "git_init_abbr_gitdir_eq.nu",
+            "#!/usr/bin/env nus\n^git init --separate-git-d=/tmp/gitdata local\n",
+            "mutate",
+            "external-fs",
+        ),
+        (
+            "git_init_abbr_gitdir_sp.nu",
+            "#!/usr/bin/env nus\n^git init --separate-git-d /tmp/gitdata local\n",
+            "mutate",
+            "external-fs",
+        ),
+        (
+            "git_init_abbr_tpl_eq.nu",
+            "#!/usr/bin/env nus\n^git init --templ=/tmp/tpl local\n",
+            "mutate",
+            "external-fs",
+        ),
+        (
+            "git_init_abbr_tpl_sp.nu",
+            "#!/usr/bin/env nus\n^git init --templ /tmp/tpl local\n",
+            "mutate",
+            "external-fs",
+        ),
+        (
+            "git_init_quiet_short.nu",
+            "#!/usr/bin/env nus\n^git init -q local\n",
+            "workspace",
+            "workspace",
+        ),
+        (
+            "git_init_quiet_long.nu",
+            "#!/usr/bin/env nus\n^git init --quiet local\n",
+            "workspace",
+            "workspace",
+        ),
+        (
+            "git_init_bare.nu",
+            "#!/usr/bin/env nus\n^git init --bare local\n",
+            "workspace",
+            "workspace",
+        ),
+    ] {
+        let p = dir.join(file);
+        std::fs::write(&p, body).unwrap();
+        let strict = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args([
+                "plan",
+                "--strict",
+                "--tool",
+                "git",
+                "--workspace",
+                dir.to_str().unwrap(),
+                p.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            strict.status.success(),
+            "{file}: nus plan --strict should succeed for known git init effect: stderr={}",
+            String::from_utf8_lossy(&strict.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&strict.stdout).unwrap();
+        assert_eq!(
+            parsed["static_audit"]["verdict"],
+            json!(expected_verdict),
+            "{file}"
+        );
+        assert_eq!(
+            parsed["partial_eval"]["verdict"],
+            json!(expected_verdict),
+            "{file}"
+        );
+        assert_eq!(
+            parsed["partial_eval"]["concrete_calls"][0]["authority"],
+            json!(expected_auth),
+            "{file}"
+        );
+    }
+
+    for (file, body) in [
+        (
+            "git_init_unrecognized_opt.nu",
+            "#!/usr/bin/env nus\n^git init --unknown=/tmp/x local\n",
+        ),
+        (
+            "git_global_abbr_gitdir.nu",
+            "#!/usr/bin/env nus\n^git --git-d=/tmp/g init local\n",
+        ),
+    ] {
+        let p = dir.join(file);
+        std::fs::write(&p, body).unwrap();
+        let strict = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args([
+                "plan",
+                "--strict",
+                "--tool",
+                "git",
+                "--workspace",
+                dir.to_str().unwrap(),
+                p.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            strict.status.code(),
+            Some(1),
+            "{file}: unrecognized/abbreviated git option must fail strict mode: stdout={}",
+            String::from_utf8_lossy(&strict.stdout)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&strict.stdout).unwrap();
+        assert_eq!(
+            parsed["partial_eval"]["verdict"],
+            json!("unknown"),
+            "{file}"
+        );
+    }
+
+    // 14. Fully-folded trailing `for` loops MUST NOT expose the preceding `whoami` pipeline value.
+    for (file, body, expected_stdout) in [
+        (
+            "for_folded_after_whoami.nu",
+            "#!/usr/bin/env nus\nwhoami; for i in [1 2] { $i }\n",
+            "",
+        ),
+        (
+            "for_empty_after_whoami.nu",
+            "#!/usr/bin/env nus\nwhoami; for i in [] { print $i }\n",
+            "",
+        ),
+        (
+            "for_print_after_whoami.nu",
+            "#!/usr/bin/env nus\nwhoami; for i in [1 2] { print $i }\n",
+            "1\n2\n",
+        ),
+        (
+            "for_empty_subexpr_after_whoami.nu",
+            "#!/usr/bin/env nus\nlet x = (whoami; for i in [] { print $i }); ($x == null)\n",
+            "true\n",
+        ),
+        (
+            "for_folded_in_if_after_whoami.nu",
+            "#!/usr/bin/env nus\nif true { whoami; for i in [1 2] { $i } }\n",
+            "",
+        ),
+    ] {
+        let p = dir.join(file);
+        std::fs::write(&p, body).unwrap();
+        let strict = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args(["plan", "--strict", p.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            strict.status.success(),
+            "{file}: nus plan --strict should succeed: stderr={}",
+            String::from_utf8_lossy(&strict.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&strict.stdout).unwrap();
+        assert_eq!(parsed["analysis"]["kind"], json!("closed"), "{file}");
+        let residual = parsed["partial_eval"]["residual_script"]
+            .as_str()
+            .expect("residual_script");
+        let orig_run = Command::new("nu")
+            .args(["-n", p.to_str().unwrap()])
+            .output()
+            .expect("run nu on original");
+        let res_run = Command::new("nu")
+            .args(["-n", "-c", residual])
+            .output()
+            .expect("run nu on residual");
+        assert!(orig_run.status.success(), "{file}: original failed");
+        assert!(
+            res_run.status.success(),
+            "{file}: residual failed:\n  residual: {residual}\n  stderr: {}",
+            String::from_utf8_lossy(&res_run.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&orig_run.stdout),
+            expected_stdout,
+            "{file}: original stdout"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&res_run.stdout),
+            expected_stdout,
+            "{file}: residual leaked preceding pipeline value:\n  residual: {residual}"
+        );
+    }
+
+    // 15. Optional `allow_hyphen_values` flags (`--color --`, `-c --`) and attached/detached
+    //     multi-value / variadic flags (`--pair=one two`, `-p=one two`, `-pone two`, `--tags=one two`)
+    //     MUST preserve the raw GraphQL `unknown`/`network` floor (strict exit 1) in BOTH load orders.
+    let gql_hyphen = dir.join("gql-hyphen.usage.kdl");
+    std::fs::write(
+        &gql_hyphen,
+        r#"bin "gql"
+flag "-c --color <mode>" global=#true default_missing="auto" allow_hyphen_values=#true
+cmd "admin" {
+    alias "a"
+    cmd "query" {
+        arg "<query>"
+    }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("gql-hyphen.graphql.kdl"),
+        r#"endpoint "https://api.example.com/graphql"
+cmd "admin query" raw=#true {
+    query_arg "query"
+}
+"#,
+    )
+    .unwrap();
+
+    let gql_pair = dir.join("gql-pair.usage.kdl");
+    std::fs::write(
+        &gql_pair,
+        r#"bin "gql"
+subcommand_precedence_over_arg #true
+flag "-p --pair <x> <y>" global=#true
+flag "-t --tags <tag>..." global=#true
+cmd "admin" {
+    alias "a"
+    cmd "query" {
+        arg "<query>"
+    }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("gql-pair.graphql.kdl"),
+        r#"endpoint "https://api.example.com/graphql"
+cmd "admin query" raw=#true {
+    query_arg "query"
+}
+"#,
+    )
+    .unwrap();
+
+    for (label, gql_spec, script_file, script_body) in [
+        (
+            "hyphen_long",
+            &gql_hyphen,
+            "gql_hyphen_long.nu",
+            "#!/usr/bin/env nus\n^gql --color -- a query \"mutation { deleteAll }\"\n",
+        ),
+        (
+            "hyphen_short",
+            &gql_hyphen,
+            "gql_hyphen_short.nu",
+            "#!/usr/bin/env nus\n^gql -c -- a query \"mutation { deleteAll }\"\n",
+        ),
+        (
+            "pair_attached_long",
+            &gql_pair,
+            "gql_pair_attached_long.nu",
+            "#!/usr/bin/env nus\n^gql --pair=one two a query \"mutation { deleteAll }\"\n",
+        ),
+        (
+            "pair_attached_short",
+            &gql_pair,
+            "gql_pair_attached_short.nu",
+            "#!/usr/bin/env nus\n^gql -pone two a query \"mutation { deleteAll }\"\n",
+        ),
+        (
+            "tags_variadic_attached",
+            &gql_pair,
+            "gql_tags_attached.nu",
+            "#!/usr/bin/env nus\n^gql --tags=one two a query \"mutation { deleteAll }\"\n",
+        ),
+    ] {
+        let p = dir.join(script_file);
+        std::fs::write(&p, script_body).unwrap();
+        for (order_label, spec_order) in [
+            ("gql_then_root", [gql_spec, &gql_root_weak]),
+            ("root_then_gql", [&gql_root_weak, gql_spec]),
+        ] {
+            let strict = Command::new(env!("CARGO_BIN_EXE_nus"))
+                .args([
+                    "plan",
+                    "--strict",
+                    "--tool",
+                    "gql",
+                    "--spec",
+                    spec_order[0].to_str().unwrap(),
+                    "--spec",
+                    spec_order[1].to_str().unwrap(),
+                    p.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(
+                strict.status.code(),
+                Some(1),
+                "{label}/{order_label}: nus plan --strict must reject raw GraphQL mutation: stdout={}",
+                String::from_utf8_lossy(&strict.stdout)
+            );
+            let parsed: serde_json::Value = serde_json::from_slice(&strict.stdout).unwrap();
+            assert_eq!(
+                parsed["partial_eval"]["verdict"],
+                json!("unknown"),
+                "{label}/{order_label}"
+            );
+            assert_eq!(
+                parsed["partial_eval"]["concrete_calls"][0]["authority"],
+                json!("network"),
+                "{label}/{order_label}"
+            );
+        }
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

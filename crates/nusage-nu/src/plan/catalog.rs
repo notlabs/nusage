@@ -750,17 +750,39 @@ enum EntrySource {
     ExplicitEffect = 3,
 }
 
+/// Per-occurrence value-consumption shape of a declared flag in a `.usage.kdl` spec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FlagValueShape {
+    /// Minimum number of values consumed by a single occurrence (`0` for booleans and optional-value flags such as `default_missing` / `value_optional`, `1` for standard value flags, `N` for fixed multi-value flags like `--pair <x> <y>` or `arg.var_min`).
+    min_values: usize,
+    /// Maximum number of values consumed by a single occurrence (`Some(0)` for booleans, `Some(1)` for single-value flags, `Some(N)` for fixed/bounded multi-value flags, `None` for unbounded variadic flag arguments like `--tags <tag>...`).
+    max_values: Option<usize>,
+    /// Whether the flag's first value must be attached (`--flag=val` / `-fval`), refusing a detached first value (`flag.require_equals`).
+    require_equals: bool,
+    /// Whether a detached value may begin with `-`, including `--` (`flag.allow_hyphen_values()`).
+    allow_hyphen_values: bool,
+    /// Whether detached values may be negative numeric literals (`arg.allow_negative_numbers`).
+    allow_negative_numbers: bool,
+    /// Optional single-byte value delimiter (`arg.delimiter`) that splits one token into multiple values.
+    delimiter: Option<char>,
+}
+
+impl FlagValueShape {
+    const BOOL: Self = Self {
+        min_values: 0,
+        max_values: Some(0),
+        require_equals: false,
+        allow_hyphen_values: false,
+        allow_negative_numbers: false,
+        delimiter: None,
+    };
+}
+
 /// Detached/attached value-consumption arity of a declared flag in a `.usage.kdl` spec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FlagArity {
-    /// Boolean flag: takes no detached token (`--flag`, `-f`), optional attached `=value`.
-    Bool,
-    /// Value flag with `require_equals=#true`: accepts attached values (`--flag=val`, `-fval`) and never consumes the following detached token.
-    RequireEquals,
-    /// Single required-value flag: consumes the following token when detached (`--flag val`).
-    Value,
-    /// Optional or variadic detached-value flag (`default_missing`, `value_optional`, or variadic arg without `require_equals`): unambiguous when attached, ambiguous when detached before further tokens.
-    OptionalDetachedValue,
+    /// Unambiguous flag value-consumption shape derived from loaded `.usage.kdl` specs.
+    Known(FlagValueShape),
     /// Conflicting arity across multiple loaded specs (treated conservatively as ambiguous).
     Ambiguous,
 }
@@ -812,6 +834,8 @@ pub struct EffectCatalog {
     entries: BTreeMap<CommandPath, EffectSpec>,
     entry_sources: BTreeMap<CommandPath, EntrySource>,
     flag_arities: BTreeMap<CommandPath, FlagArities>,
+    /// Command paths whose loaded spec declares `subcommand_precedence_over_arg #true`.
+    subcommand_precedence_over_arg: BTreeSet<CommandPath>,
     /// Subcommand aliases keyed by `(canonical_parent_path, alias_word) -> canonical_subcommands`.
     cmd_aliases: BTreeMap<(CommandPath, String), BTreeSet<String>>,
     /// Raw GraphQL command paths (`raw=#true`) whose minimum effect floor is `Unknown` (`network`) across all spec loads regardless of load order.
@@ -1002,11 +1026,17 @@ impl EffectCatalog {
                         &flag.hidden_short_aliases,
                         flag.negate.as_deref(),
                         flag_arity_of(
-                            flag.arg.is_some(),
+                            flag.arg.as_ref().map(|a| SpecArgShape {
+                                var: a.var,
+                                var_min: a.var_min,
+                                var_max: a.var_max,
+                                allow_negative_numbers: a.allow_negative_numbers,
+                                delimiter: a.delimiter,
+                            }),
                             flag.require_equals,
                             flag.default_missing.is_some(),
                             flag.value_optional,
-                            flag.arg.as_ref().is_some_and(|a| a.var),
+                            flag.allow_hyphen_values(),
                         ),
                     );
                 }
@@ -1019,22 +1049,30 @@ impl EffectCatalog {
                         &flag.hidden_short_aliases,
                         flag.negate.as_deref(),
                         flag_arity_of(
-                            flag.arg.is_some(),
+                            flag.arg.as_ref().map(|a| SpecArgShape {
+                                var: a.var,
+                                var_min: a.var_min,
+                                var_max: a.var_max,
+                                allow_negative_numbers: a.allow_negative_numbers,
+                                delimiter: a.delimiter,
+                            }),
                             flag.require_equals,
                             flag.default_missing.is_some(),
                             flag.value_optional,
-                            flag.arg.as_ref().is_some_and(|a| a.var),
+                            flag.allow_hyphen_values(),
                         ),
                     );
                 }
+                let cmd_path = CommandPath(words.clone());
+                if cmd.subcommand_precedence_over_arg {
+                    self.subcommand_precedence_over_arg.insert(cmd_path.clone());
+                }
                 if !arities.is_empty() {
                     self.flag_arities
-                        .entry(CommandPath(words.clone()))
+                        .entry(cmd_path.clone())
                         .or_default()
                         .merge(arities);
                 }
-
-                let cmd_path = CommandPath(words.clone());
                 if let Some(effect) = cmd.max_effect()
                     && !self.raw_graphql_cmds.contains(&cmd_path)
                 {
@@ -1326,7 +1364,145 @@ impl EffectCatalog {
             || self.authoritative_errors.iter().any(matches)
     }
 
-    /// Walk leading command words while skipping declared global/parent flags (both boolean and value-taking, long, short, attached, and clustered) using loaded spec flag arities.
+    fn is_subcommand_or_alias(&self, parent_words: &[String], word: &str) -> bool {
+        let mut direct = parent_words.to_vec();
+        direct.push(word.to_string());
+        if self.has_subcommand_prefix(&direct) {
+            return true;
+        }
+        let parent = CommandPath(parent_words.to_vec());
+        self.cmd_aliases
+            .get(&(parent, word.to_string()))
+            .is_some_and(|targets| {
+                targets.iter().any(|canon| {
+                    let mut cand = parent_words.to_vec();
+                    cand.push(canon.clone());
+                    self.has_subcommand_prefix(&cand)
+                })
+            })
+    }
+
+    /// Consume a declared flag occurrence at `args[*i]` along with any detached values it definitely takes according to Usage's value-count and hyphen-value rules.
+    ///
+    /// Returns `true` when consumption is unambiguous and `*i` has advanced past the flag and its consumed values; returns `false` when the detached value boundary is ambiguous so command resolution fails closed.
+    fn consume_flag_values(
+        &self,
+        key: &[String],
+        shape: FlagValueShape,
+        attached_val: Option<&str>,
+        args: &[String],
+        i: &mut usize,
+        prefix_flags: &mut Vec<String>,
+    ) -> bool {
+        if shape.max_values == Some(0) {
+            prefix_flags.push(args[*i].clone());
+            *i += 1;
+            return true;
+        }
+
+        let mut count = if let Some(val) = attached_val {
+            if shape.delimiter.is_some()
+                && (val == "<unknown>" || val == UNKNOWN_SPREAD_ARG || val.starts_with('$'))
+            {
+                return false;
+            }
+            let supplied = shape.delimiter.map_or(1, |d| val.split(d).count());
+            prefix_flags.push(args[*i].clone());
+            *i += 1;
+            supplied
+        } else {
+            if shape.require_equals {
+                if shape.min_values == 0 {
+                    prefix_flags.push(args[*i].clone());
+                    *i += 1;
+                    return true;
+                }
+                return false;
+            }
+            prefix_flags.push(args[*i].clone());
+            *i += 1;
+            0
+        };
+
+        if shape.max_values.is_some_and(|max| count > max) {
+            return false;
+        }
+
+        let remaining_min = shape.min_values.saturating_sub(count);
+        let remaining_max = shape.max_values.map(|max| max.saturating_sub(count));
+
+        if remaining_max == Some(0) {
+            return true;
+        }
+
+        if remaining_min > 0 && remaining_max == Some(remaining_min) {
+            let is_multi_value = shape.max_values.is_none_or(|max| max > 1);
+            if is_multi_value
+                && !self
+                    .subcommand_precedence_over_arg
+                    .contains(&CommandPath(key.to_vec()))
+            {
+                // Multi-value flags without `subcommand_precedence_over_arg #true` can stop
+                // subcommand dispatch in Usage while advancing in clap/other CLIs; fail closed.
+                return false;
+            }
+            while count < shape.min_values {
+                let Some(next) = args.get(*i).map(String::as_str) else {
+                    return false;
+                };
+                if next == UNKNOWN_SPREAD_ARG {
+                    return false;
+                }
+                if shape.delimiter.is_some() && (next == "<unknown>" || next.starts_with('$')) {
+                    return false;
+                }
+                if count == 0 {
+                    if next == "--" {
+                        if !shape.allow_hyphen_values {
+                            return false;
+                        }
+                    } else if next.starts_with('-') && next != "-" {
+                        if !shape.allow_hyphen_values && !is_negative_number(next) {
+                            return false;
+                        }
+                    } else if is_multi_value && self.is_subcommand_or_alias(key, next) {
+                        return false;
+                    }
+                } else {
+                    if next == "--" {
+                        return false;
+                    }
+                    if next.starts_with('-')
+                        && next != "-"
+                        && !(shape.allow_negative_numbers && is_negative_number(next))
+                    {
+                        return false;
+                    }
+                    if self.is_subcommand_or_alias(key, next) {
+                        return false;
+                    }
+                }
+                count += shape.delimiter.map_or(1, |d| next.split(d).count());
+                prefix_flags.push(args[*i].clone());
+                *i += 1;
+                if shape.max_values.is_some_and(|max| count > max) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // Additional optional detached values remain possible (e.g. `default_missing`,
+        // `value_optional`, or variadic flag arguments). Only end-of-argv or an explicit `--`
+        // that cannot itself be consumed as a hyphen-value is unambiguous.
+        match args.get(*i).map(String::as_str) {
+            None => remaining_min == 0,
+            Some("--") if remaining_min == 0 && !shape.allow_hyphen_values => true,
+            Some(_) => false,
+        }
+    }
+
+    /// Walk leading command words while skipping declared global/parent flags (both boolean and value-taking, long, short, attached, multi-value, and clustered) using loaded spec flag arities.
     fn resolve_command_path(&self, bin: &str, args: &[String]) -> ResolvedCommandPath {
         let mut key = vec![bin.to_string()];
         let mut prefix_flags = Vec::new();
@@ -1345,50 +1521,24 @@ impl EffectCatalog {
             }
             if tok.starts_with("--") {
                 let arities = self.flag_arities.get(&CommandPath(key.clone()));
-                if let Some((flag_name, _)) = tok.split_once('=') {
-                    if matches!(
-                        arities.and_then(|a| a.get(flag_name)),
-                        Some(
-                            FlagArity::Bool
-                                | FlagArity::RequireEquals
-                                | FlagArity::Value
-                                | FlagArity::OptionalDetachedValue
-                        )
-                    ) {
-                        prefix_flags.push(args[i].clone());
-                        i += 1;
-                        continue;
-                    }
-                    ambiguous_before_dd = true;
-                    break;
-                }
-                match arities.and_then(|a| a.get(tok)) {
-                    Some(FlagArity::Bool | FlagArity::RequireEquals) => {
-                        prefix_flags.push(args[i].clone());
-                        i += 1;
-                        continue;
-                    }
-                    Some(FlagArity::Value) => {
-                        if let Some(next) = args.get(i + 1)
-                            && next != UNKNOWN_SPREAD_ARG
-                            && next != "--"
-                        {
-                            prefix_flags.push(args[i].clone());
-                            prefix_flags.push(next.clone());
-                            i += 2;
+                let (flag_name, attached_val) = match tok.split_once('=') {
+                    Some((name, val)) => (name, Some(val)),
+                    None => (tok, None),
+                };
+                match arities.and_then(|a| a.get(flag_name)) {
+                    Some(FlagArity::Known(shape)) => {
+                        if self.consume_flag_values(
+                            &key,
+                            shape,
+                            attached_val,
+                            args,
+                            &mut i,
+                            &mut prefix_flags,
+                        ) {
                             continue;
                         }
                         ambiguous_before_dd = true;
                         break;
-                    }
-                    Some(FlagArity::OptionalDetachedValue) => {
-                        if args.get(i + 1).is_some_and(|next| next != "--") {
-                            ambiguous_before_dd = true;
-                            break;
-                        }
-                        prefix_flags.push(args[i].clone());
-                        i += 1;
-                        continue;
                     }
                     Some(FlagArity::Ambiguous) | None => {
                         ambiguous_before_dd = true;
@@ -1403,33 +1553,21 @@ impl EffectCatalog {
                 };
                 let rest = &tok[1..];
                 let mut valid = !rest.is_empty();
-                let mut takes_next = false;
-                let mut optional_detached = false;
+                let mut terminal_shape: Option<(FlagValueShape, Option<&str>)> = None;
                 for (byte_pos, ch) in rest.char_indices() {
                     let flag = format!("-{ch}");
                     let after = &rest[byte_pos + ch.len_utf8()..];
                     match arities.get(&flag) {
-                        Some(FlagArity::Bool) => {
+                        Some(FlagArity::Known(shape)) if shape.max_values == Some(0) => {
                             if after.starts_with('=') {
                                 break;
                             }
                             continue;
                         }
-                        Some(FlagArity::RequireEquals) => {
-                            // Attached value (`-cauto`, `-c=auto`) consumes the rest of this
-                            // token; detached (`-c`, `-vc`) never consumes the following token.
-                            break;
-                        }
-                        Some(FlagArity::Value) => {
-                            if after.is_empty() {
-                                takes_next = true;
-                            }
-                            break;
-                        }
-                        Some(FlagArity::OptionalDetachedValue) => {
-                            if after.is_empty() {
-                                optional_detached = true;
-                            }
+                        Some(FlagArity::Known(shape)) => {
+                            let attached = (!after.is_empty())
+                                .then(|| after.strip_prefix('=').unwrap_or(after));
+                            terminal_shape = Some((shape, attached));
                             break;
                         }
                         Some(FlagArity::Ambiguous) | None => {
@@ -1439,23 +1577,15 @@ impl EffectCatalog {
                     }
                 }
                 if valid {
-                    if optional_detached {
-                        if args.get(i + 1).is_some_and(|next| next != "--") {
-                            ambiguous_before_dd = true;
-                            break;
-                        }
-                        prefix_flags.push(args[i].clone());
-                        i += 1;
-                        continue;
-                    }
-                    if takes_next {
-                        if let Some(next) = args.get(i + 1)
-                            && next != UNKNOWN_SPREAD_ARG
-                            && next != "--"
-                        {
-                            prefix_flags.push(args[i].clone());
-                            prefix_flags.push(next.clone());
-                            i += 2;
+                    if let Some((shape, attached_val)) = terminal_shape {
+                        if self.consume_flag_values(
+                            &key,
+                            shape,
+                            attached_val,
+                            args,
+                            &mut i,
+                            &mut prefix_flags,
+                        ) {
                             continue;
                         }
                         ambiguous_before_dd = true;
@@ -1543,27 +1673,97 @@ impl EffectCatalog {
                 if let Some(arities) = self.flag_arities.get(&path) {
                     for (flag, arity) in &arities.flags {
                         match arity {
-                            FlagArity::Value => {
-                                value_flags.insert(flag.clone());
-                            }
-                            FlagArity::Bool | FlagArity::RequireEquals => {
+                            FlagArity::Known(shape) if shape.max_values == Some(0) => {
                                 if !value_flags.contains(flag) {
                                     bool_flags.insert(flag.clone());
                                 }
                             }
-                            FlagArity::OptionalDetachedValue | FlagArity::Ambiguous => {}
+                            FlagArity::Known(shape)
+                                if shape.min_values == 1
+                                    && shape.max_values == Some(1)
+                                    && !shape.require_equals =>
+                            {
+                                value_flags.insert(flag.clone());
+                            }
+                            FlagArity::Known(shape)
+                                if shape.require_equals && shape.min_values == 0 =>
+                            {
+                                if !value_flags.contains(flag) {
+                                    bool_flags.insert(flag.clone());
+                                }
+                            }
+                            FlagArity::Known(_) | FlagArity::Ambiguous => {}
                         }
                     }
                 }
 
-                let is_git_diff = key.len() == 2 && key[0] == "git" && key[1] == "diff";
+                let is_git = key.first().map(String::as_str) == Some("git");
+                let is_git_init = is_git && key.len() == 2 && key[1] == "init";
+                let is_git_diff = is_git && key.len() == 2 && key[1] == "diff";
+                let is_git_grep = is_git && key.len() == 2 && key[1] == "grep";
+                let mut git_escalate_unknown: Option<&'static str> = None;
+
+                // Never allow dangerous or unrecognized Git global options (`--git-dir`,
+                // `--work-tree`, `--exec-path`, `--config-env`, `--namespace`, `--super-prefix`,
+                // `-C`, `-c`, or abbreviations like `--git-d=/tmp/g`) to hide behind a custom or
+                // weak catalog entry.
+                if is_git
+                    && (has_dangerous_git_global_flag(&resolved_path.prefix_flags[..pf_len])
+                        || (key.len() == 1 && has_dangerous_git_global_flag(&tail)))
+                {
+                    git_escalate_unknown = Some("external:git");
+                }
+
+                // Resolve Git `parse-options` long-option abbreviations and enforce closed option
+                // validation on `git init` and path-bearing/effectful Git subcommands.
+                if is_git_init {
+                    let (normalized, unrecognized) =
+                        normalize_git_init_tail(&tail, &mut value_flags, &mut bool_flags);
+                    tail = normalized;
+                    if unrecognized {
+                        git_escalate_unknown.get_or_insert("external-fs");
+                    }
+                } else if is_git && key.len() == 2 && key[1] != "branch" {
+                    let mut path_long_flags: Vec<String> = value_flags
+                        .iter()
+                        .filter(|f| f.starts_with("--"))
+                        .cloned()
+                        .collect();
+                    if is_git_diff || is_git_grep {
+                        push_unique(&mut path_long_flags, "--no-index");
+                    }
+                    if is_git_grep {
+                        push_unique(&mut path_long_flags, "--open-files-in-pager");
+                    }
+                    if !path_long_flags.is_empty() {
+                        let (normalized, escalate_opt) = normalize_git_subcommand_path_flags(
+                            &tail,
+                            &path_long_flags,
+                            &value_flags,
+                            workspace_root,
+                        );
+                        tail = normalized;
+                        if escalate_opt {
+                            git_escalate_unknown.get_or_insert("external-fs");
+                        }
+                    }
+                }
+
                 let git_diff_no_index = is_git_diff
                     && tail
                         .iter()
                         .take_while(|t| *t != "--")
-                        .any(|t| t == "--no-index");
+                        .any(|t| t == "--no-index" || t.starts_with("--no-index="));
+                let git_grep_no_index = is_git_grep
+                    && tail
+                        .iter()
+                        .take_while(|t| *t != "--")
+                        .any(|t| t == "--no-index" || t.starts_with("--no-index="));
+                if is_git_grep && git_grep_opens_pager(&tail) {
+                    git_escalate_unknown = Some("external:git");
+                }
                 let mut read_selectors = spec.reads.clone();
-                if git_diff_no_index {
+                if git_diff_no_index || git_grep_no_index {
                     bool_flags.insert("--no-index".into());
                     read_selectors.push("arg:0..".into());
                 }
@@ -1614,6 +1814,14 @@ impl EffectCatalog {
                             kind = desc_spec.kind;
                             authority = desc_spec.authority.clone();
                         }
+                    }
+                }
+
+                // Escalate unrecognized/ambiguous Git options or dangerous Git global flags.
+                if let Some(esc_auth) = git_escalate_unknown {
+                    kind = EffectKind::Unknown;
+                    if authority == "workspace" || esc_auth == "external:git" {
+                        authority = esc_auth.into();
                     }
                 }
 
@@ -1733,22 +1941,447 @@ impl EffectCatalog {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SpecArgShape {
+    var: bool,
+    var_min: Option<usize>,
+    var_max: Option<usize>,
+    allow_negative_numbers: bool,
+    delimiter: Option<char>,
+}
+
 fn flag_arity_of(
-    takes_value: bool,
+    arg_shape: Option<SpecArgShape>,
     require_equals: bool,
     has_default_missing: bool,
     value_optional: bool,
-    variadic_arg: bool,
+    allow_hyphen_values: bool,
 ) -> FlagArity {
-    if !takes_value {
-        FlagArity::Bool
-    } else if require_equals {
-        FlagArity::RequireEquals
-    } else if has_default_missing || value_optional || variadic_arg {
-        FlagArity::OptionalDetachedValue
+    let Some(arg) = arg_shape else {
+        return FlagArity::Known(FlagValueShape::BOOL);
+    };
+    let optional_first = has_default_missing || value_optional;
+    let (min_values, max_values) = if arg.var {
+        let min = if optional_first {
+            0
+        } else {
+            arg.var_min.unwrap_or(1)
+        };
+        (min, arg.var_max)
     } else {
-        FlagArity::Value
+        (usize::from(!optional_first), Some(1))
+    };
+    FlagArity::Known(FlagValueShape {
+        min_values,
+        max_values,
+        require_equals,
+        allow_hyphen_values,
+        allow_negative_numbers: arg.allow_negative_numbers,
+        delimiter: arg.delimiter,
+    })
+}
+
+fn is_negative_number(token: &str) -> bool {
+    let Some(rest) = token.strip_prefix('-') else {
+        return false;
+    };
+    let (mantissa, exponent) = match rest.find(['e', 'E']) {
+        Some(at) => (&rest[..at], Some(&rest[at + 1..])),
+        None => (rest, None),
+    };
+    let mut seen_digit = false;
+    let mut seen_dot = false;
+    for ch in mantissa.chars() {
+        match ch {
+            '0'..='9' => seen_digit = true,
+            '.' if !seen_dot => seen_dot = true,
+            _ => return false,
+        }
     }
+    if !seen_digit {
+        return false;
+    }
+    match exponent {
+        None => true,
+        Some(exp) => {
+            let digits = exp
+                .strip_prefix('+')
+                .or_else(|| exp.strip_prefix('-'))
+                .unwrap_or(exp);
+            !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitOptKind {
+    Bool,
+    OptionalEquals,
+    Value,
+}
+
+struct GitLongOpt {
+    canonical: &'static str,
+    kind: GitOptKind,
+    negatable: bool,
+}
+
+const GIT_INIT_LONG_OPTIONS: &[GitLongOpt] = &[
+    GitLongOpt {
+        canonical: "--template",
+        kind: GitOptKind::Value,
+        negatable: true,
+    },
+    GitLongOpt {
+        canonical: "--separate-git-dir",
+        kind: GitOptKind::Value,
+        negatable: true,
+    },
+    GitLongOpt {
+        canonical: "--quiet",
+        kind: GitOptKind::Bool,
+        negatable: true,
+    },
+    GitLongOpt {
+        canonical: "--bare",
+        kind: GitOptKind::Bool,
+        negatable: true,
+    },
+    GitLongOpt {
+        canonical: "--initial-branch",
+        kind: GitOptKind::Value,
+        negatable: true,
+    },
+    GitLongOpt {
+        canonical: "--object-format",
+        kind: GitOptKind::Value,
+        negatable: true,
+    },
+    GitLongOpt {
+        canonical: "--ref-format",
+        kind: GitOptKind::Value,
+        negatable: true,
+    },
+    GitLongOpt {
+        canonical: "--shared",
+        kind: GitOptKind::OptionalEquals,
+        negatable: true,
+    },
+];
+
+const GIT_SAFE_GLOBAL_LONG_OPTIONS: &[&str] = &["--no-pager", "--paginate"];
+
+const GIT_DANGEROUS_GLOBAL_LONG_OPTIONS: &[&str] = &[
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--exec-path",
+    "--super-prefix",
+    "--config-env",
+    "--attr-source",
+    "--bare",
+];
+
+enum GitLongMatch {
+    Matched(&'static str, GitOptKind),
+    Negated(String),
+    Unrecognized,
+}
+
+fn resolve_git_long_prefix(raw_opt: &str, table: &[GitLongOpt]) -> GitLongMatch {
+    if !raw_opt.starts_with("--") || raw_opt.len() < 3 {
+        return GitLongMatch::Unrecognized;
+    }
+    for opt in table {
+        if raw_opt == opt.canonical {
+            return GitLongMatch::Matched(opt.canonical, opt.kind);
+        }
+    }
+    for opt in table {
+        if opt.negatable
+            && let Some(rest) = raw_opt.strip_prefix("--no-")
+            && rest == &opt.canonical[2..]
+        {
+            return GitLongMatch::Negated(raw_opt.to_string());
+        }
+    }
+    let mut matched: Option<GitLongMatch> = None;
+    let mut match_count = 0usize;
+    for opt in table {
+        if opt.canonical.starts_with(raw_opt) {
+            matched = Some(GitLongMatch::Matched(opt.canonical, opt.kind));
+            match_count += 1;
+        }
+        if opt.negatable {
+            let neg = format!("--no-{}", &opt.canonical[2..]);
+            if neg.starts_with(raw_opt) {
+                matched = Some(GitLongMatch::Negated(neg));
+                match_count += 1;
+            }
+        }
+    }
+    if match_count == 1 {
+        matched.unwrap_or(GitLongMatch::Unrecognized)
+    } else {
+        GitLongMatch::Unrecognized
+    }
+}
+
+/// Return `true` when pre-subcommand `git` tokens contain any dangerous Git global option (such as `--git-dir`, `--work-tree`, `--exec-path`, `--config-env`, `--namespace`, `--super-prefix`, `-C`, `-c`, or an abbreviation/unrecognized flag).
+fn has_dangerous_git_global_flag(tokens: &[String]) -> bool {
+    for tok in tokens {
+        if tok == "--" {
+            break;
+        }
+        if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG {
+            return true;
+        }
+        if tok.starts_with("--") {
+            let raw_opt = tok.split_once('=').map_or(tok.as_str(), |(k, _)| k);
+            if GIT_SAFE_GLOBAL_LONG_OPTIONS.contains(&raw_opt) && !tok.contains('=') {
+                continue;
+            }
+            if GIT_DANGEROUS_GLOBAL_LONG_OPTIONS
+                .iter()
+                .any(|cand| cand.starts_with(raw_opt))
+                || raw_opt.len() >= 3
+            {
+                return true;
+            }
+        } else if tok.starts_with('-') && tok != "-" {
+            if matches!(tok.as_str(), "-p" | "-P") {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// Normalize `git init` arguments by resolving unambiguous Git `parse-options` long-option prefixes, registering `git init`'s known safe boolean/value flags, and reporting whether any unrecognized or ambiguous option appeared before `--`.
+fn normalize_git_init_tail(
+    tail: &[String],
+    value_flags: &mut BTreeSet<String>,
+    bool_flags: &mut BTreeSet<String>,
+) -> (Vec<String>, bool) {
+    bool_flags.insert("-q".into());
+    value_flags.insert("-b".into());
+    for opt in GIT_INIT_LONG_OPTIONS {
+        match opt.kind {
+            GitOptKind::Bool | GitOptKind::OptionalEquals => {
+                bool_flags.insert(opt.canonical.into());
+            }
+            GitOptKind::Value => {
+                value_flags.insert(opt.canonical.into());
+            }
+        }
+        if opt.negatable {
+            bool_flags.insert(format!("--no-{}", &opt.canonical[2..]));
+        }
+    }
+
+    let mut out = Vec::with_capacity(tail.len());
+    let mut unrecognized = false;
+    let mut i = 0;
+    while i < tail.len() {
+        let tok = tail[i].as_str();
+        if tok == "--" {
+            out.extend(tail[i..].iter().cloned());
+            break;
+        }
+        if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG {
+            out.push(tail[i].clone());
+            i += 1;
+            continue;
+        }
+        if tok.starts_with("--") {
+            let (raw_opt, attached) = match tok.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (tok, None),
+            };
+            match resolve_git_long_prefix(raw_opt, GIT_INIT_LONG_OPTIONS) {
+                GitLongMatch::Matched(canon, GitOptKind::Bool) => {
+                    if attached.is_some() {
+                        unrecognized = true;
+                        out.push(tail[i].clone());
+                    } else {
+                        out.push(canon.to_string());
+                    }
+                    i += 1;
+                }
+                GitLongMatch::Negated(canon) => {
+                    if attached.is_some() {
+                        unrecognized = true;
+                        out.push(tail[i].clone());
+                    } else {
+                        out.push(canon);
+                    }
+                    i += 1;
+                }
+                GitLongMatch::Matched(canon, GitOptKind::OptionalEquals) => {
+                    match attached {
+                        Some(v) => out.push(format!("{canon}={v}")),
+                        None => out.push(canon.to_string()),
+                    }
+                    i += 1;
+                }
+                GitLongMatch::Matched(canon, GitOptKind::Value) => match attached {
+                    Some(v) => {
+                        out.push(format!("{canon}={v}"));
+                        i += 1;
+                    }
+                    None => {
+                        out.push(canon.to_string());
+                        i += 1;
+                        if let Some(next) = tail.get(i)
+                            && next != UNKNOWN_SPREAD_ARG
+                        {
+                            out.push(next.clone());
+                            i += 1;
+                        }
+                    }
+                },
+                GitLongMatch::Unrecognized => {
+                    unrecognized = true;
+                    out.push(tail[i].clone());
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if tok.starts_with('-') && tok != "-" {
+            let rest = &tok[1..];
+            let mut takes_next = false;
+            for (byte_pos, ch) in rest.char_indices() {
+                let after = &rest[byte_pos + ch.len_utf8()..];
+                match ch {
+                    'q' => {}
+                    'b' => {
+                        if after.is_empty() {
+                            takes_next = true;
+                        }
+                        break;
+                    }
+                    _ => {
+                        unrecognized = true;
+                        break;
+                    }
+                }
+            }
+            out.push(tail[i].clone());
+            i += 1;
+            if !unrecognized
+                && takes_next
+                && let Some(next) = tail.get(i)
+                && next != UNKNOWN_SPREAD_ARG
+            {
+                out.push(next.clone());
+                i += 1;
+            }
+            continue;
+        }
+        out.push(tail[i].clone());
+        i += 1;
+    }
+    (out, unrecognized)
+}
+
+/// Resolve unambiguous prefixes of declared path-bearing or effectful long flags on Git subcommands (such as `--output`, `--no-index`, `--ignore-revs-file`, `--contents`, `--open-files-in-pager`), reporting `true` when an abbreviated prefix is ambiguous across multiple tracked flags or an unrecognized `--<opt>=<val>` carries an external filesystem path.
+fn normalize_git_subcommand_path_flags(
+    tail: &[String],
+    path_long_flags: &[String],
+    value_flags: &BTreeSet<String>,
+    workspace_root: &str,
+) -> (Vec<String>, bool) {
+    let mut out = Vec::with_capacity(tail.len());
+    let mut escalate = false;
+    let mut i = 0;
+    while i < tail.len() {
+        let tok = tail[i].as_str();
+        if tok == "--" {
+            out.extend(tail[i..].iter().cloned());
+            break;
+        }
+        if tok.starts_with("--") {
+            let (raw_opt, attached) = match tok.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (tok, None),
+            };
+            let resolved =
+                if let Some(exact) = path_long_flags.iter().find(|f| f.as_str() == raw_opt) {
+                    Some(exact.as_str())
+                } else if raw_opt.len() >= 3 {
+                    let mut matches = path_long_flags
+                        .iter()
+                        .filter(|cand| cand.starts_with(raw_opt));
+                    match (matches.next(), matches.next()) {
+                        (Some(only), None) => Some(only.as_str()),
+                        (Some(_), Some(_)) => {
+                            escalate = true;
+                            None
+                        }
+                        (None, _) => None,
+                    }
+                } else {
+                    None
+                };
+            if let Some(canon) = resolved {
+                match attached {
+                    Some(v) => {
+                        out.push(format!("{canon}={v}"));
+                        i += 1;
+                    }
+                    None => {
+                        out.push(canon.to_string());
+                        i += 1;
+                        if value_flags.contains(canon)
+                            && let Some(next) = tail.get(i)
+                            && next != UNKNOWN_SPREAD_ARG
+                        {
+                            out.push(next.clone());
+                            i += 1;
+                        }
+                    }
+                }
+            } else {
+                if let Some(val) = attached
+                    && is_external_fs_path(val, workspace_root)
+                {
+                    escalate = true;
+                }
+                out.push(tail[i].clone());
+                i += 1;
+            }
+            continue;
+        }
+        out.push(tail[i].clone());
+        i += 1;
+    }
+    (out, escalate)
+}
+
+/// Return `true` when `git grep` enables `--open-files-in-pager` (`-O`), which launches an external pager/command.
+fn git_grep_opens_pager(tail: &[String]) -> bool {
+    for tok in tail {
+        if tok == "--" {
+            break;
+        }
+        if tok == "--open-files-in-pager" || tok.starts_with("--open-files-in-pager=") {
+            return true;
+        }
+        if tok.starts_with('-') && !tok.starts_with("--") && tok != "-" {
+            for ch in tok[1..].chars() {
+                if ch == 'O' {
+                    return true;
+                }
+                if ch == 'f' {
+                    // `-f<file>` consumes the rest of the short-option token as a filename.
+                    break;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn record_spec_flag_arity(
@@ -1767,7 +2400,7 @@ fn record_spec_flag_arity(
         arities.record(format!("-{ch}"), arity);
     }
     if let Some(neg) = negate {
-        arities.record(neg.to_string(), FlagArity::Bool);
+        arities.record(neg.to_string(), FlagArity::Known(FlagValueShape::BOOL));
     }
 }
 
@@ -4331,5 +4964,414 @@ cmd "admin query" raw=#true {
             assert_eq!(res.kind, EffectKind::Mutate, "git {args:?}: {res:?}");
             assert_eq!(res.authority, "external-fs", "git {args:?}: {res:?}");
         }
+    }
+
+    #[test]
+    fn git_abbreviated_and_unrecognized_options_preserve_containment_and_safe_init_flags() {
+        let cat = EffectCatalog::with_defaults();
+
+        // Attached and detached unambiguous abbreviations of `git init` path options MUST resolve
+        // and escalate external paths identically to their full spellings.
+        for (args, expected_read, expected_write) in [
+            (
+                &["init", "--separate-git-d=/tmp/gitdata", "local"][..],
+                None,
+                Some("/tmp/gitdata"),
+            ),
+            (
+                &["init", "--separate-git-d", "/tmp/gitdata", "local"][..],
+                None,
+                Some("/tmp/gitdata"),
+            ),
+            (
+                &["init", "--templ=/tmp/tpl", "local"][..],
+                Some("/tmp/tpl"),
+                None,
+            ),
+            (
+                &["init", "--templ", "/tmp/tpl", "local"][..],
+                Some("/tmp/tpl"),
+                None,
+            ),
+        ] {
+            let res = cat.resolve_in("git", &s(args), "/repo");
+            assert_eq!(res.kind, EffectKind::Mutate, "git {args:?}: {res:?}");
+            assert_eq!(res.authority, "external-fs", "git {args:?}: {res:?}");
+            if let Some(r) = expected_read {
+                assert!(
+                    res.reads.contains(&r.to_string()),
+                    "git {args:?}: expected read `{r}` in {:?}",
+                    res.reads
+                );
+            }
+            if let Some(w) = expected_write {
+                assert!(
+                    res.writes.contains(&w.to_string()),
+                    "git {args:?}: expected write `{w}` in {:?}",
+                    res.writes
+                );
+            }
+            assert!(
+                res.writes.contains(&"local".to_string()),
+                "git {args:?}: expected write `local` in {:?}",
+                res.writes
+            );
+        }
+
+        // Unrecognized options, ambiguous prefixes (`--s=` matches `--shared` and
+        // `--separate-git-dir`), invalid `=` on bool flags, and unknown short flags on `git init`
+        // escalate conservatively to `Unknown`.
+        for args in [
+            &["init", "--unknown=/tmp/x", "local"][..],
+            &["init", "--unknown", "local"][..],
+            &["init", "--s=/tmp/gitdata", "local"][..],
+            &["init", "--bare=/tmp/x", "local"][..],
+            &["init", "--git-d=/tmp/g", "local"][..],
+            &["init", "-x", "local"][..],
+        ] {
+            let res = cat.resolve_in("git", &s(args), "/repo");
+            assert_eq!(res.kind, EffectKind::Unknown, "git {args:?}: {res:?}");
+            assert_eq!(res.authority, "external-fs", "git {args:?}: {res:?}");
+        }
+
+        // Safe `git init` boolean/value flags (`-q`, `--quiet`, `--bare`, safe prefixes, `-b`,
+        // `--initial-branch`, `--object-format`, `--ref-format`, `--shared`) preserve
+        // `write/workspace` precision for in-workspace targets while still catching external dirs.
+        for args in [
+            &["init", "-q", "local"][..],
+            &["init", "--quiet", "local"][..],
+            &["init", "--qui", "local"][..],
+            &["init", "--bare", "local"][..],
+            &["init", "--bar", "local"][..],
+            &["init", "-b", "main", "local"][..],
+            &["init", "-bmain", "local"][..],
+            &["init", "-qb", "main", "local"][..],
+            &["init", "--initial-branch=main", "local"][..],
+            &["init", "--init", "main", "local"][..],
+            &["init", "--object-format=sha256", "local"][..],
+            &["init", "--ref-format=reftable", "local"][..],
+            &["init", "--shared", "local"][..],
+            &["init", "--shared=group", "local"][..],
+            &["init", "--no-template", "local"][..],
+            &["init", "--templ=tpl", "--separate-git-d=gitdata", "local"][..],
+        ] {
+            let res = cat.resolve_in("git", &s(args), "/repo");
+            assert_eq!(res.kind, EffectKind::Write, "git {args:?}: {res:?}");
+            assert_eq!(res.authority, "workspace", "git {args:?}: {res:?}");
+            assert!(
+                res.writes.contains(&"local".to_string()),
+                "git {args:?}: expected `local` in {:?}",
+                res.writes
+            );
+        }
+
+        for args in [
+            &["init", "-q", "/tmp/outside"][..],
+            &["init", "--quiet", "/tmp/outside"][..],
+            &["init", "--bare", "/tmp/outside"][..],
+            &["init", "--shared", "/tmp/outside"][..],
+        ] {
+            let res = cat.resolve_in("git", &s(args), "/repo");
+            assert_eq!(res.kind, EffectKind::Mutate, "git {args:?}: {res:?}");
+            assert_eq!(res.authority, "external-fs", "git {args:?}: {res:?}");
+        }
+
+        // Abbreviated Git global options (`--git-d=/tmp/g`, `--work-t=/tmp/wt`, `-C /tmp`) and
+        // subcommand path abbreviations (`git diff --outp=/tmp/x`, `git blame --ignore-revs-f=...`,
+        // `git diff --no-ind`, `git diff --unknown=/tmp/x`) fail closed.
+        for args in [
+            &["--git-d=/tmp/g", "status"][..],
+            &["--git-dir=/tmp/g", "status"][..],
+            &["--work-t=/tmp/wt", "status"][..],
+            &["-C", "/tmp/other", "status"][..],
+            &["--git-d=/tmp/g", "init", "local"][..],
+        ] {
+            let res = cat.resolve_in("git", &s(args), "/repo");
+            assert_eq!(res.kind, EffectKind::Unknown, "git {args:?}: {res:?}");
+        }
+
+        for (args, expected_kind) in [
+            (&["diff", "--outp=/tmp/patch"][..], EffectKind::Mutate),
+            (&["diff", "--outp", "/tmp/patch"][..], EffectKind::Mutate),
+            (
+                &["diff", "--no-ind", "/etc/hosts", "/dev/null"][..],
+                EffectKind::Observe,
+            ),
+            (&["log", "--outp=/tmp/log"][..], EffectKind::Mutate),
+            (
+                &["blame", "--ignore-revs-f=/tmp/revs", "Cargo.toml"][..],
+                EffectKind::Observe,
+            ),
+            (
+                &["blame", "--cont", "/tmp/src", "Cargo.toml"][..],
+                EffectKind::Observe,
+            ),
+            (&["diff", "--unknown=/tmp/x"][..], EffectKind::Unknown),
+        ] {
+            let res = cat.resolve_in("git", &s(args), "/repo");
+            assert_eq!(res.kind, expected_kind, "git {args:?}: {res:?}");
+            assert_eq!(res.authority, "external-fs", "git {args:?}: {res:?}");
+        }
+
+        // Even if a custom `git.usage.kdl` declares `--git-dir` globally with a weak root,
+        // dangerous Git global options (exact or abbreviated) MUST still escalate to `Unknown`.
+        let dir = std::env::temp_dir().join(format!("nusage-git-global-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let custom_git = dir.join("git.usage.kdl");
+        fs::write(
+            &custom_git,
+            r#"
+bin "git"
+nusage-effect "read" authority="workspace"
+flag "--git-dir <dir>" global=#true
+flag "--no-pager" global=#true
+cmd "status" effect="read"
+"#,
+        )
+        .unwrap();
+        let mut custom = EffectCatalog::with_defaults();
+        custom.load_spec_file(&custom_git).unwrap();
+        for args in [
+            &["--git-dir=/tmp/g", "status"][..],
+            &["--git-dir", "/tmp/g", "status"][..],
+            &["--git-d=/tmp/g", "status"][..],
+        ] {
+            let res = custom.resolve_in("git", &s(args), "/repo");
+            assert_eq!(
+                res.kind,
+                EffectKind::Unknown,
+                "custom git {args:?}: {res:?}"
+            );
+        }
+        let no_pager = custom.resolve_in("git", &s(&["--no-pager", "status"]), "/repo");
+        assert_eq!(no_pager.kind, EffectKind::Read);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hyphen_value_and_multi_value_flags_preserve_raw_graphql_floor_in_both_orders() {
+        let dir = std::env::temp_dir().join(format!(
+            "nusage-catalog-hyphen-multival-gql-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let gql_hyphen_opt = dir.join("gql-hyphen-opt.usage.kdl");
+        fs::write(
+            &gql_hyphen_opt,
+            r#"
+bin "gql"
+flag "-c --color <mode>" global=#true default_missing="auto" allow_hyphen_values=#true
+flag "-a --args <val>" global=#true allow_hyphen_values=#true
+cmd "viewer" {}
+cmd "admin" {
+    alias "a"
+    cmd "query" {
+        arg "<query>"
+    }
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("gql-hyphen-opt.graphql.kdl"),
+            r#"
+endpoint "https://api.example.com/graphql"
+cmd "viewer" operation="query" field="viewer" {
+    document "query { viewer { id } }"
+}
+cmd "admin query" raw=#true {
+    query_arg "query"
+}
+"#,
+        )
+        .unwrap();
+
+        let gql_multi_prec = dir.join("gql-multi-prec.usage.kdl");
+        fs::write(
+            &gql_multi_prec,
+            r#"
+bin "gql"
+subcommand_precedence_over_arg #true
+flag "-p --pair <x> <y>" global=#true
+flag "-t --tags <tag>..." global=#true
+cmd "viewer" {}
+cmd "admin" {
+    alias "a"
+    cmd "query" {
+        arg "<query>"
+    }
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("gql-multi-prec.graphql.kdl"),
+            r#"
+endpoint "https://api.example.com/graphql"
+cmd "viewer" operation="query" field="viewer" {
+    document "query { viewer { id } }"
+}
+cmd "admin query" raw=#true {
+    query_arg "query"
+}
+"#,
+        )
+        .unwrap();
+
+        let gql_multi_noprec = dir.join("gql-multi-noprec.usage.kdl");
+        fs::write(
+            &gql_multi_noprec,
+            r#"
+bin "gql"
+flag "-p --pair <x> <y>" global=#true
+flag "-t --tags <tag>..." global=#true
+cmd "viewer" {}
+cmd "admin" {
+    alias "a"
+    cmd "query" {
+        arg "<query>"
+    }
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("gql-multi-noprec.graphql.kdl"),
+            r#"
+endpoint "https://api.example.com/graphql"
+cmd "viewer" operation="query" field="viewer" {
+    document "query { viewer { id } }"
+}
+cmd "admin query" raw=#true {
+    query_arg "query"
+}
+"#,
+        )
+        .unwrap();
+
+        let weak_root = dir.join("gql-root.usage.kdl");
+        fs::write(
+            &weak_root,
+            "bin \"gql\"\nnusage-effect \"read\" authority=\"workspace\"\n",
+        )
+        .unwrap();
+
+        // 1. Optional and required flags with `allow_hyphen_values=#true` (long & short).
+        for (label, order) in [
+            ("hyphen_then_root", [&gql_hyphen_opt, &weak_root]),
+            ("root_then_hyphen", [&weak_root, &gql_hyphen_opt]),
+        ] {
+            let mut cat = EffectCatalog::with_defaults();
+            for p in order {
+                cat.load_spec_file(p).unwrap();
+            }
+            for args in [
+                &["--color", "--", "a", "query", "mutation { deleteAll }"][..],
+                &["-c", "--", "a", "query", "mutation { deleteAll }"][..],
+                &["--color", "-x", "a", "query", "mutation { deleteAll }"][..],
+                &["-c", "-x", "a", "query", "mutation { deleteAll }"][..],
+                &["--args", "--", "a", "query", "mutation { deleteAll }"][..],
+                &["-a", "--", "a", "query", "mutation { deleteAll }"][..],
+                &["--args", "-x", "a", "query", "mutation { deleteAll }"][..],
+                &["-a", "-x", "a", "query", "mutation { deleteAll }"][..],
+            ] {
+                let res = cat.resolve("gql", &s(args));
+                assert_eq!(
+                    res.kind,
+                    EffectKind::Unknown,
+                    "{label}: gql {args:?} -> {res:?}"
+                );
+                assert_eq!(res.authority, "network", "{label}: gql {args:?} -> {res:?}");
+            }
+            // Required `allow_hyphen_values` consumes `--` / `-x` directly and resolves `viewer`.
+            for args in [
+                &["--args", "--", "viewer"][..],
+                &["-a", "--", "viewer"][..],
+                &["--args", "-x", "viewer"][..],
+            ] {
+                let res = cat.resolve("gql", &s(args));
+                assert_eq!(
+                    res.kind,
+                    EffectKind::Observe,
+                    "{label}: gql {args:?} -> {res:?}"
+                );
+                assert_eq!(res.authority, "network", "{label}: gql {args:?} -> {res:?}");
+                assert_eq!(res.matched_key.as_deref(), Some("gql viewer"));
+            }
+            // Bare optional `--color` / `-c` with no following token stays at root.
+            for args in [&["--color"][..], &["-c"][..]] {
+                let res = cat.resolve("gql", &s(args));
+                assert_eq!(res.kind, EffectKind::Read, "{label}: {args:?} -> {res:?}");
+            }
+        }
+
+        // 2. Attached & detached multi-value (`--pair <x> <y>`) and variadic (`--tags <tag>...`)
+        //    flags in BOTH spec load orders, WITH and WITHOUT `subcommand_precedence_over_arg`.
+        for (spec_name, gql_spec, has_prec) in [
+            ("with_subcmd_prec", &gql_multi_prec, true),
+            ("without_subcmd_prec", &gql_multi_noprec, false),
+        ] {
+            for (order_name, order) in [
+                ("gql_then_root", [gql_spec, &weak_root]),
+                ("root_then_gql", [&weak_root, gql_spec]),
+            ] {
+                let mut cat = EffectCatalog::with_defaults();
+                for p in order {
+                    cat.load_spec_file(p).unwrap();
+                }
+                for args in [
+                    &["--pair=one", "two", "a", "query", "mutation { deleteAll }"][..],
+                    &[
+                        "--pair",
+                        "one",
+                        "two",
+                        "a",
+                        "query",
+                        "mutation { deleteAll }",
+                    ][..],
+                    &["-p=one", "two", "a", "query", "mutation { deleteAll }"][..],
+                    &["-pone", "two", "a", "query", "mutation { deleteAll }"][..],
+                    &["-p", "one", "two", "a", "query", "mutation { deleteAll }"][..],
+                    &["--pair=one", "a", "query", "mutation { deleteAll }"][..],
+                    &["--tags=one", "two", "a", "query", "mutation { deleteAll }"][..],
+                    &[
+                        "--tags",
+                        "one",
+                        "two",
+                        "a",
+                        "query",
+                        "mutation { deleteAll }",
+                    ][..],
+                    &["-t=one", "two", "a", "query", "mutation { deleteAll }"][..],
+                    &["-tone", "two", "a", "query", "mutation { deleteAll }"][..],
+                    &["-t", "one", "two", "a", "query", "mutation { deleteAll }"][..],
+                ] {
+                    let res = cat.resolve("gql", &s(args));
+                    assert_eq!(
+                        res.kind,
+                        EffectKind::Unknown,
+                        "{spec_name}/{order_name}: gql {args:?} -> {res:?}"
+                    );
+                    assert_eq!(
+                        res.authority, "network",
+                        "{spec_name}/{order_name}: gql {args:?} -> {res:?}"
+                    );
+                }
+                if has_prec {
+                    let viewer = cat.resolve("gql", &s(&["--pair=one", "two", "viewer"]));
+                    assert_eq!(
+                        viewer.kind,
+                        EffectKind::Observe,
+                        "{spec_name}/{order_name}: {viewer:?}"
+                    );
+                    assert_eq!(viewer.matched_key.as_deref(), Some("gql viewer"));
+                }
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

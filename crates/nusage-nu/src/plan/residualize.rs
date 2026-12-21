@@ -473,7 +473,17 @@ pub(crate) fn partial_eval(
                     )),
                 }
             }
-            AbsVal::Known(_) => {}
+            AbsVal::Known(_) => {
+                // Even when the final expression folds to `nothing` (e.g. a fully-folded or empty
+                // `for` loop, pruned `if`, unmatched `match`, `let`, or `null`), explicitly
+                // terminate with `null` whenever earlier residual statements were emitted so the
+                // preceding pipeline's value is never exposed as the script's output.
+                if !state.statements.is_empty()
+                    && state.statements.last().map(String::as_str) != Some("null")
+                {
+                    state.statements.push("null".into());
+                }
+            }
         }
     }
 
@@ -624,8 +634,9 @@ fn eval_block(
     skip_preamble: bool,
     emit_stmt: bool,
 ) -> AbsVal {
+    let start = state.statements.len();
     let block = ctx.prog.working_set.get_block(bid).clone();
-    eval_block_ref(
+    let (val, last_emitted) = eval_block_ref(
         ctx,
         &block,
         scope,
@@ -634,8 +645,16 @@ fn eval_block(
         state,
         skip_preamble,
         emit_stmt,
-    )
-    .0
+    );
+    if emit_stmt
+        && !last_emitted
+        && state.statements.len() > start
+        && matches!(&val, AbsVal::Known(v) if v.is_nothing())
+        && state.statements.last().map(String::as_str) != Some("null")
+    {
+        state.statements.push("null".into());
+    }
+    val
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5479,5 +5498,72 @@ def main [] {
                 || compile_err.to_lowercase().contains("break"),
             "unexpected compile error: {compile_err}"
         );
+    }
+
+    #[test]
+    fn folded_nothing_trailing_expressions_never_expose_preceding_pipeline_value_in_nu() {
+        let run_nu_raw = |src: &str| {
+            std::process::Command::new("nu")
+                .args(["-n", "-c", src])
+                .output()
+                .expect("failed to execute `nu`")
+        };
+
+        for (src, expected_stdout) in [
+            ("whoami; for i in [1 2] { $i }", ""),
+            ("whoami; for i in [] { print $i }", ""),
+            ("whoami; for i in [1 2] { print $i }", "1\n2\n"),
+            (
+                "let x = (whoami; for i in [] { print $i }); ($x == null)",
+                "true\n",
+            ),
+            ("if true { whoami; for i in [1 2] { $i } }", ""),
+            ("def main [] { whoami; for i in [1 2] { $i } }", ""),
+            ("whoami; if false { print nope }", ""),
+            ("whoami; match 1 { 2 => \"two\" }", ""),
+            ("whoami; null", ""),
+            ("whoami; let x = 1", ""),
+        ] {
+            let plan = plan_script(&PlanInput {
+                source: src.into(),
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert_eq!(
+                plan.analysis.kind,
+                AnalysisKind::Closed,
+                "`{src}` unsupported: {:?}",
+                plan.analysis.unsupported_reasons
+            );
+            assert!(
+                plan.partial_eval.residual_parses,
+                "`{src}` residual failed to parse:\n{}",
+                plan.partial_eval.residual_script
+            );
+            let orig = run_nu_raw(src);
+            let res = run_nu_raw(&plan.partial_eval.residual_script);
+            assert!(
+                orig.status.success(),
+                "`{src}` original failed: {}",
+                String::from_utf8_lossy(&orig.stderr)
+            );
+            assert!(
+                res.status.success(),
+                "`{src}` residual failed:\n  residual: {}\n  stderr: {}",
+                plan.partial_eval.residual_script,
+                String::from_utf8_lossy(&res.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&orig.stdout),
+                expected_stdout,
+                "`{src}` original stdout mismatch"
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&res.stdout),
+                String::from_utf8_lossy(&orig.stdout),
+                "`{src}` residual exposed preceding pipeline value:\n  residual: {}",
+                plan.partial_eval.residual_script
+            );
+        }
     }
 }
