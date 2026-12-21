@@ -103,15 +103,15 @@ def "spec edits select downstream crates and tool consumers" [] {
             checked mise run --force --no-deps --raw //graph/cargo:provider $env.PWD --discovery $snapshot | lines | each { from json --strict }
         }
         contains $result ($records | where kind == edge and type == tool | get from | uniq)
-        excludes $result ['cargo:openapi-usage' 'nu:mergiraf']
+        excludes $result ['cargo:clap-usage' 'nu:mergiraf']
     }
 }
 
 @test
-def "openapi edits select only its crate among cargo projects" [] {
-    isolated openapi {|_| append-file crates/openapi-usage/src/main.rs "\n// acceptance\n" } {|result, graph|
-        contains $result ['cargo:openapi-usage']
-        excludes $result ($graph | where {|p| ($p.id | str starts-with 'cargo:') and $p.id != 'cargo:openapi-usage' } | get id)
+def "leaf crate edits select only its crate among cargo projects" [] {
+    isolated leaf {|_| append-file crates/clap-usage/src/lib.rs "\n// acceptance\n" } {|result, graph|
+        contains $result ['cargo:clap-usage']
+        excludes $result ($graph | where {|p| ($p.id | str starts-with 'cargo:') and $p.id != 'cargo:clap-usage' } | get id)
     }
 }
 
