@@ -2408,8 +2408,9 @@ impl ErrorChecker<'_> {
                     return None;
                 }
                 None => {
-                    if let Some((cmd_label, script_tags)) =
-                        self.resolve_sibling_script_errors(bin, &arg_strings)
+                    if self.is_prelude_decl(call.decl_id)
+                        && let Some((cmd_label, script_tags)) =
+                            self.resolve_sibling_script_errors(bin, &arg_strings)
                     {
                         return Some(ResultInfo {
                             command: cmd_label,

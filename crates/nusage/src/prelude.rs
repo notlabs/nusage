@@ -131,7 +131,7 @@ fn prepare_with_host(
     let wants_nu_calls = source.contains(".nu");
     let parsed_calls = if wants_modules || wants_nu_calls {
         match nu_lib_dirs {
-            Some(dirs) => nusage_nu::plan::script_calls_with_lib_dirs(source, script, dirs),
+            Some(dirs) => nusage_nu::script_calls_with_lib_dirs(source, script, dirs),
             None => nusage_nu::script_calls(source, script),
         }
     } else {
@@ -145,8 +145,9 @@ fn prepare_with_host(
         Vec::new()
     };
     let mut calls = if wants_nu_calls {
-        calls::scan_from_calls_with_cache(
+        calls::scan_from_calls(
             script,
+            source,
             &parsed_calls,
             texts,
             facts,
@@ -157,7 +158,7 @@ fn prepare_with_host(
         Calls::default()
     };
     let mut needs_mise_output = calls::script_may_invoke_mise(source) || !modules.is_empty();
-    let definitions = calls::definitions_with_host_and_options(
+    let definitions = calls::definitions_with_host(
         script,
         &mut calls,
         Paths::Absolute,
@@ -369,7 +370,12 @@ pub(crate) fn analyze_with_cache_in_env(
     );
     let mut shadows = Vec::new();
     // Made for each check, never kept, so it can name the script where it is.
-    for (shadow, def) in calls.shadows.iter().zip(&defs) {
+    for (shadow, def) in calls
+        .shadows
+        .iter()
+        .filter(|shadow| shadow.shadowable)
+        .zip(&defs)
+    {
         line.push_str("; ");
         let start = line.len();
         line.push_str(&nusage_nu::print_line(def));

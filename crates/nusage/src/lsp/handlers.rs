@@ -249,65 +249,78 @@ impl State {
     }
 
     fn hover_handler_field(&self, document: &Document, offset: usize) -> Option<Json> {
-        for view in self.views().filter(|v| v.handler.file == document.path) {
-            let command = self.all_commands().find(|c| c.path == view.command);
+        for analysis in self
+            .documents
+            .values()
+            .filter_map(|doc| doc.analysis.as_ref())
+        {
+            for view in analysis
+                .handlers
+                .iter()
+                .filter(|v| v.handler.file == document.path)
+            {
+                let command = analysis.commands.iter().find(|c| c.path == view.command);
 
-            // Check field accesses first (final member and any earlier dot-chain segments, including `$request` / aliases).
-            for (field, span) in view.handler.fields.iter().zip(&view.handler.field_spans) {
-                if let Some((prefix_members, seg_span)) =
-                    match_handler_path_segment(&document.text, &field.members, span, offset)
-                {
-                    let ty = if prefix_members.is_empty() {
-                        view.ty.clone()
-                    } else {
-                        let Some(ty) = resolve_handler_field_type(view, prefix_members) else {
-                            continue;
-                        };
-                        ty
-                    };
-                    let mut md = if prefix_members.is_empty() {
-                        let var_name = document.text.get(seg_span.clone()).unwrap_or("$usage");
-                        format!("```nu\n{var_name}: {ty}\n```")
-                    } else {
-                        let col_path = members_to_column_name(prefix_members);
-                        format!("```nu\n$usage.{col_path}: {ty}\n```")
-                    };
-                    if let Some(cmd) = command {
-                        if prefix_members.is_empty() {
-                            if !cmd.path.is_root() {
-                                md.push_str(&format!("\n\nHandler for command `{}`.", cmd.path));
-                            }
-                            if let Some(about) = &cmd.about {
-                                md.push_str(&format!("\n\n{about}"));
-                            }
+                // Check field accesses first (final member and any earlier dot-chain segments, including `$request` / aliases).
+                for (field, span) in view.handler.fields.iter().zip(&view.handler.field_spans) {
+                    if let Some((prefix_members, seg_span)) =
+                        match_handler_path_segment(&document.text, &field.members, span, offset)
+                    {
+                        let ty = if prefix_members.is_empty() {
+                            view.ty.clone()
                         } else {
-                            append_field_metadata(&mut md, cmd, prefix_members);
+                            let Some(ty) = resolve_handler_field_type(view, prefix_members) else {
+                                continue;
+                            };
+                            ty
+                        };
+                        let mut md = if prefix_members.is_empty() {
+                            let var_name = document.text.get(seg_span.clone()).unwrap_or("$usage");
+                            format!("```nu\n{var_name}: {ty}\n```")
+                        } else {
+                            let col_path = members_to_column_name(prefix_members);
+                            format!("```nu\n$usage.{col_path}: {ty}\n```")
+                        };
+                        if let Some(cmd) = command {
+                            if prefix_members.is_empty() {
+                                if !cmd.path.is_root() {
+                                    md.push_str(&format!(
+                                        "\n\nHandler for command `{}`.",
+                                        cmd.path
+                                    ));
+                                }
+                                if let Some(about) = &cmd.about {
+                                    md.push_str(&format!("\n\n{about}"));
+                                }
+                            } else {
+                                append_field_metadata(&mut md, cmd, prefix_members);
+                            }
+                        }
+                        return Some(json!({
+                            "contents": {"kind": "markdown", "value": md},
+                            "range": document.range(&seg_span, self.encoding),
+                        }));
+                    }
+                }
+
+                // Check handler parameter declaration (`export def show [request]`).
+                let param_span = &view.handler.parameter_span;
+                if (param_span.start..=param_span.end).contains(&offset) {
+                    let param_name = document.text.get(param_span.clone()).unwrap_or("usage");
+                    let mut md = format!("```nu\n${param_name}: {}\n```", view.ty);
+                    if let Some(cmd) = command {
+                        if !cmd.path.is_root() {
+                            md.push_str(&format!("\n\nHandler for command `{}`.", cmd.path));
+                        }
+                        if let Some(about) = &cmd.about {
+                            md.push_str(&format!("\n\n{about}"));
                         }
                     }
                     return Some(json!({
                         "contents": {"kind": "markdown", "value": md},
-                        "range": document.range(&seg_span, self.encoding),
+                        "range": document.range(param_span, self.encoding),
                     }));
                 }
-            }
-
-            // Check handler parameter declaration (`export def show [request]`).
-            let param_span = &view.handler.parameter_span;
-            if (param_span.start..=param_span.end).contains(&offset) {
-                let param_name = document.text.get(param_span.clone()).unwrap_or("usage");
-                let mut md = format!("```nu\n${param_name}: {}\n```", view.ty);
-                if let Some(cmd) = command {
-                    if !cmd.path.is_root() {
-                        md.push_str(&format!("\n\nHandler for command `{}`.", cmd.path));
-                    }
-                    if let Some(about) = &cmd.about {
-                        md.push_str(&format!("\n\n{about}"));
-                    }
-                }
-                return Some(json!({
-                    "contents": {"kind": "markdown", "value": md},
-                    "range": document.range(param_span, self.encoding),
-                }));
             }
         }
         None
@@ -452,7 +465,27 @@ impl State {
         let commands: Vec<&Command> = if let Some(analysis) = &document.analysis {
             analysis.commands.iter().collect()
         } else {
-            self.all_commands().collect()
+            let doc_abs =
+                std::path::absolute(&document.path).unwrap_or_else(|_| document.path.clone());
+            let owning: Vec<&Command> = self
+                .documents
+                .values()
+                .filter_map(|doc| {
+                    let analysis = doc.analysis.as_ref()?;
+                    let owns = doc_depends_on_path(doc, analysis, &doc_abs)
+                        || analysis.handlers.iter().any(|v| {
+                            v.handler.file == doc_abs
+                                || v.declaration.as_ref().is_some_and(|d| d.file == doc_abs)
+                        });
+                    owns.then_some(analysis.commands.iter())
+                })
+                .flatten()
+                .collect();
+            if owning.is_empty() {
+                self.all_commands().collect()
+            } else {
+                owning
+            }
         };
 
         let md = describe_header_node(node_name, first_arg.as_deref(), &commands)?;
@@ -577,12 +610,12 @@ pub(super) fn compute_dot_completion(
     candidates: &[DotCandidate],
 ) -> Option<Json> {
     if let Some(entry) = texts.get_mut(doc_path) {
-        if offset <= entry.len() {
+        if offset <= entry.len() && entry.is_char_boundary(offset) {
             entry.insert(offset, '_');
         }
     } else {
         let mut patched = doc_text.to_string();
-        if offset <= patched.len() {
+        if offset <= patched.len() && patched.is_char_boundary(offset) {
             patched.insert(offset, '_');
         }
         texts.insert(doc_path.to_path_buf(), patched);
@@ -1054,11 +1087,8 @@ fn quickfix_non_exhaustive_match(
         return None;
     }
 
-    let missing = parse_missing_match_arms(
-        &diag.message,
-        &document.text[block.open_brace..block.close_brace],
-        document.line(diag_line),
-    );
+    let block_body = document.text.get(block.open_brace..block.close_brace)?;
+    let missing = parse_missing_match_arms(&diag.message, block_body, document.line(diag_line));
     if missing.arms.is_empty() {
         return None;
     }
@@ -1112,11 +1142,96 @@ fn find_match_block_span(source: &str, match_line: usize) -> Option<MatchBlockSp
         .map(str::len)
         .sum();
     let tail = source.get(line_start..)?;
+    let line_end = tail.find('\n').unwrap_or(tail.len());
+    let line = &tail[..line_end];
+
+    // Locate all `match` keywords on `match_line` (outside strings and comments).
+    // Withhold edits when there are zero or multiple `match` expressions on the same line.
+    let match_offsets = find_match_keywords_in_line(line);
+    if match_offsets.len() != 1 {
+        return None;
+    }
+
+    // Advance past `match` and its scrutinee expression to locate the actual match body `{`.
+    let mut i = match_offsets[0] + "match".len();
     let bytes = tail.as_bytes();
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i >= bytes.len() || matches!(bytes[i], b'\n' | b'\r' | b'#' | b';') {
+        return None;
+    }
+
+    // Skip one scrutinee expression: parenthesized/bracketed/record literal, string, or variable/word path.
+    i = skip_scrutinee(bytes, i)?;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    let open_brace = line_start + i;
+    let close_rel = find_matching_close_brace(bytes, i)?;
+    let close_brace = line_start + close_rel;
+    let body = source.get(open_brace + 1..close_brace)?;
+    // Sanity check: a match block is either empty or contains at least one `=>` arm.
+    if !body.trim().is_empty() && !body.contains("=>") {
+        return None;
+    }
+    Some(MatchBlockSpan {
+        open_brace,
+        close_brace,
+    })
+}
+
+fn find_match_keywords_in_line(line: &str) -> Vec<usize> {
+    let bytes = line.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+    let mut found = Vec::new();
     let mut i = 0;
-    let mut open_brace = None;
-    let mut depth = 0usize;
-    let mut paren_depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'#' => break,
+            b'"' | b'\'' | b'`' => {
+                i = skip_quoted(bytes, i);
+            }
+            b'm' if bytes[i..].starts_with(b"match") => {
+                let before_ok =
+                    i == 0 || (!is_ident(bytes[i - 1]) && !matches!(bytes[i - 1], b'$' | b'.'));
+                let after = i + 5;
+                let after_ok = after == bytes.len() || !is_ident(bytes[after]);
+                if before_ok && after_ok {
+                    found.push(i);
+                    i = after;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    found
+}
+
+fn skip_quoted(bytes: &[u8], start: usize) -> usize {
+    let quote = bytes[start];
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if quote == b'"' && bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == quote {
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn skip_balanced(bytes: &[u8], start: usize, open: u8, close: u8) -> Option<usize> {
+    let mut i = start + 1;
+    let mut depth = 1usize;
     while i < bytes.len() {
         match bytes[i] {
             b'#' => {
@@ -1125,51 +1240,58 @@ fn find_match_block_span(source: &str, match_line: usize) -> Option<MatchBlockSp
                 }
             }
             b'"' | b'\'' | b'`' => {
-                let quote = bytes[i];
-                i += 1;
-                while i < bytes.len() {
-                    if quote == b'"' && bytes[i] == b'\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if bytes[i] == quote {
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
+                i = skip_quoted(bytes, i);
             }
-            b'(' if open_brace.is_none() => {
-                paren_depth += 1;
+            b if b == open => {
+                depth += 1;
                 i += 1;
             }
-            b')' if open_brace.is_none() => {
-                paren_depth = paren_depth.saturating_sub(1);
-                i += 1;
-            }
-            b'{' => {
-                if open_brace.is_none() && paren_depth == 0 {
-                    open_brace = Some(line_start + i);
-                    depth = 1;
-                } else if open_brace.is_some() {
-                    depth += 1;
-                }
-                i += 1;
-            }
-            b'}' if open_brace.is_some() => {
+            b if b == close => {
                 depth -= 1;
-                if depth == 0 {
-                    return Some(MatchBlockSpan {
-                        open_brace: open_brace?,
-                        close_brace: line_start + i,
-                    });
-                }
                 i += 1;
+                if depth == 0 {
+                    return Some(i);
+                }
             }
             _ => i += 1,
         }
     }
     None
+}
+
+fn skip_scrutinee(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = match bytes.get(start)? {
+        b'(' => skip_balanced(bytes, start, b'(', b')')?,
+        b'[' => skip_balanced(bytes, start, b'[', b']')?,
+        b'{' => skip_balanced(bytes, start, b'{', b'}')?,
+        b'"' | b'\'' | b'`' => skip_quoted(bytes, start),
+        _ => {
+            let mut j = start;
+            while j < bytes.len()
+                && !matches!(bytes[j], b' ' | b'\t' | b'\n' | b'\r' | b'{' | b';' | b'#')
+            {
+                j += 1;
+            }
+            if j == start {
+                return None;
+            }
+            j
+        }
+    };
+    // Consume any trailing cell-path suffix (e.g. `(gate check).error._tag`).
+    while bytes.get(i) == Some(&b'.') {
+        i += 1;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-' | b'?'))
+        {
+            i += 1;
+        }
+    }
+    Some(i)
+}
+
+fn find_matching_close_brace(bytes: &[u8], open_idx: usize) -> Option<usize> {
+    skip_balanced(bytes, open_idx, b'{', b'}').map(|end| end - 1)
 }
 
 struct MissingMatchArms {
@@ -1491,11 +1613,7 @@ fn quickfix_run_call(
     }
     let run_start = run_prefix.len();
     let replace_span = run_start..finding.span.end;
-    let replacement = if target_path.chars().any(char::is_whitespace) {
-        format!("`{target_path}`")
-    } else {
-        target_path.to_string()
-    };
+    let replacement = format_nu_command_path(target_path)?;
     let matched_diags: Vec<Json> = context_diags
         .iter()
         .filter(|d| d.get("message").and_then(Json::as_str) == Some(finding.message.as_str()))
@@ -1518,6 +1636,39 @@ fn quickfix_run_call(
         action["diagnostics"] = Json::Array(matched_diags);
     }
     Some(action)
+}
+
+fn format_nu_command_path(path: &str) -> Option<String> {
+    if path.is_empty() || path.contains(['`', '\n', '\r']) {
+        return None;
+    }
+    let needs_backticks = path.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ';' | '|'
+                    | '#'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '"'
+                    | '\''
+                    | '$'
+                    | '&'
+                    | '<'
+                    | '>'
+                    | ','
+                    | '='
+            )
+    });
+    Some(if needs_backticks {
+        format!("`{path}`")
+    } else {
+        path.to_string()
+    })
 }
 
 fn extract_bracketed_tags(message: &str) -> Vec<String> {
@@ -1913,6 +2064,141 @@ export def show [request] {
             state.encoding,
         );
         assert!(patched2.contains("\n`./my helper.nu`\n"), "{patched2}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quickfixes_do_not_corrupt_preceding_braces_ambiguous_matches_or_metachar_paths() {
+        let dir =
+            std::env::temp_dir().join(format!("nusage-lsp-safe-fixes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = dir.join("gate.usage.kdl");
+        std::fs::write(
+            &spec,
+            "name \"gate\"\nbin \"gate\"\ncmd \"check\" {\n    nusage-error \"Missing\" code=2 channel=\"none\"\n}\n",
+        )
+        .unwrap();
+        let semi_callee = dir.join("a;b.nu");
+        std::fs::write(&semi_callee, "#!/usr/bin/env nus\n1\n").unwrap();
+
+        let actions_at = |state: &mut State, uri: &str, line: usize| -> Vec<Json> {
+            let routed = state.editor_says(json!({
+                "id": 1,
+                "method": "textDocument/codeAction",
+                "params": {
+                    "textDocument": {"uri": uri},
+                    "range": {"start": {"line": line, "character": 0}, "end": {"line": line, "character": 0}},
+                    "context": {"diagnostics": []}
+                }
+            }));
+            routed.to_editor[0]["result"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        };
+
+        let mut state = State::with_specs(std::slice::from_ref(&spec));
+
+        // 1. Preceding `{foo: 1}; match ...` inserts inside the actual `match` block, NOT `{foo: 1}`.
+        let brace_path = dir.join("brace.nu");
+        let brace_src = "#!/usr/bin/env nus\nlet s = {foo: 1}; match (gate check) {\n    { _tag: \"Ok\", value: $v } => $v\n}\n";
+        let uri = open(&mut state, &brace_path, brace_src);
+        let actions = actions_at(&mut state, &uri, 1);
+        let fix = actions
+            .iter()
+            .find(|a| {
+                a["title"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("Insert missing match arms"))
+            })
+            .expect("expected match quickfix");
+        let patched = apply_text_edits(
+            brace_src,
+            fix["edit"]["changes"][&uri].as_array().unwrap(),
+            state.encoding,
+        );
+        assert!(patched.contains("let s = {foo: 1}; match"), "{patched}");
+        assert!(patched.contains("\"Missing\""), "{patched}");
+        let reanalyzed = prelude::analyze_with_context(
+            &brace_path,
+            &patched,
+            &Texts::new(),
+            std::slice::from_ref(&spec),
+            Some(&[]),
+            None,
+        )
+        .unwrap();
+        assert!(
+            reanalyzed.syntax_errors.is_empty() && reanalyzed.error_diagnostics.is_empty(),
+            "patched code must parse cleanly and resolve error: syntax={:?} errors={:?}",
+            reanalyzed.syntax_errors,
+            reanalyzed.error_diagnostics
+        );
+
+        // 2. Two `match` expressions on one line are ambiguous -> withhold quickfix.
+        let ambig_path = dir.join("ambig.nu");
+        let ambig_src = "#!/usr/bin/env nus\nlet a = (match (gate check) { { _tag: \"Ok\", value: $v } => $v }); let b = (match (gate check) { { _tag: \"Ok\", value: $v } => $v })\n";
+        let uri = open(&mut state, &ambig_path, ambig_src);
+        let ambig_actions = actions_at(&mut state, &uri, 1);
+        assert!(
+            ambig_actions.iter().all(|a| !a["title"]
+                .as_str()
+                .is_some_and(|t| t.contains("Insert missing match arms"))),
+            "ambiguous multi-match line must withhold quickfix: {ambig_actions:?}"
+        );
+
+        // 3. `run "a;b.nu"` preserves safe backtick quoting instead of emitting `./a;b.nu`.
+        let semi_path = dir.join("semi.nu");
+        let semi_src = "#!/usr/bin/env nus\nrun \"a;b.nu\"\n";
+        let uri = open(&mut state, &semi_path, semi_src);
+        let semi_actions = actions_at(&mut state, &uri, 1);
+        let fix = semi_actions
+            .iter()
+            .find(|a| a["title"].as_str().is_some_and(|t| t.contains("./a;b.nu")))
+            .expect("expected run quickfix");
+        let patched = apply_text_edits(
+            semi_src,
+            fix["edit"]["changes"][&uri].as_array().unwrap(),
+            state.encoding,
+        );
+        assert!(patched.contains("\n`./a;b.nu`\n"), "{patched}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hover_scopes_command_metadata_to_owning_root() {
+        let dir =
+            std::env::temp_dir().join(format!("nusage-lsp-hover-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.nu");
+        let b = dir.join("b.nu");
+        let src_a = "#!/usr/bin/env nus\n#USAGE subcommand_required #true\n#USAGE cmd \"show\" { arg (int)\"<id>\" help=\"Alpha id\" }\nexport def show [req] { $req.args.id }\n";
+        let src_b = "#!/usr/bin/env nus\n#USAGE subcommand_required #true\n#USAGE cmd \"show\" { arg (string)\"<id>\" help=\"Beta id\" }\nexport def show [req] { $req.args.id }\n";
+        let mut state = State::default();
+        let uri_a = open(&mut state, &a, src_a);
+        let uri_b = open(&mut state, &b, src_b);
+
+        for (uri, expected_doc) in [(&uri_a, "Alpha id"), (&uri_b, "Beta id")] {
+            let doc = &state.documents[uri];
+            let offset = doc.text.find("$req.args.id").unwrap() + "$req.args.".len();
+            let pos = doc.position(offset, state.encoding);
+            let routed = state.editor_says(json!({
+                "id": 1,
+                "method": "textDocument/hover",
+                "params": {"textDocument": {"uri": uri}, "position": pos},
+            }));
+            let md = routed.to_editor[0]["result"]["contents"]["value"]
+                .as_str()
+                .unwrap();
+            assert!(
+                md.contains(expected_doc),
+                "expected {expected_doc} for {uri}, got: {md}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

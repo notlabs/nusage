@@ -42,7 +42,7 @@ pub fn script_calls(source: &str, file: &Path) -> Vec<ScriptCall> {
 }
 
 /// Like [`script_calls`], with explicit `NU_LIB_DIRS` for resolving `use` imports at parse time.
-pub(crate) fn script_calls_with_lib_dirs(
+pub fn script_calls_with_lib_dirs(
     source: &str,
     file: &Path,
     nu_lib_dirs: &[PathBuf],

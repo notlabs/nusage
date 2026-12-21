@@ -481,10 +481,7 @@ pub fn own_output_type_in(path: &Path, texts: &Texts) -> Option<String> {
         (path.to_path_buf(), kdl)
     };
     let spec_dir = spec_path.parent().unwrap_or(Path::new("."));
-    let mut stack = Vec::new();
-    if let Ok(abs) = std::path::absolute(&spec_path) {
-        stack.push(abs);
-    }
+    let mut stack = vec![normalize_path(&spec_path)];
     let inlined =
         inline_template_includes(&raw_kdl, spec_dir, &spec_path, texts, &mut stack).ok()?;
     let doc: KdlDocument = inlined.parse().ok()?;
@@ -576,6 +573,21 @@ pub fn script_mise_extends(source: &str) -> Option<(String, usize)> {
         })
 }
 
+fn normalize_path(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn ensure_node_newline(node: &mut KdlNode) {
     if let Some(fmt) = node.format_mut() {
         if fmt.terminator.is_empty() {
@@ -599,7 +611,7 @@ fn rewrite_relative_schema_paths(doc: &mut KdlDocument, inc_dir: &Path) {
             if !p.is_absolute() {
                 let candidate = inc_dir.join(p);
                 if candidate.is_file() {
-                    let abs = std::path::absolute(&candidate).unwrap_or(candidate);
+                    let abs = normalize_path(&candidate);
                     if let Some(abs_str) = abs.to_str() {
                         let val = usage::kdl::KdlValue::String(abs_str.to_string());
                         if let Some(fmt) = entry.format_mut() {
@@ -649,7 +661,7 @@ pub(crate) fn inline_includes_in_doc(
             } else {
                 base_dir.join(p)
             };
-            let target = std::path::absolute(&joined).unwrap_or(joined);
+            let target = normalize_path(&joined);
             if let Some(pos) = stack.iter().position(|seen| seen == &target) {
                 let chain = stack[pos..]
                     .iter()
@@ -1048,10 +1060,7 @@ fn read_source(
     // Inline relative `include`s in the KDL fed to `usage` so flags declared before `include`
     // (including flags inherited via `#MISE extends`) are never overwritten by `usage-lib`'s include merge,
     // while `header.nodes` keeps the verbatim `include` directives.
-    let mut own_stack = Vec::new();
-    if let Ok(abs) = std::path::absolute(spec_path_ref) {
-        own_stack.push(abs);
-    }
+    let mut own_stack = vec![normalize_path(spec_path_ref)];
     let inlined_own =
         inline_template_includes(&own_kdl, spec_dir, spec_path_ref, texts, &mut own_stack)?;
     kdl.push_str(&inlined_own);

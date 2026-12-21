@@ -18,7 +18,19 @@ fn caller() -> PathBuf {
 }
 
 fn uri(path: &Path) -> String {
-    format!("file://{}", path.display())
+    let text = path.to_string_lossy().replace('\\', "/");
+    let mut out = String::from("file://");
+    if !text.starts_with('/') {
+        out.push('/');
+    }
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~:".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 /// Where a word first stands in the text, as a position, a few characters into it.
@@ -926,15 +938,36 @@ export def show [request] {
         .unwrap();
     let mut stdin = Some(server.stdin.take().unwrap());
     let stdout = server.stdout.take().unwrap();
+    let (sent, received) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut stdout = BufReader::new(stdout);
+        loop {
+            let message = response(&mut stdout);
+            let ended = !matches!(message, Ok(Some(_)));
+            if sent.send(message).is_err() || ended {
+                break;
+            }
+        }
+    });
     stdin.as_mut().unwrap().write_all(&input).unwrap();
-    let mut reader = BufReader::new(stdout);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut caller_diags = Vec::new();
-    while let Some(body) = response(&mut reader).unwrap() {
+    let mut shutdown = false;
+    loop {
+        let body = received
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("cross-file LSP response timed out")
+            .expect("valid LSP frame");
+        let Some(body) = body else {
+            assert!(shutdown, "LSP stream closed before shutdown response");
+            break;
+        };
         if body["id"] == 999 {
             let exit = br#"{"jsonrpc":"2.0","method":"exit"}"#;
             let mut s = stdin.take().unwrap();
             write!(s, "Content-Length: {}\r\n\r\n", exit.len()).unwrap();
             s.write_all(exit).unwrap();
+            shutdown = true;
         } else if body["method"] == "textDocument/publishDiagnostics"
             && body["params"]["uri"] == caller_uri
         {
@@ -942,7 +975,18 @@ export def show [request] {
         }
     }
     drop(stdin);
-    let status = server.wait().unwrap();
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = server.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= wait_deadline {
+            server.kill().unwrap();
+            panic!("LSP server did not exit within grace period");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    reader.join().expect("response reader thread");
     assert!(status.success(), "server exited {status}");
     let caller_said = said(&caller_diags);
     assert!(

@@ -28,18 +28,24 @@ use crate::binding::{script_bindings, script_params};
 use crate::common::{Target, relative};
 use crate::modules;
 
-type CommandCacheKey = (PathBuf, Vec<String>, u64);
-type CommandCacheValue = Result<Vec<(Vec<String>, Command)>, Diagnostic>;
+type CommandCacheKey = (PathBuf, Vec<String>);
 
-/// Memoized sibling script analysis cache keyed by `(path, content_hash)`.
+struct CachedCommands {
+    watch_epoch: u64,
+    fingerprint: u64,
+    dependencies: BTreeSet<PathBuf>,
+    commands: Vec<(Vec<String>, Command)>,
+}
+
+/// Memoized sibling script analysis cache keyed by `(path, trailing_args)` and verified by content fingerprint across all tracked dependencies.
 ///
 /// Shared across LSP requests and invalidated on `workspace/didChangeWatchedFiles` or spec configuration updates.
 #[derive(Default)]
 pub struct CallsCache {
     /// Generation counter bumped whenever watched workspace files (`.usage.kdl`, schemas, `mise.toml`, closed scripts) change on disk.
     pub watch_epoch: u64,
-    commands: HashMap<CommandCacheKey, CommandCacheValue>,
-    bindings: HashMap<(PathBuf, u64), ScriptBindings>,
+    commands: HashMap<CommandCacheKey, CachedCommands>,
+    bindings: HashMap<PathBuf, (u64, u64, ScriptBindings)>,
 }
 
 impl CallsCache {
@@ -50,7 +56,7 @@ impl CallsCache {
         self.bindings.clear();
     }
 
-    /// Invalidate entries tied to a specific path (or all entries if it may affect tree/schema/spec resolution).
+    /// Invalidate entries tied to a specific path (or all entries if it may affect tree/schema/spec resolution), pruning obsolete epoch entries.
     pub fn invalidate_path(&mut self, path: &Path) {
         let is_nu = path.extension().and_then(|e| e.to_str()) == Some("nu");
         let is_mod = path.file_name().and_then(|n| n.to_str()) == Some("mod.nu");
@@ -59,26 +65,48 @@ impl CallsCache {
             return;
         }
         let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-        self.watch_epoch = self.watch_epoch.wrapping_add(1);
-        self.commands
-            .retain(|(target, _, _), _| *target != abs && target.parent() != abs.parent());
-        self.bindings.retain(|(script, _), _| *script != abs);
+        let epoch = self.watch_epoch;
+        self.commands.retain(|(target, _), entry| {
+            entry.watch_epoch == epoch
+                && *target != abs
+                && target.parent() != abs.parent()
+                && !entry.dependencies.contains(&abs)
+        });
+        self.bindings
+            .retain(|script, (entry_epoch, _, _)| *entry_epoch == epoch && *script != abs);
     }
 
     fn script_bindings(
         &mut self,
         script: &Path,
         source: &str,
+        nu_lib_dirs: Option<&[PathBuf]>,
     ) -> Result<ScriptBindings, SyntaxError> {
-        let key = (
-            script.to_path_buf(),
-            hash_bytes(&[source.as_bytes(), &self.watch_epoch.to_le_bytes()]),
-        );
-        if let Some(&bindings) = self.bindings.get(&key) {
+        let epoch = self.watch_epoch;
+        let epoch_bytes = epoch.to_le_bytes();
+        let mut parts: Vec<&[u8]> = vec![source.as_bytes(), &epoch_bytes];
+        let lib_str;
+        if let Some(dirs) = nu_lib_dirs {
+            lib_str = dirs
+                .iter()
+                .map(|d| d.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("\0");
+            parts.push(lib_str.as_bytes());
+        }
+        let hash = hash_bytes(&parts);
+        if let Some(&(entry_epoch, entry_hash, bindings)) = self.bindings.get(script)
+            && entry_epoch == epoch
+            && entry_hash == hash
+        {
             return Ok(bindings);
         }
-        let bindings = nusage_nu::script_bindings_at(script, source)?;
-        self.bindings.insert(key, bindings);
+        let bindings = match nu_lib_dirs {
+            Some(dirs) => nusage_nu::script_bindings_at_with_lib_dirs(script, source, dirs)?,
+            None => nusage_nu::script_bindings_at(script, source)?,
+        };
+        self.bindings
+            .insert(script.to_path_buf(), (epoch, hash, bindings));
         Ok(bindings)
     }
 }
@@ -118,29 +146,113 @@ fn sidecar_of(script: &Path) -> Option<PathBuf> {
     Some(script.with_file_name(format!(".{name}.usage.kdl")))
 }
 
-fn tree_fingerprint(root: &Path, target: &Path, texts: &Texts, watch_epoch: u64) -> u64 {
+fn entry_fingerprint(
+    root: &Path,
+    target: &Path,
+    dependencies: &BTreeSet<PathBuf>,
+    texts: &Texts,
+    watch_epoch: u64,
+) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in watch_epoch.to_le_bytes() {
         hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
     }
+    let mut files = BTreeSet::new();
     if root.is_dir() {
-        let mut files = BTreeSet::new();
         collect_tree_files(root, &mut files);
         for open_path in texts.keys() {
             if open_path.starts_with(root) {
                 files.insert(open_path.clone());
             }
         }
-        for file in files {
-            feed_file_fingerprint(&mut hash, &file, texts);
-        }
     } else {
-        feed_file_fingerprint(&mut hash, target, texts);
+        files.insert(target.to_path_buf());
         if let Some(sidecar) = sidecar_of(target) {
-            feed_file_fingerprint(&mut hash, &sidecar, texts);
+            files.insert(sidecar);
         }
     }
+    files.extend(dependencies.iter().cloned());
+    for file in files {
+        feed_file_fingerprint(&mut hash, &file, texts);
+    }
     hash
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn collect_include_files_from_kdl(
+    kdl: &str,
+    base_dir: &Path,
+    texts: &Texts,
+    out: &mut BTreeSet<PathBuf>,
+) {
+    let Ok(doc) = kdl.parse::<usage::kdl::KdlDocument>() else {
+        return;
+    };
+    for node in doc.nodes() {
+        if node.name().value() == "include" {
+            let file_arg = node
+                .get("file")
+                .and_then(|v| v.as_string())
+                .or_else(|| node.entries().first().and_then(|e| e.value().as_string()));
+            let Some(rel) = file_arg else { continue };
+            let abs = resolve(base_dir, rel);
+            if out.insert(abs.clone()) {
+                let text = texts
+                    .get(&abs)
+                    .cloned()
+                    .or_else(|| std::fs::read_to_string(&abs).ok());
+                if let Some(text) = text {
+                    let next_dir = abs.parent().unwrap_or(base_dir);
+                    collect_include_files_from_kdl(&text, next_dir, texts, out);
+                }
+            }
+        }
+    }
+}
+
+fn collect_route_dependencies(
+    route: &crate::route::Route,
+    tree: &nusage_model::CommandTree,
+    views: &[nusage_model::HandlerView],
+    texts: &Texts,
+) -> BTreeSet<PathBuf> {
+    let mut deps = BTreeSet::new();
+    for header in route.assembled.headers.values() {
+        let abs = normalize_path(&header.path);
+        let base_dir = abs.parent().unwrap_or(Path::new(""));
+        deps.insert(abs.clone());
+        for node in &header.nodes {
+            if node.name == "include" {
+                collect_include_files_from_kdl(&node.text, base_dir, texts, &mut deps);
+            }
+        }
+    }
+    for cmd in &tree.commands {
+        if let Some(script) = cmd.execution.script() {
+            deps.insert(normalize_path(script));
+        }
+    }
+    for view in views {
+        deps.insert(normalize_path(&view.handler.file));
+        if let Some(decl) = &view.declaration {
+            deps.insert(normalize_path(&decl.file));
+        }
+    }
+    deps
 }
 
 fn collect_tree_files(dir: &Path, out: &mut BTreeSet<PathBuf>) {
@@ -173,6 +285,8 @@ pub struct Shadow {
     pub command: Command,
     /// Where the first call of it names its script, in the caller.
     pub at: Range<usize>,
+    /// Whether Nushell syntax allows shadowing this call site with a `def` (false for quoted/spaced paths or leading-flag subcommand invocations).
+    pub shadowable: bool,
 }
 
 /// Something about a call that a reader should know, at its byte range in the script.
@@ -214,6 +328,7 @@ pub fn scan(path: &Path, source: &str, texts: &Texts, facts: Option<&SpecContext
 }
 
 /// Scans script calls in `source`, accepting optional explicit `NU_LIB_DIRS` and a [`CallsCache`] for memoizing sibling specs.
+#[cfg(test)]
 pub fn scan_with_options(
     path: &Path,
     source: &str,
@@ -227,27 +342,17 @@ pub fn scan_with_options(
         return Calls::default();
     }
     let parsed = match nu_lib_dirs {
-        Some(dirs) => nusage_nu::plan::script_calls_with_lib_dirs(source, path, dirs),
+        Some(dirs) => nusage_nu::script_calls_with_lib_dirs(source, path, dirs),
         None => nusage_nu::script_calls(source, path),
     };
     let mut host = crate::mise_host::Resolver::default();
-    scan_from_calls_with_cache(path, &parsed, texts, facts, &mut host, cache)
-}
-
-/// Scans script calls in `path`, reusing already-parsed [`ScriptCall`]s and a shared [`crate::mise_host::Resolver`].
-pub(crate) fn scan_from_calls(
-    path: &Path,
-    script_calls: &[ScriptCall],
-    texts: &Texts,
-    facts: Option<&SpecContext>,
-    host: &mut crate::mise_host::Resolver,
-) -> Calls {
-    scan_from_calls_with_cache(path, script_calls, texts, facts, host, None)
+    scan_from_calls(path, source, &parsed, texts, facts, &mut host, cache)
 }
 
 /// Scans script calls in `path`, reusing already-parsed [`ScriptCall`]s, a shared [`crate::mise_host::Resolver`], and an optional [`CallsCache`].
-pub(crate) fn scan_from_calls_with_cache(
+pub(crate) fn scan_from_calls(
     path: &Path,
+    source: &str,
     script_calls: &[ScriptCall],
     texts: &Texts,
     facts: Option<&SpecContext>,
@@ -256,11 +361,11 @@ pub(crate) fn scan_from_calls_with_cache(
 ) -> Calls {
     let mut calls = Calls::default();
     let dir = path.parent().unwrap_or(Path::new(""));
-    let mut shadows = BTreeMap::new();
+    let mut shadows: BTreeMap<Vec<String>, Shadow> = BTreeMap::new();
     for call in script_calls {
-        let (call_words, named, words) = match call {
+        let (call_words, head, named, words) = match call {
             ScriptCall::External { head, args } => match named_script(head, args) {
-                Some((call_words, named)) => (call_words, named, args),
+                Some((call_words, named)) => (call_words, head, named, args),
                 None => continue,
             },
             ScriptCall::Run { path: named } => {
@@ -298,20 +403,37 @@ pub(crate) fn scan_from_calls_with_cache(
             .filter(|word| word.span.start >= named.span.end)
             .map(|word| word.text.clone())
             .collect();
+        let quoted_call = is_quoted_span(source, &head.span) || is_quoted_span(source, &named.span);
+        let has_leading_flag = trailing
+            .first()
+            .is_some_and(|word| word.starts_with('-') && word != "-");
         match commands_of(&target, &trailing, texts, facts, host, cache.as_deref_mut()) {
-            Ok(commands) => {
+            Ok((commands, deps)) => {
+                calls.dependencies.extend(deps);
+                let has_subcommand = commands.iter().any(|(subwords, _)| !subwords.is_empty());
                 for (subwords, command) in commands {
+                    let is_root = subwords.is_empty();
                     let mut full_words = Vec::with_capacity(call_words.len() + subwords.len());
                     full_words.extend(call_words.iter().cloned());
                     full_words.extend(subwords);
+                    let has_whitespace_word = full_words
+                        .iter()
+                        .any(|w| w.chars().any(char::is_whitespace));
+                    let shadowable = !quoted_call
+                        && !has_whitespace_word
+                        && !(has_leading_flag && has_subcommand && is_root);
                     let name = full_words.join(" ");
-                    shadows.entry(name.clone()).or_insert(Shadow {
-                        name,
-                        words: full_words,
-                        target: target.clone(),
-                        command,
-                        at: named.span.clone(),
-                    });
+                    shadows
+                        .entry(full_words.clone())
+                        .and_modify(|existing| existing.shadowable |= shadowable)
+                        .or_insert(Shadow {
+                            name,
+                            words: full_words,
+                            target: target.clone(),
+                            command,
+                            at: named.span.clone(),
+                            shadowable,
+                        });
                 }
             }
             Err(err) => calls.findings.push(Finding {
@@ -322,6 +444,12 @@ pub(crate) fn scan_from_calls_with_cache(
     }
     calls.shadows = shadows.into_values().collect();
     calls
+}
+
+fn is_quoted_span(source: &str, span: &Range<usize>) -> bool {
+    source
+        .get(span.clone())
+        .is_some_and(|raw| raw.starts_with(['"', '\'', '`']) || raw.starts_with("r#"))
 }
 
 /// The call's leading words and the word naming its script, for the forms that call a script: a path to one, or `nus` or `nu` with one.
@@ -407,7 +535,8 @@ fn runs_with_nusage(path: &Path, texts: &Texts) -> bool {
     }
 }
 
-/// The command the script is in its tree, and the commands below it, each with the words that select it after the script.
+/// The command the script is in its tree, and the commands below it, each with the words that select it after the script, plus tracked dependency paths (sidecars, included `.kdl` files, and re-exported handler files).
+#[allow(clippy::type_complexity)]
 fn commands_of(
     script: &Path,
     trailing: &[String],
@@ -415,7 +544,7 @@ fn commands_of(
     facts: Option<&SpecContext>,
     host: &mut crate::mise_host::Resolver,
     cache: Option<&mut CallsCache>,
-) -> Result<Vec<(Vec<String>, Command)>, Diagnostic> {
+) -> Result<(Vec<(Vec<String>, Command)>, BTreeSet<PathBuf>), Diagnostic> {
     let (root, path) = place_in_tree(script)?;
     let can_cache = facts.is_none_or(|f| {
         f.usage_env.is_none()
@@ -423,49 +552,58 @@ fn commands_of(
             && f.templates.is_empty()
             && f.task_types.is_empty()
     });
-    let cache_key = if can_cache && let Some(cache_ref) = cache.as_deref() {
-        let fp = tree_fingerprint(&root, script, texts, cache_ref.watch_epoch);
-        let key = (script.to_path_buf(), trailing.to_vec(), fp);
-        if let Some(hit) = cache_ref.commands.get(&key) {
-            return hit.clone();
+    let cache_key = (script.to_path_buf(), trailing.to_vec());
+    if can_cache
+        && let Some(cache_ref) = cache.as_deref()
+        && let Some(entry) = cache_ref.commands.get(&cache_key)
+        && entry.watch_epoch == cache_ref.watch_epoch
+    {
+        let fp = entry_fingerprint(
+            &root,
+            script,
+            &entry.dependencies,
+            texts,
+            cache_ref.watch_epoch,
+        );
+        if fp == entry.fingerprint {
+            return Ok((entry.commands.clone(), entry.dependencies.clone()));
         }
-        Some(key)
-    } else {
-        None
-    };
+    }
 
     let prefix = extract_subcommand_prefix(&root, &path, trailing, texts, facts);
-    let result = (|| {
-        let mut route = crate::route::select_with_host(
-            &root,
-            &path,
-            &prefix,
-            texts,
-            facts,
-            facts.is_none(),
-            host,
-        )?;
-        let tree = route.shadows(texts)?;
-        let depth = path.words().len();
-        Ok(tree
-            .commands
-            .into_iter()
-            .filter(|command| command.path.words().starts_with(path.words()))
-            .filter(|command| {
-                !tree.unresolved.iter().any(|need| {
-                    need.kind != nusage_spec::DependencyKind::Mount
-                        && command.path.words().starts_with(need.command.words())
-                })
+    let mut route =
+        crate::route::select_with_host(&root, &path, &prefix, texts, facts, facts.is_none(), host)?;
+    let mut views = Vec::new();
+    let tree = route.shadows(texts, &mut views)?;
+    let dependencies = collect_route_dependencies(&route, &tree, &views, texts);
+    let depth = path.words().len();
+    let commands: Vec<(Vec<String>, Command)> = tree
+        .commands
+        .into_iter()
+        .filter(|command| command.path.words().starts_with(path.words()))
+        .filter(|command| {
+            !tree.unresolved.iter().any(|need| {
+                need.kind != nusage_spec::DependencyKind::Mount
+                    && command.path.words().starts_with(need.command.words())
             })
-            .filter(|command| command.exported())
-            .map(|command| (command.path.words()[depth..].to_vec(), command))
-            .collect())
-    })();
+        })
+        .filter(|command| command.exported())
+        .map(|command| (command.path.words()[depth..].to_vec(), command))
+        .collect();
 
-    if let (Some(cache_mut), Some(key)) = (cache, cache_key) {
-        cache_mut.commands.insert(key, result.clone());
+    if can_cache && let Some(cache_mut) = cache {
+        let fp = entry_fingerprint(&root, script, &dependencies, texts, cache_mut.watch_epoch);
+        cache_mut.commands.insert(
+            cache_key,
+            CachedCommands {
+                watch_epoch: cache_mut.watch_epoch,
+                fingerprint: fp,
+                dependencies: dependencies.clone(),
+                commands: commands.clone(),
+            },
+        );
     }
-    result
+    Ok((commands, dependencies))
 }
 
 /// Extract leading subcommand words from `trailing`, skipping leading parent/global flags (both boolean flags like `-v` and value-taking flags like `-c foo.toml` or `--config=foo.toml`).
@@ -683,6 +821,7 @@ pub fn definitions(
 }
 
 /// Writes shadow definitions for `calls`, accepting optional explicit `NU_LIB_DIRS` and a [`CallsCache`].
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn definitions_with_options(
     script: &Path,
@@ -696,7 +835,7 @@ pub fn definitions_with_options(
 ) -> Result<Vec<Def>, Diagnostic> {
     let mut host = crate::mise_host::Resolver::default();
     let mut needs_mise_output = false;
-    definitions_with_host_and_options(
+    definitions_with_host(
         script,
         calls,
         paths,
@@ -720,31 +859,6 @@ pub(crate) fn definitions_with_host(
     facts: Option<&SpecContext>,
     host: &mut crate::mise_host::Resolver,
     needs_mise_output: &mut bool,
-) -> Result<Vec<Def>, Diagnostic> {
-    definitions_with_host_and_options(
-        script,
-        calls,
-        paths,
-        texts,
-        modules,
-        facts,
-        host,
-        needs_mise_output,
-        None,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn definitions_with_host_and_options(
-    script: &Path,
-    calls: &mut Calls,
-    paths: Paths,
-    texts: &Texts,
-    modules: &modules::Context,
-    facts: Option<&SpecContext>,
-    host: &mut crate::mise_host::Resolver,
-    needs_mise_output: &mut bool,
     nu_lib_dirs: Option<&[PathBuf]>,
     cache: Option<&mut CallsCache>,
 ) -> Result<Vec<Def>, Diagnostic> {
@@ -754,6 +868,10 @@ pub(crate) fn definitions_with_host_and_options(
     let mut defs = Vec::new();
     let mut kept = Vec::new();
     for shadow in std::mem::take(&mut calls.shadows) {
+        if !shadow.shadowable {
+            kept.push(shadow);
+            continue;
+        }
         match writer.def(&shadow) {
             Ok(def) => {
                 defs.push(def);
@@ -846,7 +964,7 @@ impl<'a> Writer<'a> {
         let wants_nu_calls = source.contains(".nu");
         let parsed_calls = if wants_modules || wants_nu_calls {
             match self.nu_lib_dirs {
-                Some(dirs) => nusage_nu::plan::script_calls_with_lib_dirs(&source, &script, dirs),
+                Some(dirs) => nusage_nu::script_calls_with_lib_dirs(&source, &script, dirs),
                 None => nusage_nu::script_calls(&source, &script),
             }
         } else {
@@ -864,8 +982,9 @@ impl<'a> Writer<'a> {
             body.extend(modules::statements(&imports));
         }
         let nested = if wants_nu_calls {
-            scan_from_calls_with_cache(
+            scan_from_calls(
                 &script,
+                &source,
                 &parsed_calls,
                 self.texts,
                 self.facts,
@@ -886,7 +1005,11 @@ impl<'a> Writer<'a> {
                 finding.message
             ))));
         }
-        let shadows = nested.shadows;
+        let shadows: Vec<_> = nested
+            .shadows
+            .into_iter()
+            .filter(|shadow| shadow.shadowable)
+            .collect();
         if self.chain.contains(&script) {
             // Met again: Nushell finds its calls among the definitions around it.
             for shadow in &shadows {
@@ -923,8 +1046,13 @@ impl<'a> Writer<'a> {
             || source.contains("overlay")
         {
             match self.cache.as_deref_mut() {
-                Some(cache) => cache.script_bindings(&script, &source)?,
-                None => nusage_nu::script_bindings_at(&script, &source)?,
+                Some(cache) => cache.script_bindings(&script, &source, self.nu_lib_dirs)?,
+                None => match self.nu_lib_dirs {
+                    Some(dirs) => {
+                        nusage_nu::script_bindings_at_with_lib_dirs(&script, &source, dirs)?
+                    }
+                    None => nusage_nu::script_bindings_at(&script, &source)?,
+                },
             }
         } else {
             nusage_nu::ScriptBindings {
@@ -1050,6 +1178,7 @@ fn script_of(command: &Command) -> Result<PathBuf, Unwritten> {
 fn names(shadows: &[Shadow]) -> Vec<(String, PathBuf)> {
     shadows
         .iter()
+        .filter(|shadow| shadow.shadowable)
         .map(|shadow| (shadow.name.clone(), shadow.target.clone()))
         .collect()
 }
@@ -1339,6 +1468,157 @@ mod tests {
             .find(|s| s.target == dir.join("my script.nu"))
             .unwrap();
         assert_eq!(updated.command.positionals[0].usage_name, "count");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn quoted_paths_and_leading_flags_skip_broken_defs_while_resolving_errors() {
+        let dir = scripts(&[
+            (
+                "my script.nu",
+                "#!/usr/bin/env nus\n#USAGE arg \"<who>\"\n#NUSAGE nusage-error \"SpacedFail\"\n{_tag: \"Ok\", value: $usage.args.who}\n",
+            ),
+            (
+                "tool/mod.nu",
+                "#!/usr/bin/env nus\n#USAGE flag \"-v --verbose\" global=#true\n1\n",
+            ),
+            (
+                "tool/deploy.nu",
+                "#!/usr/bin/env nus\n#USAGE arg \"<target>\"\n#NUSAGE nusage-error \"DeployFail\"\n{_tag: \"Ok\", value: $usage.args.target}\n",
+            ),
+            (
+                "caller.nu",
+                "#!/usr/bin/env nus\n\
+                 match (nu \"./my script.nu\" world) { { _tag: \"Ok\", value: $v } => $v }\n\
+                 match (`./my script.nu` world) { { _tag: \"Ok\", value: $v } => $v }\n\
+                 match (./tool/mod.nu -v deploy prod) { { _tag: \"Ok\", value: $v } => $v }\n",
+            ),
+        ]);
+        let caller = dir.join("caller.nu");
+        let source = std::fs::read_to_string(&caller).unwrap();
+        let (defs, findings) = written(&caller);
+        assert!(findings.is_empty(), "{findings:?}");
+        assert!(
+            defs.iter()
+                .all(|d| !d.contains("my script.nu") && !d.starts_with("def \"./tool/mod.nu\" [")),
+            "quoted/spaced paths and root def on leading-flag subcommand call must not emit broken Nu defs: {defs:?}"
+        );
+        assert!(
+            defs.iter()
+                .any(|d| d.starts_with("def \"./tool/mod.nu deploy\"")),
+            "expected subcommand shadow def for ./tool/mod.nu deploy: {defs:?}"
+        );
+
+        // Full prelude analysis must parse with zero Nu syntax errors and still diagnose missing error arms!
+        let analysis = crate::prelude::analyze(&caller, &source, &Texts::new()).unwrap();
+        assert!(
+            analysis.syntax_errors.is_empty(),
+            "expected zero Nu syntax errors: {:?}",
+            analysis.syntax_errors
+        );
+        assert!(
+            analysis.error_diagnostics.iter().any(
+                |d| d.code == "non_exhaustive_result_match" && d.message.contains("SpacedFail")
+            ),
+            "expected SpacedFail diagnostic: {:?}",
+            analysis.error_diagnostics
+        );
+        assert!(
+            analysis.error_diagnostics.iter().any(
+                |d| d.code == "non_exhaustive_result_match" && d.message.contains("DeployFail")
+            ),
+            "expected DeployFail diagnostic across leading -v flag: {:?}",
+            analysis.error_diagnostics
+        );
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn calls_cache_refreshes_on_unsaved_included_kdl_and_reexported_handler_and_prunes_epochs() {
+        let dir = scripts(&[
+            ("shared/common.kdl", "cmd \"show\" { flag \"--old\" }\n"),
+            ("shared/show.nu", "export def main [u] { $u.flags.old }\n"),
+            (
+                "sub/callee.nu",
+                "#!/usr/bin/env nus\n#USAGE subcommand_required #true\n#USAGE include file=\"../shared/common.kdl\"\nexport use ../shared/show.nu\n",
+            ),
+            ("caller.nu", "#!/usr/bin/env nus\n./sub/callee.nu show\n"),
+        ]);
+        let caller = dir.join("caller.nu");
+        let source = std::fs::read_to_string(&caller).unwrap();
+        let common_kdl = dir.join("shared/common.kdl");
+        let impl_nu = dir.join("shared/show.nu");
+
+        let mut cache = CallsCache::default();
+        let first = scan_with_options(
+            &caller,
+            &source,
+            &Texts::new(),
+            None,
+            None,
+            Some(&mut cache),
+        );
+        assert!(first.findings.is_empty(), "{:?}", first.findings);
+        assert!(
+            first.dependencies.contains(&common_kdl) && first.dependencies.contains(&impl_nu),
+            "expected included kdl & re-exported handler in dependencies: {:?}",
+            first.dependencies
+        );
+        assert!(
+            first.shadows[0]
+                .command
+                .flags
+                .iter()
+                .any(|f| f.key == "old")
+        );
+        let initial_entries = cache.commands.len();
+
+        // Unsaved edit to included `.kdl` in `texts` must immediately bypass stale cache entry.
+        let mut unsaved_kdl = Texts::new();
+        unsaved_kdl.insert(
+            common_kdl.clone(),
+            "cmd \"show\" { flag \"--fresh\" }\n".into(),
+        );
+        unsaved_kdl.insert(
+            impl_nu.clone(),
+            "export def main [u] { $u.flags.fresh }\n".into(),
+        );
+        let refreshed =
+            scan_with_options(&caller, &source, &unsaved_kdl, None, None, Some(&mut cache));
+        assert!(refreshed.findings.is_empty(), "{:?}", refreshed.findings);
+        assert!(
+            refreshed.shadows[0]
+                .command
+                .flags
+                .iter()
+                .any(|f| f.key == "fresh"),
+            "expected refreshed flag from unsaved included kdl: {:?}",
+            refreshed.shadows[0].command.flags
+        );
+        // Updating the entry replaces it in-place rather than growing unboundedly.
+        assert_eq!(cache.commands.len(), initial_entries);
+
+        // Unsaved edit to re-exported handler `.nu` (introducing an invalid field read) must also invalidate cache.
+        let mut bad_handler = Texts::new();
+        bad_handler.insert(
+            impl_nu.clone(),
+            "export def main [u] { $u.flags.nonexistent }\n".into(),
+        );
+        let with_bad_handler =
+            scan_with_options(&caller, &source, &bad_handler, None, None, Some(&mut cache));
+        assert!(
+            !with_bad_handler.findings.is_empty(),
+            "expected finding from unsaved broken re-exported handler"
+        );
+
+        // `invalidate_path` on a dependency removes the dependent entry.
+        cache.invalidate_path(&impl_nu);
+        assert!(
+            cache.commands.is_empty(),
+            "invalidate_path on dependency must prune dependent cache entry"
+        );
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
