@@ -7,6 +7,7 @@ use nu_protocol::ast::{
     Argument, Assignment, Block, Call, Expr, Expression, ExternalArgument, ListItem, Operator,
     PathMember, PipelineRedirection, RecordItem, RedirectionTarget,
 };
+use nu_protocol::engine::StateWorkingSet;
 use nu_protocol::{BlockId, DeclId, Type, VarId};
 use nusage_spec::EffectKind;
 
@@ -335,7 +336,7 @@ fn walk_redirection(
     for target in &targets[..count] {
         if let RedirectionTarget::File { expr, span, .. } = target {
             walk_expr(ctx, expr, guard, state);
-            let typed_path = static_builtin_path(expr);
+            let typed_path = static_builtin_path(&ctx.prog.working_set, expr);
             let ext = typed_path
                 .as_ref()
                 .is_external("redirection", ctx.workspace_root);
@@ -583,15 +584,128 @@ pub(crate) fn static_literal_string(expr: &Expression) -> Option<String> {
     }
 }
 
-pub(crate) fn static_builtin_path(expr: &Expression) -> OwnedBuiltinPath {
+fn expr_var_id(expr: &Expression) -> Option<VarId> {
     match &expr.expr {
-        Expr::Keyword(kw) => static_builtin_path(&kw.expr),
-        Expr::AttributeBlock(ab) => static_builtin_path(&ab.item),
-        Expr::Collect(_, inner) => static_builtin_path(inner),
+        Expr::Var(vid) => Some(*vid),
+        Expr::FullCellPath(fcp) if fcp.tail.is_empty() => expr_var_id(&fcp.head),
+        Expr::Collect(_, inner) => expr_var_id(inner),
+        _ => None,
+    }
+}
+
+fn static_subexpr_glob_path(
+    working_set: &StateWorkingSet<'_>,
+    bid: BlockId,
+) -> Option<OwnedBuiltinPath> {
+    let block = working_set.get_block(bid);
+    match block.pipelines.as_slice() {
+        // Single-stage parenthesized literal or glob expression: `(<expr>)`.
+        [p] if p.elements.len() == 1 => {
+            let inner = static_builtin_path(working_set, &p.elements[0].expr);
+            (!matches!(inner, OwnedBuiltinPath::Dynamic)).then_some(inner)
+        }
+        // Expanding glob cast: `("..." | into glob)`.
+        [p] if p.elements.len() == 2 => {
+            let Expr::Call(call) = &p.elements[1].expr.expr else {
+                return None;
+            };
+            if working_set.get_decl(call.decl_id).name() != "into glob"
+                || !call.arguments.is_empty()
+            {
+                return None;
+            }
+            let s = static_literal_string(&p.elements[0].expr)?;
+            Some(OwnedBuiltinPath::Glob(s))
+        }
+        // Synthetic non-expanding glob helper `(def <fn> [x: glob] { $x }; <fn> "...")` or
+        // `let` glob binding `(let <v>: glob = "..."; $<v>)`.
+        [setup, ret] if setup.elements.len() == 1 && ret.elements.len() == 1 => {
+            let setup_expr = match &setup.elements[0].expr.expr {
+                Expr::Keyword(kw) => &kw.expr,
+                _ => &setup.elements[0].expr,
+            };
+            let Expr::Call(setup_call) = &setup_expr.expr else {
+                return None;
+            };
+            let setup_name = working_set.get_decl(setup_call.decl_id).name();
+            if setup_name == "def" {
+                let Expr::Call(ret_call) = &ret.elements[0].expr.expr else {
+                    return None;
+                };
+                let decl = working_set.get_decl(ret_call.decl_id);
+                let helper_bid = decl.block_id()?;
+                let helper_blk = working_set.get_block(helper_bid);
+                let sig = &helper_blk.signature;
+                if sig.required_positional.len() != 1
+                    || !sig.optional_positional.is_empty()
+                    || sig.rest_positional.is_some()
+                    || ret_call.arguments.len() != 1
+                {
+                    return None;
+                }
+                let param_var_id = sig.required_positional[0].var_id?;
+                let [hp] = helper_blk.pipelines.as_slice() else {
+                    return None;
+                };
+                let [he] = hp.elements.as_slice() else {
+                    return None;
+                };
+                if expr_var_id(&he.expr) != Some(param_var_id) {
+                    return None;
+                }
+                let Argument::Positional(arg_e) = &ret_call.arguments[0] else {
+                    return None;
+                };
+                return Some(static_builtin_path(working_set, arg_e));
+            }
+            if setup_name == "let" {
+                let lhs = setup_call.positional_iter().next()?;
+                let rhs = setup_call.positional_iter().nth(1)?;
+                let Expr::VarDecl(vid) = lhs.expr else {
+                    return None;
+                };
+                if expr_var_id(&ret.elements[0].expr) != Some(vid) {
+                    return None;
+                }
+                let var_ty = &working_set.get_variable(vid).ty;
+                if *var_ty == Type::Glob {
+                    // In Nu 0.117 `let x: glob = <expr>` preserves an existing `Value::Glob`'s
+                    // `no_expand` flag and coerces `Value::String` to expanding (`no_expand: false`).
+                    return match &rhs.expr {
+                        Expr::GlobPattern(s, true) => Some(OwnedBuiltinPath::Literal(s.clone())),
+                        Expr::GlobPattern(s, false) => Some(OwnedBuiltinPath::Glob(s.clone())),
+                        _ => {
+                            let s = static_literal_string(rhs)?;
+                            Some(OwnedBuiltinPath::Glob(s))
+                        }
+                    };
+                }
+                return Some(static_builtin_path(working_set, rhs));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn static_builtin_path(
+    working_set: &StateWorkingSet<'_>,
+    expr: &Expression,
+) -> OwnedBuiltinPath {
+    match &expr.expr {
+        Expr::Keyword(kw) => static_builtin_path(working_set, &kw.expr),
+        Expr::AttributeBlock(ab) => static_builtin_path(working_set, &ab.item),
+        Expr::Collect(_, inner) => static_builtin_path(working_set, inner),
+        Expr::FullCellPath(fcp) if fcp.tail.is_empty() => {
+            static_builtin_path(working_set, &fcp.head)
+        }
         Expr::GlobPattern(s, false) if has_nu_glob_wildcards(s) => {
             OwnedBuiltinPath::Glob(s.clone())
         }
         Expr::GlobInterpolation(_, false) => OwnedBuiltinPath::Dynamic,
+        Expr::Subexpression(bid) => {
+            static_subexpr_glob_path(working_set, *bid).unwrap_or(OwnedBuiltinPath::Dynamic)
+        }
         _ => {
             static_literal_string(expr).map_or(OwnedBuiltinPath::Dynamic, OwnedBuiltinPath::Literal)
         }
@@ -1384,7 +1498,7 @@ fn walk_call(
     for arg in &call.arguments {
         match arg {
             Argument::Positional(e) | Argument::Unknown(e) => {
-                pos_paths.push(static_builtin_path(e));
+                pos_paths.push(static_builtin_path(&ctx.prog.working_set, e));
                 for bid in collect_expr_closures(ctx, e) {
                     if !arg_closures.contains(&bid) {
                         arg_closures.push(bid);
@@ -1429,9 +1543,9 @@ fn walk_call(
                     &long.item,
                     short.as_ref().map(|s| s.item.as_str()),
                 ) {
-                    let path = val
-                        .as_ref()
-                        .map_or(OwnedBuiltinPath::Dynamic, static_builtin_path);
+                    let path = val.as_ref().map_or(OwnedBuiltinPath::Dynamic, |e| {
+                        static_builtin_path(&ctx.prog.working_set, e)
+                    });
                     match flag_kind {
                         FsNamedFlag::Read => extra_reads.push(path),
                         FsNamedFlag::Write => extra_writes.push(path),

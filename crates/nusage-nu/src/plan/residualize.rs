@@ -14,7 +14,7 @@ use nu_protocol::{BlockId, CompareTypes, DeclId, Record, Span, Type, Value, VarI
 use nusage_spec::{EffectKind, InputSpec};
 use serde_json::Value as JVal;
 
-use super::analyze::{expr_is_single_non_glob_token, try_format_nu_type};
+use super::analyze::{expr_is_single_non_glob_token, static_builtin_path, try_format_nu_type};
 use super::catalog::{
     BuiltinPath, EffectCatalog, FsNamedFlag, OwnedBuiltinPath, UNKNOWN_SPREAD_ARG,
     accepts_optional_closure_callback, classify_effects, classify_fs_named_flag,
@@ -237,7 +237,7 @@ impl AbsVal {
                     } else {
                         UNKNOWN_SPREAD_ARG.into()
                     });
-                    match self.try_to_nu_expr() {
+                    match self.try_to_nu_expr(state) {
                         Ok(expr_text) => {
                             // A bare NUON unit literal would become text in an external call, and a
                             // command/subexpression/pipeline must stay parenthesized as a single
@@ -263,23 +263,28 @@ impl AbsVal {
         }
     }
 
-    fn try_to_nu_expr(&self) -> Result<String, String> {
+    fn can_serialize_nu_expr(&self) -> bool {
         match self {
-            Self::Known(Value::Glob {
-                val,
-                no_expand: false,
-                ..
-            }) if has_nu_glob_wildcards(val)
-                || is_nu_tilde_path(val)
-                || has_nu_multidot_segment(val) =>
-            {
-                Ok(format!(
-                    "({} | into glob)",
-                    serde_json::to_string(val).unwrap_or_else(|_| format!("\"{val}\""))
-                ))
+            Self::Known(v) => value_can_serialize(v),
+            Self::CellPath(source) => !source.trim().is_empty(),
+            Self::GlobInterp(source) => !source.is_empty(),
+            Self::Unknown(Some(s))
+            | Self::Record {
+                source: Some(s), ..
             }
-            Self::Known(v) => crate::try_default_text(v)
-                .map_err(|err| format!("runtime value cannot be serialized as NUON: {err}")),
+            | Self::List {
+                source: Some(s), ..
+            } => !s.is_empty(),
+            Self::Unknown(None)
+            | Self::Record { source: None, .. }
+            | Self::List { source: None, .. } => false,
+            Self::Closure { .. } => true,
+        }
+    }
+
+    fn try_to_nu_expr(&self, state: &mut PevalState) -> Result<String, String> {
+        match self {
+            Self::Known(v) => serialize_nu_value(v, state),
             Self::CellPath(source) => {
                 let trimmed = source.trim();
                 if trimmed.is_empty() {
@@ -303,6 +308,91 @@ impl AbsVal {
             }
             Self::Closure { source, .. } => Ok(source.clone()),
         }
+    }
+}
+
+/// Format any Rust string as an explicit Nushell double-quoted string literal (`"..."`) without interpolation, so it always parses as `Expr::String` (in expression position) or `Expr::GlobPattern(_, /* no_expand = */ true)` (in `SyntaxShape::GlobPattern` position).
+fn nu_double_quoted_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn value_contains_glob(v: &Value) -> bool {
+    match v {
+        Value::Glob { .. } => true,
+        Value::List { vals, .. } => vals.iter().any(value_contains_glob),
+        Value::Record { val, .. } => val.values().any(value_contains_glob),
+        _ => false,
+    }
+}
+
+fn value_can_serialize(v: &Value) -> bool {
+    match v {
+        Value::Glob { .. } => true,
+        Value::List { vals, .. } if value_contains_glob(v) => vals.iter().all(value_can_serialize),
+        Value::Record { val, .. } if value_contains_glob(v) => {
+            val.values().all(value_can_serialize)
+        }
+        other => crate::try_default_text(other).is_ok(),
+    }
+}
+
+/// Serialize a concrete Nushell [`Value`] into a replayable Nu expression, preserving `Value::Glob` runtime types and their exact `no_expand` flag (even for plain strings without glob metacharacters, and inside nested lists/records).
+fn serialize_nu_value(v: &Value, state: &mut PevalState) -> Result<String, String> {
+    match v {
+        Value::Glob {
+            val,
+            no_expand: false,
+            ..
+        } => Ok(format!("({} | into glob)", nu_double_quoted_string(val))),
+        Value::Glob {
+            val,
+            no_expand: true,
+            ..
+        } => {
+            let fn_name = state.fresh_temp_decl();
+            Ok(format!(
+                "(def {fn_name} [x: glob] {{ $x }}; {fn_name} {})",
+                nu_double_quoted_string(val)
+            ))
+        }
+        Value::List { vals, .. } if value_contains_glob(v) => {
+            let mut items = Vec::with_capacity(vals.len());
+            for item in vals {
+                items.push(serialize_nu_value(item, state)?);
+            }
+            Ok(format!("[{}]", items.join(", ")))
+        }
+        Value::Record { val, .. } if value_contains_glob(v) => {
+            let mut pairs = Vec::with_capacity(val.len());
+            for (k, item) in val.iter() {
+                pairs.push(format!(
+                    "{}: {}",
+                    nu_double_quoted_string(k),
+                    serialize_nu_value(item, state)?
+                ));
+            }
+            Ok(format!("{{{}}}", pairs.join(", ")))
+        }
+        other => crate::try_default_text(other)
+            .map_err(|err| format!("runtime value cannot be serialized as NUON: {err}")),
     }
 }
 
@@ -338,12 +428,239 @@ struct PevalState {
     folded_const_calls: usize,
     statements: Vec<String>,
     diagnostics: Vec<PlanDiagnostic>,
+    used_var_names: HashSet<String>,
+    used_decl_names: HashSet<String>,
+    temp_var_counter: usize,
+    temp_decl_counter: usize,
 }
 
 impl PevalState {
+    fn for_program(prog: &ParsedProgram<'_>) -> Self {
+        let mut state = Self::default();
+        seed_used_names_from_program(prog, &mut state.used_var_names, &mut state.used_decl_names);
+        state
+    }
+
+    fn fresh_temp_var(&mut self) -> String {
+        loop {
+            let candidate = format!("__nusage_arg_{}", self.temp_var_counter);
+            self.temp_var_counter += 1;
+            if self.used_var_names.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
+    }
+
+    fn fresh_temp_decl(&mut self) -> String {
+        loop {
+            let candidate = format!("__nusage_glob_{}", self.temp_decl_counter);
+            self.temp_decl_counter += 1;
+            if self.used_decl_names.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
+    }
+
     fn push_unsupported(&mut self, reason: String) {
         if !reason.is_empty() && !self.unsupported_reasons.contains(&reason) {
             self.unsupported_reasons.push(reason);
+        }
+    }
+}
+
+fn record_var_name(raw: &str, out: &mut HashSet<String>) {
+    let clean = raw
+        .split(':')
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .trim_start_matches('$');
+    if !clean.is_empty() {
+        out.insert(clean.to_string());
+    }
+}
+
+fn collect_pattern_var_names(
+    prog: &ParsedProgram<'_>,
+    pat: &MatchPattern,
+    out: &mut HashSet<String>,
+) {
+    match &pat.pattern {
+        Pattern::Variable(_) => record_var_name(&prog.span_text(pat.span), out),
+        Pattern::Rest(_) => record_var_name(prog.span_text(pat.span).trim_start_matches(".."), out),
+        Pattern::List(items) | Pattern::Or(items) => {
+            for item in items {
+                collect_pattern_var_names(prog, item, out);
+            }
+        }
+        Pattern::Record(entries) => {
+            for (_, item) in entries {
+                collect_pattern_var_names(prog, item, out);
+            }
+        }
+        Pattern::Expression(expr) => collect_expr_var_names(prog, expr, out),
+        Pattern::Value(_) | Pattern::IgnoreValue | Pattern::IgnoreRest | Pattern::Garbage => {}
+    }
+    if let Some(guard) = &pat.guard {
+        collect_expr_var_names(prog, guard, out);
+    }
+}
+
+fn collect_expr_var_names(prog: &ParsedProgram<'_>, expr: &Expression, out: &mut HashSet<String>) {
+    match &expr.expr {
+        Expr::Var(_) | Expr::VarDecl(_) => record_var_name(&prog.span_text(expr.span), out),
+        Expr::FullCellPath(fcp) => collect_expr_var_names(prog, &fcp.head, out),
+        Expr::Keyword(kw) => collect_expr_var_names(prog, &kw.expr, out),
+        Expr::AttributeBlock(ab) => collect_expr_var_names(prog, &ab.item, out),
+        Expr::UnaryNot(inner) | Expr::Collect(_, inner) => collect_expr_var_names(prog, inner, out),
+        Expr::BinaryOp(lhs, _, rhs) => {
+            collect_expr_var_names(prog, lhs, out);
+            collect_expr_var_names(prog, rhs, out);
+        }
+        Expr::StringInterpolation(parts) | Expr::GlobInterpolation(parts, _) => {
+            for p in parts {
+                collect_expr_var_names(prog, p, out);
+            }
+        }
+        Expr::List(items) => {
+            for item in items {
+                collect_expr_var_names(prog, item.expr(), out);
+            }
+        }
+        Expr::Record(items) => {
+            for item in items {
+                match item {
+                    RecordItem::Pair(k, v) => {
+                        collect_expr_var_names(prog, k, out);
+                        collect_expr_var_names(prog, v, out);
+                    }
+                    RecordItem::Spread(_, e) => collect_expr_var_names(prog, e, out),
+                }
+            }
+        }
+        Expr::Table(tbl) => {
+            for col in tbl.columns.iter() {
+                collect_expr_var_names(prog, col, out);
+            }
+            for row in tbl.rows.iter() {
+                for cell in row.iter() {
+                    collect_expr_var_names(prog, cell, out);
+                }
+            }
+        }
+        Expr::Range(r) => {
+            if let Some(f) = &r.from {
+                collect_expr_var_names(prog, f, out);
+            }
+            if let Some(n) = &r.next {
+                collect_expr_var_names(prog, n, out);
+            }
+            if let Some(t) = &r.to {
+                collect_expr_var_names(prog, t, out);
+            }
+        }
+        Expr::Call(call) => {
+            for arg in &call.arguments {
+                match arg {
+                    Argument::Positional(e)
+                    | Argument::Unknown(e)
+                    | Argument::Spread(e)
+                    | Argument::Named((_, _, Some(e))) => collect_expr_var_names(prog, e, out),
+                    Argument::Named((_, _, None)) => {}
+                }
+            }
+        }
+        Expr::ExternalCall(head, args) => {
+            collect_expr_var_names(prog, head, out);
+            for arg in args {
+                match arg {
+                    ExternalArgument::Regular(e) | ExternalArgument::Spread(e) => {
+                        collect_expr_var_names(prog, e, out);
+                    }
+                }
+            }
+        }
+        Expr::MatchBlock(arms) => {
+            for (pat, body) in arms {
+                collect_pattern_var_names(prog, pat, out);
+                collect_expr_var_names(prog, body, out);
+            }
+        }
+        Expr::ValueWithUnit(vu) => collect_expr_var_names(prog, &vu.expr, out),
+        _ => {}
+    }
+}
+
+fn collect_block_var_names(prog: &ParsedProgram<'_>, block: &Block, out: &mut HashSet<String>) {
+    for p in block
+        .signature
+        .required_positional
+        .iter()
+        .chain(block.signature.optional_positional.iter())
+        .chain(block.signature.rest_positional.iter())
+    {
+        record_var_name(&p.name, out);
+    }
+    for f in &block.signature.named {
+        record_var_name(&f.long, out);
+    }
+    for pipeline in &block.pipelines {
+        for elem in &pipeline.elements {
+            collect_expr_var_names(prog, &elem.expr, out);
+            if let Some(redir) = &elem.redirection {
+                match redir {
+                    PipelineRedirection::Single {
+                        target: RedirectionTarget::File { expr, .. },
+                        ..
+                    } => collect_expr_var_names(prog, expr, out),
+                    PipelineRedirection::Separate { out: o, err: e } => {
+                        if let RedirectionTarget::File { expr, .. } = o {
+                            collect_expr_var_names(prog, expr, out);
+                        }
+                        if let RedirectionTarget::File { expr, .. } = e {
+                            collect_expr_var_names(prog, expr, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn seed_used_names_from_program(
+    prog: &ParsedProgram<'_>,
+    used_vars: &mut HashSet<String>,
+    used_decls: &mut HashSet<String>,
+) {
+    for reserved in ["in", "env", "nu", "usage", "mise"] {
+        used_vars.insert(reserved.to_string());
+    }
+    for i in 0..prog.working_set.num_vars() {
+        let var = prog.working_set.get_variable(VarId::new(i));
+        if let Some(name) = &var.name
+            && let Ok(text) = std::str::from_utf8(name)
+        {
+            record_var_name(text, used_vars);
+        }
+        if var.declaration_span.end > var.declaration_span.start {
+            let text =
+                String::from_utf8_lossy(prog.working_set.get_span_contents(var.declaration_span));
+            record_var_name(&text, used_vars);
+        }
+    }
+    for i in 0..prog.working_set.num_blocks() {
+        let block = prog.working_set.get_block(BlockId::new(i));
+        collect_block_var_names(prog, block, used_vars);
+    }
+    collect_block_var_names(prog, &prog.root_block, used_vars);
+    for i in 0..prog.working_set.num_decls() {
+        let name = prog.working_set.get_decl(DeclId::new(i)).name();
+        if !name.is_empty() {
+            used_decls.insert(name.to_string());
+            if let Some(first) = name.split_whitespace().next() {
+                used_decls.insert(first.to_string());
+            }
         }
     }
 }
@@ -463,7 +780,7 @@ pub(crate) fn partial_eval(
         initial_files.insert(std::path::absolute(f).unwrap_or_else(|_| f.clone()));
     }
 
-    let mut state = PevalState::default();
+    let mut state = PevalState::for_program(prog);
     let mut ctx = PevalCtx {
         prog,
         usage: &usage_record,
@@ -532,17 +849,15 @@ pub(crate) fn partial_eval(
                         .into(),
                 );
             }
-            AbsVal::CellPath(_) => match last_val.try_to_nu_expr() {
+            AbsVal::CellPath(_) => match last_val.try_to_nu_expr(&mut state) {
                 Ok(text) => state.statements.push(text),
                 Err(reason) => state.push_unsupported(reason),
             },
             AbsVal::Known(v) if !v.is_nothing() => {
                 // A preceding effect does not consume the return value.
-                match crate::try_default_text(v) {
+                match last_val.try_to_nu_expr(&mut state) {
                     Ok(text) => state.statements.push(text),
-                    Err(err) => state.push_unsupported(format!(
-                        "script returns a runtime value that cannot be serialized as NUON: {err}"
-                    )),
+                    Err(reason) => state.push_unsupported(reason),
                 }
             }
             AbsVal::Known(_) => {
@@ -808,7 +1123,7 @@ fn eval_block_ref(
     if local && state.statements.len() > start {
         let mut pipelines = state.statements.split_off(start);
         if !last_emitted {
-            match last.try_to_nu_expr() {
+            match last.try_to_nu_expr(state) {
                 Ok(text) => pipelines.push(text),
                 Err(reason) => {
                     state.push_unsupported(reason);
@@ -862,6 +1177,9 @@ fn eval_pipeline(
                     (call.positional_iter().next(), call.positional_iter().nth(1))
                 {
                     let (vid, vname) = var_decl_info(ctx, lhs);
+                    if let Some(vn) = vname.as_deref() {
+                        state.used_var_names.insert(vn.to_string());
+                    }
                     let (declared_ty, is_explicit_ty) =
                         binding_type_annotation(ctx, lhs, rhs.span.start, vid);
                     let enforced_ty = declared_ty.as_ref().filter(|t| **t != Type::Any);
@@ -874,15 +1192,19 @@ fn eval_pipeline(
 
                     // Apply Nu's runtime `StoreVariable` type check and `: glob` coercion on
                     // concrete values so folding never erases a `type_mismatch` or drops glob
-                    // conversion.
+                    // conversion (preserving an existing `Value::Glob`'s `no_expand` flag).
                     let mut known_type_rejected = false;
                     if let AbsVal::Known(ref v) = val
                         && let Some(ty) = enforced_ty
                     {
                         if *ty == Type::Glob {
                             match v {
-                                Value::String { val: s, .. } | Value::Glob { val: s, .. } => {
+                                Value::String { val: s, .. } => {
                                     val = AbsVal::Known(Value::glob(s.clone(), false, v.span()));
+                                }
+                                Value::Glob { .. } => {
+                                    // Nu's `Instruction::GlobFrom` leaves an existing `Value::Glob`
+                                    // untouched, preserving its `no_expand` flag.
                                 }
                                 _ => {
                                     known_type_rejected = true;
@@ -930,7 +1252,7 @@ fn eval_pipeline(
                         if !emitted_inlined
                             && let Some(suffix) = type_suffix.as_deref()
                             && let Some(vn) = vname.as_deref()
-                            && let Ok(s) = val.try_to_nu_expr()
+                            && let Ok(s) = val.try_to_nu_expr(state)
                             && !s.is_empty()
                         {
                             let stmt = format!("{name} {vn}{suffix} = {s}");
@@ -962,7 +1284,7 @@ fn eval_pipeline(
                         } else if !emitted_binding
                             && !had_effects
                             && !needs_runtime_type_check
-                            && val.try_to_nu_expr().is_ok()
+                            && val.can_serialize_nu_expr()
                         {
                             scope.set(vid, val);
                         } else if let Some(vn) = vname.as_ref() {
@@ -1013,22 +1335,20 @@ fn eval_pipeline(
                 && idx > 0
                 && let Some(prev) = &pipe_in
             {
-                match prev.try_to_nu_expr() {
+                match prev.try_to_nu_expr(state) {
                     Ok(text) => residual_stages.push((text, prev_pipe_op)),
                     Err(reason) => state.push_unsupported(reason),
                 }
             }
             let stage_head = match &next {
-                AbsVal::Known(v) => match crate::try_default_text(v) {
+                AbsVal::Known(v) => match serialize_nu_value(v, state) {
                     Ok(text) => Some(format!("echo {text}")),
-                    Err(err) => {
-                        state.push_unsupported(format!(
-                            "redirected value cannot be serialized as NUON: {err}"
-                        ));
+                    Err(reason) => {
+                        state.push_unsupported(reason);
                         None
                     }
                 },
-                other => match other.try_to_nu_expr() {
+                other => match other.try_to_nu_expr(state) {
                     Ok(text) => Some(text),
                     Err(reason) => {
                         state.push_unsupported(reason);
@@ -1062,7 +1382,7 @@ fn eval_pipeline(
                     && idx > 0
                     && let Some(prev) = &pipe_in
                 {
-                    match prev.try_to_nu_expr() {
+                    match prev.try_to_nu_expr(state) {
                         Ok(text) => residual_stages.push((text, prev_pipe_op)),
                         Err(reason) => state.push_unsupported(reason),
                     }
@@ -1082,7 +1402,7 @@ fn eval_pipeline(
                     && idx > 0
                     && let Some(prev) = &pipe_in
                 {
-                    match prev.try_to_nu_expr() {
+                    match prev.try_to_nu_expr(state) {
                         Ok(text) => residual_stages.push((text, prev_pipe_op)),
                         Err(reason) => state.push_unsupported(reason),
                     }
@@ -1142,7 +1462,7 @@ fn residual_composite(
         }
         let range = part.span.start - expr.span.start..part.span.end - expr.span.start;
         let original = &source[range.clone()];
-        let mut text = match value.try_to_nu_expr() {
+        let mut text = match value.try_to_nu_expr(state) {
             Ok(text) => text,
             Err(reason) => {
                 state.push_unsupported(reason);
@@ -1475,7 +1795,7 @@ fn eval_expr(
             if let Some(b) = v.as_bool() {
                 AbsVal::Known(Value::bool(!b, Span::unknown()))
             } else {
-                match v.try_to_nu_expr() {
+                match v.try_to_nu_expr(state) {
                     Ok(text) => AbsVal::Unknown(Some(format!("not ({text})"))),
                     Err(reason) => {
                         state.push_unsupported(reason);
@@ -1758,7 +2078,7 @@ fn eval_external_call(
                         );
                     }
                 } else {
-                    match v.try_to_nu_expr() {
+                    match v.try_to_nu_expr(state) {
                         Ok(text) => residual_args.push(format_spread_arg(&text)),
                         Err(reason) => state.push_unsupported(reason),
                     }
@@ -1798,7 +2118,7 @@ fn eval_external_call(
     let Some(bin) = static_bin else {
         // Executing any external command updates `$env.LAST_EXIT_CODE` at runtime.
         state.mutated_env_keys.insert("last_exit_code".into());
-        let head_src = match head_val.try_to_nu_expr() {
+        let head_src = match head_val.try_to_nu_expr(state) {
             Ok(text) => text,
             Err(reason) => {
                 state.push_unsupported(reason);
@@ -1975,17 +2295,17 @@ fn eval_call(
     let mut pos_is_spread: Vec<bool> = Vec::new();
     let mut pos_is_cell_path: Vec<bool> = Vec::new();
     let mut pos_is_single_non_glob: Vec<bool> = Vec::new();
-    let mut pos_arg_types: Vec<Type> = Vec::new();
+    let mut pos_arg_exprs: Vec<Option<&Expression>> = Vec::new();
     let mut named_vals: BTreeMap<String, Option<AbsVal>> = BTreeMap::new();
     let mut named_is_cell_path: BTreeSet<String> = BTreeSet::new();
     let mut named_is_single_non_glob: BTreeMap<String, bool> = BTreeMap::new();
-    let mut named_arg_types: BTreeMap<String, Type> = BTreeMap::new();
+    let mut named_arg_exprs: BTreeMap<String, &Expression> = BTreeMap::new();
     for arg in &call.arguments {
         match arg {
             Argument::Positional(e) | Argument::Unknown(e) => {
                 pos_is_cell_path.push(is_literal_cell_path_expr(e));
                 pos_is_single_non_glob.push(expr_is_single_non_glob_token(ctx.prog, e));
-                pos_arg_types.push(e.ty.clone());
+                pos_arg_exprs.push(Some(e));
                 pos_vals.push(eval_expr(ctx, e, None, scope, guard, state, false));
                 pos_is_spread.push(false);
             }
@@ -2000,7 +2320,7 @@ fn eval_call(
                                 ..
                             }
                         ));
-                        pos_arg_types.push(item.get_type());
+                        pos_arg_exprs.push(None);
                         pos_vals.push(AbsVal::Known(item.clone()));
                         pos_is_spread.push(false);
                         pos_is_cell_path.push(false);
@@ -2010,7 +2330,7 @@ fn eval_call(
                     pos_is_spread.push(true);
                     pos_is_cell_path.push(false);
                     pos_is_single_non_glob.push(false);
-                    pos_arg_types.push(Type::Any);
+                    pos_arg_exprs.push(None);
                 }
             }
             Argument::Named((long, short, val_e)) => {
@@ -2031,7 +2351,7 @@ fn eval_call(
                         .is_some_and(|e| expr_is_single_non_glob_token(ctx.prog, e)),
                 );
                 if let Some(e) = val_e {
-                    named_arg_types.insert(key.clone(), e.ty.clone());
+                    named_arg_exprs.insert(key.clone(), e);
                 }
                 let evaluated = val_e
                     .as_ref()
@@ -2066,7 +2386,7 @@ fn eval_call(
                 .zip(pos_is_single_non_glob.iter().copied())
             {
                 if is_spread {
-                    match v.try_to_nu_expr() {
+                    match v.try_to_nu_expr(state) {
                         Ok(text) => residual_args.push(format_spread_arg(&text)),
                         Err(reason) => state.push_unsupported(reason),
                     }
@@ -2172,48 +2492,62 @@ fn eval_call(
         let mut bind_checked_param = |var_id: Option<VarId>,
                                       param_label: &str,
                                       mut val: AbsVal,
-                                      arg_ty: Option<&Type>,
+                                      enforce_check: bool,
                                       fn_scope: &mut EnvScope,
                                       state: &mut PevalState| {
             let param_ty = var_id.map(|id| ctx.prog.working_set.get_variable(id).ty.clone());
-            if let Some(ty) = param_ty
+            if enforce_check
+                && let Some(ty) = param_ty
                 && ty != Type::Any
             {
                 if let AbsVal::Known(ref v) = val {
-                    if ty == Type::Glob {
-                        match v {
-                            Value::String { val: s, .. } | Value::Glob { val: s, .. } => {
-                                val = AbsVal::Known(Value::glob(s.clone(), false, v.span()));
-                            }
-                            _ => {
-                                state.push_unsupported(format!(
-                                        "helper `{name}` parameter `{param_label}: glob` rejects concrete value of type `{}` at runtime",
-                                        v.get_type()
-                                    ));
-                                val = AbsVal::Unknown(None);
-                            }
-                        }
-                    } else if !v.is_assignable_to(&ty) {
+                    // Nu's `gather_arguments` checks `val.is_assignable_to(&ty)` and binds the
+                    // value unchanged (preserving `Value::String` and `Value::Glob`'s `no_expand`
+                    // flag on `[x: glob]` rather than forcing expanding globs).
+                    if !v.is_assignable_to(&ty) {
                         state.push_unsupported(format!(
-                                "helper `{name}` parameter `{param_label}: {ty}` rejects concrete value of type `{}` at runtime",
-                                v.get_type()
-                            ));
+                            "helper `{name}` parameter `{param_label}: {ty}` rejects concrete value of type `{}` at runtime",
+                            v.get_type()
+                        ));
                         val = AbsVal::Unknown(None);
                     }
                 } else {
-                    let caller_satisfies =
-                        arg_ty.is_some_and(|t| *t != Type::Any && t.is_subtype_of(&ty));
-                    if !caller_satisfies {
-                        match (try_format_nu_type(&ty), val.try_to_nu_expr()) {
+                    // Never elide a parameter check based on unverified parser expression types
+                    // (such as user-defined `def` return annotations). Only elide when the
+                    // argument's own evaluator-enforced AST provenance guarantees assignability.
+                    let proven_assignable = match &val {
+                        AbsVal::CellPath(_) => Type::CellPath.is_assignable_to(&ty),
+                        AbsVal::GlobInterp(_) => Type::Glob.is_assignable_to(&ty),
+                        AbsVal::Closure { .. } => Type::Closure.is_assignable_to(&ty),
+                        AbsVal::Record { .. } => {
+                            matches!(&ty, Type::Record(cols) if cols.is_empty())
+                        }
+                        AbsVal::List { .. } => {
+                            matches!(&ty, Type::List(inner) if **inner == Type::Any)
+                        }
+                        AbsVal::Known(_) | AbsVal::Unknown(_) => false,
+                    };
+                    if !proven_assignable {
+                        // In Nu 0.117, `let x: glob = <expr>` inserts `GlobFrom { no_expand: false }`,
+                        // converting runtime strings into expanding globs, whereas `def [x: glob]`
+                        // only checks `val.is_assignable_to(&Type::Glob)` without conversion.
+                        // `oneof<glob, string>` enforces the exact same runtime check without
+                        // invoking `GlobFrom`.
+                        let check_ty_str = if ty == Type::Glob {
+                            Some("oneof<glob, string>".to_string())
+                        } else {
+                            try_format_nu_type(&ty)
+                        };
+                        match (check_ty_str, val.try_to_nu_expr(state)) {
                             (Some(ty_str), Ok(arg_src)) if !arg_src.is_empty() => {
-                                let check_var = format!("__nusage_arg_{}", param_checks.len());
+                                let check_var = state.fresh_temp_var();
                                 param_checks.push(format!("let {check_var}: {ty_str} = {arg_src}"));
                                 val = val.with_source(format!("${check_var}"));
                             }
                             (None, _) => {
                                 state.push_unsupported(format!(
-                                        "helper `{name}` parameter `{param_label}` requires runtime type `{ty}` that cannot be faithfully preserved in a residual"
-                                    ));
+                                    "helper `{name}` parameter `{param_label}` requires runtime type `{ty}` that cannot be faithfully preserved in a residual"
+                                ));
                                 val = AbsVal::Unknown(None);
                             }
                             (_, Err(reason)) => {
@@ -2222,8 +2556,8 @@ fn eval_call(
                             }
                             (_, Ok(_)) => {
                                 state.push_unsupported(format!(
-                                        "helper `{name}` parameter `{param_label}: {ty}` could not preserve runtime type check in residual"
-                                    ));
+                                    "helper `{name}` parameter `{param_label}: {ty}` could not preserve runtime type check in residual"
+                                ));
                                 val = AbsVal::Unknown(None);
                             }
                         }
@@ -2232,40 +2566,44 @@ fn eval_call(
             }
             fn_scope.set(var_id, val);
         };
+        let req_len = sig.required_positional.len();
         for (p_idx, p) in sig
             .required_positional
             .iter()
             .chain(sig.optional_positional.iter())
             .enumerate()
         {
-            let (val, arg_ty) = match pos_vals.get(p_idx) {
-                Some(v) => (v.clone(), pos_arg_types.get(p_idx)),
+            let is_required = p_idx < req_len;
+            let (val, supplied) = match pos_vals.get(p_idx) {
+                Some(v) => (v.clone(), true),
                 None => (
                     p.default_value
                         .clone()
                         .map(AbsVal::Known)
                         .unwrap_or(AbsVal::Known(Value::nothing(Span::unknown()))),
-                    None,
+                    false,
                 ),
             };
-            bind_checked_param(p.var_id, &p.name, val, arg_ty, &mut fn_scope, state);
+            bind_checked_param(
+                p.var_id,
+                &p.name,
+                val,
+                is_required || supplied,
+                &mut fn_scope,
+                state,
+            );
         }
         for f in &sig.named {
             if f.long == "help" {
                 continue;
             }
             let short_key = f.short.map(|c| c.to_string());
-            let (val, arg_ty) = match named_vals
+            let (val, supplied) = match named_vals
                 .get(&f.long)
                 .or_else(|| short_key.as_ref().and_then(|s| named_vals.get(s)))
             {
-                Some(Some(v)) => (
-                    v.clone(),
-                    named_arg_types
-                        .get(&f.long)
-                        .or_else(|| short_key.as_ref().and_then(|s| named_arg_types.get(s))),
-                ),
-                Some(None) => (AbsVal::Known(Value::bool(true, Span::unknown())), None),
+                Some(Some(v)) => (v.clone(), true),
+                Some(None) => (AbsVal::Known(Value::bool(true, Span::unknown())), true),
                 None => (
                     f.default_value
                         .clone()
@@ -2277,10 +2615,10 @@ fn eval_call(
                                 AbsVal::Known(Value::nothing(Span::unknown()))
                             }
                         }),
-                    None,
+                    false,
                 ),
             };
-            bind_checked_param(f.var_id, &f.long, val, arg_ty, &mut fn_scope, state);
+            bind_checked_param(f.var_id, &f.long, val, supplied, &mut fn_scope, state);
         }
 
         let helper_block = ctx.prog.working_set.get_block(bid).clone();
@@ -2306,7 +2644,7 @@ fn eval_call(
 
         if is_pure && all_known {
             ctx.inlining.insert(call.decl_id);
-            let mut scratch = PevalState::default();
+            let mut scratch = PevalState::for_program(ctx.prog);
             let (result, _) =
                 eval_def_body(ctx, bid, &mut fn_scope, pipe_in, guard, &mut scratch, false);
             ctx.inlining.remove(&call.decl_id);
@@ -2331,7 +2669,7 @@ fn eval_call(
         let produced_calls = state.calls.len() > calls_before;
         let emitted = state.statements.len() > stmts_before;
         if !param_checks.is_empty() {
-            match res.try_to_nu_expr() {
+            match res.try_to_nu_expr(state) {
                 Ok(body_src) => {
                     let mut parts = param_checks;
                     parts.push(if body_src.is_empty() {
@@ -2535,11 +2873,19 @@ fn eval_call(
             pos_vals
                 .iter()
                 .zip(pos_is_spread.iter().copied())
-                .map(|(v, is_spread)| {
+                .zip(pos_arg_exprs.iter().copied())
+                .map(|((v, is_spread), arg_e)| {
                     if is_spread {
                         OwnedBuiltinPath::Dynamic
                     } else {
-                        abs_val_builtin_path(v)
+                        let path = abs_val_builtin_path(v);
+                        if matches!(path, OwnedBuiltinPath::Dynamic)
+                            && let Some(e) = arg_e
+                        {
+                            static_builtin_path(&ctx.prog.working_set, e)
+                        } else {
+                            path
+                        }
                     }
                 })
                 .collect()
@@ -2552,6 +2898,13 @@ fn eval_call(
             let path = v_opt
                 .as_ref()
                 .map_or(OwnedBuiltinPath::Dynamic, abs_val_builtin_path);
+            let path = if matches!(path, OwnedBuiltinPath::Dynamic)
+                && let Some(e) = named_arg_exprs.get(k)
+            {
+                static_builtin_path(&ctx.prog.working_set, e)
+            } else {
+                path
+            };
             match flag_kind {
                 FsNamedFlag::Read => extra_reads.push(path),
                 FsNamedFlag::Write => extra_writes.push(path),
@@ -2794,7 +3147,7 @@ fn eval_redirection_target(
         (RedirectionSource::StdoutAndStderr, false) => "o+e>",
         (RedirectionSource::StdoutAndStderr, true) => "o+e>>",
     };
-    match val.try_to_nu_expr() {
+    match val.try_to_nu_expr(state) {
         Ok(dest) => Some(format!("{op} {}", format_arg_val(&val, &dest))),
         Err(reason) => {
             state.push_unsupported(reason);
@@ -2885,7 +3238,7 @@ fn eval_if(
 
     // Each arm is an expression. Its block keeps any preceding statements
     // together with the value of its last pipeline, even inside another call.
-    let cond = match cond.try_to_nu_expr() {
+    let cond = match cond.try_to_nu_expr(state) {
         Ok(text) => text,
         Err(reason) => {
             state.push_unsupported(reason);
@@ -2915,7 +3268,7 @@ fn eval_if(
             false,
         )
     });
-    let yes = match yes_val.try_to_nu_expr() {
+    let yes = match yes_val.try_to_nu_expr(state) {
         Ok(text) => text,
         Err(reason) => {
             state.push_unsupported(reason);
@@ -2924,7 +3277,7 @@ fn eval_if(
     };
     let mut source = format!("if ({cond}) {{ {yes} }}");
     if let Some(no_val) = no_val {
-        let no = match no_val.try_to_nu_expr() {
+        let no = match no_val.try_to_nu_expr(state) {
             Ok(text) => text,
             Err(reason) => {
                 state.push_unsupported(reason);
@@ -3244,7 +3597,7 @@ fn eval_for(
         &format!(
             "for {}",
             iter_val
-                .try_to_nu_expr()
+                .try_to_nu_expr(state)
                 .unwrap_or_else(|_| "<unknown>".into())
         ),
     );
@@ -3913,7 +4266,7 @@ fn format_builtin_call(
                 {
                     parts.push(format!("{flag}={raw}"));
                 } else {
-                    match v.try_to_nu_expr() {
+                    match v.try_to_nu_expr(state) {
                         Ok(text) => parts.push(format!("{flag}={}", format_arg_val(v, &text))),
                         Err(reason) => {
                             state.push_unsupported(reason);
@@ -3936,7 +4289,7 @@ fn format_builtin_call(
             parts.push(raw.to_string());
             continue;
         }
-        match v.try_to_nu_expr() {
+        match v.try_to_nu_expr(state) {
             Ok(text) => {
                 if is_spread {
                     parts.push(format_spread_arg(&text));
@@ -3959,7 +4312,7 @@ fn abs_val_builtin_path(v: &AbsVal) -> OwnedBuiltinPath {
             val,
             no_expand: false,
             ..
-        }) if has_nu_glob_wildcards(val) => OwnedBuiltinPath::Glob(val.clone()),
+        }) => OwnedBuiltinPath::Glob(val.clone()),
         AbsVal::Known(Value::Glob { val, .. }) => OwnedBuiltinPath::Literal(val.clone()),
         AbsVal::GlobInterp(_) => OwnedBuiltinPath::Dynamic,
         _ => v
@@ -4008,6 +4361,9 @@ fn eval_piped_let(
     state: &mut PevalState,
 ) -> AbsVal {
     let (vid, vname) = var_decl_info(ctx, lhs);
+    if let Some(vn) = vname.as_deref() {
+        state.used_var_names.insert(vn.to_string());
+    }
     let (declared_ty, is_explicit_ty) = binding_type_annotation(ctx, lhs, expr.span.end, vid);
     let enforced_ty = declared_ty.as_ref().filter(|t| **t != Type::Any);
 
@@ -4015,10 +4371,15 @@ fn eval_piped_let(
         if let Some(ty) = enforced_ty {
             if *ty == Type::Glob {
                 match v {
-                    Value::String { val: s, .. } | Value::Glob { val: s, .. } => {
+                    Value::String { val: s, .. } => {
                         let coerced = AbsVal::Known(Value::glob(s.clone(), false, v.span()));
                         scope.set(vid, coerced.clone());
                         return coerced;
+                    }
+                    Value::Glob { .. } => {
+                        let preserved = AbsVal::Known(v.clone());
+                        scope.set(vid, preserved.clone());
+                        return preserved;
                     }
                     _ => {
                         let label = vname.as_deref().unwrap_or("_");
@@ -4250,7 +4611,7 @@ fn eval_run_child(
     let child_engine = build_engine(Some(child_path), ctx.nu_lib_dirs);
     let child_prog = parse_program(&child_engine, child_src, Some(child_path));
     let mut child_scope = EnvScope::default();
-    let mut child_state = PevalState::default();
+    let mut child_state = PevalState::for_program(&child_prog);
     let mut child_ctx = PevalCtx {
         prog: &child_prog,
         usage: ctx.usage,
@@ -7237,5 +7598,450 @@ def main [] {
         });
         assert_eq!(safe_rev_parse.static_audit.verdict, "workspace");
         assert_eq!(safe_rev_parse.partial_eval.verdict, "workspace");
+    }
+
+    #[test]
+    fn re_review_11_all_six_blockers_verified_with_live_nu_differential() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+
+        let run_nu_in = |cwd: &Path, code: &str, envs: &[(&str, &str)]| {
+            let mut cmd = std::process::Command::new("nu");
+            cmd.current_dir(cwd).args(["-n", "-c", code]);
+            for &(k, v) in envs {
+                cmd.env(k, v);
+            }
+            cmd.output().expect("failed to execute `nu`")
+        };
+
+        // Temp fixture with a sibling external file `../file` and a local `file` inside `sub/`.
+        let tmp_base =
+            std::env::temp_dir().join(format!("nusage-rereview11-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_base);
+        let sub_dir = tmp_base.join("sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(tmp_base.join("file"), "external-secret").unwrap();
+        std::fs::write(sub_dir.join("file"), "local-file").unwrap();
+        let git_init = std::process::Command::new("git")
+            .current_dir(&sub_dir)
+            .args(["init", "-q"])
+            .output()
+            .expect("git init");
+        assert!(git_init.status.success());
+
+        // --- Blocker 1: `git rev-parse --git-path` and `--resolve-git-dir` in BOTH phases ---
+        for src in [
+            "^git rev-parse --path-format=absolute --git-path ../../file",
+            "^git rev-parse --path-format=absolute --git-path=../../file",
+            "^git rev-parse --resolve-git-dir ../../file",
+            "^git rev-parse --resolve-git-dir=../../file",
+        ] {
+            let p = plan_script(&PlanInput {
+                source: src.into(),
+                workspace_root: Some(sub_dir.clone()),
+                declared_tools: vec!["git".into()],
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert_eq!(p.static_audit.verdict, "observe", "Phase A `{src}`");
+            assert_eq!(p.partial_eval.verdict, "observe", "Phase B `{src}`");
+            assert_eq!(p.partial_eval.concrete_calls[0].authority, "external-fs");
+        }
+        for dyn_src in [
+            "let p: string = $env.GIT_P\n^git rev-parse --git-path $p",
+            "let p: string = $env.GIT_P\n^git rev-parse --resolve-git-dir $p",
+        ] {
+            let p = plan_script(&PlanInput {
+                source: dyn_src.into(),
+                workspace_root: Some(sub_dir.clone()),
+                declared_tools: vec!["git".into()],
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert_eq!(p.static_audit.verdict, "unknown", "Phase A `{dyn_src}`");
+            assert_eq!(p.partial_eval.verdict, "unknown", "Phase B `{dyn_src}`");
+        }
+        for safe_src in [
+            "^git rev-parse --git-path objects",
+            "^git rev-parse --git-path hooks/pre-commit",
+            "^git rev-parse --resolve-git-dir .git",
+        ] {
+            let p = plan_script(&PlanInput {
+                source: safe_src.into(),
+                workspace_root: Some(sub_dir.clone()),
+                declared_tools: vec!["git".into()],
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert_eq!(p.static_audit.verdict, "workspace", "Phase A `{safe_src}`");
+            assert_eq!(p.partial_eval.verdict, "workspace", "Phase B `{safe_src}`");
+        }
+
+        // --- Blocker 2: Unverified helper return type MUST NOT suppress parameter runtime check ---
+        let b2_src = r#"def f []: nothing -> string {
+    let g: any = (".[.]/file" | into glob)
+    $g
+}
+def h [x: string] { ^git rev-parse -- $x }
+h (f)"#;
+        let b2_plan = plan_script(&PlanInput {
+            source: b2_src.into(),
+            workspace_root: Some(sub_dir.clone()),
+            declared_tools: vec!["git".into()],
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(b2_plan.analysis.kind, AnalysisKind::Closed);
+        assert!(
+            b2_plan.partial_eval.residual_parses,
+            "Blocker 2 residual failed to parse:\n{}",
+            b2_plan.partial_eval.residual_script
+        );
+        let b2_orig = run_nu_in(&sub_dir, b2_src, &[]);
+        let b2_res = run_nu_in(&sub_dir, &b2_plan.partial_eval.residual_script, &[]);
+        assert_eq!(b2_orig.status.code(), Some(1), "Blocker 2 orig must exit 1");
+        assert_eq!(
+            b2_res.status.code(),
+            Some(1),
+            "Blocker 2 residual must exit 1:\n{}\nstdout={}\nstderr={}",
+            b2_plan.partial_eval.residual_script,
+            String::from_utf8_lossy(&b2_res.stdout),
+            String::from_utf8_lossy(&b2_res.stderr),
+        );
+        assert!(
+            !String::from_utf8_lossy(&b2_res.stdout).contains("../file"),
+            "Blocker 2 residual must NOT expand `../file`"
+        );
+
+        let b2_ok_src = r#"def f []: nothing -> string {
+    let s: any = $env.SAFE_ARG
+    $s
+}
+def h [x: string] { ^git rev-parse -- $x }
+h (f)"#;
+        let b2_ok_plan = plan_script(&PlanInput {
+            source: b2_ok_src.into(),
+            workspace_root: Some(sub_dir.clone()),
+            declared_tools: vec!["git".into()],
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert!(b2_ok_plan.partial_eval.residual_parses);
+        let b2_ok_orig = run_nu_in(&sub_dir, b2_ok_src, &[("SAFE_ARG", "hello-world")]);
+        let b2_ok_res = run_nu_in(
+            &sub_dir,
+            &b2_ok_plan.partial_eval.residual_script,
+            &[("SAFE_ARG", "hello-world")],
+        );
+        assert!(b2_ok_orig.status.success() && b2_ok_res.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&b2_ok_res.stdout),
+            String::from_utf8_lossy(&b2_ok_orig.stdout)
+        );
+
+        // --- Blocker 3: Generated parameter checks MUST NOT capture caller variables ---
+        let b3_src = r#"def f [a: string b: string] { $b }
+let __nusage_arg_0: any = ("*" | into glob)
+f $env.PWD $__nusage_arg_0"#;
+        let b3_plan = plan_script(&PlanInput {
+            source: b3_src.into(),
+            workspace_root: Some(sub_dir.clone()),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(b3_plan.analysis.kind, AnalysisKind::Open);
+        assert!(
+            b3_plan.partial_eval.residual_parses,
+            "Blocker 3 residual failed to parse:\n{}",
+            b3_plan.partial_eval.residual_script
+        );
+        assert!(
+            !b3_plan
+                .partial_eval
+                .residual_script
+                .contains("let __nusage_arg_0: string"),
+            "Blocker 3 residual must NOT shadow caller's `__nusage_arg_0`:\n{}",
+            b3_plan.partial_eval.residual_script
+        );
+        let b3_orig = run_nu_in(&sub_dir, b3_src, &[]);
+        let b3_res = run_nu_in(&sub_dir, &b3_plan.partial_eval.residual_script, &[]);
+        assert_eq!(b3_orig.status.code(), Some(1), "Blocker 3 orig must exit 1");
+        assert_eq!(
+            b3_res.status.code(),
+            Some(1),
+            "Blocker 3 residual must exit 1:\n{}\nstdout={}",
+            b3_plan.partial_eval.residual_script,
+            String::from_utf8_lossy(&b3_res.stdout)
+        );
+
+        // Nested helper calls must never reuse each other's synthetic binding names.
+        let b3_nested_src = r#"def inner [x: string] { $x }
+def outer [a: string b: string] {
+    let t = (inner $a)
+    $"($t)|($b)"
+}
+let __nusage_arg_0: any = $env.VAL_A
+let __nusage_arg_1: any = $env.VAL_B
+outer $__nusage_arg_0 $__nusage_arg_1"#;
+        let b3_nested_plan = plan_script(&PlanInput {
+            source: b3_nested_src.into(),
+            workspace_root: Some(sub_dir.clone()),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(b3_nested_plan.analysis.kind, AnalysisKind::Open);
+        assert!(b3_nested_plan.partial_eval.residual_parses);
+        let b3_nested_orig = run_nu_in(
+            &sub_dir,
+            b3_nested_src,
+            &[("VAL_A", "alpha"), ("VAL_B", "beta")],
+        );
+        let b3_nested_res = run_nu_in(
+            &sub_dir,
+            &b3_nested_plan.partial_eval.residual_script,
+            &[("VAL_A", "alpha"), ("VAL_B", "beta")],
+        );
+        assert!(b3_nested_orig.status.success() && b3_nested_res.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&b3_nested_res.stdout),
+            String::from_utf8_lossy(&b3_nested_orig.stdout)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&b3_nested_res.stdout).trim(),
+            "alpha|beta"
+        );
+
+        // --- Blocker 4: Typed helper `glob` parameters preserve `no_expand: true` & string semantics ---
+        let b4_quoted_src = "def f [x: glob] { ls $x | get name }\nf \".[.]/file\"";
+        let b4_quoted_plan = plan_script(&PlanInput {
+            source: b4_quoted_src.into(),
+            workspace_root: Some(sub_dir.clone()),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(b4_quoted_plan.analysis.kind, AnalysisKind::Closed);
+        assert!(
+            b4_quoted_plan.partial_eval.residual_parses,
+            "Blocker 4 quoted residual:\n{}",
+            b4_quoted_plan.partial_eval.residual_script
+        );
+        let b4_q_orig = run_nu_in(&sub_dir, b4_quoted_src, &[]);
+        let b4_q_res = run_nu_in(&sub_dir, &b4_quoted_plan.partial_eval.residual_script, &[]);
+        assert_eq!(
+            b4_q_orig.status.code(),
+            Some(1),
+            "Blocker 4 quoted orig must exit 1"
+        );
+        assert_eq!(
+            b4_q_res.status.code(),
+            Some(1),
+            "Blocker 4 quoted residual must exit 1 (no expansion!):\n{}\nstdout={}",
+            b4_quoted_plan.partial_eval.residual_script,
+            String::from_utf8_lossy(&b4_q_res.stdout)
+        );
+
+        // Dynamic `any` argument passed to `[x: glob]`: string stays non-expanding, expanding glob
+        // stays expanding, non-string/glob rejects at runtime.
+        let b4_dyn_str_src =
+            "def f [x: glob] { ls $x | get name }\nlet a: any = $env.DYN_GLOB\nf $a";
+        let b4_dyn_plan = plan_script(&PlanInput {
+            source: b4_dyn_str_src.into(),
+            workspace_root: Some(sub_dir.clone()),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(b4_dyn_plan.analysis.kind, AnalysisKind::Open);
+        assert!(b4_dyn_plan.partial_eval.residual_parses);
+        let b4_ds_orig = run_nu_in(&sub_dir, b4_dyn_str_src, &[("DYN_GLOB", ".[.]/file")]);
+        let b4_ds_res = run_nu_in(
+            &sub_dir,
+            &b4_dyn_plan.partial_eval.residual_script,
+            &[("DYN_GLOB", ".[.]/file")],
+        );
+        assert_eq!(b4_ds_orig.status.code(), Some(1));
+        assert_eq!(
+            b4_ds_res.status.code(),
+            Some(1),
+            "Blocker 4 dynamic string must NOT expand:\n{}",
+            b4_dyn_plan.partial_eval.residual_script
+        );
+
+        let b4_dyn_exp_src =
+            "def f [x: glob] { ls $x | get name }\nlet a: any = (\".[.]/file\" | into glob)\nf $a";
+        let b4_dyn_exp_plan = plan_script(&PlanInput {
+            source: b4_dyn_exp_src.into(),
+            workspace_root: Some(sub_dir.clone()),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(b4_dyn_exp_plan.analysis.kind, AnalysisKind::Closed);
+        assert!(b4_dyn_exp_plan.partial_eval.residual_parses);
+        let b4_de_orig = run_nu_in(&sub_dir, b4_dyn_exp_src, &[]);
+        let b4_de_res = run_nu_in(&sub_dir, &b4_dyn_exp_plan.partial_eval.residual_script, &[]);
+        assert!(b4_de_orig.status.success() && b4_de_res.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&b4_de_res.stdout),
+            String::from_utf8_lossy(&b4_de_orig.stdout)
+        );
+
+        // Unquoted glob literal passed to `[x: glob]` STILL expands and escalates to `observe`.
+        let b4_unquoted_src = "def f [x: glob] { ls $x | get name }\nf .[.]/file";
+        let b4_unquoted_plan = plan_script(&PlanInput {
+            source: b4_unquoted_src.into(),
+            workspace_root: Some(sub_dir.clone()),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(b4_unquoted_plan.partial_eval.verdict, "observe");
+        assert!(b4_unquoted_plan.partial_eval.residual_parses);
+        let b4_u_orig = run_nu_in(&sub_dir, b4_unquoted_src, &[]);
+        let b4_u_res = run_nu_in(
+            &sub_dir,
+            &b4_unquoted_plan.partial_eval.residual_script,
+            &[],
+        );
+        assert!(b4_u_orig.status.success() && b4_u_res.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&b4_u_res.stdout),
+            String::from_utf8_lossy(&b4_u_orig.stdout)
+        );
+
+        // --- Blocker 5: Plain `Value::Glob` preserves `glob` type AND `no_expand` flag ---
+        for (label, src, expected) in [
+            (
+                "let_plain_describe",
+                "let x: glob = \"file\"\n$x | describe",
+                "glob",
+            ),
+            (
+                "let_plain_branch",
+                "let x: glob = \"file\"\nif ($x | describe) == \"glob\" { \"yes\" } else { \"no\" }",
+                "yes",
+            ),
+            (
+                "def_noexpand_plain_describe",
+                "def f [x: glob] { $x | describe }\nf \"file\"",
+                "glob",
+            ),
+            (
+                "def_noexpand_plain_branch",
+                "def f [x: glob] { if ($x | describe) == \"glob\" { \"yes\" } else { \"no\" } }\nf \"file\"",
+                "yes",
+            ),
+            (
+                "record_plain_glob",
+                "let x: glob = \"file\"\n{ g: $x } | get g | describe",
+                "glob",
+            ),
+            (
+                "list_plain_glob",
+                "let x: glob = \"file\"\n[$x] | first | describe",
+                "glob",
+            ),
+        ] {
+            let p = plan_script(&PlanInput {
+                source: src.into(),
+                workspace_root: Some(sub_dir.clone()),
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert_eq!(p.analysis.kind, AnalysisKind::Closed, "{label}");
+            assert!(
+                p.partial_eval.residual_parses,
+                "{label} residual:\n{}",
+                p.partial_eval.residual_script
+            );
+            let orig = run_nu_in(&sub_dir, src, &[]);
+            let res = run_nu_in(&sub_dir, &p.partial_eval.residual_script, &[]);
+            assert!(orig.status.success() && res.status.success(), "{label}");
+            assert_eq!(
+                String::from_utf8_lossy(&orig.stdout).trim(),
+                expected,
+                "{label} orig"
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&res.stdout).trim(),
+                expected,
+                "{label} residual:\n{}",
+                p.partial_eval.residual_script
+            );
+        }
+
+        // Re-planning residualized glob forms keeps exact Phase A & Phase B containment verdicts.
+        let replan_noexpand = plan_script(&PlanInput {
+            source: b4_quoted_plan.partial_eval.residual_script.clone(),
+            workspace_root: Some(sub_dir.clone()),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(replan_noexpand.static_audit.verdict, "workspace");
+        assert_eq!(replan_noexpand.partial_eval.verdict, "workspace");
+
+        let replan_expand = plan_script(&PlanInput {
+            source: b4_unquoted_plan.partial_eval.residual_script.clone(),
+            workspace_root: Some(sub_dir.clone()),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(replan_expand.static_audit.verdict, "observe");
+        assert_eq!(replan_expand.partial_eval.verdict, "observe");
+
+        let plain_ls_plan = plan_script(&PlanInput {
+            source: "let x: glob = \"file\"\nls $x | get name".into(),
+            workspace_root: Some(sub_dir.clone()),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        let replan_plain_ls = plan_script(&PlanInput {
+            source: plain_ls_plan.partial_eval.residual_script.clone(),
+            workspace_root: Some(sub_dir.clone()),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(replan_plain_ls.static_audit.verdict, "workspace");
+        assert_eq!(replan_plain_ls.partial_eval.verdict, "workspace");
+
+        // --- Blocker 6: Wax inline flags & tricky metasyntax in BOTH Phase A and Phase B ---
+        for pat in [
+            "(?i)../file",
+            "(?-i)../file",
+            "(?i)/tmp/nusage-probe/*",
+            ".(?i)./file",
+            "[.][.]/file",
+            "[/]tmp/*",
+        ] {
+            let src = format!("glob \"{pat}\" | str join");
+            let p = plan_script(&PlanInput {
+                source: src.clone(),
+                workspace_root: Some(workspace_root.to_path_buf()),
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert_eq!(p.static_audit.verdict, "observe", "Phase A `{src}`");
+            assert_eq!(p.partial_eval.verdict, "observe", "Phase B `{src}`");
+            assert_eq!(p.partial_eval.concrete_calls[0].authority, "external-fs");
+        }
+        for safe in [
+            "*.rs",
+            "src/**/*.rs",
+            "*.{rs,toml}",
+            "crates/*/Cargo.toml",
+            "dir/sub/*.nu",
+            "file?.txt",
+        ] {
+            let src = format!("glob \"{safe}\" | str join");
+            let p = plan_script(&PlanInput {
+                source: src.clone(),
+                workspace_root: Some(workspace_root.to_path_buf()),
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert_eq!(p.static_audit.verdict, "workspace", "Phase A `{src}`");
+            assert_eq!(p.partial_eval.verdict, "workspace", "Phase B `{src}`");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_base);
     }
 }

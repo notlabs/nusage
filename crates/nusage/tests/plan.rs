@@ -3968,5 +3968,213 @@ cmd "plugin" effect="read" {
         );
     }
 
+    // 38. Re-review #11 Blockers 1 & 6: `git rev-parse --git-path` / `--resolve-git-dir` and
+    //     Wax inline-flag globs (`(?i)../file`, `(?-i)../file`, `(?i)/tmp/...`) escalate in
+    //     BOTH Phase A and Phase B; dynamic `--git-path` / `--resolve-git-dir` fail `--strict`!
+    for (file, body, expected_verdict, expected_auth) in [
+        (
+            "rev_parse_git_path_escape.nu",
+            "#!/usr/bin/env nus\n^git rev-parse --path-format=absolute --git-path ../../file\n",
+            "observe",
+            "external-fs",
+        ),
+        (
+            "rev_parse_git_path_eq_escape.nu",
+            "#!/usr/bin/env nus\n^git rev-parse --path-format=absolute --git-path=../../file\n",
+            "observe",
+            "external-fs",
+        ),
+        (
+            "rev_parse_git_path_local.nu",
+            "#!/usr/bin/env nus\n^git rev-parse --git-path objects\n",
+            "workspace",
+            "workspace",
+        ),
+        (
+            "wax_flag_parent_i.nu",
+            "#!/usr/bin/env nus\nglob \"(?i)../file\" | str join\n",
+            "observe",
+            "external-fs",
+        ),
+        (
+            "wax_flag_parent_neg_i.nu",
+            "#!/usr/bin/env nus\nglob \"(?-i)../file\" | str join\n",
+            "observe",
+            "external-fs",
+        ),
+        (
+            "wax_flag_abs_tmp.nu",
+            "#!/usr/bin/env nus\nglob \"(?i)/tmp/nusage-probe/*\" | str join\n",
+            "observe",
+            "external-fs",
+        ),
+        (
+            "wax_local_glob.nu",
+            "#!/usr/bin/env nus\nglob \"crates/*/Cargo.toml\" | str join\n",
+            "workspace",
+            "workspace",
+        ),
+    ] {
+        let p = dir.join(file);
+        std::fs::write(&p, body).unwrap();
+        let cli = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args([
+                "plan",
+                "--strict",
+                "--tool",
+                "git",
+                "--workspace",
+                workspace_root.to_str().unwrap(),
+                p.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            cli.status.success(),
+            "Re-review #11 ({file}): stderr={}",
+            String::from_utf8_lossy(&cli.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&cli.stdout).unwrap();
+        assert_eq!(
+            parsed["static_audit"]["verdict"],
+            json!(expected_verdict),
+            "{file} static_audit"
+        );
+        assert_eq!(
+            parsed["partial_eval"]["verdict"],
+            json!(expected_verdict),
+            "{file} partial_eval"
+        );
+        assert_eq!(
+            parsed["partial_eval"]["concrete_calls"][0]["authority"],
+            json!(expected_auth),
+            "{file} authority"
+        );
+    }
+
+    for (file, body) in [
+        (
+            "rev_parse_git_path_dyn.nu",
+            "#!/usr/bin/env nus\nlet p: string = $env.DYN_PATH\n^git rev-parse --git-path $p\n",
+        ),
+        (
+            "rev_parse_resolve_git_dir_dyn.nu",
+            "#!/usr/bin/env nus\nlet p: string = $env.DYN_PATH\n^git rev-parse --resolve-git-dir $p\n",
+        ),
+    ] {
+        let p = dir.join(file);
+        std::fs::write(&p, body).unwrap();
+        let cli = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args([
+                "plan",
+                "--strict",
+                "--tool",
+                "git",
+                "--workspace",
+                workspace_root.to_str().unwrap(),
+                p.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            cli.status.code(),
+            Some(1),
+            "Re-review #11 ({file}): dynamic path must fail strict mode: stdout={}",
+            String::from_utf8_lossy(&cli.stdout)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&cli.stdout).unwrap();
+        assert_eq!(parsed["static_audit"]["verdict"], json!("unknown"));
+        assert_eq!(parsed["partial_eval"]["verdict"], json!("unknown"));
+    }
+
+    // 39. Re-review #11 Blockers 2, 3, 4, 5: end-to-end `nus plan --strict` + live Nu 0.117
+    //     differential verification for helper return types, temp-var hygiene, typed glob params,
+    //     and plain `Value::Glob` serialization.
+    let rr11_base = dir.join("rr11-ws");
+    let rr11_sub = rr11_base.join("sub");
+    std::fs::create_dir_all(&rr11_sub).unwrap();
+    std::fs::write(rr11_base.join("file"), "external-secret").unwrap();
+    std::fs::write(rr11_sub.join("file"), "local-file").unwrap();
+    assert!(
+        Command::new("git")
+            .current_dir(&rr11_sub)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    for (file, body, expected_exit, expected_stdout) in [
+        (
+            "rr11_b2_unverified_ret.nu",
+            "#!/usr/bin/env nus\ndef f []: nothing -> string {\n    let g: any = (\".[.]/file\" | into glob)\n    $g\n}\ndef h [x: string] { ^git rev-parse -- $x }\nh (f)\n",
+            1,
+            None,
+        ),
+        (
+            "rr11_b3_capture.nu",
+            "#!/usr/bin/env nus\ndef f [a: string b: string] { $b }\nlet __nusage_arg_0: any = (\"*\" | into glob)\nf $env.PWD $__nusage_arg_0\n",
+            1,
+            None,
+        ),
+        (
+            "rr11_b4_quoted_glob.nu",
+            "#!/usr/bin/env nus\ndef f [x: glob] { ls $x | get name }\nf \".[.]/file\"\n",
+            1,
+            None,
+        ),
+        (
+            "rr11_b5_plain_glob.nu",
+            "#!/usr/bin/env nus\nlet x: glob = \"file\"\n$x | describe\n",
+            0,
+            Some("glob"),
+        ),
+    ] {
+        let p = dir.join(file);
+        std::fs::write(&p, body).unwrap();
+        let cli = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args([
+                "plan",
+                "--strict",
+                "--tool",
+                "git",
+                "--workspace",
+                rr11_sub.to_str().unwrap(),
+                p.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            cli.status.success(),
+            "Re-review #11 ({file}): strict plan failed: stderr={}",
+            String::from_utf8_lossy(&cli.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&cli.stdout).unwrap();
+        assert_eq!(parsed["partial_eval"]["residual_parses"], json!(true));
+        let residual = parsed["partial_eval"]["residual_script"].as_str().unwrap();
+        let orig_run = Command::new("nu")
+            .current_dir(&rr11_sub)
+            .args(["-n", p.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let res_run = Command::new("nu")
+            .current_dir(&rr11_sub)
+            .args(["-n", "-c", residual])
+            .output()
+            .unwrap();
+        assert_eq!(orig_run.status.code(), Some(expected_exit), "{file} orig");
+        assert_eq!(
+            res_run.status.code(),
+            Some(expected_exit),
+            "{file} residual:\n{residual}\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&res_run.stdout),
+            String::from_utf8_lossy(&res_run.stderr)
+        );
+        if let Some(out) = expected_stdout {
+            assert_eq!(String::from_utf8_lossy(&orig_run.stdout).trim(), out);
+            assert_eq!(String::from_utf8_lossy(&res_run.stdout).trim(), out);
+        }
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

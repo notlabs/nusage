@@ -866,7 +866,7 @@ pub(crate) fn decode_encoded_arg(arg: &str) -> &str {
         .unwrap_or(arg)
 }
 
-/// Return `true` when a brace-containing path segment (`{..}`, `.{.}`, `{.}{.}`, `{..,a}`, `{~,a}`, unbalanced `{/tmp,a}`, etc.) could expand to a parent-traversal, home-directory, drive, or rooted path while allowing safe workspace brace globs such as `*.{rs,toml}` or `{foo,bar}.rs`.
+/// Return `true` when a brace-containing path segment (`{..}`, `.{.}`, `{.}{.}`, `{..,a}`, `{~,a}`, `{C,D}:`, unbalanced `{/tmp,a}`, etc.) could expand to a parent-traversal, home-directory, drive, or rooted path while allowing safe workspace brace globs such as `*.{rs,toml}` or `{foo,bar}.rs`.
 fn brace_segment_may_escape(seg: &str) -> bool {
     let mut depth = 0usize;
     let mut outside_only_dot_or_wild = true;
@@ -896,7 +896,10 @@ fn brace_segment_may_escape(seg: &str) -> bool {
                 current_group.push(ch);
             }
             _ => {
-                if !matches!(ch, '.' | '*' | '?') {
+                if ch == ':' {
+                    return true;
+                }
+                if !matches!(ch, '.' | '*' | '?' | '$') {
                     outside_only_dot_or_wild = false;
                 }
             }
@@ -912,13 +915,22 @@ fn brace_segment_may_escape(seg: &str) -> bool {
     groups.iter().any(|group| {
         group
             .split(',')
-            .any(|alt| alt.chars().all(|c| matches!(c, '.' | '*' | '?')))
+            .any(|alt| alt.chars().all(|c| matches!(c, '.' | '*' | '?' | '$')))
     })
 }
 
-/// Return `true` when an expanding Nushell glob pattern (or `wax` pattern passed to the `glob` builtin) could match paths outside `workspace_root` (including absolute/tilde/`..` paths, character classes `[...]` such as `.[.]/foo`, `wax` repetition `<...>` such as `<.:2>/foo`, escaping brace groups such as `{..}/foo` or `.{.}/foo`, or dot-prefixed wildcards such as `.*/foo` / `.?/foo`).
+/// Return `true` when an expanding Nushell glob pattern (or `wax` pattern passed to the `glob` builtin) could match paths outside `workspace_root`.
+///
+/// Fails closed on absolute/tilde/`..`/multidot paths as well as tricky Wax / `nu-glob` metasyntax that can disguise `.`, `/`, `~`, or drive prefixes: inline flags or parentheses (`(?i)`, `(?-i)`, `(?m)`, `(`, `)`), backslash escapes (`\`), character classes (`[...]`), Wax repetitions (`<...>`), dot-anchored wildcards (`.*/`, `.?/`, `.$/`, `*./`, `?./`, `$./`), and escaping brace groups (`{..}`, `.{.}`, `{,a}/...`).
 pub(crate) fn is_external_glob_pattern(pattern: &str, workspace_root: &str) -> bool {
     if is_external_fs_path(pattern, workspace_root) {
+        return true;
+    }
+    if pattern.contains("(?")
+        || pattern.contains('(')
+        || pattern.contains(')')
+        || pattern.contains('\\')
+    {
         return true;
     }
     pattern.split(['/', '\\']).any(|seg| {
@@ -926,7 +938,8 @@ pub(crate) fn is_external_glob_pattern(pattern: &str, workspace_root: &str) -> b
             || seg.contains(']')
             || seg.contains('<')
             || seg.contains('>')
-            || (seg.starts_with('.') && (seg.contains('*') || seg.contains('?')))
+            || ((seg.starts_with('.') || seg.ends_with('.'))
+                && (seg.contains('*') || seg.contains('?') || seg.contains('$')))
             || ((seg.contains('{') || seg.contains('}')) && brace_segment_may_escape(seg))
     })
 }
@@ -3150,6 +3163,8 @@ enum GitOptEffect {
     BranchMutate,
     /// `git rev-parse --prefix <dir>`: prefixes subsequent pre-`--` positional path lookups (and escalates when external or dynamic).
     RevParsePrefix,
+    /// `git rev-parse --git-path <path>` / `--resolve-git-dir <path>`: resolves/canonicalizes a path against the filesystem; external/`..`/home paths escalate to `Observe`/`external-fs` and dynamic values fail closed to `Unknown`/`external-fs`.
+    RevParsePath,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3430,6 +3445,15 @@ fn scan_git_subcommand_tail(
                     rev_prefix.used = false;
                 }
             }
+            GitOptEffect::RevParsePath => {
+                reads.matched = true;
+                if clean_val.is_empty() || clean_val == "<unknown>" {
+                    reads.has_unknown = true;
+                    set_escalate(escalate, "external-fs");
+                } else {
+                    push_unique(&mut reads.values, clean_val);
+                }
+            }
             GitOptEffect::Dangerous => set_escalate(escalate, "external:git"),
             GitOptEffect::Safe
             | GitOptEffect::GrepPattern
@@ -3606,7 +3630,8 @@ fn scan_git_subcommand_tail(
                         GitOptEffect::Safe
                         | GitOptEffect::ReadPath
                         | GitOptEffect::WritePath
-                        | GitOptEffect::RevParsePrefix => {}
+                        | GitOptEffect::RevParsePrefix
+                        | GitOptEffect::RevParsePath => {}
                     }
                     match opt.syntax {
                         GitOptSyntax::Bool => {
@@ -3709,7 +3734,8 @@ fn scan_git_subcommand_tail(
                     GitOptEffect::Safe
                     | GitOptEffect::ReadPath
                     | GitOptEffect::WritePath
-                    | GitOptEffect::RevParsePrefix => {}
+                    | GitOptEffect::RevParsePrefix
+                    | GitOptEffect::RevParsePath => {}
                 }
                 match opt.syntax {
                     GitOptSyntax::Bool => {
@@ -4581,7 +4607,7 @@ const GIT_REV_PARSE_OPTS: &[GitOptDef] = &[
         "--resolve-git-dir",
         None,
         GSyn::Value,
-        GEff::ReadPath,
+        GEff::RevParsePath,
         false,
     ),
     git_opt("--parseopt", None, GSyn::Bool, GEff::Safe, false),
@@ -4635,7 +4661,7 @@ const GIT_REV_PARSE_OPTS: &[GitOptDef] = &[
     ),
     git_opt("--git-dir", None, GSyn::Bool, GEff::Safe, false),
     git_opt("--git-common-dir", None, GSyn::Bool, GEff::Safe, false),
-    git_opt("--git-path", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--git-path", None, GSyn::Value, GEff::RevParsePath, false),
     git_opt("--show-toplevel", None, GSyn::Bool, GEff::Safe, false),
     git_opt(
         "--show-superproject-working-tree",
@@ -6324,7 +6350,7 @@ cmd "git" {
     cmd "log" { nusage-effect "read" authority="workspace" reads="flag:-O" writes="flag:--output" }
     cmd "diff" { nusage-effect "read" authority="workspace" reads="flag:-O" writes="flag:--output" }
     cmd "show" { nusage-effect "read" authority="workspace" reads="flag:-O" writes="flag:--output" }
-    cmd "rev-parse" { nusage-effect "read" authority="workspace" reads="flag:--resolve-git-dir" }
+    cmd "rev-parse" { nusage-effect "read" authority="workspace" reads="flag:--resolve-git-dir --git-path" }
     cmd "branch" { nusage-effect "read" authority="workspace" }
     cmd "rev-list" { nusage-effect "read" authority="workspace" writes="flag:--output" }
     cmd "ls-files" { nusage-effect "read" authority="workspace" reads="flag:-X,--exclude-from,--exclude-per-directory" }
@@ -10103,5 +10129,159 @@ cmd "plugin" effect="read" {
         );
         assert_eq!(cp_glob.kind, EffectKind::Mutate);
         assert_eq!(cp_glob.authority, "external-fs");
+    }
+
+    #[test]
+    fn git_rev_parse_git_path_and_resolve_git_dir_enforce_workspace_containment() {
+        let cat = EffectCatalog::with_defaults();
+
+        // Detached and attached `--git-path` and `--resolve-git-dir` with parent traversal,
+        // absolute external paths, or home paths escalate to `Observe`/`external-fs`.
+        for (args, expected_read) in [
+            (
+                &[
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-path",
+                    "../../file",
+                ][..],
+                "../../file",
+            ),
+            (
+                &[
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-path=../../file",
+                ][..],
+                "../../file",
+            ),
+            (&["rev-parse", "--git-path", "../file"][..], "../file"),
+            (
+                &["rev-parse", "--git-path", "/etc/passwd"][..],
+                "/etc/passwd",
+            ),
+            (&["rev-parse", "--git-path=/etc/passwd"][..], "/etc/passwd"),
+            (&["rev-parse", "--git-path", "~/secret"][..], "~/secret"),
+            (
+                &["rev-parse", "--git-path", "a/../../file"][..],
+                "a/../../file",
+            ),
+            (
+                &["rev-parse", "--resolve-git-dir", "../../file"][..],
+                "../../file",
+            ),
+            (
+                &["rev-parse", "--resolve-git-dir=../../file"][..],
+                "../../file",
+            ),
+            (
+                &["rev-parse", "--resolve-git-dir", "/etc/hosts"][..],
+                "/etc/hosts",
+            ),
+            (
+                &["rev-parse", "--resolve-git-dir=/etc/hosts"][..],
+                "/etc/hosts",
+            ),
+        ] {
+            let res = cat.resolve_in("git", &s(args), "/repo");
+            assert_eq!(res.kind, EffectKind::Observe, "git {args:?}: {res:?}");
+            assert_eq!(res.authority, "external-fs", "git {args:?}: {res:?}");
+            assert!(
+                res.reads.contains(&expected_read.to_string()),
+                "git {args:?}: expected `{expected_read}` in {:?}",
+                res.reads
+            );
+        }
+
+        // Dynamic, empty, spread, or glob values for `--git-path` and `--resolve-git-dir`
+        // fail closed to `Unknown`/`external-fs` so strict mode exits 1.
+        for args in [
+            s(&["rev-parse", "--git-path", "<unknown>"]),
+            s(&["rev-parse", "--git-path=<unknown>"]),
+            s(&["rev-parse", "--git-path="]),
+            vec![
+                "rev-parse".into(),
+                "--git-path".into(),
+                UNKNOWN_SPREAD_ARG.into(),
+            ],
+            vec![
+                "rev-parse".into(),
+                "--git-path".into(),
+                encode_glob_arg("*"),
+            ],
+            s(&["rev-parse", "--resolve-git-dir", "<unknown>"]),
+            s(&["rev-parse", "--resolve-git-dir=<unknown>"]),
+            s(&["rev-parse", "--resolve-git-dir="]),
+            vec![
+                "rev-parse".into(),
+                "--resolve-git-dir".into(),
+                UNKNOWN_SPREAD_ARG.into(),
+            ],
+        ] {
+            let res = cat.resolve_in("git", &args, "/repo");
+            assert_eq!(res.kind, EffectKind::Unknown, "git {args:?}: {res:?}");
+            assert_eq!(res.authority, "external-fs", "git {args:?}: {res:?}");
+        }
+
+        // Workspace-internal `--git-path` and `--resolve-git-dir` stay `Read`/`workspace`.
+        for args in [
+            &["rev-parse", "--git-path", "objects"][..],
+            &["rev-parse", "--git-path", "hooks/pre-commit"][..],
+            &["rev-parse", "--git-path=hooks/pre-commit"][..],
+            &["rev-parse", "--git-path", "info/exclude"][..],
+            &["rev-parse", "--resolve-git-dir", ".git"][..],
+            &["rev-parse", "--resolve-git-dir=.git"][..],
+        ] {
+            let res = cat.resolve_in("git", &s(args), "/repo");
+            assert_eq!(res.kind, EffectKind::Read, "git {args:?}: {res:?}");
+            assert_eq!(res.authority, "workspace", "git {args:?}: {res:?}");
+        }
+    }
+
+    #[test]
+    fn wax_inline_flags_and_tricky_metasyntax_fail_closed_in_glob_containment() {
+        for pat in [
+            "(?i)../file",
+            "(?-i)../file",
+            "(?i)/tmp/nusage-probe/*",
+            ".(?i)./file",
+            "..(?i)/file",
+            "(?m)../file",
+            "[.][.]/file",
+            ".[.]/file",
+            "[/]tmp/*",
+            "[~]/foo",
+            "[^a]/file",
+            "[!a]/file",
+            r"\.\./file",
+            r"\/tmp/*",
+            r"\x2e\x2e/file",
+            r"\u{2e}\u{2e}/file",
+            ".$/file",
+            "$./file",
+            "*./file",
+            "?./file",
+            "{,a}/tmp",
+            "{C,D}:/foo",
+            "<.:2>/file",
+        ] {
+            let eff = lookup_builtin_effect("glob", Some(pat), "/repo");
+            assert_eq!(eff.kind, EffectKind::Observe, "glob `{pat}`: {eff:?}");
+            assert_eq!(eff.authority, "external-fs", "glob `{pat}`: {eff:?}");
+        }
+
+        for safe in [
+            "*.rs",
+            "src/**/*.rs",
+            "*.{rs,toml}",
+            "crates/*/Cargo.toml",
+            "dir/sub/*.nu",
+            "file?.txt",
+            "/repo/src/*.rs",
+        ] {
+            let eff = lookup_builtin_effect("glob", Some(safe), "/repo");
+            assert_eq!(eff.kind, EffectKind::Read, "glob `{safe}`: {eff:?}");
+            assert_eq!(eff.authority, "workspace", "glob `{safe}`: {eff:?}");
+        }
     }
 }
