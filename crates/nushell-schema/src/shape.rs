@@ -322,7 +322,7 @@ impl Place {
         let mut nulls = self.nullable.clone();
         let mut steps = self.steps.clone();
         if nullable {
-            if nulls.last() != Some(&self.path.len()) {
+            if !self.in_list && nulls.last() != Some(&self.path.len()) {
                 nulls.push(self.path.len());
             }
             if steps.last() != Some(&Step::IfNotNull) {
@@ -474,22 +474,16 @@ impl Reader<'_> {
             return Ok("any".to_string());
         };
         if object.contains_key("allOf") {
-            let direct_ref = object
-                .get("$ref")
-                .and_then(Json::as_str)
-                .map(str::to_string);
-            let merged = self.merged(object, place)?;
-            return self.with_direct_ref(direct_ref, |this| this.node(&merged, place));
+            let (merged, expanded) = self.merged_with_refs(object, place)?;
+            return self.with_refs(&expanded, |this| this.node(&merged, place));
         }
         if let Some(reference) = object.get("$ref").and_then(Json::as_str) {
             let has_siblings = object
                 .keys()
                 .any(|key| key != "$ref" && is_constraining_keyword(key));
             if has_siblings {
-                let merged = self.merged(object, place)?;
-                return self.with_direct_ref(Some(reference.to_string()), |this| {
-                    this.node(&merged, place)
-                });
+                let (merged, expanded) = self.merged_with_refs(object, place)?;
+                return self.with_refs(&expanded, |this| this.node(&merged, place));
             }
             return self.reference(reference, place);
         }
@@ -592,22 +586,19 @@ impl Reader<'_> {
         }
     }
 
-    fn with_direct_ref<T>(
+    fn with_refs<T>(
         &mut self,
-        direct_ref: Option<String>,
+        refs: &[String],
         f: impl FnOnce(&mut Self) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let pushed = match direct_ref {
-            Some(r) if !self.refs.iter().any(|seen| seen == &r) => {
-                self.refs.push(r);
-                true
+        let saved = self.refs.len();
+        for r in refs {
+            if !self.refs.iter().any(|seen| seen == r) {
+                self.refs.push(r.clone());
             }
-            _ => false,
-        };
-        let res = f(self);
-        if pushed {
-            self.refs.pop();
         }
+        let res = f(self);
+        self.refs.truncate(saved);
         res
     }
 
@@ -817,10 +808,25 @@ impl Reader<'_> {
     /// A keyword the reader reads that two branches set differently is an error: no value has two formats.
     /// What the reader does not read is left out, and a branch that refers to itself adds nothing on the second visit.
     fn merged(&self, object: &serde_json::Map<String, Json>, place: &Place) -> Result<Json, Error> {
+        Ok(self.merged_with_refs(object, place)?.0)
+    }
+
+    fn merged_with_refs(
+        &self,
+        object: &serde_json::Map<String, Json>,
+        place: &Place,
+    ) -> Result<(Json, Vec<String>), Error> {
         let mut merged = serde_json::Map::new();
         let mut seen = self.refs.clone();
-        self.merge_into(&mut merged, &Json::Object(object.clone()), place, &mut seen)?;
-        Ok(Json::Object(merged))
+        let mut expanded = Vec::new();
+        self.merge_into(
+            &mut merged,
+            &Json::Object(object.clone()),
+            place,
+            &mut seen,
+            &mut expanded,
+        )?;
+        Ok((Json::Object(merged), expanded))
     }
 
     fn merge_into(
@@ -829,6 +835,7 @@ impl Reader<'_> {
         schema: &Json,
         place: &Place,
         seen: &mut Vec<String>,
+        expanded: &mut Vec<String>,
     ) -> Result<(), Error> {
         let Some(object) = schema.as_object() else {
             // `true` constrains nothing; `false` is read as nothing too.
@@ -854,43 +861,42 @@ impl Reader<'_> {
                         reference: reference.to_string(),
                     })?
                     .clone();
+                if !expanded.iter().any(|r| r == reference) {
+                    expanded.push(reference.to_string());
+                }
                 seen.push(reference.to_string());
-                self.merge_into(into, &target, place, seen)?;
+                self.merge_into(into, &target, place, seen, expanded)?;
                 seen.pop();
             }
         }
         if let Some(branches) = object.get("allOf").and_then(Json::as_array) {
             for branch in branches {
-                self.merge_into(into, branch, place, seen)?;
+                self.merge_into(into, branch, place, seen, expanded)?;
             }
+        }
+        // Merge `(properties, additionalProperties)` and `(prefixItems, items)` as branch-local pairs so sibling typed `additionalProperties` intersects undeclared properties and sibling `items` intersects `prefixItems[i]`.
+        if object.contains_key("properties") || object.contains_key("additionalProperties") {
+            merge_object_fields(
+                into,
+                object.get("properties").and_then(Json::as_object),
+                object.get("additionalProperties"),
+            );
+        }
+        if object.contains_key("prefixItems") || object.contains_key("items") {
+            merge_array_items(
+                into,
+                object.get("prefixItems").and_then(Json::as_array),
+                object.get("items"),
+            );
         }
         for (keyword, value) in object {
             match keyword.as_str() {
-                "$ref" | "allOf" => {}
-                "properties" => {
-                    let Some(properties) = value.as_object() else {
-                        continue;
-                    };
-                    let known = into
-                        .entry("properties")
-                        .or_insert_with(|| Json::Object(serde_json::Map::new()));
-                    let Some(known) = known.as_object_mut() else {
-                        continue;
-                    };
-                    for (name, property) in properties {
-                        match known.get(name) {
-                            None => {
-                                known.insert(name.clone(), property.clone());
-                            }
-                            Some(before) if before == property => {}
-                            Some(before) => {
-                                // What both say: read as an `allOf` of its own.
-                                let both = serde_json::json!({"allOf": [before, property]});
-                                known.insert(name.clone(), both);
-                            }
-                        }
-                    }
-                }
+                "$ref"
+                | "allOf"
+                | "properties"
+                | "additionalProperties"
+                | "items"
+                | "prefixItems" => {}
                 "required" => {
                     let Some(names) = value.as_array() else {
                         continue;
@@ -934,50 +940,6 @@ impl Reader<'_> {
                     };
                     into.insert("type".into(), ty);
                 }
-                "items" => match into.get("items") {
-                    None => {
-                        into.insert("items".into(), value.clone());
-                    }
-                    Some(before) if before == value => {}
-                    Some(Json::Bool(false)) => {}
-                    Some(_) if value == &Json::Bool(false) => {
-                        into.insert("items".into(), Json::Bool(false));
-                    }
-                    Some(Json::Bool(true)) => {
-                        into.insert("items".into(), value.clone());
-                    }
-                    Some(_) if value == &Json::Bool(true) => {}
-                    Some(before) => {
-                        let both = serde_json::json!({"allOf": [before, value]});
-                        into.insert("items".into(), both);
-                    }
-                },
-                "prefixItems" => {
-                    let Some(incoming) = value.as_array() else {
-                        continue;
-                    };
-                    match into.get("prefixItems").and_then(Json::as_array) {
-                        None => {
-                            into.insert("prefixItems".into(), value.clone());
-                        }
-                        Some(before) => {
-                            let len = before.len().max(incoming.len());
-                            let mut combined = Vec::with_capacity(len);
-                            for idx in 0..len {
-                                match (before.get(idx), incoming.get(idx)) {
-                                    (Some(a), Some(b)) if a == b => combined.push(a.clone()),
-                                    (Some(a), Some(b)) => {
-                                        combined.push(serde_json::json!({"allOf": [a, b]}));
-                                    }
-                                    (Some(a), None) => combined.push(a.clone()),
-                                    (None, Some(b)) => combined.push(b.clone()),
-                                    (None, None) => {}
-                                }
-                            }
-                            into.insert("prefixItems".into(), Json::Array(combined));
-                        }
-                    }
-                }
                 "maxItems" => {
                     if let Some(n) = value.as_u64() {
                         let merged_max = match into.get("maxItems").and_then(Json::as_u64) {
@@ -987,24 +949,6 @@ impl Reader<'_> {
                         into.insert("maxItems".into(), Json::from(merged_max));
                     }
                 }
-                "additionalProperties" => match into.get("additionalProperties") {
-                    None => {
-                        into.insert("additionalProperties".into(), value.clone());
-                    }
-                    Some(before) if before == value => {}
-                    Some(Json::Bool(false)) => {}
-                    Some(_) if value == &Json::Bool(false) => {
-                        into.insert("additionalProperties".into(), Json::Bool(false));
-                    }
-                    Some(Json::Bool(true)) => {
-                        into.insert("additionalProperties".into(), value.clone());
-                    }
-                    Some(_) if value == &Json::Bool(true) => {}
-                    Some(before) => {
-                        let both = serde_json::json!({"allOf": [before, value]});
-                        into.insert("additionalProperties".into(), both);
-                    }
-                },
                 "enum" => {
                     let Some(incoming) = value.as_array() else {
                         continue;
@@ -1079,22 +1023,40 @@ impl Reader<'_> {
                 keyword: keyword.to_string(),
             });
         }
-        // If constraining sibling keywords sit beside `anyOf`/`oneOf` (e.g. shared `properties`/`required`/`type`), apply them to each branch.
+        // If constraining sibling keywords sit beside `anyOf`/`oneOf` (e.g. shared `properties`/`required`/`type`), apply them to each branch while preserving each branch's original `$ref` and expanded ref set.
         let mut siblings = serde_json::Map::new();
         for (k, v) in object {
             if k != keyword && k != "discriminator" && is_constraining_keyword(k) {
                 siblings.insert(k.clone(), v.clone());
             }
         }
-        let effective: Vec<Json> = if siblings.is_empty() {
-            members.to_vec()
+        let effective: Vec<UnionMember> = if siblings.is_empty() {
+            members
+                .iter()
+                .map(|member| UnionMember {
+                    schema: member.clone(),
+                    raw_ref: member
+                        .get("$ref")
+                        .and_then(Json::as_str)
+                        .map(str::to_string),
+                    expanded_refs: Vec::new(),
+                })
+                .collect()
         } else {
             let mut surviving = Vec::new();
             for member in members {
+                let raw_ref = member
+                    .get("$ref")
+                    .and_then(Json::as_str)
+                    .map(str::to_string);
                 let combined =
                     serde_json::json!({"allOf": [Json::Object(siblings.clone()), member]});
-                match self.merged(combined.as_object().unwrap(), place) {
-                    Ok(merged) => surviving.push(merged),
+                match self.merged_with_refs(combined.as_object().unwrap(), place) {
+                    Ok((merged, expanded_refs)) => surviving.push(UnionMember {
+                        schema: merged,
+                        raw_ref,
+                        expanded_refs,
+                    }),
                     Err(Error::Unsatisfiable { .. }) => {}
                     Err(other) => return Err(other),
                 }
@@ -1106,16 +1068,19 @@ impl Reader<'_> {
                 });
             }
             if surviving.len() == 1 {
-                return self.node(&surviving[0], place);
+                let only = &surviving[0];
+                return self.with_refs(&only.expanded_refs, |this| this.node(&only.schema, place));
             }
             surviving
         };
 
-        let nullable = effective.iter().any(|member| self.is_null_schema(member));
+        let nullable = effective
+            .iter()
+            .any(|member| self.is_null_schema(&member.schema));
         let non_null_indices: Vec<usize> = effective
             .iter()
             .enumerate()
-            .filter(|(_, member)| !self.is_null_schema(member))
+            .filter(|(_, member)| !self.is_null_schema(&member.schema))
             .map(|(i, _)| i)
             .collect();
         let base_place = place.or_null(nullable);
@@ -1124,7 +1089,9 @@ impl Reader<'_> {
         if non_null_indices.len() <= 1 {
             let mut types = Vec::new();
             for member in &effective {
-                types.push(self.node(member, &base_place)?);
+                types.push(self.with_refs(&member.expanded_refs, |this| {
+                    this.node(&member.schema, &base_place)
+                })?);
             }
             return Ok(oneof(types));
         }
@@ -1136,7 +1103,9 @@ impl Reader<'_> {
             for (idx, member) in effective.iter().enumerate() {
                 if let Some(tags) = &branch_tags[idx] {
                     let branch_place = base_place.discriminated(disc_field.clone(), tags.clone());
-                    types.push(self.node(member, &branch_place)?);
+                    types.push(self.with_refs(&member.expanded_refs, |this| {
+                        this.node(&member.schema, &branch_place)
+                    })?);
                 } else {
                     types.push("nothing".to_string());
                 }
@@ -1148,7 +1117,9 @@ impl Reader<'_> {
         let before = self.conversions.len();
         let mut types = Vec::new();
         for member in &effective {
-            types.push(self.node(member, &member_place)?);
+            types.push(self.with_refs(&member.expanded_refs, |this| {
+                this.node(&member.schema, &member_place)
+            })?);
         }
         self.converted_in_union(&member_place, before)?;
         Ok(oneof(types))
@@ -1158,13 +1129,13 @@ impl Reader<'_> {
     fn detect_discriminator(
         &self,
         object: &serde_json::Map<String, Json>,
-        members: &[Json],
+        members: &[UnionMember],
         non_null_indices: &[usize],
     ) -> Option<(String, Vec<Option<Vec<Json>>>)> {
         let mut resolved_branches: Vec<Option<serde_json::Map<String, Json>>> =
             vec![None; members.len()];
         for &idx in non_null_indices {
-            let branch = members[idx].as_object()?;
+            let branch = members[idx].schema.as_object()?;
             let merged = self.merged(branch, &Place::top()).ok()?;
             let obj = merged.as_object()?.clone();
             let is_obj = obj.get("type").and_then(Json::as_str) == Some("object")
@@ -1183,7 +1154,7 @@ impl Reader<'_> {
             let mut tags: Vec<Option<Vec<Json>>> = vec![None; members.len()];
             let mut all_valid = true;
             for &idx in non_null_indices {
-                let raw_ref = members[idx].get("$ref").and_then(Json::as_str);
+                let raw_ref = members[idx].raw_ref.as_deref();
                 let mut branch_vals: Vec<Json> = Vec::new();
                 if let Some(map) = mapping
                     && let Some(reference) = raw_ref
@@ -1469,38 +1440,43 @@ impl Reader<'_> {
         })
     }
 
-    /// Whether the schema describes a structured object with named `properties`, following local `$ref`, siblings, and `allOf`.
+    /// Whether the schema describes a non-nullable, non-union structured object with named `properties`, following local `$ref`, siblings, and `allOf`.
     fn is_structured_object(&self, schema: &Json) -> bool {
-        self.is_structured_object_within(schema, 0)
-    }
-
-    fn is_structured_object_within(&self, schema: &Json, depth: usize) -> bool {
-        if depth > 32 {
-            return false;
-        }
         let Some(obj) = schema.as_object() else {
             return false;
         };
-        if let Some(props) = obj.get("properties").and_then(Json::as_object)
-            && !props.is_empty()
-        {
-            return true;
+        let Ok(merged) = self.merged(obj, &Place::top()) else {
+            return false;
+        };
+        let Some(merged_obj) = merged.as_object() else {
+            return false;
+        };
+        if merged_obj.contains_key("anyOf") || merged_obj.contains_key("oneOf") {
+            return false;
         }
-        if let Some(reference) = obj.get("$ref").and_then(Json::as_str)
-            && reference
-                .strip_prefix('#')
-                .and_then(|pointer| self.root.pointer(pointer))
-                .is_some_and(|target| self.is_structured_object_within(target, depth + 1))
-        {
-            return true;
+        match merged_obj.get("type") {
+            None => {}
+            Some(Json::String(ty)) if ty == "object" => {}
+            Some(Json::Array(types)) => {
+                let mut strs = types.iter().filter_map(Json::as_str);
+                if strs.next() != Some("object") || strs.next().is_some() {
+                    return false;
+                }
+            }
+            _ => return false,
         }
-        obj.get("allOf")
-            .and_then(Json::as_array)
-            .is_some_and(|branches| {
-                branches
-                    .iter()
-                    .any(|branch| self.is_structured_object_within(branch, depth + 1))
-            })
+        if merged_obj.get("const").is_some_and(|v| !v.is_object()) {
+            return false;
+        }
+        if let Some(en) = merged_obj.get("enum").and_then(Json::as_array)
+            && en.iter().any(|v| !v.is_object())
+        {
+            return false;
+        }
+        merged_obj
+            .get("properties")
+            .and_then(Json::as_object)
+            .is_some_and(|props| !props.is_empty())
     }
 
     fn convert(&mut self, place: &Place, ty: &str, unit: Option<&str>) {
@@ -1516,6 +1492,95 @@ impl Reader<'_> {
                 Vec::new()
             },
         });
+    }
+}
+
+struct UnionMember {
+    schema: Json,
+    raw_ref: Option<String>,
+    expanded_refs: Vec<String>,
+}
+
+fn combine_subschemas(a: Option<&Json>, b: Option<&Json>) -> Option<Json> {
+    match (a, b) {
+        (None, None) => None,
+        (Some(x), None) | (None, Some(x)) => Some(x.clone()),
+        (Some(x), Some(y)) if x == y => Some(x.clone()),
+        (Some(Json::Bool(false)), _) | (_, Some(Json::Bool(false))) => Some(Json::Bool(false)),
+        (Some(Json::Bool(true)), Some(y)) => Some(y.clone()),
+        (Some(x), Some(Json::Bool(true))) => Some(x.clone()),
+        (Some(x), Some(y)) => Some(serde_json::json!({"allOf": [x, y]})),
+    }
+}
+
+fn merge_object_fields(
+    into: &mut serde_json::Map<String, Json>,
+    inc_props: Option<&serde_json::Map<String, Json>>,
+    inc_addl: Option<&Json>,
+) {
+    let prev_props = into.remove("properties");
+    let prev_props_map = prev_props.as_ref().and_then(Json::as_object);
+    let prev_addl = into.remove("additionalProperties");
+    let prev_typed_addl = prev_addl.as_ref().filter(|v| v.is_object());
+    let inc_typed_addl = inc_addl.filter(|v| v.is_object());
+
+    if prev_props_map.is_some() || inc_props.is_some() {
+        let mut combined_props = serde_json::Map::new();
+        if let Some(prev) = prev_props_map {
+            for (name, p) in prev {
+                let rhs = inc_props.and_then(|m| m.get(name)).or(inc_typed_addl);
+                if let Some(merged) = combine_subschemas(Some(p), rhs) {
+                    combined_props.insert(name.clone(), merged);
+                }
+            }
+        }
+        if let Some(inc) = inc_props {
+            for (name, p) in inc {
+                if combined_props.contains_key(name) {
+                    continue;
+                }
+                if let Some(merged) = combine_subschemas(prev_typed_addl, Some(p)) {
+                    combined_props.insert(name.clone(), merged);
+                }
+            }
+        }
+        into.insert("properties".into(), Json::Object(combined_props));
+    }
+
+    if let Some(merged_addl) = combine_subschemas(prev_addl.as_ref(), inc_addl) {
+        into.insert("additionalProperties".into(), merged_addl);
+    }
+}
+
+fn merge_array_items(
+    into: &mut serde_json::Map<String, Json>,
+    inc_prefix: Option<&Vec<Json>>,
+    inc_items: Option<&Json>,
+) {
+    let prev_prefix = into.remove("prefixItems");
+    let prev_prefix_arr = prev_prefix.as_ref().and_then(Json::as_array);
+    let prev_items = into.remove("items");
+
+    let prev_len = prev_prefix_arr.map_or(0, Vec::len);
+    let inc_len = inc_prefix.map_or(0, Vec::len);
+    let max_len = prev_len.max(inc_len);
+
+    if max_len > 0 {
+        let mut combined = Vec::with_capacity(max_len);
+        for idx in 0..max_len {
+            let lhs = prev_prefix_arr
+                .and_then(|arr| arr.get(idx))
+                .or(prev_items.as_ref());
+            let rhs = inc_prefix.and_then(|arr| arr.get(idx)).or(inc_items);
+            if let Some(merged) = combine_subschemas(lhs, rhs) {
+                combined.push(merged);
+            }
+        }
+        into.insert("prefixItems".into(), Json::Array(combined));
+    }
+
+    if let Some(merged_items) = combine_subschemas(prev_items.as_ref(), inc_items) {
+        into.insert("items".into(), merged_items);
     }
 }
 
@@ -1545,7 +1610,21 @@ fn intersect_types(before: &[&str], allowed: &[&str]) -> Vec<Json> {
     kept.into_iter().map(|s| Json::String(s.into())).collect()
 }
 
-/// JSON Schema value equality (numeric `1 == 1.0`, recursive for arrays and objects).
+fn json_number_as_i128(n: &serde_json::Number) -> Option<i128> {
+    n.as_i64()
+        .map(i128::from)
+        .or_else(|| n.as_u64().map(i128::from))
+}
+
+fn float_equals_i128(f: f64, i: i128) -> bool {
+    f.is_finite()
+        && f.fract() == 0.0
+        && (-9_223_372_036_854_775_808.0..=18_446_744_073_709_551_616.0).contains(&f)
+        && (f as i128) == i
+        && (i as f64) == f
+}
+
+/// JSON Schema value equality (numeric `1 == 1.0`, exact integer comparison before `f64`, recursive for arrays and objects).
 fn json_values_equal(a: &Json, b: &Json) -> bool {
     match (a, b) {
         (Json::Null, Json::Null) => true,
@@ -1555,9 +1634,14 @@ fn json_values_equal(a: &Json, b: &Json) -> bool {
             if x == y {
                 return true;
             }
-            match (x.as_f64(), y.as_f64()) {
-                (Some(fx), Some(fy)) => fx == fy,
-                _ => false,
+            match (json_number_as_i128(x), json_number_as_i128(y)) {
+                (Some(ix), Some(iy)) => ix == iy,
+                (Some(ix), None) => y.as_f64().is_some_and(|fy| float_equals_i128(fy, ix)),
+                (None, Some(iy)) => x.as_f64().is_some_and(|fx| float_equals_i128(fx, iy)),
+                (None, None) => match (x.as_f64(), y.as_f64()) {
+                    (Some(fx), Some(fy)) => fx == fy,
+                    _ => false,
+                },
             }
         }
         (Json::Array(xs), Json::Array(ys)) => {
@@ -2229,5 +2313,199 @@ mod tests {
                 .is_err()
         );
         assert!(shape(r##"{"$ref": "https://example.com/x.json"}"##).is_err());
+    }
+
+    #[test]
+    fn recursive_all_of_and_union_schemas_terminate_cleanly() {
+        // Recursive `allOf` referencing root `#`.
+        let rec_all_of =
+            r##"{"type": "object", "properties": {"child": {"allOf": [{"$ref": "#"}]}}}"##;
+        let s = shape(rec_all_of).unwrap();
+        assert!(s.ty.0.starts_with("record<child:"), "{}", s.ty.0);
+
+        // Recursive union with sibling constraint merging `$ref: "#"`.
+        let rec_union = r##"{
+            "type": "object",
+            "properties": {
+                "child": {
+                    "type": "object",
+                    "oneOf": [
+                        {"$ref": "#"},
+                        {"properties": {"leaf": {"type": "integer"}}}
+                    ]
+                }
+            }
+        }"##;
+        let u = shape(rec_union).unwrap();
+        assert!(u.ty.0.starts_with("record<child:"), "{}", u.ty.0);
+    }
+
+    #[test]
+    fn nullable_object_array_items_use_each_and_if_not_null() {
+        let schema = r#"{
+            "type": "object",
+            "required": ["outer"],
+            "properties": {
+                "outer": {
+                    "type": "array",
+                    "items": {
+                        "type": ["object", "null"],
+                        "required": ["at"],
+                        "properties": {
+                            "at": {"type": "string", "format": "date-time"},
+                            "note": {"type": "string"}
+                        }
+                    }
+                }
+            }
+        }"#;
+        let s = shape(schema).unwrap();
+        assert_eq!(
+            s.ty.0,
+            "record<outer: list<oneof<record<at: datetime>, nothing>>>"
+        );
+        assert!(s.fills.is_empty(), "{:?}", s.fills);
+        assert_eq!(s.conversions.len(), 1);
+        assert_eq!(
+            s.conversions[0].steps,
+            vec![
+                Step::Field {
+                    name: "outer".into(),
+                    optional: false,
+                },
+                Step::Each { from: 0 },
+                Step::IfNotNull,
+                Step::Field {
+                    name: "at".into(),
+                    optional: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn all_of_preserves_branch_local_items_and_additional_properties_scope() {
+        // Branch `items` applies to index 0 alongside sibling `prefixItems`, in either order.
+        for schema in [
+            r#"{"type": "array", "allOf": [{"items": {"format": "date-time"}}, {"prefixItems": [{"type": "string"}]}]}"#,
+            r#"{"type": "array", "allOf": [{"prefixItems": [{"type": "string"}]}, {"items": {"format": "date-time"}}]}"#,
+        ] {
+            let s = shape(schema).unwrap();
+            assert_eq!(s.ty.0, "list<any>", "{schema}");
+            assert_eq!(s.conversions.len(), 1, "{schema}: {:?}", s.conversions);
+            assert_eq!(s.conversions[0].ty, "datetime");
+            assert_eq!(s.conversions[0].steps, vec![Step::Index { index: 0 }]);
+        }
+        for schema in [
+            r#"{"type": "array", "allOf": [{"items": {"type": "string", "format": "date-time"}}, {"prefixItems": [{"type": "string"}]}]}"#,
+            r#"{"type": "array", "allOf": [{"prefixItems": [{"type": "string"}]}, {"items": {"type": "string", "format": "date-time"}}]}"#,
+        ] {
+            let s = shape(schema).unwrap();
+            assert_eq!(s.ty.0, "list<datetime>", "{schema}");
+            assert_eq!(s.conversions.len(), 2, "{schema}: {:?}", s.conversions);
+            assert_eq!(s.conversions[0].steps, vec![Step::Index { index: 0 }]);
+            assert_eq!(s.conversions[1].steps, vec![Step::Each { from: 1 }]);
+        }
+
+        // Sibling typed `additionalProperties` intersects properties not declared in that sibling branch, in either order.
+        for schema in [
+            r#"{
+                "type": "object",
+                "allOf": [
+                    {"additionalProperties": {"type": "string", "format": "date-time"}},
+                    {"required": ["at"], "properties": {"at": {"type": "string"}}}
+                ]
+            }"#,
+            r#"{
+                "type": "object",
+                "allOf": [
+                    {"required": ["at"], "properties": {"at": {"type": "string"}}},
+                    {"additionalProperties": {"type": "string", "format": "date-time"}}
+                ]
+            }"#,
+        ] {
+            let s = shape(schema).unwrap();
+            assert_eq!(s.ty.0, "record<at: datetime>", "{schema}");
+            assert_eq!(s.conversions.len(), 2, "{schema}: {:?}", s.conversions);
+            assert_eq!(s.conversions[0].path, ["at"]);
+            assert_eq!(s.conversions[0].ty, "datetime");
+            assert_eq!(
+                s.conversions[1].steps,
+                vec![Step::Values {
+                    exclude: vec!["at".into()]
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn discriminator_mapping_preserved_across_union_sibling_merging() {
+        let schema = r##"{
+            "$defs": {
+                "Event": {
+                    "type": "object",
+                    "required": ["kind", "at"],
+                    "properties": {
+                        "kind": {"type": "string"},
+                        "at": {"type": "string", "format": "date-time"}
+                    }
+                },
+                "Count": {
+                    "type": "object",
+                    "required": ["kind", "n"],
+                    "properties": {
+                        "kind": {"type": "string"},
+                        "n": {"type": "integer"}
+                    }
+                }
+            },
+            "type": "object",
+            "discriminator": {
+                "propertyName": "kind",
+                "mapping": {
+                    "ev": "#/$defs/Event",
+                    "ct": "#/$defs/Count"
+                }
+            },
+            "oneOf": [
+                {"$ref": "#/$defs/Event"},
+                {"$ref": "#/$defs/Count"}
+            ]
+        }"##;
+        let s = shape(schema).unwrap();
+        assert_eq!(
+            s.ty.0,
+            "oneof<record<kind: string, at: datetime>, record<kind: string, n: int>>"
+        );
+        assert_eq!(s.conversions.len(), 1);
+        assert_eq!(
+            s.conversions[0].steps,
+            vec![
+                Step::When {
+                    field: "kind".into(),
+                    values: vec![Json::String("ev".into())],
+                },
+                Step::Field {
+                    name: "at".into(),
+                    optional: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn json_values_equal_compares_large_integers_exactly() {
+        assert!(json_values_equal(
+            &serde_json::json!(1),
+            &serde_json::json!(1.0)
+        ));
+        assert!(!json_values_equal(
+            &serde_json::json!(9_007_199_254_740_992_i64),
+            &serde_json::json!(9_007_199_254_740_993_i64)
+        ));
+        assert!(!json_values_equal(
+            &serde_json::json!(9_007_199_254_740_993_i64),
+            &serde_json::json!(9_007_199_254_740_992.0_f64)
+        ));
     }
 }

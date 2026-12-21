@@ -171,6 +171,8 @@ pub fn encode_document(
                 conversion,
                 0,
                 &conversion.tables,
+                schema,
+                value,
                 &mut cur_path,
                 &mut converted_leaves,
             )?;
@@ -181,27 +183,41 @@ pub fn encode_document(
                 &conversion.steps,
                 &conversion.ty,
                 conversion.unit.as_deref(),
+                schema,
+                value,
                 &mut cur_path,
                 &mut converted_leaves,
             )?;
         }
     }
-    cur_path.clear();
-    check_unconverted_leaves(value, schema, &[schema], &converted_leaves, &mut cur_path)?;
     for fill in shape.fills.iter().rev() {
         if !subschema_allows_null(schema, schema, &fill.path) {
             strip_null(&mut doc, &fill.path);
         }
     }
+    if contains_nu_only_leaf(value) {
+        cur_path.clear();
+        check_unconverted_leaves(
+            value,
+            Some(&doc),
+            schema,
+            &[schema],
+            &converted_leaves,
+            &mut cur_path,
+        )?;
+    }
     Ok(doc)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_conversion(
     nu_val: &Value,
     json_val: &mut serde_json::Value,
     c: &Conversion,
     depth: usize,
     rows: &[usize],
+    root_schema: &serde_json::Value,
+    root_val: &Value,
     cur_path: &mut Vec<ConcreteSegment>,
     converted: &mut HashSet<Vec<ConcreteSegment>>,
 ) -> Result<(), String> {
@@ -215,15 +231,32 @@ fn encode_conversion(
         } else if depth == 0 && !c.path.is_empty() {
             rows
         } else {
-            *json_val = encode_leaf(nu_val, &c.ty, c.unit.as_deref())?;
+            *json_val = encode_leaf_at(
+                nu_val,
+                &c.ty,
+                c.unit.as_deref(),
+                root_schema,
+                root_val,
+                cur_path,
+            )?;
             converted.insert(cur_path.clone());
             return Ok(());
         };
         if let serde_json::Value::Array(items) = json_val {
             for (i, (row, item)) in vals.iter().zip(items.iter_mut()).enumerate() {
                 cur_path.push(ConcreteSegment::Index(i));
-                encode_conversion(row, item, c, depth, next, cur_path, converted)
-                    .map_err(|e| format!("[{i}]: {e}"))?;
+                encode_conversion(
+                    row,
+                    item,
+                    c,
+                    depth,
+                    next,
+                    root_schema,
+                    root_val,
+                    cur_path,
+                    converted,
+                )
+                .map_err(|e| format!("[{i}]: {e}"))?;
                 cur_path.pop();
             }
         }
@@ -234,23 +267,43 @@ fn encode_conversion(
             && let Some(json_field) = fields.get_mut(key)
         {
             cur_path.push(ConcreteSegment::Field(key.clone()));
-            encode_conversion(field, json_field, c, depth + 1, rows, cur_path, converted)
-                .map_err(|e| format!("{key}: {e}"))?;
+            encode_conversion(
+                field,
+                json_field,
+                c,
+                depth + 1,
+                rows,
+                root_schema,
+                root_val,
+                cur_path,
+                converted,
+            )
+            .map_err(|e| format!("{key}: {e}"))?;
             cur_path.pop();
         }
     } else {
-        *json_val = encode_leaf(nu_val, &c.ty, c.unit.as_deref())?;
+        *json_val = encode_leaf_at(
+            nu_val,
+            &c.ty,
+            c.unit.as_deref(),
+            root_schema,
+            root_val,
+            cur_path,
+        )?;
         converted.insert(cur_path.clone());
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_steps(
     nu_val: &Value,
     json_val: &mut serde_json::Value,
     steps: &[Step],
     ty: &str,
     unit: Option<&str>,
+    root_schema: &serde_json::Value,
+    root_val: &Value,
     cur_path: &mut Vec<ConcreteSegment>,
     converted: &mut HashSet<Vec<ConcreteSegment>>,
 ) -> Result<(), String> {
@@ -259,7 +312,7 @@ fn encode_steps(
             *json_val = serde_json::Value::Null;
             return Ok(());
         }
-        *json_val = encode_leaf(nu_val, ty, unit)?;
+        *json_val = encode_leaf_at(nu_val, ty, unit, root_schema, root_val, cur_path)?;
         converted.insert(cur_path.clone());
         return Ok(());
     };
@@ -268,7 +321,17 @@ fn encode_steps(
         return Ok(());
     }
     match step {
-        Step::IfNotNull => encode_steps(nu_val, json_val, rest, ty, unit, cur_path, converted),
+        Step::IfNotNull => encode_steps(
+            nu_val,
+            json_val,
+            rest,
+            ty,
+            unit,
+            root_schema,
+            root_val,
+            cur_path,
+            converted,
+        ),
         Step::Field { name, .. } => {
             if let Value::Record { val, .. } = nu_val
                 && let Some(field) = val.get(name)
@@ -276,8 +339,18 @@ fn encode_steps(
                 && let Some(json_field) = fields.get_mut(name)
             {
                 cur_path.push(ConcreteSegment::Field(name.clone()));
-                encode_steps(field, json_field, rest, ty, unit, cur_path, converted)
-                    .map_err(|e| format!("{name}: {e}"))?;
+                encode_steps(
+                    field,
+                    json_field,
+                    rest,
+                    ty,
+                    unit,
+                    root_schema,
+                    root_val,
+                    cur_path,
+                    converted,
+                )
+                .map_err(|e| format!("{name}: {e}"))?;
                 cur_path.pop();
             }
             Ok(())
@@ -288,8 +361,18 @@ fn encode_steps(
             {
                 for (i, (row, item)) in vals.iter().zip(items.iter_mut()).enumerate().skip(*from) {
                     cur_path.push(ConcreteSegment::Index(i));
-                    encode_steps(row, item, rest, ty, unit, cur_path, converted)
-                        .map_err(|e| format!("[{i}]: {e}"))?;
+                    encode_steps(
+                        row,
+                        item,
+                        rest,
+                        ty,
+                        unit,
+                        root_schema,
+                        root_val,
+                        cur_path,
+                        converted,
+                    )
+                    .map_err(|e| format!("[{i}]: {e}"))?;
                     cur_path.pop();
                 }
             }
@@ -301,8 +384,18 @@ fn encode_steps(
                 && let (Some(row), Some(item)) = (vals.get(*index), items.get_mut(*index))
             {
                 cur_path.push(ConcreteSegment::Index(*index));
-                encode_steps(row, item, rest, ty, unit, cur_path, converted)
-                    .map_err(|e| format!("[{index}]: {e}"))?;
+                encode_steps(
+                    row,
+                    item,
+                    rest,
+                    ty,
+                    unit,
+                    root_schema,
+                    root_val,
+                    cur_path,
+                    converted,
+                )
+                .map_err(|e| format!("[{index}]: {e}"))?;
                 cur_path.pop();
             }
             Ok(())
@@ -317,8 +410,18 @@ fn encode_steps(
                     }
                     if let Some(json_field) = fields.get_mut(key) {
                         cur_path.push(ConcreteSegment::Field(key.clone()));
-                        encode_steps(field, json_field, rest, ty, unit, cur_path, converted)
-                            .map_err(|e| format!("{key}: {e}"))?;
+                        encode_steps(
+                            field,
+                            json_field,
+                            rest,
+                            ty,
+                            unit,
+                            root_schema,
+                            root_val,
+                            cur_path,
+                            converted,
+                        )
+                        .map_err(|e| format!("{key}: {e}"))?;
                         cur_path.pop();
                     }
                 }
@@ -332,11 +435,199 @@ fn encode_steps(
                     .iter()
                     .any(|expected| nu_value_matches_json(tag, expected))
             {
-                encode_steps(nu_val, json_val, rest, ty, unit, cur_path, converted)?;
+                encode_steps(
+                    nu_val,
+                    json_val,
+                    rest,
+                    ty,
+                    unit,
+                    root_schema,
+                    root_val,
+                    cur_path,
+                    converted,
+                )?;
             }
             Ok(())
         }
     }
+}
+
+fn encode_leaf_at(
+    nu_val: &Value,
+    ty: &str,
+    unit: Option<&str>,
+    root_schema: &serde_json::Value,
+    root_val: &Value,
+    cur_path: &[ConcreteSegment],
+) -> Result<serde_json::Value, String> {
+    let encoded = encode_leaf(nu_val, ty, unit)?;
+    if !nu_val.is_nothing()
+        && let Some(lit) =
+            match_converted_literal(nu_val, ty, unit, root_schema, root_val, cur_path)
+    {
+        return Ok(lit);
+    }
+    Ok(encoded)
+}
+
+/// When encoding a converted native value against a schema node with `enum` or `const`, prefer an allowed literal whose decoded native value matches `nu_val` (e.g., `"2026-01-01T00:00:00Z"` or padded base64url).
+fn match_converted_literal(
+    nu_val: &Value,
+    ty: &str,
+    unit: Option<&str>,
+    root: &serde_json::Value,
+    root_val: &Value,
+    path: &[ConcreteSegment],
+) -> Option<serde_json::Value> {
+    let mut nodes: Vec<&serde_json::Value> = vec![root];
+    let mut cur_val: Option<&Value> = Some(root_val);
+    for seg in path {
+        let objs = collect_matching_objects(root, &nodes, cur_val);
+        if objs.is_empty() {
+            return None;
+        }
+        match seg {
+            ConcreteSegment::Field(name) => {
+                nodes = collect_property_subschemas(&objs, name);
+                cur_val = cur_val
+                    .and_then(|v| v.as_record().ok())
+                    .and_then(|r| r.get(name));
+            }
+            ConcreteSegment::Index(idx) => {
+                nodes = collect_item_subschemas(&objs, *idx);
+                cur_val = cur_val
+                    .and_then(|v| v.as_list().ok())
+                    .and_then(|l| l.get(*idx));
+            }
+        }
+        if nodes.is_empty() {
+            return None;
+        }
+    }
+    let leaf_objs = collect_matching_objects(root, &nodes, cur_val);
+    let mut candidates: Vec<&serde_json::Value> = Vec::new();
+    for obj in &leaf_objs {
+        if let Some(c) = obj.get("const") {
+            candidates.push(c);
+        }
+        if let Some(en) = obj.get("enum").and_then(serde_json::Value::as_array) {
+            candidates.extend(en.iter());
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    // Keep only literals allowed by every `const`/`enum` on the leaf conjunction (excluding union branches handled separately).
+    let conjunction = effective_objects(root, &nodes, true).unwrap_or_default();
+    let mut fallback: Option<serde_json::Value> = None;
+    for lit in candidates {
+        let allowed_by_conjunction = conjunction.iter().all(|obj| {
+            obj.get("const").is_none_or(|c| c == lit)
+                && obj
+                    .get("enum")
+                    .and_then(serde_json::Value::as_array)
+                    .is_none_or(|arr| arr.contains(lit))
+        });
+        if !allowed_by_conjunction {
+            continue;
+        }
+        let mut decoded = from_json(lit.clone(), Span::unknown());
+        if convert_leaf(&mut decoded, ty, unit).is_err() {
+            continue;
+        }
+        match (nu_val, &decoded) {
+            (Value::Date { val: a, .. }, Value::Date { val: b, .. }) if a == b => {
+                if a.offset() == b.offset() {
+                    return Some(lit.clone());
+                }
+                if fallback.is_none() {
+                    fallback = Some(lit.clone());
+                }
+            }
+            (Value::Duration { val: a, .. }, Value::Duration { val: b, .. }) if a == b => {
+                return Some(lit.clone());
+            }
+            (Value::Filesize { val: a, .. }, Value::Filesize { val: b, .. }) if a == b => {
+                return Some(lit.clone());
+            }
+            (Value::Binary { val: a, .. }, Value::Binary { val: b, .. }) if a == b => {
+                return Some(lit.clone());
+            }
+            _ => {}
+        }
+    }
+    fallback
+}
+
+/// Collect effective objects for `nodes`, also descending into `oneOf`/`anyOf` branches compatible with `cur_val`'s record discriminator tags (when known).
+fn collect_matching_objects<'a>(
+    root: &'a serde_json::Value,
+    nodes: &[&'a serde_json::Value],
+    cur_val: Option<&Value>,
+) -> Vec<&'a serde_json::Map<String, serde_json::Value>> {
+    let Some(base) = effective_objects(root, nodes, true) else {
+        return Vec::new();
+    };
+    let mut out = base.clone();
+    for obj in base {
+        for kw in ["oneOf", "anyOf"] {
+            if let Some(branches) = obj.get(kw).and_then(serde_json::Value::as_array) {
+                for branch in branches {
+                    if let Some(branch_objs) = effective_objects(root, &[branch], true) {
+                        if let Some(Value::Record { val, .. }) = cur_val
+                            && !record_matches_branch_literals(root, &branch_objs, val)
+                        {
+                            continue;
+                        }
+                        out.extend(branch_objs);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn record_matches_branch_literals(
+    root: &serde_json::Value,
+    branch_objs: &[&serde_json::Map<String, serde_json::Value>],
+    rec: &nu_protocol::Record,
+) -> bool {
+    for obj in branch_objs {
+        if let Some(req) = obj.get("required").and_then(serde_json::Value::as_array)
+            && req
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .any(|k| rec.get(k).is_none())
+        {
+            return false;
+        }
+        if let Some(props) = obj.get("properties").and_then(serde_json::Value::as_object) {
+            for (k, prop_schema) in props {
+                let Some(field_val) = rec.get(k) else {
+                    continue;
+                };
+                if is_nu_only_leaf(field_val) {
+                    continue;
+                }
+                if let Some(prop_objs) = effective_objects(root, &[prop_schema], false) {
+                    for po in prop_objs {
+                        if let Some(c) = po.get("const")
+                            && !nu_value_matches_json(field_val, c)
+                        {
+                            return false;
+                        }
+                        if let Some(en) = po.get("enum").and_then(serde_json::Value::as_array)
+                            && !en.iter().any(|e| nu_value_matches_json(field_val, e))
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
 }
 
 fn encode_leaf(value: &Value, ty: &str, unit: Option<&str>) -> Result<serde_json::Value, String> {
@@ -823,30 +1114,59 @@ fn is_pure_null_schema(root: &serde_json::Value, node: &serde_json::Value, depth
         })
 }
 
+fn contains_nu_only_leaf(value: &Value) -> bool {
+    match value {
+        Value::Date { .. }
+        | Value::Duration { .. }
+        | Value::Filesize { .. }
+        | Value::Binary { .. } => true,
+        Value::Record { val, .. } => val.values().any(contains_nu_only_leaf),
+        Value::List { vals, .. } => vals.iter().any(contains_nu_only_leaf),
+        _ => false,
+    }
+}
+
 fn check_unconverted_leaves(
     value: &Value,
+    json_val: Option<&serde_json::Value>,
     root: &serde_json::Value,
     nodes: &[&serde_json::Value],
     converted: &HashSet<Vec<ConcreteSegment>>,
     path: &mut Vec<ConcreteSegment>,
 ) -> Result<(), String> {
+    if !contains_nu_only_leaf(value) {
+        return Ok(());
+    }
     let Some(objs) = effective_objects(root, nodes, false) else {
         return Ok(());
     };
 
-    // Check any multi-branch (or single-branch) `oneOf`/`anyOf` constraints at this node.
+    // Check `oneOf`/`anyOf` constraints against only the branches that actually validate the encoded JSON value, saving and restoring `path` around each candidate.
     for obj in &objs {
         for kw in ["oneOf", "anyOf"] {
             if let Some(branches) = obj.get(kw).and_then(|v| v.as_array()) {
-                let candidates: Vec<&serde_json::Value> = branches
-                    .iter()
-                    .filter(|b| branch_plausibly_matches(root, b, value, converted, path))
-                    .collect();
+                let candidates: Vec<&serde_json::Value> = match json_val {
+                    Some(jval) => branches
+                        .iter()
+                        .filter(|b| nushell_schema::validate::subschema_is_valid(root, b, jval))
+                        .collect(),
+                    None => Vec::new(),
+                };
                 if !candidates.is_empty() {
+                    let saved_len = path.len();
                     let mut first_err = None;
                     let mut any_ok = false;
                     for branch in candidates {
-                        match check_unconverted_leaves(value, root, &[branch], converted, path) {
+                        let res = check_unconverted_leaves(
+                            value,
+                            json_val,
+                            root,
+                            &[branch],
+                            converted,
+                            path,
+                        );
+                        path.truncate(saved_len);
+                        match res {
                             Ok(()) => {
                                 any_ok = true;
                                 break;
@@ -879,22 +1199,42 @@ fn check_unconverted_leaves(
 
     match value {
         Value::Record { val, .. } => {
+            let json_obj = json_val.and_then(serde_json::Value::as_object);
             for (k, v) in val.iter() {
                 let child_nodes = collect_property_subschemas(&objs, k);
                 if !child_nodes.is_empty() {
+                    let saved_len = path.len();
                     path.push(ConcreteSegment::Field(k.clone()));
-                    check_unconverted_leaves(v, root, &child_nodes, converted, path)?;
-                    path.pop();
+                    let res = check_unconverted_leaves(
+                        v,
+                        json_obj.and_then(|m| m.get(k)),
+                        root,
+                        &child_nodes,
+                        converted,
+                        path,
+                    );
+                    path.truncate(saved_len);
+                    res?;
                 }
             }
         }
         Value::List { vals, .. } => {
+            let json_arr = json_val.and_then(serde_json::Value::as_array);
             for (i, v) in vals.iter().enumerate() {
                 let item_nodes = collect_item_subschemas(&objs, i);
                 if !item_nodes.is_empty() {
+                    let saved_len = path.len();
                     path.push(ConcreteSegment::Index(i));
-                    check_unconverted_leaves(v, root, &item_nodes, converted, path)?;
-                    path.pop();
+                    let res = check_unconverted_leaves(
+                        v,
+                        json_arr.and_then(|a| a.get(i)),
+                        root,
+                        &item_nodes,
+                        converted,
+                        path,
+                    );
+                    path.truncate(saved_len);
+                    res?;
                 }
             }
         }
@@ -920,141 +1260,6 @@ fn is_nu_only_leaf(value: &Value) -> bool {
         value,
         Value::Date { .. } | Value::Duration { .. } | Value::Filesize { .. } | Value::Binary { .. }
     )
-}
-
-/// Heuristic filter selecting `oneOf`/`anyOf` branches compatible with `value`'s structure, `required` keys, and literal `const`/`enum` discriminators.
-fn branch_plausibly_matches(
-    root: &serde_json::Value,
-    branch: &serde_json::Value,
-    value: &Value,
-    converted: &HashSet<Vec<ConcreteSegment>>,
-    path: &[ConcreteSegment],
-) -> bool {
-    let Some(objs) = effective_objects(root, &[branch], false) else {
-        return false;
-    };
-    let allows_type =
-        |obj: &serde_json::Map<String, serde_json::Value>, expected: &[&str]| -> bool {
-            match obj.get("type") {
-                None => true,
-                Some(serde_json::Value::String(s)) => expected.contains(&s.as_str()),
-                Some(serde_json::Value::Array(arr)) => arr
-                    .iter()
-                    .filter_map(|v| v.as_str())
-                    .any(|s| expected.contains(&s)),
-                _ => true,
-            }
-        };
-    for obj in &objs {
-        match value {
-            Value::Nothing { .. } => {
-                if !allows_type(obj, &["null"]) {
-                    return false;
-                }
-                if let Some(c) = obj.get("const")
-                    && !c.is_null()
-                {
-                    return false;
-                }
-                if let Some(en) = obj.get("enum").and_then(|v| v.as_array())
-                    && !en.iter().any(serde_json::Value::is_null)
-                {
-                    return false;
-                }
-            }
-            Value::Bool { .. } => {
-                if !allows_type(obj, &["boolean"]) {
-                    return false;
-                }
-            }
-            Value::Int { .. } => {
-                if !allows_type(obj, &["integer", "number"]) {
-                    return false;
-                }
-            }
-            Value::Float { .. } => {
-                if !allows_type(obj, &["number"]) {
-                    return false;
-                }
-            }
-            Value::String { .. } => {
-                if !allows_type(obj, &["string"]) {
-                    return false;
-                }
-            }
-            Value::List { .. } => {
-                if !allows_type(obj, &["array"]) {
-                    return false;
-                }
-            }
-            Value::Record { val, .. } => {
-                if !allows_type(obj, &["object"]) {
-                    return false;
-                }
-                if let Some(req) = obj.get("required").and_then(|v| v.as_array()) {
-                    for key in req.iter().filter_map(|k| k.as_str()) {
-                        if val.get(key).is_none() {
-                            return false;
-                        }
-                    }
-                }
-                if let Some(props) = obj.get("properties").and_then(|v| v.as_object()) {
-                    for (k, prop_schema) in props {
-                        if let Some(field_val) = val.get(k)
-                            && let Some(prop_objs) = effective_objects(root, &[prop_schema], false)
-                        {
-                            for po in prop_objs {
-                                if let Some(c) = po.get("const")
-                                    && !nu_value_matches_json(field_val, c)
-                                {
-                                    return false;
-                                }
-                                if let Some(en) = po.get("enum").and_then(|v| v.as_array())
-                                    && !en.iter().any(|e| nu_value_matches_json(field_val, e))
-                                {
-                                    return false;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Value::Date { .. } => {
-                if !allows_type(obj, &["string", "integer", "number"]) {
-                    return false;
-                }
-            }
-            Value::Duration { .. } => {
-                if !allows_type(obj, &["integer", "number", "string"]) {
-                    return false;
-                }
-            }
-            Value::Filesize { .. } => {
-                if !allows_type(obj, &["integer", "number"]) {
-                    return false;
-                }
-            }
-            Value::Binary { .. } if !allows_type(obj, &["string", "array"]) => {
-                return false;
-            }
-            _ => {}
-        }
-        if !matches!(value, Value::Record { .. } | Value::List { .. }) && !is_nu_only_leaf(value) {
-            if let Some(c) = obj.get("const")
-                && !nu_value_matches_json(value, c)
-            {
-                return false;
-            }
-            if let Some(en) = obj.get("enum").and_then(|v| v.as_array())
-                && !en.iter().any(|e| nu_value_matches_json(value, e))
-            {
-                return false;
-            }
-        }
-        // If `value` is a converted leaf, prefer branches that don't reject it by type.
-        let _ = (converted, path);
-    }
-    true
 }
 
 fn collect_property_subschemas<'a>(
@@ -1932,5 +2137,106 @@ mod tests {
             encode_document(&dec_new, &new_conv_shape, &new_conv_schema).unwrap(),
             json!({"blobs": ["-_8", "-_8"], "ttl": "P1DT2H3M4S"})
         );
+    }
+
+    #[test]
+    fn encode_document_rejects_one_of_bypass_and_does_not_leak_path() {
+        // `{n: 1ms}` encodes to `{"n": 1000000}`, which validates branch 0 (`n: integer`), not branch 1 (`additionalProperties: false`).
+        let bypass_schema = json!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "required": ["n"],
+                    "properties": {"n": {"type": "integer"}}
+                },
+                {
+                    "type": "object",
+                    "additionalProperties": false
+                }
+            ]
+        });
+        let bypass_shape = nushell_schema::shape_of(&bypass_schema).unwrap();
+        let val = Value::test_record(nu_protocol::record! {
+            "n" => Value::test_duration(1_000_000),
+        });
+        assert!(encode_document(&val, &bypass_shape, &bypass_schema).is_err());
+
+        // Path restoration across candidate branches: branch 0 fails at nested `a`, branch 1 still checks `b` at the right path without leaked segments.
+        let any_of_schema = json!({
+            "anyOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "a": {"type": "integer"},
+                        "b": {"type": "integer"}
+                    }
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "b": {"type": "integer"}
+                    }
+                }
+            ]
+        });
+        let any_of_shape = nushell_schema::shape_of(&any_of_schema).unwrap();
+        let leaked = Value::test_record(nu_protocol::record! {
+            "a" => Value::test_duration(1_000_000),
+            "b" => Value::test_duration(2_000_000),
+        });
+        let err = encode_document(&leaked, &any_of_shape, &any_of_schema).unwrap_err();
+        assert!(!err.contains("a.b"), "leaked path segment in error: {err}");
+    }
+
+    #[test]
+    fn encode_document_round_trips_converted_enum_and_const_literals() {
+        for (schema, doc) in [
+            (
+                json!({
+                    "type": "string",
+                    "format": "date-time",
+                    "const": "2026-01-01T00:00:00Z"
+                }),
+                json!("2026-01-01T00:00:00Z"),
+            ),
+            (
+                json!({
+                    "type": "object",
+                    "required": ["at", "blob", "ttl"],
+                    "properties": {
+                        "at": {
+                            "type": "string",
+                            "format": "date-time",
+                            "enum": ["2026-01-01T00:00:00Z", "2026-06-01T12:00:00+02:00"]
+                        },
+                        "blob": {
+                            "type": "string",
+                            "contentEncoding": "base64url",
+                            "const": "-_8="
+                        },
+                        "ttl": {
+                            "type": "string",
+                            "format": "duration",
+                            "const": "PT60S"
+                        }
+                    }
+                }),
+                json!({
+                    "at": "2026-01-01T00:00:00Z",
+                    "blob": "-_8=",
+                    "ttl": "PT60S"
+                }),
+            ),
+        ] {
+            let validator = nushell_schema::validate::Schema::new(&schema).unwrap();
+            let shape = nushell_schema::shape_of(&schema).unwrap();
+            let decoded = decode_document(doc.clone(), &shape).unwrap();
+            let encoded = encode_document(&decoded, &shape, &schema).unwrap();
+            assert_eq!(encoded, doc);
+            assert!(
+                validator.is_valid(&encoded),
+                "re-encoded {encoded} failed schema {schema}"
+            );
+        }
     }
 }

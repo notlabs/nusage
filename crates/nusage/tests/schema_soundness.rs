@@ -296,6 +296,41 @@ cmd "ref-siblings" {
 """#
     }
 }
+
+cmd "nullable-rows" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "object",
+  "required": ["outer"],
+  "properties": {
+    "outer": {
+      "type": "array",
+      "items": {
+        "type": ["object", "null"],
+        "required": ["at"],
+        "properties": {
+          "at": {"type": "string", "format": "date-time"},
+          "note": {"type": "string"}
+        }
+      }
+    }
+  }
+}
+"""#
+    }
+}
+
+cmd "nullable-duration-jsonl" {
+    output "jsonl" framing="jsonl" default=#true {
+        schema #"""
+{
+  "type": ["integer", "null"],
+  "x-nu": {"type": "duration", "unit": "ms"}
+}
+"""#
+    }
+}
 "#####;
 
     let spec_path = dir.path().join("demo.usage.kdl");
@@ -488,4 +523,29 @@ cmd "ref-siblings" {
     assert_eq!(rec["id"].as_int().unwrap(), 9);
     assert_eq!(rec["took"].as_duration().unwrap(), 40_000_000);
     assert!(rec["note"].is_nothing());
+
+    // 12. Nullable object array items preserve `null` elements and convert non-null rows cleanly.
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo nullable-rows",
+        r#"{"outer": [null, {"at": "2026-03-22T01:02:03Z"}]}"#,
+    );
+    let outer = v.as_record().unwrap()["outer"].as_list().unwrap();
+    assert_eq!(outer.len(), 2);
+    assert!(outer[0].is_nothing());
+    assert!(outer[1].as_record().unwrap()["at"].as_date().is_ok());
+
+    // 13. Nullable scalar JSONL converts each row and preserves `null` rows.
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo nullable-duration-jsonl",
+        "1\nnull\n2\n",
+    );
+    let items = v.as_list().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].as_duration().unwrap(), 1_000_000);
+    assert!(items[1].is_nothing());
+    assert_eq!(items[2].as_duration().unwrap(), 2_000_000);
 }

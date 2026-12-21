@@ -107,6 +107,78 @@ impl Schema {
     }
 }
 
+/// Validate `document` against `subschema` (borrowed from within `root`, so local `#/...` `$ref`s resolve against `root`).
+pub fn subschema_is_valid(root: &Value, subschema: &Value, document: &Value) -> bool {
+    match subschema {
+        Value::Bool(b) => return *b,
+        Value::Object(_) => {}
+        _ => return false,
+    }
+    let vocabulary: Value =
+        serde_json::from_str(VOCABULARY_SCHEMA).expect("the vocabulary is JSON");
+    let dialect: Value = serde_json::from_str(DIALECT_SCHEMA).expect("the dialect is JSON");
+    let (target, registry) = if let Some(pointer) = find_json_pointer(root, subschema) {
+        let base_uri = root
+            .get("$id")
+            .and_then(Value::as_str)
+            .filter(|id| id.contains("://") || id.starts_with("urn:"))
+            .unwrap_or("urn:nusage:root");
+        let Ok(reg) = Registry::new()
+            .add(VOCABULARY_META_ID, Resource::from_contents(vocabulary))
+            .and_then(|r| r.add(DIALECT_ID, Resource::from_contents(dialect)))
+            .and_then(|r| r.add(base_uri, Resource::from_contents(root.clone())))
+            .and_then(|r| r.prepare())
+        else {
+            return false;
+        };
+        (
+            serde_json::json!({ "$ref": format!("{base_uri}#{pointer}") }),
+            reg,
+        )
+    } else {
+        let Ok(reg) = Registry::new()
+            .add(VOCABULARY_META_ID, Resource::from_contents(vocabulary))
+            .and_then(|r| r.add(DIALECT_ID, Resource::from_contents(dialect)))
+            .and_then(|r| r.prepare())
+        else {
+            return false;
+        };
+        (subschema.clone(), reg)
+    };
+    jsonschema::options()
+        .with_registry(&registry)
+        .with_vocabulary(VOCABULARY_ID)
+        .should_validate_formats(true)
+        .build(&target)
+        .is_ok_and(|validator| validator.is_valid(document))
+}
+
+fn find_json_pointer(root: &Value, target: &Value) -> Option<String> {
+    if std::ptr::eq(root, target) {
+        return Some(String::new());
+    }
+    match root {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if let Some(rest) = find_json_pointer(v, target) {
+                    let escaped = k.replace('~', "~0").replace('/', "~1");
+                    return Some(format!("/{escaped}{rest}"));
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for (i, v) in arr.iter().enumerate() {
+                if let Some(rest) = find_json_pointer(v, target) {
+                    return Some(format!("/{i}{rest}"));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

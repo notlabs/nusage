@@ -719,6 +719,11 @@ fn decode_wire_expr(
         && (!contract.fills.is_empty() || !contract.conversions.is_empty())
         && let Ok(stages) = crate::binary::decode_pipeline(
             &nusage_model::Decoder::Pipeline(base.clone()),
+            if objects {
+                nusage_model::Framing::Jsonl
+            } else {
+                nusage_model::Framing::Json
+            },
             &contract.fills,
             &contract.conversions,
         )

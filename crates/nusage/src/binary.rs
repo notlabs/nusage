@@ -714,6 +714,7 @@ pub(crate) fn err_value_expr(raw: Expr, variant: &ErrorVariant) -> Result<Expr, 
         structured.framing,
         decode_pipeline(
             &structured.decoder,
+            structured.framing,
             &structured.fills,
             &structured.conversions,
         )?,
@@ -749,6 +750,7 @@ fn decode_with_optional_schema(
 pub(crate) fn decode_stages(structured: &Structured) -> Result<Vec<Expr>, SyntaxError> {
     decode_pipeline(
         &structured.decoder,
+        structured.framing,
         &structured.fills,
         &structured.conversions,
     )
@@ -756,13 +758,10 @@ pub(crate) fn decode_stages(structured: &Structured) -> Result<Vec<Expr>, Syntax
 
 pub(crate) fn decode_pipeline(
     decoder: &Decoder,
+    framing: Framing,
     fills: &[Fill],
     conversions: &[Conversion],
 ) -> Result<Vec<Expr>, SyntaxError> {
-    let is_objects = match decoder {
-        Decoder::From { objects, .. } => *objects,
-        Decoder::Pipeline(pipeline) => pipeline.contains("--objects"),
-    };
     let mut stages = vec![match decoder {
         Decoder::From { format, objects } => {
             let args = if *objects {
@@ -777,11 +776,14 @@ pub(crate) fn decode_pipeline(
     // A value that may itself be null, with fields to fill or convert under it: asked
     // once, and everything under it runs on anything else.
     let under_null = |nullable: &[usize]| nullable.first() == Some(&0);
-    let nullable_value = !is_objects
-        && (fills.iter().any(|f| under_null(&f.nullable))
-            || conversions
-                .iter()
-                .any(|c| under_null(&c.nullable) && !c.path.is_empty()));
+    let nullable_value = fills.iter().any(|f| under_null(&f.nullable))
+        || conversions.iter().any(|c| {
+            if c.steps.is_empty() {
+                under_null(&c.nullable) && !c.path.is_empty()
+            } else {
+                c.steps.first() == Some(&Step::IfNotNull)
+            }
+        });
     let within = |nullable: &[usize]| -> Vec<usize> {
         if nullable_value {
             nullable.iter().copied().filter(|&n| n != 0).collect()
@@ -800,9 +802,7 @@ pub(crate) fn decode_pipeline(
     for conversion in conversions {
         if !conversion.steps.is_empty() {
             let mut steps = conversion.steps.clone();
-            if is_objects {
-                steps.insert(0, Step::Each { from: 0 });
-            } else if nullable_value && steps.first() == Some(&Step::IfNotNull) {
+            if nullable_value && steps.first() == Some(&Step::IfNotNull) {
                 steps.remove(0);
             }
             under.push(step_stage(&steps, conversion)?);
@@ -813,10 +813,23 @@ pub(crate) fn decode_pipeline(
             })?);
         }
     }
-    if nullable_value {
-        stages.push(unless_null(&[], under)?);
+    let per_item = if nullable_value {
+        vec![unless_null(&[], under)?]
     } else {
-        stages.extend(under);
+        under
+    };
+    if !per_item.is_empty() {
+        if framing == Framing::Jsonl {
+            stages.push(call(
+                "each",
+                vec![
+                    Expr::Str("--keep-empty".into()),
+                    Expr::Closure(Box::new(Expr::Pipeline(per_item))),
+                ],
+            )?);
+        } else {
+            stages.extend(per_item);
+        }
     }
     Ok(stages)
 }
@@ -1046,18 +1059,10 @@ fn leaf_conversion_expr(value: Expr, ty: &str, unit: Option<&str>) -> Result<Exp
         ("base64", _) => Ok(Expr::Pipeline(vec![value, call("decode base64", vec![])?])),
         ("base64url", _) => Ok(Expr::Pipeline(vec![
             value,
-            call(
-                "str trim",
-                vec![
-                    Expr::Str("--right".into()),
-                    Expr::Str("--char".into()),
-                    Expr::Literal(Value::string("=", Span::unknown())),
-                ],
-            )?,
-            call(
-                "decode base64",
-                vec![Expr::Str("--url".into()), Expr::Str("--nopad".into())],
-            )?,
+            Expr::Raw(
+                r#"do { let __s = $in; if ($__s | str contains "=") { $__s | decode base64 --url } else { $__s | decode base64 --url --nopad } }"#
+                    .to_string(),
+            ),
         ])),
         ("iso-duration", None) => Ok(Expr::Pipeline(vec![
             value,
