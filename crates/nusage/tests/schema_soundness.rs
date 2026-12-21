@@ -1629,6 +1629,141 @@ cmd "nested-implicit-props" {
 """#
     }
 }
+
+cmd "num-sec-dur" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{"type":"number","x-nu":{"type":"duration","unit":"sec"}}
+"""#
+    }
+}
+
+cmd "num-us-dur" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{"type":"number","x-nu":{"type":"duration","unit":"us"}}
+"""#
+    }
+}
+
+cmd "num-us-dt" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{"type":"number","x-nu":{"type":"datetime","unit":"us"}}
+"""#
+    }
+}
+
+cmd "contradictory-obj-addl-items" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "required": ["a"],
+  "additionalProperties": false,
+  "items": {
+    "type": "integer",
+    "x-nu": {"type": "duration", "unit": "ms"}
+  }
+}
+"""#
+    }
+}
+
+cmd "contradictory-obj-prop-false-items" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "required": ["a"],
+  "properties": {"a": false},
+  "items": {
+    "type": "integer",
+    "x-nu": {"type": "duration", "unit": "ms"}
+  }
+}
+"""#
+    }
+}
+
+cmd "contradictory-obj-addl-oneof-null" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "oneOf": [
+    {
+      "required": ["a"],
+      "additionalProperties": false,
+      "items": {
+        "type": "integer",
+        "x-nu": {"type": "duration", "unit": "ms"}
+      }
+    },
+    {"type": "null"}
+  ]
+}
+"""#
+    }
+}
+
+cmd "contradictory-obj-prop-false-oneof-null" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "oneOf": [
+    {
+      "required": ["a"],
+      "properties": {"a": false},
+      "items": {
+        "type": "integer",
+        "x-nu": {"type": "duration", "unit": "ms"}
+      }
+    },
+    {"type": "null"}
+  ]
+}
+"""#
+    }
+}
+
+cmd "contradictory-obj-addl-anyof-null" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "anyOf": [
+    {
+      "required": ["a"],
+      "additionalProperties": false,
+      "items": {
+        "type": "integer",
+        "x-nu": {"type": "duration", "unit": "ms"}
+      }
+    },
+    {"type": "null"}
+  ]
+}
+"""#
+    }
+}
+
+cmd "contradictory-obj-not-null-oneof-null" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "oneOf": [
+    {
+      "not": {"type": "null"},
+      "required": ["a"],
+      "additionalProperties": false,
+      "items": {
+        "type": "integer",
+        "x-nu": {"type": "duration", "unit": "ms"}
+      }
+    },
+    {"type": "null"}
+  ]
+}
+"""#
+    }
+}
 "#####;
 
     let spec_path = dir.path().join("demo.usage.kdl");
@@ -2954,6 +3089,88 @@ cmd "nested-implicit-props" {
             .unwrap(),
         42_000_000
     );
+
+    // Re-review #15 blocker 1: adjacent representable float encodings (`1.0010000000000001` /
+    // `-1.0010000000000001`) decode back to exact native durations and datetimes in Nu 0.117.
+    assert_eq!(
+        run_module_cmd(
+            &bin_dir,
+            &module_path,
+            "demo num-sec-dur",
+            "1.0010000000000001"
+        )
+        .as_duration()
+        .unwrap(),
+        1_001_000_000
+    );
+    assert_eq!(
+        run_module_cmd(
+            &bin_dir,
+            &module_path,
+            "demo num-sec-dur",
+            "-1.0010000000000001"
+        )
+        .as_duration()
+        .unwrap(),
+        -1_001_000_000
+    );
+    assert_eq!(
+        run_module_cmd(
+            &bin_dir,
+            &module_path,
+            "demo num-us-dur",
+            "1.0010000000000001"
+        )
+        .as_duration()
+        .unwrap(),
+        1_001
+    );
+    assert_eq!(
+        run_module_cmd(
+            &bin_dir,
+            &module_path,
+            "demo num-us-dt",
+            "1.0010000000000001"
+        )
+        .as_date()
+        .unwrap()
+        .to_rfc3339(),
+        "1970-01-01T00:00:00.000001001+00:00"
+    );
+
+    // Re-review #15 blocker 2: untyped schemas with contradictory object constraints
+    // (`required: ["a"]` + `additionalProperties: false` or `properties: {"a": false}`), both
+    // standalone and inside `oneOf`/`anyOf` with `{"type": "null"}`, pass `42` -> `42`, convert
+    // `[42]` -> `[42000000ns]`, and leave `null` -> `null` cleanly in generated Nu 0.117.
+    for cmd_name in [
+        "demo contradictory-obj-addl-items",
+        "demo contradictory-obj-prop-false-items",
+        "demo contradictory-obj-addl-oneof-null",
+        "demo contradictory-obj-prop-false-oneof-null",
+        "demo contradictory-obj-addl-anyof-null",
+        "demo contradictory-obj-not-null-oneof-null",
+    ] {
+        assert_eq!(
+            run_module_cmd(&bin_dir, &module_path, cmd_name, "42")
+                .as_int()
+                .unwrap(),
+            42,
+            "{cmd_name} 42"
+        );
+        assert_eq!(
+            run_module_cmd(&bin_dir, &module_path, cmd_name, "[42]")
+                .as_list()
+                .unwrap()[0]
+                .as_duration()
+                .unwrap(),
+            42_000_000,
+            "{cmd_name} [42]"
+        );
+        assert!(
+            run_module_cmd(&bin_dir, &module_path, cmd_name, "null").is_nothing(),
+            "{cmd_name} null"
+        );
+    }
 }
 
 fn run_schema_value_from_json(schema: &str, json_input: &str) -> std::process::Output {
@@ -4590,5 +4807,173 @@ fn schema_value_cli_enforces_all_soundness_boundaries() {
             .as_duration()
             .unwrap(),
         42_000_000
+    );
+
+    // Re-review #15 blocker 1: exact native durations and datetimes whose nearest float quotient
+    // truncates (`1001ms` under `duration/sec`, `1001ns` under `duration/us`, and matching
+    // `datetime/us` values) encode via adjacent representable floats and round-trip losslessly
+    // through `--from-json`, while genuinely unrepresentable `9007199254740971001b` (`filesize/kB`)
+    // still exits with code 1.
+    for (schema, nuon_in, expected_ns_or_rfc) in [
+        (
+            r#"{"type":"number","x-nu":{"type":"duration","unit":"sec"}}"#,
+            "1001ms",
+            "1001000000",
+        ),
+        (
+            r#"{"type":"number","x-nu":{"type":"duration","unit":"sec"}}"#,
+            "-1001ms",
+            "-1001000000",
+        ),
+        (
+            r#"{"type":"number","x-nu":{"type":"duration","unit":"us"}}"#,
+            "1001ns",
+            "1001",
+        ),
+        (
+            r#"{"type":"number","x-nu":{"type":"datetime","unit":"us"}}"#,
+            "1970-01-01T00:00:00.000001001+00:00",
+            "1970-01-01T00:00:00.000001001+00:00",
+        ),
+        (
+            r#"{"type":"number","x-nu":{"type":"datetime","unit":"us"}}"#,
+            "1969-12-31T23:59:59.999998999+00:00",
+            "1969-12-31T23:59:59.999998999+00:00",
+        ),
+    ] {
+        let enc = run_schema_value(schema, nuon_in);
+        assert!(
+            enc.status.success(),
+            "{schema} {nuon_in}: {}",
+            String::from_utf8_lossy(&enc.stderr)
+        );
+        let json_out = String::from_utf8_lossy(&enc.stdout).trim().to_string();
+        let dec = run_schema_value_from_json(schema, &json_out);
+        assert!(
+            dec.status.success(),
+            "{schema} --from-json {json_out}: {}",
+            String::from_utf8_lossy(&dec.stderr)
+        );
+        let decoded = nuon::from_nuon(String::from_utf8_lossy(&dec.stdout).trim(), None).unwrap();
+        if schema.contains("datetime") {
+            assert_eq!(decoded.as_date().unwrap().to_rfc3339(), expected_ns_or_rfc);
+        } else {
+            assert_eq!(
+                decoded.as_duration().unwrap(),
+                expected_ns_or_rfc.parse::<i64>().unwrap()
+            );
+        }
+    }
+    assert_eq!(
+        run_schema_value(
+            r#"{"type":"number","x-nu":{"type":"filesize","unit":"kB"}}"#,
+            "9007199254740971001b",
+        )
+        .status
+        .code(),
+        Some(1)
+    );
+
+    // Re-review #15 blocker 2: CLI parity for untyped schemas with contradictory object
+    // constraints (standalone, `properties: {"a": false}`, `oneOf`/`anyOf` with `{"type": "null"}`).
+    for (schema, accepts_null) in [
+        (
+            r#"{"required":["a"],"additionalProperties":false,"items":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}}"#,
+            true,
+        ),
+        (
+            r#"{"required":["a"],"properties":{"a":false},"items":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}}"#,
+            true,
+        ),
+        (
+            r#"{"oneOf":[{"required":["a"],"additionalProperties":false,"items":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}},{"type":"null"}]}"#,
+            false,
+        ),
+        (
+            r#"{"oneOf":[{"required":["a"],"properties":{"a":false},"items":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}},{"type":"null"}]}"#,
+            false,
+        ),
+        (
+            r#"{"anyOf":[{"required":["a"],"additionalProperties":false,"items":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}},{"type":"null"}]}"#,
+            true,
+        ),
+        (
+            r#"{"oneOf":[{"not":{"type":"null"},"required":["a"],"additionalProperties":false,"items":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}},{"type":"null"}]}"#,
+            true,
+        ),
+    ] {
+        let dec_42 = run_schema_value_from_json(schema, "42");
+        assert!(dec_42.status.success(), "{schema} 42");
+        assert_eq!(String::from_utf8_lossy(&dec_42.stdout).trim(), "42");
+        let enc_42 = run_schema_value(schema, "42");
+        assert!(enc_42.status.success(), "{schema} enc 42");
+        assert_eq!(String::from_utf8_lossy(&enc_42.stdout).trim(), "42");
+
+        let dec_list = run_schema_value_from_json(schema, "[42]");
+        assert!(dec_list.status.success(), "{schema} [42]");
+        let list_val =
+            nuon::from_nuon(String::from_utf8_lossy(&dec_list.stdout).trim(), None).unwrap();
+        assert_eq!(
+            list_val.as_list().unwrap()[0].as_duration().unwrap(),
+            42_000_000
+        );
+        let enc_list = run_schema_value(schema, "[42ms]");
+        assert!(enc_list.status.success(), "{schema} enc [42ms]");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&enc_list.stdout).unwrap(),
+            serde_json::json!([42])
+        );
+
+        let dec_null = run_schema_value_from_json(schema, "null");
+        assert_eq!(dec_null.status.success(), accepts_null, "{schema} null");
+        if accepts_null {
+            assert_eq!(String::from_utf8_lossy(&dec_null.stdout).trim(), "null");
+        }
+        assert_eq!(
+            run_schema_value_from_json(schema, "{}").status.code(),
+            Some(1)
+        );
+    }
+
+    // Re-review #15 blocker 3: numeric `x-nu` datetime encoding rejects leap seconds (`23:59:60`)
+    // under standalone `const: 1483228800` and enclosing array `const: [1483228800]` instead of
+    // aliasing them to `2017-01-01T00:00:00+00:00`, while `2017-01-01T00:00:00+00:00` succeeds.
+    let leap_const =
+        r#"{"type":"integer","x-nu":{"type":"datetime","unit":"sec"},"const":1483228800}"#;
+    let leap_rej = run_schema_value(leap_const, "2016-12-31T23:59:60+00:00");
+    assert_eq!(
+        leap_rej.status.code(),
+        Some(1),
+        "leap second must reject: stdout={} stderr={}",
+        String::from_utf8_lossy(&leap_rej.stdout),
+        String::from_utf8_lossy(&leap_rej.stderr)
+    );
+    let midnight_ok = run_schema_value(leap_const, "2017-01-01T00:00:00+00:00");
+    assert!(
+        midnight_ok.status.success(),
+        "midnight must succeed: {}",
+        String::from_utf8_lossy(&midnight_ok.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&midnight_ok.stdout).trim(),
+        "1483228800"
+    );
+
+    let leap_arr_const = r#"{"type":"array","items":{"type":"integer","x-nu":{"type":"datetime","unit":"sec"}},"const":[1483228800]}"#;
+    assert_eq!(
+        run_schema_value(leap_arr_const, "[2016-12-31T23:59:60+00:00]")
+            .status
+            .code(),
+        Some(1)
+    );
+    let arr_midnight_ok = run_schema_value(leap_arr_const, "[2017-01-01T00:00:00+00:00]");
+    assert!(
+        arr_midnight_ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&arr_midnight_ok.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&arr_midnight_ok.stdout).unwrap(),
+        serde_json::json!([1_483_228_800_i64])
     );
 }

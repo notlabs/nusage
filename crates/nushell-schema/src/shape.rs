@@ -348,6 +348,7 @@ struct MergedNode {
     additional_properties: Option<(SchemaExpr, Vec<String>)>,
     has_pattern_properties: bool,
     pattern_checks: Vec<(String, SchemaExpr)>,
+    object_unsatisfiable: Option<&'static str>,
     prefix_items: Option<Vec<SchemaExpr>>,
     items: Option<MergedItems>,
 }
@@ -1334,7 +1335,7 @@ impl Reader<'_> {
             }
         }
         // Filter branches when `enum` or `const` narrows the active JSON types.
-        let active_types: Vec<&str> = if let Some(values) = &merged.enum_values {
+        let mut active_types: Vec<&str> = if let Some(values) = &merged.enum_values {
             let kept: Vec<&str> = types
                 .iter()
                 .copied()
@@ -1363,6 +1364,15 @@ impl Reader<'_> {
         } else {
             types.to_vec()
         };
+        if let Some(keyword) = merged.object_unsatisfiable {
+            active_types.retain(|t| *t != "object");
+            if active_types.is_empty() {
+                return Err(Error::Unsatisfiable {
+                    place: place.describe(),
+                    keyword: keyword.to_string(),
+                });
+            }
+        }
 
         let nullable = active_types.contains(&"null");
         let base_place = place.or_null(nullable);
@@ -1396,6 +1406,7 @@ impl Reader<'_> {
                 one.additional_properties = None;
                 one.has_pattern_properties = false;
                 one.pattern_checks.clear();
+                one.object_unsatisfiable = None;
             }
             if ty != "array" {
                 one.items = None;
@@ -2085,14 +2096,14 @@ impl Reader<'_> {
             }
         }
         let strictly_object = match &ty {
-            None => true,
             Some(Json::String(s)) => s == "object",
             Some(Json::Array(arr)) => {
                 !arr.is_empty() && arr.iter().all(|v| v.as_str() == Some("object"))
             }
             _ => false,
         };
-        if any_addl_false && strictly_object {
+        let mut object_unsatisfiable: Option<&'static str> = None;
+        if any_addl_false {
             for req in &required {
                 let mut forbidden = false;
                 for b in branches {
@@ -2105,7 +2116,31 @@ impl Reader<'_> {
                     }
                 }
                 if forbidden {
-                    return Err(unsatisfiable("additionalProperties"));
+                    if strictly_object {
+                        return Err(unsatisfiable("additionalProperties"));
+                    }
+                    object_unsatisfiable.get_or_insert("additionalProperties");
+                    break;
+                }
+            }
+        }
+        if has_pattern_properties && object_unsatisfiable.is_none() {
+            'req_pat: for req in &required {
+                for b in branches {
+                    if let Some(patterns) =
+                        b.object.get("patternProperties").and_then(Json::as_object)
+                    {
+                        for (pat, pat_schema) in patterns {
+                            if pat_schema == &Json::Bool(false) && pattern_matches(pat, req, place)?
+                            {
+                                if strictly_object {
+                                    return Err(unsatisfiable("patternProperties"));
+                                }
+                                object_unsatisfiable.get_or_insert("patternProperties");
+                                break 'req_pat;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2191,8 +2226,11 @@ impl Reader<'_> {
                 }
                 if prop_false {
                     let is_req = required.iter().any(|r| r == &name);
-                    if is_req && strictly_object {
-                        return Err(unsatisfiable("properties"));
+                    if is_req {
+                        if strictly_object {
+                            return Err(unsatisfiable("properties"));
+                        }
+                        object_unsatisfiable.get_or_insert("properties");
                     }
                     continue;
                 }
@@ -2370,6 +2408,7 @@ impl Reader<'_> {
             additional_properties,
             has_pattern_properties,
             pattern_checks,
+            object_unsatisfiable,
             prefix_items,
             items,
         })
@@ -2478,6 +2517,7 @@ impl Reader<'_> {
                         additional_properties: None,
                         has_pattern_properties: false,
                         pattern_checks: Vec::new(),
+                        object_unsatisfiable: None,
                         prefix_items: None,
                         items: None,
                     },
@@ -2773,6 +2813,9 @@ impl Reader<'_> {
         prop_name: &str,
         value: &Json,
     ) -> bool {
+        if branch.object_unsatisfiable.is_some() {
+            return true;
+        }
         if let Some(c) = &branch.const_value {
             let compatible = c
                 .as_object()
@@ -2831,6 +2874,9 @@ impl Reader<'_> {
         branch: &MergedNode,
         prop_name: &str,
     ) -> Option<Vec<Json>> {
+        if branch.object_unsatisfiable.is_some() {
+            return None;
+        }
         if let Some(Json::Object(o)) = &branch.const_value {
             let v = o.get(prop_name)?;
             return is_supported_discriminator_literal(v).then(|| vec![v.clone()]);
@@ -2856,7 +2902,14 @@ impl Reader<'_> {
                 return Some(vals);
             }
         }
-        if !branch.required.iter().any(|r| r == prop_name) {
+        let strictly_object = match &branch.ty {
+            Some(Json::String(s)) => s == "object",
+            Some(Json::Array(arr)) => {
+                !arr.is_empty() && arr.iter().all(|v| v.as_str() == Some("object"))
+            }
+            _ => false,
+        };
+        if !strictly_object || !branch.required.iter().any(|r| r == prop_name) {
             return None;
         }
         let prop_expr = self.property_constraints_on_branch(branch, prop_name)?;
@@ -4483,6 +4536,12 @@ impl Reader<'_> {
     }
 
     fn object(&mut self, merged: &MergedNode, place: &Place) -> Result<String, Error> {
+        if let Some(keyword) = merged.object_unsatisfiable {
+            return Err(Error::Unsatisfiable {
+                place: place.describe(),
+                keyword: keyword.to_string(),
+            });
+        }
         let mut literal_pool: Option<Vec<Json>> = place.container_literals.clone();
         let intersect_pool = |pool: &mut Option<Vec<Json>>, incoming: Vec<Json>| match pool {
             None => *pool = Some(incoming),
@@ -5105,7 +5164,7 @@ impl Reader<'_> {
         let Ok(merged) = self.merge_branches(&branches, &Place::top()) else {
             return false;
         };
-        if !merged.unions.is_empty() {
+        if !merged.unions.is_empty() || merged.object_unsatisfiable.is_some() {
             return false;
         }
         match &merged.ty {
@@ -9194,5 +9253,95 @@ mod tests {
         .unwrap();
         assert_eq!(int_2_53.ty.0, "filesize");
         assert_eq!(int_2_53.conversions.len(), 1);
+    }
+
+    #[test]
+    fn re_review_15_contradictory_untyped_object_constraints_preserve_non_object_shapes() {
+        // Standalone untyped schemas whose object-only keywords contradict each other remain
+        // satisfiable for scalars, null, and arrays, keeping `items` / `prefixItems` conversions
+        // under explicit guarded steps without leaking conversions from dead object properties.
+        for schema_src in [
+            r#"{"required":["a"],"additionalProperties":false,"items":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}}"#,
+            r#"{"required":["a"],"properties":{"a":false},"items":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}}"#,
+            r#"{"required":["a"],"patternProperties":{"^a$":false},"items":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}}"#,
+            r#"{"required":["a"],"additionalProperties":false,"properties":{"b":{"type":"string","format":"date-time"}},"items":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}}"#,
+            r#"{"required":["a"],"properties":{"a":false,"b":{"type":"string","format":"date-time"}},"items":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}}"#,
+        ] {
+            let s = shape(schema_src).unwrap();
+            assert_eq!(s.ty.0, "any", "{schema_src}");
+            assert!(s.fills.is_empty(), "{schema_src}: {:?}", s.fills);
+            assert_eq!(s.conversions.len(), 1, "{schema_src}: {:?}", s.conversions);
+            assert_eq!(s.conversions[0].ty, "duration", "{schema_src}");
+            assert_eq!(s.conversions[0].unit.as_deref(), Some("ms"), "{schema_src}");
+            assert_eq!(
+                s.conversions[0].steps,
+                vec![Step::Each { from: 0 }],
+                "{schema_src}"
+            );
+        }
+
+        // `prefixItems` conversion is likewise preserved when object constraints contradict.
+        let prefix_untyped = shape(
+            r#"{"required":["a"],"additionalProperties":false,"prefixItems":[{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(prefix_untyped.ty.0, "any");
+        assert!(prefix_untyped.fills.is_empty());
+        assert_eq!(prefix_untyped.conversions.len(), 1);
+        assert_eq!(
+            prefix_untyped.conversions[0].steps,
+            vec![Step::Index { index: 0 }]
+        );
+
+        // Inside `oneOf` / `anyOf` with `{"type": "null"}`, the branch is NOT dropped and keeps
+        // its guarded `[Step::IfNotNull, Step::Each { from: 0 }]` conversion.
+        for union_src in [
+            r#"{"oneOf":[{"required":["a"],"additionalProperties":false,"items":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}},{"type":"null"}]}"#,
+            r#"{"oneOf":[{"required":["a"],"properties":{"a":false},"items":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}},{"type":"null"}]}"#,
+            r#"{"anyOf":[{"required":["a"],"additionalProperties":false,"items":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}},{"type":"null"}]}"#,
+            r#"{"oneOf":[{"not":{"type":"null"},"required":["a"],"additionalProperties":false,"items":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}},{"type":"null"}]}"#,
+        ] {
+            let s = shape(union_src).unwrap();
+            assert_eq!(s.ty.0, "any", "{union_src}");
+            assert!(s.fills.is_empty(), "{union_src}: {:?}", s.fills);
+            assert_eq!(s.conversions.len(), 1, "{union_src}: {:?}", s.conversions);
+            assert_eq!(
+                s.conversions[0].steps,
+                vec![Step::IfNotNull, Step::Each { from: 0 }],
+                "{union_src}"
+            );
+        }
+
+        // Multi-type `["object", "array"]` and `["object", "null"]` prune ONLY the unsatisfiable
+        // `"object"` alternative while preserving the remaining viable type(s).
+        let obj_or_arr = shape(
+            r#"{"type":["object","array"],"required":["a"],"additionalProperties":false,"items":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(obj_or_arr.ty.0, "list<duration>");
+        assert_eq!(obj_or_arr.conversions.len(), 1);
+        assert_eq!(
+            obj_or_arr.conversions[0].steps,
+            vec![Step::Each { from: 0 }]
+        );
+
+        let obj_or_null = shape(
+            r#"{"type":["object","null"],"required":["a"],"properties":{"a":false,"b":{"type":"string","format":"date-time"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(obj_or_null.ty.0, "nothing");
+        assert!(obj_or_null.conversions.is_empty());
+
+        // Explicit `"type": "object"` with contradictory constraints STILL rejects as Unsatisfiable.
+        for dead_obj in [
+            r#"{"type":"object","required":["a"],"additionalProperties":false}"#,
+            r#"{"type":"object","required":["a"],"properties":{"a":false}}"#,
+            r#"{"type":"object","required":["a"],"patternProperties":{"^a$":false}}"#,
+        ] {
+            assert!(
+                matches!(shape(dead_obj), Err(Error::Unsatisfiable { .. })),
+                "{dead_obj} should be unsatisfiable"
+            );
+        }
     }
 }

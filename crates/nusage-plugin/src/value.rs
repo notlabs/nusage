@@ -6128,7 +6128,9 @@ fn literal_matches_native(
     convert_leaf(&mut decoded, ty, unit).ok()?;
     match (&decoded, leaf_nu) {
         (Value::Date { val: a, .. }, Value::Date { val: b, .. }) => {
-            if a == b {
+            if unit.is_some() && b.timestamp_subsec_nanos() >= 1_000_000_000 {
+                None
+            } else if a == b {
                 Some(a.offset() == b.offset())
             } else {
                 None
@@ -6136,6 +6138,22 @@ fn literal_matches_native(
         }
         (a, b) if a == b => Some(true),
         _ => None,
+    }
+}
+
+/// Extract exact signed nanoseconds since the Unix epoch from a `Value::Date`, rejecting leap seconds (`timestamp_subsec_nanos() >= 1_000_000_000`) because Unix epoch numbers cannot losslessly represent `23:59:60` without aliasing it onto `00:00:00`.
+fn date_epoch_nanos(value: &Value, unit_label: &str) -> Result<i128, String> {
+    match value {
+        Value::Date { val, .. } => {
+            if val.timestamp_subsec_nanos() >= 1_000_000_000 {
+                return Err(format!(
+                    "leap second datetime `{}` cannot be losslessly encoded as numeric {unit_label} epoch",
+                    val.to_rfc3339()
+                ));
+            }
+            Ok((val.timestamp() as i128) * 1_000_000_000 + (val.timestamp_subsec_nanos() as i128))
+        }
+        other => Err(format!("expected datetime, got {}", other.get_type())),
     }
 }
 
@@ -6153,10 +6171,8 @@ fn x_nu_number_round_trips(
     match (ty, &decoded) {
         ("filesize", Value::Filesize { val, .. }) => i128::from(val.get()) == expected_raw,
         ("duration", Value::Duration { val, .. }) => i128::from(*val) == expected_raw,
-        ("datetime", Value::Date { val, .. }) => {
-            let nanos =
-                (val.timestamp() as i128) * 1_000_000_000 + (val.timestamp_subsec_nanos() as i128);
-            nanos == expected_raw
+        ("datetime", Value::Date { .. }) => {
+            date_epoch_nanos(&decoded, unit_label).is_ok_and(|nanos| nanos == expected_raw)
         }
         _ => false,
     }
@@ -6190,31 +6206,39 @@ fn encode_leaf(
                 "{ty} count is not an exact integer multiple of {unit_label}"
             ));
         }
-        let f = (raw as f64) / (scale as f64);
-        let encoded = Number::from_f64(f)
-            .map(Json::Number)
-            .ok_or_else(|| format!("non-finite numeric value for {ty}"))?;
-        if !x_nu_number_round_trips(&encoded, raw, ty, unit_label) {
-            return Err(format!(
-                "{ty} count loses precision when encoded as float {unit_label}"
-            ));
+        const MAX_SAFE_INT_F64: f64 = 9_007_199_254_740_992.0;
+        let q = (raw as f64) / (scale as f64);
+        if !q.is_finite() {
+            return Err(format!("non-finite numeric value for {ty}"));
         }
-        Ok(encoded)
+        for candidate in [q, q.next_up(), q.next_down()] {
+            if !candidate.is_finite()
+                || candidate <= -MAX_SAFE_INT_F64
+                || candidate >= MAX_SAFE_INT_F64
+            {
+                continue;
+            }
+            let Some(encoded) = Number::from_f64(candidate).map(Json::Number) else {
+                continue;
+            };
+            if x_nu_number_round_trips(&encoded, raw, ty, unit_label) {
+                return Ok(encoded);
+            }
+        }
+        Err(format!(
+            "{ty} count loses precision when encoded as float {unit_label}"
+        ))
     };
     match (ty, unit) {
         ("datetime", None) => match value {
             Value::Date { val, .. } => Ok(Json::String(val.to_rfc3339())),
             other => Err(format!("expected datetime, got {}", other.get_type())),
         },
-        ("datetime", Some(unit)) => match value {
-            Value::Date { val, .. } => {
-                let scale = datetime_unit_nanos(unit)?;
-                let nanos = (val.timestamp() as i128) * 1_000_000_000
-                    + (val.timestamp_subsec_nanos() as i128);
-                number_from_scaled(nanos, scale, unit)
-            }
-            other => Err(format!("expected datetime, got {}", other.get_type())),
-        },
+        ("datetime", Some(unit)) => {
+            let scale = datetime_unit_nanos(unit)?;
+            let nanos = date_epoch_nanos(value, unit)?;
+            number_from_scaled(nanos, scale, unit)
+        }
         ("iso-duration", None) => match value {
             Value::Duration { val, .. } => Ok(Json::String(format_iso_duration(*val))),
             other => Err(format!("expected duration, got {}", other.get_type())),
@@ -7831,9 +7855,9 @@ fn verify_encoded_x_nu_leaf(
             (val.get() as i128, filesize_unit_bytes(unit)?)
         }
         ("duration", Value::Duration { val, .. }) => (*val as i128, duration_unit_nanos(unit)?),
-        ("datetime", Value::Date { val, .. }) => {
-            let nanos =
-                (val.timestamp() as i128) * 1_000_000_000 + (val.timestamp_subsec_nanos() as i128);
+        ("datetime", Value::Date { .. }) => {
+            let nanos = date_epoch_nanos(value, unit)
+                .map_err(|e| format!("{}: {e}", format_concrete_path(path)))?;
             (nanos, datetime_unit_nanos(unit)?)
         }
         _ => return Ok(()),
@@ -14532,6 +14556,253 @@ mod tests {
                 .as_duration()
                 .unwrap(),
             42_000_000
+        );
+    }
+
+    #[test]
+    fn re_review_15_blockers_adjacent_float_untyped_object_and_leap_seconds() {
+        // Blocker 1: exact native durations and datetimes whose nearest float quotient truncates
+        // on decode (`1001ms` / `sec`, `-1001ms` / `sec`, `1001ns` / `us`, `-1001ns` / `us`, and
+        // matching `datetime/us` values) recover exact round-trip via adjacent representable
+        // floats (`next_up` / `next_down`), while genuinely unrepresentable values STILL reject.
+        let dur_sec = json!({"type": "number", "x-nu": {"type": "duration", "unit": "sec"}});
+        let s_dur_sec = nushell_schema::shape_of(&dur_sec).unwrap();
+        for ns in [1_001_000_000_i64, -1_001_000_000_i64, 1_i64, -1_i64] {
+            let native = Value::duration(ns, Span::test_data());
+            let encoded = encode_document(&native, &s_dur_sec, &dur_sec).unwrap();
+            let decoded = decode_document(encoded, &s_dur_sec).unwrap();
+            assert_eq!(decoded.as_duration().unwrap(), ns, "duration/sec {ns}");
+        }
+
+        let dur_us = json!({"type": "number", "x-nu": {"type": "duration", "unit": "us"}});
+        let s_dur_us = nushell_schema::shape_of(&dur_us).unwrap();
+        for ns in [1_001_i64, -1_001_i64] {
+            let native = Value::duration(ns, Span::test_data());
+            let encoded = encode_document(&native, &s_dur_us, &dur_us).unwrap();
+            let decoded = decode_document(encoded, &s_dur_us).unwrap();
+            assert_eq!(decoded.as_duration().unwrap(), ns, "duration/us {ns}");
+        }
+
+        let dt_us = json!({"type": "number", "x-nu": {"type": "datetime", "unit": "us"}});
+        let s_dt_us = nushell_schema::shape_of(&dt_us).unwrap();
+        for rfc in [
+            "1970-01-01T00:00:00.000001001+00:00",
+            "1969-12-31T23:59:59.999998999+00:00",
+        ] {
+            let native = Value::date(rfc.parse().unwrap(), Span::test_data());
+            let encoded = encode_document(&native, &s_dt_us, &dt_us).unwrap();
+            let decoded = decode_document(encoded, &s_dt_us).unwrap();
+            assert_eq!(decoded.as_date().unwrap().to_rfc3339(), rfc);
+        }
+
+        // Genuinely unrepresentable values (`|q| ~ 9e15`, ULP >= 1) STILL reject precision loss.
+        let fs_kb = json!({"type": "number", "x-nu": {"type": "filesize", "unit": "kB"}});
+        let s_fs_kb = nushell_schema::shape_of(&fs_kb).unwrap();
+        assert!(
+            encode_document(
+                &Value::test_filesize(9_007_199_254_740_971_001_i64),
+                &s_fs_kb,
+                &fs_kb
+            )
+            .is_err()
+        );
+        assert!(
+            encode_document(
+                &Value::duration(9_007_199_254_740_971_001_i64, Span::test_data()),
+                &s_dur_us,
+                &dur_us
+            )
+            .is_err()
+        );
+        assert!(
+            encode_document(
+                &Value::date(
+                    "2255-06-05T23:47:34.740971001+00:00".parse().unwrap(),
+                    Span::test_data()
+                ),
+                &s_dt_us,
+                &dt_us
+            )
+            .is_err()
+        );
+
+        // Blocker 2: untyped schemas with contradictory object constraints keep `42`, `[42]`, and
+        // `null` viable on both decode and encode, including inside `oneOf` / `anyOf`.
+        for (schema, accepts_null) in [
+            (
+                json!({
+                    "required": ["a"],
+                    "additionalProperties": false,
+                    "items": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+                }),
+                true,
+            ),
+            (
+                json!({
+                    "required": ["a"],
+                    "properties": {"a": false},
+                    "items": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+                }),
+                true,
+            ),
+            (
+                json!({
+                    "oneOf": [
+                        {
+                            "required": ["a"],
+                            "additionalProperties": false,
+                            "items": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+                        },
+                        {"type": "null"}
+                    ]
+                }),
+                false, // `null` matches both `oneOf` branches under JSON Schema
+            ),
+            (
+                json!({
+                    "oneOf": [
+                        {
+                            "required": ["a"],
+                            "properties": {"a": false},
+                            "items": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+                        },
+                        {"type": "null"}
+                    ]
+                }),
+                false,
+            ),
+            (
+                json!({
+                    "anyOf": [
+                        {
+                            "required": ["a"],
+                            "additionalProperties": false,
+                            "items": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+                        },
+                        {"type": "null"}
+                    ]
+                }),
+                true,
+            ),
+            (
+                json!({
+                    "oneOf": [
+                        {
+                            "not": {"type": "null"},
+                            "required": ["a"],
+                            "additionalProperties": false,
+                            "items": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+                        },
+                        {"type": "null"}
+                    ]
+                }),
+                true,
+            ),
+        ] {
+            let s = nushell_schema::shape_of(&schema).unwrap();
+            let v = nushell_schema::validate::Schema::new(&schema).unwrap();
+
+            assert_eq!(decode_document(json!(42), &s).unwrap(), Value::test_int(42));
+            let enc_42 = encode_document(&Value::test_int(42), &s, &schema).unwrap();
+            assert_eq!(enc_42, json!(42));
+            assert!(v.is_valid(&enc_42));
+
+            let dec_list = decode_document(json!([42]), &s).unwrap();
+            assert_eq!(
+                dec_list.as_list().unwrap()[0].as_duration().unwrap(),
+                42_000_000
+            );
+            let enc_list = encode_document(&dec_list, &s, &schema).unwrap();
+            assert_eq!(enc_list, json!([42]));
+            assert!(v.is_valid(&enc_list));
+
+            assert!(decode_document(json!(null), &s).unwrap().is_nothing());
+            assert_eq!(v.is_valid(&json!(null)), accepts_null, "{schema}");
+            assert!(!v.is_valid(&json!({})), "{schema}");
+            assert!(!v.is_valid(&json!({"a": 1})), "{schema}");
+        }
+
+        // Blocker 3: numeric `x-nu` datetime encoding rejects leap seconds across every epoch
+        // unit (`sec`, `ms`, `us`, `ns`) instead of aliasing `23:59:60` to `00:00:00`, while
+        // `2017-01-01T00:00:00+00:00` succeeds and RFC 3339 string `format: "date-time"` still
+        // preserves leap seconds losslessly.
+        let leap = Value::date(
+            "2016-12-31T23:59:60+00:00".parse().unwrap(),
+            Span::test_data(),
+        );
+        let leap_frac = Value::date(
+            "2016-12-31T23:59:60.5+00:00".parse().unwrap(),
+            Span::test_data(),
+        );
+        let leap_tz = Value::date(
+            "2017-01-01T00:59:60+01:00".parse().unwrap(),
+            Span::test_data(),
+        );
+        let midnight = Value::date(
+            "2017-01-01T00:00:00+00:00".parse().unwrap(),
+            Span::test_data(),
+        );
+
+        let const_sec = json!({
+            "type": "integer",
+            "x-nu": {"type": "datetime", "unit": "sec"},
+            "const": 1_483_228_800_i64
+        });
+        let s_const_sec = nushell_schema::shape_of(&const_sec).unwrap();
+        for bad in [&leap, &leap_frac, &leap_tz] {
+            let err = encode_document(bad, &s_const_sec, &const_sec).unwrap_err();
+            assert!(err.contains("leap second"), "unexpected error: {err}");
+        }
+        assert_eq!(
+            encode_document(&midnight, &s_const_sec, &const_sec).unwrap(),
+            json!(1_483_228_800_i64)
+        );
+
+        let arr_const_sec = json!({
+            "type": "array",
+            "items": {"type": "integer", "x-nu": {"type": "datetime", "unit": "sec"}},
+            "const": [1_483_228_800_i64]
+        });
+        let s_arr_const_sec = nushell_schema::shape_of(&arr_const_sec).unwrap();
+        assert!(
+            encode_document(
+                &Value::list(vec![leap.clone()], Span::test_data()),
+                &s_arr_const_sec,
+                &arr_const_sec
+            )
+            .is_err()
+        );
+        assert_eq!(
+            encode_document(
+                &Value::list(vec![midnight.clone()], Span::test_data()),
+                &s_arr_const_sec,
+                &arr_const_sec
+            )
+            .unwrap(),
+            json!([1_483_228_800_i64])
+        );
+
+        for unit in ["sec", "ms", "us", "ns"] {
+            for ty in ["integer", "number"] {
+                let schema = json!({"type": ty, "x-nu": {"type": "datetime", "unit": unit}});
+                let s = nushell_schema::shape_of(&schema).unwrap();
+                assert!(
+                    encode_document(&leap, &s, &schema).is_err(),
+                    "{ty}/{unit} must reject leap second"
+                );
+                assert!(
+                    encode_document(&midnight, &s, &schema).is_ok(),
+                    "{ty}/{unit} must accept midnight"
+                );
+            }
+        }
+
+        // RFC 3339 string `format: "date-time"` still preserves leap seconds losslessly.
+        let rfc_schema = json!({"type": "string", "format": "date-time"});
+        let s_rfc = nushell_schema::shape_of(&rfc_schema).unwrap();
+        assert_eq!(
+            encode_document(&leap, &s_rfc, &rfc_schema).unwrap(),
+            json!("2016-12-31T23:59:60+00:00")
         );
     }
 }
