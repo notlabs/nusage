@@ -9,7 +9,7 @@ use nu_protocol::ast::{
 use nu_protocol::{BlockId, DeclId, VarId};
 use nusage_spec::EffectKind;
 
-use super::catalog::{EffectCatalog, classify_effects, lookup_builtin_effect};
+use super::catalog::{EffectCatalog, classify_effects, lookup_builtin_effect_paths};
 use super::{
     ConstFunction, EffectEntry, EnvRead, Gate, MiseTaskCall, ParsedProgram, PlanDiagnostic,
     RequirementEntry, StaticAudit, ToolAudit, build_engine, parse_program, push_requirement,
@@ -578,7 +578,7 @@ fn record_cli_invocation(
         });
     }
 
-    let resolved = ctx.catalog.resolve(bin, arg_strings);
+    let resolved = ctx.catalog.resolve_in(bin, arg_strings, ctx.workspace_root);
     let command_label = resolved.matched_key.unwrap_or_else(|| bin.to_string());
 
     for req in ctx.catalog.resolve_requirements(bin, arg_strings) {
@@ -921,16 +921,24 @@ fn walk_call(
     }
 
     // Otherwise Nushell builtin: look up static builtin effect table.
-    let concrete_path = if matches!(name.as_str(), "mv" | "cp") {
-        call.positional_iter()
-            .last()
-            .and_then(static_literal_string)
+    let mut pos_paths: Vec<Option<String>> =
+        call.positional_iter().map(static_literal_string).collect();
+    if name == "save" {
+        for arg in &call.arguments {
+            if let Argument::Named((long, short, val)) = arg
+                && (long.item == "stderr" || short.as_ref().is_some_and(|s| s.item == "e"))
+            {
+                pos_paths.push(val.as_ref().and_then(static_literal_string));
+            }
+        }
+    }
+    let path_refs: Vec<Option<&str>> = pos_paths.iter().map(|p| p.as_deref()).collect();
+    let eff = lookup_builtin_effect_paths(&name, &path_refs, ctx.workspace_root);
+    let args_summary = if matches!(name.as_str(), "mv" | "cp") {
+        pos_paths.last().and_then(|p| p.clone())
     } else {
-        call.positional_iter()
-            .next()
-            .and_then(static_literal_string)
+        pos_paths.first().and_then(|p| p.clone())
     };
-    let eff = lookup_builtin_effect(&name, concrete_path.as_deref(), ctx.workspace_root);
     if eff.kind == EffectKind::Unknown && eff.authority == "nu:dynamic" {
         state.push_unsupported(format!(
             "dynamic Nushell construct `{name}` cannot be statically analyzed"
@@ -942,7 +950,7 @@ fn walk_call(
                 kind: eff.kind,
                 authority: eff.authority,
                 command: name,
-                args_summary: concrete_path,
+                args_summary,
                 escaped: false,
                 guard: None,
                 reads: eff.reads,
