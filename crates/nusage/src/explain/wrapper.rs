@@ -91,82 +91,37 @@ struct ChoiceCheck {
     values: Vec<String>,
 }
 
-/// Snapshot of root command declarations before Pass 1 so we can tell whether a lazy root-level `mount` expanded during Pass 1 without re-running it.
-struct RootMountSnapshot {
-    had_mounts: bool,
-    subcommands: usize,
-    flags: usize,
-    args: usize,
-    has_clause: bool,
-    outputs: usize,
+fn clear_subcommand_mounts(cmd: &mut usage::SpecCommand) {
+    for sub in cmd.subcommands.values_mut() {
+        sub.mounts.clear();
+        clear_subcommand_mounts(sub);
+    }
 }
 
-impl RootMountSnapshot {
-    fn capture(root: &usage::SpecCommand) -> Self {
-        Self {
-            had_mounts: !root.mounts.is_empty(),
-            subcommands: root.subcommands.len(),
-            flags: root.flags.len(),
-            args: root.args.len(),
-            has_clause: root.clause.is_some(),
-            outputs: root.outputs.len(),
-        }
+/// Ask Usage's own parser (offline, zero subprocesses) whether `argv` triggers root-level mount discovery on the pre-expansion `spec`.
+///
+/// Using Usage itself handles every Phase 1 trigger (positionals, sigils, variadic flag continuations, terminators, clause separators, restarts, external subcommands, and `overrides_default`) without duplicating parser heuristics, including when a live root mount succeeds with an empty spec.
+fn root_mount_triggered(pre_expansion_spec: &usage::Spec, argv: &[String]) -> bool {
+    const PROBE_SENTINEL: &str = "__nusage_root_mount_probe__";
+    if pre_expansion_spec.cmd.mounts.is_empty() {
+        return false;
     }
-
-    fn expanded(&self, out: &ParseOutput) -> bool {
-        if !self.had_mounts {
-            return false;
-        }
-        let Some(root) = out.cmds.first() else {
-            return false;
-        };
-        if root.flags_from_mount
-            || root.subcommands.values().any(|sub| sub.mounted)
-            || root.subcommands.len() != self.subcommands
-            || root.flags.len() != self.flags
-            || root.args.len() != self.args
-            || root.clause.is_some() != self.has_clause
-            || root.outputs.len() != self.outputs
-        {
-            return true;
-        }
-        // A root mount that returned an empty spec still ran if Usage encountered
-        // a non-flag command word while at the root before `--` or an unknown flag
-        // (either staying at root or falling through to an implicit default subcommand
-        // when a root mount declares `overrides_default`).
-        let implicit_default_after_override = out.cmds.len() >= 2
-            && root.mounts.iter().any(|m| m.overrides_default)
-            && !out.tokens.iter().any(|t| {
-                t.roles
-                    .iter()
-                    .any(|role| matches!(role, TokenRole::Command { .. }))
-            });
-        if out.cmds.len() != 1 && !implicit_default_after_override {
-            return false;
-        }
-        for token in out.tokens.iter().skip(1) {
-            if token.roles.iter().any(|role| {
-                matches!(
-                    role,
-                    TokenRole::Separator
-                        | TokenRole::UnknownFlag { .. }
-                        | TokenRole::Restart
-                        | TokenRole::ClauseSeparator { .. }
-                )
-            }) {
-                break;
-            }
-            if !token.word.starts_with('-')
-                && token
-                    .roles
-                    .iter()
-                    .any(|role| matches!(role, TokenRole::Arg { .. } | TokenRole::External))
-            {
-                return true;
-            }
-        }
-        false
+    let mut probe = pre_expansion_spec.clone();
+    for mount in &mut probe.cmd.mounts {
+        mount.run = PROBE_SENTINEL.to_owned();
     }
+    clear_subcommand_mounts(&mut probe.cmd);
+    matches!(
+        usage::parse::Parser::new(&probe)
+            .without_running_commands()
+            .with_mount_outputs(std::collections::HashMap::new())
+            .explain(argv),
+        Err(err)
+            if matches!(
+                err.downcast_ref::<usage::error::UsageErr>(),
+                Some(usage::error::UsageErr::MissingMountOutput(run)) if run == PROBE_SENTINEL
+            )
+    )
 }
 
 /// Clone `spec` with already-expanded live `mount` nodes cleared along `out.cmds`.
@@ -175,13 +130,13 @@ impl RootMountSnapshot {
 fn freeze_expanded_mounts(
     spec: &usage::Spec,
     out: &ParseOutput,
-    root_snapshot: &RootMountSnapshot,
+    root_expanded: bool,
 ) -> usage::Spec {
     let mut frozen = spec.clone();
     let mut current = &mut frozen.cmd;
     for (index, cmd) in out.cmds.iter().enumerate() {
         if index == 0 {
-            if root_snapshot.expanded(out) {
+            if root_expanded {
                 current.mounts.clear();
             }
             continue;
@@ -205,7 +160,7 @@ fn parse_value_strings(value: &usage::parse::ParseValue) -> &[String] {
     }
 }
 
-/// Collect every bound value in `out` (flags, positionals, sigils, clauses, overridden occurrences, and fallbacks) whose strict `choices run=` provider has not yet been satisfied by static choices.
+/// Collect every bound value in `out` (flags, positionals, sigils, clauses, bare `default_missing` occurrences, and fallbacks) whose strict `choices run=` provider has not yet been satisfied by static choices.
 fn collect_choice_checks(out: &ParseOutput) -> Vec<ChoiceCheck> {
     let mut checks = Vec::new();
     let mut record = |arg: Option<&usage::SpecArg>, values: &[String]| {
@@ -229,7 +184,7 @@ fn collect_choice_checks(out: &ParseOutput) -> Vec<ChoiceCheck> {
     };
 
     for (idx, token) in out.tokens.iter().enumerate() {
-        for role in &token.roles {
+        for (role_idx, role) in token.roles.iter().enumerate() {
             match role {
                 TokenRole::Value { flag, values, .. } => {
                     record(flag.arg.as_ref(), values);
@@ -241,23 +196,55 @@ fn collect_choice_checks(out: &ParseOutput) -> Vec<ChoiceCheck> {
                     flag,
                     negated: false,
                     ..
-                } if out.overridden_flags.contains_key(&flag.name) => {
+                } if flag.default_missing.is_some() => {
                     if let Some(default_missing) = flag.default_missing.as_deref() {
-                        let has_attached_value = token.roles.iter().any(|r| {
-                            matches!(r, TokenRole::Value { flag: vf, .. } if vf.name == flag.name)
+                        // A bare flag occurrence has neither an attached value on this token
+                        // nor a detached value on the following token. Usage records
+                        // `ValueOrigin::DefaultMissing` in `out.flag_origins` whenever
+                        // `try_bind_default_missing` validates that occurrence — including
+                        // repeated bare flags (`--mode --mode ok`) whose `overridden_flags`
+                        // map is empty because the second occurrence self-replaces the first.
+                        let has_attached_value = token.roles[role_idx + 1..].iter().any(|r| {
+                            matches!(
+                                r,
+                                TokenRole::Value {
+                                    flag: vf,
+                                    attached: true,
+                                    ..
+                                } if vf.name == flag.name
+                            )
                         });
-                        let has_next_value = out.tokens.get(idx + 1).is_some_and(|next| {
+                        let has_detached_next_value = out.tokens.get(idx + 1).is_some_and(|next| {
                             next.roles.iter().any(|r| {
-                                matches!(r, TokenRole::Value { flag: vf, .. } if vf.name == flag.name)
+                                matches!(
+                                    r,
+                                    TokenRole::Value {
+                                        flag: vf,
+                                        attached: false,
+                                        ..
+                                    } if vf.name == flag.name
+                                )
                             })
                         });
-                        if !has_attached_value && !has_next_value {
+                        let bound_default_missing =
+                            out.flag_origins.get(flag).is_some_and(|origins| {
+                                origins.contains(&usage::parse::ValueOrigin::DefaultMissing)
+                            });
+                        if !has_attached_value && !has_detached_next_value && bound_default_missing
+                        {
                             record(flag.arg.as_ref(), &[default_missing.to_owned()]);
                         }
                     }
                 }
                 _ => {}
             }
+        }
+    }
+    for (flag, origins) in &out.flag_origins {
+        if origins.contains(&usage::parse::ValueOrigin::DefaultMissing)
+            && let Some(default_missing) = flag.default_missing.as_deref()
+        {
+            record(flag.arg.as_ref(), &[default_missing.to_owned()]);
         }
     }
     for (arg, value) in &out.args {
@@ -408,7 +395,6 @@ fn wrapper_with_mode(
     let mut argv = vec![assembled.spec.bin.clone()];
     argv.extend_from_slice(args);
     let original = argv.clone();
-    let orig_root = RootMountSnapshot::capture(&assembled.spec.cmd);
     let mut choice_cache = ChoiceCache::new();
     let mut trace = if live {
         // Pass 1 executes live mounts at most once while deferring strict `choices run=`
@@ -427,9 +413,11 @@ fn wrapper_with_mode(
             false,
         )
     };
+    let root_expanded =
+        live && trace.result.is_ok() && root_mount_triggered(&assembled.spec, &argv);
     let mut frozen_spec = if let Ok(out) = &trace.result {
         assembled.apply_route(&out.cmds)?;
-        live.then(|| freeze_expanded_mounts(&assembled.spec, out, &orig_root))
+        live.then(|| freeze_expanded_mounts(&assembled.spec, out, root_expanded))
     } else {
         None
     };
@@ -438,6 +426,7 @@ fn wrapper_with_mode(
     }
     let tree = nusage_model::task_model(&assembled, facts)?;
     let mut injected = 0..0;
+    let mut caller_snapshot: Option<(Vec<Value>, bool)> = None;
     if let Some(out) = trace.complete()
         && let Some((at, words)) = selector(&tree, out)
     {
@@ -484,6 +473,27 @@ fn wrapper_with_mode(
             && crate::route::command_path(next) == crate::route::command_path(out)
             && out.flags.keys().all(|flag| next.flags.contains_key(flag))
         {
+            // Derive editable caller occurrences and editability from the original
+            // pre-injection parse so injected clauses, positionals, or repeated flags
+            // never shift caller row indices, positional slots, or occurrence counts.
+            let mut fields = super::occurrences::collect(&out.tokens, Some(out));
+            for field in &mut fields {
+                if let Some(tokens) = field["tokens"].as_array_mut() {
+                    for tok in tokens {
+                        if let Some(index) = tok.as_u64() {
+                            let index = index as usize;
+                            let mapped = if index >= range.start {
+                                index + range.len()
+                            } else {
+                                index
+                            };
+                            *tok = json!(mapped);
+                        }
+                    }
+                }
+            }
+            let caller_editable = super::occurrences::editable(&out.tokens, Some(out));
+            caller_snapshot = Some((fields, caller_editable));
             injected = range;
             argv = proposed;
             trace = candidate;
@@ -501,18 +511,14 @@ fn wrapper_with_mode(
     report["original_argv"] = json!(original);
     report["injected"] = json!(injected.clone().collect::<Vec<_>>());
     // All trace indices address effective argv. Wrapper-owned selector values
-    // must not become explicit occurrences on the next draft edit.
-    if !injected.is_empty()
-        && let Some(fields) = report["occurrences"].as_array_mut()
-    {
-        fields.retain(|field| {
-            field["tokens"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_u64)
-                .all(|n| !injected.contains(&(n as usize)))
-        });
+    // must not become explicit occurrences or shift caller fields on draft edits.
+    if let Some((fields, caller_editable)) = caller_snapshot {
+        report["occurrences"] = Value::Array(fields);
+        let editable = !report["contract"].is_null()
+            && report["fallbacks_applied"] == true
+            && report["builtin"].is_null()
+            && caller_editable;
+        report["editable"] = json!(editable);
     }
     Ok(report)
 }

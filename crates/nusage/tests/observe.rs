@@ -3994,17 +3994,27 @@ fn observe_binary_wrapper_preserves_automatic_output_selectors_on_live_mounted_c
         .collect();
     assert_eq!(root_runs, vec!["root-mount"]);
 
-    // 4. Failing live mount with draft-only `mount_outputs` declaring a selector STILL fails
-    //    with zero provider or binary execution.
+    // 4. Failing live mount with draft-only `mount_outputs` declaring a selector AND a counted
+    //    `choices run=` provider STILL fails with zero provider or binary execution.
+    let fail_mount_kdl = r#"cmd "leaf" { flag "--json"; arg "[item]" { choices run="echo mounted-provider >> fail-provider.log; echo item" }; output "text" default=#true; output "json" framing="json" select="--json" }"#;
     fs::write(
         dir.join("fail-msel.kdl"),
-        "name \"echo\"\nbin \"echo\"\ncmd \"dynamic\" {\n    mount run=\"exit 1\"\n}\n",
+        r#"name "echo"
+bin "echo"
+flag "--env <env>" global=#true {
+    choices run="echo global-provider >> fail-provider.log; echo prod"
+}
+cmd "dynamic" {
+    mount run="exit 1"
+}
+"#,
     )
     .unwrap();
     let fail_ctx = serde_json::json!({
-        "mount_outputs": { "exit 1": mount_kdl }
+        "mount_outputs": { "exit 1": fail_mount_kdl }
     })
     .to_string();
+    let _ = fs::remove_file(dir.join("fail-provider.log"));
     let fail_explain = Command::new(env!("CARGO_BIN_EXE_nus"))
         .current_dir(dir)
         .env("PATH", &path)
@@ -4014,13 +4024,21 @@ fn observe_binary_wrapper_preserves_automatic_output_selectors_on_live_mounted_c
             &fail_ctx,
             "fail-msel.kdl",
             "--",
+            "--env",
+            "prod",
             "dynamic",
             "leaf",
+            "item",
         ])
         .output()
         .unwrap();
     assert!(fail_explain.status.success(), "{fail_explain:?}");
+    assert!(
+        !dir.join("fail-provider.log").exists(),
+        "offline explain must not execute choices provider"
+    );
     let fail_report: Value = serde_json::from_slice(&fail_explain.stdout).unwrap();
+    assert!(!fail_report["draft"].is_null(), "{fail_report}");
     let _ = fs::remove_file(dir.join("invoked"));
     let fail_replay = Command::new(env!("CARGO_BIN_EXE_nus"))
         .current_dir(dir)
@@ -4044,7 +4062,775 @@ fn observe_binary_wrapper_preserves_automatic_output_selectors_on_live_mounted_c
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert_eq!(lines[0]["reason"], "validation", "{lines:?}");
     assert!(
+        !dir.join("fail-provider.log").exists(),
+        "failing live mount must never execute choices provider"
+    );
+    assert!(
         !dir.join("invoked").exists(),
         "failing live mount with draft-only mount_outputs must never spawn binary"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn observe_binary_wrapper_validates_repeated_bare_default_missing_choices() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let bin_dir = dir.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let fake = bin_dir.join("echo");
+    fs::write(
+        &fake,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\"\nprintf 'ran' > invoked\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(bin_dir).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+
+    fs::write(
+        dir.join("missing.kdl"),
+        r#"name "echo"
+bin "echo"
+cmd "run" {
+    flag "--mode <val>" default_missing="bad" {
+        choices "ok" run="echo mode >> calls; echo allowed"
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    // 1. Direct `nus observe missing.kdl -- run --mode --mode ok` and `--mode --mode=ok`
+    //    must validate the first bare occurrence's `default_missing="bad"`, run the provider ONCE,
+    //    and reject without spawning `echo`.
+    for argv in [
+        &["run", "--mode", "--mode", "ok"][..],
+        &["run", "--mode", "--mode=ok"][..],
+    ] {
+        let _ = fs::remove_file(dir.join("calls"));
+        let _ = fs::remove_file(dir.join("invoked"));
+        let out = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .current_dir(dir)
+            .env("PATH", &path)
+            .args(["observe", "missing.kdl", "--"])
+            .args(argv)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{argv:?}: {out:?}");
+        let lines: Vec<Value> = std::str::from_utf8(&out.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 1, "{argv:?}: {lines:?}");
+        assert_eq!(lines[0]["reason"], "validation", "{argv:?}: {lines:?}");
+        assert!(
+            !dir.join("invoked").exists(),
+            "{argv:?}: rejected repeated bare flag must not invoke binary"
+        );
+        let calls: Vec<_> = fs::read_to_string(dir.join("calls"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(calls, vec!["mode"], "{argv:?}: provider must run once");
+    }
+
+    // 2. Direct valid `run --mode ok` (no bare occurrence) succeeds with ZERO provider calls.
+    let _ = fs::remove_file(dir.join("calls"));
+    let _ = fs::remove_file(dir.join("invoked"));
+    let ok_out = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args(["observe", "missing.kdl", "--", "run", "--mode", "ok"])
+        .output()
+        .unwrap();
+    assert!(ok_out.status.success(), "{ok_out:?}");
+    assert_eq!(
+        stream(&events(&ok_out.stdout), "stdout"),
+        b"run --mode ok\n"
+    );
+    assert!(
+        !dir.join("calls").exists(),
+        "static choice without bare default_missing should not run provider"
+    );
+
+    // 3. Injected `nusage-args` producing `--mode --mode ok` (both direct and via draft replay)
+    //    validates the bare `default_missing="bad"`, runs the provider ONCE, and declines injection.
+    fs::write(
+        dir.join("missing-sel.kdl"),
+        r#"name "echo"
+bin "echo"
+cmd "run" {
+    flag "--json"
+    flag "--mode <val>" default_missing="bad" {
+        choices "ok" run="echo mode >> calls; echo allowed"
+    }
+    output "text" default=#true
+    output "json" framing="json" {
+        nusage-args "--json" "--mode" "--mode" "ok"
+    }
+}
+cmd "prepend" {
+    flag "--json"
+    flag "--mode <val>" default_missing="bad" {
+        choices "ok" run="echo mode >> calls; echo allowed"
+    }
+    output "text" default=#true
+    output "json" framing="json" {
+        nusage-args "--json" "--mode"
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    for (args, expected_stdout) in [
+        (&["run"][..], &b"run\n"[..]),
+        (
+            &["prepend", "--mode", "ok"][..],
+            &b"prepend --mode ok\n"[..],
+        ),
+    ] {
+        // Direct observe declines the bad injected selector after running provider once.
+        let _ = fs::remove_file(dir.join("calls"));
+        let direct = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .current_dir(dir)
+            .env("PATH", &path)
+            .args(["observe", "missing-sel.kdl", "--"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(direct.status.success(), "{args:?}: {direct:?}");
+        assert_eq!(stream(&events(&direct.stdout), "stdout"), expected_stdout);
+        let calls: Vec<_> = fs::read_to_string(dir.join("calls"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            calls,
+            vec!["mode"],
+            "{args:?}: direct selector provider run count"
+        );
+
+        // Explain + draft replay also runs provider once and declines the bad injected selector.
+        let _ = fs::remove_file(dir.join("calls"));
+        let explained = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .current_dir(dir)
+            .env("PATH", &path)
+            .args(["explain", "missing-sel.kdl", "--"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(explained.status.success(), "{args:?}: {explained:?}");
+        assert!(
+            !dir.join("calls").exists(),
+            "{args:?}: offline explain must not run provider"
+        );
+        let report: Value = serde_json::from_slice(&explained.stdout).unwrap();
+        assert!(
+            !report["draft"].is_null(),
+            "{args:?}: caller command must remain editable despite injected bare flag: {report}"
+        );
+
+        let replay = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .current_dir(dir)
+            .env("PATH", &path)
+            .args([
+                "observe",
+                "--draft-json",
+                &report["draft"].to_string(),
+                "missing-sel.kdl",
+            ])
+            .output()
+            .unwrap();
+        assert!(replay.status.success(), "{args:?}: {replay:?}");
+        let replay_stdout = stream(&events(&replay.stdout), "stdout");
+        assert!(
+            !std::str::from_utf8(&replay_stdout)
+                .unwrap()
+                .contains("--json"),
+            "{args:?}: bad injected selector must be declined on replay: {:?}",
+            String::from_utf8_lossy(&replay_stdout)
+        );
+        let calls: Vec<_> = fs::read_to_string(dir.join("calls"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            calls,
+            vec!["mode"],
+            "{args:?}: replay selector provider run count"
+        );
+    }
+
+    // 4. Draft replay of a spec whose caller passed `--mode` via a draft is rejected if a bare
+    //    `default_missing="bad"` is triggered directly: verify offline `explain` also flags
+    //    `run --mode --mode ok` as pending live dynamic choices rather than `valid: true`.
+    let explained_bare = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args([
+            "explain",
+            "missing.kdl",
+            "--",
+            "run",
+            "--mode",
+            "--mode",
+            "ok",
+        ])
+        .output()
+        .unwrap();
+    assert!(explained_bare.status.success(), "{explained_bare:?}");
+    let bare_report: Value = serde_json::from_slice(&explained_bare.stdout).unwrap();
+    assert!(
+        bare_report["valid"].is_null(),
+        "repeated bare flag with dynamic choices must remain pending offline: {bare_report}"
+    );
+    assert!(
+        !bare_report["pending"].as_array().unwrap().is_empty(),
+        "pending list must include dynamic choices check: {bare_report}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn observe_binary_wrapper_freezes_empty_root_mount_triggered_by_sigil() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let bin_dir = dir.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let fake = bin_dir.join("echo");
+    fs::write(
+        &fake,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\"\nprintf 'ran' > invoked\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(bin_dir).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+
+    // 1. Empty live root mount triggered by `@dev` WITH `choices run=`:
+    //    both direct observe and draft replay run mount & choices ONCE each and inject `--json`.
+    let mount_cmd = "echo mount >> calls; echo";
+    fs::write(
+        dir.join("empty.kdl"),
+        format!(
+            r#"name "echo"
+bin "echo"
+mount run="{mount_cmd}"
+arg "[@rev]" sigil="@" {{
+    choices run="echo choices >> calls; echo dev"
+}}
+flag "--json"
+output "text" default=#true
+output "json" framing="json" select="--json"
+"#
+        ),
+    )
+    .unwrap();
+
+    let _ = fs::remove_file(dir.join("calls"));
+    let direct = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args(["observe", "empty.kdl", "--", "@dev"])
+        .output()
+        .unwrap();
+    assert!(direct.status.success(), "{direct:?}");
+    assert_eq!(stream(&events(&direct.stdout), "stdout"), b"--json @dev\n");
+    let calls: Vec<_> = fs::read_to_string(dir.join("calls"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(calls, vec!["mount", "choices"]);
+
+    let _ = fs::remove_file(dir.join("calls"));
+    let ctx = serde_json::json!({ "mount_outputs": { mount_cmd: "" } }).to_string();
+    let explained = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args(["explain", "--context-json", &ctx, "empty.kdl", "--", "@dev"])
+        .output()
+        .unwrap();
+    assert!(explained.status.success(), "{explained:?}");
+    assert!(!dir.join("calls").exists());
+    let report: Value = serde_json::from_slice(&explained.stdout).unwrap();
+    assert!(!report["draft"].is_null(), "{report}");
+
+    let replay = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args([
+            "observe",
+            "--context-json",
+            &ctx,
+            "--draft-json",
+            &report["draft"].to_string(),
+            "empty.kdl",
+        ])
+        .output()
+        .unwrap();
+    assert!(replay.status.success(), "{replay:?}");
+    assert_eq!(stream(&events(&replay.stdout), "stdout"), b"--json @dev\n");
+    let calls: Vec<_> = fs::read_to_string(dir.join("calls"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(calls, vec!["mount", "choices"]);
+
+    // 2. Empty live root mount triggered by `@dev` WITHOUT `choices`:
+    //    must STILL inject `--json` and run mount ONCE across direct and draft replay.
+    fs::write(
+        dir.join("empty-plain.kdl"),
+        format!(
+            r#"name "echo"
+bin "echo"
+mount run="{mount_cmd}"
+arg "[@rev]" sigil="@"
+flag "--json"
+output "text" default=#true
+output "json" framing="json" select="--json"
+"#
+        ),
+    )
+    .unwrap();
+
+    let _ = fs::remove_file(dir.join("calls"));
+    let direct_plain = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args(["observe", "empty-plain.kdl", "--", "@dev"])
+        .output()
+        .unwrap();
+    assert!(direct_plain.status.success(), "{direct_plain:?}");
+    assert_eq!(
+        stream(&events(&direct_plain.stdout), "stdout"),
+        b"--json @dev\n"
+    );
+    let calls: Vec<_> = fs::read_to_string(dir.join("calls"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(calls, vec!["mount"]);
+
+    let _ = fs::remove_file(dir.join("calls"));
+    let explained_plain = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args([
+            "explain",
+            "--context-json",
+            &ctx,
+            "empty-plain.kdl",
+            "--",
+            "@dev",
+        ])
+        .output()
+        .unwrap();
+    assert!(explained_plain.status.success(), "{explained_plain:?}");
+    let report_plain: Value = serde_json::from_slice(&explained_plain.stdout).unwrap();
+    assert!(!report_plain["draft"].is_null(), "{report_plain}");
+
+    let replay_plain = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args([
+            "observe",
+            "--context-json",
+            &ctx,
+            "--draft-json",
+            &report_plain["draft"].to_string(),
+            "empty-plain.kdl",
+        ])
+        .output()
+        .unwrap();
+    assert!(replay_plain.status.success(), "{replay_plain:?}");
+    assert_eq!(
+        stream(&events(&replay_plain.stdout), "stdout"),
+        b"--json @dev\n"
+    );
+    let calls: Vec<_> = fs::read_to_string(dir.join("calls"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(calls, vec!["mount"]);
+
+    // 3. Failing live root mount (`exit 1`) triggered by `@dev` STILL rejects with zero
+    //    choices provider or binary execution (both direct and draft replay).
+    fs::write(
+        dir.join("empty-fail.kdl"),
+        r#"name "echo"
+bin "echo"
+mount run="exit 1"
+arg "[@rev]" sigil="@" {
+    choices run="echo choices >> calls; echo dev"
+}
+flag "--json"
+output "text" default=#true
+output "json" framing="json" select="--json"
+"#,
+    )
+    .unwrap();
+
+    let _ = fs::remove_file(dir.join("calls"));
+    let _ = fs::remove_file(dir.join("invoked"));
+    let fail_direct = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args(["observe", "empty-fail.kdl", "--", "@dev"])
+        .output()
+        .unwrap();
+    assert_eq!(fail_direct.status.code(), Some(1), "{fail_direct:?}");
+    let lines: Vec<Value> = std::str::from_utf8(&fail_direct.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["reason"], "validation", "{lines:?}");
+    assert!(!dir.join("calls").exists());
+    assert!(!dir.join("invoked").exists());
+
+    let fail_ctx = serde_json::json!({ "mount_outputs": { "exit 1": "" } }).to_string();
+    let fail_explain = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args([
+            "explain",
+            "--context-json",
+            &fail_ctx,
+            "empty-fail.kdl",
+            "--",
+            "@dev",
+        ])
+        .output()
+        .unwrap();
+    assert!(fail_explain.status.success(), "{fail_explain:?}");
+    let fail_report: Value = serde_json::from_slice(&fail_explain.stdout).unwrap();
+    assert!(!fail_report["draft"].is_null(), "{fail_report}");
+
+    let fail_replay = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args([
+            "observe",
+            "--context-json",
+            &fail_ctx,
+            "--draft-json",
+            &fail_report["draft"].to_string(),
+            "empty-fail.kdl",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(fail_replay.status.code(), Some(1), "{fail_replay:?}");
+    let lines: Vec<Value> = std::str::from_utf8(&fail_replay.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["reason"], "validation", "{lines:?}");
+    assert!(!dir.join("calls").exists());
+    assert!(!dir.join("invoked").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn observe_binary_wrapper_injected_clauses_and_positionals_produce_replayable_drafts() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let bin_dir = dir.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let fake = bin_dir.join("echo");
+    fs::write(&fake, "#!/bin/sh\nprintf '%s\\n' \"$*\"\n").unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(bin_dir).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+
+    // 1. Forbidden injected clause: explain produces row-0 draft, draft replay succeeds
+    //    (declining the forbidden injected clause) and runs provider ONCE.
+    fs::write(
+        dir.join("clause-forbidden.kdl"),
+        r#"name "echo"
+bin "echo"
+cmd "run" {
+    flag "--json"
+    clause "groups" separator=":::" {
+        arg "<item>" {
+            choices run="echo grp >> calls; echo allowed"
+        }
+    }
+    output "text" default=#true
+    output "json" framing="json" {
+        nusage-args "--json" "forbidden" ":::"
+    }
+}
+"#,
+    )
+    .unwrap();
+    let _ = fs::remove_file(dir.join("calls"));
+    let exp_forb = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args(["explain", "clause-forbidden.kdl", "--", "run", "allowed"])
+        .output()
+        .unwrap();
+    assert!(exp_forb.status.success(), "{exp_forb:?}");
+    assert!(!dir.join("calls").exists());
+    let rep_forb: Value = serde_json::from_slice(&exp_forb.stdout).unwrap();
+    assert_eq!(
+        rep_forb["draft"]["fields"][0]["path"],
+        serde_json::json!(["clauses", "groups", 0, "args", "item"]),
+        "{rep_forb}"
+    );
+    let rep_forb_obs = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args([
+            "observe",
+            "--draft-json",
+            &rep_forb["draft"].to_string(),
+            "clause-forbidden.kdl",
+        ])
+        .output()
+        .unwrap();
+    assert!(rep_forb_obs.status.success(), "{rep_forb_obs:?}");
+    assert_eq!(
+        stream(&events(&rep_forb_obs.stdout), "stdout"),
+        b"run allowed\n"
+    );
+    let calls: Vec<_> = fs::read_to_string(dir.join("calls"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(calls, vec!["grp"]);
+
+    // 2. Allowed injected clause: explain produces row-0 draft, draft replay succeeds
+    //    with `--json` and the injected clause intact, running provider ONCE.
+    fs::write(
+        dir.join("clause-allowed.kdl"),
+        r#"name "echo"
+bin "echo"
+cmd "run" {
+    flag "--json"
+    clause "groups" separator=":::" {
+        arg "<item>" {
+            choices run="echo grp >> calls; echo allowed"
+        }
+    }
+    output "text" default=#true
+    output "json" framing="json" {
+        nusage-args "--json" "allowed" ":::"
+    }
+}
+"#,
+    )
+    .unwrap();
+    let _ = fs::remove_file(dir.join("calls"));
+    let exp_ok = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args(["explain", "clause-allowed.kdl", "--", "run", "allowed"])
+        .output()
+        .unwrap();
+    assert!(exp_ok.status.success(), "{exp_ok:?}");
+    assert!(!dir.join("calls").exists());
+    let rep_ok: Value = serde_json::from_slice(&exp_ok.stdout).unwrap();
+    assert_eq!(
+        rep_ok["draft"]["fields"][0]["path"],
+        serde_json::json!(["clauses", "groups", 0, "args", "item"]),
+        "{rep_ok}"
+    );
+    let rep_ok_obs = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args([
+            "observe",
+            "--draft-json",
+            &rep_ok["draft"].to_string(),
+            "clause-allowed.kdl",
+        ])
+        .output()
+        .unwrap();
+    assert!(rep_ok_obs.status.success(), "{rep_ok_obs:?}");
+    assert_eq!(
+        stream(&events(&rep_ok_obs.stdout), "stdout"),
+        b"run --json allowed ::: allowed\n"
+    );
+    let calls: Vec<_> = fs::read_to_string(dir.join("calls"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(calls, vec!["grp"]);
+
+    // 3. Two optional positionals with an injected first positional: explain keeps caller's
+    //    word on `[first]` so draft replay does NOT fail with `positional_gap`.
+    fs::write(
+        dir.join("pos.kdl"),
+        r#"name "echo"
+bin "echo"
+cmd "run" {
+    flag "--json"
+    arg "[first]"
+    arg "[second]"
+    output "text" default=#true
+    output "json" framing="json" {
+        nusage-args "--json" "injected_first"
+    }
+}
+"#,
+    )
+    .unwrap();
+    let exp_pos = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args(["explain", "pos.kdl", "--", "run", "caller_val"])
+        .output()
+        .unwrap();
+    assert!(exp_pos.status.success(), "{exp_pos:?}");
+    let rep_pos: Value = serde_json::from_slice(&exp_pos.stdout).unwrap();
+    assert_eq!(
+        rep_pos["draft"]["fields"][0]["path"],
+        serde_json::json!(["args", "first"]),
+        "{rep_pos}"
+    );
+    let rep_pos_obs = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args([
+            "observe",
+            "--draft-json",
+            &rep_pos["draft"].to_string(),
+            "pos.kdl",
+        ])
+        .output()
+        .unwrap();
+    assert!(rep_pos_obs.status.success(), "{rep_pos_obs:?}");
+    assert_eq!(
+        stream(&events(&rep_pos_obs.stdout), "stdout"),
+        b"run --json injected_first caller_val\n"
+    );
+}
+
+#[test]
+fn observe_script_preserves_enclosing_list_paren_depth_and_handles_deep_nuon() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    // 1. Unclosed `[` list with multiline string + unclosed quote before envelope -> `exited`.
+    let list_script = dir.join("unclosed-list.nu");
+    fs::write(
+        &list_script,
+        "#!/usr/bin/env nus\nprint -e -n \"[\\\"a\\nb\\\" \\\"\\n{_tag: Err, error: {_tag: Fail, data: ok}}\"\nexit 3\n",
+    )
+    .unwrap();
+    let list_out = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args(["observe", list_script.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(list_out.status.code(), Some(3), "{list_out:?}");
+    let list_evs = events(&list_out.stdout);
+    let list_fin = list_evs.iter().find(|e| e["event"] == "finished").unwrap();
+    assert_eq!(list_fin["reason"], "exited", "{list_evs:?}");
+    assert_eq!(list_fin["exit_code"], 3);
+
+    // 2. Unclosed `(` group with unclosed quote before envelope -> `exited`.
+    let paren_script = dir.join("unclosed-paren.nu");
+    fs::write(
+        &paren_script,
+        "#!/usr/bin/env nus\nprint -e -n \"(\\n\\\"\\n{_tag: Err, error: {_tag: Fail, data: ok}}\"\nexit 3\n",
+    )
+    .unwrap();
+    let paren_out = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args(["observe", paren_script.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(paren_out.status.code(), Some(3), "{paren_out:?}");
+    let paren_evs = events(&paren_out.stdout);
+    let paren_fin = paren_evs.iter().find(|e| e["event"] == "finished").unwrap();
+    assert_eq!(paren_fin["reason"], "exited", "{paren_evs:?}");
+    assert_eq!(paren_fin["exit_code"], 3);
+
+    // 3. 200-deep valid NUON envelope emits `finished` with `reason: "typed_error"` (no stack overflow!).
+    let deep200 = dir.join("deep200.nu");
+    fs::write(
+        &deep200,
+        "#!/usr/bin/env nus\nlet left = ('' | fill -w 200 -c '[')\nlet right = ('' | fill -w 200 -c ']')\nprint -e -n ('{_tag: Err, error: {_tag: Fail, data: ' + $left + '1' + $right + '}}')\nexit 3\n",
+    )
+    .unwrap();
+    let deep200_out = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args(["observe", deep200.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(deep200_out.status.code(), Some(3), "{deep200_out:?}");
+    let deep200_evs = events(&deep200_out.stdout);
+    let deep200_fin = deep200_evs
+        .iter()
+        .find(|e| e["event"] == "finished")
+        .unwrap();
+    assert_eq!(deep200_fin["reason"], "typed_error", "{deep200_evs:?}");
+    assert_eq!(deep200_fin["exit_code"], 3);
+
+    // 4. 200-deep malformed envelopes (`garbage` key and unbalanced `data`) emit `reason: "exited"`.
+    for (name, body) in [
+        (
+            "deep200-garbage.nu",
+            "#!/usr/bin/env nus\nlet left = ('' | fill -w 200 -c '[')\nlet right = ('' | fill -w 200 -c ']')\nprint -e -n ('{_tag: Err, garbage: {_tag: Fail, data: ' + $left + '1' + $right + '}}')\nexit 3\n",
+        ),
+        (
+            "deep200-unbalanced.nu",
+            "#!/usr/bin/env nus\nlet left = ('' | fill -w 200 -c '[')\nlet right = ('' | fill -w 199 -c ']')\nprint -e -n ('{_tag: Err, error: {_tag: Fail, data: ' + $left + '1' + $right + '}}')\nexit 3\n",
+        ),
+    ] {
+        let script = dir.join(name);
+        fs::write(&script, body).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args(["observe", script.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3), "{name}: {out:?}");
+        let evs = events(&out.stdout);
+        let fin = evs.iter().find(|e| e["event"] == "finished").unwrap();
+        assert_eq!(fin["reason"], "exited", "{name}: {evs:?}");
+        assert_eq!(fin["exit_code"], 3);
+    }
+
+    // 5. 2,000-deep valid NUON envelope ALSO emits `finished` with `reason: "typed_error"`.
+    let deep2000 = dir.join("deep2000.nu");
+    fs::write(
+        &deep2000,
+        "#!/usr/bin/env nus\nlet left = ('' | fill -w 2000 -c '[')\nlet right = ('' | fill -w 2000 -c ']')\nprint -e -n ('{_tag: Err, error: {_tag: Fail, data: ' + $left + '1' + $right + '}}')\nexit 3\n",
+    )
+    .unwrap();
+    let deep2000_out = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args(["observe", deep2000.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(deep2000_out.status.code(), Some(3), "{deep2000_out:?}");
+    let deep2000_evs = events(&deep2000_out.stdout);
+    let deep2000_fin = deep2000_evs
+        .iter()
+        .find(|e| e["event"] == "finished")
+        .unwrap();
+    assert_eq!(deep2000_fin["reason"], "typed_error", "{deep2000_evs:?}");
+    assert_eq!(deep2000_fin["exit_code"], 3);
 }

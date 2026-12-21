@@ -392,16 +392,76 @@ pub(crate) fn pending_argv(out: &ParseOutput) -> Vec<Pending> {
             pending.insert(Pending::field(instance, section, &key, false));
         }
     };
-    for role in out.tokens.iter().flat_map(|t| &t.roles) {
-        match role {
-            TokenRole::Value { flag, values, .. } => {
-                check(row, "flags", &flag.name, flag.arg.as_ref(), values)
+    for (idx, token) in out.tokens.iter().enumerate() {
+        for (role_idx, role) in token.roles.iter().enumerate() {
+            match role {
+                TokenRole::Value { flag, values, .. } => {
+                    check(row, "flags", &flag.name, flag.arg.as_ref(), values)
+                }
+                TokenRole::Arg { arg, values } | TokenRole::Sigil { arg, values, .. } => {
+                    check(row, "args", &arg.name, Some(arg), values);
+                }
+                TokenRole::Flag {
+                    flag,
+                    negated: false,
+                    ..
+                } if flag.default_missing.is_some() => {
+                    if let Some(default_missing) = flag.default_missing.as_deref() {
+                        let has_attached_value = token.roles[role_idx + 1..].iter().any(|r| {
+                            matches!(
+                                r,
+                                TokenRole::Value {
+                                    flag: vf,
+                                    attached: true,
+                                    ..
+                                } if vf.name == flag.name
+                            )
+                        });
+                        let has_detached_next_value = out.tokens.get(idx + 1).is_some_and(|next| {
+                            next.roles.iter().any(|r| {
+                                matches!(
+                                    r,
+                                    TokenRole::Value {
+                                        flag: vf,
+                                        attached: false,
+                                        ..
+                                    } if vf.name == flag.name
+                                )
+                            })
+                        });
+                        let bound_default_missing =
+                            out.flag_origins.get(flag).is_some_and(|origins| {
+                                origins.contains(&usage::parse::ValueOrigin::DefaultMissing)
+                            });
+                        if !has_attached_value && !has_detached_next_value && bound_default_missing
+                        {
+                            check(
+                                row,
+                                "flags",
+                                &flag.name,
+                                flag.arg.as_ref(),
+                                &[default_missing.to_owned()],
+                            );
+                        }
+                    }
+                }
+                TokenRole::ClauseSeparator { .. } => row += 1,
+                _ => {}
             }
-            TokenRole::Arg { arg, values } | TokenRole::Sigil { arg, values, .. } => {
-                check(row, "args", &arg.name, Some(arg), values);
-            }
-            TokenRole::ClauseSeparator { .. } => row += 1,
-            _ => {}
+        }
+    }
+    for (flag, origins) in &out.flag_origins {
+        if !scoped(out, "flags", &flag.name)
+            && origins.contains(&usage::parse::ValueOrigin::DefaultMissing)
+            && let Some(default_missing) = flag.default_missing.as_deref()
+        {
+            check(
+                0,
+                "flags",
+                &flag.name,
+                flag.arg.as_ref(),
+                &[default_missing.to_owned()],
+            );
         }
     }
     // Defaults and environment values need no token to be bound.

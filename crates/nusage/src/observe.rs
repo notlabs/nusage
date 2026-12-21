@@ -384,10 +384,14 @@ impl StderrTail {
         }
         let prefix_len = trimmed.len() - utf8_tail.len();
         let starts_at_line_start = prefix_len == 0 || trimmed[prefix_len - 1] == b'\n';
-        let Some((start, end)) = trailing_record_span(utf8_tail, starts_at_line_start) else {
+        let Some((start, end, max_depth)) = trailing_record_span(utf8_tail, starts_at_line_start)
+        else {
             return false;
         };
         let candidate = &utf8_tail[start..end];
+        if max_depth > MAX_RECURSIVE_NUON_DEPTH {
+            return is_typed_error_deep(candidate);
+        }
         match try_typed_error_json(candidate) {
             Some(matched) => matched,
             None => is_typed_error_nuon(candidate),
@@ -428,6 +432,10 @@ fn longest_valid_utf8_suffix(bytes: &[u8]) -> &str {
 }
 
 const MAX_ENVELOPE_SCAN_RESTARTS: usize = 4;
+// `nu_parser` uses large debug stack frames per nested `{...}` / `[...]` level, so
+// anything deeper than 16 switches to the zero-recursion iterative validator to stay
+// safely within 2 MiB Tokio/test thread stacks in debug builds.
+const MAX_RECURSIVE_NUON_DEPTH: usize = 16;
 
 fn is_raw_string_opener_boundary(bytes: &[u8], start: usize, r_idx: usize) -> bool {
     r_idx == start
@@ -541,6 +549,13 @@ enum Delim {
 }
 
 #[derive(Clone, Copy)]
+struct OpenFrame {
+    delim: Delim,
+    /// Maximum nesting depth observed within this open delimiter's subtree (`1` for a flat container).
+    subtree_depth: usize,
+}
+
+#[derive(Clone, Copy)]
 struct MultilineGroup {
     first: usize,
     last: usize,
@@ -561,24 +576,28 @@ impl MultilineGroup {
 }
 
 enum ForwardScan {
-    Candidate { start: usize, end: usize },
+    Candidate {
+        start: usize,
+        end: usize,
+        max_depth: usize,
+    },
     RestartAfter(MultilineGroup),
     NoMatch,
 }
 
 /// Forward stack-based NUON/JSON lexer over `bytes[start..]` in one strict O(N) pass.
 ///
-/// Tracks `{`/`}`, `[`/`]`, and `(`/`)` collection nesting, skips Nu `# ...` line comments (start-of-input or preceded by ASCII whitespace, terminating strictly on `\n` per Nu 0.117's lexer) everywhere outside strings, ignores bare prose quotes while `open_stack` is empty, refuses to promote records nested inside any unclosed `[` list or `(` group, and lexes `"..."`, `'...'`, `` `...` ``, and `r#*'...'#*` raw strings strictly left-to-right inside collections with memoized EOF-unclosed skipping and a monotonic frontier cursor so arbitrarily many broken diagnostic lines remain strict O(N).
+/// Tracks `{`/`}`, `[`/`]`, and `(`/`)` collection nesting plus per-candidate maximum nesting depth in O(1) per delimiter, skips Nu `# ...` line comments (start-of-input or preceded by ASCII whitespace, terminating strictly on `\n` per Nu 0.117's lexer) everywhere outside strings, ignores bare prose quotes while `open_stack` is empty, refuses to promote or restart past multiline strings while inside any unclosed `[` list or `(` group, and lexes `"..."`, `'...'`, `` `...` ``, and `r#*'...'#*` raw strings strictly left-to-right inside collections with memoized EOF-unclosed skipping and a monotonic frontier cursor so arbitrarily many broken diagnostic lines remain strict O(N).
 fn scan_trailing_record_from(
     bytes: &[u8],
     start: usize,
     start_is_line_start: bool,
     unclosed: &mut UnclosedBounds,
 ) -> ForwardScan {
-    let mut open_stack: Vec<Delim> = Vec::new();
+    let mut open_stack: Vec<OpenFrame> = Vec::new();
     let mut list_depth: usize = 0;
     let mut paren_depth: usize = 0;
-    let mut last_closed: Option<(usize, usize, bool)> = None;
+    let mut last_closed: Option<(usize, usize, bool, usize)> = None;
     let mut trailing_non_ws = false;
     let mut last_sig_byte: Option<u8> = None;
     let mut current_group_multiline_string: Option<MultilineGroup> = None;
@@ -607,9 +626,12 @@ fn scan_trailing_record_from(
             if open_stack.is_empty() {
                 if is_at_line_start(bytes, start, i, start_is_line_start) {
                     current_group_multiline_string = None;
-                    open_stack.push(Delim::Brace {
-                        open: i,
-                        can_promote: true,
+                    open_stack.push(OpenFrame {
+                        delim: Delim::Brace {
+                            open: i,
+                            can_promote: true,
+                        },
+                        subtree_depth: 1,
                     });
                 }
             } else {
@@ -621,9 +643,12 @@ fn scan_trailing_record_from(
                     && paren_depth == 0
                     && is_at_column_zero(bytes, start, i, start_is_line_start)
                     && !last_sig_byte.is_some_and(is_nuon_continuation_delimiter);
-                open_stack.push(Delim::Brace {
-                    open: i,
-                    can_promote,
+                open_stack.push(OpenFrame {
+                    delim: Delim::Brace {
+                        open: i,
+                        can_promote,
+                    },
+                    subtree_depth: 1,
                 });
             }
             trailing_non_ws = true;
@@ -632,9 +657,16 @@ fn scan_trailing_record_from(
             continue;
         }
         if b == b'}' {
-            if let Some(Delim::Brace { open, can_promote }) = open_stack.last().copied() {
+            if let Some(OpenFrame {
+                delim: Delim::Brace { open, can_promote },
+                subtree_depth,
+            }) = open_stack.last().copied()
+            {
                 open_stack.pop();
-                last_closed = Some((open, i + 1, can_promote));
+                if let Some(parent) = open_stack.last_mut() {
+                    parent.subtree_depth = parent.subtree_depth.max(subtree_depth + 1);
+                }
+                last_closed = Some((open, i + 1, can_promote, subtree_depth));
                 trailing_non_ws = false;
             } else {
                 trailing_non_ws = true;
@@ -647,11 +679,17 @@ fn scan_trailing_record_from(
             if open_stack.is_empty() {
                 if is_at_line_start(bytes, start, i, start_is_line_start) {
                     current_group_multiline_string = None;
-                    open_stack.push(Delim::Bracket);
+                    open_stack.push(OpenFrame {
+                        delim: Delim::Bracket,
+                        subtree_depth: 1,
+                    });
                     list_depth += 1;
                 }
             } else {
-                open_stack.push(Delim::Bracket);
+                open_stack.push(OpenFrame {
+                    delim: Delim::Bracket,
+                    subtree_depth: 1,
+                });
                 list_depth += 1;
             }
             trailing_non_ws = true;
@@ -660,9 +698,16 @@ fn scan_trailing_record_from(
             continue;
         }
         if b == b']' {
-            if matches!(open_stack.last(), Some(Delim::Bracket)) {
+            if let Some(OpenFrame {
+                delim: Delim::Bracket,
+                subtree_depth,
+            }) = open_stack.last().copied()
+            {
                 open_stack.pop();
                 list_depth -= 1;
+                if let Some(parent) = open_stack.last_mut() {
+                    parent.subtree_depth = parent.subtree_depth.max(subtree_depth + 1);
+                }
             }
             trailing_non_ws = true;
             last_sig_byte = Some(b']');
@@ -673,11 +718,17 @@ fn scan_trailing_record_from(
             if open_stack.is_empty() {
                 if is_at_line_start(bytes, start, i, start_is_line_start) {
                     current_group_multiline_string = None;
-                    open_stack.push(Delim::Paren);
+                    open_stack.push(OpenFrame {
+                        delim: Delim::Paren,
+                        subtree_depth: 1,
+                    });
                     paren_depth += 1;
                 }
             } else {
-                open_stack.push(Delim::Paren);
+                open_stack.push(OpenFrame {
+                    delim: Delim::Paren,
+                    subtree_depth: 1,
+                });
                 paren_depth += 1;
             }
             trailing_non_ws = true;
@@ -686,9 +737,16 @@ fn scan_trailing_record_from(
             continue;
         }
         if b == b')' {
-            if matches!(open_stack.last(), Some(Delim::Paren)) {
+            if let Some(OpenFrame {
+                delim: Delim::Paren,
+                subtree_depth,
+            }) = open_stack.last().copied()
+            {
                 open_stack.pop();
                 paren_depth -= 1;
+                if let Some(parent) = open_stack.last_mut() {
+                    parent.subtree_depth = parent.subtree_depth.max(subtree_depth + 1);
+                }
             }
             trailing_non_ws = true;
             last_sig_byte = Some(b')');
@@ -710,7 +768,10 @@ fn scan_trailing_record_from(
                 let open_pos = i;
                 let body_start = i + 1;
                 if body_start >= unclosed.double_from {
-                    if let Some(group) = current_group_multiline_string {
+                    if list_depth == 0
+                        && paren_depth == 0
+                        && let Some(group) = current_group_multiline_string
+                    {
                         return ForwardScan::RestartAfter(group);
                     }
                     last_sig_byte = Some(b'"');
@@ -746,13 +807,16 @@ fn scan_trailing_record_from(
                     }
                 }
                 if closed {
-                    if crossed_nl {
+                    if crossed_nl && list_depth == 0 && paren_depth == 0 {
                         MultilineGroup::record(&mut current_group_multiline_string, open_pos);
                     }
                     last_sig_byte = Some(b'"');
                 } else {
                     unclosed.double_from = unclosed.double_from.min(body_start);
-                    if let Some(group) = current_group_multiline_string {
+                    if list_depth == 0
+                        && paren_depth == 0
+                        && let Some(group) = current_group_multiline_string
+                    {
                         return ForwardScan::RestartAfter(group);
                     }
                     last_sig_byte = Some(b'"');
@@ -769,7 +833,10 @@ fn scan_trailing_record_from(
                     &mut unclosed.backtick_from
                 };
                 if body_start >= *unclosed_from {
-                    if let Some(group) = current_group_multiline_string {
+                    if list_depth == 0
+                        && paren_depth == 0
+                        && let Some(group) = current_group_multiline_string
+                    {
                         return ForwardScan::RestartAfter(group);
                     }
                     last_sig_byte = Some(quote);
@@ -791,13 +858,16 @@ fn scan_trailing_record_from(
                     i += 1;
                 }
                 if closed {
-                    if crossed_nl {
+                    if crossed_nl && list_depth == 0 && paren_depth == 0 {
                         MultilineGroup::record(&mut current_group_multiline_string, open_pos);
                     }
                     last_sig_byte = Some(quote);
                 } else {
                     *unclosed_from = (*unclosed_from).min(body_start);
-                    if let Some(group) = current_group_multiline_string {
+                    if list_depth == 0
+                        && paren_depth == 0
+                        && let Some(group) = current_group_multiline_string
+                    {
                         return ForwardScan::RestartAfter(group);
                     }
                     last_sig_byte = Some(quote);
@@ -813,7 +883,10 @@ fn scan_trailing_record_from(
                 if k > 0 && i + 1 + k < bytes.len() && bytes[i + 1 + k] == b'\'' {
                     let body_start = i + 1 + k + 1;
                     if unclosed.is_raw_unclosed(&mut raw_frontier_cursor, body_start, k) {
-                        if let Some(group) = current_group_multiline_string {
+                        if list_depth == 0
+                            && paren_depth == 0
+                            && let Some(group) = current_group_multiline_string
+                        {
                             return ForwardScan::RestartAfter(group);
                         }
                         last_sig_byte = Some(b'\'');
@@ -846,14 +919,17 @@ fn scan_trailing_record_from(
                         }
                     }
                     if let Some(end_pos) = closed {
-                        if crossed_nl {
+                        if crossed_nl && list_depth == 0 && paren_depth == 0 {
                             MultilineGroup::record(&mut current_group_multiline_string, open_pos);
                         }
                         last_sig_byte = Some(b'#');
                         i = end_pos;
                     } else {
                         unclosed.ensure_raw_frontier(bytes);
-                        if let Some(group) = current_group_multiline_string {
+                        if list_depth == 0
+                            && paren_depth == 0
+                            && let Some(group) = current_group_multiline_string
+                        {
                             return ForwardScan::RestartAfter(group);
                         }
                         last_sig_byte = Some(b'\'');
@@ -871,27 +947,34 @@ fn scan_trailing_record_from(
         }
     }
 
-    if let Some((rec_start, rec_end, can_promote)) = last_closed
+    if let Some((rec_start, rec_end, can_promote, max_depth)) = last_closed
         && !trailing_non_ws
     {
         if open_stack.is_empty() || can_promote {
             return ForwardScan::Candidate {
                 start: rec_start,
                 end: rec_end,
+                max_depth,
             };
         }
         // Cleanly balanced nested record inside an unclosed outer structure that is not an
         // independent column-0 envelope: do not restart past earlier multiline fields to bypass it.
         return ForwardScan::NoMatch;
     }
-    if let Some(group) = current_group_multiline_string {
+    if list_depth == 0
+        && paren_depth == 0
+        && let Some(group) = current_group_multiline_string
+    {
         return ForwardScan::RestartAfter(group);
     }
     ForwardScan::NoMatch
 }
 
 /// Locate the trailing balanced JSON/NUON record in `text` (allowing trailing whitespace and Nu `#` line comments) in strict O(N) time with memoized EOF-unclosed string skipping and bounded restarts.
-fn trailing_record_span(text: &str, text_starts_at_line_start: bool) -> Option<(usize, usize)> {
+fn trailing_record_span(
+    text: &str,
+    text_starts_at_line_start: bool,
+) -> Option<(usize, usize, usize)> {
     let bytes = text.as_bytes();
     let mut unclosed = UnclosedBounds::default();
     let mut pending_starts = VecDeque::from([0usize]);
@@ -905,7 +988,11 @@ fn trailing_record_span(text: &str, text_starts_at_line_start: bool) -> Option<(
         tried.push(start);
         let start_is_line_start = start > 0 || text_starts_at_line_start;
         match scan_trailing_record_from(bytes, start, start_is_line_start, &mut unclosed) {
-            ForwardScan::Candidate { start: s, end: e } => return Some((s, e)),
+            ForwardScan::Candidate {
+                start: s,
+                end: e,
+                max_depth,
+            } => return Some((s, e, max_depth)),
             ForwardScan::RestartAfter(group) => {
                 for anchor in [group.last, group.first] {
                     if let Some(next) = next_line_start(bytes, anchor)
@@ -921,6 +1008,695 @@ fn trailing_record_span(text: &str, text_starts_at_line_start: bool) -> Option<(
         }
     }
     None
+}
+
+fn skip_nuon_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b'#') && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    i
+}
+
+fn parse_hex_u32(slice: &[u8]) -> Option<u32> {
+    let s = std::str::from_utf8(slice).ok()?;
+    u32::from_str_radix(s, 16).ok()
+}
+
+fn scan_nuon_double_string(bytes: &[u8], start: usize) -> Option<(usize, String)> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = start + 1;
+    let mut chunk_start = i;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                out.push_str(std::str::from_utf8(&bytes[chunk_start..i]).ok()?);
+                return Some((i + 1, out));
+            }
+            b'\\' => {
+                out.push_str(std::str::from_utf8(&bytes[chunk_start..i]).ok()?);
+                i += 1;
+                let esc = *bytes.get(i)?;
+                i += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'\'' => out.push('\''),
+                    b'(' => out.push('('),
+                    b')' => out.push(')'),
+                    b'{' => out.push('{'),
+                    b'}' => out.push('}'),
+                    b'$' => out.push('$'),
+                    b'^' => out.push('^'),
+                    b'#' => out.push('#'),
+                    b'|' => out.push('|'),
+                    b'~' => out.push('~'),
+                    b'a' => out.push('\x07'),
+                    b'b' => out.push('\x08'),
+                    b'e' => out.push('\x1b'),
+                    b'f' => out.push('\x0c'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        if bytes.get(i) == Some(&b'{') {
+                            // Nu Unicode escape: `\u{HEX}` (1..=6 hex digits).
+                            let hex_start = i + 1;
+                            let mut j = hex_start;
+                            while j < bytes.len()
+                                && bytes[j].is_ascii_hexdigit()
+                                && j - hex_start < 6
+                            {
+                                j += 1;
+                            }
+                            if j == hex_start || bytes.get(j) != Some(&b'}') {
+                                return None;
+                            }
+                            let code = parse_hex_u32(&bytes[hex_start..j])?;
+                            let ch = char::from_u32(code)?;
+                            out.push(ch);
+                            i = j + 1;
+                        } else {
+                            // JSON Unicode escape: `\uXXXX` (with UTF-16 surrogate pairs).
+                            if i + 4 > bytes.len()
+                                || !bytes[i..i + 4].iter().all(u8::is_ascii_hexdigit)
+                            {
+                                return None;
+                            }
+                            let code = parse_hex_u32(&bytes[i..i + 4])?;
+                            i += 4;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if bytes.get(i..i + 2) != Some(b"\\u")
+                                    || i + 6 > bytes.len()
+                                    || !bytes[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit)
+                                {
+                                    return None;
+                                }
+                                let low = parse_hex_u32(&bytes[i + 2..i + 6])?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return None;
+                                }
+                                i += 6;
+                                let combined = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                                out.push(char::from_u32(combined)?);
+                            } else {
+                                out.push(char::from_u32(code)?);
+                            }
+                        }
+                    }
+                    _ => return None,
+                }
+                chunk_start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn scan_nuon_simple_string(bytes: &[u8], start: usize, quote: u8) -> Option<(usize, &str)> {
+    if bytes.get(start) != Some(&quote) {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == quote {
+            return Some((i + 1, std::str::from_utf8(&bytes[start + 1..i]).ok()?));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn scan_nuon_raw_string(bytes: &[u8], start: usize) -> Option<(usize, &str)> {
+    if bytes.get(start) != Some(&b'r') {
+        return None;
+    }
+    let mut k = 0usize;
+    while start + 1 + k < bytes.len() && bytes[start + 1 + k] == b'#' {
+        k += 1;
+    }
+    if k == 0 || bytes.get(start + 1 + k) != Some(&b'\'') {
+        return None;
+    }
+    let body_start = start + 1 + k + 1;
+    let mut j = body_start;
+    while j < bytes.len() {
+        if bytes[j] == b'\'' {
+            let mut hashes = 0usize;
+            let mut p = j + 1;
+            while p < bytes.len() && bytes[p] == b'#' && hashes < k {
+                hashes += 1;
+                p += 1;
+            }
+            if hashes == k {
+                return Some((p, std::str::from_utf8(&bytes[body_start..j]).ok()?));
+            }
+            j = p;
+        } else {
+            j += 1;
+        }
+    }
+    None
+}
+
+fn scan_nuon_binary_literal(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'0') || bytes.get(start + 2) != Some(&b'[') {
+        return None;
+    }
+    let kind = *bytes.get(start + 1)?;
+    let valid_digit: fn(u8) -> bool = match kind {
+        b'x' | b'X' => |b| b.is_ascii_hexdigit(),
+        b'b' | b'B' => |b| matches!(b, b'0' | b'1'),
+        b'o' | b'O' => |b| (b'0'..=b'7').contains(&b),
+        _ => return None,
+    };
+    let mut i = start + 3;
+    let mut digits = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b']' {
+            let valid_len = match kind {
+                b'x' | b'X' => digits.is_multiple_of(2),
+                b'b' | b'B' => digits.is_multiple_of(8),
+                _ => true,
+            };
+            return valid_len.then_some(i + 1);
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'#' && (i == start + 3 || bytes[i - 1].is_ascii_whitespace()) {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if valid_digit(b) {
+            digits += 1;
+            i += 1;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+fn is_nuon_raw_opener_at(bytes: &[u8], start: usize) -> bool {
+    if bytes.get(start) != Some(&b'r') {
+        return false;
+    }
+    let mut k = 0usize;
+    while start + 1 + k < bytes.len() && bytes[start + 1 + k] == b'#' {
+        k += 1;
+    }
+    k > 0 && bytes.get(start + 1 + k) == Some(&b'\'')
+}
+
+fn parse_nuon_key(bytes: &[u8], start: usize) -> Option<(usize, String)> {
+    match *bytes.get(start)? {
+        b'"' => scan_nuon_double_string(bytes, start),
+        b'\'' => scan_nuon_simple_string(bytes, start, b'\'').map(|(end, s)| (end, s.to_owned())),
+        b'`' => scan_nuon_simple_string(bytes, start, b'`').map(|(end, s)| (end, s.to_owned())),
+        b'r' if is_nuon_raw_opener_at(bytes, start) => {
+            scan_nuon_raw_string(bytes, start).map(|(end, s)| (end, s.to_owned()))
+        }
+        b'[' | b']' | b'{' | b'}' | b'(' | b')' | b',' | b':' | b';' | b'|' | b'$' | b'#' => None,
+        _ => {
+            if bytes.get(start..start + 3) == Some(b"...") {
+                return None;
+            }
+            let mut i = start;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b.is_ascii_whitespace()
+                    || matches!(
+                        b,
+                        b':' | b','
+                            | b'}'
+                            | b'{'
+                            | b'['
+                            | b']'
+                            | b'('
+                            | b')'
+                            | b';'
+                            | b'|'
+                            | b'"'
+                            | b'\''
+                            | b'`'
+                            | b'$'
+                    )
+                {
+                    break;
+                }
+                i += 1;
+            }
+            if i == start {
+                return None;
+            }
+            Some((i, std::str::from_utf8(&bytes[start..i]).ok()?.to_owned()))
+        }
+    }
+}
+
+/// Scan a flat (non-collection) NUON/JSON scalar value, returning `(end_pos, optional_string_key)`.
+fn scan_nuon_scalar_value(
+    bytes: &[u8],
+    start: usize,
+    in_list: bool,
+) -> Option<(usize, Option<String>)> {
+    match *bytes.get(start)? {
+        b'"' => scan_nuon_double_string(bytes, start).map(|(end, s)| (end, Some(s))),
+        b'\'' => {
+            scan_nuon_simple_string(bytes, start, b'\'').map(|(end, s)| (end, Some(s.to_owned())))
+        }
+        b'`' => {
+            scan_nuon_simple_string(bytes, start, b'`').map(|(end, s)| (end, Some(s.to_owned())))
+        }
+        b'r' if is_nuon_raw_opener_at(bytes, start) => {
+            scan_nuon_raw_string(bytes, start).map(|(end, s)| (end, Some(s.to_owned())))
+        }
+        b'0' if matches!(
+            bytes.get(start + 1),
+            Some(b'x' | b'X' | b'b' | b'B' | b'o' | b'O')
+        ) && bytes.get(start + 2) == Some(&b'[') =>
+        {
+            scan_nuon_binary_literal(bytes, start).map(|end| (end, None))
+        }
+        b'[' | b']' | b'{' | b'}' | b'(' | b')' | b',' | b':' | b';' | b'|' | b'$' | b'#' => None,
+        _ => {
+            if bytes.get(start..start + 3) == Some(b"...") {
+                return None;
+            }
+            let allow_colon = in_list || bytes[start].is_ascii_digit();
+            let mut i = start;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b.is_ascii_whitespace()
+                    || (b == b':' && !allow_colon)
+                    || matches!(
+                        b,
+                        b',' | b'}'
+                            | b'{'
+                            | b'['
+                            | b']'
+                            | b'('
+                            | b')'
+                            | b';'
+                            | b'|'
+                            | b'"'
+                            | b'\''
+                            | b'`'
+                            | b'$'
+                    )
+                {
+                    break;
+                }
+                i += 1;
+            }
+            if i == start || (!in_list && bytes[i - 1] == b':') {
+                return None;
+            }
+            let raw = std::str::from_utf8(&bytes[start..i]).ok()?;
+            // Bareword numbers/null/bools are not string keys in NUON tables.
+            let is_non_string_keyword = matches!(raw, "null" | "true" | "false")
+                || raw.as_bytes()[0].is_ascii_digit()
+                || (raw.starts_with('-') && raw.as_bytes().get(1).is_some_and(u8::is_ascii_digit));
+            let key = (!is_non_string_keyword).then(|| raw.to_owned());
+            Some((i, key))
+        }
+    }
+}
+
+enum KeySet {
+    Small(Vec<String>),
+    Large(std::collections::HashSet<String>),
+}
+
+impl KeySet {
+    fn new() -> Self {
+        Self::Small(Vec::new())
+    }
+
+    fn insert(&mut self, key: String) -> bool {
+        match self {
+            Self::Small(vec) => {
+                if vec.iter().any(|existing| existing == &key) {
+                    return false;
+                }
+                if vec.len() >= 16 {
+                    let mut set: std::collections::HashSet<String> = vec.drain(..).collect();
+                    set.insert(key);
+                    *self = Self::Large(set);
+                } else {
+                    vec.push(key);
+                }
+                true
+            }
+            Self::Large(set) => set.insert(key),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Small(vec) => vec.len(),
+            Self::Large(set) => set.len(),
+        }
+    }
+}
+
+enum NuonFrame {
+    List {
+        count: usize,
+        after_comma: bool,
+        first_header_cols: Option<usize>,
+        table_cols: Option<usize>,
+        /// Tracked lazily only when this list is the first element of an enclosing list (candidate table header).
+        header_keys: Option<KeySet>,
+    },
+    Record {
+        keys: KeySet,
+    },
+}
+
+struct ClosedValueInfo {
+    is_plain_list: bool,
+    list_len: usize,
+    header_cols: Option<usize>,
+    scalar_key: Option<String>,
+}
+
+/// Iteratively validate one complete NUON/JSON value starting at `start` using an explicit heap stack (ZERO recursion, strict O(N)).
+fn parse_nuon_value_iteratively(bytes: &[u8], start: usize) -> Option<usize> {
+    enum Phase {
+        ExpectValue,
+        InsideContainer,
+        AfterValue(ClosedValueInfo),
+    }
+
+    let mut stack: Vec<NuonFrame> = Vec::new();
+    let mut i = start;
+    let mut phase = Phase::ExpectValue;
+
+    loop {
+        match phase {
+            Phase::ExpectValue => {
+                i = skip_nuon_ws_and_comments(bytes, i);
+                match *bytes.get(i)? {
+                    b'[' => {
+                        let may_be_header = matches!(
+                            stack.last(),
+                            Some(NuonFrame::List {
+                                count: 0,
+                                table_cols: None,
+                                ..
+                            })
+                        );
+                        stack.push(NuonFrame::List {
+                            count: 0,
+                            after_comma: false,
+                            first_header_cols: None,
+                            table_cols: None,
+                            header_keys: may_be_header.then(KeySet::new),
+                        });
+                        i += 1;
+                        phase = Phase::InsideContainer;
+                    }
+                    b'{' => {
+                        stack.push(NuonFrame::Record {
+                            keys: KeySet::new(),
+                        });
+                        i += 1;
+                        phase = Phase::InsideContainer;
+                    }
+                    _ => {
+                        let in_list = matches!(stack.last(), Some(NuonFrame::List { .. }));
+                        let (end, scalar_key) = scan_nuon_scalar_value(bytes, i, in_list)?;
+                        i = end;
+                        phase = Phase::AfterValue(ClosedValueInfo {
+                            is_plain_list: false,
+                            list_len: 0,
+                            header_cols: None,
+                            scalar_key,
+                        });
+                    }
+                }
+            }
+            Phase::InsideContainer => {
+                i = skip_nuon_ws_and_comments(bytes, i);
+                match stack.last_mut()? {
+                    NuonFrame::List {
+                        count,
+                        after_comma,
+                        first_header_cols,
+                        table_cols,
+                        ..
+                    } => {
+                        let b = *bytes.get(i)?;
+                        if b == b']' {
+                            i += 1;
+                            let Some(NuonFrame::List {
+                                count,
+                                table_cols,
+                                header_keys,
+                                ..
+                            }) = stack.pop()
+                            else {
+                                unreachable!();
+                            };
+                            let header_cols = if table_cols.is_none() {
+                                header_keys.and_then(|keys| (keys.len() > 0).then_some(keys.len()))
+                            } else {
+                                None
+                            };
+                            phase = Phase::AfterValue(ClosedValueInfo {
+                                is_plain_list: table_cols.is_none(),
+                                list_len: count,
+                                header_cols,
+                                scalar_key: None,
+                            });
+                        } else if b == b';'
+                            && !*after_comma
+                            && *count == 1
+                            && table_cols.is_none()
+                            && let Some(cols) = *first_header_cols
+                        {
+                            *table_cols = Some(cols);
+                            *count = 0;
+                            i += 1;
+                        } else {
+                            *after_comma = false;
+                            phase = Phase::ExpectValue;
+                        }
+                    }
+                    NuonFrame::Record { keys } => {
+                        let b = *bytes.get(i)?;
+                        if b == b'}' {
+                            i += 1;
+                            stack.pop();
+                            phase = Phase::AfterValue(ClosedValueInfo {
+                                is_plain_list: false,
+                                list_len: 0,
+                                header_cols: None,
+                                scalar_key: None,
+                            });
+                        } else {
+                            let (after_key, key) = parse_nuon_key(bytes, i)?;
+                            if !keys.insert(key) {
+                                return None;
+                            }
+                            i = skip_nuon_ws_and_comments(bytes, after_key);
+                            if bytes.get(i) != Some(&b':') {
+                                return None;
+                            }
+                            i += 1;
+                            phase = Phase::ExpectValue;
+                        }
+                    }
+                }
+            }
+            Phase::AfterValue(info) => {
+                let Some(parent) = stack.last_mut() else {
+                    return Some(i);
+                };
+                match parent {
+                    NuonFrame::List {
+                        count,
+                        after_comma,
+                        first_header_cols,
+                        table_cols,
+                        header_keys,
+                    } => {
+                        if let Some(expected_cols) = *table_cols {
+                            if !info.is_plain_list || info.list_len != expected_cols {
+                                return None;
+                            }
+                        } else {
+                            if let Some(keys) = header_keys.as_mut() {
+                                match info.scalar_key {
+                                    Some(key) => {
+                                        if !keys.insert(key) {
+                                            *header_keys = None;
+                                        }
+                                    }
+                                    None => *header_keys = None,
+                                }
+                            }
+                            if *count == 0 {
+                                *first_header_cols = info.header_cols;
+                            }
+                        }
+                        *count += 1;
+                        i = skip_nuon_ws_and_comments(bytes, i);
+                        if bytes.get(i) == Some(&b',') {
+                            *after_comma = true;
+                            i += 1;
+                        } else {
+                            *after_comma = false;
+                        }
+                        phase = Phase::InsideContainer;
+                    }
+                    NuonFrame::Record { .. } => {
+                        i = skip_nuon_ws_and_comments(bytes, i);
+                        if bytes.get(i) == Some(&b',') {
+                            i += 1;
+                        }
+                        phase = Phase::InsideContainer;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Validate a deeply nested typed-error candidate (`max_depth > MAX_RECURSIVE_NUON_DEPTH`) without invoking recursive `nuon::from_nuon` or `serde_json::from_str` on the deep `data` payload.
+fn is_typed_error_deep(candidate: &str) -> bool {
+    let bytes = candidate.as_bytes();
+    let mut i = skip_nuon_ws_and_comments(bytes, 0);
+    if bytes.get(i) != Some(&b'{') {
+        return false;
+    }
+    i += 1;
+
+    let mut seen_root_tag = false;
+    let mut seen_error = false;
+    let mut data_span: Option<(usize, usize)> = None;
+
+    loop {
+        i = skip_nuon_ws_and_comments(bytes, i);
+        if bytes.get(i) == Some(&b'}') {
+            i += 1;
+            break;
+        }
+        let Some((after_key, key)) = parse_nuon_key(bytes, i) else {
+            return false;
+        };
+        i = skip_nuon_ws_and_comments(bytes, after_key);
+        if bytes.get(i) != Some(&b':') {
+            return false;
+        }
+        i = skip_nuon_ws_and_comments(bytes, i + 1);
+        match key.as_str() {
+            "_tag" if !seen_root_tag => {
+                seen_root_tag = true;
+                // `_tag` must be a flat scalar (`Err`), never a nested collection.
+                let Some((after_val, _)) = scan_nuon_scalar_value(bytes, i, false) else {
+                    return false;
+                };
+                i = after_val;
+            }
+            "error" if !seen_error => {
+                seen_error = true;
+                if bytes.get(i) != Some(&b'{') {
+                    return false;
+                }
+                i += 1;
+                let mut seen_err_tag = false;
+                let mut seen_data = false;
+                loop {
+                    i = skip_nuon_ws_and_comments(bytes, i);
+                    if bytes.get(i) == Some(&b'}') {
+                        i += 1;
+                        break;
+                    }
+                    let Some((after_ekey, ekey)) = parse_nuon_key(bytes, i) else {
+                        return false;
+                    };
+                    i = skip_nuon_ws_and_comments(bytes, after_ekey);
+                    if bytes.get(i) != Some(&b':') {
+                        return false;
+                    }
+                    i = skip_nuon_ws_and_comments(bytes, i + 1);
+                    match ekey.as_str() {
+                        "_tag" if !seen_err_tag => {
+                            seen_err_tag = true;
+                            let Some((after_val, _)) = scan_nuon_scalar_value(bytes, i, false)
+                            else {
+                                return false;
+                            };
+                            i = after_val;
+                        }
+                        "data" if !seen_data => {
+                            seen_data = true;
+                            let data_start = i;
+                            let Some(data_end) = parse_nuon_value_iteratively(bytes, data_start)
+                            else {
+                                return false;
+                            };
+                            data_span = Some((data_start, data_end));
+                            i = data_end;
+                        }
+                        _ => return false,
+                    }
+                    i = skip_nuon_ws_and_comments(bytes, i);
+                    if bytes.get(i) == Some(&b',') {
+                        i += 1;
+                    }
+                }
+                if !seen_err_tag || !seen_data {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        i = skip_nuon_ws_and_comments(bytes, i);
+        if bytes.get(i) == Some(&b',') {
+            i += 1;
+        }
+    }
+    i = skip_nuon_ws_and_comments(bytes, i);
+    if i != bytes.len() || !seen_root_tag || !seen_error {
+        return false;
+    }
+    let Some((data_start, data_end)) = data_span else {
+        return false;
+    };
+
+    // Replace only the iteratively validated `data` value span with `null` so the flat
+    // depth-2 outer envelope validates through the exact native JSON/NUON parsers.
+    let mut shallow = String::with_capacity(data_start + 4 + (candidate.len() - data_end));
+    shallow.push_str(&candidate[..data_start]);
+    shallow.push_str("null");
+    shallow.push_str(&candidate[data_end..]);
+    match try_typed_error_json(&shallow) {
+        Some(matched) => matched,
+        None => is_typed_error_nuon(&shallow),
+    }
 }
 
 fn try_typed_error_json(trimmed: &str) -> Option<bool> {
@@ -2519,6 +3295,10 @@ mod tests {
                 "real-envelope-containing-list-and-nested-record",
                 "{_tag: Err, error: {_tag: Fail, data: [1, {a: 2}]}}",
             ),
+            (
+                "closed-list-with-multiline-string-before-envelope",
+                "[\"a\nb\" \"c\"]\n{_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
         ] {
             let mut tail = StderrTail::new();
             tail.push(raw.as_bytes());
@@ -2642,6 +3422,34 @@ mod tests {
                 "unclosed-paren-inside-record-after-item-col0-envelope",
                 "{x: (1\n{_tag: Err, error: {_tag: Fail, data: ok}}",
             ),
+            (
+                "unclosed-list-multiline-string-and-unclosed-quote-before-envelope",
+                "[\"a\nb\" \"\n{_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
+            (
+                "unclosed-paren-and-unclosed-quote-before-envelope",
+                "(\n\"\n{_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
+            (
+                "unclosed-paren-multiline-string-and-unclosed-quote-before-envelope",
+                "(\"a\nb\" \"\n{_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
+            (
+                "unclosed-list-after-brace-multiline-string-and-unclosed-quote",
+                "{ \"a\nb\" [ \"\n{_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
+            (
+                "unclosed-list-multiline-single-quote-and-unclosed-single-quote",
+                "['a\nb' '\n{_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
+            (
+                "unclosed-list-multiline-backtick-and-unclosed-backtick",
+                "[`a\nb` `\n{_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
+            (
+                "unclosed-list-multiline-raw-string-and-unclosed-raw-string",
+                "[r#'a\nb'# r#'\n{_tag: Err, error: {_tag: Fail, data: ok}}",
+            ),
         ] {
             let mut tail = StderrTail::new();
             tail.push(raw.as_bytes());
@@ -2734,6 +3542,143 @@ mod tests {
             "monotonic raw frontier scan took {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn stderr_tail_handles_deeply_nested_nuon_without_stack_overflow() {
+        for depth in [14usize, 15, 16, 17, 32, 64, 65, 200, 2_000, 20_000] {
+            let left = "[".repeat(depth);
+            let right = "]".repeat(depth);
+            let payload = format!("{{_tag: Err, error: {{_tag: Fail, data: {left}1{right}}}}}");
+            let mut tail = StderrTail::new();
+            tail.push(payload.as_bytes());
+            let started = std::time::Instant::now();
+            assert!(
+                tail.is_typed_error_envelope(),
+                "expected valid deeply nested list envelope at depth {depth}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_millis(250),
+                "deeply nested depth={depth} took {:?}",
+                started.elapsed()
+            );
+        }
+
+        // Deeply nested records and alternating list/record structures across the
+        // recursive/iterative threshold and up to 2,000 levels must never stack-overflow
+        // even on a 2 MiB debug thread stack.
+        for rec_depth in [14usize, 15, 16, 17, 32, 62, 63, 200, 2_000] {
+            let rec_left = "{a: ".repeat(rec_depth);
+            let rec_right = "}".repeat(rec_depth);
+            let rec_payload =
+                format!("{{_tag: Err, error: {{_tag: Fail, data: {rec_left}1{rec_right}}}}}");
+            let mut rec_tail = StderrTail::new();
+            rec_tail.push(rec_payload.as_bytes());
+            assert!(
+                rec_tail.is_typed_error_envelope(),
+                "expected valid deeply nested record envelope at depth {rec_depth}"
+            );
+        }
+        for alt_depth in [7usize, 8, 9, 32, 200] {
+            let alt_left = "[{a: ".repeat(alt_depth);
+            let alt_right = "}]".repeat(alt_depth);
+            let alt_payload =
+                format!("{{_tag: Err, error: {{_tag: Fail, data: {alt_left}1{alt_right}}}}}");
+            let mut alt_tail = StderrTail::new();
+            alt_tail.push(alt_payload.as_bytes());
+            assert!(
+                alt_tail.is_typed_error_envelope(),
+                "expected valid alternating list/record envelope at depth {alt_depth}"
+            );
+        }
+
+        let left200 = "[".repeat(200);
+        let right200 = "]".repeat(200);
+        for (label, payload) in [
+            (
+                "deep-json",
+                format!(
+                    r#"{{"_tag":"Err","error":{{"_tag":"Fail","data":{left200}1{right200}}}}}"#
+                ),
+            ),
+            (
+                "deep-reversed-keys",
+                format!("{{error: {{data: {left200}\"ok\"{right200}, _tag: Fail}}, _tag: Err}}"),
+            ),
+            (
+                "deep-with-comments-table-and-datetime",
+                format!(
+                    "{{_tag: Err, # ok\n error: {{_tag: Fail, data: {left200}[[a, b]; [2024-01-01T12:00:00Z, 0x[deadbeef]]]{right200}}}}}"
+                ),
+            ),
+            (
+                "deep-bareword-url-in-list",
+                format!(
+                    "{{_tag: Err, error: {{_tag: Fail, data: {left200}https://example.com{right200}}}}}"
+                ),
+            ),
+        ] {
+            let mut tail = StderrTail::new();
+            tail.push(payload.as_bytes());
+            assert!(tail.is_typed_error_envelope(), "{label} should match");
+        }
+
+        // Malformed deeply nested envelopes MUST return false with zero crash.
+        let right199 = "]".repeat(199);
+        for (label, payload) in [
+            (
+                "deep-garbage-key",
+                format!("{{_tag: Err, garbage: {{_tag: Fail, data: {left200}1{right200}}}}}"),
+            ),
+            (
+                "deep-unbalanced-data",
+                format!("{{_tag: Err, error: {{_tag: Fail, data: {left200}1{right199}}}}}"),
+            ),
+            (
+                "deep-disallowed-subexpression",
+                format!("{{_tag: Err, error: {{_tag: Fail, data: {left200}(1 + 2){right200}}}}}"),
+            ),
+            (
+                "deep-duplicate-record-key",
+                format!(
+                    "{{_tag: Err, error: {{_tag: Fail, data: {left200}{{a: 1, a: 2}}{right200}}}}}"
+                ),
+            ),
+            (
+                "deep-missing-colon-in-record",
+                format!("{{_tag: Err, error: {{_tag: Fail, data: {left200}{{bad}}{right200}}}}}"),
+            ),
+            (
+                "deep-chained-colons-in-record",
+                format!(
+                    "{{_tag: Err, error: {{_tag: Fail, data: {left200}{{a: b: c: 1}}{right200}}}}}"
+                ),
+            ),
+            (
+                "deep-non-string-error-tag",
+                format!("{{_tag: Err, error: {{_tag: 123, data: {left200}1{right200}}}}}"),
+            ),
+            (
+                "deep-wrong-outer-tag",
+                format!("{{_tag: Ok, error: {{_tag: Fail, data: {left200}1{right200}}}}}"),
+            ),
+            (
+                "deep-extra-error-field",
+                format!(
+                    "{{_tag: Err, error: {{_tag: Fail, extra: 1, data: {left200}1{right200}}}}}"
+                ),
+            ),
+            (
+                "deep-bad-table-columns",
+                format!(
+                    "{{_tag: Err, error: {{_tag: Fail, data: {left200}[[a, b]; [1, 2, 3]]{right200}}}}}"
+                ),
+            ),
+        ] {
+            let mut tail = StderrTail::new();
+            tail.push(payload.as_bytes());
+            assert!(!tail.is_typed_error_envelope(), "{label} must not match");
+        }
     }
 
     #[test]
