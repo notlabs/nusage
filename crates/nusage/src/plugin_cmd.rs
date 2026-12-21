@@ -86,8 +86,9 @@ impl PluginRegister {
         }
 
         println!(
-            "registered {}: run `plugin use nus` in Nushell to activate",
-            plugin_path.display()
+            "registered {}: run `{}` in Nushell to activate",
+            plugin_path.display(),
+            nu_use_snippet(self.plugin_config.as_deref())
         );
         Ok(())
     }
@@ -144,7 +145,7 @@ pub fn resolve_plugin_path(
     if let Some(raw_path) = path_env {
         for dir in std::env::split_paths(raw_path) {
             let candidate = dir.join(&filename);
-            if candidate.is_file() {
+            if is_executable_file(&candidate) {
                 return Ok(std::fs::canonicalize(&candidate).unwrap_or(candidate));
             }
         }
@@ -157,6 +158,35 @@ pub fn resolve_plugin_path(
     Err(format!(
         "could not locate `{filename}`{beside} or on PATH; install a release archive containing `{filename}` or pass `--path <file>`"
     ))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Build the Nushell `plugin use` command printed after registration.
+pub fn nu_use_snippet(plugin_config: Option<&Path>) -> String {
+    match plugin_config {
+        Some(cfg) => format!(
+            "plugin use --plugin-config {} nus",
+            nu_quote_string(&cfg.to_string_lossy())
+        ),
+        None => "plugin use nus".to_string(),
+    }
 }
 
 /// Format a string as a Nushell double-quoted string literal (no `$` interpolation).
@@ -233,22 +263,41 @@ mod tests {
         let root = std::env::temp_dir().join(format!("nus-plugin-cmd-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let bin_dir = root.join("bin");
+        let non_exec_path_dir = root.join("path-non-exec");
         let path_dir = root.join("path");
         let explicit_dir = root.join("explicit");
         std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&non_exec_path_dir).unwrap();
         std::fs::create_dir_all(&path_dir).unwrap();
         std::fs::create_dir_all(&explicit_dir).unwrap();
 
         let filename = plugin_filename();
         let fake_nus = bin_dir.join(format!("nus{}", std::env::consts::EXE_SUFFIX));
         let sibling_plugin = bin_dir.join(&filename);
+        let non_exec_path_plugin = non_exec_path_dir.join(&filename);
         let path_plugin = path_dir.join(&filename);
         let explicit_plugin = explicit_dir.join(&filename);
         std::fs::write(&fake_nus, b"").unwrap();
+        std::fs::write(&non_exec_path_plugin, b"").unwrap();
         std::fs::write(&path_plugin, b"").unwrap();
         std::fs::write(&explicit_plugin, b"").unwrap();
 
-        let path_env = std::env::join_paths([&path_dir]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                &non_exec_path_plugin,
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path_plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let path_env = if cfg!(unix) {
+            std::env::join_paths([&non_exec_path_dir, &path_dir]).unwrap()
+        } else {
+            std::env::join_paths([&path_dir]).unwrap()
+        };
 
         // Falls back to PATH when no sibling exists.
         let from_path =
@@ -318,6 +367,12 @@ mod tests {
                 "-c",
                 "mkdir ($nu.plugin-path | path dirname); plugin add --plugin-config $nu.plugin-path \"/opt/nusage/bin/nu_plugin_nus\"",
             ]
+        );
+
+        assert_eq!(nu_use_snippet(None), "plugin use nus");
+        assert_eq!(
+            nu_use_snippet(Some(cfg)),
+            "plugin use --plugin-config \"/tmp/my plugins/plugin.msgpackz\" nus"
         );
     }
 

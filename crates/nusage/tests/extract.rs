@@ -417,18 +417,12 @@ fn nus_plugin_register_print_and_dry_run_do_not_mutate_registry() {
             String::from_utf8_lossy(&output.stderr)
         );
         let stdout = String::from_utf8(output.stdout).unwrap();
+        let canonical_plugin = std::fs::canonicalize(&fake_plugin).unwrap();
+        let expected_snippet =
+            nusage::plugin_cmd::nu_register_snippet(&canonical_plugin, Some(&cfg))
+                .replace('\'', "'\\''");
         assert!(stdout.contains("--no-config-file"), "{stdout}");
-        assert!(stdout.contains("--plugin-config"), "{stdout}");
-        assert!(stdout.contains("plugin add"), "{stdout}");
-        assert!(
-            stdout.contains(
-                &std::fs::canonicalize(&fake_plugin)
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned()
-            ),
-            "{stdout}"
-        );
+        assert!(stdout.contains(&expected_snippet), "{stdout}");
         assert!(
             !cfg.exists(),
             "{flag} must not create or mutate plugin config"

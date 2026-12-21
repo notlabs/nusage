@@ -388,28 +388,34 @@ pub(crate) fn mcp_exec_dispatch(
             .map_err(|e| e.to_string());
     }
 
-    let tool = intro
-        .tools
-        .iter()
-        .find(|t| {
-            t.name.as_ref() == first.as_str() || mcp_usage::kebab_case(t.name.as_ref()) == *first
-        })
-        .ok_or_else(|| {
-            let names: Vec<String> = intro
-                .tools
-                .iter()
-                .map(|t| mcp_usage::kebab_case(t.name.as_ref()))
-                .collect();
-            format!(
-                "unknown MCP tool `{first}` (available: {})",
-                names.join(", ")
-            )
-        })?;
+    let tool = resolve_mounted_tool(&intro.tools, first)?;
 
     let args_obj = bind_mounted_tool_args(tool, argv, base_body)?;
 
     pool.block_on(pool.mcp_call_tool(target, tool.name.as_ref(), Value::Object(args_obj)))
         .map_err(|e| e.to_string())
+}
+
+fn resolve_mounted_tool<'a>(
+    tools: &'a [nusage_client::mcp::Tool],
+    name: &str,
+) -> Result<&'a nusage_client::mcp::Tool, String> {
+    let named = mcp_usage::tool_command_names(tools);
+    named
+        .iter()
+        .find(|(cmd_name, _)| cmd_name == name)
+        .or_else(|| named.iter().find(|(_, tool)| tool.name.as_ref() == name))
+        .map(|(_, tool)| *tool)
+        .ok_or_else(|| {
+            let names: Vec<&str> = named
+                .iter()
+                .map(|(cmd_name, _)| cmd_name.as_str())
+                .collect();
+            format!(
+                "unknown MCP tool `{name}` (available: {})",
+                names.join(", ")
+            )
+        })
 }
 
 fn relax_supplied_required(schema: &mut Value, supplied: &Map<String, Value>, depth: usize) {
@@ -895,5 +901,48 @@ mod tests {
         let bound = bind_mounted_tool_args(tool, &argv, Map::new()).unwrap();
         assert_eq!(bound.get("query"), Some(&json!("rust")));
         assert_eq!(bound.get("maxResults"), Some(&json!(25)));
+    }
+
+    #[test]
+    fn resolve_mounted_tool_matches_suffixed_collision_names() {
+        let catalog: mcp_usage::Catalog = serde_json::from_value(json!({
+            "tools": [
+                {
+                    "name": "foo_bar",
+                    "inputSchema": { "type": "object", "properties": {} }
+                },
+                {
+                    "name": "foo-bar",
+                    "inputSchema": { "type": "object", "properties": {} }
+                }
+            ],
+            "resources": [],
+            "prompts": []
+        }))
+        .unwrap();
+
+        assert_eq!(
+            resolve_mounted_tool(&catalog.tools, "foo-bar")
+                .unwrap()
+                .name
+                .as_ref(),
+            "foo_bar"
+        );
+        assert_eq!(
+            resolve_mounted_tool(&catalog.tools, "foo-bar-2")
+                .unwrap()
+                .name
+                .as_ref(),
+            "foo-bar"
+        );
+        assert_eq!(
+            resolve_mounted_tool(&catalog.tools, "foo_bar")
+                .unwrap()
+                .name
+                .as_ref(),
+            "foo_bar"
+        );
+        let err = resolve_mounted_tool(&catalog.tools, "missing").unwrap_err();
+        assert!(err.contains("foo-bar, foo-bar-2"), "{err}");
     }
 }

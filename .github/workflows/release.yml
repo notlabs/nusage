@@ -97,8 +97,8 @@ jobs:
             [
               {"target": "x86_64-unknown-linux-gnu", "os": "ubuntu-latest", "build-tool": "cargo"},
               {"target": "aarch64-unknown-linux-gnu", "os": "ubuntu-24.04-arm", "build-tool": "cargo"},
-              {"target": "aarch64-apple-darwin", "os": "macos-14", "build-tool": "cargo"},
-              {"target": "x86_64-apple-darwin", "os": "macos-14", "build-tool": "cargo"},
+              {"target": "aarch64-apple-darwin", "os": "macos-15", "build-tool": "cargo"},
+              {"target": "x86_64-apple-darwin", "os": "macos-15", "build-tool": "cargo"},
               {"target": "x86_64-pc-windows-msvc", "os": "windows-latest", "build-tool": "cargo"}
             ]
         run: |
@@ -189,7 +189,7 @@ jobs:
           bin: nus,nu_plugin_nus
           target: ${{ matrix.target }}
           build-tool: ${{ matrix.build-tool }}
-          archive: $bin-$tag-$target
+          archive: nus-$tag-$target
           checksum: sha256
           locked: true
           ref: refs/tags/${{ needs.plan.outputs.tag }}

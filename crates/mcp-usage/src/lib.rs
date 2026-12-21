@@ -244,6 +244,15 @@ pub enum Error {
     Snapshot(String),
 }
 
+/// Assign deterministic, collision-free CLI command names for a slice of MCP tools.
+pub fn tool_command_names(tools: &[Tool]) -> Vec<(String, &Tool)> {
+    let mut used = BTreeSet::new();
+    tools
+        .iter()
+        .map(|tool| (unique_name(kebab_case(&tool.name), &mut used), tool))
+        .collect()
+}
+
 /// Transform an MCP [`Catalog`] into `.usage.kdl` + `.mcp.kdl` + `schemas/*.schema.json`.
 pub fn transform(catalog: &Catalog, options: &Options) -> Result<Transformed, Error> {
     let name = options.name.clone().unwrap_or_else(|| "mcp".to_string());
@@ -289,10 +298,8 @@ pub fn transform(catalog: &Catalog, options: &Options) -> Result<Transformed, Er
 
     let mut overlay_nodes = build_auth_requirements(&bin, &options.auths);
     let mut schemas = BTreeMap::new();
-    let mut used_cmds = BTreeSet::new();
 
-    for tool in &catalog.tools {
-        let cmd_name = unique_name(kebab_case(&tool.name), &mut used_cmds);
+    for (cmd_name, tool) in tool_command_names(&catalog.tools) {
         let (s_cmd, m_cmd, o_cmd) = build_tool_nodes(tool, &cmd_name, &mut schemas, options.mount);
         spec_nodes.push(s_cmd);
         mcp_nodes.push(m_cmd);
