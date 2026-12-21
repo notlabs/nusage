@@ -877,7 +877,7 @@ fn fill_stage(fill: &Fill) -> Result<Expr, SyntaxError> {
         "default",
         vec![
             Expr::Literal(Value::nothing(Span::unknown())),
-            Expr::Str(field[0].clone()),
+            Expr::Raw(field_segment(&field[0])),
         ],
     )?;
     if parent.is_empty() {
@@ -896,12 +896,9 @@ fn fill_stage(fill: &Fill) -> Result<Expr, SyntaxError> {
 fn each_row(outer: &[String], stages: Vec<Expr>) -> Result<Expr, SyntaxError> {
     let row = Ident::new("row")?;
     let body = Expr::Pipeline(
-        std::iter::once(Expr::Cell {
-            var: row.clone(),
-            path: outer.to_vec(),
-        })
-        .chain(stages)
-        .collect(),
+        std::iter::once(row_cell(&row, outer))
+            .chain(stages)
+            .collect(),
     );
     call(
         "update",
@@ -934,10 +931,7 @@ fn unless_null(outer: &[String], stages: Vec<Expr>) -> Result<Expr, SyntaxError>
         return Ok(guarded(Expr::Var(Ident::new("in")?)));
     }
     let row = Ident::new("row")?;
-    let body = guarded(Expr::Cell {
-        var: row.clone(),
-        path: outer.to_vec(),
-    });
+    let body = guarded(row_cell(&row, outer));
     call(
         "update",
         vec![
@@ -1012,10 +1006,7 @@ fn conversion_stage(conversion: &Conversion) -> Result<Expr, SyntaxError> {
     let value = if conversion.path.is_empty() {
         Expr::Var(Ident::new("in")?)
     } else {
-        Expr::Cell {
-            var: row.clone(),
-            path: conversion.path.clone(),
-        }
+        row_cell(&row, &conversion.path)
     };
     let converted = leaf_conversion_expr(
         value.clone(),
@@ -1117,8 +1108,50 @@ fn expr_on_one_line(expr: &Expr) -> String {
     .join(" ")
 }
 
-fn nuon_str(text: &str) -> String {
-    nusage_nu::nuon(&Value::string(text, Span::unknown()))
+/// Format `text` as a single-line Nushell double-quoted string literal so control characters such as `\n` and `\r` are escaped rather than altered by `expr_on_one_line`, and flag-shaped values such as `--kind` are never parsed as flags.
+fn nu_string_lit(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Format one field segment for cell-path or command-argument positions (`get`, `update`, `default`, `into`): bare when Nushell reads it as a plain field word, else double-quoted on a single line so flag-shaped names (`--kind`), numeric keys (`0`), and newlines are preserved.
+fn field_segment(name: &str) -> String {
+    if name.starts_with('-')
+        || name.is_empty()
+        || name.chars().all(|c| c.is_ascii_digit())
+        || name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        nu_string_lit(name)
+    } else {
+        let w = word(name);
+        if w.contains('\n') || w.contains('\r') {
+            nu_string_lit(name)
+        } else {
+            w
+        }
+    }
+}
+
+fn row_cell(var: &Ident, path: &[String]) -> Expr {
+    Expr::Raw(format!("${}.{}", var.as_str(), cell_path(path)))
 }
 
 /// Compare an exact `i64` against an `f64` without precision loss above `2^53`.
@@ -1138,7 +1171,7 @@ fn nu_tag_matches_literal(value: &serde_json::Value) -> String {
         serde_json::Value::String(s) => {
             format!(
                 r#"(($__tag | describe) == "string" and $__tag == {})"#,
-                nuon_str(s)
+                nu_string_lit(s)
             )
         }
         serde_json::Value::Number(n) => {
@@ -1146,7 +1179,7 @@ fn nu_tag_matches_literal(value: &serde_json::Value) -> String {
                 if i == 0 {
                     r#"((($__tag | describe) == "int" and $__tag == 0) or (($__tag | describe) == "float" and (($__tag | into string) in ["0", "-0"])))"#.to_string()
                 } else if exact_i64_eq_f64(i, i as f64) {
-                    let f_str = nuon_str(&(i as f64).to_string());
+                    let f_str = nu_string_lit(&(i as f64).to_string());
                     format!(
                         r#"((($__tag | describe) == "int" and $__tag == {i}) or (($__tag | describe) == "float" and ($__tag | into string) == {f_str}))"#
                     )
@@ -1163,12 +1196,12 @@ fn nu_tag_matches_literal(value: &serde_json::Value) -> String {
                     && (MIN_I64_F64..TWO_POW_63).contains(&f)
                 {
                     let i = f as i64;
-                    let f_str = nuon_str(&f.to_string());
+                    let f_str = nu_string_lit(&f.to_string());
                     format!(
                         r#"((($__tag | describe) == "int" and $__tag == {i}) or (($__tag | describe) == "float" and ($__tag | into string) == {f_str}))"#
                     )
                 } else {
-                    let f_str = nuon_str(&f.to_string());
+                    let f_str = nu_string_lit(&f.to_string());
                     format!(
                         r#"(($__tag | describe) == "float" and ($__tag | into string) == {f_str})"#
                     )
@@ -1197,10 +1230,10 @@ fn step_stage(steps: &[Step], conversion: &Conversion) -> Result<Expr, SyntaxErr
             "do {{ let __v = $in; if $__v == null {{ null }} else {{ $__v | {inner_line} }} }}"
         ))),
         Step::Field { name, optional } => {
-            let field_word = word(name);
+            let field_word = field_segment(name);
             let upd = format!("update {field_word} {{ {inner_line} }}");
             if *optional {
-                let key_lit = nuon_str(name);
+                let key_lit = nu_string_lit(name);
                 Ok(Expr::Raw(format!(
                     "do {{ let __v = $in; if ({key_lit} in $__v) {{ $__v | {upd} }} else {{ $__v }} }}"
                 )))
@@ -1224,7 +1257,7 @@ fn step_stage(steps: &[Step], conversion: &Conversion) -> Result<Expr, SyntaxErr
             } else if exclude_patterns.is_empty() {
                 let excl = exclude
                     .iter()
-                    .map(|k| nuon_str(k))
+                    .map(|k| nu_string_lit(k))
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!("(if $__k in [{excl}] {{ $__v }} else {{ $__v | {inner_line} }})")
@@ -1233,7 +1266,7 @@ fn step_stage(steps: &[Step], conversion: &Conversion) -> Result<Expr, SyntaxErr
                 if !exclude.is_empty() {
                     let excl = exclude
                         .iter()
-                        .map(|k| nuon_str(k))
+                        .map(|k| nu_string_lit(k))
                         .collect::<Vec<_>>()
                         .join(", ");
                     guards.push(format!("($__k in [{excl}])"));
@@ -1241,7 +1274,7 @@ fn step_stage(steps: &[Step], conversion: &Conversion) -> Result<Expr, SyntaxErr
                 for pat in exclude_patterns {
                     let translated =
                         nushell_schema::translate_ecma_regex(pat).map_err(SyntaxError)?;
-                    guards.push(format!("($__k =~ {})", nuon_str(&translated)));
+                    guards.push(format!("($__k =~ {})", nu_string_lit(&translated)));
                 }
                 format!(
                     "(if {} {{ $__v }} else {{ $__v | {inner_line} }})",
@@ -1253,15 +1286,14 @@ fn step_stage(steps: &[Step], conversion: &Conversion) -> Result<Expr, SyntaxErr
             )))
         }
         Step::When { field, values } => {
-            let key_lit = nuon_str(field);
-            let field_word = word(field);
+            let key_lit = nu_string_lit(field);
             let cond = values
                 .iter()
                 .map(nu_tag_matches_literal)
                 .collect::<Vec<_>>()
                 .join(" or ");
             Ok(Expr::Raw(format!(
-                "do {{ let __v = $in; if ({key_lit} in $__v) {{ let __tag = ($__v | get {field_word}); if {cond} {{ $__v | {inner_line} }} else {{ $__v }} }} else {{ $__v }} }}"
+                "do {{ let __v = $in; if ({key_lit} in $__v) {{ let __tag = ($__v | get {key_lit}); if {cond} {{ $__v | {inner_line} }} else {{ $__v }} }} else {{ $__v }} }}"
             )))
         }
     }
@@ -1270,7 +1302,7 @@ fn step_stage(steps: &[Step], conversion: &Conversion) -> Result<Expr, SyntaxErr
 /// A cell path as `into` and `update` take it, written as is, each part quoted when it needs to be.
 fn cell_path(path: &[String]) -> String {
     path.iter()
-        .map(|part| word(part))
+        .map(|part| field_segment(part))
         .collect::<Vec<_>>()
         .join(".")
 }

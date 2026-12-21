@@ -724,6 +724,78 @@ cmd "const-explicit-null" {
 """#
     }
 }
+
+cmd "newline-disc-array" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "array",
+  "items": {
+    "oneOf": [
+      {
+        "type": "object",
+        "required": ["kind", "n"],
+        "properties": {
+          "kind": {"const": "a\nb"},
+          "n": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+        }
+      },
+      {
+        "type": "object",
+        "required": ["kind", "n"],
+        "properties": {
+          "kind": {"const": "a b"},
+          "n": {"type": "integer"}
+        }
+      }
+    ]
+  }
+}
+"""#
+    }
+}
+
+cmd "flag-shaped-disc" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "oneOf": [
+    {
+      "type": "object",
+      "required": ["--kind", "--n"],
+      "properties": {
+        "--kind": {"const": 1},
+        "--n": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+      }
+    },
+    {
+      "type": "object",
+      "required": ["--kind", "--n"],
+      "properties": {
+        "--kind": {"const": 2},
+        "--n": {"type": "integer"}
+      }
+    }
+  ]
+}
+"""#
+    }
+}
+
+cmd "flag-shaped-opt-fill" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "object",
+  "required": ["--at"],
+  "properties": {
+    "--at": {"type": "string", "format": "date-time"},
+    "--opt": {"type": ["string", "null"]}
+  }
+}
+"""#
+    }
+}
 "#####;
 
     let spec_path = dir.path().join("demo.usage.kdl");
@@ -1234,6 +1306,52 @@ cmd "const-explicit-null" {
         r#"{"x": null}"#,
     );
     assert!(v.as_record().unwrap()["x"].is_nothing());
+
+    // 29. Re-review #5 blocker 4: string discriminator values with embedded newlines stay distinct
+    // from space-separated tags after one-line step rendering (`[{"kind":"a\nb","n":5},{"kind":"a b","n":5}]` -> `[5ms, 5]`).
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo newline-disc-array",
+        r#"[{"kind":"a\nb","n":5},{"kind":"a b","n":5}]"#,
+    );
+    let items = v.as_list().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(
+        items[0].as_record().unwrap()["n"].as_duration().unwrap(),
+        5_000_000
+    );
+    assert_eq!(items[1].as_record().unwrap()["n"].as_int().unwrap(), 5);
+
+    // 30. Re-review #5 blocker 5: flag-shaped discriminator (`--kind`), converted field (`--n`),
+    // and optional fill (`--opt`) parse and execute cleanly in Nu 0.117.
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo flag-shaped-disc",
+        r#"{"--kind": 1, "--n": 5}"#,
+    );
+    assert_eq!(
+        v.as_record().unwrap()["--n"].as_duration().unwrap(),
+        5_000_000
+    );
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo flag-shaped-disc",
+        r#"{"--kind": 2, "--n": 5}"#,
+    );
+    assert_eq!(v.as_record().unwrap()["--n"].as_int().unwrap(), 5);
+
+    let v = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo flag-shaped-opt-fill",
+        r#"{"--at": "2026-03-22T01:02:03Z"}"#,
+    );
+    let rec = v.as_record().unwrap();
+    assert!(rec["--at"].as_date().is_ok());
+    assert!(rec["--opt"].is_nothing());
 }
 
 fn run_schema_value(schema: &str, nuon_input: &str) -> std::process::Output {
@@ -1944,5 +2062,79 @@ fn schema_value_cli_enforces_all_soundness_boundaries() {
         start.elapsed() < std::time::Duration::from_secs(5),
         "50-allOf schema-value took {:?}",
         start.elapsed()
+    );
+
+    // Re-review #5 blocker 1: `enum: [{"n":1,"z":null},{"n":2,"x":null,"y":null}]` and
+    // `enum: [{}, {"x":null}]` round-trip faithfully through `nus schema-value`.
+    let enum_n_xyz = r#"{"type":"object","properties":{"n":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}},"x":{"type":["string","null"]},"y":{"type":["string","null"]},"z":{"type":["string","null"]}},"enum":[{"n":1,"z":null},{"n":2,"x":null,"y":null}]}"#;
+    let ok_xyz1 = run_schema_value(enum_n_xyz, "{n: 1ms, z: null}");
+    assert!(
+        ok_xyz1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_xyz1.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_xyz1.stdout).unwrap(),
+        serde_json::json!({"n": 1, "z": null})
+    );
+    let ok_xyz2 = run_schema_value(enum_n_xyz, "{n: 2ms, x: null, y: null}");
+    assert!(
+        ok_xyz2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_xyz2.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_xyz2.stdout).unwrap(),
+        serde_json::json!({"n": 2, "x": null, "y": null})
+    );
+
+    let enum_empty_or_null =
+        r#"{"type":"object","properties":{"x":{"type":["string","null"]}},"enum":[{},{"x":null}]}"#;
+    let ok_e = run_schema_value(enum_empty_or_null, "{}");
+    assert!(
+        ok_e.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_e.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_e.stdout).unwrap(),
+        serde_json::json!({})
+    );
+    let ok_n = run_schema_value(enum_empty_or_null, "{x: null}");
+    assert!(
+        ok_n.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_n.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_n.stdout).unwrap(),
+        serde_json::json!({"x": null})
+    );
+
+    // Re-review #5 blocker 2: atomic container enum restores sibling `base64url` fields together.
+    let atomic_enum = r#"{"type":"object","required":["id","a","b"],"properties":{"id":{"type":"integer"},"a":{"type":"string","contentEncoding":"base64url"},"b":{"type":"string","contentEncoding":"base64url"}},"enum":[{"id":2,"a":"AQ","b":"AQ"},{"id":1,"a":"AQ==","b":"AQ=="}]}"#;
+    let ok_atomic = run_schema_value(atomic_enum, "{id: 1, a: 0x[01], b: 0x[01]}");
+    assert!(
+        ok_atomic.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_atomic.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_atomic.stdout).unwrap(),
+        serde_json::json!({"id": 1, "a": "AQ==", "b": "AQ=="})
+    );
+
+    // Re-review #5 blocker 3: synthetic optional null stripping and conditional literal restoration
+    // run jointly so `{a: 0x[01], x: null}` encodes cleanly to `{"a": "AQ=="}`.
+    let joint_cond = r#"{"type":"object","required":["a"],"properties":{"a":{"type":"string","contentEncoding":"base64url"},"x":{"type":["string","null"]}},"maxProperties":1,"if":{"required":["x"]},"else":{"properties":{"a":{"const":"AQ=="}}}}"#;
+    let ok_joint = run_schema_value(joint_cond, "{a: 0x[01], x: null}");
+    assert!(
+        ok_joint.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_joint.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_joint.stdout).unwrap(),
+        serde_json::json!({"a": "AQ=="})
     );
 }
