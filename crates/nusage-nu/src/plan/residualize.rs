@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 
 use super::jval_to_nu_value;
 use nu_protocol::ast::{
-    Argument, Block, Boolean, Call, Expr, Expression, ExternalArgument, ListItem, MatchPattern,
-    Operator, PathMember, Pattern, Pipeline, PipelineRedirection, RecordItem, RedirectionSource,
-    RedirectionTarget,
+    Argument, Assignment, Block, Boolean, Call, Expr, Expression, ExternalArgument, ListItem,
+    MatchPattern, Operator, PathMember, Pattern, Pipeline, PipelineRedirection, RecordItem,
+    RedirectionSource, RedirectionTarget,
 };
 use nu_protocol::engine::StateWorkingSet;
 use nu_protocol::{BlockId, DeclId, Record, Span, Value, VarId};
@@ -262,6 +262,8 @@ struct PevalState {
     writes: BTreeSet<String>,
     mise_tasks: BTreeSet<String>,
     env_reads: BTreeMap<String, JVal>,
+    mutated_env_keys: BTreeSet<String>,
+    mutated_all_env: bool,
     missing_requirements: Vec<RequirementEntry>,
     unsupported_reasons: Vec<String>,
     pruned_branches: usize,
@@ -795,29 +797,48 @@ fn eval_pipeline(
                     let val = eval_expr(ctx, rhs, initial_pipe_in, scope, guard, state, false);
                     let had_effects = state.calls.len() > calls_before;
                     let emitted_inlined = state.statements.len() > stmts_before;
-                    if had_effects || val.contains_unknown() {
+                    let is_mut = name == "mut";
+                    if is_mut || had_effects || val.contains_unknown() {
                         let mut emitted_binding = emitted_inlined;
-                        if emit_stmt
-                            && !emitted_inlined
+                        let mut expr_binding: Option<String> = None;
+                        if !emitted_inlined
                             && let Some(vn) = vname.as_deref()
                             && let Ok(s) = val.try_to_nu_expr()
                             && !s.is_empty()
                         {
-                            state.statements.push(format!("{name} {vn} = {s}"));
-                            emitted_binding = true;
+                            let stmt = format!("{name} {vn} = {s}");
+                            if emit_stmt {
+                                state.statements.push(stmt);
+                                emitted_binding = true;
+                            } else if is_mut || had_effects {
+                                expr_binding = Some(format!("({stmt}; null)"));
+                                emitted_binding = true;
+                            }
                         }
-                        if emit_stmt && had_effects && !emitted_binding {
+                        if (emit_stmt || is_mut || had_effects)
+                            && (is_mut || had_effects)
+                            && !emitted_binding
+                        {
                             let label = vname.as_deref().unwrap_or("_");
                             state.push_unsupported(format!(
                                 "binding `${label}` depends on effectful/runtime computation that could not be reduced into a self-contained residual"
                             ));
                         }
-                        if !emitted_binding && !had_effects && val.try_to_nu_expr().is_ok() {
+                        if is_mut {
+                            if let Some(vn) = vname.as_ref() {
+                                scope.set(vid, AbsVal::Unknown(Some(format!("${vn}"))));
+                            } else {
+                                scope.set(vid, AbsVal::Unknown(None));
+                            }
+                        } else if !emitted_binding && !had_effects && val.try_to_nu_expr().is_ok() {
                             scope.set(vid, val);
                         } else if let Some(vn) = vname.as_ref() {
                             scope.set(vid, val.with_source(format!("${vn}")));
                         } else {
                             scope.set(vid, AbsVal::Unknown(None));
+                        }
+                        if let Some(expr_src) = expr_binding {
+                            return AbsVal::Unknown(Some(expr_src));
                         }
                     } else {
                         scope.set(vid, val);
@@ -1297,6 +1318,69 @@ fn eval_expr(
             let Expr::Operator(op) = &op_expr.expr else {
                 return AbsVal::Unknown(Some(ctx.prog.span_text(expr.span)));
             };
+            if let Operator::Assignment(assign_op) = op {
+                let env_target = match &lhs.expr {
+                    Expr::FullCellPath(fcp) if matches!(fcp.head.expr, Expr::Var(vid) if vid == nu_protocol::ENV_VARIABLE_ID || ctx.prog.span_text(fcp.head.span) == "$env") =>
+                    {
+                        let key = fcp.tail.first().map(|m| match m {
+                            PathMember::String { val, .. } => val.clone(),
+                            PathMember::Int { val, .. } => val.to_string(),
+                        });
+                        Some(key)
+                    }
+                    Expr::Var(vid)
+                        if *vid == nu_protocol::ENV_VARIABLE_ID
+                            || ctx.prog.span_text(lhs.span) == "$env" =>
+                    {
+                        Some(None)
+                    }
+                    _ => None,
+                };
+                if env_target.is_some() && *assign_op != Assignment::Assign {
+                    // Compound `$env.FOO += ...` reads `$env.FOO` before writing it.
+                    let _ = eval_expr(ctx, lhs, None, scope, guard, state, false);
+                }
+                let right = eval_expr(ctx, rhs, None, scope, guard, state, false);
+                if let Some(env_key) = env_target {
+                    match env_key {
+                        Some(ref k) => {
+                            state.mutated_env_keys.insert(k.clone());
+                        }
+                        None => {
+                            state.mutated_all_env = true;
+                        }
+                    }
+                    state.calls.push(ConcreteCall {
+                        phase: if guard.is_none() { "must" } else { "may" }.into(),
+                        kind: EffectKind::Mutate,
+                        authority: "env".into(),
+                        command: "$env".into(),
+                        args: env_key.into_iter().collect(),
+                        escaped: false,
+                        guard: guard.map(str::to_string),
+                        line: ctx.prog.line_of(expr.span),
+                    });
+                } else {
+                    // Invalidate any stale constant value on the assigned `mut` variable.
+                    let target_var = match &lhs.expr {
+                        Expr::Var(vid) | Expr::VarDecl(vid) => {
+                            Some((*vid, ctx.prog.span_text(lhs.span)))
+                        }
+                        Expr::FullCellPath(fcp) => match fcp.head.expr {
+                            Expr::Var(vid) | Expr::VarDecl(vid) => {
+                                Some((vid, ctx.prog.span_text(fcp.head.span)))
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some((vid, var_src)) = target_var {
+                        scope.set(Some(vid), AbsVal::Unknown(Some(var_src)));
+                    }
+                }
+                // Preserve `lhs` verbatim as an L-value; only substitute `rhs`.
+                return residual_composite(ctx.prog, expr, vec![(rhs, right)], state);
+            }
             let left = eval_expr(ctx, lhs, None, scope, guard, state, false);
             if matches!(
                 (op, left.as_bool()),
@@ -1357,6 +1441,9 @@ fn eval_full_cell_path(
             PathMember::String { val, .. } => val.as_str(),
             PathMember::Int { .. } => return AbsVal::Unknown(Some(ctx.prog.span_text(expr.span))),
         };
+        if state.mutated_all_env || state.mutated_env_keys.contains(key) {
+            return AbsVal::Unknown(Some(ctx.prog.span_text(expr.span)));
+        }
         if let Some(val) = ctx.env_vars.get(key) {
             state.env_reads.insert(key.to_string(), val.clone());
             return match apply_cell_path(&jval_to_nu_value(val), &fcp.tail[1..]) {
@@ -2151,6 +2238,10 @@ fn eval_call(
         }
     }
 
+    if matches!(name.as_str(), "load-env" | "hide-env") {
+        state.mutated_all_env = true;
+    }
+
     let residual_call = format_builtin_call(
         &name,
         &pos_vals,
@@ -2375,7 +2466,7 @@ fn eval_if(
     if let Some(b) = cond.as_bool() {
         state.pruned_branches += 1;
         return (if b { then } else { otherwise })
-            .map(|branch| eval_expr(ctx, branch, None, scope, guard, state, false))
+            .map(|branch| eval_expr(ctx, branch, None, &mut scope.clone(), guard, state, false))
             .unwrap_or(AbsVal::Known(Value::nothing(Span::unknown())));
     }
 
@@ -2690,6 +2781,7 @@ fn eval_for(
         if loop_ctrl.is_none() {
             let start = state.statements.len();
             for item in items {
+                let iter_start = state.statements.len();
                 let mut iter_scope = scope.clone();
                 iter_scope.set(vid, AbsVal::Known(item.clone()));
                 let (val, last_emitted) = eval_for_body(ctx, body_e, &mut iter_scope, guard, state);
@@ -2711,16 +2803,24 @@ fn eval_for(
                         _ => {}
                     }
                 }
-            }
-            if state.statements.len() > start {
-                if !emit_stmt {
-                    let mut stmts = state.statements.split_off(start);
-                    stmts.push("null".into());
-                    return AbsVal::Unknown(Some(format!("({})", stmts.join("; "))));
+                if state.statements.len() > iter_start {
+                    let mut iter_stmts = state.statements.split_off(iter_start);
+                    // Wrap each unrolled iteration in its own subexpression lexical scope
+                    // `(<stmts>; null)` so local bindings (`let`/`mut`/`const`/`def`/`alias`/
+                    // `hide`) never leak into the enclosing scope or later iterations, while
+                    // outer `mut` updates, `$env` mutations, `cd`, external stdout, and runtime
+                    // errors still match Nu's native `for` block semantics identically.
+                    if iter_stmts.last().map(String::as_str) != Some("null") {
+                        iter_stmts.push("null".into());
+                    }
+                    state
+                        .statements
+                        .push(format!("({})", iter_stmts.join("; ")));
                 }
-                // Nushell `for` always evaluates to `nothing`, discarding the final iteration's
-                // return value while preserving side effects, external stdout, and errors.
-                state.statements.push("null".into());
+            }
+            if state.statements.len() > start && !emit_stmt {
+                let stmts = state.statements.split_off(start);
+                return AbsVal::Unknown(Some(format!("({})", stmts.join("; "))));
             }
             return AbsVal::Known(Value::nothing(Span::unknown()));
         }
@@ -4684,14 +4784,14 @@ def main [] {
             );
         }
 
-        // Non-ASCII short option never panics.
+        // Non-ASCII short option never panics and fails closed on Git under the closed-world scanner.
         let non_ascii = plan_script(&PlanInput {
             source: "^git diff -é".into(),
             workspace_root: Some(PathBuf::from("/repo")),
             catalog: EffectCatalog::with_defaults(),
             ..Default::default()
         });
-        assert_eq!(non_ascii.partial_eval.verdict, "workspace");
+        assert_eq!(non_ascii.partial_eval.verdict, "unknown");
 
         // Unresolved CLI spread before `--` escalates conservatively instead of certifying read/workspace.
         let spread = plan_script(&PlanInput {
@@ -5562,6 +5662,99 @@ def main [] {
                 String::from_utf8_lossy(&res.stdout),
                 String::from_utf8_lossy(&orig.stdout),
                 "`{src}` residual exposed preceding pipeline value:\n  residual: {}",
+                plan.partial_eval.residual_script
+            );
+        }
+    }
+
+    #[test]
+    fn unrolled_for_loops_preserve_lexical_scoping_mut_and_env_semantics_in_nu() {
+        let run_nu_raw = |src: &str| {
+            std::process::Command::new("nu")
+                .args(["-n", "-c", src])
+                .output()
+                .expect("failed to execute `nu`")
+        };
+
+        // Blocker 6 reproducer plus shadowing `let`/`mut`, multi-iteration local bindings,
+        // outer `mut` updates, combined outer `mut` + local shadowing, and `$env` mutation!
+        for (label, src, expected_stdout) in [
+            (
+                "let_shadow_reproducer",
+                "let x = (whoami)\nfor i in [1] {\n    let x = (whoami | is-empty)\n}\n$x | describe",
+                "string\n",
+            ),
+            (
+                "mut_shadow_isolated",
+                "mut x = 1\nfor i in [1] {\n    mut x = 99\n    $x = $x + $i\n}\n$x",
+                "1\n",
+            ),
+            (
+                "multi_iter_local_let",
+                "for i in [1 2] {\n    let y = (whoami | is-empty)\n    print $\"($i):($y)\"\n}",
+                "1:false\n2:false\n",
+            ),
+            (
+                "outer_mut_updated_in_for",
+                "mut total = 1\nfor i in [1 2] {\n    $total = $total + $i\n}\n$total",
+                "4\n",
+            ),
+            (
+                "outer_mut_plus_local_let_shadow",
+                "mut total = 0\nlet x = (whoami)\nfor i in [1 2] {\n    let x = (whoami | is-empty)\n    $total = $total + $i\n    if $x { print bad }\n}\nprint $\"($total):($x | describe)\"",
+                "3:string\n",
+            ),
+            (
+                "env_mutated_inside_for",
+                "$env.LOOP_SCOPING_TEST = \"outer\"\nfor i in [1] {\n    $env.LOOP_SCOPING_TEST = \"inner\"\n}\n$env.LOOP_SCOPING_TEST",
+                "inner\n",
+            ),
+            (
+                "if_true_let_shadow_isolated",
+                "let x = (whoami)\nif true {\n    let x = (whoami | is-empty)\n}\n$x | describe",
+                "string\n",
+            ),
+        ] {
+            let plan = plan_script(&PlanInput {
+                source: src.into(),
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert_eq!(
+                plan.analysis.kind,
+                AnalysisKind::Closed,
+                "{label}: unsupported={:?}, missing={:?}",
+                plan.analysis.unsupported_reasons,
+                plan.analysis.still_requires
+            );
+            assert!(
+                plan.partial_eval.residual_parses,
+                "{label}: residual failed to parse:\n{}",
+                plan.partial_eval.residual_script
+            );
+
+            let orig = run_nu_raw(src);
+            let res = run_nu_raw(&plan.partial_eval.residual_script);
+            assert!(
+                orig.status.success(),
+                "{label}: original failed: {}",
+                String::from_utf8_lossy(&orig.stderr)
+            );
+            assert!(
+                res.status.success(),
+                "{label}: residual failed:\n  residual: {}\n  stderr: {}",
+                plan.partial_eval.residual_script,
+                String::from_utf8_lossy(&res.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&orig.stdout),
+                expected_stdout,
+                "{label}: original stdout mismatch"
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&res.stdout),
+                String::from_utf8_lossy(&orig.stdout),
+                "{label}: residual diverged from original:\n  residual: {}",
                 plan.partial_eval.residual_script
             );
         }

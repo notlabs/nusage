@@ -4,8 +4,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use nu_protocol::ast::{
-    Argument, Block, Call, Expr, Expression, ExternalArgument, ListItem, Operator, PathMember,
-    PipelineRedirection, RecordItem, RedirectionTarget,
+    Argument, Assignment, Block, Call, Expr, Expression, ExternalArgument, ListItem, Operator,
+    PathMember, PipelineRedirection, RecordItem, RedirectionTarget,
 };
 use nu_protocol::{BlockId, DeclId, Type, VarId};
 use nusage_spec::EffectKind;
@@ -415,20 +415,55 @@ fn walk_expr(
             walk_expr(ctx, inner, guard, state);
         }
         Expr::BinaryOp(lhs, op, rhs) => {
-            walk_expr(ctx, lhs, guard, state);
-            walk_expr(ctx, rhs, guard, state);
-            if matches!(op.expr, Expr::Operator(Operator::Assignment(_)))
-                && let Expr::Var(vid) | Expr::VarDecl(vid) = lhs.expr
-            {
-                let closures = collect_expr_closures(ctx, rhs);
-                if !closures.is_empty() {
-                    let entry = ctx.closure_vars.entry(vid).or_default();
-                    for bid in closures {
-                        if !entry.contains(&bid) {
-                            entry.push(bid);
+            if let Expr::Operator(Operator::Assignment(assign_op)) = &op.expr {
+                let env_assign = match &lhs.expr {
+                    Expr::FullCellPath(fcp) if is_env_var(ctx, &fcp.head) => {
+                        let key = fcp.tail.first().map(|m| match m {
+                            PathMember::String { val, .. } => val.clone(),
+                            PathMember::Int { val, .. } => val.to_string(),
+                        });
+                        Some(key)
+                    }
+                    Expr::Var(_) if is_env_var(ctx, lhs) => Some(None),
+                    _ => None,
+                };
+                if let Some(env_key) = env_assign {
+                    if *assign_op != Assignment::Assign {
+                        walk_expr(ctx, lhs, guard, state);
+                    }
+                    walk_expr(ctx, rhs, guard, state);
+                    state.push_effect(
+                        EffectEntry {
+                            kind: EffectKind::Mutate,
+                            authority: "env".into(),
+                            command: "$env".into(),
+                            args_summary: env_key,
+                            escaped: false,
+                            guard: None,
+                            reads: Vec::new(),
+                            writes: Vec::new(),
+                            line: ctx.prog.line_of(expr.span),
+                        },
+                        guard,
+                    );
+                } else {
+                    walk_expr(ctx, lhs, guard, state);
+                    walk_expr(ctx, rhs, guard, state);
+                    if let Expr::Var(vid) | Expr::VarDecl(vid) = lhs.expr {
+                        let closures = collect_expr_closures(ctx, rhs);
+                        if !closures.is_empty() {
+                            let entry = ctx.closure_vars.entry(vid).or_default();
+                            for bid in closures {
+                                if !entry.contains(&bid) {
+                                    entry.push(bid);
+                                }
+                            }
                         }
                     }
                 }
+            } else {
+                walk_expr(ctx, lhs, guard, state);
+                walk_expr(ctx, rhs, guard, state);
             }
         }
         Expr::StringInterpolation(parts) | Expr::GlobInterpolation(parts, _) => {

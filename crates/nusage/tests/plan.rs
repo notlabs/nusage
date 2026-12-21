@@ -2470,5 +2470,346 @@ cmd "admin query" raw=#true {
         }
     }
 
+    // 16. Blocker 1: multi-value flag precedence (`subcommand_precedence_over_arg #true`) with an
+    //     unmatched positional BEFORE `a query` (ALL 5 flag forms + bare positional-before-subcmd)
+    //     MUST exit 1 as `unknown`/`network` under `--strict` in BOTH spec load orders.
+    for (label, script_file, script_body) in [
+        (
+            "pair_eq_pos_before_subcmd",
+            "gql_pair_eq_pos.nu",
+            "#!/usr/bin/env nus\n^gql --pair=one two \"mutation { deleteAll }\" a query\n",
+        ),
+        (
+            "short_p_eq_pos_before_subcmd",
+            "gql_short_p_eq_pos.nu",
+            "#!/usr/bin/env nus\n^gql -p=one two \"mutation { deleteAll }\" a query\n",
+        ),
+        (
+            "short_p_attached_pos_before_subcmd",
+            "gql_short_p_att_pos.nu",
+            "#!/usr/bin/env nus\n^gql -pone two \"mutation { deleteAll }\" a query\n",
+        ),
+        (
+            "pair_sp_pos_before_subcmd",
+            "gql_pair_sp_pos.nu",
+            "#!/usr/bin/env nus\n^gql --pair one two \"mutation { deleteAll }\" a query\n",
+        ),
+        (
+            "short_p_sp_pos_before_subcmd",
+            "gql_short_p_sp_pos.nu",
+            "#!/usr/bin/env nus\n^gql -p one two \"mutation { deleteAll }\" a query\n",
+        ),
+        (
+            "bare_pos_before_subcmd",
+            "gql_bare_pos.nu",
+            "#!/usr/bin/env nus\n^gql \"mutation { deleteAll }\" a query\n",
+        ),
+    ] {
+        let p = dir.join(script_file);
+        std::fs::write(&p, script_body).unwrap();
+        for (order_label, spec_order) in [
+            ("gql_then_root", [&gql_pair, &gql_root_weak]),
+            ("root_then_gql", [&gql_root_weak, &gql_pair]),
+        ] {
+            let strict = Command::new(env!("CARGO_BIN_EXE_nus"))
+                .args([
+                    "plan",
+                    "--strict",
+                    "--tool",
+                    "gql",
+                    "--spec",
+                    spec_order[0].to_str().unwrap(),
+                    "--spec",
+                    spec_order[1].to_str().unwrap(),
+                    p.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(
+                strict.status.code(),
+                Some(1),
+                "{label}/{order_label}: nus plan --strict must reject positional-before-subcmd raw GraphQL mutation: stdout={}",
+                String::from_utf8_lossy(&strict.stdout)
+            );
+            let parsed: serde_json::Value = serde_json::from_slice(&strict.stdout).unwrap();
+            assert_eq!(
+                parsed["partial_eval"]["verdict"],
+                json!("unknown"),
+                "{label}/{order_label}"
+            );
+            assert_eq!(
+                parsed["partial_eval"]["concrete_calls"][0]["authority"],
+                json!("network"),
+                "{label}/{order_label}"
+            );
+        }
+    }
+
+    // 17. Blocker 2: `default_subcommand "admin"` MUST preserve the raw GraphQL `unknown`/`network`
+    //     floor (strict exit 1) in BOTH spec load orders for `^gql query "mutation { deleteAll }"`.
+    let gql_def = dir.join("gql-default.usage.kdl");
+    std::fs::write(
+        &gql_def,
+        r#"bin "gql"
+default_subcommand "admin"
+flag "-v --verbose" global=#true
+cmd "admin" {
+    alias "a"
+    cmd "query" {
+        arg "<query>"
+    }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("gql-default.graphql.kdl"),
+        r#"endpoint "https://api.example.com/graphql"
+cmd "admin query" raw=#true {
+    query_arg "query"
+}
+"#,
+    )
+    .unwrap();
+    for (label, script_file, script_body) in [
+        (
+            "default_subcmd_direct",
+            "gql_default_query.nu",
+            "#!/usr/bin/env nus\n^gql query \"mutation { deleteAll }\"\n",
+        ),
+        (
+            "default_subcmd_with_flag",
+            "gql_default_flag_query.nu",
+            "#!/usr/bin/env nus\n^gql --verbose query \"mutation { deleteAll }\"\n",
+        ),
+    ] {
+        let p = dir.join(script_file);
+        std::fs::write(&p, script_body).unwrap();
+        for (order_label, spec_order) in [
+            ("gql_then_root", [&gql_def, &gql_root_weak]),
+            ("root_then_gql", [&gql_root_weak, &gql_def]),
+        ] {
+            let strict = Command::new(env!("CARGO_BIN_EXE_nus"))
+                .args([
+                    "plan",
+                    "--strict",
+                    "--tool",
+                    "gql",
+                    "--spec",
+                    spec_order[0].to_str().unwrap(),
+                    "--spec",
+                    spec_order[1].to_str().unwrap(),
+                    p.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(
+                strict.status.code(),
+                Some(1),
+                "{label}/{order_label}: nus plan --strict must reject default_subcommand raw GraphQL mutation: stdout={}",
+                String::from_utf8_lossy(&strict.stdout)
+            );
+            let parsed: serde_json::Value = serde_json::from_slice(&strict.stdout).unwrap();
+            assert_eq!(
+                parsed["partial_eval"]["verdict"],
+                json!("unknown"),
+                "{label}/{order_label}"
+            );
+            assert_eq!(
+                parsed["partial_eval"]["concrete_calls"][0]["authority"],
+                json!("network"),
+                "{label}/{order_label}"
+            );
+        }
+    }
+
+    // 18. Blockers 3 & 4: `git grep` value-before-`--` and dynamic pre-`--` option injection.
+    for (file, body) in [
+        (
+            "git_grep_e_dd_pager.nu",
+            "#!/usr/bin/env nus\n^git grep -e -- -Otrue -- mise.toml\n",
+        ),
+        (
+            "git_grep_dyn_pager.nu",
+            "#!/usr/bin/env nus\n^git grep $env.PAGER_ARG -e pattern -- Cargo.toml\n",
+        ),
+        (
+            "git_grep_spread_before_dd.nu",
+            "#!/usr/bin/env nus\n^git grep ...([\"-Otrue\" \"-e\" \"pat\"] | reverse) -- Cargo.toml\n",
+        ),
+    ] {
+        let p = dir.join(file);
+        std::fs::write(&p, body).unwrap();
+        let strict = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args([
+                "plan",
+                "--strict",
+                "--tool",
+                "git",
+                "--workspace",
+                dir.to_str().unwrap(),
+                p.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            strict.status.code(),
+            Some(1),
+            "{file}: nus plan --strict must reject git grep pager/dynamic injection: stdout={}",
+            String::from_utf8_lossy(&strict.stdout)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&strict.stdout).unwrap();
+        assert_eq!(
+            parsed["partial_eval"]["verdict"],
+            json!("unknown"),
+            "{file}"
+        );
+    }
+
+    for (file, body, expected_verdict, expected_auth) in [
+        (
+            "git_grep_e_dd_ext_file.nu",
+            "#!/usr/bin/env nus\n^git grep -e -- -f /etc/hosts -- mise.toml\n",
+            "observe",
+            "external-fs",
+        ),
+        (
+            "git_grep_dyn_after_dd.nu",
+            "#!/usr/bin/env nus\n^git grep -e pattern -- $env.PATH_ARG\n",
+            "observe",
+            "external-fs",
+        ),
+        // 19. Blocker 5: ALL 6 external path reproducers on ls-files, add, commit, apply!
+        (
+            "git_ls_files_exclude_from.nu",
+            "#!/usr/bin/env nus\n^git ls-files --exclude-from=/etc/hosts -- Cargo.toml\n",
+            "observe",
+            "external-fs",
+        ),
+        (
+            "git_ls_files_short_X.nu",
+            "#!/usr/bin/env nus\n^git ls-files -X /etc/hosts -- Cargo.toml\n",
+            "observe",
+            "external-fs",
+        ),
+        (
+            "git_add_pathspec_from_file.nu",
+            "#!/usr/bin/env nus\n^git add --pathspec-from-file=/tmp/list\n",
+            "mutate",
+            "external-fs",
+        ),
+        (
+            "git_commit_file.nu",
+            "#!/usr/bin/env nus\n^git commit -F /tmp/msg\n",
+            "mutate",
+            "external-fs",
+        ),
+        (
+            "git_apply_ext_patch.nu",
+            "#!/usr/bin/env nus\n^git apply /tmp/patch\n",
+            "mutate",
+            "external-fs",
+        ),
+        (
+            "git_apply_fake_ancestor.nu",
+            "#!/usr/bin/env nus\n^git apply --build-fake-ancestor=/tmp/index local.patch\n",
+            "mutate",
+            "external-fs",
+        ),
+    ] {
+        let p = dir.join(file);
+        std::fs::write(&p, body).unwrap();
+        let strict = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args([
+                "plan",
+                "--strict",
+                "--tool",
+                "git",
+                "--workspace",
+                dir.to_str().unwrap(),
+                p.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            strict.status.success(),
+            "{file}: expected known external-fs verdict (not unknown): stderr={}\nstdout={}",
+            String::from_utf8_lossy(&strict.stderr),
+            String::from_utf8_lossy(&strict.stdout)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&strict.stdout).unwrap();
+        assert_eq!(
+            parsed["static_audit"]["verdict"],
+            json!(expected_verdict),
+            "{file}"
+        );
+        assert_eq!(
+            parsed["partial_eval"]["verdict"],
+            json!(expected_verdict),
+            "{file}"
+        );
+        assert_eq!(
+            parsed["partial_eval"]["concrete_calls"][0]["authority"],
+            json!(expected_auth),
+            "{file}"
+        );
+    }
+
+    // 20. Blocker 6: unrolled loops MUST NOT leak local `let`/`mut` bindings into enclosing scope
+    //     while preserving outer `mut` and `$env` updates identically to Nu 0.117.
+    for (file, body, expected_stdout) in [
+        (
+            "for_let_shadow_no_leak.nu",
+            "#!/usr/bin/env nus\nlet x = (whoami)\nfor i in [1] {\n    let x = (whoami | is-empty)\n}\n$x | describe\n",
+            "string\n",
+        ),
+        (
+            "for_outer_mut_and_shadow.nu",
+            "#!/usr/bin/env nus\nmut total = 0\nlet x = (whoami)\nfor i in [1 2] {\n    let x = (whoami | is-empty)\n    $total = $total + $i\n}\nprint $\"($total):($x | describe)\"\n",
+            "3:string\n",
+        ),
+    ] {
+        let p = dir.join(file);
+        std::fs::write(&p, body).unwrap();
+        let strict = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args(["plan", "--strict", p.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            strict.status.success(),
+            "{file}: nus plan --strict should succeed: stderr={}",
+            String::from_utf8_lossy(&strict.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&strict.stdout).unwrap();
+        assert_eq!(parsed["analysis"]["kind"], json!("closed"), "{file}");
+        let residual = parsed["partial_eval"]["residual_script"]
+            .as_str()
+            .expect("residual_script");
+        let orig_run = Command::new("nu")
+            .args(["-n", p.to_str().unwrap()])
+            .output()
+            .expect("run nu on original");
+        let res_run = Command::new("nu")
+            .args(["-n", "-c", residual])
+            .output()
+            .expect("run nu on residual");
+        assert!(orig_run.status.success(), "{file}: original failed");
+        assert!(
+            res_run.status.success(),
+            "{file}: residual failed:\n  residual: {residual}\n  stderr: {}",
+            String::from_utf8_lossy(&res_run.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&orig_run.stdout),
+            expected_stdout,
+            "{file}: original stdout"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&res_run.stdout),
+            expected_stdout,
+            "{file}: residual leaked local loop binding:\n  residual: {residual}"
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

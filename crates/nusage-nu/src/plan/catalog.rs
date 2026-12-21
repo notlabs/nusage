@@ -826,6 +826,7 @@ struct ResolvedCommandPath {
     checkpoints: Vec<(Vec<String>, usize, usize)>,
     prefix_flags: Vec<String>,
     ambiguous_before_dd: bool,
+    external_subcommand_hit: bool,
 }
 
 /// Merged CLI effect, requirement, and declared-error catalog keyed by command word sequence (e.g. `["jj", "git", "fetch"]`).
@@ -836,6 +837,16 @@ pub struct EffectCatalog {
     flag_arities: BTreeMap<CommandPath, FlagArities>,
     /// Command paths whose loaded spec declares `subcommand_precedence_over_arg #true`.
     subcommand_precedence_over_arg: BTreeSet<CommandPath>,
+    /// Default subcommand targets declared on a command path across all loaded specs.
+    default_subcommands: BTreeMap<CommandPath, BTreeSet<String>>,
+    /// Command paths whose loaded spec declares `default_subcommand_flags #true`.
+    default_subcommand_flags: BTreeSet<CommandPath>,
+    /// Command paths whose loaded spec declares `default_subcommand_on_empty #true`.
+    default_subcommand_on_empty: BTreeSet<CommandPath>,
+    /// Positional argument sigil prefixes declared on a command path (skipped during Usage subcommand routing without terminating subcommand lookup).
+    sigil_prefixes: BTreeMap<CommandPath, BTreeSet<String>>,
+    /// Command paths declaring `external_subcommand #true` (unmatched words forward externally).
+    external_subcommands: BTreeSet<CommandPath>,
     /// Subcommand aliases keyed by `(canonical_parent_path, alias_word) -> canonical_subcommands`.
     cmd_aliases: BTreeMap<(CommandPath, String), BTreeSet<String>>,
     /// Raw GraphQL command paths (`raw=#true`) whose minimum effect floor is `Unknown` (`network`) across all spec loads regardless of load order.
@@ -1010,124 +1021,190 @@ impl EffectCatalog {
         }
 
         if let (Some(assembled), Some(bin_name)) = (&assembled, &bin) {
-            let mut stack = vec![(vec![bin_name.clone()], &assembled.spec.cmd, Vec::new())];
-            while let Some((words, cmd, inherited_globals)) = stack.pop() {
-                let mut arities = FlagArities::default();
-                let mut globals = inherited_globals;
-                for flag in &cmd.flags {
-                    if flag.global {
-                        globals.push(flag.clone());
-                    }
-                    record_spec_flag_arity(
-                        &mut arities,
-                        &flag.long,
-                        &flag.hidden_aliases,
-                        &flag.short,
-                        &flag.hidden_short_aliases,
-                        flag.negate.as_deref(),
-                        flag_arity_of(
-                            flag.arg.as_ref().map(|a| SpecArgShape {
-                                var: a.var,
-                                var_min: a.var_min,
-                                var_max: a.var_max,
-                                allow_negative_numbers: a.allow_negative_numbers,
-                                delimiter: a.delimiter,
-                            }),
-                            flag.require_equals,
-                            flag.default_missing.is_some(),
-                            flag.value_optional,
-                            flag.allow_hyphen_values(),
-                        ),
-                    );
-                }
-                for flag in &globals {
-                    record_spec_flag_arity(
-                        &mut arities,
-                        &flag.long,
-                        &flag.hidden_aliases,
-                        &flag.short,
-                        &flag.hidden_short_aliases,
-                        flag.negate.as_deref(),
-                        flag_arity_of(
-                            flag.arg.as_ref().map(|a| SpecArgShape {
-                                var: a.var,
-                                var_min: a.var_min,
-                                var_max: a.var_max,
-                                allow_negative_numbers: a.allow_negative_numbers,
-                                delimiter: a.delimiter,
-                            }),
-                            flag.require_equals,
-                            flag.default_missing.is_some(),
-                            flag.value_optional,
-                            flag.allow_hyphen_values(),
-                        ),
-                    );
-                }
-                let cmd_path = CommandPath(words.clone());
-                if cmd.subcommand_precedence_over_arg {
-                    self.subcommand_precedence_over_arg.insert(cmd_path.clone());
-                }
-                if !arities.is_empty() {
-                    self.flag_arities
-                        .entry(cmd_path.clone())
-                        .or_default()
-                        .merge(arities);
-                }
-                if let Some(effect) = cmd.max_effect()
-                    && !self.raw_graphql_cmds.contains(&cmd_path)
+            let mut specs_to_index = vec![(bin_name.clone(), assembled.spec.clone(), Vec::new())];
+            for view in assembled.spec.views.values() {
+                if let Ok(viewed) = assembled.spec.for_view(&view.id)
+                    && !viewed.bin.is_empty()
                 {
-                    let spec = match (effect.as_str(), protocol_authority) {
-                        ("read", Some(auth)) => EffectSpec {
-                            kind: EffectKind::Observe,
-                            authority: auth.to_string(),
-                            reads: Vec::new(),
-                            writes: Vec::new(),
-                        },
-                        ("write" | "destructive", Some(auth)) => EffectSpec {
-                            kind: EffectKind::Mutate,
-                            authority: auth.to_string(),
-                            reads: Vec::new(),
-                            writes: Vec::new(),
-                        },
-                        ("read", None) => EffectSpec {
-                            kind: EffectKind::Read,
-                            authority: "workspace".to_string(),
-                            reads: Vec::new(),
-                            writes: Vec::new(),
-                        },
-                        ("write", None) => EffectSpec {
-                            kind: EffectKind::Write,
-                            authority: "workspace".to_string(),
-                            reads: Vec::new(),
-                            writes: Vec::new(),
-                        },
-                        ("destructive", None) => EffectSpec {
-                            kind: EffectKind::Mutate,
-                            authority: "workspace".to_string(),
-                            reads: Vec::new(),
-                            writes: Vec::new(),
-                        },
-                        _ => EffectSpec {
-                            kind: EffectKind::Unknown,
-                            authority: protocol_authority.unwrap_or("workspace").to_string(),
-                            reads: Vec::new(),
-                            writes: Vec::new(),
-                        },
-                    };
-                    self.insert_with_source(cmd_path, spec, EntrySource::NativeEffect);
+                    let promoted_root: Vec<String> =
+                        view.root.split_whitespace().map(str::to_string).collect();
+                    specs_to_index.push((viewed.bin.clone(), viewed, promoted_root));
                 }
-                for (sub_name, sub_cmd) in &cmd.subcommands {
-                    let mut child_words = words.clone();
-                    child_words.push(sub_name.clone());
-                    for alias in sub_cmd.aliases.iter().chain(&sub_cmd.hidden_aliases) {
-                        if alias != sub_name {
-                            self.cmd_aliases
-                                .entry((CommandPath(words.clone()), alias.clone()))
-                                .or_default()
-                                .insert(sub_name.clone());
+            }
+
+            // Propagate `raw=#true` GraphQL floors onto any promoted `view` binary too.
+            if let Some(Protocol::Graphql(gql)) = &sidecar {
+                for (view_bin, _, promoted_root) in specs_to_index.iter().skip(1) {
+                    for (cmd_path, op) in &gql.commands {
+                        if op.raw
+                            && cmd_path.words().len() >= promoted_root.len()
+                            && cmd_path.words()[..promoted_root.len()] == promoted_root[..]
+                        {
+                            let mut words = Vec::with_capacity(
+                                1 + cmd_path.words().len() - promoted_root.len(),
+                            );
+                            words.push(view_bin.clone());
+                            words.extend(cmd_path.words()[promoted_root.len()..].iter().cloned());
+                            self.register_raw_graphql_cmd(CommandPath(words));
                         }
                     }
-                    stack.push((child_words, sub_cmd, globals.clone()));
+                }
+            }
+
+            for (spec_bin, spec, _) in &specs_to_index {
+                let root_path = CommandPath(vec![spec_bin.clone()]);
+                if let Some(default_name) = spec.default_subcommand.as_deref()
+                    && !default_name.is_empty()
+                {
+                    let canonical = spec
+                        .cmd
+                        .find_subcommand(default_name)
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| default_name.to_string());
+                    self.default_subcommands
+                        .entry(root_path.clone())
+                        .or_default()
+                        .insert(canonical);
+                }
+                if spec.default_subcommand_flags {
+                    self.default_subcommand_flags.insert(root_path.clone());
+                }
+                if spec.default_subcommand_on_empty {
+                    self.default_subcommand_on_empty.insert(root_path);
+                }
+
+                let mut stack = vec![(vec![spec_bin.clone()], &spec.cmd, Vec::new())];
+                while let Some((words, cmd, inherited_globals)) = stack.pop() {
+                    let mut arities = FlagArities::default();
+                    let mut globals = inherited_globals;
+                    for flag in &cmd.flags {
+                        if flag.global {
+                            globals.push(flag.clone());
+                        }
+                        record_spec_flag_arity(
+                            &mut arities,
+                            &flag.long,
+                            &flag.hidden_aliases,
+                            &flag.short,
+                            &flag.hidden_short_aliases,
+                            flag.negate.as_deref(),
+                            flag_arity_of(
+                                flag.arg.as_ref().map(|a| SpecArgShape {
+                                    var: a.var,
+                                    var_min: a.var_min,
+                                    var_max: a.var_max,
+                                    allow_negative_numbers: a.allow_negative_numbers,
+                                    delimiter: a.delimiter,
+                                }),
+                                flag.require_equals,
+                                flag.default_missing.is_some(),
+                                flag.value_optional,
+                                flag.allow_hyphen_values(),
+                            ),
+                        );
+                    }
+                    for flag in &globals {
+                        record_spec_flag_arity(
+                            &mut arities,
+                            &flag.long,
+                            &flag.hidden_aliases,
+                            &flag.short,
+                            &flag.hidden_short_aliases,
+                            flag.negate.as_deref(),
+                            flag_arity_of(
+                                flag.arg.as_ref().map(|a| SpecArgShape {
+                                    var: a.var,
+                                    var_min: a.var_min,
+                                    var_max: a.var_max,
+                                    allow_negative_numbers: a.allow_negative_numbers,
+                                    delimiter: a.delimiter,
+                                }),
+                                flag.require_equals,
+                                flag.default_missing.is_some(),
+                                flag.value_optional,
+                                flag.allow_hyphen_values(),
+                            ),
+                        );
+                    }
+                    let cmd_path = CommandPath(words.clone());
+                    if cmd.subcommand_precedence_over_arg {
+                        self.subcommand_precedence_over_arg.insert(cmd_path.clone());
+                    }
+                    if cmd.external_subcommand {
+                        self.external_subcommands.insert(cmd_path.clone());
+                    }
+                    for arg in &cmd.args {
+                        if let Some(sigil) = arg.sigil.as_deref()
+                            && !sigil.is_empty()
+                        {
+                            self.sigil_prefixes
+                                .entry(cmd_path.clone())
+                                .or_default()
+                                .insert(sigil.to_string());
+                        }
+                    }
+                    if !arities.is_empty() {
+                        self.flag_arities
+                            .entry(cmd_path.clone())
+                            .or_default()
+                            .merge(arities);
+                    }
+                    if let Some(effect) = cmd.max_effect()
+                        && !self.raw_graphql_cmds.contains(&cmd_path)
+                    {
+                        let spec = match (effect.as_str(), protocol_authority) {
+                            ("read", Some(auth)) => EffectSpec {
+                                kind: EffectKind::Observe,
+                                authority: auth.to_string(),
+                                reads: Vec::new(),
+                                writes: Vec::new(),
+                            },
+                            ("write" | "destructive", Some(auth)) => EffectSpec {
+                                kind: EffectKind::Mutate,
+                                authority: auth.to_string(),
+                                reads: Vec::new(),
+                                writes: Vec::new(),
+                            },
+                            ("read", None) => EffectSpec {
+                                kind: EffectKind::Read,
+                                authority: "workspace".to_string(),
+                                reads: Vec::new(),
+                                writes: Vec::new(),
+                            },
+                            ("write", None) => EffectSpec {
+                                kind: EffectKind::Write,
+                                authority: "workspace".to_string(),
+                                reads: Vec::new(),
+                                writes: Vec::new(),
+                            },
+                            ("destructive", None) => EffectSpec {
+                                kind: EffectKind::Mutate,
+                                authority: "workspace".to_string(),
+                                reads: Vec::new(),
+                                writes: Vec::new(),
+                            },
+                            _ => EffectSpec {
+                                kind: EffectKind::Unknown,
+                                authority: protocol_authority.unwrap_or("workspace").to_string(),
+                                reads: Vec::new(),
+                                writes: Vec::new(),
+                            },
+                        };
+                        self.insert_with_source(cmd_path, spec, EntrySource::NativeEffect);
+                    }
+                    for (sub_name, sub_cmd) in &cmd.subcommands {
+                        let mut child_words = words.clone();
+                        child_words.push(sub_name.clone());
+                        for alias in sub_cmd.aliases.iter().chain(&sub_cmd.hidden_aliases) {
+                            if alias != sub_name {
+                                self.cmd_aliases
+                                    .entry((CommandPath(words.clone()), alias.clone()))
+                                    .or_default()
+                                    .insert(sub_name.clone());
+                            }
+                        }
+                        stack.push((child_words, sub_cmd, globals.clone()));
+                    }
                 }
             }
         }
@@ -1248,6 +1325,18 @@ impl EffectCatalog {
         );
     }
 
+    /// Register a `default_subcommand` edge on a command path (supports nested/chained defaults in specs and tests).
+    pub fn insert_default_subcommand(&mut self, parent_words: &[&str], default_subcmd: &str) {
+        if !parent_words.is_empty() && !default_subcmd.is_empty() {
+            self.default_subcommands
+                .entry(CommandPath(
+                    parent_words.iter().map(|s| (*s).to_string()).collect(),
+                ))
+                .or_default()
+                .insert(default_subcmd.to_string());
+        }
+    }
+
     /// Insert declared error tags for a command path directly (useful in tests).
     pub fn insert_errors(&mut self, words: &[&str], tags: &[&str]) {
         let path = CommandPath(words.iter().map(|s| (*s).to_string()).collect());
@@ -1301,28 +1390,37 @@ impl EffectCatalog {
         if self.errors.is_empty() && self.authoritative_errors.is_empty() {
             return None;
         }
-        let resolved_path = self.resolve_command_path(bin, args);
-        let full = resolved_path
-            .checkpoints
-            .last()
-            .map(|(k, _, _)| k.clone())
-            .unwrap_or_else(|| vec![bin.to_string()]);
-        let path = CommandPath(full);
-        let resolved: Vec<String> =
-            match effective_errors(&self.errors, &path, Path::new("<catalog>")) {
-                Ok(specs) => specs.into_iter().map(|e| e.tag).collect(),
-                Err(_) => Vec::new(),
-            };
-        if !resolved.is_empty() {
-            return Some(resolved);
-        }
-        for depth in (1..=path.words().len()).rev() {
-            let prefix = CommandPath(path.words()[..depth].to_vec());
-            if self.authoritative_errors.contains(&prefix) {
-                return Some(Vec::new());
+        let resolved_paths = self.resolve_command_paths(bin, args);
+        let mut combined: Vec<String> = Vec::new();
+        let mut any_authoritative = false;
+        for resolved_path in resolved_paths {
+            let full = resolved_path
+                .checkpoints
+                .last()
+                .map(|(k, _, _)| k.clone())
+                .unwrap_or_else(|| vec![bin.to_string()]);
+            let path = CommandPath(full);
+            let resolved: Vec<String> =
+                match effective_errors(&self.errors, &path, Path::new("<catalog>")) {
+                    Ok(specs) => specs.into_iter().map(|e| e.tag).collect(),
+                    Err(_) => Vec::new(),
+                };
+            if !resolved.is_empty() {
+                any_authoritative = true;
+                for tag in resolved {
+                    push_unique(&mut combined, &tag);
+                }
+                continue;
+            }
+            for depth in (1..=path.words().len()).rev() {
+                let prefix = CommandPath(path.words()[..depth].to_vec());
+                if self.authoritative_errors.contains(&prefix) {
+                    any_authoritative = true;
+                    break;
+                }
             }
         }
-        None
+        any_authoritative.then_some(combined)
     }
 
     /// Insert declared capability requirements for a command path directly (useful in tests).
@@ -1336,13 +1434,21 @@ impl EffectCatalog {
         if self.requirements.is_empty() {
             return Vec::new();
         }
-        let resolved_path = self.resolve_command_path(bin, args);
-        let full = resolved_path
-            .checkpoints
-            .last()
-            .map(|(k, _, _)| k.clone())
-            .unwrap_or_else(|| vec![bin.to_string()]);
-        effective_requirements(&self.requirements, &CommandPath(full))
+        let resolved_paths = self.resolve_command_paths(bin, args);
+        let mut out: Vec<RequirementSpec> = Vec::new();
+        for resolved_path in resolved_paths {
+            let full = resolved_path
+                .checkpoints
+                .last()
+                .map(|(k, _, _)| k.clone())
+                .unwrap_or_else(|| vec![bin.to_string()]);
+            for req in effective_requirements(&self.requirements, &CommandPath(full)) {
+                if !out.contains(&req) {
+                    out.push(req);
+                }
+            }
+        }
+        out
     }
 
     /// Check whether a root binary name is known in this catalog.
@@ -1362,6 +1468,38 @@ impl EffectCatalog {
             || self.requirements.keys().any(matches)
             || self.errors.keys().any(matches)
             || self.authoritative_errors.iter().any(matches)
+            || self.default_subcommands.keys().any(matches)
+            || self.subcommand_precedence_over_arg.iter().any(matches)
+            || self.external_subcommands.iter().any(matches)
+    }
+
+    fn matches_sigil_chain(&self, key: &[String], tok: &str) -> bool {
+        for depth in 1..=key.len() {
+            let prefix = CommandPath(key[..depth].to_vec());
+            if let Some(sigils) = self.sigil_prefixes.get(&prefix)
+                && sigils.iter().any(|s| tok.starts_with(s.as_str()))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn flag_known_on_command(&self, key: &[String], tok: &str) -> bool {
+        let Some(arities) = self.flag_arities.get(&CommandPath(key.to_vec())) else {
+            return false;
+        };
+        if tok.starts_with("--") {
+            let flag_name = tok.split_once('=').map_or(tok, |(name, _)| name);
+            arities.get(flag_name).is_some()
+        } else if tok.starts_with('-') && tok != "-" {
+            tok[1..]
+                .chars()
+                .next()
+                .is_some_and(|ch| arities.get(&format!("-{ch}")).is_some())
+        } else {
+            false
+        }
     }
 
     fn is_subcommand_or_alias(&self, parent_words: &[String], word: &str) -> bool {
@@ -1502,150 +1640,419 @@ impl EffectCatalog {
         }
     }
 
-    /// Walk leading command words while skipping declared global/parent flags (both boolean and value-taking, long, short, attached, multi-value, and clustered) using loaded spec flag arities.
-    fn resolve_command_path(&self, bin: &str, args: &[String]) -> ResolvedCommandPath {
-        let mut key = vec![bin.to_string()];
-        let mut prefix_flags = Vec::new();
-        let mut checkpoints = vec![(key.clone(), 0usize, 0usize)];
-        let mut ambiguous_before_dd = false;
-        let mut i = 0usize;
+    /// Resolve declared `default_subcommand` targets for `key`, canonicalizing through any cross-spec subcommand aliases so a default declared by alias in one spec still hits the canonical child declared in another spec.
+    fn default_targets_for(&self, key: &[String]) -> Vec<String> {
+        let parent = CommandPath(key.to_vec());
+        let Some(raw) = self.default_subcommands.get(&parent) else {
+            return Vec::new();
+        };
+        let mut targets = BTreeSet::new();
+        for name in raw {
+            let mut direct = key.to_vec();
+            direct.push(name.clone());
+            if self.has_subcommand_prefix(&direct) {
+                targets.insert(name.clone());
+            }
+            if let Some(aliased) = self.cmd_aliases.get(&(parent.clone(), name.clone())) {
+                for canon in aliased {
+                    targets.insert(canon.clone());
+                }
+            } else {
+                targets.insert(name.clone());
+            }
+        }
+        targets.into_iter().collect()
+    }
 
-        while i < args.len() {
-            let tok = args[i].as_str();
-            if tok == "--" {
-                break;
-            }
-            if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG || tok.starts_with('$') {
-                ambiguous_before_dd = true;
-                break;
-            }
-            if tok.starts_with("--") {
-                let arities = self.flag_arities.get(&CommandPath(key.clone()));
-                let (flag_name, attached_val) = match tok.split_once('=') {
-                    Some((name, val)) => (name, Some(val)),
-                    None => (tok, None),
-                };
-                match arities.and_then(|a| a.get(flag_name)) {
-                    Some(FlagArity::Known(shape)) => {
-                        if self.consume_flag_values(
-                            &key,
-                            shape,
-                            attached_val,
-                            args,
-                            &mut i,
-                            &mut prefix_flags,
-                        ) {
-                            continue;
+    /// Walk command words across all Usage routing features — declared global/local flags (long, short, attached, multi-value, clustered), aliases, `subcommand_precedence_over_arg`, nested/chained `default_subcommand` (including `default_subcommand_flags` and empty-token routing), sigil-prefixed positionals, and `external_subcommand` — returning every reachable command-path candidate for conservative worst-case joining.
+    fn resolve_command_paths(&self, bin: &str, args: &[String]) -> Vec<ResolvedCommandPath> {
+        const MAX_BRANCHES: usize = 64;
+        const MAX_DEFAULT_DEPTH: usize = 16;
+
+        #[derive(Clone)]
+        struct SearchState {
+            key: Vec<String>,
+            prefix_flags: Vec<String>,
+            checkpoints: Vec<(Vec<String>, usize, usize)>,
+            i: usize,
+            visited_defaults: BTreeSet<(Vec<String>, String)>,
+            /// Once `--` is reached, only terminal default-subcommand chaining is explored.
+            terminal_only: bool,
+        }
+
+        let initial_key = vec![bin.to_string()];
+        let mut worklist = vec![SearchState {
+            checkpoints: vec![(initial_key.clone(), 0usize, 0usize)],
+            key: initial_key,
+            prefix_flags: Vec::new(),
+            i: 0,
+            visited_defaults: BTreeSet::new(),
+            terminal_only: false,
+        }];
+        let mut results: Vec<ResolvedCommandPath> = Vec::new();
+        let mut pushed_branches = 1usize;
+
+        while let Some(mut st) = worklist.pop() {
+            let mut ambiguous_before_dd = false;
+            let mut external_subcommand_hit = false;
+            let mut branched_out = false;
+
+            while !st.terminal_only && st.i < args.len() {
+                let tok = args[st.i].as_str();
+                if tok == "--" {
+                    st.terminal_only = true;
+                    break;
+                }
+                if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG || tok.starts_with('$') {
+                    ambiguous_before_dd = true;
+                    break;
+                }
+                if tok.starts_with("--") {
+                    let arities = self.flag_arities.get(&CommandPath(st.key.clone()));
+                    let (flag_name, attached_val) = match tok.split_once('=') {
+                        Some((name, val)) => (name, Some(val)),
+                        None => (tok, None),
+                    };
+                    match arities.and_then(|a| a.get(flag_name)) {
+                        Some(FlagArity::Known(shape)) => {
+                            if self.consume_flag_values(
+                                &st.key,
+                                shape,
+                                attached_val,
+                                args,
+                                &mut st.i,
+                                &mut st.prefix_flags,
+                            ) {
+                                continue;
+                            }
+                            ambiguous_before_dd = true;
+                            break;
+                        }
+                        Some(FlagArity::Ambiguous) => {
+                            ambiguous_before_dd = true;
+                            break;
+                        }
+                        None => {
+                            // Under `default_subcommand_flags`, an option declared on the default
+                            // subcommand (and not on the parent) routes into the default subcommand.
+                            let parent_path = CommandPath(st.key.clone());
+                            let defaults = self.default_targets_for(&st.key);
+                            if self.default_subcommand_flags.contains(&parent_path)
+                                && defaults.len() == 1
+                                && let Some(def_name) = defaults.first()
+                                && st.visited_defaults.len() < MAX_DEFAULT_DEPTH
+                                && !st
+                                    .visited_defaults
+                                    .contains(&(st.key.clone(), def_name.clone()))
+                            {
+                                let mut cand_key = st.key.clone();
+                                cand_key.push(def_name.clone());
+                                if self.flag_known_on_command(&cand_key, tok) {
+                                    st.visited_defaults
+                                        .insert((st.key.clone(), def_name.clone()));
+                                    st.key = cand_key;
+                                    st.checkpoints.push((
+                                        st.key.clone(),
+                                        st.prefix_flags.len(),
+                                        st.i,
+                                    ));
+                                    continue;
+                                }
+                            }
+                            ambiguous_before_dd = true;
+                            break;
+                        }
+                    }
+                }
+                if tok.starts_with('-') && tok != "-" {
+                    let arities = self.flag_arities.get(&CommandPath(st.key.clone()));
+                    let Some(arities) = arities else {
+                        let parent_path = CommandPath(st.key.clone());
+                        let defaults = self.default_targets_for(&st.key);
+                        if self.default_subcommand_flags.contains(&parent_path)
+                            && defaults.len() == 1
+                            && let Some(def_name) = defaults.first()
+                            && st.visited_defaults.len() < MAX_DEFAULT_DEPTH
+                            && !st
+                                .visited_defaults
+                                .contains(&(st.key.clone(), def_name.clone()))
+                        {
+                            let mut cand_key = st.key.clone();
+                            cand_key.push(def_name.clone());
+                            if self.flag_known_on_command(&cand_key, tok) {
+                                st.visited_defaults
+                                    .insert((st.key.clone(), def_name.clone()));
+                                st.key = cand_key;
+                                st.checkpoints
+                                    .push((st.key.clone(), st.prefix_flags.len(), st.i));
+                                continue;
+                            }
                         }
                         ambiguous_before_dd = true;
                         break;
-                    }
-                    Some(FlagArity::Ambiguous) | None => {
-                        ambiguous_before_dd = true;
-                        break;
-                    }
-                }
-            }
-            if tok.starts_with('-') && tok != "-" {
-                let Some(arities) = self.flag_arities.get(&CommandPath(key.clone())) else {
-                    ambiguous_before_dd = true;
-                    break;
-                };
-                let rest = &tok[1..];
-                let mut valid = !rest.is_empty();
-                let mut terminal_shape: Option<(FlagValueShape, Option<&str>)> = None;
-                for (byte_pos, ch) in rest.char_indices() {
-                    let flag = format!("-{ch}");
-                    let after = &rest[byte_pos + ch.len_utf8()..];
-                    match arities.get(&flag) {
-                        Some(FlagArity::Known(shape)) if shape.max_values == Some(0) => {
-                            if after.starts_with('=') {
+                    };
+                    let rest = &tok[1..];
+                    let mut valid = !rest.is_empty();
+                    let mut terminal_shape: Option<(FlagValueShape, Option<&str>)> = None;
+                    for (byte_pos, ch) in rest.char_indices() {
+                        let flag = format!("-{ch}");
+                        let after = &rest[byte_pos + ch.len_utf8()..];
+                        match arities.get(&flag) {
+                            Some(FlagArity::Known(shape)) if shape.max_values == Some(0) => {
+                                if after.starts_with('=') {
+                                    valid = false;
+                                    break;
+                                }
+                                continue;
+                            }
+                            Some(FlagArity::Known(shape)) => {
+                                let attached = (!after.is_empty())
+                                    .then(|| after.strip_prefix('=').unwrap_or(after));
+                                terminal_shape = Some((shape, attached));
                                 break;
                             }
-                            continue;
-                        }
-                        Some(FlagArity::Known(shape)) => {
-                            let attached = (!after.is_empty())
-                                .then(|| after.strip_prefix('=').unwrap_or(after));
-                            terminal_shape = Some((shape, attached));
-                            break;
-                        }
-                        Some(FlagArity::Ambiguous) | None => {
-                            valid = false;
-                            break;
+                            Some(FlagArity::Ambiguous) | None => {
+                                valid = false;
+                                break;
+                            }
                         }
                     }
-                }
-                if valid {
-                    if let Some((shape, attached_val)) = terminal_shape {
-                        if self.consume_flag_values(
-                            &key,
-                            shape,
-                            attached_val,
-                            args,
-                            &mut i,
-                            &mut prefix_flags,
-                        ) {
+                    if valid {
+                        if let Some((shape, attached_val)) = terminal_shape {
+                            if self.consume_flag_values(
+                                &st.key,
+                                shape,
+                                attached_val,
+                                args,
+                                &mut st.i,
+                                &mut st.prefix_flags,
+                            ) {
+                                continue;
+                            }
+                            ambiguous_before_dd = true;
+                            break;
+                        }
+                        st.prefix_flags.push(args[st.i].clone());
+                        st.i += 1;
+                        continue;
+                    }
+                    let parent_path = CommandPath(st.key.clone());
+                    let defaults = self.default_targets_for(&st.key);
+                    if self.default_subcommand_flags.contains(&parent_path)
+                        && defaults.len() == 1
+                        && let Some(def_name) = defaults.first()
+                        && st.visited_defaults.len() < MAX_DEFAULT_DEPTH
+                        && !st
+                            .visited_defaults
+                            .contains(&(st.key.clone(), def_name.clone()))
+                    {
+                        let mut cand_key = st.key.clone();
+                        cand_key.push(def_name.clone());
+                        if self.flag_known_on_command(&cand_key, tok) {
+                            st.visited_defaults
+                                .insert((st.key.clone(), def_name.clone()));
+                            st.key = cand_key;
+                            st.checkpoints
+                                .push((st.key.clone(), st.prefix_flags.len(), st.i));
                             continue;
                         }
-                        ambiguous_before_dd = true;
-                        break;
                     }
-                    prefix_flags.push(args[i].clone());
-                    i += 1;
-                    continue;
-                }
-                ambiguous_before_dd = true;
-                break;
-            }
-            let parent = CommandPath(key.clone());
-            let mut direct_candidate = key.clone();
-            direct_candidate.push(tok.to_string());
-            let direct_matches = self.has_subcommand_prefix(&direct_candidate);
-
-            let alias_targets: Vec<String> = self
-                .cmd_aliases
-                .get(&(parent, tok.to_string()))
-                .into_iter()
-                .flatten()
-                .filter(|canon| {
-                    let mut cand = key.clone();
-                    cand.push((*canon).clone());
-                    self.has_subcommand_prefix(&cand)
-                })
-                .cloned()
-                .collect();
-
-            match (direct_matches, alias_targets.as_slice()) {
-                (true, []) => {
-                    key = direct_candidate;
-                    i += 1;
-                    checkpoints.push((key.clone(), prefix_flags.len(), i));
-                    continue;
-                }
-                (false, [canon]) => {
-                    key.push(canon.clone());
-                    i += 1;
-                    checkpoints.push((key.clone(), prefix_flags.len(), i));
-                    continue;
-                }
-                (false, []) => {
-                    break;
-                }
-                // Either `tok` matches both a direct subcommand and a different alias target,
-                // or conflicting specs map `tok` to multiple canonical subcommands.
-                _ => {
                     ambiguous_before_dd = true;
                     break;
                 }
+
+                let parent = CommandPath(st.key.clone());
+                let mut direct_candidate = st.key.clone();
+                direct_candidate.push(tok.to_string());
+                let direct_matches = self.has_subcommand_prefix(&direct_candidate);
+
+                let alias_targets: Vec<String> = self
+                    .cmd_aliases
+                    .get(&(parent.clone(), tok.to_string()))
+                    .into_iter()
+                    .flatten()
+                    .filter(|canon| {
+                        let mut cand = st.key.clone();
+                        cand.push((*canon).clone());
+                        self.has_subcommand_prefix(&cand)
+                    })
+                    .cloned()
+                    .collect();
+
+                match (direct_matches, alias_targets.as_slice()) {
+                    (true, []) => {
+                        st.key = direct_candidate;
+                        st.i += 1;
+                        st.checkpoints
+                            .push((st.key.clone(), st.prefix_flags.len(), st.i));
+                        continue;
+                    }
+                    (false, [canon]) => {
+                        st.key.push(canon.clone());
+                        st.i += 1;
+                        st.checkpoints
+                            .push((st.key.clone(), st.prefix_flags.len(), st.i));
+                        continue;
+                    }
+                    (false, []) => {
+                        let has_precedence = self.subcommand_precedence_over_arg.contains(&parent);
+                        let defaults: Vec<String> = self
+                            .default_targets_for(&st.key)
+                            .into_iter()
+                            .filter(|def_name| {
+                                st.visited_defaults.len() < MAX_DEFAULT_DEPTH
+                                    && !st
+                                        .visited_defaults
+                                        .contains(&(st.key.clone(), def_name.clone()))
+                            })
+                            .collect();
+
+                        if !defaults.is_empty() {
+                            // If `subcommand_precedence_over_arg` is also enabled, explore skipping
+                            // the unmatched positional at the current command too.
+                            if has_precedence && pushed_branches < MAX_BRANCHES {
+                                let mut skip_st = st.clone();
+                                skip_st.prefix_flags.push(args[skip_st.i].clone());
+                                skip_st.i += 1;
+                                worklist.push(skip_st);
+                                pushed_branches += 1;
+                            }
+                            // When multiple conflicting specs declare different defaults, preserve
+                            // ambiguity as well as exploring every default branch.
+                            if defaults.len() > 1 {
+                                results.push(ResolvedCommandPath {
+                                    checkpoints: st.checkpoints.clone(),
+                                    prefix_flags: st.prefix_flags.clone(),
+                                    ambiguous_before_dd: true,
+                                    external_subcommand_hit: false,
+                                });
+                            }
+                            let mut pushed_any = false;
+                            for def_name in defaults {
+                                if pushed_branches < MAX_BRANCHES {
+                                    let mut def_st = st.clone();
+                                    def_st
+                                        .visited_defaults
+                                        .insert((st.key.clone(), def_name.clone()));
+                                    def_st.key.push(def_name);
+                                    def_st.checkpoints.push((
+                                        def_st.key.clone(),
+                                        def_st.prefix_flags.len(),
+                                        def_st.i,
+                                    ));
+                                    worklist.push(def_st);
+                                    pushed_branches += 1;
+                                    pushed_any = true;
+                                } else {
+                                    ambiguous_before_dd = true;
+                                }
+                            }
+                            if pushed_any && !ambiguous_before_dd {
+                                branched_out = true;
+                            }
+                            break;
+                        }
+
+                        // Sigil-classified positional arguments do not terminate Usage subcommand
+                        // routing; continue scanning past them.
+                        if self.matches_sigil_chain(&st.key, tok) {
+                            st.prefix_flags.push(args[st.i].clone());
+                            st.i += 1;
+                            continue;
+                        }
+
+                        // Under `subcommand_precedence_over_arg #true`, an unmatched positional
+                        // token does NOT terminate subcommand matching: preserve the current
+                        // command as a candidate (never weakening a stronger parent) and keep
+                        // scanning subsequent tokens (including flags) for matching subcommands.
+                        if has_precedence {
+                            results.push(ResolvedCommandPath {
+                                checkpoints: st.checkpoints.clone(),
+                                prefix_flags: st.prefix_flags.clone(),
+                                ambiguous_before_dd: false,
+                                external_subcommand_hit: false,
+                            });
+                            st.prefix_flags.push(args[st.i].clone());
+                            st.i += 1;
+                            continue;
+                        }
+
+                        // `external_subcommand #true` forwards any unmatched word as an external
+                        // command rather than binding it to a safe parent.
+                        if self.external_subcommands.contains(&parent) {
+                            external_subcommand_hit = true;
+                            break;
+                        }
+
+                        break;
+                    }
+                    // Either `tok` matches both a direct subcommand and a different alias target,
+                    // or conflicting specs map `tok` to multiple canonical subcommands.
+                    _ => {
+                        ambiguous_before_dd = true;
+                        break;
+                    }
+                }
             }
+
+            if branched_out {
+                continue;
+            }
+
+            // When tokens ended cleanly (or hit `--`) at a command that declares
+            // `default_subcommand`, recursively follow its implicit default edges with cycle
+            // guards so an implicit route to a stronger command (including chained defaults and
+            // `default_subcommand_on_empty #true`) cannot be bypassed with empty, flag-only, or
+            // `--`-prefixed arguments.
+            if !ambiguous_before_dd
+                && !external_subcommand_hit
+                && (st.terminal_only || st.i == args.len())
+            {
+                let defaults = self.default_targets_for(&st.key);
+                for def_name in defaults {
+                    if st.visited_defaults.len() < MAX_DEFAULT_DEPTH
+                        && !st
+                            .visited_defaults
+                            .contains(&(st.key.clone(), def_name.clone()))
+                    {
+                        if pushed_branches < MAX_BRANCHES {
+                            let mut def_st = st.clone();
+                            def_st.terminal_only = true;
+                            def_st
+                                .visited_defaults
+                                .insert((st.key.clone(), def_name.clone()));
+                            def_st.key.push(def_name);
+                            def_st.checkpoints.push((
+                                def_st.key.clone(),
+                                def_st.prefix_flags.len(),
+                                def_st.i,
+                            ));
+                            worklist.push(def_st);
+                            pushed_branches += 1;
+                        } else {
+                            ambiguous_before_dd = true;
+                        }
+                    }
+                }
+            }
+
+            results.push(ResolvedCommandPath {
+                checkpoints: st.checkpoints,
+                prefix_flags: st.prefix_flags,
+                ambiguous_before_dd,
+                external_subcommand_hit,
+            });
         }
 
-        ResolvedCommandPath {
-            checkpoints,
-            prefix_flags,
-            ambiguous_before_dd,
+        if results.is_empty() {
+            results.push(ResolvedCommandPath {
+                checkpoints: vec![(vec![bin.to_string()], 0, 0)],
+                prefix_flags: Vec::new(),
+                ambiguous_before_dd: true,
+                external_subcommand_hit: false,
+            });
         }
+        results
     }
 
     /// Resolve a CLI invocation `(bin, args)` using longest subcommand prefix match and bind any `reads`/`writes` argument/flag selectors against concrete `args` (with an empty workspace root).
@@ -1653,15 +2060,14 @@ impl EffectCatalog {
         self.resolve_in(bin, args, "")
     }
 
-    /// Resolve a CLI invocation `(bin, args)` relative to `workspace_root`, enforcing read-only flag restrictions and workspace containment on bound read/write paths.
-    pub fn resolve_in(
+    /// Resolve a single candidate command path relative to `workspace_root`.
+    fn resolve_single_path(
         &self,
         bin: &str,
         args: &[String],
         workspace_root: &str,
+        resolved_path: ResolvedCommandPath,
     ) -> ResolvedCliEffect {
-        let resolved_path = self.resolve_command_path(bin, args);
-
         for (key, pf_len, tail_idx) in resolved_path.checkpoints.into_iter().rev() {
             let path = CommandPath(key.clone());
             if let Some(spec) = self.entries.get(&path) {
@@ -1698,9 +2104,6 @@ impl EffectCatalog {
                 }
 
                 let is_git = key.first().map(String::as_str) == Some("git");
-                let is_git_init = is_git && key.len() == 2 && key[1] == "init";
-                let is_git_diff = is_git && key.len() == 2 && key[1] == "diff";
-                let is_git_grep = is_git && key.len() == 2 && key[1] == "grep";
                 let mut git_escalate_unknown: Option<&'static str> = None;
 
                 // Never allow dangerous or unrecognized Git global options (`--git-dir`,
@@ -1714,77 +2117,37 @@ impl EffectCatalog {
                     git_escalate_unknown = Some("external:git");
                 }
 
-                // Resolve Git `parse-options` long-option abbreviations and enforce closed option
-                // validation on `git init` and path-bearing/effectful Git subcommands.
-                if is_git_init {
-                    let (normalized, unrecognized) =
-                        normalize_git_init_tail(&tail, &mut value_flags, &mut bool_flags);
-                    tail = normalized;
-                    if unrecognized {
-                        git_escalate_unknown.get_or_insert("external-fs");
-                    }
-                } else if is_git && key.len() == 2 && key[1] != "branch" {
-                    let mut path_long_flags: Vec<String> = value_flags
-                        .iter()
-                        .filter(|f| f.starts_with("--"))
-                        .cloned()
-                        .collect();
-                    if is_git_diff || is_git_grep {
-                        push_unique(&mut path_long_flags, "--no-index");
-                    }
-                    if is_git_grep {
-                        push_unique(&mut path_long_flags, "--open-files-in-pager");
-                    }
-                    if !path_long_flags.is_empty() {
-                        let (normalized, escalate_opt) = normalize_git_subcommand_path_flags(
-                            &tail,
-                            &path_long_flags,
-                            &value_flags,
-                            workspace_root,
-                        );
-                        tail = normalized;
-                        if escalate_opt {
-                            git_escalate_unknown.get_or_insert("external-fs");
+                // For every built-in `git <subcmd>`, run the unified closed-world Git option
+                // scanner on the post-subcommand arguments (`&args[tail_idx..]`), consuming all
+                // option values BEFORE recognizing `--`, enforcing unambiguous `parse-options`
+                // prefix rules, escalating any unrecognized/ambiguous/dangerous option or dynamic
+                // token before `--` to `Unknown`, and collecting all external read/write paths.
+                let (mut reads, writes, git_branch_mutating, used_git_scanner) = if is_git
+                    && key.len() == 2
+                    && let Some(git_spec) = git_subcommand_spec(&key[1])
+                {
+                    let scan =
+                        scan_git_subcommand_tail(git_spec, &args[tail_idx..], workspace_root);
+                    if let Some(esc) = scan.escalate_unknown {
+                        // Preserve `external:git` priority if global flag already escalated.
+                        match (git_escalate_unknown, esc) {
+                            (Some("external:git"), _) => {}
+                            _ => git_escalate_unknown = Some(esc),
                         }
                     }
-                }
-
-                let git_diff_no_index = is_git_diff
-                    && tail
-                        .iter()
-                        .take_while(|t| *t != "--")
-                        .any(|t| t == "--no-index" || t.starts_with("--no-index="));
-                let git_grep_no_index = is_git_grep
-                    && tail
-                        .iter()
-                        .take_while(|t| *t != "--")
-                        .any(|t| t == "--no-index" || t.starts_with("--no-index="));
-                if is_git_grep && git_grep_opens_pager(&tail) {
-                    git_escalate_unknown = Some("external:git");
-                }
-                let mut read_selectors = spec.reads.clone();
-                if git_diff_no_index || git_grep_no_index {
-                    bool_flags.insert("--no-index".into());
-                    read_selectors.push("arg:0..".into());
-                }
+                    (scan.reads, scan.writes, scan.branch_mutating, true)
+                } else {
+                    let is_usage_generate =
+                        key.len() >= 2 && key[0] == "usage" && key[1] == "generate";
+                    if is_usage_generate {
+                        value_flags.insert("--template".into());
+                    }
+                    let reads = bind_io_specs(&spec.reads, &tail, &value_flags, &bool_flags);
+                    let writes = bind_io_specs(&spec.writes, &tail, &value_flags, &bool_flags);
+                    (reads, writes, false, false)
+                };
 
                 let is_usage_generate = key.len() >= 2 && key[0] == "usage" && key[1] == "generate";
-                if is_usage_generate {
-                    value_flags.insert("--template".into());
-                }
-
-                let mut reads = bind_io_specs(&read_selectors, &tail, &value_flags, &bool_flags);
-                if is_git_diff {
-                    // Git implicitly enters `--no-index` mode when given external filesystem paths
-                    // even without `--no-index` (and with or without `--`).
-                    collect_git_diff_external_operands(
-                        &tail,
-                        &value_flags,
-                        workspace_root,
-                        &mut reads,
-                    );
-                }
-                let writes = bind_io_specs(&spec.writes, &tail, &value_flags, &bool_flags);
                 let mut kind =
                     if writes.matched && matches!(spec.kind, EffectKind::Pure | EffectKind::Read) {
                         EffectKind::Write
@@ -1817,7 +2180,15 @@ impl EffectCatalog {
                     }
                 }
 
-                // Escalate unrecognized/ambiguous Git options or dangerous Git global flags.
+                // `external_subcommand #true` forwards unmatched words to arbitrary external bins.
+                if resolved_path.external_subcommand_hit {
+                    kind = EffectKind::Unknown;
+                    if authority.is_empty() || authority == "workspace" {
+                        authority = format!("external:{bin}");
+                    }
+                }
+
+                // Escalate unrecognized/ambiguous/dangerous Git options or dynamic tokens before `--`.
                 if let Some(esc_auth) = git_escalate_unknown {
                     kind = EffectKind::Unknown;
                     if authority == "workspace" || esc_auth == "external:git" {
@@ -1826,8 +2197,8 @@ impl EffectCatalog {
                 }
 
                 // Restrict `git branch` read classification strictly to proven read-only forms.
-                let is_git_branch = key.len() == 2 && key[0] == "git" && key[1] == "branch";
-                if is_git_branch && kind == EffectKind::Read && !is_git_branch_read_only(&tail) {
+                let is_git_branch = is_git && key.len() == 2 && key[1] == "branch";
+                if is_git_branch && kind == EffectKind::Read && git_branch_mutating {
                     kind = EffectKind::Write;
                 }
 
@@ -1875,10 +2246,11 @@ impl EffectCatalog {
                 }
 
                 // Unresolved spreads or unconsumed dynamic arguments before `--` on commands with
-                // write/mutating/escalating flags can inject arbitrary flags (`--view=...`,
-                // `--install`, `--output=...`, `--edit-description`, etc.) and must escalate.
-                if has_option_capable_unknown_before_dd(&tail, &value_flags, &bool_flags)
-                    && (!spec.writes.is_empty() || is_git_branch || is_usage_generate)
+                // write/mutating/escalating flags (or custom Git subcommands not in the built-in
+                // closed-world table) can inject arbitrary flags and must escalate.
+                if !used_git_scanner
+                    && has_option_capable_unknown_before_dd(&tail, &value_flags, &bool_flags)
+                    && (!spec.writes.is_empty() || is_git || is_usage_generate)
                 {
                     kind = EffectKind::Unknown;
                     if authority == "workspace" {
@@ -1938,6 +2310,61 @@ impl EffectCatalog {
             reads: Vec::new(),
             writes: Vec::new(),
         }
+    }
+
+    /// Resolve a CLI invocation `(bin, args)` relative to `workspace_root`, enforcing read-only flag restrictions, Usage routing semantics, and workspace containment on bound read/write paths.
+    pub fn resolve_in(
+        &self,
+        bin: &str,
+        args: &[String],
+        workspace_root: &str,
+    ) -> ResolvedCliEffect {
+        let candidates = self.resolve_command_paths(bin, args);
+        let mut iter = candidates
+            .into_iter()
+            .map(|cand| self.resolve_single_path(bin, args, workspace_root, cand));
+        let Some(mut best) = iter.next() else {
+            return ResolvedCliEffect {
+                known: false,
+                matched_key: None,
+                kind: EffectKind::Unknown,
+                authority: format!("external:{bin}"),
+                reads: Vec::new(),
+                writes: Vec::new(),
+            };
+        };
+        for cand in iter {
+            let best_rank = best.kind.rank(&best.authority);
+            let cand_rank = cand.kind.rank(&cand.authority);
+            let best_depth = best
+                .matched_key
+                .as_deref()
+                .map_or(0, |k| k.split_whitespace().count());
+            let cand_depth = cand
+                .matched_key
+                .as_deref()
+                .map_or(0, |k| k.split_whitespace().count());
+            let mut merged_reads = best.reads.clone();
+            for r in &cand.reads {
+                push_unique(&mut merged_reads, r);
+            }
+            let mut merged_writes = best.writes.clone();
+            for w in &cand.writes {
+                push_unique(&mut merged_writes, w);
+            }
+            if cand_rank > best_rank
+                || (cand_rank == best_rank
+                    && (cand_depth > best_depth
+                        || (cand_depth == best_depth
+                            && best.authority == "workspace"
+                            && cand.authority != "workspace")))
+            {
+                best = cand;
+            }
+            best.reads = merged_reads;
+            best.writes = merged_writes;
+        }
+        best
     }
 }
 
@@ -2014,60 +2441,104 @@ fn is_negative_number(token: &str) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GitOptKind {
+enum GitOptSyntax {
+    /// Boolean flag (`--stat`, `-v`); rejects attached `=value`.
     Bool,
+    /// Optional value ONLY when attached (`--color[=<when>]`, `-O[=<pager>]`); never consumes the following argv token.
     OptionalEquals,
+    /// Required value, either attached (`--opt=val`, `-fval`) or next argv token (`--opt val`, `-f val`).
+    /// Consumes the next argv token BEFORE `--` is recognized as the option terminator.
     Value,
 }
 
-struct GitLongOpt {
-    canonical: &'static str,
-    kind: GitOptKind,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitOptEffect {
+    /// Safe option with no external filesystem/program effect.
+    Safe,
+    /// Safe value/flag that also supplies a `git grep` explicit pattern (`-e`).
+    GrepPattern,
+    /// Safe value/flag that supplies a `git grep` pattern file (`-f`): both `ReadPath` and explicit pattern.
+    GrepPatternFile,
+    /// Value is a filesystem path read by Git (checked with `is_external_fs_path`).
+    ReadPath,
+    /// Value is a filesystem path written by Git (checked with `is_external_fs_path`).
+    WritePath,
+    /// Dangerous option (launches pager/editor/filter/command or touches unsafe paths); escalates to `Unknown` (`external:git`) unless negated via `--no-...`.
+    Dangerous,
+    /// Enables positional filesystem reads (`--no-index`, `--untracked`).
+    EnablePositionalReads,
+    /// `git branch --list` enables list mode (so trailing patterns stay read-only).
+    BranchList,
+    /// `git branch` mutation flag (`-d`, `-D`, `-m`, `-c`, `-f`, `-u`, `--edit-description`, etc.).
+    BranchMutate,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GitOptDef {
+    /// Canonical long flag name with leading `--`, or `""` when short-only.
+    long: &'static str,
+    /// Single short option character (without `-`), if any.
+    short: Option<char>,
+    syntax: GitOptSyntax,
+    effect: GitOptEffect,
+    /// Whether `--no-<name>` is accepted as a safe negated boolean option in Git `parse-options`.
     negatable: bool,
 }
 
-const GIT_INIT_LONG_OPTIONS: &[GitLongOpt] = &[
-    GitLongOpt {
-        canonical: "--template",
-        kind: GitOptKind::Value,
-        negatable: true,
-    },
-    GitLongOpt {
-        canonical: "--separate-git-dir",
-        kind: GitOptKind::Value,
-        negatable: true,
-    },
-    GitLongOpt {
-        canonical: "--quiet",
-        kind: GitOptKind::Bool,
-        negatable: true,
-    },
-    GitLongOpt {
-        canonical: "--bare",
-        kind: GitOptKind::Bool,
-        negatable: true,
-    },
-    GitLongOpt {
-        canonical: "--initial-branch",
-        kind: GitOptKind::Value,
-        negatable: true,
-    },
-    GitLongOpt {
-        canonical: "--object-format",
-        kind: GitOptKind::Value,
-        negatable: true,
-    },
-    GitLongOpt {
-        canonical: "--ref-format",
-        kind: GitOptKind::Value,
-        negatable: true,
-    },
-    GitLongOpt {
-        canonical: "--shared",
-        kind: GitOptKind::OptionalEquals,
-        negatable: true,
-    },
-];
+const fn git_opt(
+    long: &'static str,
+    short: Option<char>,
+    syntax: GitOptSyntax,
+    effect: GitOptEffect,
+    negatable: bool,
+) -> GitOptDef {
+    GitOptDef {
+        long,
+        short,
+        syntax,
+        effect,
+        negatable,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitPositionalMode {
+    /// `git diff`: external paths (before or after `--`) trigger implicit `--no-index` reads; `--no-index` binds all positionals as reads; dynamic tokens after `--` escalate as external reads.
+    DiffImplicitExternal,
+    /// `git grep`: first non-flag positional before `--` is the pattern unless `-e`/`-f` was given; operands after genuine `--` and non-pattern operands under `--no-index`/`--untracked` are read paths.
+    GrepOperands,
+    /// `git apply` / `git am`: every positional operand (except `-` stdin) is a read path.
+    AllReadPaths,
+    /// `git init`: first positional operand is a target directory written by Git.
+    FirstWritePath,
+    /// `git mv`: every positional operand is a written/moved path.
+    AllWritePaths,
+    /// Read-oriented commands (`status`, `log`, `show`, `ls-files`, `ls-tree`, `blame`, `rev-list`, `shortlog`): external paths or dynamic tokens after `--` escalate as external reads.
+    CheckExternalReads,
+    /// Write-oriented commands (`add`, `commit`, `reset`, `clean`, `checkout`, `stash`, `restore`, `rm`): external paths or dynamic tokens after `--` escalate as external writes.
+    CheckExternalWrites,
+    /// `git branch`: any positional without `--list` mutates branches (`Write`).
+    BranchOperands,
+    /// `git clone`: second positional operand (destination dir) is a write path.
+    CloneDest,
+    /// Ref/metadata-only commands (`rev-parse`, `describe`, `cat-file`, `merge-base`, `switch`, `rebase`, `merge`, `cherry-pick`, `revert`, `tag`, `ls-remote`, `fetch`, `pull`, `push`).
+    None,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GitSubcommandSpec {
+    options: &'static [GitOptDef],
+    positionals: GitPositionalMode,
+    /// Whether `-<digits>` (e.g. `-1`, `-10`, `-3`) is a valid numeric shortcut option.
+    allow_numeric_short: bool,
+}
+
+struct GitScanResult {
+    reads: BoundIo,
+    writes: BoundIo,
+    escalate_unknown: Option<&'static str>,
+    branch_mutating: bool,
+}
 
 const GIT_SAFE_GLOBAL_LONG_OPTIONS: &[&str] = &["--no-pager", "--paginate"];
 
@@ -2082,40 +2553,44 @@ const GIT_DANGEROUS_GLOBAL_LONG_OPTIONS: &[&str] = &[
     "--bare",
 ];
 
-enum GitLongMatch {
-    Matched(&'static str, GitOptKind),
-    Negated(String),
+enum GitLongMatch<'a> {
+    Matched(&'a GitOptDef),
+    Negated,
     Unrecognized,
 }
 
-fn resolve_git_long_prefix(raw_opt: &str, table: &[GitLongOpt]) -> GitLongMatch {
+fn resolve_git_long_prefix<'a>(raw_opt: &str, table: &'a [GitOptDef]) -> GitLongMatch<'a> {
     if !raw_opt.starts_with("--") || raw_opt.len() < 3 {
         return GitLongMatch::Unrecognized;
     }
     for opt in table {
-        if raw_opt == opt.canonical {
-            return GitLongMatch::Matched(opt.canonical, opt.kind);
+        if !opt.long.is_empty() && raw_opt == opt.long {
+            return GitLongMatch::Matched(opt);
         }
     }
     for opt in table {
-        if opt.negatable
+        if !opt.long.is_empty()
+            && opt.negatable
             && let Some(rest) = raw_opt.strip_prefix("--no-")
-            && rest == &opt.canonical[2..]
+            && rest == &opt.long[2..]
         {
-            return GitLongMatch::Negated(raw_opt.to_string());
+            return GitLongMatch::Negated;
         }
     }
-    let mut matched: Option<GitLongMatch> = None;
+    let mut matched: Option<GitLongMatch<'a>> = None;
     let mut match_count = 0usize;
     for opt in table {
-        if opt.canonical.starts_with(raw_opt) {
-            matched = Some(GitLongMatch::Matched(opt.canonical, opt.kind));
+        if opt.long.is_empty() {
+            continue;
+        }
+        if opt.long.starts_with(raw_opt) {
+            matched = Some(GitLongMatch::Matched(opt));
             match_count += 1;
         }
         if opt.negatable {
-            let neg = format!("--no-{}", &opt.canonical[2..]);
+            let neg = format!("--no-{}", &opt.long[2..]);
             if neg.starts_with(raw_opt) {
-                matched = Some(GitLongMatch::Negated(neg));
+                matched = Some(GitLongMatch::Negated);
                 match_count += 1;
             }
         }
@@ -2158,230 +2633,2263 @@ fn has_dangerous_git_global_flag(tokens: &[String]) -> bool {
     false
 }
 
-/// Normalize `git init` arguments by resolving unambiguous Git `parse-options` long-option prefixes, registering `git init`'s known safe boolean/value flags, and reporting whether any unrecognized or ambiguous option appeared before `--`.
-fn normalize_git_init_tail(
+/// Unified closed-world Git option scanner for a cataloged built-in Git subcommand.
+///
+/// Consumes every value-taking option's argument BEFORE recognizing `--` as the option terminator, resolves unambiguous Git `parse-options` long prefixes, fails closed (`Unknown`) on any unrecognized flag, ambiguous prefix, dangerous option, or unconsumed dynamic/spread token before `--`, and binds read/write paths cleanly.
+fn scan_git_subcommand_tail(
+    spec: &GitSubcommandSpec,
     tail: &[String],
-    value_flags: &mut BTreeSet<String>,
-    bool_flags: &mut BTreeSet<String>,
-) -> (Vec<String>, bool) {
-    bool_flags.insert("-q".into());
-    value_flags.insert("-b".into());
-    for opt in GIT_INIT_LONG_OPTIONS {
-        match opt.kind {
-            GitOptKind::Bool | GitOptKind::OptionalEquals => {
-                bool_flags.insert(opt.canonical.into());
-            }
-            GitOptKind::Value => {
-                value_flags.insert(opt.canonical.into());
-            }
-        }
-        if opt.negatable {
-            bool_flags.insert(format!("--no-{}", &opt.canonical[2..]));
-        }
-    }
+    workspace_root: &str,
+) -> GitScanResult {
+    let mut reads = BoundIo {
+        values: Vec::new(),
+        matched: false,
+        has_unknown: false,
+    };
+    let mut writes = BoundIo {
+        values: Vec::new(),
+        matched: false,
+        has_unknown: false,
+    };
+    let mut escalate_unknown: Option<&'static str> = None;
+    let mut positional_reads_enabled = false;
+    let mut grep_has_explicit_pattern = false;
+    let mut branch_list_mode = false;
+    let mut branch_mutating = false;
+    let mut after_dd = false;
+    let mut positional_idx = 0usize;
 
-    let mut out = Vec::with_capacity(tail.len());
-    let mut unrecognized = false;
-    let mut i = 0;
+    let set_escalate = |slot: &mut Option<&'static str>, auth: &'static str| {
+        if *slot != Some("external:git") {
+            *slot = Some(auth);
+        }
+    };
+
+    let record_opt_val = |effect: GitOptEffect,
+                          val: &str,
+                          reads: &mut BoundIo,
+                          writes: &mut BoundIo,
+                          escalate: &mut Option<&'static str>| {
+        if val == UNKNOWN_SPREAD_ARG {
+            set_escalate(escalate, "external-fs");
+            return;
+        }
+        match effect {
+            GitOptEffect::ReadPath | GitOptEffect::GrepPatternFile => {
+                reads.matched = true;
+                if val.is_empty() || val == "<unknown>" {
+                    reads.has_unknown = true;
+                } else {
+                    push_unique(&mut reads.values, val);
+                }
+            }
+            GitOptEffect::WritePath => {
+                writes.matched = true;
+                if val.is_empty() || val == "<unknown>" {
+                    writes.has_unknown = true;
+                } else {
+                    push_unique(&mut writes.values, val);
+                }
+            }
+            GitOptEffect::Dangerous => set_escalate(escalate, "external:git"),
+            GitOptEffect::Safe
+            | GitOptEffect::GrepPattern
+            | GitOptEffect::EnablePositionalReads
+            | GitOptEffect::BranchList
+            | GitOptEffect::BranchMutate => {}
+        }
+    };
+
+    let mut i = 0usize;
     while i < tail.len() {
         let tok = tail[i].as_str();
-        if tok == "--" {
-            out.extend(tail[i..].iter().cloned());
-            break;
-        }
-        if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG {
-            out.push(tail[i].clone());
+
+        if after_dd {
+            match spec.positionals {
+                GitPositionalMode::DiffImplicitExternal => {
+                    if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG {
+                        reads.matched = true;
+                        reads.has_unknown = true;
+                    } else if positional_reads_enabled || is_external_fs_path(tok, workspace_root) {
+                        reads.matched = true;
+                        push_unique(&mut reads.values, tok);
+                    }
+                }
+                GitPositionalMode::GrepOperands => {
+                    if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG {
+                        reads.matched = true;
+                        reads.has_unknown = true;
+                    } else {
+                        reads.matched = true;
+                        push_unique(&mut reads.values, tok);
+                    }
+                }
+                GitPositionalMode::AllReadPaths => {
+                    if tok != "-" {
+                        reads.matched = true;
+                        if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG {
+                            reads.has_unknown = true;
+                        } else {
+                            push_unique(&mut reads.values, tok);
+                        }
+                    }
+                }
+                GitPositionalMode::FirstWritePath => {
+                    if positional_idx == 0 {
+                        writes.matched = true;
+                        if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG {
+                            writes.has_unknown = true;
+                        } else {
+                            push_unique(&mut writes.values, tok);
+                        }
+                    }
+                }
+                GitPositionalMode::AllWritePaths => {
+                    writes.matched = true;
+                    if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG {
+                        writes.has_unknown = true;
+                    } else {
+                        push_unique(&mut writes.values, tok);
+                    }
+                }
+                GitPositionalMode::CheckExternalReads => {
+                    if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG {
+                        reads.matched = true;
+                        reads.has_unknown = true;
+                    } else if is_external_fs_path(tok, workspace_root) {
+                        reads.matched = true;
+                        push_unique(&mut reads.values, tok);
+                    }
+                }
+                GitPositionalMode::CheckExternalWrites => {
+                    if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG {
+                        writes.matched = true;
+                        writes.has_unknown = true;
+                    } else if is_external_fs_path(tok, workspace_root) {
+                        writes.matched = true;
+                        push_unique(&mut writes.values, tok);
+                    }
+                }
+                GitPositionalMode::BranchOperands => {
+                    if !branch_list_mode || tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG {
+                        branch_mutating = true;
+                    }
+                }
+                GitPositionalMode::CloneDest => {
+                    if positional_idx == 1 {
+                        if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG {
+                            writes.matched = true;
+                            writes.has_unknown = true;
+                        } else if is_external_fs_path(tok, workspace_root) {
+                            writes.matched = true;
+                            push_unique(&mut writes.values, tok);
+                        }
+                    }
+                }
+                GitPositionalMode::None => {}
+            }
+            positional_idx += 1;
             i += 1;
             continue;
         }
+
+        if tok == "--" {
+            after_dd = true;
+            i += 1;
+            continue;
+        }
+
+        // Unconsumed dynamic arguments or spreads before the genuine `--` option terminator sit in
+        // option-capable positions and can inject arbitrary escalating flags (pagers, `--output`,
+        // `--exec`, `--exclude-from`, etc.), so fail closed to `Unknown` on EVERY Git subcommand.
+        if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG {
+            set_escalate(&mut escalate_unknown, "external-fs");
+            i += 1;
+            continue;
+        }
+
         if tok.starts_with("--") {
             let (raw_opt, attached) = match tok.split_once('=') {
                 Some((k, v)) => (k, Some(v)),
                 None => (tok, None),
             };
-            match resolve_git_long_prefix(raw_opt, GIT_INIT_LONG_OPTIONS) {
-                GitLongMatch::Matched(canon, GitOptKind::Bool) => {
+            match resolve_git_long_prefix(raw_opt, spec.options) {
+                GitLongMatch::Negated => {
                     if attached.is_some() {
-                        unrecognized = true;
-                        out.push(tail[i].clone());
-                    } else {
-                        out.push(canon.to_string());
+                        set_escalate(&mut escalate_unknown, "external-fs");
                     }
                     i += 1;
                 }
-                GitLongMatch::Negated(canon) => {
-                    if attached.is_some() {
-                        unrecognized = true;
-                        out.push(tail[i].clone());
-                    } else {
-                        out.push(canon);
+                GitLongMatch::Matched(opt) => {
+                    match opt.effect {
+                        GitOptEffect::Dangerous => {
+                            set_escalate(&mut escalate_unknown, "external:git");
+                        }
+                        GitOptEffect::EnablePositionalReads => positional_reads_enabled = true,
+                        GitOptEffect::GrepPattern => grep_has_explicit_pattern = true,
+                        GitOptEffect::GrepPatternFile => grep_has_explicit_pattern = true,
+                        GitOptEffect::BranchList => branch_list_mode = true,
+                        GitOptEffect::BranchMutate => branch_mutating = true,
+                        GitOptEffect::Safe | GitOptEffect::ReadPath | GitOptEffect::WritePath => {}
                     }
-                    i += 1;
-                }
-                GitLongMatch::Matched(canon, GitOptKind::OptionalEquals) => {
-                    match attached {
-                        Some(v) => out.push(format!("{canon}={v}")),
-                        None => out.push(canon.to_string()),
-                    }
-                    i += 1;
-                }
-                GitLongMatch::Matched(canon, GitOptKind::Value) => match attached {
-                    Some(v) => {
-                        out.push(format!("{canon}={v}"));
-                        i += 1;
-                    }
-                    None => {
-                        out.push(canon.to_string());
-                        i += 1;
-                        if let Some(next) = tail.get(i)
-                            && next != UNKNOWN_SPREAD_ARG
-                        {
-                            out.push(next.clone());
+                    match opt.syntax {
+                        GitOptSyntax::Bool => {
+                            if attached.is_some() {
+                                set_escalate(&mut escalate_unknown, "external-fs");
+                            }
                             i += 1;
                         }
+                        GitOptSyntax::OptionalEquals => {
+                            if let Some(val) = attached {
+                                record_opt_val(
+                                    opt.effect,
+                                    val,
+                                    &mut reads,
+                                    &mut writes,
+                                    &mut escalate_unknown,
+                                );
+                            }
+                            i += 1;
+                        }
+                        GitOptSyntax::Value => {
+                            if let Some(val) = attached {
+                                record_opt_val(
+                                    opt.effect,
+                                    val,
+                                    &mut reads,
+                                    &mut writes,
+                                    &mut escalate_unknown,
+                                );
+                                i += 1;
+                            } else if let Some(next) = tail.get(i + 1) {
+                                // Consume the required option argument BEFORE checking `--`.
+                                record_opt_val(
+                                    opt.effect,
+                                    next.as_str(),
+                                    &mut reads,
+                                    &mut writes,
+                                    &mut escalate_unknown,
+                                );
+                                i += 2;
+                            } else {
+                                set_escalate(&mut escalate_unknown, "external-fs");
+                                i += 1;
+                            }
+                        }
                     }
-                },
+                }
                 GitLongMatch::Unrecognized => {
-                    unrecognized = true;
-                    out.push(tail[i].clone());
+                    set_escalate(&mut escalate_unknown, "external-fs");
                     i += 1;
                 }
             }
             continue;
         }
+
         if tok.starts_with('-') && tok != "-" {
             let rest = &tok[1..];
-            let mut takes_next = false;
+            if spec.allow_numeric_short
+                && !rest.is_empty()
+                && rest.bytes().all(|b| b.is_ascii_digit())
+            {
+                i += 1;
+                continue;
+            }
+            let mut consumed_next = false;
             for (byte_pos, ch) in rest.char_indices() {
                 let after = &rest[byte_pos + ch.len_utf8()..];
-                match ch {
-                    'q' => {}
-                    'b' => {
-                        if after.is_empty() {
-                            takes_next = true;
-                        }
-                        break;
-                    }
-                    _ => {
-                        unrecognized = true;
-                        break;
-                    }
-                }
-            }
-            out.push(tail[i].clone());
-            i += 1;
-            if !unrecognized
-                && takes_next
-                && let Some(next) = tail.get(i)
-                && next != UNKNOWN_SPREAD_ARG
-            {
-                out.push(next.clone());
-                i += 1;
-            }
-            continue;
-        }
-        out.push(tail[i].clone());
-        i += 1;
-    }
-    (out, unrecognized)
-}
-
-/// Resolve unambiguous prefixes of declared path-bearing or effectful long flags on Git subcommands (such as `--output`, `--no-index`, `--ignore-revs-file`, `--contents`, `--open-files-in-pager`), reporting `true` when an abbreviated prefix is ambiguous across multiple tracked flags or an unrecognized `--<opt>=<val>` carries an external filesystem path.
-fn normalize_git_subcommand_path_flags(
-    tail: &[String],
-    path_long_flags: &[String],
-    value_flags: &BTreeSet<String>,
-    workspace_root: &str,
-) -> (Vec<String>, bool) {
-    let mut out = Vec::with_capacity(tail.len());
-    let mut escalate = false;
-    let mut i = 0;
-    while i < tail.len() {
-        let tok = tail[i].as_str();
-        if tok == "--" {
-            out.extend(tail[i..].iter().cloned());
-            break;
-        }
-        if tok.starts_with("--") {
-            let (raw_opt, attached) = match tok.split_once('=') {
-                Some((k, v)) => (k, Some(v)),
-                None => (tok, None),
-            };
-            let resolved =
-                if let Some(exact) = path_long_flags.iter().find(|f| f.as_str() == raw_opt) {
-                    Some(exact.as_str())
-                } else if raw_opt.len() >= 3 {
-                    let mut matches = path_long_flags
-                        .iter()
-                        .filter(|cand| cand.starts_with(raw_opt));
-                    match (matches.next(), matches.next()) {
-                        (Some(only), None) => Some(only.as_str()),
-                        (Some(_), Some(_)) => {
-                            escalate = true;
-                            None
-                        }
-                        (None, _) => None,
-                    }
-                } else {
-                    None
-                };
-            if let Some(canon) = resolved {
-                match attached {
-                    Some(v) => {
-                        out.push(format!("{canon}={v}"));
-                        i += 1;
-                    }
-                    None => {
-                        out.push(canon.to_string());
-                        i += 1;
-                        if value_flags.contains(canon)
-                            && let Some(next) = tail.get(i)
-                            && next != UNKNOWN_SPREAD_ARG
-                        {
-                            out.push(next.clone());
-                            i += 1;
-                        }
-                    }
-                }
-            } else {
-                if let Some(val) = attached
-                    && is_external_fs_path(val, workspace_root)
-                {
-                    escalate = true;
-                }
-                out.push(tail[i].clone());
-                i += 1;
-            }
-            continue;
-        }
-        out.push(tail[i].clone());
-        i += 1;
-    }
-    (out, escalate)
-}
-
-/// Return `true` when `git grep` enables `--open-files-in-pager` (`-O`), which launches an external pager/command.
-fn git_grep_opens_pager(tail: &[String]) -> bool {
-    for tok in tail {
-        if tok == "--" {
-            break;
-        }
-        if tok == "--open-files-in-pager" || tok.starts_with("--open-files-in-pager=") {
-            return true;
-        }
-        if tok.starts_with('-') && !tok.starts_with("--") && tok != "-" {
-            for ch in tok[1..].chars() {
-                if ch == 'O' {
-                    return true;
-                }
-                if ch == 'f' {
-                    // `-f<file>` consumes the rest of the short-option token as a filename.
+                let Some(opt) = spec.options.iter().find(|o| o.short == Some(ch)) else {
+                    set_escalate(&mut escalate_unknown, "external-fs");
                     break;
+                };
+                match opt.effect {
+                    GitOptEffect::Dangerous => set_escalate(&mut escalate_unknown, "external:git"),
+                    GitOptEffect::EnablePositionalReads => positional_reads_enabled = true,
+                    GitOptEffect::GrepPattern => grep_has_explicit_pattern = true,
+                    GitOptEffect::GrepPatternFile => grep_has_explicit_pattern = true,
+                    GitOptEffect::BranchList => branch_list_mode = true,
+                    GitOptEffect::BranchMutate => branch_mutating = true,
+                    GitOptEffect::Safe | GitOptEffect::ReadPath | GitOptEffect::WritePath => {}
+                }
+                match opt.syntax {
+                    GitOptSyntax::Bool => {
+                        if after.starts_with('=') {
+                            set_escalate(&mut escalate_unknown, "external-fs");
+                            break;
+                        }
+                    }
+                    GitOptSyntax::OptionalEquals => {
+                        if !after.is_empty() {
+                            let val = after.strip_prefix('=').unwrap_or(after);
+                            record_opt_val(
+                                opt.effect,
+                                val,
+                                &mut reads,
+                                &mut writes,
+                                &mut escalate_unknown,
+                            );
+                        }
+                        break;
+                    }
+                    GitOptSyntax::Value => {
+                        if !after.is_empty() {
+                            let val = after.strip_prefix('=').unwrap_or(after);
+                            record_opt_val(
+                                opt.effect,
+                                val,
+                                &mut reads,
+                                &mut writes,
+                                &mut escalate_unknown,
+                            );
+                        } else if let Some(next) = tail.get(i + 1) {
+                            // Consume the required option argument BEFORE checking `--`.
+                            record_opt_val(
+                                opt.effect,
+                                next.as_str(),
+                                &mut reads,
+                                &mut writes,
+                                &mut escalate_unknown,
+                            );
+                            consumed_next = true;
+                        } else {
+                            set_escalate(&mut escalate_unknown, "external-fs");
+                        }
+                        break;
+                    }
                 }
             }
+            i += if consumed_next { 2 } else { 1 };
+            continue;
         }
+
+        // Positional operand before `--`.
+        match spec.positionals {
+            GitPositionalMode::DiffImplicitExternal => {
+                if positional_reads_enabled || is_external_fs_path(tok, workspace_root) {
+                    reads.matched = true;
+                    push_unique(&mut reads.values, tok);
+                }
+            }
+            GitPositionalMode::GrepOperands => {
+                if tok != "(" && tok != ")" {
+                    let is_pattern = !grep_has_explicit_pattern && positional_idx == 0;
+                    if !is_pattern
+                        && (positional_reads_enabled || is_external_fs_path(tok, workspace_root))
+                    {
+                        reads.matched = true;
+                        push_unique(&mut reads.values, tok);
+                    }
+                    positional_idx += 1;
+                }
+                i += 1;
+                continue;
+            }
+            GitPositionalMode::AllReadPaths => {
+                if tok != "-" {
+                    reads.matched = true;
+                    push_unique(&mut reads.values, tok);
+                }
+            }
+            GitPositionalMode::FirstWritePath => {
+                if positional_idx == 0 {
+                    writes.matched = true;
+                    push_unique(&mut writes.values, tok);
+                }
+            }
+            GitPositionalMode::AllWritePaths => {
+                writes.matched = true;
+                push_unique(&mut writes.values, tok);
+            }
+            GitPositionalMode::CheckExternalReads => {
+                if is_external_fs_path(tok, workspace_root) {
+                    reads.matched = true;
+                    push_unique(&mut reads.values, tok);
+                }
+            }
+            GitPositionalMode::CheckExternalWrites => {
+                if is_external_fs_path(tok, workspace_root) {
+                    writes.matched = true;
+                    push_unique(&mut writes.values, tok);
+                }
+            }
+            GitPositionalMode::BranchOperands => {
+                if !branch_list_mode {
+                    branch_mutating = true;
+                }
+            }
+            GitPositionalMode::CloneDest => {
+                if positional_idx == 1 && is_external_fs_path(tok, workspace_root) {
+                    writes.matched = true;
+                    push_unique(&mut writes.values, tok);
+                }
+            }
+            GitPositionalMode::None => {}
+        }
+        positional_idx += 1;
+        i += 1;
     }
-    false
+
+    GitScanResult {
+        reads,
+        writes,
+        escalate_unknown,
+        branch_mutating,
+    }
+}
+
+use GitOptEffect as GEff;
+use GitOptSyntax as GSyn;
+
+const GIT_STATUS_OPTS: &[GitOptDef] = &[
+    git_opt("--short", Some('s'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--branch", Some('b'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--show-stash", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--porcelain", None, GSyn::OptionalEquals, GEff::Safe, true),
+    git_opt("--long", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--verbose", Some('v'), GSyn::Bool, GEff::Safe, true),
+    git_opt(
+        "--untracked-files",
+        Some('u'),
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        true,
+    ),
+    git_opt("--ignored", None, GSyn::OptionalEquals, GEff::Safe, true),
+    git_opt(
+        "--ignore-submodules",
+        None,
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        true,
+    ),
+    git_opt("--column", None, GSyn::OptionalEquals, GEff::Safe, true),
+    git_opt("--ahead-behind", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--renames", None, GSyn::Bool, GEff::Safe, true),
+    git_opt(
+        "--find-renames",
+        Some('M'),
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        true,
+    ),
+    git_opt("--null", Some('z'), GSyn::Bool, GEff::Safe, true),
+];
+
+const GIT_DIFF_OPTS: &[GitOptDef] = &[
+    git_opt("", Some('O'), GSyn::Value, GEff::ReadPath, false),
+    git_opt("--output", None, GSyn::Value, GEff::WritePath, true),
+    git_opt(
+        "--no-index",
+        None,
+        GSyn::Bool,
+        GEff::EnablePositionalReads,
+        false,
+    ),
+    git_opt("--ext-diff", None, GSyn::Bool, GEff::Dangerous, true),
+    git_opt("--textconv", None, GSyn::Bool, GEff::Dangerous, true),
+    git_opt("--patch", Some('p'), GSyn::Bool, GEff::Safe, true),
+    git_opt("", Some('u'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--raw", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--patch-with-raw", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--patch-with-stat", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--stat", None, GSyn::OptionalEquals, GEff::Safe, true),
+    git_opt("--numstat", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--shortstat", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--compact-summary", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--dirstat", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--cumulative", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--summary", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--name-only", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--name-status", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--submodule", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--color", None, GSyn::OptionalEquals, GEff::Safe, true),
+    git_opt(
+        "--color-moved",
+        None,
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        true,
+    ),
+    git_opt(
+        "--color-moved-ws",
+        None,
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        true,
+    ),
+    git_opt("--word-diff", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--word-diff-regex", None, GSyn::Value, GEff::Safe, false),
+    git_opt(
+        "--color-words",
+        None,
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("--check", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--ws-error-highlight", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--full-index", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--binary", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--abbrev", None, GSyn::OptionalEquals, GEff::Safe, true),
+    git_opt(
+        "--break-rewrites",
+        Some('B'),
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        false,
+    ),
+    git_opt(
+        "--find-renames",
+        Some('M'),
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        true,
+    ),
+    git_opt("--renames", None, GSyn::Bool, GEff::Safe, true),
+    git_opt(
+        "--find-copies",
+        Some('C'),
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("--find-copies-harder", None, GSyn::Bool, GEff::Safe, false),
+    git_opt(
+        "--irreversible-delete",
+        Some('D'),
+        GSyn::Bool,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("", Some('R'), GSyn::Bool, GEff::Safe, false),
+    git_opt("", Some('s'), GSyn::Bool, GEff::Safe, false),
+    git_opt("", Some('z'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--relative", None, GSyn::OptionalEquals, GEff::Safe, true),
+    git_opt("--text", Some('a'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--ignore-cr-at-eol", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--ignore-space-at-eol", None, GSyn::Bool, GEff::Safe, false),
+    git_opt(
+        "--ignore-space-change",
+        Some('b'),
+        GSyn::Bool,
+        GEff::Safe,
+        false,
+    ),
+    git_opt(
+        "--ignore-all-space",
+        Some('w'),
+        GSyn::Bool,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("--ignore-blank-lines", None, GSyn::Bool, GEff::Safe, false),
+    git_opt(
+        "--ignore-matching-lines",
+        Some('I'),
+        GSyn::Value,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("--inter-hunk-context", None, GSyn::Value, GEff::Safe, false),
+    git_opt(
+        "--function-context",
+        Some('W'),
+        GSyn::Bool,
+        GEff::Safe,
+        true,
+    ),
+    git_opt("--exit-code", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--quiet", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--cached", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--staged", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--merge-base", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--no-prefix", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--default-prefix", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--src-prefix", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--dst-prefix", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--line-prefix", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--minimal", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--patience", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--histogram", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--diff-algorithm", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--diff-filter", None, GSyn::Value, GEff::Safe, false),
+    git_opt("", Some('S'), GSyn::Value, GEff::Safe, false),
+    git_opt("", Some('G'), GSyn::Value, GEff::Safe, false),
+    git_opt("", Some('l'), GSyn::Value, GEff::Safe, false),
+    git_opt(
+        "--unified",
+        Some('U'),
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("--pickaxe-all", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--pickaxe-regex", None, GSyn::Bool, GEff::Safe, false),
+    git_opt(
+        "--ignore-submodules",
+        None,
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("--base", Some('1'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--ours", Some('2'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--theirs", Some('3'), GSyn::Bool, GEff::Safe, false),
+    git_opt("", Some('0'), GSyn::Bool, GEff::Safe, false),
+    git_opt("", Some('c'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--cc", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--combined-all-paths", None, GSyn::Bool, GEff::Safe, false),
+];
+
+const GIT_LOG_SHOW_OPTS: &[GitOptDef] = &[
+    git_opt("", Some('O'), GSyn::Value, GEff::ReadPath, false),
+    git_opt("--output", None, GSyn::Value, GEff::WritePath, true),
+    git_opt("--ext-diff", None, GSyn::Bool, GEff::Dangerous, true),
+    git_opt("--textconv", None, GSyn::Bool, GEff::Dangerous, true),
+    git_opt("--max-count", Some('n'), GSyn::Value, GEff::Safe, false),
+    git_opt("--skip", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--since", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--after", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--until", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--before", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--author", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--committer", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--grep", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--all-match", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--invert-grep", None, GSyn::Bool, GEff::Safe, false),
+    git_opt(
+        "--regexp-ignore-case",
+        Some('i'),
+        GSyn::Bool,
+        GEff::Safe,
+        false,
+    ),
+    git_opt(
+        "--extended-regexp",
+        Some('E'),
+        GSyn::Bool,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("--fixed-strings", Some('F'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--perl-regexp", Some('P'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--oneline", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--format", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--pretty", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--abbrev-commit", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--graph", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--decorate", None, GSyn::OptionalEquals, GEff::Safe, true),
+    git_opt("--decorate-refs", None, GSyn::Value, GEff::Safe, true),
+    git_opt(
+        "--decorate-refs-exclude",
+        None,
+        GSyn::Value,
+        GEff::Safe,
+        true,
+    ),
+    git_opt("--patch", Some('p'), GSyn::Bool, GEff::Safe, true),
+    git_opt("", Some('u'), GSyn::Bool, GEff::Safe, false),
+    git_opt("", Some('s'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--raw", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--stat", None, GSyn::OptionalEquals, GEff::Safe, true),
+    git_opt("--numstat", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--shortstat", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--summary", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--name-only", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--name-status", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--quiet", Some('q'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--color", None, GSyn::OptionalEquals, GEff::Safe, true),
+    git_opt("--all", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--branches", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--tags", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--remotes", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--glob", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--exclude", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--first-parent", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--merges", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--reverse", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--topo-order", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--date-order", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--author-date-order", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--date", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--follow", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--full-diff", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--full-index", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--binary", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--abbrev", None, GSyn::OptionalEquals, GEff::Safe, true),
+    git_opt("--parents", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--children", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--left-right", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--cherry-pick", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--cherry-mark", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--cherry", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--boundary", None, GSyn::Bool, GEff::Safe, false),
+    git_opt(
+        "--ancestry-path",
+        None,
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("--full-history", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--dense", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--sparse", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--simplify-merges", None, GSyn::Bool, GEff::Safe, false),
+    git_opt(
+        "--simplify-by-decoration",
+        None,
+        GSyn::Bool,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("--diff-filter", None, GSyn::Value, GEff::Safe, false),
+    git_opt("", Some('S'), GSyn::Value, GEff::Safe, false),
+    git_opt("", Some('G'), GSyn::Value, GEff::Safe, false),
+    git_opt("", Some('L'), GSyn::Value, GEff::Safe, false),
+    git_opt(
+        "--unified",
+        Some('U'),
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        false,
+    ),
+    git_opt(
+        "--ignore-all-space",
+        Some('w'),
+        GSyn::Bool,
+        GEff::Safe,
+        false,
+    ),
+    git_opt(
+        "--ignore-space-change",
+        Some('b'),
+        GSyn::Bool,
+        GEff::Safe,
+        false,
+    ),
+    git_opt(
+        "--find-renames",
+        Some('M'),
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        true,
+    ),
+    git_opt("--renames", None, GSyn::Bool, GEff::Safe, true),
+    git_opt(
+        "--find-copies",
+        Some('C'),
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("--notes", None, GSyn::OptionalEquals, GEff::Safe, true),
+    git_opt("--standard-notes", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--show-signature", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--use-mailmap", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--mailmap", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("", Some('z'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--no-walk", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--do-walk", None, GSyn::Bool, GEff::Safe, false),
+];
+
+const GIT_GREP_OPTS: &[GitOptDef] = &[
+    git_opt("", Some('e'), GSyn::Value, GEff::GrepPattern, false),
+    git_opt("", Some('f'), GSyn::Value, GEff::GrepPatternFile, false),
+    git_opt(
+        "--open-files-in-pager",
+        Some('O'),
+        GSyn::OptionalEquals,
+        GEff::Dangerous,
+        true,
+    ),
+    git_opt("--textconv", None, GSyn::Bool, GEff::Dangerous, true),
+    git_opt("--ext-grep", None, GSyn::Bool, GEff::Dangerous, true),
+    git_opt(
+        "--no-index",
+        None,
+        GSyn::Bool,
+        GEff::EnablePositionalReads,
+        false,
+    ),
+    git_opt(
+        "--untracked",
+        None,
+        GSyn::Bool,
+        GEff::EnablePositionalReads,
+        true,
+    ),
+    git_opt("--index", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--cached", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--exclude-standard", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--recurse-submodules", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--invert-match", Some('v'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--ignore-case", Some('i'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--word-regexp", Some('w'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--text", Some('a'), GSyn::Bool, GEff::Safe, true),
+    git_opt("", Some('I'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--recursive", Some('r'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--max-depth", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--extended-regexp", Some('E'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--basic-regexp", Some('G'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--fixed-strings", Some('F'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--perl-regexp", Some('P'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--line-number", Some('n'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--column", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("", Some('h'), GSyn::Bool, GEff::Safe, false),
+    git_opt("", Some('H'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--full-name", None, GSyn::Bool, GEff::Safe, true),
+    git_opt(
+        "--files-with-matches",
+        Some('l'),
+        GSyn::Bool,
+        GEff::Safe,
+        true,
+    ),
+    git_opt("--name-only", None, GSyn::Bool, GEff::Safe, true),
+    git_opt(
+        "--files-without-match",
+        Some('L'),
+        GSyn::Bool,
+        GEff::Safe,
+        true,
+    ),
+    git_opt("--null", Some('z'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--only-matching", Some('o'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--count", Some('c'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--color", None, GSyn::OptionalEquals, GEff::Safe, true),
+    git_opt("--break", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--heading", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--context", Some('C'), GSyn::Value, GEff::Safe, true),
+    git_opt(
+        "--before-context",
+        Some('B'),
+        GSyn::Value,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("--after-context", Some('A'), GSyn::Value, GEff::Safe, false),
+    git_opt("--threads", None, GSyn::Value, GEff::Safe, true),
+    git_opt("--show-function", Some('p'), GSyn::Bool, GEff::Safe, true),
+    git_opt(
+        "--function-context",
+        Some('W'),
+        GSyn::Bool,
+        GEff::Safe,
+        true,
+    ),
+    git_opt("--and", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--or", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--not", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--quiet", Some('q'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--all-match", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--max-count", Some('m'), GSyn::Value, GEff::Safe, true),
+    git_opt("--parent-basename", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--debug", None, GSyn::Bool, GEff::Safe, false),
+];
+
+const GIT_LS_FILES_OPTS: &[GitOptDef] = &[
+    git_opt(
+        "--exclude-from",
+        Some('X'),
+        GSyn::Value,
+        GEff::ReadPath,
+        false,
+    ),
+    git_opt(
+        "--exclude-per-directory",
+        None,
+        GSyn::Value,
+        GEff::ReadPath,
+        true,
+    ),
+    git_opt("--exclude", Some('x'), GSyn::Value, GEff::Safe, false),
+    git_opt("--exclude-standard", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--cached", Some('c'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--deleted", Some('d'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--modified", Some('m'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--others", Some('o'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--ignored", Some('i'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--stage", Some('s'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--killed", Some('k'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--unmerged", Some('u'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--directory", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--empty-directory", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--eol", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--full-name", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--recurse-submodules", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--error-unmatch", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--with-tree", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--abbrev", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--debug", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--deduplicate", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--sparse", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--format", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--resolve-undo", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("", Some('z'), GSyn::Bool, GEff::Safe, false),
+    git_opt("", Some('t'), GSyn::Bool, GEff::Safe, false),
+    git_opt("", Some('v'), GSyn::Bool, GEff::Safe, false),
+    git_opt("", Some('f'), GSyn::Bool, GEff::Safe, false),
+];
+
+const GIT_BLAME_OPTS: &[GitOptDef] = &[
+    git_opt(
+        "--ignore-revs-file",
+        None,
+        GSyn::Value,
+        GEff::ReadPath,
+        true,
+    ),
+    git_opt("", Some('S'), GSyn::Value, GEff::ReadPath, false),
+    git_opt("--contents", None, GSyn::Value, GEff::ReadPath, true),
+    git_opt("--output", None, GSyn::Value, GEff::WritePath, true),
+    git_opt("--textconv", None, GSyn::Bool, GEff::Dangerous, true),
+    git_opt("--ignore-rev", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--root", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--show-stats", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--reverse", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--porcelain", Some('p'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--line-porcelain", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--incremental", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--encoding", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--date", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--show-name", Some('f'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--show-number", Some('n'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--show-email", Some('e'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--abbrev", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--score-debug", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--color-lines", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--color-by-age", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--progress", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--minimal", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--first-parent", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--blank-boundary", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("", Some('L'), GSyn::Value, GEff::Safe, false),
+    git_opt("", Some('M'), GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("", Some('C'), GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("", Some('b'), GSyn::Bool, GEff::Safe, false),
+    git_opt("", Some('l'), GSyn::Bool, GEff::Safe, false),
+    git_opt("", Some('t'), GSyn::Bool, GEff::Safe, false),
+    git_opt("", Some('w'), GSyn::Bool, GEff::Safe, false),
+    git_opt("", Some('h'), GSyn::Bool, GEff::Safe, false),
+    git_opt("", Some('c'), GSyn::Bool, GEff::Safe, false),
+    git_opt("", Some('s'), GSyn::Bool, GEff::Safe, false),
+];
+
+const GIT_REV_LIST_OPTS: &[GitOptDef] = &[
+    git_opt("--output", None, GSyn::Value, GEff::WritePath, true),
+    git_opt("--max-count", Some('n'), GSyn::Value, GEff::Safe, false),
+    git_opt("--skip", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--since", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--after", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--until", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--before", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--max-age", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--min-age", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--author", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--committer", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--grep", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--all-match", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--invert-grep", None, GSyn::Bool, GEff::Safe, false),
+    git_opt(
+        "--regexp-ignore-case",
+        Some('i'),
+        GSyn::Bool,
+        GEff::Safe,
+        false,
+    ),
+    git_opt(
+        "--extended-regexp",
+        Some('E'),
+        GSyn::Bool,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("--fixed-strings", Some('F'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--perl-regexp", Some('P'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--remove-empty", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--merges", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--min-parents", None, GSyn::Value, GEff::Safe, true),
+    git_opt("--max-parents", None, GSyn::Value, GEff::Safe, true),
+    git_opt("--first-parent", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--not", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--all", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--branches", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--tags", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--remotes", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--glob", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--exclude", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--exclude-hidden", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--reflog", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--indexed-objects", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--stdin", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--quiet", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--objects", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--objects-edge", None, GSyn::Bool, GEff::Safe, false),
+    git_opt(
+        "--objects-edge-aggressive",
+        None,
+        GSyn::Bool,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("--in-commit-order", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--unpacked", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--header", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--parents", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--children", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--timestamp", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--left-right", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--left-only", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--right-only", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--cherry-mark", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--cherry-pick", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--cherry", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--count", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--graph", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--reverse", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--topo-order", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--date-order", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--author-date-order", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--boundary", None, GSyn::Bool, GEff::Safe, false),
+    git_opt(
+        "--ancestry-path",
+        None,
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("--full-history", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--dense", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--sparse", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--simplify-merges", None, GSyn::Bool, GEff::Safe, false),
+    git_opt(
+        "--simplify-by-decoration",
+        None,
+        GSyn::Bool,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("--abbrev-commit", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--oneline", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--format", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--pretty", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--abbrev", None, GSyn::OptionalEquals, GEff::Safe, true),
+    git_opt("--no-walk", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--do-walk", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--missing", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--filter", None, GSyn::Value, GEff::Safe, false),
+    git_opt(
+        "--filter-print-omitted",
+        None,
+        GSyn::Bool,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("--use-bitmap-index", None, GSyn::Bool, GEff::Safe, false),
+    git_opt(
+        "--disk-usage",
+        None,
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        false,
+    ),
+];
+
+const GIT_SHORTLOG_OPTS: &[GitOptDef] = &[
+    git_opt("--output", None, GSyn::Value, GEff::WritePath, true),
+    git_opt("--numbered", Some('n'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--summary", Some('s'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--email", Some('e'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--format", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--group", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--committer", Some('c'), GSyn::Bool, GEff::Safe, false),
+    git_opt("", Some('w'), GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--max-count", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--all", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--branches", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--tags", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--remotes", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--since", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--until", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--merges", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--first-parent", None, GSyn::Bool, GEff::Safe, false),
+];
+
+const GIT_REV_PARSE_OPTS: &[GitOptDef] = &[
+    git_opt(
+        "--resolve-git-dir",
+        None,
+        GSyn::Value,
+        GEff::ReadPath,
+        false,
+    ),
+    git_opt("--parseopt", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--sq-quote", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--revs-only", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--no-revs", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--flags", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--default", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--prefix", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--verify", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--quiet", Some('q'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--sq", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--short", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--not", None, GSyn::Bool, GEff::Safe, false),
+    git_opt(
+        "--abbrev-ref",
+        None,
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("--symbolic", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--symbolic-full-name", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--all", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--branches", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--tags", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--remotes", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--glob", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--exclude", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--exclude-hidden", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--disambiguate", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--local-env-vars", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--path-format", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--git-dir", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--git-common-dir", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--git-path", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--show-toplevel", None, GSyn::Bool, GEff::Safe, false),
+    git_opt(
+        "--show-superproject-working-tree",
+        None,
+        GSyn::Bool,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("--shared-index-path", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--absolute-git-dir", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--is-inside-git-dir", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--is-inside-work-tree", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--is-bare-repository", None, GSyn::Bool, GEff::Safe, false),
+    git_opt(
+        "--is-shallow-repository",
+        None,
+        GSyn::Bool,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("--show-cdup", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--show-prefix", None, GSyn::Bool, GEff::Safe, false),
+    git_opt(
+        "--show-object-format",
+        None,
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("--show-ref-format", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--since", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--after", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--until", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--before", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--end-of-options", None, GSyn::Bool, GEff::Safe, false),
+];
+
+const GIT_LS_TREE_OPTS: &[GitOptDef] = &[
+    git_opt("", Some('d'), GSyn::Bool, GEff::Safe, false),
+    git_opt("", Some('r'), GSyn::Bool, GEff::Safe, false),
+    git_opt("", Some('t'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--long", Some('l'), GSyn::Bool, GEff::Safe, false),
+    git_opt("", Some('z'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--name-only", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--name-status", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--object-only", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--full-name", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--full-tree", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--abbrev", None, GSyn::OptionalEquals, GEff::Safe, true),
+    git_opt("--format", None, GSyn::Value, GEff::Safe, false),
+];
+
+const GIT_DESCRIBE_OPTS: &[GitOptDef] = &[
+    git_opt("--dirty", None, GSyn::OptionalEquals, GEff::Safe, true),
+    git_opt("--broken", None, GSyn::OptionalEquals, GEff::Safe, true),
+    git_opt("--all", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--tags", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--contains", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--abbrev", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--candidates", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--exact-match", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--debug", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--long", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--match", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--exclude", None, GSyn::Value, GEff::Safe, true),
+    git_opt("--always", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--first-parent", None, GSyn::Bool, GEff::Safe, false),
+];
+
+const GIT_CAT_FILE_OPTS: &[GitOptDef] = &[
+    git_opt("--textconv", None, GSyn::Bool, GEff::Dangerous, false),
+    git_opt("--filters", None, GSyn::Bool, GEff::Dangerous, false),
+    git_opt("", Some('t'), GSyn::Bool, GEff::Safe, false),
+    git_opt("", Some('s'), GSyn::Bool, GEff::Safe, false),
+    git_opt("", Some('e'), GSyn::Bool, GEff::Safe, false),
+    git_opt("", Some('p'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--allow-unknown-type", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--batch", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt(
+        "--batch-check",
+        None,
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("--batch-command", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--batch-all-objects", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--buffer", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--unordered", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--follow-symlinks", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("", Some('z'), GSyn::Bool, GEff::Safe, false),
+    git_opt("", Some('Z'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--use-mailmap", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--mailmap", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--path", None, GSyn::Value, GEff::Safe, true),
+];
+
+const GIT_MERGE_BASE_OPTS: &[GitOptDef] = &[
+    git_opt("--all", Some('a'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--octopus", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--independent", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--is-ancestor", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--fork-point", None, GSyn::Bool, GEff::Safe, false),
+];
+
+const GIT_BRANCH_OPTS: &[GitOptDef] = &[
+    git_opt("--list", None, GSyn::Bool, GEff::BranchList, false),
+    git_opt("--show-current", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--all", Some('a'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--remotes", Some('r'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--verbose", Some('v'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--ignore-case", Some('i'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--quiet", Some('q'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--color", None, GSyn::OptionalEquals, GEff::Safe, true),
+    git_opt("--column", None, GSyn::OptionalEquals, GEff::Safe, true),
+    git_opt("--abbrev", None, GSyn::OptionalEquals, GEff::Safe, true),
+    git_opt("--merged", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--no-merged", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--contains", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt(
+        "--no-contains",
+        None,
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("--points-at", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--sort", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--format", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--omit-empty", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--delete", Some('d'), GSyn::Bool, GEff::BranchMutate, false),
+    git_opt("", Some('D'), GSyn::Bool, GEff::BranchMutate, false),
+    git_opt("--move", Some('m'), GSyn::Bool, GEff::BranchMutate, false),
+    git_opt("", Some('M'), GSyn::Bool, GEff::BranchMutate, false),
+    git_opt("--copy", Some('c'), GSyn::Bool, GEff::BranchMutate, false),
+    git_opt("", Some('C'), GSyn::Bool, GEff::BranchMutate, false),
+    git_opt("--force", Some('f'), GSyn::Bool, GEff::BranchMutate, true),
+    git_opt(
+        "--track",
+        Some('t'),
+        GSyn::OptionalEquals,
+        GEff::BranchMutate,
+        true,
+    ),
+    git_opt(
+        "--set-upstream-to",
+        Some('u'),
+        GSyn::Value,
+        GEff::BranchMutate,
+        false,
+    ),
+    git_opt(
+        "--unset-upstream",
+        None,
+        GSyn::Bool,
+        GEff::BranchMutate,
+        false,
+    ),
+    git_opt(
+        "--edit-description",
+        None,
+        GSyn::Bool,
+        GEff::BranchMutate,
+        false,
+    ),
+    git_opt(
+        "--create-reflog",
+        Some('l'),
+        GSyn::Bool,
+        GEff::BranchMutate,
+        true,
+    ),
+    git_opt(
+        "--recurse-submodules",
+        None,
+        GSyn::Bool,
+        GEff::BranchMutate,
+        true,
+    ),
+];
+
+const GIT_ADD_OPTS: &[GitOptDef] = &[
+    git_opt(
+        "--pathspec-from-file",
+        None,
+        GSyn::Value,
+        GEff::ReadPath,
+        true,
+    ),
+    git_opt("--pathspec-file-nul", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--edit", Some('e'), GSyn::Bool, GEff::Dangerous, false),
+    git_opt("--dry-run", Some('n'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--verbose", Some('v'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--force", Some('f'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--interactive", Some('i'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--patch", Some('p'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--update", Some('u'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--all", Some('A'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--ignore-removal", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--intent-to-add", Some('N'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--refresh", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--ignore-errors", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--ignore-missing", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--renormalize", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--sparse", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--chmod", None, GSyn::Value, GEff::Safe, true),
+    git_opt("--unified", Some('U'), GSyn::Value, GEff::Safe, false),
+    git_opt("--inter-hunk-context", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--auto-advance", None, GSyn::Bool, GEff::Safe, true),
+];
+
+const GIT_COMMIT_OPTS: &[GitOptDef] = &[
+    git_opt("--file", Some('F'), GSyn::Value, GEff::ReadPath, true),
+    git_opt("--template", Some('t'), GSyn::Value, GEff::ReadPath, true),
+    git_opt(
+        "--pathspec-from-file",
+        None,
+        GSyn::Value,
+        GEff::ReadPath,
+        true,
+    ),
+    git_opt("--pathspec-file-nul", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--message", Some('m'), GSyn::Value, GEff::Safe, true),
+    git_opt("--reuse-message", Some('C'), GSyn::Value, GEff::Safe, false),
+    git_opt(
+        "--reedit-message",
+        Some('c'),
+        GSyn::Value,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("--fixup", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--squash", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--author", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--date", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--cleanup", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--trailer", None, GSyn::Value, GEff::Safe, false),
+    git_opt(
+        "--gpg-sign",
+        Some('S'),
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        true,
+    ),
+    git_opt(
+        "--untracked-files",
+        Some('u'),
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        true,
+    ),
+    git_opt("--all", Some('a'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--patch", Some('p'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--interactive", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--reset-author", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--short", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--branch", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--porcelain", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--long", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--null", Some('z'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--edit", Some('e'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--amend", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--post-rewrite", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--include", Some('i'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--only", Some('o'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--status", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--quiet", Some('q'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--verbose", Some('v'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--dry-run", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--allow-empty", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--allow-empty-message", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--verify", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("", Some('n'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--signoff", Some('s'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--ahead-behind", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--unified", Some('U'), GSyn::Value, GEff::Safe, false),
+    git_opt("--inter-hunk-context", None, GSyn::Value, GEff::Safe, false),
+];
+
+const GIT_APPLY_OPTS: &[GitOptDef] = &[
+    git_opt(
+        "--build-fake-ancestor",
+        None,
+        GSyn::Value,
+        GEff::WritePath,
+        true,
+    ),
+    git_opt("--directory", None, GSyn::Value, GEff::WritePath, true),
+    git_opt("--unsafe-paths", None, GSyn::Bool, GEff::Dangerous, true),
+    git_opt("", Some('p'), GSyn::Value, GEff::Safe, false),
+    git_opt("", Some('C'), GSyn::Value, GEff::Safe, false),
+    git_opt("--exclude", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--include", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--whitespace", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--stat", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--numstat", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--summary", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--check", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--index", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--cached", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--intent-to-add", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--3way", Some('3'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--reverse", Some('R'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--reject", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("", Some('z'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--unidiff-zero", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--apply", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--no-add", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--binary", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--ignore-space-change", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--ignore-whitespace", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--inaccurate-eof", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--verbose", Some('v'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--quiet", Some('q'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--recount", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--allow-empty", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--allow-overlap", None, GSyn::Bool, GEff::Safe, true),
+];
+
+const GIT_INIT_OPTS: &[GitOptDef] = &[
+    git_opt("--template", None, GSyn::Value, GEff::ReadPath, true),
+    git_opt(
+        "--separate-git-dir",
+        None,
+        GSyn::Value,
+        GEff::WritePath,
+        true,
+    ),
+    git_opt("--quiet", Some('q'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--bare", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--initial-branch", Some('b'), GSyn::Value, GEff::Safe, true),
+    git_opt("--object-format", None, GSyn::Value, GEff::Safe, true),
+    git_opt("--ref-format", None, GSyn::Value, GEff::Safe, true),
+    git_opt("--shared", None, GSyn::OptionalEquals, GEff::Safe, true),
+];
+
+const GIT_RESET_OPTS: &[GitOptDef] = &[
+    git_opt(
+        "--pathspec-from-file",
+        None,
+        GSyn::Value,
+        GEff::ReadPath,
+        true,
+    ),
+    git_opt("--pathspec-file-nul", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--soft", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--mixed", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--hard", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--merge", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--keep", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--quiet", Some('q'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--patch", Some('p'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--intent-to-add", Some('N'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--refresh", None, GSyn::Bool, GEff::Safe, true),
+    git_opt(
+        "--recurse-submodules",
+        None,
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        true,
+    ),
+];
+
+const GIT_CLEAN_OPTS: &[GitOptDef] = &[
+    git_opt("", Some('d'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--force", Some('f'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--interactive", Some('i'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--dry-run", Some('n'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--quiet", Some('q'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--exclude", Some('e'), GSyn::Value, GEff::Safe, false),
+    git_opt("", Some('x'), GSyn::Bool, GEff::Safe, false),
+    git_opt("", Some('X'), GSyn::Bool, GEff::Safe, false),
+];
+
+const GIT_REBASE_OPTS: &[GitOptDef] = &[
+    git_opt("--exec", Some('x'), GSyn::Value, GEff::Dangerous, true),
+    git_opt("--onto", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--keep-base", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--root", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--interactive", Some('i'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--continue", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--abort", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--skip", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--quit", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--edit-todo", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--show-current-patch", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--autostash", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--autosquash", None, GSyn::Bool, GEff::Safe, true),
+    git_opt(
+        "--rebase-merges",
+        None,
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        true,
+    ),
+    git_opt("--update-refs", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--quiet", Some('q'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--verbose", Some('v'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--stat", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("", Some('n'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--verify", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--force-rebase", Some('f'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--fork-point", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--strategy", Some('s'), GSyn::Value, GEff::Safe, false),
+    git_opt(
+        "--strategy-option",
+        Some('X'),
+        GSyn::Value,
+        GEff::Safe,
+        false,
+    ),
+    git_opt(
+        "--gpg-sign",
+        Some('S'),
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        true,
+    ),
+    git_opt("--signoff", None, GSyn::Bool, GEff::Safe, true),
+    git_opt(
+        "--committer-date-is-author-date",
+        None,
+        GSyn::Bool,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("--ignore-date", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--reset-author-date", None, GSyn::Bool, GEff::Safe, false),
+    git_opt(
+        "--reschedule-failed-exec",
+        None,
+        GSyn::Bool,
+        GEff::Safe,
+        true,
+    ),
+    git_opt("--reapply-cherry-picks", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--empty", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--apply", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--merge", Some('m'), GSyn::Bool, GEff::Safe, false),
+];
+
+const GIT_CHECKOUT_OPTS: &[GitOptDef] = &[
+    git_opt(
+        "--pathspec-from-file",
+        None,
+        GSyn::Value,
+        GEff::ReadPath,
+        true,
+    ),
+    git_opt("--pathspec-file-nul", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--quiet", Some('q'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--force", Some('f'), GSyn::Bool, GEff::Safe, true),
+    git_opt("", Some('b'), GSyn::Value, GEff::Safe, false),
+    git_opt("", Some('B'), GSyn::Value, GEff::Safe, false),
+    git_opt("--orphan", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--track", Some('t'), GSyn::OptionalEquals, GEff::Safe, true),
+    git_opt("", Some('l'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--detach", Some('d'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--merge", Some('m'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--conflict", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--patch", Some('p'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--ours", Some('2'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--theirs", Some('3'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--guess", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--overlay", None, GSyn::Bool, GEff::Safe, true),
+    git_opt(
+        "--recurse-submodules",
+        None,
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        true,
+    ),
+    git_opt("--progress", None, GSyn::Bool, GEff::Safe, true),
+    git_opt(
+        "--ignore-other-worktrees",
+        None,
+        GSyn::Bool,
+        GEff::Safe,
+        false,
+    ),
+    git_opt(
+        "--ignore-skip-worktree-bits",
+        None,
+        GSyn::Bool,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("--unified", Some('U'), GSyn::Value, GEff::Safe, false),
+    git_opt("--inter-hunk-context", None, GSyn::Value, GEff::Safe, false),
+];
+
+const GIT_SWITCH_OPTS: &[GitOptDef] = &[
+    git_opt("--create", Some('c'), GSyn::Value, GEff::Safe, false),
+    git_opt("--force-create", Some('C'), GSyn::Value, GEff::Safe, false),
+    git_opt("--detach", Some('d'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--force", Some('f'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--discard-changes", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--merge", Some('m'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--conflict", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--quiet", Some('q'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--progress", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--track", Some('t'), GSyn::OptionalEquals, GEff::Safe, true),
+    git_opt("--guess", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--orphan", None, GSyn::Value, GEff::Safe, false),
+    git_opt(
+        "--ignore-other-worktrees",
+        None,
+        GSyn::Bool,
+        GEff::Safe,
+        false,
+    ),
+    git_opt(
+        "--recurse-submodules",
+        None,
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        true,
+    ),
+];
+
+const GIT_MERGE_OPTS: &[GitOptDef] = &[
+    git_opt("--file", Some('F'), GSyn::Value, GEff::ReadPath, false),
+    git_opt("", Some('m'), GSyn::Value, GEff::Safe, false),
+    git_opt("--edit", Some('e'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--commit", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--ff", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--ff-only", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--squash", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--stat", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("", Some('n'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--log", None, GSyn::OptionalEquals, GEff::Safe, true),
+    git_opt("--signoff", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--strategy", Some('s'), GSyn::Value, GEff::Safe, false),
+    git_opt(
+        "--strategy-option",
+        Some('X'),
+        GSyn::Value,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("--verify-signatures", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--summary", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--quiet", Some('q'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--verbose", Some('v'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--progress", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--autostash", None, GSyn::Bool, GEff::Safe, true),
+    git_opt(
+        "--allow-unrelated-histories",
+        None,
+        GSyn::Bool,
+        GEff::Safe,
+        true,
+    ),
+    git_opt(
+        "--gpg-sign",
+        Some('S'),
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        true,
+    ),
+    git_opt("--abort", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--quit", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--continue", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--rerere-autoupdate", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--overwrite-ignore", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--into-name", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--verify", None, GSyn::Bool, GEff::Safe, true),
+];
+
+const GIT_CHERRY_PICK_OPTS: &[GitOptDef] = &[
+    git_opt("--edit", Some('e'), GSyn::Bool, GEff::Safe, true),
+    git_opt("", Some('x'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--no-commit", Some('n'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--signoff", Some('s'), GSyn::Bool, GEff::Safe, true),
+    git_opt(
+        "--gpg-sign",
+        Some('S'),
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        true,
+    ),
+    git_opt("--mainline", Some('m'), GSyn::Value, GEff::Safe, false),
+    git_opt("--ff", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--allow-empty", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--allow-empty-message", None, GSyn::Bool, GEff::Safe, true),
+    git_opt(
+        "--keep-redundant-commits",
+        None,
+        GSyn::Bool,
+        GEff::Safe,
+        true,
+    ),
+    git_opt("--strategy", None, GSyn::Value, GEff::Safe, false),
+    git_opt(
+        "--strategy-option",
+        Some('X'),
+        GSyn::Value,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("--continue", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--skip", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--abort", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--quit", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--rerere-autoupdate", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--cleanup", None, GSyn::Value, GEff::Safe, false),
+];
+
+const GIT_REVERT_OPTS: &[GitOptDef] = &[
+    git_opt("--edit", Some('e'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--no-commit", Some('n'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--signoff", Some('s'), GSyn::Bool, GEff::Safe, true),
+    git_opt(
+        "--gpg-sign",
+        Some('S'),
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        true,
+    ),
+    git_opt("--mainline", Some('m'), GSyn::Value, GEff::Safe, false),
+    git_opt("--strategy", None, GSyn::Value, GEff::Safe, false),
+    git_opt(
+        "--strategy-option",
+        Some('X'),
+        GSyn::Value,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("--continue", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--skip", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--abort", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--quit", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--rerere-autoupdate", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--cleanup", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--reference", None, GSyn::Bool, GEff::Safe, true),
+];
+
+const GIT_STASH_OPTS: &[GitOptDef] = &[
+    git_opt(
+        "--pathspec-from-file",
+        None,
+        GSyn::Value,
+        GEff::ReadPath,
+        true,
+    ),
+    git_opt("--pathspec-file-nul", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--patch", Some('p'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--staged", Some('S'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--keep-index", Some('k'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--quiet", Some('q'), GSyn::Bool, GEff::Safe, true),
+    git_opt(
+        "--include-untracked",
+        Some('u'),
+        GSyn::Bool,
+        GEff::Safe,
+        true,
+    ),
+    git_opt("--only-untracked", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--all", Some('a'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--message", Some('m'), GSyn::Value, GEff::Safe, false),
+    git_opt("--index", None, GSyn::Bool, GEff::Safe, true),
+];
+
+const GIT_RESTORE_OPTS: &[GitOptDef] = &[
+    git_opt(
+        "--pathspec-from-file",
+        None,
+        GSyn::Value,
+        GEff::ReadPath,
+        true,
+    ),
+    git_opt("--pathspec-file-nul", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--source", Some('s'), GSyn::Value, GEff::Safe, false),
+    git_opt("--patch", Some('p'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--worktree", Some('W'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--staged", Some('S'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--quiet", Some('q'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--progress", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--ours", Some('2'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--theirs", Some('3'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--merge", Some('m'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--conflict", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--ignore-unmerged", None, GSyn::Bool, GEff::Safe, false),
+    git_opt(
+        "--ignore-skip-worktree-bits",
+        None,
+        GSyn::Bool,
+        GEff::Safe,
+        false,
+    ),
+    git_opt(
+        "--recurse-submodules",
+        None,
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        true,
+    ),
+    git_opt("--overlay", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--unified", Some('U'), GSyn::Value, GEff::Safe, false),
+    git_opt("--inter-hunk-context", None, GSyn::Value, GEff::Safe, false),
+];
+
+const GIT_AM_OPTS: &[GitOptDef] = &[
+    git_opt("--directory", None, GSyn::Value, GEff::WritePath, true),
+    git_opt("--exclude", None, GSyn::Value, GEff::Safe, true),
+    git_opt("--include", None, GSyn::Value, GEff::Safe, true),
+    git_opt("--3way", Some('3'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--quiet", Some('q'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--signoff", Some('s'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--keep", Some('k'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--keep-non-patch", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--keep-cr", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--scissors", Some('c'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--continue", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--skip", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--abort", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--quit", None, GSyn::Bool, GEff::Safe, false),
+    git_opt(
+        "--show-current-patch",
+        None,
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        false,
+    ),
+    git_opt(
+        "--committer-date-is-author-date",
+        None,
+        GSyn::Bool,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("--ignore-date", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--ignore-space-change", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--ignore-whitespace", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--whitespace", None, GSyn::Value, GEff::Safe, false),
+    git_opt("", Some('C'), GSyn::Value, GEff::Safe, false),
+    git_opt("", Some('p'), GSyn::Value, GEff::Safe, false),
+    git_opt("--rerere-autoupdate", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--empty", None, GSyn::Value, GEff::Safe, false),
+    git_opt(
+        "--gpg-sign",
+        Some('S'),
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        true,
+    ),
+];
+
+const GIT_RM_OPTS: &[GitOptDef] = &[
+    git_opt(
+        "--pathspec-from-file",
+        None,
+        GSyn::Value,
+        GEff::ReadPath,
+        true,
+    ),
+    git_opt("--pathspec-file-nul", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--force", Some('f'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--dry-run", Some('n'), GSyn::Bool, GEff::Safe, true),
+    git_opt("", Some('r'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--cached", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--ignore-unmatch", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--sparse", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--quiet", Some('q'), GSyn::Bool, GEff::Safe, true),
+];
+
+const GIT_MV_OPTS: &[GitOptDef] = &[
+    git_opt("--force", Some('f'), GSyn::Bool, GEff::Safe, true),
+    git_opt("", Some('k'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--dry-run", Some('n'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--verbose", Some('v'), GSyn::Bool, GEff::Safe, true),
+];
+
+const GIT_TAG_OPTS: &[GitOptDef] = &[
+    git_opt("--file", Some('F'), GSyn::Value, GEff::ReadPath, true),
+    git_opt("--annotate", Some('a'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--sign", Some('s'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--local-user", Some('u'), GSyn::Value, GEff::Safe, false),
+    git_opt("--force", Some('f'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--delete", Some('d'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--verify", Some('v'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--list", Some('l'), GSyn::Bool, GEff::Safe, false),
+    git_opt("", Some('n'), GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--message", Some('m'), GSyn::Value, GEff::Safe, false),
+    git_opt("--edit", Some('e'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--cleanup", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--create-reflog", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--color", None, GSyn::OptionalEquals, GEff::Safe, true),
+    git_opt("--column", None, GSyn::OptionalEquals, GEff::Safe, true),
+    git_opt("--contains", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt(
+        "--no-contains",
+        None,
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        false,
+    ),
+    git_opt("--merged", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--no-merged", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--points-at", None, GSyn::OptionalEquals, GEff::Safe, false),
+    git_opt("--sort", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--format", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--omit-empty", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--ignore-case", Some('i'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--trailer", None, GSyn::Value, GEff::Safe, false),
+];
+
+const GIT_LS_REMOTE_OPTS: &[GitOptDef] = &[
+    git_opt("--heads", Some('h'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--tags", Some('t'), GSyn::Bool, GEff::Safe, false),
+    git_opt("--refs", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--quiet", Some('q'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--exit-code", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--get-url", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--symref", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--sort", None, GSyn::Value, GEff::Safe, false),
+];
+
+const GIT_FETCH_OPTS: &[GitOptDef] = &[
+    git_opt("--all", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--prune", Some('p'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--prune-tags", Some('P'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--tags", Some('t'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--depth", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--unshallow", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--quiet", Some('q'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--verbose", Some('v'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--force", Some('f'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--dry-run", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--atomic", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--jobs", Some('j'), GSyn::Value, GEff::Safe, false),
+];
+
+const GIT_PULL_OPTS: &[GitOptDef] = &[
+    git_opt(
+        "--rebase",
+        Some('r'),
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        true,
+    ),
+    git_opt("--ff-only", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--ff", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--autostash", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--quiet", Some('q'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--verbose", Some('v'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--tags", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--depth", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--prune", Some('p'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--stat", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--commit", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--edit", Some('e'), GSyn::Bool, GEff::Safe, true),
+];
+
+const GIT_CLONE_OPTS: &[GitOptDef] = &[
+    git_opt("--template", None, GSyn::Value, GEff::ReadPath, true),
+    git_opt(
+        "--separate-git-dir",
+        None,
+        GSyn::Value,
+        GEff::WritePath,
+        true,
+    ),
+    git_opt("--bare", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--mirror", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--depth", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--branch", Some('b'), GSyn::Value, GEff::Safe, false),
+    git_opt("--origin", Some('o'), GSyn::Value, GEff::Safe, false),
+    git_opt("--single-branch", None, GSyn::Bool, GEff::Safe, true),
+    git_opt(
+        "--recurse-submodules",
+        None,
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        true,
+    ),
+    git_opt("--shallow-submodules", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--quiet", Some('q'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--verbose", Some('v'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--filter", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--sparse", None, GSyn::Bool, GEff::Safe, true),
+];
+
+const GIT_PUSH_OPTS: &[GitOptDef] = &[
+    git_opt("--force", Some('f'), GSyn::Bool, GEff::Safe, true),
+    git_opt(
+        "--force-with-lease",
+        None,
+        GSyn::OptionalEquals,
+        GEff::Safe,
+        true,
+    ),
+    git_opt("--force-if-includes", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--set-upstream", Some('u'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--tags", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--delete", Some('d'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--dry-run", Some('n'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--quiet", Some('q'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--verbose", Some('v'), GSyn::Bool, GEff::Safe, true),
+    git_opt("--verify", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--all", None, GSyn::Bool, GEff::Safe, false),
+    git_opt("--prune", None, GSyn::Bool, GEff::Safe, true),
+    git_opt("--atomic", None, GSyn::Bool, GEff::Safe, true),
+];
+
+/// Return the authoritative closed-world option & positional specification for every built-in Git subcommand in `DEFAULT_CATALOG_KDL`.
+fn git_subcommand_spec(subcmd: &str) -> Option<&'static GitSubcommandSpec> {
+    static STATUS: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_STATUS_OPTS,
+        positionals: GitPositionalMode::CheckExternalReads,
+        allow_numeric_short: false,
+    };
+    static DIFF: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_DIFF_OPTS,
+        positionals: GitPositionalMode::DiffImplicitExternal,
+        allow_numeric_short: false,
+    };
+    static LOG_SHOW: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_LOG_SHOW_OPTS,
+        positionals: GitPositionalMode::CheckExternalReads,
+        allow_numeric_short: true,
+    };
+    static GREP: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_GREP_OPTS,
+        positionals: GitPositionalMode::GrepOperands,
+        allow_numeric_short: true,
+    };
+    static LS_FILES: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_LS_FILES_OPTS,
+        positionals: GitPositionalMode::CheckExternalReads,
+        allow_numeric_short: false,
+    };
+    static BLAME: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_BLAME_OPTS,
+        positionals: GitPositionalMode::CheckExternalReads,
+        allow_numeric_short: false,
+    };
+    static REV_LIST: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_REV_LIST_OPTS,
+        positionals: GitPositionalMode::CheckExternalReads,
+        allow_numeric_short: true,
+    };
+    static SHORTLOG: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_SHORTLOG_OPTS,
+        positionals: GitPositionalMode::CheckExternalReads,
+        allow_numeric_short: false,
+    };
+    static REV_PARSE: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_REV_PARSE_OPTS,
+        positionals: GitPositionalMode::None,
+        allow_numeric_short: false,
+    };
+    static LS_TREE: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_LS_TREE_OPTS,
+        positionals: GitPositionalMode::CheckExternalReads,
+        allow_numeric_short: false,
+    };
+    static DESCRIBE: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_DESCRIBE_OPTS,
+        positionals: GitPositionalMode::None,
+        allow_numeric_short: false,
+    };
+    static CAT_FILE: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_CAT_FILE_OPTS,
+        positionals: GitPositionalMode::None,
+        allow_numeric_short: false,
+    };
+    static MERGE_BASE: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_MERGE_BASE_OPTS,
+        positionals: GitPositionalMode::None,
+        allow_numeric_short: false,
+    };
+    static BRANCH: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_BRANCH_OPTS,
+        positionals: GitPositionalMode::BranchOperands,
+        allow_numeric_short: false,
+    };
+    static ADD: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_ADD_OPTS,
+        positionals: GitPositionalMode::CheckExternalWrites,
+        allow_numeric_short: false,
+    };
+    static COMMIT: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_COMMIT_OPTS,
+        positionals: GitPositionalMode::CheckExternalWrites,
+        allow_numeric_short: false,
+    };
+    static APPLY: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_APPLY_OPTS,
+        positionals: GitPositionalMode::AllReadPaths,
+        allow_numeric_short: false,
+    };
+    static INIT: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_INIT_OPTS,
+        positionals: GitPositionalMode::FirstWritePath,
+        allow_numeric_short: false,
+    };
+    static RESET: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_RESET_OPTS,
+        positionals: GitPositionalMode::CheckExternalWrites,
+        allow_numeric_short: false,
+    };
+    static CLEAN: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_CLEAN_OPTS,
+        positionals: GitPositionalMode::CheckExternalWrites,
+        allow_numeric_short: false,
+    };
+    static REBASE: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_REBASE_OPTS,
+        positionals: GitPositionalMode::None,
+        allow_numeric_short: false,
+    };
+    static CHECKOUT: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_CHECKOUT_OPTS,
+        positionals: GitPositionalMode::CheckExternalWrites,
+        allow_numeric_short: false,
+    };
+    static SWITCH: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_SWITCH_OPTS,
+        positionals: GitPositionalMode::None,
+        allow_numeric_short: false,
+    };
+    static MERGE: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_MERGE_OPTS,
+        positionals: GitPositionalMode::None,
+        allow_numeric_short: false,
+    };
+    static CHERRY_PICK: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_CHERRY_PICK_OPTS,
+        positionals: GitPositionalMode::None,
+        allow_numeric_short: false,
+    };
+    static REVERT: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_REVERT_OPTS,
+        positionals: GitPositionalMode::None,
+        allow_numeric_short: false,
+    };
+    static STASH: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_STASH_OPTS,
+        positionals: GitPositionalMode::CheckExternalWrites,
+        allow_numeric_short: false,
+    };
+    static RESTORE: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_RESTORE_OPTS,
+        positionals: GitPositionalMode::CheckExternalWrites,
+        allow_numeric_short: false,
+    };
+    static AM: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_AM_OPTS,
+        positionals: GitPositionalMode::AllReadPaths,
+        allow_numeric_short: false,
+    };
+    static RM: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_RM_OPTS,
+        positionals: GitPositionalMode::CheckExternalWrites,
+        allow_numeric_short: false,
+    };
+    static MV: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_MV_OPTS,
+        positionals: GitPositionalMode::AllWritePaths,
+        allow_numeric_short: false,
+    };
+    static TAG: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_TAG_OPTS,
+        positionals: GitPositionalMode::None,
+        allow_numeric_short: false,
+    };
+    static LS_REMOTE: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_LS_REMOTE_OPTS,
+        positionals: GitPositionalMode::None,
+        allow_numeric_short: false,
+    };
+    static FETCH: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_FETCH_OPTS,
+        positionals: GitPositionalMode::None,
+        allow_numeric_short: false,
+    };
+    static PULL: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_PULL_OPTS,
+        positionals: GitPositionalMode::None,
+        allow_numeric_short: false,
+    };
+    static CLONE: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_CLONE_OPTS,
+        positionals: GitPositionalMode::CloneDest,
+        allow_numeric_short: false,
+    };
+    static PUSH: GitSubcommandSpec = GitSubcommandSpec {
+        options: GIT_PUSH_OPTS,
+        positionals: GitPositionalMode::None,
+        allow_numeric_short: false,
+    };
+
+    match subcmd {
+        "status" => Some(&STATUS),
+        "diff" => Some(&DIFF),
+        "log" | "show" => Some(&LOG_SHOW),
+        "grep" => Some(&GREP),
+        "ls-files" => Some(&LS_FILES),
+        "blame" => Some(&BLAME),
+        "rev-list" => Some(&REV_LIST),
+        "shortlog" => Some(&SHORTLOG),
+        "rev-parse" => Some(&REV_PARSE),
+        "ls-tree" => Some(&LS_TREE),
+        "describe" => Some(&DESCRIBE),
+        "cat-file" => Some(&CAT_FILE),
+        "merge-base" => Some(&MERGE_BASE),
+        "branch" => Some(&BRANCH),
+        "add" => Some(&ADD),
+        "commit" => Some(&COMMIT),
+        "apply" => Some(&APPLY),
+        "init" => Some(&INIT),
+        "reset" => Some(&RESET),
+        "clean" => Some(&CLEAN),
+        "rebase" => Some(&REBASE),
+        "checkout" => Some(&CHECKOUT),
+        "switch" => Some(&SWITCH),
+        "merge" => Some(&MERGE),
+        "cherry-pick" => Some(&CHERRY_PICK),
+        "revert" => Some(&REVERT),
+        "stash" => Some(&STASH),
+        "restore" => Some(&RESTORE),
+        "am" => Some(&AM),
+        "rm" => Some(&RM),
+        "mv" => Some(&MV),
+        "tag" => Some(&TAG),
+        "ls-remote" => Some(&LS_REMOTE),
+        "fetch" => Some(&FETCH),
+        "pull" => Some(&PULL),
+        "clone" => Some(&CLONE),
+        "push" => Some(&PUSH),
+        _ => None,
+    }
 }
 
 fn record_spec_flag_arity(
@@ -2402,112 +4910,6 @@ fn record_spec_flag_arity(
     if let Some(neg) = negate {
         arities.record(neg.to_string(), FlagArity::Known(FlagValueShape::BOOL));
     }
-}
-
-/// Return `true` only when a `git branch` invocation is provably read-only (listing or inspecting branches with no branch creation, deletion, rename, copy, or upstream mutation).
-fn is_git_branch_read_only(tail: &[String]) -> bool {
-    let mut list_mode = false;
-    let mut after_double_dash = false;
-    let mut i = 0;
-    while i < tail.len() {
-        let tok = tail[i].as_str();
-        if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG {
-            return false;
-        }
-        if after_double_dash {
-            if !list_mode {
-                return false;
-            }
-            i += 1;
-            continue;
-        }
-        if tok == "--" {
-            after_double_dash = true;
-            i += 1;
-            continue;
-        }
-        if tok == "--list" {
-            list_mode = true;
-            i += 1;
-            continue;
-        }
-        if matches!(
-            tok,
-            "--show-current"
-                | "-a"
-                | "--all"
-                | "-r"
-                | "--remotes"
-                | "-v"
-                | "-vv"
-                | "--verbose"
-                | "-i"
-                | "--ignore-case"
-                | "-q"
-                | "--quiet"
-                | "--color"
-                | "--no-color"
-                | "--column"
-                | "--no-column"
-                | "--abbrev"
-                | "--no-abbrev"
-                | "--merged"
-                | "--no-merged"
-                | "--no-contains"
-        ) {
-            i += 1;
-            continue;
-        }
-        if tok.starts_with('-')
-            && !tok.starts_with("--")
-            && tok.len() > 2
-            && tok[1..]
-                .bytes()
-                .all(|b| matches!(b, b'a' | b'r' | b'v' | b'i' | b'q'))
-        {
-            i += 1;
-            continue;
-        }
-        if let Some((flag, _)) = tok.split_once('=')
-            && matches!(
-                flag,
-                "--color"
-                    | "--column"
-                    | "--abbrev"
-                    | "--sort"
-                    | "--format"
-                    | "--merged"
-                    | "--no-merged"
-                    | "--contains"
-                    | "--no-contains"
-                    | "--points-at"
-            )
-        {
-            i += 1;
-            continue;
-        }
-        if matches!(
-            tok,
-            "--sort" | "--format" | "--contains" | "--no-contains" | "--points-at"
-        ) {
-            let Some(next) = tail.get(i + 1) else {
-                return false;
-            };
-            if next == "<unknown>" || next == UNKNOWN_SPREAD_ARG {
-                return false;
-            }
-            i += 2;
-            continue;
-        }
-        if tok.starts_with('-') {
-            return false;
-        }
-        if !list_mode {
-            return false;
-        }
-        i += 1;
-    }
-    true
 }
 
 /// Return `true` when an unresolved spread (`<spread>`) or an unconsumed dynamic argument (`<unknown>`) appears before `--` in an option-capable position (not demonstrably consumed as the value of a recognized option flag).
@@ -2591,91 +4993,6 @@ fn has_option_capable_unknown_before_dd(
         }
     }
     false
-}
-
-/// Inspect `git diff` positional operands (both before and after `--`) for external filesystem paths or unresolved dynamic path operands that can trigger Git's implicit `--no-index` comparison, while preserving workspace-safe git refspecs (`HEAD~`, `main..HEAD`, `origin/main`).
-fn collect_git_diff_external_operands(
-    tail: &[String],
-    value_flags: &BTreeSet<String>,
-    workspace_root: &str,
-    reads: &mut BoundIo,
-) {
-    let mut after_dd = false;
-    let mut i = 0;
-    while i < tail.len() {
-        let tok = tail[i].as_str();
-        if after_dd {
-            if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG {
-                reads.matched = true;
-                reads.has_unknown = true;
-            } else if is_external_fs_path(tok, workspace_root) {
-                reads.matched = true;
-                push_unique(&mut reads.values, tok);
-            }
-            i += 1;
-            continue;
-        }
-        if tok == "--" {
-            after_dd = true;
-            i += 1;
-            continue;
-        }
-        if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG {
-            reads.matched = true;
-            reads.has_unknown = true;
-            i += 1;
-            continue;
-        }
-        if tok.starts_with("--") {
-            if !tok.contains('=')
-                && value_flags.contains(tok)
-                && tail.get(i + 1).is_some_and(|next| {
-                    next != UNKNOWN_SPREAD_ARG && (!next.starts_with('-') || next == "-")
-                })
-            {
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if tok.starts_with('-') && tok != "-" {
-            if value_flags.contains(tok)
-                && tail.get(i + 1).is_some_and(|next| {
-                    next != UNKNOWN_SPREAD_ARG && (!next.starts_with('-') || next == "-")
-                })
-            {
-                i += 2;
-                continue;
-            }
-            let rest = &tok[1..];
-            let mut consumes_next = false;
-            for (byte_pos, ch) in rest.char_indices() {
-                let flag = format!("-{ch}");
-                let after = &rest[byte_pos + ch.len_utf8()..];
-                if value_flags.contains(&flag) {
-                    if after.is_empty()
-                        && tail.get(i + 1).is_some_and(|next| {
-                            next != UNKNOWN_SPREAD_ARG && (!next.starts_with('-') || next == "-")
-                        })
-                    {
-                        consumes_next = true;
-                    }
-                    break;
-                }
-                if ch == '/' || ch == '\\' || after.starts_with('=') {
-                    break;
-                }
-            }
-            i += if consumes_next { 2 } else { 1 };
-            continue;
-        }
-        if is_external_fs_path(tok, workspace_root) {
-            reads.matched = true;
-            push_unique(&mut reads.values, tok);
-        }
-        i += 1;
-    }
 }
 
 struct BoundIo {
@@ -3067,10 +5384,10 @@ cmd "git" {
     cmd "log" { nusage-effect "read" authority="workspace" reads="flag:-O" writes="flag:--output" }
     cmd "diff" { nusage-effect "read" authority="workspace" reads="flag:-O" writes="flag:--output" }
     cmd "show" { nusage-effect "read" authority="workspace" reads="flag:-O" writes="flag:--output" }
-    cmd "rev-parse" { nusage-effect "read" authority="workspace" }
+    cmd "rev-parse" { nusage-effect "read" authority="workspace" reads="flag:--resolve-git-dir" }
     cmd "branch" { nusage-effect "read" authority="workspace" }
     cmd "rev-list" { nusage-effect "read" authority="workspace" writes="flag:--output" }
-    cmd "ls-files" { nusage-effect "read" authority="workspace" }
+    cmd "ls-files" { nusage-effect "read" authority="workspace" reads="flag:-X,--exclude-from,--exclude-per-directory" }
     cmd "ls-tree" { nusage-effect "read" authority="workspace" }
     cmd "blame" { nusage-effect "read" authority="workspace" reads="flag:--ignore-revs-file,-S,--contents" writes="flag:--output" }
     cmd "shortlog" { nusage-effect "read" authority="workspace" writes="flag:--output" }
@@ -3078,28 +5395,28 @@ cmd "git" {
     cmd "cat-file" { nusage-effect "read" authority="workspace" }
     cmd "merge-base" { nusage-effect "read" authority="workspace" }
     cmd "grep" { nusage-effect "read" authority="workspace" reads="flag:-f" }
-    cmd "add" { nusage-effect "write" authority="workspace" }
-    cmd "commit" { nusage-effect "write" authority="workspace" }
-    cmd "reset" { nusage-effect "write" authority="workspace" }
+    cmd "add" { nusage-effect "write" authority="workspace" reads="flag:--pathspec-from-file" }
+    cmd "commit" { nusage-effect "write" authority="workspace" reads="flag:-F,--file,-t,--template,--pathspec-from-file" }
+    cmd "reset" { nusage-effect "write" authority="workspace" reads="flag:--pathspec-from-file" }
     cmd "clean" { nusage-effect "write" authority="workspace" }
     cmd "rebase" { nusage-effect "write" authority="workspace" }
-    cmd "checkout" { nusage-effect "write" authority="workspace" }
+    cmd "checkout" { nusage-effect "write" authority="workspace" reads="flag:--pathspec-from-file" }
     cmd "switch" { nusage-effect "write" authority="workspace" }
-    cmd "merge" { nusage-effect "write" authority="workspace" }
+    cmd "merge" { nusage-effect "write" authority="workspace" reads="flag:-F,--file" }
     cmd "cherry-pick" { nusage-effect "write" authority="workspace" }
     cmd "revert" { nusage-effect "write" authority="workspace" }
-    cmd "stash" { nusage-effect "write" authority="workspace" }
-    cmd "restore" { nusage-effect "write" authority="workspace" }
-    cmd "apply" { nusage-effect "write" authority="workspace" }
-    cmd "am" { nusage-effect "write" authority="workspace" }
+    cmd "stash" { nusage-effect "write" authority="workspace" reads="flag:--pathspec-from-file" }
+    cmd "restore" { nusage-effect "write" authority="workspace" reads="flag:--pathspec-from-file" }
+    cmd "apply" { nusage-effect "write" authority="workspace" reads="arg:0.." writes="flag:--build-fake-ancestor,--directory" }
+    cmd "am" { nusage-effect "write" authority="workspace" reads="arg:0.." writes="flag:--directory" }
     cmd "init" { nusage-effect "write" authority="workspace" reads="flag:--template" writes="arg:0,flag:--separate-git-dir" }
-    cmd "rm" { nusage-effect "write" authority="workspace" }
-    cmd "mv" { nusage-effect "write" authority="workspace" }
-    cmd "tag" { nusage-effect "write" authority="workspace" }
+    cmd "rm" { nusage-effect "write" authority="workspace" reads="flag:--pathspec-from-file" }
+    cmd "mv" { nusage-effect "write" authority="workspace" writes="arg:0.." }
+    cmd "tag" { nusage-effect "write" authority="workspace" reads="flag:-F,--file" }
     cmd "ls-remote" { nusage-effect "observe" authority="network" }
     cmd "fetch" { nusage-effect "observe" authority="network" }
     cmd "pull" { nusage-effect "mutate" authority="network" }
-    cmd "clone" { nusage-effect "mutate" authority="network" }
+    cmd "clone" { nusage-effect "mutate" authority="network" reads="flag:--template" writes="arg:1,flag:--separate-git-dir" }
     cmd "push" { nusage-effect "mutate" authority="network" }
 }
 
@@ -3652,11 +5969,17 @@ mod tests {
             );
         }
 
-        // Non-ASCII short options never panic on UTF-8 char boundaries.
+        // Non-ASCII short options never panic on UTF-8 char boundaries and fail closed on Git.
         let non_ascii = cat.resolve_in("git", &s(&["diff", "-é"]), "/repo");
-        assert_eq!(non_ascii.kind, EffectKind::Read);
+        assert_eq!(non_ascii.kind, EffectKind::Unknown);
         let non_ascii_val = cat.resolve_in("git", &s(&["diff", "-é/tmp/x"]), "/repo");
-        assert_eq!(non_ascii_val.kind, EffectKind::Read);
+        assert_eq!(non_ascii_val.kind, EffectKind::Unknown);
+        let non_ascii_mergiraf = cat.resolve_in(
+            "mergiraf",
+            &s(&["merge", "-é", "a.toml", "b.toml", "c.toml"]),
+            "/repo",
+        );
+        assert_eq!(non_ascii_mergiraf.kind, EffectKind::Observe);
 
         // Unresolved spreads before `--` escalate conservatively on commands with write options.
         let spread_before = cat.resolve_in("git", &s(&["diff", UNKNOWN_SPREAD_ARG]), "/repo");
@@ -5368,10 +7691,568 @@ cmd "admin query" raw=#true {
                         "{spec_name}/{order_name}: {viewer:?}"
                     );
                     assert_eq!(viewer.matched_key.as_deref(), Some("gql viewer"));
+
+                    // Blocker 1: ALL 5 multi-value flag forms + positional-before-subcommand
+                    // (with and without flags) MUST keep scanning past unmatched positionals and
+                    // preserve the raw GraphQL `Unknown`/`network` floor in BOTH spec load orders!
+                    for prec_args in [
+                        &["--pair=one", "two", "mutation { deleteAll }", "a", "query"][..],
+                        &["-p=one", "two", "mutation { deleteAll }", "a", "query"][..],
+                        &["-pone", "two", "mutation { deleteAll }", "a", "query"][..],
+                        &[
+                            "--pair",
+                            "one",
+                            "two",
+                            "mutation { deleteAll }",
+                            "a",
+                            "query",
+                        ][..],
+                        &["-p", "one", "two", "mutation { deleteAll }", "a", "query"][..],
+                        &["mutation { deleteAll }", "a", "query"][..],
+                        &["mutation { deleteAll }", "--pair=one", "two", "a", "query"][..],
+                    ] {
+                        let res = cat.resolve("gql", &s(prec_args));
+                        assert_eq!(
+                            res.kind,
+                            EffectKind::Unknown,
+                            "{spec_name}/{order_name}: gql {prec_args:?} -> {res:?}"
+                        );
+                        assert_eq!(
+                            res.authority, "network",
+                            "{spec_name}/{order_name}: gql {prec_args:?} -> {res:?}"
+                        );
+                        assert_eq!(
+                            res.matched_key.as_deref(),
+                            Some("gql admin query"),
+                            "{spec_name}/{order_name}: gql {prec_args:?} -> {res:?}"
+                        );
+                    }
                 }
             }
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_subcommands_chains_sigils_external_subcommands_and_views_preserve_effect_floor() {
+        let dir = std::env::temp_dir().join(format!(
+            "nusage-catalog-default-subcmd-gql-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let gql_default = dir.join("gql-default.usage.kdl");
+        fs::write(
+            &gql_default,
+            r#"
+bin "gql"
+default_subcommand "admin"
+default_subcommand_flags #true
+flag "-v --verbose" global=#true
+view "gql-admin" root="admin"
+cmd "viewer" {}
+cmd "admin" {
+    alias "a"
+    flag "-f --force"
+    cmd "safe" effect="read"
+    cmd "query" {
+        arg "<query>"
+    }
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("gql-default.graphql.kdl"),
+            r#"
+endpoint "https://api.example.com/graphql"
+cmd "viewer" operation="query" field="viewer" {
+    document "query { viewer { id } }"
+}
+cmd "admin query" raw=#true {
+    query_arg "query"
+}
+"#,
+        )
+        .unwrap();
+
+        let weak_root = dir.join("gql-root.usage.kdl");
+        fs::write(
+            &weak_root,
+            "bin \"gql\"\nnusage-effect \"read\" authority=\"workspace\"\n",
+        )
+        .unwrap();
+
+        let weak_view_root = dir.join("gql-admin-root.usage.kdl");
+        fs::write(
+            &weak_view_root,
+            "bin \"gql-admin\"\nnusage-effect \"read\" authority=\"workspace\"\n",
+        )
+        .unwrap();
+
+        // 1. Blocker 2: `default_subcommand "admin"` resolves `^gql query "mutation { deleteAll }"`
+        //    (and with interleaved global & default-subcommand flags) to `gql admin query`
+        //    (`Unknown`/`network`) in BOTH spec load orders!
+        for (label, order) in [
+            (
+                "default_then_root",
+                [&gql_default, &weak_root, &weak_view_root],
+            ),
+            (
+                "root_then_default",
+                [&weak_root, &weak_view_root, &gql_default],
+            ),
+        ] {
+            let mut cat = EffectCatalog::with_defaults();
+            for p in order {
+                cat.load_spec_file(p).unwrap();
+            }
+            for args in [
+                &["query", "mutation { deleteAll }"][..],
+                &["--verbose", "query", "mutation { deleteAll }"][..],
+                &["-v", "query", "mutation { deleteAll }"][..],
+                &["--force", "query", "mutation { deleteAll }"][..],
+                &["-f", "query", "mutation { deleteAll }"][..],
+                &["--verbose", "--force", "query", "mutation { deleteAll }"][..],
+                &["a", "query", "mutation { deleteAll }"][..],
+                &["admin", "query", "mutation { deleteAll }"][..],
+            ] {
+                let res = cat.resolve("gql", &s(args));
+                assert_eq!(
+                    res.kind,
+                    EffectKind::Unknown,
+                    "{label}: gql {args:?} -> {res:?}"
+                );
+                assert_eq!(res.authority, "network", "{label}: gql {args:?} -> {res:?}");
+                assert_eq!(
+                    res.matched_key.as_deref(),
+                    Some("gql admin query"),
+                    "{label}: gql {args:?} -> {res:?}"
+                );
+            }
+
+            // Explicit sibling subcommand still resolves accurately without falling through.
+            let viewer = cat.resolve("gql", &s(&["viewer"]));
+            assert_eq!(viewer.kind, EffectKind::Observe, "{label}: {viewer:?}");
+            assert_eq!(viewer.matched_key.as_deref(), Some("gql viewer"));
+
+            // Promoted `view "gql-admin" root="admin"` also inherits raw GraphQL floor.
+            let view_res = cat.resolve("gql-admin", &s(&["query", "mutation { deleteAll }"]));
+            assert_eq!(view_res.kind, EffectKind::Unknown, "{label}: {view_res:?}");
+            assert_eq!(view_res.authority, "network", "{label}: {view_res:?}");
+
+            // Chained nested `default_subcommand` (`gql -> admin -> query`) resolves directly
+            // with non-matching args, empty args, flag-only args, AND `--`!
+            cat.insert_default_subcommand(&["gql", "admin"], "query");
+            for args in [
+                &["mutation { deleteAll }"][..],
+                &["--verbose", "mutation { deleteAll }"][..],
+                &[][..],
+                &["--verbose"][..],
+                &["--", "mutation { deleteAll }"][..],
+            ] {
+                let res = cat.resolve("gql", &s(args));
+                assert_eq!(
+                    res.kind,
+                    EffectKind::Unknown,
+                    "{label}/chained: gql {args:?} -> {res:?}"
+                );
+                assert_eq!(
+                    res.authority, "network",
+                    "{label}/chained: gql {args:?} -> {res:?}"
+                );
+                assert_eq!(
+                    res.matched_key.as_deref(),
+                    Some("gql admin query"),
+                    "{label}/chained: gql {args:?} -> {res:?}"
+                );
+            }
+
+            // Cycle guard: cyclic default subcommands terminate cleanly.
+            cat.insert_default_subcommand(&["gql", "admin", "query"], "admin");
+            let cyclic = cat.resolve("gql", &s(&["anything"]));
+            assert_eq!(cyclic.kind, EffectKind::Unknown, "{label}/cyclic");
+        }
+
+        // 2. Multiple specs declaring DIFFERENT `default_subcommand`s fail closed / take worst-case join.
+        let other_default = dir.join("gql-other-default.usage.kdl");
+        fs::write(
+            &other_default,
+            "bin \"gql\"\ndefault_subcommand \"viewer\"\ncmd \"viewer\" effect=\"read\"\n",
+        )
+        .unwrap();
+        for (label, order) in [
+            (
+                "admin_then_viewer",
+                [&gql_default, &other_default, &weak_root],
+            ),
+            (
+                "viewer_then_admin",
+                [&other_default, &weak_root, &gql_default],
+            ),
+        ] {
+            let mut cat = EffectCatalog::with_defaults();
+            for p in order {
+                cat.load_spec_file(p).unwrap();
+            }
+            let res = cat.resolve("gql", &s(&["query", "mutation { deleteAll }"]));
+            assert_eq!(res.kind, EffectKind::Unknown, "{label}: {res:?}");
+            assert_eq!(res.authority, "network", "{label}: {res:?}");
+        }
+
+        // 3. `sigil` positional args and `external_subcommand #true` preserve soundness.
+        let gql_sigil_ext = dir.join("gql-sigil-ext.usage.kdl");
+        fs::write(
+            &gql_sigil_ext,
+            r#"
+bin "gql-sigil"
+external_subcommand #true
+arg "[env]" sigil="@"
+cmd "admin" {
+    alias "a"
+    cmd "query" { arg "<query>" }
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("gql-sigil-ext.graphql.kdl"),
+            "endpoint \"https://api.example.com/graphql\"\ncmd \"admin query\" raw=#true {\n    query_arg \"query\"\n}\n",
+        )
+        .unwrap();
+        let weak_sigil = dir.join("gql-sigil-weak.usage.kdl");
+        fs::write(
+            &weak_sigil,
+            "bin \"gql-sigil\"\nnusage-effect \"read\" authority=\"workspace\"\n",
+        )
+        .unwrap();
+        let mut cat_sigil = EffectCatalog::with_defaults();
+        cat_sigil.load_spec_file(&weak_sigil).unwrap();
+        cat_sigil.load_spec_file(&gql_sigil_ext).unwrap();
+        let sigil_res = cat_sigil.resolve(
+            "gql-sigil",
+            &s(&["@prod", "a", "query", "mutation { deleteAll }"]),
+        );
+        assert_eq!(sigil_res.kind, EffectKind::Unknown, "{sigil_res:?}");
+        assert_eq!(sigil_res.authority, "network", "{sigil_res:?}");
+        let ext_res = cat_sigil.resolve("gql-sigil", &s(&["arbitrary-plugin", "--danger"]));
+        assert_eq!(ext_res.kind, EffectKind::Unknown, "{ext_res:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closed_world_git_scanner_blocks_option_terminator_spoofing_dynamic_flags_and_external_paths()
+    {
+        let cat = EffectCatalog::with_defaults();
+
+        // Meta-check: EVERY built-in `git <subcmd>` in `DEFAULT_CATALOG_KDL` MUST have a
+        // closed-world `GitSubcommandSpec` entry so no subcommand can slip past validation.
+        let builtin_git_subcmds: Vec<String> = cat
+            .entries
+            .keys()
+            .filter(|p| p.words().len() == 2 && p.words()[0] == "git")
+            .map(|p| p.words()[1].clone())
+            .collect();
+        assert!(
+            builtin_git_subcmds.len() >= 35,
+            "expected all builtin git subcommands, found {}",
+            builtin_git_subcmds.len()
+        );
+        for sub in &builtin_git_subcmds {
+            assert!(
+                git_subcommand_spec(sub).is_some(),
+                "built-in `git {sub}` is missing from closed-world `git_subcommand_spec`"
+            );
+        }
+
+        // Blocker 3: `git grep` MUST consume values for `-e`, `-f`, `-A`, `-B`, `-C`, `--threads`,
+        // etc. BEFORE recognizing `--` as the end-of-options terminator.
+        for args in [
+            &["grep", "-e", "--", "-Otrue", "--", "mise.toml"][..],
+            &["grep", "-e--", "-Otrue", "--", "mise.toml"][..],
+            &["grep", "-ie", "--", "-Otrue", "--", "mise.toml"][..],
+            &[
+                "grep",
+                "-e",
+                "--",
+                "--open-files-in-pager=true",
+                "--",
+                "mise.toml",
+            ][..],
+            &["grep", "-e", "--", "--open=true", "--", "mise.toml"][..],
+            &["grep", "-e", "--", "--open", "--", "mise.toml"][..],
+            &["grep", "-C", "--", "-Otrue", "--", "mise.toml"][..],
+            &["grep", "--threads", "--", "-Otrue", "--", "mise.toml"][..],
+            &["grep", "-e", "--", "--file=/etc/hosts", "--", "mise.toml"][..],
+            &["grep", "--textconv", "-e", "pat", "--", "mise.toml"][..],
+        ] {
+            let res = cat.resolve_in("git", &s(args), "/repo");
+            assert_eq!(res.kind, EffectKind::Unknown, "git {args:?}: {res:?}");
+        }
+
+        for args in [
+            &["grep", "-e", "--", "-f", "/etc/hosts", "--", "mise.toml"][..],
+            &["grep", "-e", "--", "-f/etc/hosts", "--", "mise.toml"][..],
+            &["grep", "-e", "--", "-if", "/etc/hosts", "--", "mise.toml"][..],
+            &["grep", "-e", "--", "-if/etc/hosts", "--", "mise.toml"][..],
+        ] {
+            let res = cat.resolve_in("git", &s(args), "/repo");
+            assert_eq!(res.kind, EffectKind::Observe, "git {args:?}: {res:?}");
+            assert_eq!(res.authority, "external-fs", "git {args:?}: {res:?}");
+            assert!(
+                res.reads.contains(&"/etc/hosts".to_string()),
+                "git {args:?}: expected `/etc/hosts` in {:?}",
+                res.reads
+            );
+        }
+
+        // Safe `git grep` forms (including `-e -Otrue` searching for literal `-Otrue` and
+        // `--no-open-files-in-pager`) remain workspace reads.
+        for args in [
+            &["grep", "-e", "pattern", "--", "Cargo.toml"][..],
+            &[
+                "grep",
+                "-n",
+                "-i",
+                "-C",
+                "2",
+                "-e",
+                "pattern",
+                "--",
+                "Cargo.toml",
+            ][..],
+            &["grep", "-e", "-Otrue", "--", "mise.toml"][..],
+            &[
+                "grep",
+                "--no-open-files-in-pager",
+                "-e",
+                "pat",
+                "--",
+                "mise.toml",
+            ][..],
+            &["grep", "/etc/hosts", "--", "Cargo.toml"][..],
+        ] {
+            let res = cat.resolve_in("git", &s(args), "/repo");
+            assert_eq!(res.kind, EffectKind::Read, "git {args:?}: {res:?}");
+            assert_eq!(res.authority, "workspace", "git {args:?}: {res:?}");
+        }
+
+        // Blocker 4: dynamic args or spreads BEFORE genuine `--` escalate to `Unknown` on EVERY
+        // Git subcommand (including read-only ones without write selectors), while a dynamic arg
+        // strictly AFTER genuine `--` on `git grep` stays an external-fs path read (`Observe`).
+        for args in [
+            &["grep", "<unknown>", "-e", "pattern", "--", "Cargo.toml"][..],
+            &["grep", UNKNOWN_SPREAD_ARG, "--", "Cargo.toml"][..],
+            &["grep", "-e", UNKNOWN_SPREAD_ARG, "--", "Cargo.toml"][..],
+            &["status", "<unknown>"][..],
+            &["ls-files", "<unknown>"][..],
+            &["add", "<unknown>"][..],
+            &["commit", "<unknown>"][..],
+            &["apply", "<unknown>"][..],
+            &["blame", "<unknown>", "Cargo.toml"][..],
+            &["rev-list", "<unknown>"][..],
+            &["shortlog", "<unknown>"][..],
+        ] {
+            let res = cat.resolve_in("git", &s(args), "/repo");
+            assert_eq!(res.kind, EffectKind::Unknown, "git {args:?}: {res:?}");
+        }
+
+        let grep_after_dd_dyn = cat.resolve_in(
+            "git",
+            &s(&["grep", "-e", "pattern", "--", "<unknown>"]),
+            "/repo",
+        );
+        assert_eq!(grep_after_dd_dyn.kind, EffectKind::Observe);
+        assert_eq!(grep_after_dd_dyn.authority, "external-fs");
+
+        // Blocker 5: ALL 6 newly-audited external path reproducers + abbreviated forms +
+        // value-before-`--` + dangerous/unrecognized flags on Git subcommands!
+        for (args, expected_kind, expected_read, expected_write) in [
+            (
+                &["ls-files", "--exclude-from=/etc/hosts", "--", "Cargo.toml"][..],
+                EffectKind::Observe,
+                Some("/etc/hosts"),
+                None,
+            ),
+            (
+                &["ls-files", "--exclude-fr=/etc/hosts", "--", "Cargo.toml"][..],
+                EffectKind::Observe,
+                Some("/etc/hosts"),
+                None,
+            ),
+            (
+                &["ls-files", "-X", "/etc/hosts", "--", "Cargo.toml"][..],
+                EffectKind::Observe,
+                Some("/etc/hosts"),
+                None,
+            ),
+            (
+                &[
+                    "ls-files",
+                    "-x",
+                    "--",
+                    "-X",
+                    "/etc/hosts",
+                    "--",
+                    "Cargo.toml",
+                ][..],
+                EffectKind::Observe,
+                Some("/etc/hosts"),
+                None,
+            ),
+            (
+                &["add", "--pathspec-from-file=/tmp/list"][..],
+                EffectKind::Mutate,
+                Some("/tmp/list"),
+                None,
+            ),
+            (
+                &["add", "--pathspec-from-f=/tmp/list"][..],
+                EffectKind::Mutate,
+                Some("/tmp/list"),
+                None,
+            ),
+            (
+                &["commit", "-F", "/tmp/msg"][..],
+                EffectKind::Mutate,
+                Some("/tmp/msg"),
+                None,
+            ),
+            (
+                &["commit", "--file=/tmp/msg"][..],
+                EffectKind::Mutate,
+                Some("/tmp/msg"),
+                None,
+            ),
+            (
+                &["commit", "--fil=/tmp/msg"][..],
+                EffectKind::Mutate,
+                Some("/tmp/msg"),
+                None,
+            ),
+            (
+                &["commit", "-m", "--", "-F", "/tmp/msg"][..],
+                EffectKind::Mutate,
+                Some("/tmp/msg"),
+                None,
+            ),
+            (
+                &["commit", "-t", "/tmp/tpl"][..],
+                EffectKind::Mutate,
+                Some("/tmp/tpl"),
+                None,
+            ),
+            (
+                &["commit", "--pathspec-from-f=/tmp/list"][..],
+                EffectKind::Mutate,
+                Some("/tmp/list"),
+                None,
+            ),
+            (
+                &["apply", "/tmp/patch"][..],
+                EffectKind::Mutate,
+                Some("/tmp/patch"),
+                None,
+            ),
+            (
+                &["apply", "--", "/tmp/patch"][..],
+                EffectKind::Mutate,
+                Some("/tmp/patch"),
+                None,
+            ),
+            (
+                &["apply", "--build-fake-ancestor=/tmp/index", "local.patch"][..],
+                EffectKind::Mutate,
+                Some("local.patch"),
+                Some("/tmp/index"),
+            ),
+            (
+                &["apply", "--build-fake-anc=/tmp/index", "local.patch"][..],
+                EffectKind::Mutate,
+                Some("local.patch"),
+                Some("/tmp/index"),
+            ),
+            (
+                &["apply", "--directory=/tmp/out", "local.patch"][..],
+                EffectKind::Mutate,
+                Some("local.patch"),
+                Some("/tmp/out"),
+            ),
+            (
+                &["diff", "-S", "--", "--output=/tmp/patch"][..],
+                EffectKind::Mutate,
+                None,
+                Some("/tmp/patch"),
+            ),
+        ] {
+            let res = cat.resolve_in("git", &s(args), "/repo");
+            assert_eq!(res.kind, expected_kind, "git {args:?}: {res:?}");
+            assert_eq!(res.authority, "external-fs", "git {args:?}: {res:?}");
+            if let Some(r) = expected_read {
+                assert!(
+                    res.reads.contains(&r.to_string()),
+                    "git {args:?}: expected read `{r}` in {:?}",
+                    res.reads
+                );
+            }
+            if let Some(w) = expected_write {
+                assert!(
+                    res.writes.contains(&w.to_string()),
+                    "git {args:?}: expected write `{w}` in {:?}",
+                    res.writes
+                );
+            }
+        }
+
+        // Workspace-local forms remain `workspace`.
+        assert_eq!(
+            cat.resolve_in(
+                "git",
+                &s(&["ls-files", "-x", "*.bak", "--", "Cargo.toml"]),
+                "/repo"
+            )
+            .kind,
+            EffectKind::Read
+        );
+        assert_eq!(
+            cat.resolve_in(
+                "git",
+                &s(&["add", "--pathspec-from-file=files.txt"]),
+                "/repo"
+            )
+            .authority,
+            "workspace"
+        );
+        assert_eq!(
+            cat.resolve_in("git", &s(&["commit", "-m", "msg"]), "/repo")
+                .authority,
+            "workspace"
+        );
+        assert_eq!(
+            cat.resolve_in("git", &s(&["apply", "local.patch"]), "/repo")
+                .authority,
+            "workspace"
+        );
+
+        // Unrecognized, ambiguous, and dangerous options fail closed (`Unknown`) across ALL Git subcommands.
+        for args in [
+            &["ls-files", "--exclude-=/etc/hosts"][..],
+            &["ls-files", "--bogus-flag"][..],
+            &["add", "--bogus-flag"][..],
+            &["commit", "--fi=/tmp/msg"][..],
+            &["commit", "--bogus-flag"][..],
+            &["apply", "--unsafe-paths", "local.patch"][..],
+            &["apply", "--bogus-flag", "local.patch"][..],
+            &["diff", "--ext-diff", "HEAD~", "HEAD"][..],
+            &["diff", "--textconv", "HEAD~", "HEAD"][..],
+            &["rebase", "--exec", "true", "HEAD~1"][..],
+            &["status", "--bogus-flag"][..],
+        ] {
+            let res = cat.resolve_in("git", &s(args), "/repo");
+            assert_eq!(res.kind, EffectKind::Unknown, "git {args:?}: {res:?}");
+        }
     }
 }
