@@ -836,6 +836,110 @@ fn sighup_cancels_observed_process_group() {
     assert_eq!(finished["output_incomplete"], false);
 }
 
+#[cfg(unix)]
+#[test]
+fn cancellation_kills_same_group_descendant_even_after_leader_exits_and_pipes_close() {
+    use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+    use std::{
+        io::{BufRead, BufReader},
+        time::{Duration, Instant},
+    };
+    let Some((dir, mut cmd)) = project(
+        "leader-exit-descendant",
+        r#"exec sh -c '
+sh -c "trap \"\" TERM; echo \$\$ > descendant.pid; exec sleep 30" </dev/null >/dev/null 2>&1 &
+while [ ! -s descendant.pid ]; do sleep 0.01; done
+trap "exit 0" TERM
+echo ready
+sleep 20 &
+wait
+'"#,
+    ) else {
+        return;
+    };
+    let mut child = cmd
+        .args(["--grace-ms", "150", "--timeout-ms", "15000", "run.nu"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap());
+    assert_eq!(reader.next().unwrap()["event"], "started");
+    let first_out = reader.next().unwrap();
+    assert_eq!(first_out["event"], "stdout", "{first_out}");
+
+    let descendant_pid: i32 = fs::read_to_string(dir.path().join("descendant.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        kill(Pid::from_raw(descendant_pid), None).is_ok(),
+        "descendant {descendant_pid} should be alive before cancellation"
+    );
+
+    let before = Instant::now();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let rest: Vec<Value> = reader.collect();
+    let elapsed = before.elapsed();
+    assert_eq!(child.wait().unwrap().code(), Some(143));
+    assert!(
+        elapsed >= Duration::from_millis(120),
+        "observer skipped grace period before escalating SIGKILL: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "observer hung waiting for descendant: {elapsed:?}"
+    );
+    let finished = rest.last().unwrap();
+    assert_eq!(finished["event"], "finished");
+    assert_eq!(finished["reason"], "terminate");
+    assert_eq!(finished["exit_code"], 143);
+    assert_eq!(finished["failure"]["kind"], "cancelled");
+    assert_eq!(finished["output_incomplete"], false);
+
+    // The same-group descendant must already be dead when `nus observe` exits.
+    assert_eq!(
+        kill(Pid::from_raw(descendant_pid), None),
+        Err(Errno::ESRCH),
+        "same-group descendant {descendant_pid} survived after observe exited"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_cancellation_honors_grace_and_terminates_job_descendants() {
+    use std::time::{Duration, Instant};
+    let Some((dir, mut cmd)) = project(
+        "win-grace-job",
+        r#"^$env.OBSERVE_NU -n -c 'sleep 10sec; "late" | save escaped'"#,
+    ) else {
+        return;
+    };
+    let before = Instant::now();
+    let out = cmd
+        .args(["--timeout-ms", "150", "--grace-ms", "200", "run.nu"])
+        .output()
+        .unwrap();
+    let elapsed = before.elapsed();
+    assert_eq!(out.status.code(), Some(124), "{out:?}");
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    let evs = events(&out.stdout);
+    let finished = evs.last().unwrap();
+    assert_eq!(finished["reason"], "timeout");
+    assert_eq!(finished["exit_code"], 124);
+    assert_eq!(finished["failure"]["kind"], "cancelled");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!dir.path().join("escaped").exists());
+}
+
 #[test]
 fn typed_error_exit_code_is_surfaced_in_finished() {
     let Some((_dir, mut cmd)) = project(
@@ -847,18 +951,54 @@ fn typed_error_exit_code_is_surfaced_in_finished() {
     };
     let out = cmd.arg("run.nu").output().unwrap();
     assert_eq!(out.status.code(), Some(3), "{out:?}");
-    let events = events(&out.stdout);
-    let finished = events.last().unwrap();
+    let evs = events(&out.stdout);
+    let finished = evs.last().unwrap();
     assert_eq!(finished["exit_code"], 3);
     assert_eq!(finished["reason"], "typed_error");
     assert_eq!(finished["output_incomplete"], false);
     assert_eq!(finished["failure"]["kind"], "typed_error");
     assert_eq!(finished["failure"]["code"], 3);
-    let stderr = String::from_utf8(stream(&events, "stderr")).unwrap();
+    let stderr = String::from_utf8(stream(&evs, "stderr")).unwrap();
     let envelope: Value = serde_json::from_str(stderr.trim()).unwrap();
     assert_eq!(envelope["_tag"], "Err");
     assert_eq!(envelope["error"]["_tag"], "NotFound");
     assert_eq!(envelope["error"]["data"]["id"], 7);
+
+    // NUON-framed typed errors are also recognized by their stderr Err envelope.
+    let Some((_dir_nuon, mut cmd_nuon)) = project(
+        "typed-err-nuon",
+        r#"#USAGE output (int)"nuon" default=#true
+#NUSAGE nusage-error ("record<id: int>")"NotFound"
+print -e "diagnostic note"
+{_tag: "Err", error: {_tag: "NotFound", data: {id: 9}}}"#,
+    ) else {
+        return;
+    };
+    let out_nuon = cmd_nuon.arg("run.nu").output().unwrap();
+    assert_eq!(out_nuon.status.code(), Some(3), "{out_nuon:?}");
+    let evs_nuon = events(&out_nuon.stdout);
+    let fin_nuon = evs_nuon.last().unwrap();
+    assert_eq!(fin_nuon["exit_code"], 3);
+    assert_eq!(fin_nuon["reason"], "typed_error");
+    assert_eq!(fin_nuon["failure"]["kind"], "typed_error");
+
+    // Plain `exit 3` without a typed-error stderr envelope stays an ordinary exit failure.
+    for (label, body) in [
+        ("bare-exit-3", "exit 3"),
+        ("stderr-exit-3", "print -e 'plain failure'\nexit 3"),
+    ] {
+        let Some((_dir_plain, mut cmd_plain)) = project(label, body) else {
+            return;
+        };
+        let out_plain = cmd_plain.arg("run.nu").output().unwrap();
+        assert_eq!(out_plain.status.code(), Some(3), "{label}: {out_plain:?}");
+        let evs_plain = events(&out_plain.stdout);
+        let fin_plain = evs_plain.last().unwrap();
+        assert_eq!(fin_plain["exit_code"], 3, "{label}: {fin_plain}");
+        assert_eq!(fin_plain["reason"], "exited", "{label}: {fin_plain}");
+        assert_eq!(fin_plain["failure"]["kind"], "exit", "{label}: {fin_plain}");
+        assert_eq!(fin_plain["failure"]["code"], 3, "{label}: {fin_plain}");
+    }
 }
 
 #[test]
@@ -997,8 +1137,34 @@ cmd "ls" {
     assert!(!refused.status.success(), "{refused:?}");
     let event: Value = serde_json::from_slice(&refused.stdout).unwrap();
     assert_eq!(event["event"], "finished");
+    assert_eq!(event["reason"], "validation");
+    assert_eq!(event["exit_code"], 1);
     assert_eq!(event["failure"]["kind"], "validation");
     assert!(!dir.join("invoked").exists());
+
+    // 4. Direct invalid binary wrapper arguments emit a single validation event and never spawn.
+    let _ = fs::remove_file(dir.join("invoked"));
+    let direct_bad = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args(["observe", "wraptool.usage.kdl", "--", "ls", "not-an-int"])
+        .output()
+        .unwrap();
+    assert_eq!(direct_bad.status.code(), Some(1), "{direct_bad:?}");
+    let lines: Vec<Value> = std::str::from_utf8(&direct_bad.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["event"], "finished");
+    assert_eq!(lines[0]["reason"], "validation");
+    assert_eq!(lines[0]["exit_code"], 1);
+    assert_eq!(lines[0]["failure"]["kind"], "validation");
+    assert!(
+        !dir.join("invoked").exists(),
+        "invalid binary wrapper arguments must not spawn the executable"
+    );
 }
 
 #[test]
@@ -1110,4 +1276,157 @@ fn observe_runs_http_kdl_wrapper_and_draft() {
     let body: Value = serde_json::from_slice(&stream(&evs, "stdout")).unwrap();
     assert_eq!(body[0]["id"], 1);
     server.join().unwrap();
+}
+
+#[test]
+fn observe_protocol_wrapper_draft_context_env_does_not_leak_into_live_execution() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        sync::{Arc, Mutex},
+    };
+    let Some(nu) = installed_nu() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("items.usage.kdl"),
+        r#"name "items"
+bin "items"
+cmd "list" {
+    flag (int)"--limit <limit>" env="ITEMS_TEST_LIMIT" default="10"
+    output "json" framing="json" default=#true
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("items.http.kdl"),
+        r#"base "http://127.0.0.1:0"
+cmd "list" method="get" path="/items" {
+    query "limit" flag="limit"
+}
+"#,
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_server = Arc::clone(&seen);
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut req = String::new();
+            reader.read_line(&mut req).unwrap();
+            seen_server.lock().unwrap().push(req.trim().to_owned());
+            loop {
+                let mut hdr = String::new();
+                reader.read_line(&mut hdr).unwrap();
+                if hdr.trim().is_empty() {
+                    break;
+                }
+            }
+            let body = r#"{"ok":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            reader.get_mut().write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    let nus_dir = Path::new(env!("CARGO_BIN_EXE_nus"))
+        .parent()
+        .unwrap()
+        .to_owned();
+    let nu_dir = Path::new(nu).parent().unwrap().to_owned();
+    let path = std::env::join_paths(
+        [nus_dir, nu_dir]
+            .into_iter()
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let cache = dir.path().join(".cache");
+    let draft = serde_json::json!({"version": 1, "command": ["list"], "fields": []}).to_string();
+    let valid_ctx = serde_json::json!({"usage_env": {"ITEMS_TEST_LIMIT": "99"}}).to_string();
+
+    // 1. Live env (`4`) takes precedence over draft validation context (`99`).
+    let live_env = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir.path())
+        .env("PATH", &path)
+        .env("XDG_CACHE_HOME", &cache)
+        .env("ITEMS_URL", &url)
+        .env("ITEMS_TEST_LIMIT", "4")
+        .args([
+            "observe",
+            "--http",
+            "items.http.kdl",
+            "--draft-json",
+            &draft,
+            "--context-json",
+            &valid_ctx,
+            "items.usage.kdl",
+        ])
+        .output()
+        .unwrap();
+    assert!(live_env.status.success(), "{live_env:?}");
+
+    // 2. Unset live env falls back to spec default (`10`), never validation context (`99`).
+    let live_default = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir.path())
+        .env("PATH", &path)
+        .env("XDG_CACHE_HOME", &cache)
+        .env("ITEMS_URL", &url)
+        .env_remove("ITEMS_TEST_LIMIT")
+        .args([
+            "observe",
+            "--http",
+            "items.http.kdl",
+            "--draft-json",
+            &draft,
+            "--context-json",
+            &valid_ctx,
+            "items.usage.kdl",
+        ])
+        .output()
+        .unwrap();
+    assert!(live_default.status.success(), "{live_default:?}");
+
+    // 3. Invalid validation context still rejects the draft before sending any request.
+    let bad_ctx = serde_json::json!({"usage_env": {"ITEMS_TEST_LIMIT": "nope"}}).to_string();
+    let refused = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir.path())
+        .env("PATH", &path)
+        .env("XDG_CACHE_HOME", &cache)
+        .env("ITEMS_URL", &url)
+        .env("ITEMS_TEST_LIMIT", "4")
+        .args([
+            "observe",
+            "--http",
+            "items.http.kdl",
+            "--draft-json",
+            &draft,
+            "--context-json",
+            &bad_ctx,
+            "items.usage.kdl",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let event: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(event["event"], "finished");
+    assert_eq!(event["reason"], "validation");
+    assert_eq!(event["failure"]["kind"], "validation");
+
+    server.join().unwrap();
+    let requests = seen.lock().unwrap();
+    assert_eq!(
+        *requests,
+        vec![
+            "GET /items?limit=4 HTTP/1.1".to_string(),
+            "GET /items?limit=10 HTTP/1.1".to_string(),
+        ]
+    );
 }

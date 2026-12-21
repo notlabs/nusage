@@ -75,19 +75,28 @@ fn lsp_requested(args: &[String]) -> Option<Vec<String>> {
         .without_running_commands()
         .parse(&argv)
         .ok()?;
+    let is_lsp_flag = |token: &usage::parse::TokenBinding| {
+        !token.synthesized
+            && token.index > 0
+            && token.roles.iter().any(|role| {
+                matches!(
+                    role,
+                    usage::parse::TokenRole::Flag { flag, .. } if flag.name == "lsp"
+                )
+            })
+    };
+    // Nushell refuses `--lsp=<value>` because `--lsp` takes no value; pass those through to `nu`.
+    if parsed
+        .tokens
+        .iter()
+        .any(|token| is_lsp_flag(token) && token.word != "--lsp")
+    {
+        return None;
+    }
     let lsp_indices: Vec<usize> = parsed
         .tokens
         .iter()
-        .filter(|token| {
-            !token.synthesized
-                && token.index > 0
-                && token.roles.iter().any(|role| {
-                    matches!(
-                        role,
-                        usage::parse::TokenRole::Flag { flag, .. } if flag.name == "lsp"
-                    )
-                })
-        })
+        .filter(|token| is_lsp_flag(token))
         .map(|token| token.index - 1)
         .collect();
     if lsp_indices.is_empty() {
@@ -249,6 +258,10 @@ mod tests {
             Some(words("-c --lsp"))
         );
         assert_eq!(
+            lsp_requested(&words("-c --lsp -n --lsp")),
+            Some(words("-c --lsp -n"))
+        );
+        assert_eq!(
             lsp_requested(&words("--lsp -c --lsp")),
             Some(words("-c --lsp"))
         );
@@ -256,6 +269,9 @@ mod tests {
             lsp_requested(&words("--config --lsp --lsp -n")),
             Some(words("--config --lsp -n"))
         );
+        assert_eq!(lsp_requested(&words("-- --lsp")), None);
+        assert_eq!(lsp_requested(&words("--lsp=true")), None);
+        assert_eq!(lsp_requested(&words("--lsp=true --lsp")), None);
         assert_eq!(
             lsp_requested(&words("--lsp -- script.nu --lsp")),
             Some(words("-- script.nu --lsp"))

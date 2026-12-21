@@ -33,7 +33,6 @@ pub(crate) struct Options {
 }
 
 impl Options {
-    #[cfg(unix)]
     fn grace(self) -> Duration {
         self.grace_ms
             .map(Duration::from_millis)
@@ -85,33 +84,35 @@ pub(crate) fn validation_failure(message: &str) -> Result<(), String> {
 }
 
 /// Prepare a `.kdl` protocol/HTTP wrapper command for observed execution via Nushell.
+///
+/// Rebinds the checked explicit CLI arguments against the live environment rather than draft-validation context facts.
 pub(crate) fn prepare_protocol_wrapper(
     source: &Path,
     overlays: &[PathBuf],
     mapping: &Path,
     argv: &[String],
-    facts: &crate::SpecContext,
     stdin_null: bool,
 ) -> Result<Prepared, String> {
+    let live_facts = crate::SpecContext::default();
     let mut assembled =
-        crate::explain::wrapper::model_declarations(source, overlays, Some(mapping), facts)
+        crate::explain::wrapper::model_declarations(source, overlays, Some(mapping), &live_facts)
             .map_err(|e| e.to_string())?;
-    let parsed = facts
-        .offline_parser(&assembled.spec)
+    let parsed = usage::parse::Parser::new(&assembled.spec)
         .parse(argv)
         .map_err(|e| e.to_string())?;
     assembled
         .apply_route(&parsed.cmds)
         .map_err(|e| e.to_string())?;
-    let tree =
-        nusage_model::model_with_context(&assembled, Some(facts)).map_err(|e| e.to_string())?;
+    let tree = nusage_model::model_with_context(&assembled, Some(&live_facts))
+        .map_err(|e| e.to_string())?;
     let selected = crate::route::command_path(&parsed);
     let command = tree
         .commands
         .iter()
         .find(|candidate| candidate.path == selected)
         .ok_or_else(|| format!("no command for `{selected}`"))?;
-    let record = crate::interpret::usage_record(command, &parsed)?;
+    let record =
+        crate::interpret::usage_record(command, &parsed, Some(&tree), Some(&assembled.headers))?;
     let module_text =
         crate::generate_with(source, None, overlays, Some(mapping)).map_err(|e| e.to_string())?;
     let module_file = written_wrapper(&tree.bin, &module_text)
@@ -333,9 +334,248 @@ enum Cancellation {
     Timeout,
 }
 
-#[cfg(unix)]
 const SIGNAL_GRACE: Duration = Duration::from_millis(250);
 const DRAIN_LIMIT: Duration = Duration::from_millis(250);
+#[cfg(unix)]
+const GROUP_POLL_INTERVAL: Duration = Duration::from_millis(15);
+#[cfg(unix)]
+const POST_KILL_DRAIN_LIMIT: Duration = Duration::from_millis(500);
+const STDERR_TAIL_MAX_BYTES: usize = 1024 * 1024;
+
+/// Bounded tracker for the last non-empty stderr line.
+///
+/// Distinguishes a `#!/usr/bin/env nus` typed-error `Err` envelope (JSON or NUON) from an ordinary `exit 3` without buffering unbounded stderr in memory.
+struct StderrTail {
+    current: Vec<u8>,
+    current_overflow: bool,
+    last_non_empty: Vec<u8>,
+    last_overflow: bool,
+}
+
+impl StderrTail {
+    fn new() -> Self {
+        Self {
+            current: Vec::new(),
+            current_overflow: false,
+            last_non_empty: Vec::new(),
+            last_overflow: false,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if byte == b'\n' {
+                self.finish_line();
+            } else if self.current.len() < STDERR_TAIL_MAX_BYTES {
+                self.current.push(byte);
+            } else {
+                self.current_overflow = true;
+            }
+        }
+    }
+
+    fn finish_line(&mut self) {
+        if self.current.iter().any(|b| !b.is_ascii_whitespace()) || self.current_overflow {
+            self.last_non_empty.clear();
+            self.last_non_empty.extend_from_slice(&self.current);
+            self.last_overflow = self.current_overflow;
+        }
+        self.current.clear();
+        self.current_overflow = false;
+    }
+
+    fn is_typed_error_envelope(&self) -> bool {
+        let (line, overflow) =
+            if self.current.iter().any(|b| !b.is_ascii_whitespace()) || self.current_overflow {
+                (self.current.as_slice(), self.current_overflow)
+            } else {
+                (self.last_non_empty.as_slice(), self.last_overflow)
+            };
+        let Ok(text) = std::str::from_utf8(line) else {
+            return false;
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if overflow {
+            return is_typed_error_prefix(trimmed);
+        }
+        is_typed_error_json(trimmed) || is_typed_error_nuon(trimmed)
+    }
+}
+
+fn is_typed_error_prefix(trimmed: &str) -> bool {
+    trimmed.starts_with(r#"{"_tag":"Err","error":{"_tag":"#)
+        || trimmed.starts_with("{_tag: Err, error: {_tag:")
+        || trimmed.starts_with(r#"{_tag: "Err", error: {_tag:"#)
+}
+
+fn is_typed_error_json(trimmed: &str) -> bool {
+    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(trimmed) else {
+        return false;
+    };
+    if root.len() != 2 || root.get("_tag").and_then(Value::as_str) != Some("Err") {
+        return false;
+    }
+    let Some(Value::Object(err)) = root.get("error") else {
+        return false;
+    };
+    err.len() == 2
+        && err
+            .get("_tag")
+            .and_then(Value::as_str)
+            .is_some_and(|tag| !tag.is_empty())
+        && err.contains_key("data")
+}
+
+fn is_typed_error_nuon(trimmed: &str) -> bool {
+    let Ok(val) = nuon::from_nuon(trimmed, None) else {
+        return false;
+    };
+    let Ok(root) = val.as_record() else {
+        return false;
+    };
+    if root.len() != 2 || root.get("_tag").and_then(|v| v.as_str().ok()) != Some("Err") {
+        return false;
+    }
+    let Some(err) = root.get("error").and_then(|v| v.as_record().ok()) else {
+        return false;
+    };
+    err.len() == 2
+        && err
+            .get("_tag")
+            .and_then(|v| v.as_str().ok())
+            .is_some_and(|tag| !tag.is_empty())
+        && err.get("data").is_some()
+}
+
+#[cfg(unix)]
+struct GroupWatcher(tokio::signal::unix::Signal);
+
+#[cfg(unix)]
+impl GroupWatcher {
+    fn new() -> io::Result<Self> {
+        Ok(Self(tokio::signal::unix::signal(
+            tokio::signal::unix::SignalKind::child(),
+        )?))
+    }
+
+    async fn recv(&mut self) {
+        let _ = self.0.recv().await;
+    }
+}
+
+#[cfg(not(unix))]
+struct GroupWatcher;
+
+#[cfg(not(unix))]
+impl GroupWatcher {
+    fn new() -> io::Result<Self> {
+        Ok(Self)
+    }
+
+    async fn recv(&mut self) {
+        std::future::pending::<()>().await
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_stat_pgrp(stat: &str) -> Option<(char, i32)> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let _ppid = fields.next()?;
+    let pgrp: i32 = fields.next()?.parse().ok()?;
+    Some((state, pgrp))
+}
+
+/// Check `/proc` for any live (non-zombie, non-dead) member of `pgid` other than `pgid`.
+/// Returns `None` if `/proc` cannot be enumerated.
+#[cfg(target_os = "linux")]
+fn linux_group_has_live_members_excluding(pgid: nix::unistd::Pid) -> Option<bool> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    let target = pgid.as_raw();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<i32>() else {
+            continue;
+        };
+        if pid == target {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        if let Some((state, pgrp)) = parse_proc_stat_pgrp(&stat)
+            && pgrp == target
+            && !matches!(state, 'Z' | 'X' | 'x')
+        {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_leader_terminated(pgid: nix::unistd::Pid) -> io::Result<bool> {
+    use nix::errno::Errno;
+    use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
+
+    let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
+    loop {
+        match waitid(Id::Pid(pgid), flags) {
+            Ok(WaitStatus::StillAlive) => return Ok(false),
+            Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) => return Ok(true),
+            Ok(_) => return Ok(false),
+            Err(Errno::EINTR) => continue,
+            Err(Errno::ECHILD) => return Ok(true),
+            Err(err) => return Err(io::Error::from(err)),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_group_drain(pgid: nix::unistd::Pid) {
+    let deadline = tokio::time::Instant::now() + POST_KILL_DRAIN_LIMIT;
+    while tokio::time::Instant::now() < deadline {
+        if linux_group_has_live_members_excluding(pgid) == Some(false) {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn unix_group_alive(pgid: nix::unistd::Pid) -> bool {
+    use nix::errno::Errno;
+    !matches!(nix::sys::signal::killpg(pgid, None), Err(Errno::ESRCH))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+async fn wait_group_drain(pgid: nix::unistd::Pid) {
+    let deadline = tokio::time::Instant::now() + POST_KILL_DRAIN_LIMIT;
+    while tokio::time::Instant::now() < deadline {
+        if !unix_group_alive(pgid) {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(windows)]
+fn send_windows_ctrl_break(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    uucore::process::sys::generate_console_ctrl_event(
+        uucore::windows_sys::Win32::System::Console::CTRL_BREAK_EVENT,
+        pid,
+    )
+    .is_ok()
+}
 
 /// Buffered JSONL event writer that reuses one `tokio::io::Stdout` handle and line buffer.
 struct EventSink {
@@ -407,20 +647,52 @@ async fn observe(mut command: CommandWrap, options: Options, kind: TargetKind) -
     #[cfg(unix)]
     command.wrap(process_wrap::tokio::ProcessGroup::leader());
     #[cfg(windows)]
-    command.wrap(process_wrap::tokio::JobObject);
+    {
+        command.wrap(process_wrap::tokio::CreationFlags(
+            uucore::windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP,
+        ));
+        command.wrap(process_wrap::tokio::JobObject);
+    }
     let sink = EventSink::new();
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => return failed(sink, "spawn", error).await,
     };
-    match forward(child.as_mut(), cancel, options, sink).await {
-        Ok((sink, status, cancelled, incomplete)) => {
-            finish(sink, status, cancelled, incomplete, kind).await
+    #[cfg(unix)]
+    let leader_pgid = child
+        .id()
+        .and_then(|pid| i32::try_from(pid).ok())
+        .map(nix::unistd::Pid::from_raw);
+    match forward(
+        child.as_mut(),
+        #[cfg(unix)]
+        leader_pgid,
+        cancel,
+        options,
+        sink,
+    )
+    .await
+    {
+        Ok((sink, status, cancelled, incomplete, typed_error_envelope)) => {
+            finish(
+                sink,
+                status,
+                cancelled,
+                incomplete,
+                kind,
+                typed_error_envelope,
+            )
+            .await
         }
         Err(error) => {
             // A failed reader or event sink must not orphan the workload.
             if child.id().is_some() {
                 let _ = kill_and_wait(child.as_mut()).await;
+            }
+            #[cfg(unix)]
+            if let Some(pgid) = leader_pgid {
+                let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGKILL);
+                wait_group_drain(pgid).await;
             }
             failed(EventSink::new(), "observe", error).await
         }
@@ -454,18 +726,31 @@ async fn kill_and_wait(child: &mut dyn ChildWrapper) -> io::Result<ExitStatus> {
     child.wait().await
 }
 
+enum Lifecycle {
+    Running,
+    Cancelling {
+        /// Tracks leader termination on Unix while same-group descendants may still be alive.
+        /// On Linux `Some(None)` holds the leader zombie to pin PGID; on other Unix targets `Some(Some(status))` retains the reaped status while polling `killpg`.
+        #[cfg(unix)]
+        leader_status: Option<Option<ExitStatus>>,
+    },
+    Stopped(ExitStatus),
+}
+
 async fn forward(
     child: &mut dyn ChildWrapper,
+    #[cfg(unix)] leader_pgid: Option<nix::unistd::Pid>,
     cancel: impl Future<Output = Cancellation>,
     options: Options,
     sink: EventSink,
-) -> io::Result<(EventSink, ExitStatus, Option<Cancellation>, bool)> {
+) -> io::Result<(EventSink, ExitStatus, Option<Cancellation>, bool, bool)> {
     #[cfg(unix)]
     let mut terminal = if options.stdin_null {
         None
     } else {
         terminal::give_to(child)?
     };
+    let mut watcher = GroupWatcher::new()?;
     let mut stdout = child.stdout().take().expect("piped stdout");
     let mut stderr = child.stderr().take().expect("piped stderr");
     // Keep at most one write in flight. Backpressure pauses both reads, but
@@ -475,46 +760,76 @@ async fn forward(
     let mut writing = true;
     let mut cancel = pin!(cancel);
     let mut cancelled = None;
-    let mut deadline = pin!(sleep(Duration::ZERO));
-    let mut deadline_active = false;
-    let mut stopped = None;
+    let mut lifecycle = Lifecycle::Running;
+    let mut grace_deadline = pin!(sleep(Duration::ZERO));
+    let mut drain_deadline = pin!(sleep(Duration::ZERO));
+    let mut group_poll = pin!(sleep(Duration::ZERO));
     let (mut out, mut err) = ([0; 8192], [0; 8192]);
     let (mut stdout_bytes, mut stderr_bytes) = (0_u64, 0_u64);
     let (mut out_open, mut err_open) = (true, true);
+    let mut stderr_tail = StderrTail::new();
 
     let status = loop {
         let drained = !out_open && !err_open;
-        if drained && let Some(status) = stopped {
+        if drained && let Lifecycle::Stopped(status) = lifecycle {
             break status;
         }
+        let wait_for_child = match &lifecycle {
+            Lifecycle::Running => true,
+            #[cfg(target_os = "linux")]
+            Lifecycle::Cancelling { .. } => false,
+            #[cfg(all(unix, not(target_os = "linux")))]
+            Lifecycle::Cancelling { leader_status } => leader_status.is_none(),
+            #[cfg(not(unix))]
+            Lifecycle::Cancelling { .. } => true,
+            Lifecycle::Stopped(_) => false,
+        };
+        let grace_active = matches!(lifecycle, Lifecycle::Cancelling { .. });
+        let drain_active = matches!(lifecycle, Lifecycle::Stopped(_)) && !drained;
+        #[cfg(target_os = "linux")]
+        let poll_group = matches!(lifecycle, Lifecycle::Cancelling { .. });
+        #[cfg(all(unix, not(target_os = "linux")))]
+        let poll_group = matches!(
+            lifecycle,
+            Lifecycle::Cancelling {
+                leader_status: Some(_)
+            }
+        );
+        #[cfg(not(unix))]
+        let poll_group = false;
+
         let (event, bytes, total) = tokio::select! {
-            status = async { child.wait().await }, if stopped.is_none() => {
-                stopped = Some(status?);
+            status = async { child.wait().await }, if wait_for_child => {
+                let status = status?;
                 #[cfg(unix)]
                 {
                     terminal = None;
                 }
-                if drained {
-                    deadline_active = false;
-                } else {
-                    deadline.set(sleep(options.drain()));
-                    deadline_active = true;
+                #[cfg(all(unix, not(target_os = "linux")))]
+                if let Lifecycle::Cancelling { leader_status } = &mut lifecycle
+                    && leader_pgid.is_some_and(unix_group_alive)
+                {
+                    *leader_status = Some(Some(status));
+                    group_poll.set(sleep(GROUP_POLL_INTERVAL));
+                    continue;
+                }
+                lifecycle = Lifecycle::Stopped(status);
+                if !drained {
+                    drain_deadline.set(sleep(options.drain()));
                 }
                 continue;
             }
-            reason = &mut cancel, if cancelled.is_none() && stopped.is_none() => {
+            reason = &mut cancel, if matches!(lifecycle, Lifecycle::Running) => {
                 cancelled = Some(reason);
                 #[cfg(unix)]
                 {
                     use tokio::signal::unix::SignalKind;
-                    // A previous wait may have reaped the leader. Avoid sending
-                    // a signal to a group ID that could already be reused.
                     if child.id().is_none() {
-                        stopped = Some(child.wait().await?);
+                        let status = child.wait().await?;
                         terminal = None;
+                        lifecycle = Lifecycle::Stopped(status);
                         if !drained {
-                            deadline.set(sleep(options.drain()));
-                            deadline_active = true;
+                            drain_deadline.set(sleep(options.drain()));
                         }
                         continue;
                     }
@@ -523,32 +838,154 @@ async fn forward(
                         Cancellation::Terminate | Cancellation::Timeout => SignalKind::terminate(),
                         Cancellation::Hangup => SignalKind::hangup(),
                     };
-                    if child.signal(signal.as_raw_value()).is_ok() {
-                        deadline.set(sleep(options.grace()));
-                        deadline_active = true;
-                        continue;
+                    let delay = if child.signal(signal.as_raw_value()).is_ok() {
+                        options.grace()
+                    } else {
+                        Duration::ZERO
+                    };
+                    lifecycle = Lifecycle::Cancelling { leader_status: None };
+                    grace_deadline.set(sleep(delay));
+                    group_poll.set(sleep(GROUP_POLL_INTERVAL));
+                    continue;
+                }
+                #[cfg(windows)]
+                {
+                    lifecycle = Lifecycle::Cancelling {};
+                    let delay = if child.id().is_some_and(send_windows_ctrl_break) {
+                        options.grace()
+                    } else {
+                        Duration::ZERO
+                    };
+                    grace_deadline.set(sleep(delay));
+                    continue;
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    lifecycle = Lifecycle::Cancelling {};
+                    grace_deadline.set(sleep(Duration::ZERO));
+                    continue;
+                }
+            }
+            _ = watcher.recv(), if poll_group => {
+                #[cfg(target_os = "linux")]
+                if let Lifecycle::Cancelling { leader_status } = &mut lifecycle
+                    && let Some(pgid) = leader_pgid
+                {
+                    if leader_status.is_none() && linux_leader_terminated(pgid)? {
+                        *leader_status = Some(None);
+                        terminal = None;
+                    }
+                    if leader_status.is_some()
+                        && linux_group_has_live_members_excluding(pgid) == Some(false)
+                    {
+                        let status = match leader_status.take().flatten() {
+                            Some(status) => status,
+                            None => child.wait().await?,
+                        };
+                        terminal = None;
+                        lifecycle = Lifecycle::Stopped(status);
+                        if !drained {
+                            drain_deadline.set(sleep(options.drain()));
+                        }
                     }
                 }
-                // Windows job objects and failed signal delivery use a hard stop.
-                deadline.set(sleep(Duration::ZERO));
-                deadline_active = true;
                 continue;
             }
-            _ = &mut deadline, if deadline_active => {
-                if let Some(status) = stopped {
-                    // A descendant still holds stdout or stderr open past the drain limit.
-                    break status;
+            _ = &mut group_poll, if poll_group => {
+                #[cfg(target_os = "linux")]
+                if let Lifecycle::Cancelling { leader_status } = &mut lifecycle
+                    && let Some(pgid) = leader_pgid
+                {
+                    if leader_status.is_none() && linux_leader_terminated(pgid)? {
+                        *leader_status = Some(None);
+                        terminal = None;
+                    }
+                    if leader_status.is_some()
+                        && linux_group_has_live_members_excluding(pgid) == Some(false)
+                    {
+                        let status = match leader_status.take().flatten() {
+                            Some(status) => status,
+                            None => child.wait().await?,
+                        };
+                        terminal = None;
+                        lifecycle = Lifecycle::Stopped(status);
+                        if !drained {
+                            drain_deadline.set(sleep(options.drain()));
+                        }
+                        continue;
+                    }
+                    group_poll.set(sleep(GROUP_POLL_INTERVAL));
                 }
-                stopped = Some(kill_and_wait(child).await?);
+                #[cfg(all(unix, not(target_os = "linux")))]
+                if let Lifecycle::Cancelling { leader_status } = &mut lifecycle
+                    && let Some(pgid) = leader_pgid
+                {
+                    if !unix_group_alive(pgid) {
+                        let status = match leader_status.take().flatten() {
+                            Some(status) => status,
+                            None => child.wait().await?,
+                        };
+                        lifecycle = Lifecycle::Stopped(status);
+                        if !drained {
+                            drain_deadline.set(sleep(options.drain()));
+                        }
+                        continue;
+                    }
+                    group_poll.set(sleep(GROUP_POLL_INTERVAL));
+                }
+                continue;
+            }
+            _ = &mut grace_deadline, if grace_active => {
+                #[cfg(unix)]
+                let status = {
+                    let reaped = match &mut lifecycle {
+                        Lifecycle::Cancelling { leader_status } => leader_status.take().flatten(),
+                        _ => None,
+                    };
+                    if let Some(status) = reaped {
+                        if let Some(pgid) = leader_pgid {
+                            let _ = nix::sys::signal::killpg(
+                                pgid,
+                                nix::sys::signal::Signal::SIGKILL,
+                            );
+                            wait_group_drain(pgid).await;
+                        }
+                        status
+                    } else {
+                        // Leader is still unreaped (alive or zombie), pinning PGID against reuse.
+                        if let Err(error) = child.start_kill() {
+                            if let Some(status) = child.try_wait()? {
+                                if let Some(pgid) = leader_pgid {
+                                    wait_group_drain(pgid).await;
+                                }
+                                status
+                            } else {
+                                return Err(error);
+                            }
+                        } else {
+                            if let Some(pgid) = leader_pgid {
+                                wait_group_drain(pgid).await;
+                            }
+                            child.wait().await?
+                        }
+                    }
+                };
+                #[cfg(not(unix))]
+                let status = kill_and_wait(child).await?;
                 #[cfg(unix)]
                 {
                     terminal = None;
                 }
-                if drained {
-                    deadline_active = false;
-                } else {
-                    deadline.set(sleep(options.drain()));
-                    deadline_active = true;
+                lifecycle = Lifecycle::Stopped(status);
+                if !drained {
+                    drain_deadline.set(sleep(options.drain()));
+                }
+                continue;
+            }
+            _ = &mut drain_deadline, if drain_active => {
+                if let Lifecycle::Stopped(status) = lifecycle {
+                    // A detached writer still holds stdout or stderr open past the drain limit.
+                    break status;
                 }
                 continue;
             }
@@ -565,6 +1002,9 @@ async fn forward(
             n = stderr.read(&mut err), if err_open && !writing => {
                 let n = n?;
                 err_open = n != 0;
+                if n != 0 {
+                    stderr_tail.push(&err[..n]);
+                }
                 ("stderr", &err[..n], &mut stderr_bytes)
             },
         };
@@ -586,7 +1026,13 @@ async fn forward(
     } else {
         sink_slot.take().expect("sink available")
     };
-    Ok((sink, status, cancelled, out_open || err_open))
+    Ok((
+        sink,
+        status,
+        cancelled,
+        out_open || err_open,
+        stderr_tail.is_typed_error_envelope(),
+    ))
 }
 
 async fn finish(
@@ -595,6 +1041,7 @@ async fn finish(
     cancelled: Option<Cancellation>,
     incomplete: bool,
     kind: TargetKind,
+    typed_error_envelope: bool,
 ) -> io::Result<i32> {
     #[cfg(unix)]
     let signal = std::os::unix::process::ExitStatusExt::signal(&status);
@@ -604,7 +1051,8 @@ async fn finish(
     let is_typed_error = cancelled.is_none()
         && signal.is_none()
         && matches!(kind, TargetKind::Script | TargetKind::Mise)
-        && raw_code == crate::script_contract::TYPED_ERROR_EXIT_CODE;
+        && raw_code == crate::script_contract::TYPED_ERROR_EXIT_CODE
+        && typed_error_envelope;
     let (reason, exit_code) = match (cancelled, signal) {
         (Some(Cancellation::Interrupt), _) => ("interrupt", 130),
         (Some(Cancellation::Terminate), _) => ("terminate", 143),
@@ -637,4 +1085,67 @@ async fn finish(
         }))
         .await?;
     Ok(exit_code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options_grace_honors_explicit_or_default_duration() {
+        let default_opts = Options {
+            timeout_ms: None,
+            grace_ms: None,
+            drain_ms: None,
+            stdin_null: false,
+        };
+        assert_eq!(default_opts.grace(), SIGNAL_GRACE);
+        let custom_opts = Options {
+            grace_ms: Some(75),
+            ..default_opts
+        };
+        assert_eq!(custom_opts.grace(), Duration::from_millis(75));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_stat_parser_handles_spaces_parentheses_and_states() {
+        assert_eq!(
+            parse_proc_stat_pgrp("1234 (my ) weird (cmd) S 1000 1234 1234 0 -1"),
+            Some(('S', 1234))
+        );
+        assert_eq!(
+            parse_proc_stat_pgrp("5678 (sleep) Z 1 5600 5600 0 -1"),
+            Some(('Z', 5600))
+        );
+        assert_eq!(parse_proc_stat_pgrp("malformed"), None);
+    }
+
+    #[test]
+    fn stderr_tail_distinguishes_typed_error_envelopes_from_plain_exit_3() {
+        let mut json_env = StderrTail::new();
+        json_env.push(b"debug warning\n");
+        json_env.push(br#"{"_tag":"Err","error":{"_tag":"NotFound","data":{"id":7}}}"#);
+        json_env.push(b"\n\n");
+        assert!(json_env.is_typed_error_envelope());
+
+        let mut nuon_env = StderrTail::new();
+        nuon_env.push(b"{_tag: Err, error: {_tag: Empty, data: null}}\n");
+        assert!(nuon_env.is_typed_error_envelope());
+
+        let mut plain = StderrTail::new();
+        plain.push(b"ordinary error message\n");
+        assert!(!plain.is_typed_error_envelope());
+
+        let empty = StderrTail::new();
+        assert!(!empty.is_typed_error_envelope());
+
+        let mut wrong_tag = StderrTail::new();
+        wrong_tag.push(br#"{"_tag":"Ok","value":1}"#);
+        assert!(!wrong_tag.is_typed_error_envelope());
+
+        let mut extra_field = StderrTail::new();
+        extra_field.push(br#"{"_tag":"Err","error":{"_tag":"A","data":1},"extra":2}"#);
+        assert!(!extra_field.is_typed_error_envelope());
+    }
 }

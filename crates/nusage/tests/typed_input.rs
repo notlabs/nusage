@@ -5,7 +5,6 @@
 //! - Script shim + `nus` interpreter enforcement of `#USAGE nusage-input`
 //! - Explicit distinction between `PipelineInput::Absent` and `PipelineInput::Present { value: null }` and rejection of undeclared `$in` as a pure/closed input.
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -59,8 +58,10 @@ fn run_nu(script: &str, extra_path: &[&Path]) -> std::process::Output {
         .unwrap()
 }
 
+#[cfg(unix)]
 #[test]
 fn binary_nusage_input_via_replaces_schema_jsonl_encode_and_errors_live() {
+    use std::os::unix::fs::PermissionsExt;
     if find_nu().is_none() {
         eprintln!("skipped: nu is not available");
         return;
@@ -296,22 +297,23 @@ $in * 2
     // Direct CLI `nus <script>` with piped stdin succeeds; with closed/null stdin? Check missing
     // stdin on a tty/non-stream returns exit code 2 via `interpret`, and piped stdin returns 42.
     let nus_exe = PathBuf::from(env!("CARGO_BIN_EXE_nus"));
+    let mut path_entries = Vec::new();
+    if let Some(nu_dir) = Path::new(&find_nu().unwrap())
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        path_entries.push(nu_dir.to_path_buf());
+    }
+    if let Some(existing) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&existing));
+    }
+    let joined_path = std::env::join_paths(path_entries).unwrap();
     let mut child = Command::new(&nus_exe)
         .arg(&script_path)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .env(
-            "PATH",
-            format!(
-                "{}:{}",
-                Path::new(&find_nu().unwrap())
-                    .parent()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default(),
-                std::env::var("PATH").unwrap_or_default()
-            ),
-        )
+        .env("PATH", joined_path)
         .spawn()
         .unwrap();
     {

@@ -4595,6 +4595,58 @@ $usage | to nuon
         assert_eq!(flags["hidden_nested"].as_filesize().unwrap().get(), 8000);
     }
 
+    // `nus explain` must agree with `parse` and runtime execution on ancestor and hidden types.
+    let explained = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(&dir)
+        .args([
+            "explain",
+            root.to_str().unwrap(),
+            "--",
+            "--port",
+            "8080",
+            "--wait",
+            "500ms",
+            "@42",
+            "sub",
+            "--secret",
+            "7",
+            "--hidden-count",
+            "9",
+            "--hidden-nested",
+            "8kB",
+        ])
+        .output()
+        .unwrap();
+    assert!(explained.status.success(), "{explained:?}");
+    let report: serde_json::Value = serde_json::from_slice(&explained.stdout).unwrap();
+    assert_eq!(report["valid"], true, "{report}");
+    assert_eq!(report["usage"]["args"]["target"], 42, "{report}");
+    assert_eq!(report["usage"]["flags"]["port"], 8080, "{report}");
+    assert_eq!(report["usage"]["flags"]["secret"], 7, "{report}");
+    assert_eq!(report["usage"]["flags"]["hidden_count"], 9, "{report}");
+    assert_eq!(
+        report["usage"],
+        nusage_plugin::value::to_json(&record).unwrap()
+    );
+
+    for bad in [
+        &["--port", "nope", "sub"][..],
+        &["sub", "--hidden-count", "nope"],
+    ] {
+        let bad_explain = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .current_dir(&dir)
+            .arg("explain")
+            .arg(&root)
+            .arg("--")
+            .args(bad)
+            .output()
+            .unwrap();
+        assert!(bad_explain.status.success(), "{bad:?}: {bad_explain:?}");
+        let bad_report: serde_json::Value = serde_json::from_slice(&bad_explain.stdout).unwrap();
+        assert_eq!(bad_report["valid"], false, "{bad:?}: {bad_report}");
+        assert!(bad_report["usage"].is_null(), "{bad:?}: {bad_report}");
+    }
+
     std::fs::remove_dir_all(dir).unwrap();
 }
 

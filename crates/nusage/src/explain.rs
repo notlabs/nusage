@@ -50,6 +50,7 @@ pub(crate) fn script(
     let record = if let (Some(out), Some(tree)) = (trace.complete(), tree.as_ref()) {
         Some(binding(
             tree,
+            &route.assembled.headers,
             crate::route::command_path(out).words(),
             out,
             &mut pending,
@@ -317,6 +318,7 @@ impl Trace {
 
 fn binding(
     tree: &CommandTree,
+    headers: &BTreeMap<nusage_spec::CommandPath, nusage_spec::Header>,
     path: &[String],
     out: &ParseOutput,
     pending: &mut Vec<crate::route::Pending>,
@@ -329,7 +331,7 @@ fn binding(
     if command.execution.script().is_none() {
         return Err(format!("`{}` needs a subcommand", command.path));
     }
-    let record = crate::interpret::usage_record(command, out)?;
+    let record = crate::interpret::usage_record(command, out, Some(tree), Some(headers))?;
     let value = nusage_plugin::value::to_json(&record).map_err(|e| e.to_string())?;
     if let Some(fields) = value.as_object() {
         // The trace adds argv checks even when the binding is incomplete.

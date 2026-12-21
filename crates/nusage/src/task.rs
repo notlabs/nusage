@@ -260,8 +260,21 @@ impl TaskUsage {
         facts: &nusage_spec::SpecContext,
     ) -> Result<serde_json::Map<String, JVal>, Diagnostic> {
         let target = Path::new(&self.argv[0]);
-        let command = self.command(facts, &crate::route::command_path(parsed))?;
-        let record = crate::interpret::usage_record(&command, parsed)
+        let path = crate::route::command_path(parsed);
+        let tree = self.model(facts, None)?;
+        let command = tree
+            .commands
+            .iter()
+            .find(|cmd| {
+                cmd.path == path && !matches!(cmd.execution, nusage_model::Execution::Group)
+            })
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    target,
+                    format!("expected an invocable task command at `{path}`"),
+                )
+            })?;
+        let record = crate::interpret::usage_record(command, parsed, Some(&tree), None)
             .map_err(|why| Diagnostic::new(target, why))?;
         crate::binding::usage_json(target, &record)
     }

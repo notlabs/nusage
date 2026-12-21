@@ -580,9 +580,11 @@ impl Run for Explain {
 /// The process inherits stdin unless `--stdin-null` is set. Output chunks are base64 encoded.
 /// The exit status follows the child. Context is used for draft validation only.
 /// The child inherits the live environment.
+/// Exit code 3 is reported as `typed_error` only when stderr carries a typed-error `Err` envelope.
 ///
 /// On Unix, keyboard Ctrl-C goes to the foreground child group.
 /// For supervised cancellation, signal the observer directly or use `--timeout-ms`.
+/// Cancellation sends a graceful group signal (`SIGTERM`/`SIGINT`/`SIGHUP` on Unix, `CTRL_BREAK_EVENT` on Windows) before forcing termination after `--grace-ms`.
 #[derive(Args)]
 pub struct Observe {
     #[usage(flatten)]
@@ -653,7 +655,7 @@ impl Observe {
             if !self.target.is_file() {
                 return Err(format!("expected a spec file: {}", self.target.display()));
             }
-            let facts = context
+            let validation_facts = context
                 .as_ref()
                 .map(crate::MiseContext::spec_context)
                 .unwrap_or_default();
@@ -663,7 +665,7 @@ impl Observe {
                     &self.overlay,
                     mapping,
                     words,
-                    &facts,
+                    &validation_facts,
                 )
             };
             let report = if let Some(draft) = &draft {
@@ -671,9 +673,9 @@ impl Observe {
                     &self.target,
                     &self.overlay,
                     mapping,
-                    &facts,
+                    &validation_facts,
                 )
-                .and_then(|assembled| nusage_model::task_model(&assembled, &facts))
+                .and_then(|assembled| nusage_model::task_model(&assembled, &validation_facts))
                 .map_err(|e| e.to_string())?;
                 draft
                     .preview(&tree, &[], explain)
@@ -681,39 +683,68 @@ impl Observe {
             } else {
                 explain(&self.args).map_err(|e| e.to_string())?
             };
-            if draft.is_some()
-                && (report["valid"] == false
-                    || report["fallbacks_applied"] != true
-                    || !report["builtin"].is_null())
+            if report["valid"] == false
+                || report["fallbacks_applied"] != true
+                || !report["builtin"].is_null()
             {
-                return Err(format!("invalid draft: {}", report["diagnostics"]));
+                let kind = if draft.is_some() {
+                    "invalid draft"
+                } else {
+                    "invalid wrapper arguments"
+                };
+                return Err(format!("{kind}: {}", report["diagnostics"]));
             }
-            let argv: Vec<String> = serde_json::from_value(report["argv"].clone())
+            let original_argv: Vec<String> =
+                serde_json::from_value(report["original_argv"].clone())
+                    .map_err(|why| format!("missing wrapper original_argv: {why}"))?;
+            let Some((orig_bin, explicit_args)) = original_argv.split_first() else {
+                return Err("wrapper spec resolved no command".into());
+            };
+            if orig_bin.is_empty() {
+                return Err("wrapper spec declares no executable `bin`".into());
+            }
+            if let Some(mapping) = mapping {
+                return crate::observe::prepare_protocol_wrapper(
+                    &self.target,
+                    &self.overlay,
+                    mapping,
+                    &original_argv,
+                    options.stdin_null,
+                );
+            }
+            // Re-evaluate binary wrapper selector injection without draft-only `usage_env`
+            // so validation context facts never leak into live execution.
+            let live_report = if validation_facts.usage_env.is_some() {
+                let mut live_facts = validation_facts;
+                live_facts.usage_env = None;
+                let live = crate::explain::wrapper::wrapper(
+                    &self.target,
+                    &self.overlay,
+                    None,
+                    explicit_args,
+                    &live_facts,
+                )
+                .map_err(|e| e.to_string())?;
+                if live["valid"] == false
+                    || live["fallbacks_applied"] != true
+                    || !live["builtin"].is_null()
+                {
+                    return Err(format!(
+                        "invalid wrapper arguments in live environment: {}",
+                        live["diagnostics"]
+                    ));
+                }
+                live
+            } else {
+                report
+            };
+            let argv: Vec<String> = serde_json::from_value(live_report["argv"].clone())
                 .map_err(|why| format!("missing wrapper argv: {why}"))?;
             let Some((bin, args)) = argv.split_first() else {
                 return Err("wrapper spec resolved no command".into());
             };
             if bin.is_empty() {
                 return Err("wrapper spec declares no executable `bin`".into());
-            }
-            if let Some(mapping) = mapping {
-                if report["valid"] == false
-                    || report["fallbacks_applied"] != true
-                    || !report["builtin"].is_null()
-                {
-                    return Err(format!(
-                        "invalid wrapper arguments: {}",
-                        report["diagnostics"]
-                    ));
-                }
-                return crate::observe::prepare_protocol_wrapper(
-                    &self.target,
-                    &self.overlay,
-                    mapping,
-                    &argv,
-                    &facts,
-                    options.stdin_null,
-                );
             }
             return Ok(crate::observe::Prepared::BinaryWrapper {
                 bin: bin.clone(),

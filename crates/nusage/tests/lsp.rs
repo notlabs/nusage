@@ -811,4 +811,38 @@ fn nu_lsp_strips_only_the_parsed_flag_token_not_flag_values() {
         config.contains(r#""lsp", "--", "-c", "--lsp"]"#),
         "expected `-c --lsp` to be preserved in kakehashi cmd:\n{config}"
     );
+
+    // Intervening flags between a valued flag's `--lsp` argument and the real `--lsp` flag.
+    let intervening = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .env("PATH", &path)
+        .env("XDG_CACHE_HOME", dir.path().join(".cache"))
+        .env_remove("NUS_LSP")
+        .args(["nu", "-c", "--lsp", "-n", "--lsp"])
+        .output()
+        .unwrap();
+    assert!(intervening.status.success(), "{intervening:?}");
+    let intervening_cfg = String::from_utf8_lossy(&intervening.stdout);
+    assert!(
+        intervening_cfg.contains(r#""lsp", "--", "-c", "--lsp", "-n"]"#),
+        "expected `-c --lsp -n` to be preserved in kakehashi cmd:\n{intervening_cfg}"
+    );
+
+    // `-- --lsp` and `--lsp=true` must bypass kakehashi/LSP and pass through to `nu`.
+    if Command::new("nu").arg("--version").output().is_ok() {
+        for passthrough in [&["nu", "--", "--lsp"][..], &["nu", "--lsp=true"]] {
+            let res = Command::new(env!("CARGO_BIN_EXE_nus"))
+                .env("PATH", &path)
+                .env("XDG_CACHE_HOME", dir.path().join(".cache"))
+                .env_remove("NUS_LSP")
+                .args(passthrough)
+                .output()
+                .unwrap();
+            assert!(!res.status.success(), "{passthrough:?}: {res:?}");
+            let stdout = String::from_utf8_lossy(&res.stdout);
+            assert!(
+                !stdout.contains("kakehashi"),
+                "{passthrough:?} should not launch kakehashi:\n{stdout}"
+            );
+        }
+    }
 }

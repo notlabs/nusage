@@ -131,7 +131,7 @@ fn route_with(
         .iter()
         .find(|candidate| candidate.path == selected)
         .ok_or_else(|| Diagnostic::new(script, format!("no command for `{selected}`")))?;
-    let record = usage_record_in(
+    let record = usage_record(
         command,
         &parsed,
         Some(&tree),
@@ -674,14 +674,9 @@ pub(crate) fn stdin_is_stream() -> bool {
 }
 
 /// The `$usage` record: `{cmd, args, flags}`, as the shim builds it.
+///
+/// Pass the declaring `tree` and `headers` so ancestor-only and hidden parameters retain their declared KDL types identically across execution, `parse`, `plan`, `explain`, and `observe`.
 pub(crate) fn usage_record(
-    command: &nusage_model::Command,
-    parsed: &ParseOutput,
-) -> Result<Value, String> {
-    usage_record_in(command, parsed, None, None)
-}
-
-fn usage_record_in(
     command: &nusage_model::Command,
     parsed: &ParseOutput,
     tree: Option<&nusage_model::CommandTree>,

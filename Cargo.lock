@@ -4007,6 +4007,7 @@ dependencies = [
  "tokio",
  "usage-lib",
  "usage-rs",
+ "uucore",
 ]
 
 [[package]]
