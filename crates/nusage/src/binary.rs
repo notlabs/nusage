@@ -1048,8 +1048,44 @@ const ISO_DURATION_CONVERT: &str = r#"do { let __s = $in; let __m = ($__s | pars
 /// Inline Nushell expression decoding a base64url string on `$in`, accepting valid RFC 4648 padded or unpadded forms while rejecting malformed padding.
 const BASE64URL_DECODE: &str = r#"do { let __b = $in; if ($__b | str contains "=") { $__b | decode base64 --url } else { $__b | decode base64 --url --nopad } }"#;
 
-/// Inline Nushell expression normalizing any exact integral float representable in `i64` to an `int` before unit scaling so values scale with exact 64-bit integer arithmetic rather than lossy `f64` multiplication.
-const INTEGRAL_FLOAT_TO_INT: &str = r#"do { let __n = $in; if ($__n | describe) == "float" and (($__n mod 1) | into string) in ["0", "-0"] { let __i = ($__n | into int); if $__i != 9223372036854775807 and (($__n - ($__i | into float)) | into string) in ["0", "-0"] { $__i } else { $__n } } else { $__n } }"#;
+/// Integer scaling factor for a counted `x-nu` `(ty, unit)` pair.
+fn counted_unit_scale(ty: &str, unit: &str) -> Result<i64, SyntaxError> {
+    match (ty, unit) {
+        ("duration" | "datetime", "ns") | ("filesize", "b" | "B") => Ok(1),
+        ("duration" | "datetime", "us") | ("filesize", "kB") => Ok(1_000),
+        ("duration" | "datetime", "ms") | ("filesize", "MB") => Ok(1_000_000),
+        ("duration" | "datetime", "sec") | ("filesize", "GB") => Ok(1_000_000_000),
+        ("duration", "min") => Ok(60_000_000_000),
+        ("duration", "hr") => Ok(3_600_000_000_000),
+        ("duration", "day") => Ok(86_400_000_000_000),
+        ("duration", "wk") => Ok(604_800_000_000_000),
+        ("filesize", "TB") => Ok(1_000_000_000_000),
+        ("filesize", "PB") => Ok(1_000_000_000_000_000),
+        ("filesize", "EB") => Ok(1_000_000_000_000_000_000),
+        ("filesize", "KiB") => Ok(1_024),
+        ("filesize", "MiB") => Ok(1_048_576),
+        ("filesize", "GiB") => Ok(1_073_741_824),
+        ("filesize", "TiB") => Ok(1_099_511_627_776),
+        ("filesize", "PiB") => Ok(1_125_899_906_842_624),
+        ("filesize", "EiB") => Ok(1_152_921_504_606_846_976),
+        _ => Err(SyntaxError(format!(
+            "a {ty} counts no `{unit}`; the model should not have declared one"
+        ))),
+    }
+}
+
+/// Inline Nushell expression guarding float counts against silent saturation outside `[i64::MIN, 2^63)` (both unscaled and after unit multiplication) and normalizing any exact integral float in `[i64::MIN, 2^63)` to `int` so unit scaling runs with exact checked 64-bit integer arithmetic.
+///
+/// Differences against `±9223372036854775808.0` are compared with `0` rather than comparing directly because Nushell's float comparison operators apply a relative epsilon that equates `2^63 - 1024` with `2^63` and `-2^63 - 2048` with `-2^63`.
+fn float_count_guard(scale: i64) -> String {
+    if scale == 1 {
+        r#"do { let __n = $in; if ($__n | describe) == "float" { if ($__n | into string) in ["NaN", "inf", "-inf"] or (($__n - -9223372036854775808.0) < 0) or (($__n - 9223372036854775808.0) >= 0) { error make --unspanned {msg: $"numeric count overflows i64: ($__n)"} }; if (($__n mod 1) | into string) in ["0", "-0"] { $__n | into int } else { $__n } } else { $__n } }"#.to_string()
+    } else {
+        format!(
+            r#"do {{ let __n = $in; if ($__n | describe) == "float" {{ if ($__n | into string) in ["NaN", "inf", "-inf"] or (($__n - -9223372036854775808.0) < 0) or (($__n - 9223372036854775808.0) >= 0) {{ error make --unspanned {{msg: $"numeric count overflows i64: ($__n)"}} }}; if (($__n mod 1) | into string) in ["0", "-0"] {{ $__n | into int }} else {{ let __p = ($__n * {scale}.0); if ($__p | into string) in ["NaN", "inf", "-inf"] or (($__p - -9223372036854775808.0) <= 0) or (($__p - 9223372036854775808.0) >= 0) {{ error make --unspanned {{msg: $"numeric count overflows i64: ($__n)"}} }}; $__n }} }} else {{ $__n }} }}"#
+        )
+    }
+}
 
 fn leaf_conversion_expr(value: Expr, ty: &str, unit: Option<&str>) -> Result<Expr, SyntaxError> {
     match (ty, unit) {
@@ -1062,38 +1098,47 @@ fn leaf_conversion_expr(value: Expr, ty: &str, unit: Option<&str>) -> Result<Exp
             value,
             Expr::Raw(ISO_DURATION_CONVERT.to_string()),
         ])),
-        ("duration", Some(unit)) => Ok(Expr::Pipeline(vec![
-            value,
-            Expr::Raw(INTEGRAL_FLOAT_TO_INT.to_string()),
-            call(
-                "into duration",
-                vec![Expr::Str("--unit".into()), Expr::Str(unit.to_string())],
-            )?,
-        ])),
-        // The epoch plus the count, as a duration. Nushell reads a datetime literal at the
-        // head of an expression only in parentheses.
-        ("datetime", Some(unit)) => Ok(Expr::Infix {
-            lhs: Box::new(Expr::Group(Box::new(Expr::Raw(
-                "1970-01-01T00:00:00Z".into(),
-            )))),
-            op: Infix::Add,
-            rhs: Box::new(Expr::Group(Box::new(Expr::Pipeline(vec![
+        ("duration", Some(unit)) => {
+            let guard = float_count_guard(counted_unit_scale("duration", unit)?);
+            Ok(Expr::Pipeline(vec![
                 value,
-                Expr::Raw(INTEGRAL_FLOAT_TO_INT.to_string()),
+                Expr::Raw(guard),
                 call(
                     "into duration",
                     vec![Expr::Str("--unit".into()), Expr::Str(unit.to_string())],
                 )?,
-            ])))),
-        }),
-        ("filesize", Some(unit)) => Ok(Expr::Infix {
-            lhs: Box::new(Expr::Group(Box::new(Expr::Pipeline(vec![
-                value,
-                Expr::Raw(INTEGRAL_FLOAT_TO_INT.to_string()),
-            ])))),
-            op: Infix::Mul,
-            rhs: Box::new(Expr::Raw(format!("1{unit}"))),
-        }),
+            ]))
+        }
+        // The epoch plus the count, as a duration. Nushell reads a datetime literal at the
+        // head of an expression only in parentheses.
+        ("datetime", Some(unit)) => {
+            let guard = float_count_guard(counted_unit_scale("datetime", unit)?);
+            Ok(Expr::Infix {
+                lhs: Box::new(Expr::Group(Box::new(Expr::Raw(
+                    "1970-01-01T00:00:00Z".into(),
+                )))),
+                op: Infix::Add,
+                rhs: Box::new(Expr::Group(Box::new(Expr::Pipeline(vec![
+                    value,
+                    Expr::Raw(guard),
+                    call(
+                        "into duration",
+                        vec![Expr::Str("--unit".into()), Expr::Str(unit.to_string())],
+                    )?,
+                ])))),
+            })
+        }
+        ("filesize", Some(unit)) => {
+            let guard = float_count_guard(counted_unit_scale("filesize", unit)?);
+            Ok(Expr::Infix {
+                lhs: Box::new(Expr::Group(Box::new(Expr::Pipeline(vec![
+                    value,
+                    Expr::Raw(guard),
+                ])))),
+                op: Infix::Mul,
+                rhs: Box::new(Expr::Raw(format!("1{unit}"))),
+            })
+        }
         (ty, None) => Ok(Expr::Pipeline(vec![
             value,
             call(&format!("into {ty}"), vec![])?,

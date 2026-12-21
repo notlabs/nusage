@@ -175,6 +175,7 @@ pub fn encode_document(
             encode_conversion(
                 value,
                 &mut doc,
+                schema,
                 conversion,
                 0,
                 &conversion.tables,
@@ -186,6 +187,7 @@ pub fn encode_document(
             encode_steps(
                 value,
                 &mut doc,
+                schema,
                 &conversion.steps,
                 &conversion.ty,
                 conversion.unit.as_deref(),
@@ -296,6 +298,7 @@ fn record_converted_leaf(
 fn encode_conversion(
     nu_val: &Value,
     json_val: &mut serde_json::Value,
+    schema: &serde_json::Value,
     c: &Conversion,
     depth: usize,
     rows: &[usize],
@@ -313,14 +316,17 @@ fn encode_conversion(
         } else if depth == 0 && !c.path.is_empty() {
             rows
         } else {
-            *json_val = encode_leaf(nu_val, &c.ty, c.unit.as_deref())?;
+            let require_integer = schema_path_requires_integer(schema, cur_path)?;
+            *json_val = encode_leaf(nu_val, &c.ty, c.unit.as_deref(), require_integer)?;
             record_converted_leaf(cur_path, &c.ty, c.unit.as_deref(), converted, order);
             return Ok(());
         };
         if let serde_json::Value::Array(items) = json_val {
             for (i, (row, item)) in vals.iter().zip(items.iter_mut()).enumerate() {
                 cur_path.push(ConcreteSegment::Index(i));
-                let res = encode_conversion(row, item, c, depth, next, cur_path, converted, order);
+                let res = encode_conversion(
+                    row, item, schema, c, depth, next, cur_path, converted, order,
+                );
                 cur_path.pop();
                 res.map_err(|e| format!("[{i}]: {e}"))?;
             }
@@ -335,6 +341,7 @@ fn encode_conversion(
             let res = encode_conversion(
                 field,
                 json_field,
+                schema,
                 c,
                 depth + 1,
                 rows,
@@ -346,7 +353,8 @@ fn encode_conversion(
             res.map_err(|e| format!("{key}: {e}"))?;
         }
     } else {
-        *json_val = encode_leaf(nu_val, &c.ty, c.unit.as_deref())?;
+        let require_integer = schema_path_requires_integer(schema, cur_path)?;
+        *json_val = encode_leaf(nu_val, &c.ty, c.unit.as_deref(), require_integer)?;
         record_converted_leaf(cur_path, &c.ty, c.unit.as_deref(), converted, order);
     }
     Ok(())
@@ -356,6 +364,7 @@ fn encode_conversion(
 fn encode_steps(
     nu_val: &Value,
     json_val: &mut serde_json::Value,
+    schema: &serde_json::Value,
     steps: &[Step],
     ty: &str,
     unit: Option<&str>,
@@ -368,7 +377,8 @@ fn encode_steps(
             *json_val = serde_json::Value::Null;
             return Ok(());
         }
-        *json_val = encode_leaf(nu_val, ty, unit)?;
+        let require_integer = schema_path_requires_integer(schema, cur_path)?;
+        *json_val = encode_leaf(nu_val, ty, unit, require_integer)?;
         record_converted_leaf(cur_path, ty, unit, converted, order);
         return Ok(());
     };
@@ -377,9 +387,9 @@ fn encode_steps(
         return Ok(());
     }
     match step {
-        Step::IfNotNull => {
-            encode_steps(nu_val, json_val, rest, ty, unit, cur_path, converted, order)
-        }
+        Step::IfNotNull => encode_steps(
+            nu_val, json_val, schema, rest, ty, unit, cur_path, converted, order,
+        ),
         Step::Field { name, .. } => {
             if let Value::Record { val, .. } = nu_val
                 && let Some(field) = val.get(name)
@@ -388,7 +398,7 @@ fn encode_steps(
             {
                 cur_path.push(ConcreteSegment::Field(name.clone()));
                 let res = encode_steps(
-                    field, json_field, rest, ty, unit, cur_path, converted, order,
+                    field, json_field, schema, rest, ty, unit, cur_path, converted, order,
                 );
                 cur_path.pop();
                 res.map_err(|e| format!("{name}: {e}"))?;
@@ -401,7 +411,9 @@ fn encode_steps(
             {
                 for (i, (row, item)) in vals.iter().zip(items.iter_mut()).enumerate().skip(*from) {
                     cur_path.push(ConcreteSegment::Index(i));
-                    let res = encode_steps(row, item, rest, ty, unit, cur_path, converted, order);
+                    let res = encode_steps(
+                        row, item, schema, rest, ty, unit, cur_path, converted, order,
+                    );
                     cur_path.pop();
                     res.map_err(|e| format!("[{i}]: {e}"))?;
                 }
@@ -414,7 +426,9 @@ fn encode_steps(
                 && let (Some(row), Some(item)) = (vals.get(*index), items.get_mut(*index))
             {
                 cur_path.push(ConcreteSegment::Index(*index));
-                let res = encode_steps(row, item, rest, ty, unit, cur_path, converted, order);
+                let res = encode_steps(
+                    row, item, schema, rest, ty, unit, cur_path, converted, order,
+                );
                 cur_path.pop();
                 res.map_err(|e| format!("[{index}]: {e}"))?;
             }
@@ -444,7 +458,7 @@ fn encode_steps(
                     if let Some(json_field) = fields.get_mut(key) {
                         cur_path.push(ConcreteSegment::Field(key.clone()));
                         let res = encode_steps(
-                            field, json_field, rest, ty, unit, cur_path, converted, order,
+                            field, json_field, schema, rest, ty, unit, cur_path, converted, order,
                         );
                         cur_path.pop();
                         res.map_err(|e| format!("{key}: {e}"))?;
@@ -460,7 +474,9 @@ fn encode_steps(
                     .iter()
                     .any(|expected| nu_value_matches_json(tag, expected))
             {
-                encode_steps(nu_val, json_val, rest, ty, unit, cur_path, converted, order)?;
+                encode_steps(
+                    nu_val, json_val, schema, rest, ty, unit, cur_path, converted, order,
+                )?;
             }
             Ok(())
         }
@@ -2715,7 +2731,7 @@ fn collect_valid_wire_spellings(
     validator: &mut nushell_schema::validate::SubschemaValidator,
 ) -> Result<Vec<(serde_json::Value, bool)>, String> {
     let mut raw: Vec<(serde_json::Value, bool)> = Vec::new();
-    if let Ok(canonical_lit) = encode_leaf(leaf_nu, ty, unit) {
+    if let Ok(canonical_lit) = encode_leaf(leaf_nu, ty, unit, false) {
         raw.push((canonical_lit, true));
     }
     if let Some(cur) = cur_doc_val
@@ -5345,7 +5361,7 @@ fn select_allowed_literal(
         .map(|c| (false, c))
         .collect();
     if !doc_valid_before {
-        if let Ok(canonical_lit) = encode_leaf(leaf_nu, ty, unit)
+        if let Ok(canonical_lit) = encode_leaf(leaf_nu, ty, unit, false)
             && doc_at_path(root_doc, full_path)
                 .is_none_or(|cur| !json_values_equal(cur, &canonical_lit))
             && !all_cands
@@ -6123,17 +6139,29 @@ fn literal_matches_native(
     }
 }
 
-fn encode_leaf(value: &Value, ty: &str, unit: Option<&str>) -> Result<serde_json::Value, String> {
+fn encode_leaf(
+    value: &Value,
+    ty: &str,
+    unit: Option<&str>,
+    require_integer: bool,
+) -> Result<serde_json::Value, String> {
     use serde_json::{Number, Value as Json};
     if value.is_nothing() {
         return Ok(Json::Null);
     }
-    let number_from_scaled = |raw: i128, scale: i128| -> Result<Json, String> {
+    let number_from_scaled = |raw: i128, scale: i128, unit_label: &str| -> Result<Json, String> {
         if raw % scale == 0 {
             let quotient = raw / scale;
             if let Ok(n) = i64::try_from(quotient) {
                 return Ok(Json::Number(n.into()));
             }
+            if require_integer {
+                return Err(format!("{ty} count overflows i64 for {unit_label}"));
+            }
+        } else if require_integer {
+            return Err(format!(
+                "{ty} count is not an exact integer multiple of {unit_label}"
+            ));
         }
         let f = (raw as f64) / (scale as f64);
         Number::from_f64(f)
@@ -6150,7 +6178,7 @@ fn encode_leaf(value: &Value, ty: &str, unit: Option<&str>) -> Result<serde_json
                 let scale = datetime_unit_nanos(unit)?;
                 let nanos = (val.timestamp() as i128) * 1_000_000_000
                     + (val.timestamp_subsec_nanos() as i128);
-                number_from_scaled(nanos, scale)
+                number_from_scaled(nanos, scale, unit)
             }
             other => Err(format!("expected datetime, got {}", other.get_type())),
         },
@@ -6160,15 +6188,17 @@ fn encode_leaf(value: &Value, ty: &str, unit: Option<&str>) -> Result<serde_json
         },
         ("duration", unit) => match value {
             Value::Duration { val, .. } => {
-                let scale = duration_unit_nanos(unit.unwrap_or("ns"))?;
-                number_from_scaled(*val as i128, scale)
+                let unit_label = unit.unwrap_or("ns");
+                let scale = duration_unit_nanos(unit_label)?;
+                number_from_scaled(*val as i128, scale, unit_label)
             }
             other => Err(format!("expected duration, got {}", other.get_type())),
         },
         ("filesize", unit) => match value {
             Value::Filesize { val, .. } => {
-                let scale = filesize_unit_bytes(unit.unwrap_or("b"))?;
-                number_from_scaled(val.get() as i128, scale)
+                let unit_label = unit.unwrap_or("b");
+                let scale = filesize_unit_bytes(unit_label)?;
+                number_from_scaled(val.get() as i128, scale, unit_label)
             }
             other => Err(format!("expected filesize, got {}", other.get_type())),
         },
@@ -6202,7 +6232,7 @@ fn alternate_wire_spellings(
     if leaf_nu.is_nothing() {
         return Vec::new();
     }
-    let Ok(canonical_lit) = encode_leaf(leaf_nu, ty, unit) else {
+    let Ok(canonical_lit) = encode_leaf(leaf_nu, ty, unit, false) else {
         return Vec::new();
     };
     let mut out: Vec<(serde_json::Value, bool)> = Vec::new();
@@ -7535,6 +7565,14 @@ fn audit_at_path<'a>(
     // independently into each disjoint child.
     if let Some(actual_conv) = converted.get(path.as_slice()) {
         if leaf_conversion_from_objs(&state.effs, doc_val).as_ref() == Some(actual_conv) {
+            if let Err(err) =
+                verify_encoded_x_nu_leaf(value, doc_val, actual_conv, &state.effs, path)
+            {
+                return Ok(AuditOutcome::Fail {
+                    err,
+                    hit_self_cycle,
+                });
+            }
             return Ok(AuditOutcome::Ok { hit_self_cycle });
         }
         return Ok(AuditOutcome::Fail {
@@ -7659,6 +7697,151 @@ fn audit_at_path<'a>(
             Ok(AuditOutcome::Ok { hit_self_cycle })
         }
     }
+}
+
+/// Whether any effective schema object restricts numeric values strictly to JSON `integer` (e.g. `"type": "integer"` or `"type": ["integer", "null"]`, excluding `"number"`).
+fn objs_require_integer(objs: &[EffectiveObj<'_>]) -> bool {
+    objs.iter().any(|eff| match eff.map.get("type") {
+        Some(serde_json::Value::String(s)) => s == "integer",
+        Some(serde_json::Value::Array(arr)) => {
+            arr.iter().any(|t| t.as_str() == Some("integer"))
+                && !arr.iter().any(|t| t.as_str() == Some("number"))
+        }
+        _ => false,
+    })
+}
+
+/// Whether `objs` could permit JSON `"number"` (i.e. no object explicitly restricts `"type"` to a set excluding `"number"`).
+fn objs_may_allow_number(objs: &[EffectiveObj<'_>]) -> bool {
+    objs.iter().all(|eff| match eff.map.get("type") {
+        None => true,
+        Some(serde_json::Value::String(s)) => s == "number",
+        Some(serde_json::Value::Array(arr)) => arr.iter().any(|t| t.as_str() == Some("number")),
+        _ => true,
+    })
+}
+
+/// Whether the unconditional schema path to `path` restricts numeric values strictly to JSON `integer` (never permitting fractional `"number"`).
+fn schema_path_requires_integer(
+    root: &serde_json::Value,
+    path: &[ConcreteSegment],
+) -> Result<bool, String> {
+    let mut nodes = vec![SchemaNode::root(root)];
+    for seg in path {
+        let Some(objs) = effective_nodes_with_nullable(root, &nodes, true) else {
+            return Ok(false);
+        };
+        nodes = match seg {
+            ConcreteSegment::Field(key) => collect_property_nodes(&objs, key)?,
+            ConcreteSegment::Index(idx) => collect_item_nodes(&objs, *idx),
+        };
+        if nodes.is_empty() {
+            return Ok(false);
+        }
+    }
+    let Some(objs) = effective_nodes_with_nullable(root, &nodes, true) else {
+        return Ok(false);
+    };
+    if objs_require_integer(&objs) {
+        return Ok(true);
+    }
+    for eff in &objs {
+        for kw in ["oneOf", "anyOf"] {
+            if let Some(branches) = eff.map.get(kw).and_then(|v| v.as_array())
+                && !branches.is_empty()
+            {
+                let mut saw_integer_branch = false;
+                let mut all_non_number = true;
+                for (i, b) in branches.iter().enumerate() {
+                    let b_node = SchemaNode::child(
+                        b,
+                        format!("{}/{kw}/{i}", eff.pointer),
+                        &eff.resource_ptr,
+                    );
+                    let Some(b_objs) =
+                        effective_nodes_with_nullable(root, std::slice::from_ref(&b_node), true)
+                    else {
+                        continue;
+                    };
+                    if objs_require_integer(&b_objs) {
+                        saw_integer_branch = true;
+                    } else if objs_may_allow_number(&b_objs) {
+                        all_non_number = false;
+                        break;
+                    }
+                }
+                if saw_integer_branch && all_non_number {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Verify that an encoded `x-nu` leaf did not silently bypass an integer-only target schema (or integer `const`/`enum` literal) via lossy `f64` division rounding.
+fn verify_encoded_x_nu_leaf(
+    value: &Value,
+    doc_val: &serde_json::Value,
+    actual_conv: &(String, Option<String>),
+    objs: &[EffectiveObj<'_>],
+    path: &[ConcreteSegment],
+) -> Result<(), String> {
+    let (ty, Some(unit)) = (actual_conv.0.as_str(), actual_conv.1.as_deref()) else {
+        return Ok(());
+    };
+    if !matches!(ty, "filesize" | "duration" | "datetime") {
+        return Ok(());
+    }
+    let (raw, scale) = match (ty, value) {
+        ("filesize", Value::Filesize { val, .. }) => {
+            (val.get() as i128, filesize_unit_bytes(unit)?)
+        }
+        ("duration", Value::Duration { val, .. }) => (*val as i128, duration_unit_nanos(unit)?),
+        ("datetime", Value::Date { val, .. }) => {
+            let nanos =
+                (val.timestamp() as i128) * 1_000_000_000 + (val.timestamp_subsec_nanos() as i128);
+            (nanos, datetime_unit_nanos(unit)?)
+        }
+        _ => return Ok(()),
+    };
+    if objs_require_integer(objs) {
+        if raw % scale != 0 {
+            return Err(format!(
+                "{}: {ty} count is not an exact integer multiple of {unit}",
+                format_concrete_path(path)
+            ));
+        }
+        let Ok(exact_quotient) = i64::try_from(raw / scale) else {
+            return Err(format!(
+                "{}: {ty} count overflows i64 for {unit}",
+                format_concrete_path(path)
+            ));
+        };
+        let exact_match = doc_val
+            .as_number()
+            .and_then(json_number_as_i128)
+            .is_some_and(|n| n == i128::from(exact_quotient))
+            || doc_val
+                .as_f64()
+                .is_some_and(|f| exact_i128_eq_f64(i128::from(exact_quotient), f));
+        if !exact_match {
+            return Err(format!(
+                "{}: encoded {ty} value does not match exact integer count",
+                format_concrete_path(path)
+            ));
+        }
+    } else if objs
+        .iter()
+        .any(|eff| eff.map.contains_key("const") || eff.map.contains_key("enum"))
+        && literal_matches_native(doc_val, value, ty, Some(unit)) != Some(true)
+    {
+        return Err(format!(
+            "{}: encoded {ty} value lost precision against schema literal",
+            format_concrete_path(path)
+        ));
+    }
+    Ok(())
 }
 
 fn is_nu_only_leaf(value: &Value) -> bool {
@@ -9422,12 +9605,34 @@ fn convert_leaf(value: &mut Value, ty: &str, unit: Option<&str>) -> Result<(), S
             let scaled = name
                 .parse::<Unit>()
                 .map_err(|_| format!("invalid unit {name:?}"))?;
+            let unit_scale: i128 = match ty {
+                "datetime" => datetime_unit_nanos(unit.unwrap_or("ns"))?,
+                "duration" => duration_unit_nanos(unit.unwrap_or("ns"))?,
+                "filesize" => filesize_unit_bytes(unit.unwrap_or("b"))?,
+                _ => unreachable!(),
+            };
             let count = match value {
-                Value::Int { val, .. } => scaled.build_value(*val, span),
+                Value::Int { val, .. } => {
+                    i64::try_from(i128::from(*val) * unit_scale)
+                        .map_err(|_| format!("{ty} count overflows i64: {val}"))?;
+                    scaled.build_value(*val, span)
+                }
                 Value::Float { val, .. } if unit.is_some() => {
-                    if let Some(int_val) = exact_f64_as_i64(*val) {
+                    const MIN_I64_F64: f64 = i64::MIN as f64;
+                    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+                    let f = *val;
+                    if !f.is_finite() || !(MIN_I64_F64..TWO_POW_63).contains(&f) {
+                        return Err(format!("{ty} count overflows i64: {f}"));
+                    }
+                    if let Some(int_val) = exact_f64_as_i64(f) {
+                        i64::try_from(i128::from(int_val) * unit_scale)
+                            .map_err(|_| format!("{ty} count overflows i64: {f}"))?;
                         scaled.build_value(int_val, span)
                     } else {
+                        let product = f * (unit_scale as f64);
+                        if !product.is_finite() || product <= MIN_I64_F64 || product >= TWO_POW_63 {
+                            return Err(format!("{ty} count overflows i64: {f}"));
+                        }
                         scaled
                             .build_value(1, span)
                             .map_err(err)?
@@ -9640,7 +9845,9 @@ mod tests {
         assert_eq!(small_encoded["epoch"], json!(5));
         assert!(small_encoded.get("extra").is_none());
 
-        // Fractional kB encodes as 1.5, failing JSON Schema integer check.
+        // Fractional kB on an integer-only `x-nu` field is rejected directly instead of falling
+        // back to lossy `f64` division (which could round large non-multiples into in-bounds
+        // integers), while `type: "number"` fields like `took` still preserve fractional floats.
         let frac = Value::test_record(nu_protocol::record! {
             "size" => Value::test_filesize(1500),
             "took" => Value::test_duration(2_000_000),
@@ -9648,10 +9855,7 @@ mod tests {
             "epoch" => Value::date("1970-01-01T00:00:05Z".parse().unwrap(), Span::test_data()),
             "blob" => Value::test_binary(vec![1, 2, 3]),
         });
-        assert_eq!(
-            encode_document(&frac, &shape, &schema_json).unwrap()["size"],
-            json!(1.5)
-        );
+        assert!(encode_document(&frac, &shape, &schema_json).is_err());
 
         // Plain int passed where filesize is declared is rejected.
         let wrong_leaf = Value::test_record(nu_protocol::record! {
@@ -13686,5 +13890,375 @@ mod tests {
         let enc_dh = encode_document(&dec_dh, &s_dur_host, &dur_host).unwrap();
         assert_eq!(enc_dh, json!("PT1S"));
         assert!(v_dur_host.is_valid(&enc_dh));
+    }
+
+    #[test]
+    fn re_review_13_blockers_round_trip_soundly() {
+        // Blocker 1: `contains.enum: [{}, {"x": "s"}]` and `contains.const: {}` preserve both
+        // `[{}, {"x": null}]` and `[{"x": null}, {}]` distinctly without synthetic `null` collapse.
+        for schema in [
+            json!({
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"x": {"type": ["string", "null"]}}
+                },
+                "contains": {"enum": [{}, {"x": "s"}]},
+                "maxContains": 1
+            }),
+            json!({
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"x": {"type": ["string", "null"]}}
+                },
+                "contains": {"const": {}},
+                "maxContains": 1
+            }),
+        ] {
+            let v = nushell_schema::validate::Schema::new(&schema).unwrap();
+            let s = nushell_schema::shape_of(&schema).unwrap();
+            assert!(s.fills.is_empty(), "schema={schema}, fills={:?}", s.fills);
+            let dec_a = decode_document(json!([{}, {"x": null}]), &s).unwrap();
+            let dec_b = decode_document(json!([{"x": null}, {}]), &s).unwrap();
+            assert_ne!(dec_a, dec_b, "schema={schema}");
+            let enc_a = encode_document(&dec_a, &s, &schema).unwrap();
+            let enc_b = encode_document(&dec_b, &s, &schema).unwrap();
+            assert_eq!(enc_a, json!([{}, {"x": null}]), "schema={schema}");
+            assert_eq!(enc_b, json!([{"x": null}, {}]), "schema={schema}");
+            assert!(v.is_valid(&enc_a), "schema={schema}");
+            assert!(v.is_valid(&enc_b), "schema={schema}");
+        }
+
+        // Blocker 2: out-of-range floats (unscaled `>= 2^63` or `< -2^63`, and scaled overflows)
+        // are rejected with an overflow error instead of saturating to `i64::MAX`/`i64::MIN`,
+        // while exact `i64::MIN` (`-9223372036854775808.0` and `-9223372036854775808`) and
+        // `9223372036854774784.0` convert cleanly for `unit: "ns"` / `"b"`.
+        for (ty, unit) in [("duration", "ns"), ("filesize", "b"), ("datetime", "ns")] {
+            let schema = json!({
+                "type": "array",
+                "uniqueItems": true,
+                "items": {
+                    "type": "integer",
+                    "x-nu": {"type": ty, "unit": unit}
+                }
+            });
+            let s = nushell_schema::shape_of(&schema).unwrap();
+            let v = nushell_schema::validate::Schema::new(&schema).unwrap();
+
+            // `9223372036854775808.0` (`2^63`) MUST be rejected, not saturated to `i64::MAX`.
+            let err_hi = decode_document(json!([9_223_372_036_854_775_808.0_f64, i64::MAX]), &s)
+                .unwrap_err();
+            assert!(
+                err_hi.contains("overflow"),
+                "{ty}/{unit} expected overflow error, got: {err_hi}"
+            );
+
+            // `-9223372036854777856.0` (`-2^63 - 2048`) MUST be rejected.
+            let err_lo =
+                decode_document(json!([-9_223_372_036_854_777_856.0_f64]), &s).unwrap_err();
+            assert!(
+                err_lo.contains("overflow"),
+                "{ty}/{unit} expected overflow error, got: {err_lo}"
+            );
+
+            // `-9223372036854775808.0` (`i64::MIN` exact) and `i64::MAX` MUST succeed and
+            // round-trip cleanly.
+            let dec_min =
+                decode_document(json!([-9_223_372_036_854_775_808.0_f64, i64::MAX]), &s).unwrap();
+            let items = dec_min.as_list().unwrap();
+            match ty {
+                "duration" => {
+                    assert_eq!(items[0].as_duration().unwrap(), i64::MIN);
+                    assert_eq!(items[1].as_duration().unwrap(), i64::MAX);
+                }
+                "filesize" => {
+                    assert_eq!(items[0].as_filesize().unwrap().get(), i64::MIN);
+                    assert_eq!(items[1].as_filesize().unwrap().get(), i64::MAX);
+                }
+                "datetime" => {
+                    assert_eq!(
+                        items[0].as_date().unwrap().to_rfc3339(),
+                        "1677-09-21T00:12:43.145224192+00:00"
+                    );
+                    assert_eq!(
+                        items[1].as_date().unwrap().to_rfc3339(),
+                        "2262-04-11T23:47:16.854775807+00:00"
+                    );
+                }
+                _ => unreachable!(),
+            }
+            let enc_min = encode_document(&dec_min, &s, &schema).unwrap();
+            assert_eq!(enc_min, json!([i64::MIN, i64::MAX]));
+            assert!(v.is_valid(&enc_min));
+        }
+
+        // Scaled integral and fractional float overflows MUST also reject instead of saturating.
+        let ms_dur_schema = json!({
+            "type": "number",
+            "x-nu": {"type": "duration", "unit": "ms"}
+        });
+        let s_ms = nushell_schema::shape_of(&ms_dur_schema).unwrap();
+        assert!(decode_document(json!(9_223_372_036_854_775.0_f64), &s_ms).is_err());
+        assert!(decode_document(json!(9_223_372_036_854.775_f64), &s_ms).is_err());
+        assert!(decode_document(json!(-9_223_372_036_854.777_f64), &s_ms).is_err());
+        assert_eq!(
+            decode_document(json!(1.5_f64), &s_ms)
+                .unwrap()
+                .as_duration()
+                .unwrap(),
+            1_500_000
+        );
+
+        let kb_fs_schema = json!({
+            "type": "number",
+            "x-nu": {"type": "filesize", "unit": "kB"}
+        });
+        let s_kb = nushell_schema::shape_of(&kb_fs_schema).unwrap();
+        assert!(decode_document(json!(9_223_372_036_854_776.0_f64), &s_kb).is_err());
+        assert_eq!(
+            decode_document(json!(1.5_f64), &s_kb)
+                .unwrap()
+                .as_filesize()
+                .unwrap()
+                .get(),
+            1_500
+        );
+
+        // Blocker 3: integer-only `x-nu` schemas reject non-exact multiples instead of rounding via
+        // `f64` into an integral in-bounds float; exact multiples encode as exact JSON integers so
+        // `maximum` is enforced; `type: "number"` still preserves fractional division.
+        let fs_max_schema = json!({
+            "type": "array",
+            "items": {
+                "type": ["integer", "null"],
+                "maximum": 9_007_199_254_740_970_i64,
+                "x-nu": {"type": "filesize", "unit": "kB"}
+            }
+        });
+        let v_fs_max = nushell_schema::validate::Schema::new(&fs_max_schema).unwrap();
+        let s_fs_max = nushell_schema::shape_of(&fs_max_schema).unwrap();
+        let non_exact_fs = Value::list(
+            vec![
+                Value::test_filesize(9_007_199_254_740_971_001_i64),
+                Value::nothing(Span::test_data()),
+            ],
+            Span::test_data(),
+        );
+        assert!(encode_document(&non_exact_fs, &s_fs_max, &fs_max_schema).is_err());
+        let over_max_fs = Value::list(
+            vec![
+                Value::test_filesize(9_007_199_254_740_971_000_i64),
+                Value::nothing(Span::test_data()),
+            ],
+            Span::test_data(),
+        );
+        let enc_over_fs = encode_document(&over_max_fs, &s_fs_max, &fs_max_schema).unwrap();
+        assert_eq!(enc_over_fs, json!([9_007_199_254_740_971_i64, null]));
+        assert!(!v_fs_max.is_valid(&enc_over_fs));
+        let in_bounds_fs = Value::list(
+            vec![
+                Value::test_filesize(9_007_199_254_740_970_000_i64),
+                Value::nothing(Span::test_data()),
+            ],
+            Span::test_data(),
+        );
+        let enc_ok_fs = encode_document(&in_bounds_fs, &s_fs_max, &fs_max_schema).unwrap();
+        assert_eq!(enc_ok_fs, json!([9_007_199_254_740_970_i64, null]));
+        assert!(v_fs_max.is_valid(&enc_ok_fs));
+
+        // Equivalent `duration/us` probe.
+        let dur_max_schema = json!({
+            "type": "array",
+            "items": {
+                "type": ["integer", "null"],
+                "maximum": 9_007_199_254_740_970_i64,
+                "x-nu": {"type": "duration", "unit": "us"}
+            }
+        });
+        let v_dur_max = nushell_schema::validate::Schema::new(&dur_max_schema).unwrap();
+        let s_dur_max = nushell_schema::shape_of(&dur_max_schema).unwrap();
+        let non_exact_dur = Value::list(
+            vec![
+                Value::duration(9_007_199_254_740_971_001, Span::test_data()),
+                Value::nothing(Span::test_data()),
+            ],
+            Span::test_data(),
+        );
+        assert!(encode_document(&non_exact_dur, &s_dur_max, &dur_max_schema).is_err());
+        let over_max_dur = Value::list(
+            vec![
+                Value::duration(9_007_199_254_740_971_000, Span::test_data()),
+                Value::nothing(Span::test_data()),
+            ],
+            Span::test_data(),
+        );
+        let enc_over_dur = encode_document(&over_max_dur, &s_dur_max, &dur_max_schema).unwrap();
+        assert_eq!(enc_over_dur, json!([9_007_199_254_740_971_i64, null]));
+        assert!(!v_dur_max.is_valid(&enc_over_dur));
+        let in_bounds_dur = Value::list(
+            vec![
+                Value::duration(9_007_199_254_740_970_000, Span::test_data()),
+                Value::nothing(Span::test_data()),
+            ],
+            Span::test_data(),
+        );
+        let enc_ok_dur = encode_document(&in_bounds_dur, &s_dur_max, &dur_max_schema).unwrap();
+        assert_eq!(enc_ok_dur, json!([9_007_199_254_740_970_i64, null]));
+        assert!(v_dur_max.is_valid(&enc_ok_dur));
+
+        // Equivalent `datetime/us` probe.
+        let dt_max_schema = json!({
+            "type": "array",
+            "items": {
+                "type": ["integer", "null"],
+                "maximum": 9_007_199_254_740_970_i64,
+                "x-nu": {"type": "datetime", "unit": "us"}
+            }
+        });
+        let v_dt_max = nushell_schema::validate::Schema::new(&dt_max_schema).unwrap();
+        let s_dt_max = nushell_schema::shape_of(&dt_max_schema).unwrap();
+        let non_exact_dt = Value::list(
+            vec![
+                Value::date(
+                    "2255-06-05T23:47:34.740971001+00:00".parse().unwrap(),
+                    Span::test_data(),
+                ),
+                Value::nothing(Span::test_data()),
+            ],
+            Span::test_data(),
+        );
+        assert!(encode_document(&non_exact_dt, &s_dt_max, &dt_max_schema).is_err());
+        let over_max_dt = Value::list(
+            vec![
+                Value::date(
+                    "2255-06-05T23:47:34.740971+00:00".parse().unwrap(),
+                    Span::test_data(),
+                ),
+                Value::nothing(Span::test_data()),
+            ],
+            Span::test_data(),
+        );
+        let enc_over_dt = encode_document(&over_max_dt, &s_dt_max, &dt_max_schema).unwrap();
+        assert_eq!(enc_over_dt, json!([9_007_199_254_740_971_i64, null]));
+        assert!(!v_dt_max.is_valid(&enc_over_dt));
+        let in_bounds_dt = Value::list(
+            vec![
+                Value::date(
+                    "2255-06-05T23:47:34.740970+00:00".parse().unwrap(),
+                    Span::test_data(),
+                ),
+                Value::nothing(Span::test_data()),
+            ],
+            Span::test_data(),
+        );
+        let enc_ok_dt = encode_document(&in_bounds_dt, &s_dt_max, &dt_max_schema).unwrap();
+        assert_eq!(enc_ok_dt, json!([9_007_199_254_740_970_i64, null]));
+        assert!(v_dt_max.is_valid(&enc_ok_dt));
+
+        // `type: "number"` with integer `const` also rejects precision-losing native values.
+        let num_const_schema = json!({
+            "type": "number",
+            "const": 9_007_199_254_740_970_i64,
+            "x-nu": {"type": "filesize", "unit": "kB"}
+        });
+        let s_num_const = nushell_schema::shape_of(&num_const_schema).unwrap();
+        assert!(
+            encode_document(
+                &Value::test_filesize(9_007_199_254_740_971_001_i64),
+                &s_num_const,
+                &num_const_schema,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            encode_document(
+                &Value::test_filesize(9_007_199_254_740_970_000_i64),
+                &s_num_const,
+                &num_const_schema,
+            )
+            .unwrap(),
+            json!(9_007_199_254_740_970_i64)
+        );
+
+        // Discriminated `oneOf` with an integer-only branch and a `type: "number"` branch enforces
+        // exact integer multiples on the integer branch while preserving fractional floats on the
+        // number branch.
+        let disc_int_num = json!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "required": ["kind", "size"],
+                    "properties": {
+                        "kind": {"const": "int"},
+                        "size": {
+                            "type": "integer",
+                            "maximum": 9_007_199_254_740_970_i64,
+                            "x-nu": {"type": "filesize", "unit": "kB"}
+                        }
+                    }
+                },
+                {
+                    "type": "object",
+                    "required": ["kind", "size"],
+                    "properties": {
+                        "kind": {"const": "num"},
+                        "size": {
+                            "type": "number",
+                            "x-nu": {"type": "filesize", "unit": "kB"}
+                        }
+                    }
+                }
+            ]
+        });
+        let s_disc = nushell_schema::shape_of(&disc_int_num).unwrap();
+        let bad_disc = Value::test_record(nu_protocol::record! {
+            "kind" => Value::test_string("int"),
+            "size" => Value::test_filesize(9_007_199_254_740_971_001_i64),
+        });
+        assert!(encode_document(&bad_disc, &s_disc, &disc_int_num).is_err());
+        let ok_disc_num = Value::test_record(nu_protocol::record! {
+            "kind" => Value::test_string("num"),
+            "size" => Value::test_filesize(1_500),
+        });
+        assert_eq!(
+            encode_document(&ok_disc_num, &s_disc, &disc_int_num).unwrap(),
+            json!({"kind": "num", "size": 1.5})
+        );
+
+        // `type: "number"` fractional controls still preserve float division.
+        let num_fs_schema = json!({
+            "type": "array",
+            "items": {"type": ["number", "null"], "x-nu": {"type": "filesize", "unit": "kB"}}
+        });
+        let s_num_fs = nushell_schema::shape_of(&num_fs_schema).unwrap();
+        let frac_fs = Value::list(
+            vec![
+                Value::test_filesize(1_500),
+                Value::nothing(Span::test_data()),
+            ],
+            Span::test_data(),
+        );
+        assert_eq!(
+            encode_document(&frac_fs, &s_num_fs, &num_fs_schema).unwrap(),
+            json!([1.5, null])
+        );
+
+        let num_dur_schema = json!({
+            "type": "array",
+            "items": {"type": ["number", "null"], "x-nu": {"type": "duration", "unit": "ms"}}
+        });
+        let s_num_dur = nushell_schema::shape_of(&num_dur_schema).unwrap();
+        let frac_dur = Value::list(
+            vec![
+                Value::duration(1_500_000, Span::test_data()),
+                Value::nothing(Span::test_data()),
+            ],
+            Span::test_data(),
+        );
+        assert_eq!(
+            encode_document(&frac_dur, &s_num_dur, &num_dur_schema).unwrap(),
+            json!([1.5, null])
+        );
     }
 }

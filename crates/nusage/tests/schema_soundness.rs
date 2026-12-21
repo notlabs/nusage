@@ -1428,6 +1428,105 @@ cmd "plain-iso-duration" {
 """#
     }
 }
+
+cmd "contains-enum-empty-or-str" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "array",
+  "items": {
+    "type": "object",
+    "properties": {"x": {"type": ["string", "null"]}}
+  },
+  "contains": {"enum": [{}, {"x": "s"}]},
+  "maxContains": 1
+}
+"""#
+    }
+}
+
+cmd "contains-const-empty" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "array",
+  "items": {
+    "type": "object",
+    "properties": {"x": {"type": ["string", "null"]}}
+  },
+  "contains": {"const": {}},
+  "maxContains": 1
+}
+"""#
+    }
+}
+
+cmd "unique-int-ns-dur" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "array",
+  "uniqueItems": true,
+  "items": {
+    "type": "integer",
+    "x-nu": {"type": "duration", "unit": "ns"}
+  }
+}
+"""#
+    }
+}
+
+cmd "unique-int-b-fs" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "array",
+  "uniqueItems": true,
+  "items": {
+    "type": "integer",
+    "x-nu": {"type": "filesize", "unit": "b"}
+  }
+}
+"""#
+    }
+}
+
+cmd "unique-int-ns-dt" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "array",
+  "uniqueItems": true,
+  "items": {
+    "type": "integer",
+    "x-nu": {"type": "datetime", "unit": "ns"}
+  }
+}
+"""#
+    }
+}
+
+cmd "num-ms-dur" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "number",
+  "x-nu": {"type": "duration", "unit": "ms"}
+}
+"""#
+    }
+}
+
+cmd "num-kb-fs" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "number",
+  "x-nu": {"type": "filesize", "unit": "kB"}
+}
+"""#
+    }
+}
 "#####;
 
     let spec_path = dir.path().join("demo.usage.kdl");
@@ -2404,6 +2503,172 @@ cmd "plain-iso-duration" {
         r#""PT5S""#,
     );
     assert_eq!(v_plain_iso.as_duration().unwrap(), 5_000_000_000);
+
+    // Re-review #13 blocker 1: `contains.enum: [{}, {"x": "s"}]` and `contains.const: {}` preserve
+    // both `[{}, {"x": null}]` and `[{"x": null}, {}]` distinctly in generated Nu 0.117.
+    for cmd_name in [
+        "demo contains-enum-empty-or-str",
+        "demo contains-const-empty",
+    ] {
+        let v_a = run_module_cmd(&bin_dir, &module_path, cmd_name, r#"[{},{"x":null}]"#);
+        let a_items = v_a.as_list().unwrap();
+        assert_eq!(a_items.len(), 2, "{cmd_name}: {a_items:?}");
+        assert!(a_items[0].as_record().unwrap().is_empty(), "{cmd_name}");
+        assert_eq!(a_items[1].as_record().unwrap().len(), 1, "{cmd_name}");
+        assert!(
+            a_items[1].as_record().unwrap()["x"].is_nothing(),
+            "{cmd_name}"
+        );
+
+        let v_b = run_module_cmd(&bin_dir, &module_path, cmd_name, r#"[{"x":null},{}]"#);
+        let b_items = v_b.as_list().unwrap();
+        assert_eq!(b_items.len(), 2, "{cmd_name}: {b_items:?}");
+        assert_eq!(b_items[0].as_record().unwrap().len(), 1, "{cmd_name}");
+        assert!(
+            b_items[0].as_record().unwrap()["x"].is_nothing(),
+            "{cmd_name}"
+        );
+        assert!(b_items[1].as_record().unwrap().is_empty(), "{cmd_name}");
+    }
+
+    // Re-review #13 blocker 2: out-of-range integral and scaled floats reject with an overflow
+    // error in generated Nu 0.117 instead of silently saturating, while exact `i64::MIN`
+    // (`-9223372036854775808.0` and `-9223372036854775808`) still succeeds.
+    for (cmd_name, kind) in [
+        ("demo unique-int-ns-dur", "duration"),
+        ("demo unique-int-b-fs", "filesize"),
+        ("demo unique-int-ns-dt", "datetime"),
+    ] {
+        let fail_hi = run_module_cmd_raw(
+            &bin_dir,
+            &module_path,
+            cmd_name,
+            "[9223372036854775808.0, 9223372036854775807]",
+        );
+        assert!(
+            !fail_hi.status.success(),
+            "{cmd_name} should reject 2^63 float instead of saturating"
+        );
+        let fail_lo =
+            run_module_cmd_raw(&bin_dir, &module_path, cmd_name, "[-9223372036854777856.0]");
+        assert!(
+            !fail_lo.status.success(),
+            "{cmd_name} should reject -2^63-2048 float instead of saturating"
+        );
+        let ok_min = run_module_cmd(
+            &bin_dir,
+            &module_path,
+            cmd_name,
+            "[-9223372036854775808.0, 9223372036854775807]",
+        );
+        let items = ok_min.as_list().unwrap();
+        match kind {
+            "duration" => {
+                assert_eq!(items[0].as_duration().unwrap(), i64::MIN);
+                assert_eq!(items[1].as_duration().unwrap(), i64::MAX);
+            }
+            "filesize" => {
+                assert_eq!(items[0].as_filesize().unwrap().get(), i64::MIN);
+                assert_eq!(items[1].as_filesize().unwrap().get(), i64::MAX);
+            }
+            "datetime" => {
+                assert_eq!(
+                    items[0].as_date().unwrap().to_rfc3339(),
+                    "1677-09-21T00:12:43.145224192+00:00"
+                );
+                assert_eq!(
+                    items[1].as_date().unwrap().to_rfc3339(),
+                    "2262-04-11T23:47:16.854775807+00:00"
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // Scaled float overflows reject in generated Nu 0.117 while in-range fractional floats work.
+    assert!(
+        !run_module_cmd_raw(
+            &bin_dir,
+            &module_path,
+            "demo num-ms-dur",
+            "9223372036854775.0",
+        )
+        .status
+        .success()
+    );
+    assert!(
+        !run_module_cmd_raw(
+            &bin_dir,
+            &module_path,
+            "demo num-ms-dur",
+            "9223372036854.775",
+        )
+        .status
+        .success()
+    );
+    assert!(
+        !run_module_cmd_raw(
+            &bin_dir,
+            &module_path,
+            "demo num-ms-dur",
+            "-9223372036854.777",
+        )
+        .status
+        .success()
+    );
+    assert_eq!(
+        run_module_cmd(&bin_dir, &module_path, "demo num-ms-dur", "1.5")
+            .as_duration()
+            .unwrap(),
+        1_500_000
+    );
+    assert!(
+        !run_module_cmd_raw(
+            &bin_dir,
+            &module_path,
+            "demo num-kb-fs",
+            "9223372036854776.0",
+        )
+        .status
+        .success()
+    );
+    assert_eq!(
+        run_module_cmd(&bin_dir, &module_path, "demo num-kb-fs", "1.5")
+            .as_filesize()
+            .unwrap()
+            .get(),
+        1_500
+    );
+}
+
+fn run_schema_value_from_json(schema: &str, json_input: &str) -> std::process::Output {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let schema_path = dir.path().join("schema.json");
+    fs::write(&schema_path, schema).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "schema-value",
+            "--schema",
+            schema_path.to_str().unwrap(),
+            "--from-json",
+            "--emit",
+            "nuon",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn nus schema-value --from-json");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(json_input.as_bytes())
+        .unwrap();
+    child
+        .wait_with_output()
+        .expect("wait nus schema-value --from-json")
 }
 
 fn run_schema_value(schema: &str, nuon_input: &str) -> std::process::Output {
@@ -3711,4 +3976,178 @@ fn schema_value_cli_enforces_all_soundness_boundaries() {
         String::from_utf8_lossy(&ok_dh.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&ok_dh.stdout).trim(), r#""PT1S""#);
+
+    // Re-review #13 blocker 1: `contains.enum: [{}, {"x": "s"}]` and `contains.const: {}` preserve
+    // both `[{}, {"x": null}]` and `[{"x": null}, {}]` through `nus schema-value` (both native
+    // encoding and `--from-json` decoding).
+    for contains_lit_schema in [
+        r#"{"type":"array","items":{"type":"object","properties":{"x":{"type":["string","null"]}}},"contains":{"enum":[{},{"x":"s"}]},"maxContains":1}"#,
+        r#"{"type":"array","items":{"type":"object","properties":{"x":{"type":["string","null"]}}},"contains":{"const":{}},"maxContains":1}"#,
+    ] {
+        for (nuon, json_raw, expected) in [
+            (
+                "[{}, {x: null}]",
+                r#"[{},{"x":null}]"#,
+                serde_json::json!([{}, {"x": null}]),
+            ),
+            (
+                "[{x: null}, {}]",
+                r#"[{"x":null},{}]"#,
+                serde_json::json!([{"x": null}, {}]),
+            ),
+        ] {
+            let ok = run_schema_value(contains_lit_schema, nuon);
+            assert!(
+                ok.status.success(),
+                "{contains_lit_schema} {nuon}: {}",
+                String::from_utf8_lossy(&ok.stderr)
+            );
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&ok.stdout).unwrap(),
+                expected
+            );
+            let dec = run_schema_value_from_json(contains_lit_schema, json_raw);
+            assert!(
+                dec.status.success(),
+                "{contains_lit_schema} --from-json {json_raw}: {}",
+                String::from_utf8_lossy(&dec.stderr)
+            );
+            let nu_val =
+                nuon::from_nuon(&String::from_utf8_lossy(&dec.stdout), Some(Span::unknown()))
+                    .unwrap();
+            let items = nu_val.as_list().unwrap();
+            assert_eq!(items.len(), 2);
+            if expected[0].as_object().unwrap().is_empty() {
+                assert!(items[0].as_record().unwrap().is_empty());
+                assert_eq!(items[1].as_record().unwrap().len(), 1);
+            } else {
+                assert_eq!(items[0].as_record().unwrap().len(), 1);
+                assert!(items[1].as_record().unwrap().is_empty());
+            }
+        }
+    }
+
+    // Re-review #13 blocker 2: `nus schema-value --from-json` rejects out-of-range floats
+    // (`9223372036854775808.0` and scaled overflows) instead of saturating, while accepting exact
+    // `i64::MIN` (`-9223372036854775808.0`).
+    for (ty, unit) in [("duration", "ns"), ("filesize", "b"), ("datetime", "ns")] {
+        let s = format!(
+            r#"{{"type":"array","uniqueItems":true,"items":{{"type":"integer","x-nu":{{"type":"{ty}","unit":"{unit}"}}}}}}"#
+        );
+        let rej = run_schema_value_from_json(&s, "[9223372036854775808.0, 9223372036854775807]");
+        assert_eq!(
+            rej.status.code(),
+            Some(1),
+            "{ty}/{unit} expected rejection, stdout={}, stderr={}",
+            String::from_utf8_lossy(&rej.stdout),
+            String::from_utf8_lossy(&rej.stderr)
+        );
+        let ok = run_schema_value_from_json(&s, "[-9223372036854775808.0, 9223372036854775807]");
+        assert!(
+            ok.status.success(),
+            "{ty}/{unit} i64::MIN failed: {}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+    }
+    let ms_overflow_schema = r#"{"type":"number","x-nu":{"type":"duration","unit":"ms"}}"#;
+    assert_eq!(
+        run_schema_value_from_json(ms_overflow_schema, "9223372036854775.0")
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_eq!(
+        run_schema_value_from_json(ms_overflow_schema, "9223372036854.775")
+            .status
+            .code(),
+        Some(1)
+    );
+
+    // Re-review #13 blocker 3: integer-only `x-nu` schemas reject non-exact multiples instead of
+    // rounding through `f64` past `maximum`, reject exact multiples exceeding `maximum`, accept
+    // in-bounds exact multiples, and preserve fractional division for `type: "number"`.
+    let fs_max = r#"{"type":"array","items":{"type":["integer","null"],"maximum":9007199254740970,"x-nu":{"type":"filesize","unit":"kB"}}}"#;
+    assert_eq!(
+        run_schema_value(fs_max, "[9007199254740971001b, null]")
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_eq!(
+        run_schema_value(fs_max, "[9007199254740971000b, null]")
+            .status
+            .code(),
+        Some(1)
+    );
+    let ok_fs_max = run_schema_value(fs_max, "[9007199254740970000b, null]");
+    assert!(
+        ok_fs_max.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_fs_max.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_fs_max.stdout).unwrap(),
+        serde_json::json!([9_007_199_254_740_970_i64, null])
+    );
+
+    let dur_max = r#"{"type":"array","items":{"type":["integer","null"],"maximum":9007199254740970,"x-nu":{"type":"duration","unit":"us"}}}"#;
+    assert_eq!(
+        run_schema_value(dur_max, "[9007199254740971001ns, null]")
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_eq!(
+        run_schema_value(dur_max, "[9007199254740971000ns, null]")
+            .status
+            .code(),
+        Some(1)
+    );
+    let ok_dur_max = run_schema_value(dur_max, "[9007199254740970000ns, null]");
+    assert!(
+        ok_dur_max.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_dur_max.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_dur_max.stdout).unwrap(),
+        serde_json::json!([9_007_199_254_740_970_i64, null])
+    );
+
+    let dt_max = r#"{"type":"array","items":{"type":["integer","null"],"maximum":9007199254740970,"x-nu":{"type":"datetime","unit":"us"}}}"#;
+    assert_eq!(
+        run_schema_value(dt_max, "[2255-06-05T23:47:34.740971001+00:00, null]")
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_eq!(
+        run_schema_value(dt_max, "[2255-06-05T23:47:34.740971+00:00, null]")
+            .status
+            .code(),
+        Some(1)
+    );
+    let ok_dt_max = run_schema_value(dt_max, "[2255-06-05T23:47:34.740970+00:00, null]");
+    assert!(
+        ok_dt_max.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_dt_max.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_dt_max.stdout).unwrap(),
+        serde_json::json!([9_007_199_254_740_970_i64, null])
+    );
+
+    // `type: "number"` fractional control still succeeds.
+    let num_frac_fs = r#"{"type":"array","items":{"type":["number","null"],"x-nu":{"type":"filesize","unit":"kB"}}}"#;
+    let ok_num_frac = run_schema_value(num_frac_fs, "[1500b, null]");
+    assert!(
+        ok_num_frac.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_num_frac.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_num_frac.stdout).unwrap(),
+        serde_json::json!([1.5, null])
+    );
 }

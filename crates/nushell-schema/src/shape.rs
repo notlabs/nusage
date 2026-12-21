@@ -4556,18 +4556,19 @@ impl Reader<'_> {
                         .any(|objs| !objs.iter().any(|obj| obj.contains_key(name)));
                 // When one admissible container literal (root or conditional/branch) omits `name`
                 // and another sets `name: null` — or when a conditional/branch/`contains`/`not`
-                // literal explicitly checks for `name: null` while absence is otherwise
-                // unconstrained, or a `uniqueItems` / `not` / `contains` / branch property
-                // constraint or unresolved `$ref`/`$dynamicRef` distinguishes absent keys from
-                // explicit `null` — filling missing `name` with `null` would erase the distinction
-                // on round trip.
+                // literal explicitly checks for `name: null` or omits `name` while the opposite
+                // state is otherwise allowed, or a `uniqueItems` / `not` / `contains` / branch
+                // property constraint or unresolved `$ref`/`$dynamicRef` distinguishes absent keys
+                // from explicit `null` — filling missing `name` with `null` would erase the
+                // distinction on round trip.
                 let ambiguous_absent_vs_null = optional && {
+                    let branch_absent = compatible_branch_pools
+                        .iter()
+                        .any(|objs| objs.iter().any(|obj| !obj.contains_key(name)));
                     let any_absent = allowed_literal_objs
                         .as_ref()
                         .is_some_and(|objs| objs.iter().any(|obj| !obj.contains_key(name)))
-                        || compatible_branch_pools
-                            .iter()
-                            .any(|objs| objs.iter().any(|obj| !obj.contains_key(name)));
+                        || branch_absent;
                     let branch_null = compatible_branch_pools.iter().any(|objs| {
                         objs.iter()
                             .any(|obj| obj.get(name).is_some_and(Json::is_null))
@@ -4588,7 +4589,7 @@ impl Reader<'_> {
                         }))
                         && self.expr_may_allow_null(prop_expr);
                     (any_absent && any_null)
-                        || (allowed_literal_objs.is_none() && branch_null)
+                        || (allowed_literal_objs.is_none() && (branch_null || branch_absent))
                         || presence_sensitive
                 };
                 let filled = optional
@@ -8926,5 +8927,75 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("#/..."), "{msg}");
         assert!(msg.contains("#<anchor>"), "{msg}");
+    }
+
+    #[test]
+    fn re_review_13_branch_literal_omission_suppresses_synthetic_null_fill() {
+        // Blocker 1: branch/conditional/`contains`/`not` container literals that mix absent `x`
+        // (such as `{}`) with non-null `x` (such as `{"x": "s"}`) must suppress synthetic `null`
+        // fill for `x` so `{}` and `{"x": null}` remain distinct.
+        for schema_src in [
+            r#"{
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"x": {"type": ["string", "null"]}}
+                },
+                "contains": {"enum": [{}, {"x": "s"}]},
+                "maxContains": 1
+            }"#,
+            r#"{
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"x": {"type": ["string", "null"]}}
+                },
+                "contains": {"const": {}},
+                "maxContains": 1
+            }"#,
+            r#"{
+                "type": "object",
+                "properties": {"x": {"type": ["string", "null"]}},
+                "not": {"enum": [{}, {"x": "s"}]}
+            }"#,
+            r#"{
+                "type": "object",
+                "properties": {"x": {"type": ["string", "null"]}},
+                "if": {"enum": [{}, {"x": "s"}]},
+                "then": {}
+            }"#,
+            r#"{
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["a"],
+                    "properties": {
+                        "a": {
+                            "type": "object",
+                            "properties": {"x": {"type": ["string", "null"]}}
+                        }
+                    }
+                },
+                "contains": {"enum": [{"a": {}}, {"a": {"x": "s"}}]},
+                "maxContains": 1
+            }"#,
+        ] {
+            let s = shape(schema_src).unwrap();
+            assert!(s.fills.is_empty(), "{schema_src}: {:?}", s.fills);
+        }
+
+        // Benign control: unconditional `enum: [{}, {"x": "s"}]` forbids `{"x": null}` altogether,
+        // so synthetic `null` unambiguously represents absent `x`.
+        let uncond_enum = r#"{
+            "type": "object",
+            "properties": {"x": {"type": ["string", "null"]}},
+            "enum": [{}, {"x": "s"}]
+        }"#;
+        let s_uncond = shape(uncond_enum).unwrap();
+        assert!(
+            s_uncond.fills.iter().any(|f| f.path == ["x"]),
+            "{:?}",
+            s_uncond.fills
+        );
     }
 }
