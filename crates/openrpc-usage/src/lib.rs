@@ -1,4 +1,4 @@
-//! An OpenRPC 1.x or Chrome DevTools Protocol (`/json/protocol`) document as a canonical Usage spec, with the `.rpc.kdl` wire mapping and bundled Draft 2020-12 JSON Schemas beside it.
+//! An OpenRPC 1.x or Chrome DevTools Protocol (`/json/protocol`) document as a canonical Usage spec, with the `.rpc.kdl` wire mapping, capability/effect overlay, error overlay, and bundled Draft 2020-12 JSON Schemas beside it.
 //!
 //! Works uniformly for HTTP JSON-RPC 2.0 services, persistent stdio JSON-RPC 2.0 protocols (including ACP and Effect RPC stdio), and JSON-RPC 2.0 over WebSocket (including CDP).
 
@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-/// Options controlling the generated spec and `.rpc.kdl` mapping.
+/// Options controlling the generated spec, `.rpc.kdl` mapping, and overlays.
 #[derive(Debug, Clone, Default)]
 pub struct Options {
     /// Spec `name` (defaults to kebab-cased `info.title`).
@@ -33,18 +33,20 @@ pub struct Options {
     pub auths: Vec<String>,
     /// Keep all methods flat at top level instead of nesting on `/`, `:`, or `.`.
     pub flat: bool,
-    /// Optional domain allowlist when transforming a Chrome DevTools Protocol `/json/protocol` document (case-insensitive, e.g. `["Page", "Network", "WebMCP"]`).
+    /// Optional domain allowlist for CDP `/json/protocol` documents (case-insensitive).
     pub domains: Vec<String>,
 }
 
-/// Generated canonical `.usage.kdl`, `.rpc.kdl`, and bundled JSON Schemas.
+/// Generated canonical `.usage.kdl`, `.rpc.kdl`, overlays, and bundled JSON Schemas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transformed {
     /// Canonical `.usage.kdl` spec.
     pub spec: String,
     /// Companion `.rpc.kdl` wire mapping.
     pub rpc: String,
-    /// Optional `nusage-error` overlay KDL generated when any OpenRPC method declares `errors`.
+    /// Optional capability/effect overlay (`nusage-require` and `nusage-effect`).
+    pub overlay: Option<String>,
+    /// Optional `nusage-error` overlay KDL generated when any method declares `errors`.
     pub errors_overlay: Option<String>,
     /// Bundled Draft 2020-12 JSON Schemas keyed by relative path (`schemas/...`).
     pub schemas: BTreeMap<String, Value>,
@@ -70,7 +72,7 @@ pub enum Error {
     },
 }
 
-/// Transform an OpenRPC 1.x or Chrome DevTools Protocol (`/json/protocol`) JSON document into a canonical Usage spec + `.rpc.kdl` + JSON Schemas.
+/// Transform an OpenRPC 1.x or Chrome DevTools Protocol JSON document into a Usage spec.
 pub fn transform(document: &Value, options: &Options) -> Result<Transformed, Error> {
     let is_cdp = cdp::is_cdp_protocol(document);
     let converted;
@@ -155,33 +157,175 @@ pub fn transform(document: &Value, options: &Options) -> Result<Transformed, Err
 
     let mut schemas = BTreeMap::new();
     let mut tree = CmdGroup::default();
+    let mut overlay_tree = CmdGroup::default();
     let mut err_tree = CmdGroup::default();
     let mut has_errors = false;
+    let mut has_overlay_cmds = false;
 
     for raw_method in &doc.methods {
         let method = resolve_method(effective_doc, raw_method)?;
         let path_parts = method_path(&method.name, options.flat);
         let slug = path_parts.join("-");
 
-        let (s_cmd, r_cmd, e_cmd) =
+        let (s_cmd, r_cmd, o_cmd, e_cmd) =
             build_method_nodes(effective_doc, &method, &path_parts, &slug, &mut schemas)?;
         tree.insert(&path_parts, s_cmd);
         rpc_nodes.push(r_cmd);
+        if let Some(o_cmd) = o_cmd {
+            has_overlay_cmds = true;
+            overlay_tree.insert(&path_parts, o_cmd);
+        }
         if let Some(e_cmd) = e_cmd {
             has_errors = true;
             err_tree.insert(&path_parts, e_cmd);
         }
     }
 
+    // Wire `x-events` (including CDP events) into typed `events ...` commands + schemas.
+    for ev in &doc.events {
+        let mut ev_path = vec!["events".to_string()];
+        ev_path.extend(method_path(&ev.name, options.flat));
+        let slug = ev_path.join("-");
+        let leaf = ev_path
+            .last()
+            .cloned()
+            .unwrap_or_else(|| kebab_case(&ev.name));
+
+        let mut s_ev = Node::new("cmd").arg(&leaf).prop("effect", "read");
+        if let Some(desc) = ev
+            .description
+            .as_deref()
+            .map(one_line)
+            .filter(|s| !s.is_empty())
+        {
+            s_ev = s_ev.prop("help", desc);
+        } else {
+            s_ev = s_ev.prop("help", format!("Wait for `{}` event", ev.name));
+        }
+        s_ev.push(
+            Node::new("flag")
+                .ty("int")
+                .arg("--timeout-ms <timeout_ms>")
+                .prop("help", "Timeout in milliseconds"),
+        );
+        s_ev.push(
+            Node::new("flag")
+                .ty("int")
+                .arg("--after <after>")
+                .prop("help", "Only match events after this sequence number"),
+        );
+
+        let raw_schema = ev
+            .schema
+            .clone()
+            .unwrap_or_else(|| json!({ "type": "object", "additionalProperties": true }));
+        let bundled = bundle_schema(effective_doc, &raw_schema, &ev.name)?;
+        let schema_path = format!("schemas/{slug}.schema.json");
+        schemas.insert(schema_path.clone(), bundled);
+        let mut out = Node::new("output")
+            .arg("json")
+            .prop("framing", "json")
+            .prop_bool("default", true);
+        out.push(Node::new("schema").prop("file", &schema_path));
+        s_ev.push(out);
+
+        let mut r_ev = Node::new("cmd")
+            .arg(ev_path.join(" "))
+            .prop("method", &ev.name)
+            .prop("param_structure", "by-name")
+            .prop_bool("event", true);
+        r_ev.push(
+            Node::new("param")
+                .arg("timeout_ms")
+                .prop("flag", "timeout-ms"),
+        );
+        r_ev.push(Node::new("param").arg("after").prop("flag", "after"));
+
+        let mut o_ev = Node::new("cmd").arg(&leaf);
+        o_ev.push(
+            Node::new("nusage-effect")
+                .arg("observe")
+                .prop("authority", "network"),
+        );
+
+        tree.insert(&ev_path, s_ev);
+        rpc_nodes.push(r_ev);
+        overlay_tree.insert(&ev_path, o_ev);
+        has_overlay_cmds = true;
+    }
+
     spec_nodes.extend(tree.into_nodes());
+
+    let mut overlay_nodes = build_auth_requirements(&bin, &options.auths);
+    if has_overlay_cmds {
+        overlay_nodes.extend(overlay_tree.into_nodes());
+    }
+    let overlay = (!overlay_nodes.is_empty()).then(|| render_nodes(&overlay_nodes));
     let errors_overlay = has_errors.then(|| render_nodes(&err_tree.into_nodes()));
 
     Ok(Transformed {
         spec: render_nodes(&spec_nodes),
         rpc: render_nodes(&rpc_nodes),
+        overlay,
         errors_overlay,
         schemas,
     })
+}
+
+fn build_auth_requirements(bin: &str, auths: &[String]) -> Vec<Node> {
+    let prefix = bin.to_ascii_uppercase().replace('-', "_");
+    let mut needs_token = false;
+    let mut needs_basic = false;
+    for auth in auths {
+        let kind = auth
+            .split_once(':')
+            .map(|(k, _)| k)
+            .unwrap_or(auth.as_str());
+        match kind {
+            "bearer" | "header" | "query" => needs_token = true,
+            "basic" => needs_basic = true,
+            _ => {}
+        }
+    }
+    let mut nodes = Vec::new();
+    if needs_token {
+        nodes.push(
+            Node::new("nusage-require")
+                .arg(format!("credential:{bin}"))
+                .prop("env", format!("{prefix}_TOKEN"))
+                .prop("help", format!("{bin} RPC authentication token")),
+        );
+    }
+    if needs_basic {
+        let cap = if needs_token {
+            format!("credential:{bin}:basic")
+        } else {
+            format!("credential:{bin}")
+        };
+        nodes.push(
+            Node::new("nusage-require")
+                .arg(cap)
+                .prop("env", format!("{prefix}_USER"))
+                .prop("help", format!("{bin} RPC basic authentication username")),
+        );
+    }
+    nodes
+}
+
+/// Normalize `x-nusage-effect` into canonical Usage `effect=` and `(nusage-effect, authority)`.
+fn classify_method_effect(
+    raw: Option<&str>,
+) -> (Option<&'static str>, (&'static str, &'static str)) {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, ("mutate", "network"));
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "pure" => (Some("read"), ("pure", "workspace")),
+        "read" | "observe" => (Some("read"), ("observe", "network")),
+        "write" | "mutate" => (Some("write"), ("mutate", "network")),
+        "destructive" => (Some("destructive"), ("mutate", "network")),
+        _ => (Some("write"), ("mutate", "network")),
+    }
 }
 
 fn build_method_nodes(
@@ -190,7 +334,7 @@ fn build_method_nodes(
     path_parts: &[String],
     slug: &str,
     schemas: &mut BTreeMap<String, Value>,
-) -> Result<(Node, Node, Option<Node>), Error> {
+) -> Result<(Node, Node, Option<Node>, Option<Node>), Error> {
     let leaf_name = path_parts
         .last()
         .cloned()
@@ -205,7 +349,9 @@ fn build_method_nodes(
     if let Some(h) = help {
         s_cmd = s_cmd.prop("help", h);
     }
-    if let Some(effect) = &method.nusage_effect {
+    let (usage_effect, (nusage_eff, authority)) =
+        classify_method_effect(method.nusage_effect.as_deref());
+    if let Some(effect) = usage_effect {
         s_cmd = s_cmd.prop("effect", effect);
     }
     if method.deprecated {
@@ -214,6 +360,7 @@ fn build_method_nodes(
 
     let param_structure = match method.param_structure.as_deref() {
         Some("by-position") => "by-position",
+        Some("either") => "either",
         _ => "by-name",
     };
 
@@ -224,11 +371,14 @@ fn build_method_nodes(
     if method.notification {
         r_cmd = r_cmd.prop_bool("notification", true);
     }
+    if method.streaming {
+        r_cmd = r_cmd.prop_bool("streaming", true);
+    }
 
     let mut used_flags = BTreeSet::new();
     let mut body_assigned = false;
 
-    for raw_param in &method.params {
+    for (param_idx, raw_param) in method.params.iter().enumerate() {
         let cd = resolve_content_descriptor(root, raw_param, &method.name)?;
         let bundled = bundle_schema(root, &cd.schema, &method.name)?;
         let is_complex = is_complex_schema(&bundled);
@@ -243,14 +393,27 @@ fn build_method_nodes(
             if cd.required {
                 bp = bp.prop_bool("required", true);
             }
+            if param_structure == "by-position" {
+                bp = bp.prop_int("index", param_idx as i64);
+            }
             r_cmd.push(bp);
             continue;
         }
 
         let flag_name = unique_flag_name(kebab_case(&cd.name), &mut used_flags);
-        let flag_node = schema_param_flag(&cd, &bundled, &flag_name);
-        s_cmd.push(flag_node);
-        r_cmd.push(Node::new("param").arg(&cd.name).prop("flag", &flag_name));
+        if is_complex {
+            s_cmd.push(complex_param_flag(&cd, &bundled, &flag_name));
+            r_cmd.push(
+                Node::new("param")
+                    .arg(&cd.name)
+                    .prop("flag", &flag_name)
+                    .prop_bool("json", true),
+            );
+        } else {
+            let flag_node = schema_param_flag(&cd, &bundled, &flag_name);
+            s_cmd.push(flag_node);
+            r_cmd.push(Node::new("param").arg(&cd.name).prop("flag", &flag_name));
+        }
     }
 
     if let Some(raw_result) = &method.result {
@@ -262,7 +425,9 @@ fn build_method_nodes(
             .arg("json")
             .prop("framing", "json")
             .prop_bool("default", true);
-        out.push(Node::new("schema").prop("file", &schema_path));
+        if !method.streaming {
+            out.push(Node::new("schema").prop("file", &schema_path));
+        }
         s_cmd.push(out);
     } else if !method.notification {
         s_cmd.push(
@@ -272,6 +437,13 @@ fn build_method_nodes(
                 .prop_bool("default", true),
         );
     }
+
+    let mut o_cmd = Node::new("cmd").arg(&leaf_name);
+    o_cmd.push(
+        Node::new("nusage-effect")
+            .arg(nusage_eff)
+            .prop("authority", authority),
+    );
 
     let mut e_cmd = None;
     if !method.errors.is_empty() {
@@ -311,12 +483,12 @@ fn build_method_nodes(
         }
     }
 
-    Ok((s_cmd, r_cmd, e_cmd))
+    Ok((s_cmd, r_cmd, Some(o_cmd), e_cmd))
 }
 
 fn resolve_local_def<'a>(schema: &'a Value, root: &'a Value) -> &'a Value {
     let mut cur = schema;
-    for _ in 0..8 {
+    for _ in 0..16 {
         let Some(reference) = cur.get("$ref").and_then(Value::as_str) else {
             break;
         };
@@ -329,6 +501,32 @@ fn resolve_local_def<'a>(schema: &'a Value, root: &'a Value) -> &'a Value {
         cur = next;
     }
     cur
+}
+
+fn complex_param_flag(cd: &ContentDescriptor, schema: &Value, flag_name: &str) -> Node {
+    let effective = resolve_local_def(schema, schema);
+    let kind = if schema_primary_type(effective, schema) == Some("array") {
+        "JSON array"
+    } else {
+        "JSON object"
+    };
+    let help = match cd
+        .summary
+        .as_deref()
+        .or(cd.description.as_deref())
+        .map(one_line)
+        .filter(|s| !s.is_empty())
+    {
+        Some(h) => format!("{h} ({kind})"),
+        None => kind.to_string(),
+    };
+    let mut f = Node::new("flag")
+        .arg(format!("--{flag_name} <json>"))
+        .prop("help", help);
+    if cd.required {
+        f = f.prop_bool("required", true);
+    }
+    f
 }
 
 fn schema_param_flag(cd: &ContentDescriptor, schema: &Value, flag_name: &str) -> Node {
@@ -364,6 +562,12 @@ fn schema_param_flag(cd: &ContentDescriptor, schema: &Value, flag_name: &str) ->
         Some("integer") => Some("int"),
         Some("number") => Some("float"),
         Some("boolean") => Some("bool"),
+        Some("string")
+            if !is_array
+                && effective.get("format").and_then(Value::as_str) == Some("date-time") =>
+        {
+            Some("datetime")
+        }
         _ => None,
     };
 
@@ -415,32 +619,83 @@ fn schema_param_flag(cd: &ContentDescriptor, schema: &Value, flag_name: &str) ->
 }
 
 fn schema_primary_type<'a>(schema: &'a Value, root: &'a Value) -> Option<&'a str> {
+    schema_primary_type_depth(schema, root, 0)
+}
+
+fn schema_primary_type_depth<'a>(
+    schema: &'a Value,
+    root: &'a Value,
+    depth: usize,
+) -> Option<&'a str> {
+    if depth >= 16 {
+        return None;
+    }
     let schema = resolve_local_def(schema, root);
     match schema.get("type") {
-        Some(Value::String(s)) => Some(s.as_str()),
+        Some(Value::String(s)) if s != "null" => Some(s.as_str()),
         Some(Value::Array(arr)) => arr.iter().filter_map(Value::as_str).find(|t| *t != "null"),
         _ => schema
             .get("anyOf")
             .or_else(|| schema.get("oneOf"))
+            .or_else(|| schema.get("allOf"))
             .and_then(Value::as_array)
             .and_then(|arr| {
                 arr.iter()
-                    .filter_map(|s| schema_primary_type(s, root))
+                    .filter_map(|s| schema_primary_type_depth(s, root, depth + 1))
                     .find(|t| *t != "null")
             }),
     }
 }
 
 fn is_complex_schema(schema: &Value) -> bool {
-    let effective = resolve_local_def(schema, schema);
-    match schema_primary_type(effective, schema) {
+    is_complex_schema_depth(schema, schema, 0)
+}
+
+fn is_complex_schema_depth(schema: &Value, root: &Value, depth: usize) -> bool {
+    if depth >= 16 {
+        return false;
+    }
+    let effective = resolve_local_def(schema, root);
+    if effective.get("properties").is_some() {
+        return true;
+    }
+    if let Some(branches) = effective.get("allOf").and_then(Value::as_array)
+        && branches
+            .iter()
+            .any(|b| is_complex_schema_depth(b, root, depth + 1))
+    {
+        return true;
+    }
+    for kw in ["oneOf", "anyOf"] {
+        if let Some(branches) = effective.get(kw).and_then(Value::as_array) {
+            let non_null: Vec<&Value> = branches
+                .iter()
+                .filter(|b| {
+                    let b = resolve_local_def(b, root);
+                    !matches!(b.get("type"), Some(Value::String(s)) if s == "null")
+                })
+                .collect();
+            if non_null
+                .iter()
+                .any(|b| is_complex_schema_depth(b, root, depth + 1))
+            {
+                return true;
+            }
+            if kw == "oneOf" && non_null.len() > 1 {
+                return true;
+            }
+        }
+    }
+    match schema_primary_type(effective, root) {
         Some("object") => true,
         Some("array") => effective
             .get("items")
-            .map(|it| resolve_local_def(it, schema))
-            .and_then(|it| schema_primary_type(it, schema))
-            .is_some_and(|t| t == "object" || t == "array"),
-        _ => effective.get("properties").is_some() || effective.get("oneOf").is_some(),
+            .map(|it| resolve_local_def(it, root))
+            .is_some_and(|it| {
+                matches!(schema_primary_type(it, root), Some("object" | "array"))
+                    || is_complex_schema_depth(it, root, depth + 1)
+            }),
+        _ => false,
     }
 }
 
@@ -456,6 +711,8 @@ struct OpenRpcDoc {
     servers: Vec<ServerObj>,
     #[serde(default)]
     methods: Vec<Value>,
+    #[serde(default, rename = "x-events")]
+    events: Vec<EventObj>,
 }
 
 #[derive(Deserialize)]
@@ -469,6 +726,13 @@ struct InfoObj {
 #[derive(Deserialize)]
 struct ServerObj {
     url: String,
+}
+
+#[derive(Deserialize)]
+struct EventObj {
+    name: String,
+    description: Option<String>,
+    schema: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -489,6 +753,8 @@ struct MethodObj {
     nusage_effect: Option<String>,
     #[serde(default, rename = "x-notification")]
     notification: bool,
+    #[serde(default, rename = "x-streaming")]
+    streaming: bool,
 }
 
 #[derive(Deserialize)]
@@ -513,10 +779,29 @@ fn resolve_pointer<'a>(root: &'a Value, reference: &str, at: &str) -> Result<&'a
             reference: reference.to_string(),
         });
     };
-    root.pointer(pointer).ok_or_else(|| Error::Reference {
-        at: at.to_string(),
-        reference: reference.to_string(),
-    })
+    if pointer.is_empty() {
+        return Ok(root);
+    }
+    let Some(rest) = pointer.strip_prefix('/') else {
+        return Err(Error::Reference {
+            at: at.to_string(),
+            reference: reference.to_string(),
+        });
+    };
+    let mut cur = root;
+    for raw_seg in rest.split('/') {
+        let seg = raw_seg.replace("~1", "/").replace("~0", "~");
+        cur = match cur {
+            Value::Object(map) => map.get(&seg),
+            Value::Array(arr) => seg.parse::<usize>().ok().and_then(|i| arr.get(i)),
+            _ => None,
+        }
+        .ok_or_else(|| Error::Reference {
+            at: at.to_string(),
+            reference: reference.to_string(),
+        })?;
+    }
+    Ok(cur)
 }
 
 fn resolve_method(root: &Value, raw: &Value) -> Result<MethodObj, Error> {
@@ -579,16 +864,21 @@ fn resolve_content_descriptor(
     serde_json::from_value(val.clone()).map_err(|e| Error::Document(format!("{at}: {e}")))
 }
 
-/// Inline `#/components/schemas/...` `$ref`s into local `$defs` so every emitted schema file is self-contained Draft 2020-12 JSON Schema.
+/// Inline `#/components/schemas/...` and `#/$defs/...` `$ref`s into local `$defs`.
 fn bundle_schema(root: &Value, schema: &Value, at: &str) -> Result<Value, Error> {
     let mut defs = Map::new();
     let mut visiting = BTreeSet::new();
-    let mut rewritten = rewrite_refs(root, schema, at, &mut defs, &mut visiting)?;
+    let mut rewritten = rewrite_refs(root, schema, schema, at, &mut defs, &mut visiting)?;
     if let Some(obj) = rewritten.as_object_mut() {
         obj.entry("$schema".to_string()).or_insert_with(|| {
             Value::String("https://json-schema.org/draft/2020-12/schema".into())
         });
         if !defs.is_empty() {
+            if let Some(Value::Object(existing)) = obj.remove("$defs") {
+                for (k, v) in existing {
+                    defs.entry(k).or_insert(v);
+                }
+            }
             obj.insert("$defs".to_string(), Value::Object(defs));
         }
     }
@@ -597,6 +887,7 @@ fn bundle_schema(root: &Value, schema: &Value, at: &str) -> Result<Value, Error>
 
 fn rewrite_refs(
     root: &Value,
+    local_root: &Value,
     node: &Value,
     at: &str,
     defs: &mut Map<String, Value>,
@@ -604,28 +895,53 @@ fn rewrite_refs(
 ) -> Result<Value, Error> {
     match node {
         Value::Object(map) => {
-            if let Some(Value::String(reference)) = map.get("$ref")
-                && let Some(def_name) = reference.strip_prefix("#/components/schemas/")
-            {
-                let clean_key = def_name.replace('/', "_");
-                if !defs.contains_key(&clean_key) && visiting.insert(clean_key.clone()) {
-                    let target = resolve_pointer(root, reference, at)?;
-                    let resolved = rewrite_refs(root, target, at, defs, visiting)?;
-                    defs.insert(clean_key.clone(), resolved);
-                    visiting.remove(&clean_key);
-                }
-                return Ok(json!({ "$ref": format!("#/$defs/{clean_key}") }));
-            }
             let mut out = Map::new();
+            if let Some(Value::String(reference)) = map.get("$ref") {
+                if let Some(def_name) = reference.strip_prefix("#/components/schemas/") {
+                    let clean_key = def_name
+                        .replace("~1", "_")
+                        .replace("~0", "_")
+                        .replace('/', "_");
+                    if !defs.contains_key(&clean_key) && visiting.insert(clean_key.clone()) {
+                        let target = resolve_pointer(root, reference, at)?;
+                        let resolved = rewrite_refs(root, local_root, target, at, defs, visiting)?;
+                        defs.insert(clean_key.clone(), resolved);
+                        visiting.remove(&clean_key);
+                    }
+                    out.insert("$ref".into(), Value::String(format!("#/$defs/{clean_key}")));
+                } else if let Some(def_name) = reference.strip_prefix("#/$defs/") {
+                    let clean_key = def_name
+                        .replace("~1", "_")
+                        .replace("~0", "_")
+                        .replace('/', "_");
+                    if !defs.contains_key(&clean_key) && visiting.insert(clean_key.clone()) {
+                        let target = resolve_pointer(local_root, reference, at)
+                            .or_else(|_| resolve_pointer(root, reference, at))?;
+                        let resolved = rewrite_refs(root, local_root, target, at, defs, visiting)?;
+                        defs.insert(clean_key.clone(), resolved);
+                        visiting.remove(&clean_key);
+                    }
+                    out.insert("$ref".into(), Value::String(format!("#/$defs/{clean_key}")));
+                } else {
+                    out.insert("$ref".into(), Value::String(reference.clone()));
+                }
+            }
+            // Always preserve and recursively rewrite sibling keywords alongside `$ref`.
             for (k, v) in map {
-                out.insert(k.clone(), rewrite_refs(root, v, at, defs, visiting)?);
+                if k == "$ref" {
+                    continue;
+                }
+                out.insert(
+                    k.clone(),
+                    rewrite_refs(root, local_root, v, at, defs, visiting)?,
+                );
             }
             Ok(Value::Object(out))
         }
         Value::Array(arr) => {
             let mut out = Vec::with_capacity(arr.len());
             for item in arr {
-                out.push(rewrite_refs(root, item, at, defs, visiting)?);
+                out.push(rewrite_refs(root, local_root, item, at, defs, visiting)?);
             }
             Ok(Value::Array(out))
         }
@@ -1024,7 +1340,13 @@ mod tests {
                         }
                     ],
                     "events": [
-                        { "name": "loadEventFired", "description": "Page load finished" }
+                        {
+                            "name": "loadEventFired",
+                            "description": "Page load finished",
+                            "parameters": [
+                                { "name": "timestamp", "type": "number" }
+                            ]
+                        }
                     ]
                 }
             ]
@@ -1051,7 +1373,6 @@ mod tests {
         let parsed = usage::Spec::parse_file(&spec_path).expect("valid CDP usage KDL");
         let _ = std::fs::remove_dir_all(&dir);
 
-        // Domain filter kept Page and omitted Network commands while resolving Network.LoaderId.
         assert!(parsed.cmd.subcommands.contains_key("page"));
         assert!(!parsed.cmd.subcommands.contains_key("network"));
         let page_sub = &parsed.cmd.subcommands["page"].subcommands;
@@ -1059,9 +1380,25 @@ mod tests {
         assert!(page_sub.contains_key("capture-screenshot"));
         assert!(!page_sub.contains_key("legacy-redirect"));
 
-        // `$ref` enum parameter (`TransitionType`) got Usage choices automatically.
+        // CDP events wired into `events page load-event-fired` + schema + `event=#true`.
+        assert!(
+            parsed.cmd.subcommands["events"].subcommands["page"]
+                .subcommands
+                .contains_key("load-event-fired")
+        );
+        assert!(
+            out.rpc
+                .contains(r#"cmd "events page load-event-fired" method="Page.loadEventFired" param_structure="by-name" event=#true"#),
+            "{}",
+            out.rpc
+        );
+        let ev_schema = &out.schemas["schemas/events-page-load-event-fired.schema.json"];
+        assert_eq!(
+            ev_schema["properties"]["timestamp"]["type"],
+            json!("number")
+        );
+
         assert!(out.spec.contains(r#"choices "link" "typed" "reload""#));
-        // `$ref` object parameter (`Viewport`) became a `body_param` with bundled schema.
         assert!(out.rpc.contains(r#"body_param "clip""#));
         assert!(out.rpc.contains(r#"transport "ws""#));
         assert!(out.rpc.contains("omit_jsonrpc #true"));
@@ -1069,7 +1406,6 @@ mod tests {
             out.rpc
                 .contains(r#"cmd "page navigate" method="Page.navigate""#)
         );
-        // Cross-domain `$ref` (`Network.LoaderId`) bundled cleanly into `$defs`.
         let nav_schema = &out.schemas["schemas/page-navigate.schema.json"];
         assert!(nav_schema["$defs"].get("Network_LoaderId").is_some());
         assert!(nav_schema["$defs"].get("Page_FrameId").is_some());
@@ -1125,5 +1461,164 @@ mod tests {
             out.schemas
                 .contains_key("schemas/tasks-get.error.-32004.schema.json")
         );
+    }
+
+    #[test]
+    fn handles_by_position_index_either_multi_complex_allof_ref_siblings_and_safe_effects() {
+        let doc = json!({
+            "openrpc": "1.3.2",
+            "info": { "title": "Orders RPC", "version": "1.0.0" },
+            "components": {
+                "schemas": {
+                    "BaseItem": {
+                        "type": "object",
+                        "properties": { "sku": { "type": "string" } }
+                    },
+                    "ItemPatch": {
+                        "allOf": [
+                            { "$ref": "#/components/schemas/BaseItem", "description": "Base item fields" },
+                            { "type": "object", "properties": { "qty": { "type": "integer" } } }
+                        ]
+                    },
+                    "Options": {
+                        "type": "object",
+                        "properties": { "dryRun": { "type": "boolean" } }
+                    }
+                }
+            },
+            "methods": [
+                {
+                    "name": "orders/update",
+                    "paramStructure": "by-position",
+                    "x-nusage-effect": "observe",
+                    "params": [
+                        { "name": "orderId", "required": true, "schema": { "type": "string" } },
+                        { "name": "patch", "required": true, "schema": { "$ref": "#/components/schemas/ItemPatch" } },
+                        { "name": "opts", "required": false, "schema": { "$ref": "#/components/schemas/Options" } }
+                    ]
+                },
+                {
+                    "name": "orders/watch",
+                    "paramStructure": "either",
+                    "x-streaming": true,
+                    "x-nusage-effect": "mutate",
+                    "params": [
+                        { "name": "orderId", "required": true, "schema": { "type": "string" } }
+                    ]
+                }
+            ]
+        });
+
+        let out = transform(
+            &doc,
+            &Options {
+                auths: vec!["bearer".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // `x-nusage-effect: "observe"` mapped to canonical Usage `effect="read"` (NOT invalid `effect="observe"`).
+        assert!(out.spec.contains(r#"effect="read""#), "{}", out.spec);
+        assert!(!out.spec.contains(r#"effect="observe""#), "{}", out.spec);
+        assert!(!out.spec.contains(r#"effect="mutate""#), "{}", out.spec);
+
+        // `by-position` emits true `index=1` on `body_param`, and 2nd complex param (`opts`) gets `--opts <json>` + `json=#true`.
+        assert!(
+            out.rpc.contains(r#"body_param "patch" schema="schemas/orders-update.input.schema.json" required=#true index=1"#),
+            "{}",
+            out.rpc
+        );
+        assert!(
+            out.rpc.contains(r#"param "opts" flag="opts" json=#true"#),
+            "{}",
+            out.rpc
+        );
+        assert!(out.spec.contains("--opts <json>"), "{}", out.spec);
+
+        // `paramStructure: "either"` and `x-streaming: true` preserved in `.rpc.kdl`.
+        assert!(
+            out.rpc
+                .contains(r#"param_structure="either" streaming=#true"#),
+            "{}",
+            out.rpc
+        );
+
+        // `$ref` sibling `description` preserved in bundled schema.
+        let patch_schema = &out.schemas["schemas/orders-update.input.schema.json"];
+        assert_eq!(
+            patch_schema["$defs"]["ItemPatch"]["allOf"][0]["description"],
+            json!("Base item fields")
+        );
+
+        // Overlay has `nusage-require` and `nusage-effect`.
+        let overlay = out.overlay.as_deref().unwrap();
+        assert!(
+            overlay.contains(r#"nusage-require "credential:orders-rpc" env="ORDERS_RPC_TOKEN""#),
+            "{overlay}"
+        );
+        assert!(
+            overlay.contains(r#"nusage-effect "observe" authority="network""#),
+            "{overlay}"
+        );
+        assert!(
+            overlay.contains(r#"nusage-effect "mutate" authority="network""#),
+            "{overlay}"
+        );
+
+        // Spec parses cleanly as canonical Usage KDL.
+        let dir = std::env::temp_dir().join(format!("openrpc-ext-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("schemas")).unwrap();
+        let spec_path = dir.join("orders.usage.kdl");
+        std::fs::write(&spec_path, &out.spec).unwrap();
+        for (rel, schema) in &out.schemas {
+            std::fs::write(dir.join(rel), serde_json::to_string_pretty(schema).unwrap()).unwrap();
+        }
+        let parsed = usage::Spec::parse_file(&spec_path).expect("valid canonical usage KDL");
+        assert!(
+            parsed.cmd.subcommands["orders"]
+                .subcommands
+                .contains_key("update")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guards_recursive_combinator_schemas_without_stack_overflow() {
+        let recursive = json!({
+            "$defs": {
+                "Node": {
+                    "anyOf": [{ "$ref": "#/$defs/Node" }]
+                }
+            },
+            "$ref": "#/$defs/Node"
+        });
+        assert_eq!(schema_primary_type(&recursive, &recursive), None);
+
+        let doc = json!({
+            "openrpc": "1.3.2",
+            "info": { "title": "Recursive RPC", "version": "1.0.0" },
+            "components": {
+                "schemas": {
+                    "Expr": {
+                        "oneOf": [
+                            { "$ref": "#/components/schemas/Expr" },
+                            { "allOf": [{ "$ref": "#/components/schemas/Expr" }] }
+                        ]
+                    }
+                }
+            },
+            "methods": [{
+                "name": "eval/expr",
+                "params": [{
+                    "name": "expr",
+                    "required": true,
+                    "schema": { "$ref": "#/components/schemas/Expr" }
+                }]
+            }]
+        });
+        let out = transform(&doc, &Options::default()).unwrap();
+        assert!(out.spec.contains(r#"cmd "expr""#), "{}", out.spec);
     }
 }

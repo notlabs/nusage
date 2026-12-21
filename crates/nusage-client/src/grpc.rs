@@ -319,6 +319,12 @@ pub enum GrpcOutput {
     Stream(Vec<Value>),
 }
 
+/// Incremental result of a dynamic gRPC invocation (avoids buffering unbounded streams).
+pub enum GrpcCallStream {
+    Unary(Value),
+    Stream(mpsc::Receiver<Result<Value, Error>>),
+}
+
 type ChannelKey = (String, Duration, Option<Duration>);
 type ReflectedKey = (String, u128);
 
@@ -576,6 +582,142 @@ impl GrpcPool {
             }
         }
     }
+
+    /// Dynamically invoke any gRPC RPC, streaming server/bidi responses incrementally over a bounded channel instead of buffering the entire response stream in memory.
+    pub async fn call_stream(
+        &self,
+        endpoint: &str,
+        descriptor_file: Option<&Path>,
+        service_name: &str,
+        method_name: &str,
+        payload: Value,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<GrpcCallStream, Error> {
+        let pool = self
+            .descriptor_pool(endpoint, descriptor_file, headers)
+            .await?;
+        let method = find_method(&pool, service_name, method_name)?;
+        let path_str = format!("/{}/{}", method.parent_service().full_name(), method.name());
+        let path = http::uri::PathAndQuery::from_str(&path_str)
+            .map_err(|e| Error::Grpc(format!("invalid gRPC path `{path_str}`: {e}")))?;
+
+        let channel = self.channel(endpoint).await?;
+        let mut client = Grpc::new(channel);
+        client
+            .ready()
+            .await
+            .map_err(|e| Error::Grpc(format!("channel not ready: {e}")))?;
+
+        let codec = DynamicCodec::new(method.output());
+
+        match (method.is_client_streaming(), method.is_server_streaming()) {
+            (false, false) => {
+                let msg = json_to_dynamic(&method.input(), &payload)?;
+                let mut req = Request::new(msg);
+                apply_headers(&mut req, headers)?;
+                if let Some(t) = self.request_timeout {
+                    req.set_timeout(t);
+                }
+                let resp = client
+                    .unary(req, path, codec)
+                    .await
+                    .map_err(|s| grpc_status_error(&s, Some(&pool)))?;
+                Ok(GrpcCallStream::Unary(dynamic_to_json(&resp.into_inner())?))
+            }
+            (false, true) => {
+                let msg = json_to_dynamic(&method.input(), &payload)?;
+                let mut req = Request::new(msg);
+                apply_headers(&mut req, headers)?;
+                if let Some(t) = self.request_timeout {
+                    req.set_timeout(t);
+                }
+                let stream = client
+                    .server_streaming(req, path, codec)
+                    .await
+                    .map_err(|s| grpc_status_error(&s, Some(&pool)))?
+                    .into_inner();
+                Ok(GrpcCallStream::Stream(spawn_response_stream(
+                    stream,
+                    pool,
+                    self.request_timeout,
+                )))
+            }
+            (true, false) => {
+                let msgs = json_to_dynamic_list(&method.input(), &payload)?;
+                let mut req = Request::new(tokio_stream::iter(msgs));
+                apply_headers(&mut req, headers)?;
+                if let Some(t) = self.request_timeout {
+                    req.set_timeout(t);
+                }
+                let resp = client
+                    .client_streaming(req, path, codec)
+                    .await
+                    .map_err(|s| grpc_status_error(&s, Some(&pool)))?;
+                Ok(GrpcCallStream::Unary(dynamic_to_json(&resp.into_inner())?))
+            }
+            (true, true) => {
+                let msgs = json_to_dynamic_list(&method.input(), &payload)?;
+                let mut req = Request::new(tokio_stream::iter(msgs));
+                apply_headers(&mut req, headers)?;
+                if let Some(t) = self.request_timeout {
+                    req.set_timeout(t);
+                }
+                let stream = client
+                    .streaming(req, path, codec)
+                    .await
+                    .map_err(|s| grpc_status_error(&s, Some(&pool)))?
+                    .into_inner();
+                Ok(GrpcCallStream::Stream(spawn_response_stream(
+                    stream,
+                    pool,
+                    self.request_timeout,
+                )))
+            }
+        }
+    }
+}
+
+fn spawn_response_stream(
+    mut stream: tonic::Streaming<DynamicMessage>,
+    pool: Arc<DescriptorPool>,
+    timeout: Option<Duration>,
+) -> mpsc::Receiver<Result<Value, Error>> {
+    let (tx, rx) = mpsc::channel(64);
+    tokio::spawn(async move {
+        let deadline = timeout.map(|d| tokio::time::Instant::now() + d);
+        loop {
+            let next_item = match deadline {
+                Some(dl) => match tokio::time::timeout_at(dl, stream.next()).await {
+                    Ok(item) => item,
+                    Err(_) => {
+                        let _ = tx
+                            .send(Err(Error::GrpcStatus {
+                                status: "DEADLINE_EXCEEDED".to_string(),
+                                message: format!(
+                                    "gRPC stream timed out after {:?}",
+                                    timeout.unwrap_or_default()
+                                ),
+                                details: Vec::new(),
+                            }))
+                            .await;
+                        break;
+                    }
+                },
+                None => stream.next().await,
+            };
+            let Some(item) = next_item else {
+                break;
+            };
+            let mapped = item
+                .map_err(|s| grpc_status_error(&s, Some(&pool)))
+                .and_then(|msg| dynamic_to_json(&msg));
+            let is_err = mapped.is_err();
+            if tx.send(mapped).await.is_err() || is_err {
+                break;
+            }
+        }
+    });
+    rx
 }
 
 async fn with_grpc_timeout<T, F>(timeout: Option<Duration>, fut: F) -> Result<T, Error>

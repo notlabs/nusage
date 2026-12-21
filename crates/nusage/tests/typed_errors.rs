@@ -1350,3 +1350,393 @@ let internal_raised = (try {{ stream watch --mode internal; false }} catch {{ tr
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn http_typed_errors_match_status_classes_and_default() {
+    if find_nu().is_none() {
+        eprintln!("skipped: nu is not on PATH");
+        return;
+    }
+
+    let dir = temp_dir("http-status-class-default");
+    std::fs::write(
+        dir.join("schemas/check.schema.json"),
+        serde_json::to_string(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": ["ok"],
+            "properties": { "ok": { "type": "boolean" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("schemas/check.error.404.schema.json"),
+        serde_json::to_string(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": ["missing"],
+            "properties": { "missing": { "type": "string" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("schemas/check.error.5XX.schema.json"),
+        serde_json::to_string(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": ["incident"],
+            "properties": { "incident": { "type": "string" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("schemas/check.error.default.schema.json"),
+        serde_json::to_string(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": ["code"],
+            "properties": { "code": { "type": "integer" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let spec_path = dir.join("gw.usage.kdl");
+    let http_path = dir.join("gw.http.kdl");
+    let overlay_path = dir.join("gw.errors.overlay.kdl");
+    std::fs::write(
+        &spec_path,
+        r#"name "gw"
+bin "gw"
+cmd "check" {
+    output "json" framing="json" default=#true {
+        schema file="schemas/check.schema.json"
+    }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &http_path,
+        r#"base "http://127.0.0.1:1"
+cmd "check" method="get" path="/check"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &overlay_path,
+        r#"cmd "check" {
+    nusage-error "NotFound" status=404 framing="json" {
+        schema file="schemas/check.error.404.schema.json"
+    }
+    nusage-error "ServerError" status="5XX" framing="json" {
+        schema file="schemas/check.error.5XX.schema.json"
+    }
+    nusage-error "DefaultError" status="default" framing="json" {
+        schema file="schemas/check.error.default.schema.json"
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let mod_path = dir.join("gw.nu");
+    let generated = generate_with(
+        &spec_path,
+        Some(&mod_path),
+        std::slice::from_ref(&overlay_path),
+        Some(&http_path),
+    )
+    .unwrap();
+    std::fs::write(&mod_path, &generated).unwrap();
+
+    let (url, server) = serve_http(vec![
+        (200, r#"{"ok":true}"#.into()),
+        (404, r#"{"missing":"id-1"}"#.into()),
+        (503, r#"{"incident":"inc-9"}"#.into()),
+        (429, r#"{"code":429}"#.into()),
+    ]);
+
+    let script = format!(
+        r#"use {mod_lit:?} *
+{{
+    ok_res: (gw check),
+    not_found: (gw check),
+    server_err: (gw check),
+    default_err: (gw check),
+}} | to json -r
+"#,
+        mod_lit = mod_path.to_string_lossy()
+    );
+    let out = run_nu(&script, &[], &[("GW_URL", &url)]);
+    server.join().unwrap();
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        parsed["ok_res"],
+        json!({"_tag": "Ok", "value": {"ok": true}})
+    );
+    assert_eq!(
+        parsed["not_found"],
+        json!({"_tag": "Err", "error": {"_tag": "NotFound", "data": {"missing": "id-1"}}})
+    );
+    assert_eq!(
+        parsed["server_err"],
+        json!({"_tag": "Err", "error": {"_tag": "ServerError", "data": {"incident": "inc-9"}}})
+    );
+    assert_eq!(
+        parsed["default_err"],
+        json!({"_tag": "Err", "error": {"_tag": "DefaultError", "data": {"code": 429}}})
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn graphql_typed_errors_match_extensions_code() {
+    if find_nu().is_none() {
+        eprintln!("skipped: nu is not on PATH");
+        return;
+    }
+
+    let dir = temp_dir("graphql-typed-errors");
+    let spec_path = dir.join("gapi.usage.kdl");
+    let gql_path = dir.join("gapi.graphql.kdl");
+    let overlay_path = dir.join("gapi.errors.overlay.kdl");
+    std::fs::write(
+        &spec_path,
+        r#"name "gapi"
+bin "gapi"
+cmd "user" {
+    flag "--id <id>" required=#true
+    output "json" framing="json" default=#true
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &gql_path,
+        r#"endpoint "http://127.0.0.1:1/graphql"
+cmd "user" operation="query" field="user" {
+    document "query($id: ID!) { user(id: $id) { name } }"
+    var "id" flag="id"
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &overlay_path,
+        r#"cmd "user" {
+    nusage-error "NotFound" graphql_code="NOT_FOUND"
+    nusage-error "Forbidden" graphql_code="FORBIDDEN"
+}
+"#,
+    )
+    .unwrap();
+
+    let mod_path = dir.join("gapi.nu");
+    let generated = generate_with(
+        &spec_path,
+        Some(&mod_path),
+        std::slice::from_ref(&overlay_path),
+        Some(&gql_path),
+    )
+    .unwrap();
+    assert!(generated.contains("nus graphql-outcome"), "{generated}");
+    std::fs::write(&mod_path, &generated).unwrap();
+
+    let (url, server) = serve_http(vec![
+        (200, r#"{"data":{"user":{"name":"Ada"}}}"#.into()),
+        (
+            200,
+            r#"{"errors":[{"message":"Missing user","extensions":{"code":"NOT_FOUND"}}]}"#.into(),
+        ),
+        (
+            200,
+            r#"{"errors":[{"message":"Internal crash","extensions":{"code":"INTERNAL"}}]}"#.into(),
+        ),
+    ]);
+
+    let script = format!(
+        r#"use {mod_lit:?} *
+let ok_res = (gapi user --id 1)
+let nf_res = (gapi user --id 2)
+let undeclared_raised = (try {{ gapi user --id 3; false }} catch {{ true }})
+{{
+    ok_res: $ok_res,
+    nf_res: $nf_res,
+    undeclared_raised: $undeclared_raised,
+}} | to json -r
+"#,
+        mod_lit = mod_path.to_string_lossy()
+    );
+    let out = run_nu(&script, &[], &[("GAPI_URL", &url)]);
+    server.join().unwrap();
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        parsed["ok_res"],
+        json!({"_tag": "Ok", "value": {"name": "Ada"}})
+    );
+    assert_eq!(parsed["nf_res"]["_tag"], json!("Err"));
+    assert_eq!(parsed["nf_res"]["error"]["_tag"], json!("NotFound"));
+    assert_eq!(
+        parsed["nf_res"]["error"]["data"]["code"],
+        json!("NOT_FOUND")
+    );
+    assert_eq!(parsed["undeclared_raised"], json!(true));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_typed_errors_match_tool_is_error_and_rpc_code() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if find_nu().is_none() {
+        eprintln!("skipped: nu is not on PATH");
+        return;
+    }
+
+    let dir = temp_dir("mcp-typed-errors");
+    let bin_dir = dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    let spec_path = dir.join("tool.usage.kdl");
+    let mcp_path = dir.join("tool.mcp.kdl");
+    let overlay_path = dir.join("tool.errors.overlay.kdl");
+    std::fs::write(
+        &spec_path,
+        r#"name "tool"
+bin "tool"
+cmd "run" {
+    flag "--mode <mode>" required=#true
+    output "json" framing="json" default=#true
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &mcp_path,
+        r#"transport "http"
+endpoint "http://127.0.0.1:1/mcp"
+cmd "run" kind="tool" target="run_job" {
+    arg "mode" flag="mode"
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &overlay_path,
+        r#"cmd "run" {
+    nusage-error "ToolFailed" mcp_error=#true
+    nusage-error "InvalidParams" rpc_code=-32602
+}
+"#,
+    )
+    .unwrap();
+
+    let mod_path = dir.join("tool.nu");
+    let generated = generate_with(
+        &spec_path,
+        Some(&mod_path),
+        std::slice::from_ref(&overlay_path),
+        Some(&mcp_path),
+    )
+    .unwrap();
+    assert!(generated.contains("nus mcp-invoke-outcome"), "{generated}");
+    std::fs::write(&mod_path, &generated).unwrap();
+
+    let real_nus = env!("CARGO_BIN_EXE_nus");
+    let shim = bin_dir.join("nus");
+    std::fs::write(
+        &shim,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = "mcp" ] && [ "$2" = "call" ]; then
+    payload=$(cat)
+    case "$payload" in
+        *'"mode":"ok"'*)
+            printf '%s\n' '{{"ok":true,"result":{{"done":true}}}}'
+            ;;
+        *'"mode":"tool_err"'*)
+            printf '%s\n' '{{"ok":false,"error":{{"kind":"tool","message":"disk full","content":[{{"type":"text","text":"disk full"}}]}} }}'
+            ;;
+        *'"mode":"bad_params"'*)
+            printf '%s\n' '{{"ok":false,"error":{{"kind":"rpc","code":-32602,"message":"bad mode","data":null}}}}'
+            ;;
+        *)
+            printf '%s\n' '{{"ok":false,"error":{{"kind":"rpc","code":-32603,"message":"server crash","data":null}}}}'
+            ;;
+    esac
+    exit 0
+fi
+exec "{real_nus}" "$@"
+"#
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&shim).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&shim, perms).unwrap();
+
+    let script = format!(
+        r#"use {mod_lit:?} *
+let ok_res = (tool run --mode ok)
+let tool_err_res = (tool run --mode tool_err)
+let bad_params_res = (tool run --mode bad_params)
+let undeclared_raised = (try {{ tool run --mode crash; false }} catch {{ true }})
+{{
+    ok_res: $ok_res,
+    tool_err_res: $tool_err_res,
+    bad_params_res: $bad_params_res,
+    undeclared_raised: $undeclared_raised,
+}} | to json -r
+"#,
+        mod_lit = mod_path.to_string_lossy()
+    );
+    let out = run_nu(&script, &[&bin_dir], &[]);
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        parsed["ok_res"],
+        json!({"_tag": "Ok", "value": {"done": true}})
+    );
+    assert_eq!(parsed["tool_err_res"]["_tag"], json!("Err"));
+    assert_eq!(parsed["tool_err_res"]["error"]["_tag"], json!("ToolFailed"));
+    assert_eq!(
+        parsed["tool_err_res"]["error"]["data"]["message"],
+        json!("disk full")
+    );
+    assert_eq!(parsed["bad_params_res"]["_tag"], json!("Err"));
+    assert_eq!(
+        parsed["bad_params_res"]["error"]["_tag"],
+        json!("InvalidParams")
+    );
+    assert_eq!(
+        parsed["bad_params_res"]["error"]["data"]["code"],
+        json!(-32602)
+    );
+    assert_eq!(parsed["undeclared_raised"], json!(true));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

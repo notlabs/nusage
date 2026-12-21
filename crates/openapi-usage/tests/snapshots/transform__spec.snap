@@ -38,6 +38,8 @@ cmd "show-pet-by-id" help="Info for a specific pet" {
     }
 }
 cmd "delete-pets-pet-id" help="Remove a pet." deprecated=#true {
-    flag "--force" required=#true
+    flag "--force" required=#true {
+        arg (bool)"<FORCE>"
+    }
     arg (int)"<pet-id>" help="The id of the pet"
 }

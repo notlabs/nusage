@@ -730,7 +730,7 @@ impl EffectCatalog {
                 RpcTransport::Stdio => "rpc",
             },
             Protocol::Mcp(mcp) => match mcp.transport {
-                McpTransport::Http => "network",
+                McpTransport::Http | McpTransport::WebMcp => "network",
                 McpTransport::Stdio => "mcp",
             },
         });
@@ -863,12 +863,13 @@ impl EffectCatalog {
                 }
                 Protocol::Mcp(mcp) => {
                     let auth = match mcp.transport {
-                        McpTransport::Http => "network",
+                        McpTransport::Http | McpTransport::WebMcp => "network",
                         McpTransport::Stdio => "mcp",
                     };
                     for (cmd_path, op) in &mcp.commands {
                         let kind = match op.kind {
                             McpOpKind::ResourcesList
+                            | McpOpKind::ResourceTemplatesList
                             | McpOpKind::ResourceRead
                             | McpOpKind::PromptsList
                             | McpOpKind::Prompt => EffectKind::Observe,

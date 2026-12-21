@@ -26,8 +26,8 @@ use crate::bridge::{
     KdlRenderer, bearer_headers, fetch_mcp_catalog, fetch_usage_kdl, ws_bridge_recv,
     ws_bridge_send_binary, ws_bridge_send_text,
 };
-use crate::jsonrpc::{RpcEvent, StreamedCall, Target as RpcTarget};
-use crate::mcp::{Introspected, McpTarget};
+use crate::jsonrpc::{RpcEvent, RpcStreamItem, StreamedCall, Target as RpcTarget};
+use crate::mcp::{Introspected, McpEvent, McpTarget};
 use crate::pitchfork::{BridgeSpec, PitchforkSupervisor, SupervisedSession, SupervisorMode};
 use crate::ws::{WsFrame, WsKey};
 
@@ -127,6 +127,12 @@ pub enum Error {
     },
     #[error("MCP error: {0}")]
     Mcp(String),
+    #[error("MCP tool error: {message}")]
+    McpTool {
+        message: String,
+        content: Box<serde_json::Value>,
+        structured_content: Option<Box<serde_json::Value>>,
+    },
     #[error("Protobuf error: {0}")]
     Proto(String),
     #[error("gRPC error: {0}")]
@@ -339,6 +345,20 @@ impl ClientPool {
         let effective = self.resolve_rpc_target(target).await?;
         self.rpc
             .call_streaming(&effective, method, params, session_id)
+            .await
+    }
+
+    /// Send a JSON-RPC 2.0 request and stream server-pushed notifications plus the final result incrementally over a bounded channel.
+    pub async fn rpc_call_streaming_channel(
+        &self,
+        target: &RpcTarget,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+    ) -> Result<tokio::sync::mpsc::Receiver<Result<RpcStreamItem, Error>>, Error> {
+        let effective = self.resolve_rpc_target(target).await?;
+        self.rpc
+            .call_streaming_channel(&effective, method, params, session_id)
             .await
     }
 
@@ -623,6 +643,17 @@ impl ClientPool {
     pub async fn mcp_list_resources(&self, target: &McpTarget) -> Result<Value, Error> {
         let eff = self.resolve_mcp_target(target).await?;
         self.mcp.list_resources(&eff).await
+    }
+
+    pub async fn mcp_list_resource_templates(&self, target: &McpTarget) -> Result<Value, Error> {
+        let eff = self.resolve_mcp_target(target).await?;
+        self.mcp.list_resource_templates(&eff).await
+    }
+
+    /// Read buffered MCP client notifications (`progress`, `log`, `list_changed`, `resource_updated`) observed on an active in-process MCP session.
+    pub async fn mcp_events(&self, target: &McpTarget) -> Result<Vec<McpEvent>, Error> {
+        let eff = self.resolve_mcp_target(target).await?;
+        Ok(self.mcp.events(&eff).await)
     }
 
     pub async fn mcp_read_resource(&self, target: &McpTarget, uri: &str) -> Result<Value, Error> {

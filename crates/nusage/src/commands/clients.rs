@@ -6,13 +6,14 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use nusage_client::ClientPool;
-use nusage_client::grpc::GrpcOutput;
+use nusage_client::grpc::GrpcCallStream;
 use nusage_client::jsonrpc::Target as RpcTarget;
 use nusage_client::mcp::McpTarget;
 use nusage_client::ws::{WsFrame, WsKey};
 use nusage_plugin::nu_plugin::{Plugin, PluginCommand};
 use nusage_plugin::nu_protocol::{
-    LabeledError, ListStream, PipelineData, Signals, Span, Type, Value,
+    ByteStream, ByteStreamType, LabeledError, ListStream, PipelineData, ShellError, Signals, Span,
+    Type, Value,
 };
 use nusage_plugin::{Adapter, Args, CommandTree, Context, Declared, Run, value};
 use serde_json::Value as JsonValue;
@@ -20,12 +21,35 @@ use serde_json::Value as JsonValue;
 use crate::client_common::{
     build_mcp_target as build_mcp_target_shared, build_rpc_target as build_rpc_target_shared,
     build_ws_key as build_ws_key_shared, clamp_events_after, clamp_events_limit, clamp_wait_after,
-    clamp_wait_timeout, clamp_ws_count, clamp_ws_timeout, grpc_call_envelope, mcp_exec_dispatch,
-    mcp_mount_renderer, parse_headers_json as parse_headers_json_shared, rpc_call_value,
+    clamp_wait_timeout, clamp_ws_count, clamp_ws_timeout, grpc_call_envelope, mcp_call_value,
+    mcp_exec_dispatch, mcp_mount_renderer, parse_headers_json as parse_headers_json_shared,
+    rpc_call_value,
 };
 
 fn err_at(msg: impl Into<String>, span: Span) -> LabeledError {
     LabeledError::new(msg.into()).with_label("this call", span)
+}
+
+#[allow(clippy::result_large_err)]
+fn jsonl_byte_stream<T: serde::Serialize + Send + 'static>(
+    mut rx: tokio::sync::mpsc::Receiver<Result<T, nusage_client::Error>>,
+    span: Span,
+) -> PipelineData {
+    let iter = std::iter::from_fn(move || {
+        rx.blocking_recv().map(|item| match item {
+            Ok(v) => serde_json::to_string(&v)
+                .map(|mut line| {
+                    line.push('\n');
+                    line
+                })
+                .map_err(|e| ShellError::from(err_at(e.to_string(), span))),
+            Err(e) => Err(ShellError::from(err_at(e.to_string(), span))),
+        })
+    });
+    PipelineData::byte_stream(
+        ByteStream::from_result_iter(iter, span, Signals::empty(), ByteStreamType::String),
+        None,
+    )
 }
 
 fn req_flag_str(args: &Args, name: &str) -> Result<String, LabeledError> {
@@ -156,6 +180,7 @@ pub struct ClientCommands {
     mcp_spec: Declared,
     mcp_exec: Declared,
     mcp_resources: Declared,
+    mcp_resource_templates: Declared,
     mcp_read_resource: Declared,
     mcp_prompts: Declared,
     mcp_prompt: Declared,
@@ -245,6 +270,11 @@ impl ClientCommands {
             mcp_resources: Declared::new(
                 tree,
                 &["mcp", "resources"],
+                vec![(Type::Nothing, Some(Type::Any))],
+            )?,
+            mcp_resource_templates: Declared::new(
+                tree,
+                &["mcp", "resource-templates"],
                 vec![(Type::Nothing, Some(Type::Any))],
             )?,
             mcp_read_resource: Declared::new(
@@ -371,6 +401,11 @@ impl ClientCommands {
                 kind: Kind::McpResources,
             })),
             Box::new(Adapter::new(Cmd {
+                decl: self.mcp_resource_templates.clone(),
+                pool: p.clone(),
+                kind: Kind::McpResourceTemplates,
+            })),
+            Box::new(Adapter::new(Cmd {
                 decl: self.mcp_read_resource.clone(),
                 pool: p.clone(),
                 kind: Kind::McpReadResource,
@@ -441,6 +476,7 @@ enum Kind {
     McpSpec,
     McpExec,
     McpResources,
+    McpResourceTemplates,
     McpReadResource,
     McpPrompts,
     McpPrompt,
@@ -497,7 +533,34 @@ impl Run for Cmd {
                 let target = build_rpc_target(args)?;
                 let method = req_flag_str(args, "method")?;
                 let session_id = args.get_flag::<String>("session-id")?;
+                let jsonl = args.has_flag("jsonl");
                 let params = input_to_json(input, span)?;
+                if jsonl {
+                    let mut rx = pool
+                        .block_on(pool.rpc_call_streaming_channel(
+                            &target,
+                            &method,
+                            params,
+                            session_id.as_deref(),
+                        ))
+                        .map_err(|e| err_at(e.to_string(), span))?;
+                    if raw {
+                        return Ok(jsonl_byte_stream(rx, span));
+                    }
+                    let iter = std::iter::from_fn(move || {
+                        rx.blocking_recv().map(|item| match item {
+                            Ok(v) => match serde_json::to_value(v) {
+                                Ok(j) => value::from_json(j, span),
+                                Err(e) => Value::error(err_at(e.to_string(), span).into(), span),
+                            },
+                            Err(e) => Value::error(err_at(e.to_string(), span).into(), span),
+                        })
+                    });
+                    return Ok(PipelineData::list_stream(
+                        ListStream::new(iter, span, Signals::empty()),
+                        None,
+                    ));
+                }
                 let streamed = pool
                     .block_on(pool.rpc_call_streaming(
                         &target,
@@ -557,7 +620,7 @@ impl Run for Cmd {
                     ))
                     .map_err(|e| err_at(e.to_string(), span))?;
                 let j = serde_json::to_value(event).map_err(|e| err_at(e.to_string(), span))?;
-                Ok(PipelineData::value(value::from_json(j, span), None))
+                json_output(j, raw, span)
             }
             Kind::RpcSessions => {
                 let list = pool
@@ -645,10 +708,10 @@ impl Run for Cmd {
             Kind::McpCall => {
                 let target = build_mcp_target(args)?;
                 let tool = req_flag_str(args, "tool")?;
+                let envelope = args.has_flag("envelope");
                 let tool_args = input_to_json(input, span)?;
-                let res = pool
-                    .block_on(pool.mcp_call_tool(&target, &tool, tool_args))
-                    .map_err(|e| err_at(e.to_string(), span))?;
+                let outcome = pool.block_on(pool.mcp_call_tool(&target, &tool, tool_args));
+                let res = mcp_call_value(outcome, envelope).map_err(|e| err_at(e, span))?;
                 json_output(res, raw, span)
             }
             Kind::McpSpec => {
@@ -672,6 +735,13 @@ impl Run for Cmd {
                 let target = build_mcp_target(args)?;
                 let res = pool
                     .block_on(pool.mcp_list_resources(&target))
+                    .map_err(|e| err_at(e.to_string(), span))?;
+                json_output(res, raw, span)
+            }
+            Kind::McpResourceTemplates => {
+                let target = build_mcp_target(args)?;
+                let res = pool
+                    .block_on(pool.mcp_list_resource_templates(&target))
                     .map_err(|e| err_at(e.to_string(), span))?;
                 json_output(res, raw, span)
             }
@@ -766,6 +836,36 @@ impl Run for Cmd {
                     args.get_flag::<String>("descriptor")?.map(|p| cwd.join(p))
                 };
                 let payload = input_to_json(input, span)?;
+                if !envelope {
+                    let stream = pool
+                        .block_on(pool.grpc.call_stream(
+                            &endpoint,
+                            desc_path.as_deref(),
+                            &service,
+                            &method,
+                            payload,
+                            &headers,
+                        ))
+                        .map_err(|e| err_at(e.to_string(), span))?;
+                    return match stream {
+                        GrpcCallStream::Unary(v) => json_output(v, raw, span),
+                        GrpcCallStream::Stream(rx) if raw => Ok(jsonl_byte_stream(rx, span)),
+                        GrpcCallStream::Stream(mut rx) => {
+                            let iter = std::iter::from_fn(move || {
+                                rx.blocking_recv().map(|item| match item {
+                                    Ok(v) => value::from_json(v, span),
+                                    Err(e) => {
+                                        Value::error(err_at(e.to_string(), span).into(), span)
+                                    }
+                                })
+                            });
+                            Ok(PipelineData::list_stream(
+                                ListStream::new(iter, span, Signals::empty()),
+                                None,
+                            ))
+                        }
+                    };
+                }
                 let outcome = pool.block_on(pool.grpc.call(
                     &endpoint,
                     desc_path.as_deref(),
@@ -774,34 +874,8 @@ impl Run for Cmd {
                     payload,
                     &headers,
                 ));
-                if envelope {
-                    let val = grpc_call_envelope(outcome).map_err(|e| err_at(e, span))?;
-                    return json_output(val, raw, span);
-                }
-                let out = outcome.map_err(|e| err_at(e.to_string(), span))?;
-                match out {
-                    GrpcOutput::Unary(v) => json_output(v, raw, span),
-                    GrpcOutput::Stream(items) => {
-                        if raw {
-                            let lines = items
-                                .into_iter()
-                                .map(|v| serde_json::to_string(&v))
-                                .collect::<Result<Vec<_>, _>>()
-                                .map_err(|e| err_at(e.to_string(), span))?
-                                .join("\n");
-                            Ok(PipelineData::value(Value::string(lines, span), None))
-                        } else {
-                            let vals: Vec<Value> = items
-                                .into_iter()
-                                .map(|v| value::from_json(v, span))
-                                .collect();
-                            Ok(PipelineData::list_stream(
-                                ListStream::new(vals.into_iter(), span, Signals::empty()),
-                                None,
-                            ))
-                        }
-                    }
-                }
+                let val = grpc_call_envelope(outcome).map_err(|e| err_at(e, span))?;
+                json_output(val, raw, span)
             }
             Kind::GrpcServices => {
                 let cwd = PathBuf::from(cx.cwd()?);

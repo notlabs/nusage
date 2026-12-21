@@ -722,6 +722,7 @@ function extract_id(line,    s) {{
         let cat = mcp_usage::Catalog {
             tools: intro.tools.clone(),
             resources: intro.resources.clone(),
+            resource_templates: intro.resource_templates.clone(),
             prompts: intro.prompts.clone(),
         };
         mcp_usage::transform(
@@ -1003,4 +1004,520 @@ fn cli_ws_send_binary_sends_binary_frame() {
     );
     assert_eq!(opcode, 0x2, "expected WebSocket binary frame opcode (0x2)");
     assert_eq!(payload, raw_bytes);
+}
+
+#[cfg(unix)]
+#[test]
+fn protocol_wrappers_cover_graphql_opname_fields_rpc_position_either_events_mcp_templates_and_portable_grpc_descriptor()
+ {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    if Command::new("nu").arg("--version").output().is_err() {
+        assert!(
+            std::env::var("CI").as_deref() != Ok("true"),
+            "nu is not on PATH"
+        );
+        eprintln!("skipped: nu is not on PATH");
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("nusage-protocol-parity-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("schemas")).unwrap();
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+
+    // 1. GraphQL: `operation_name`, extra InputObject `json=#true`, and `--fields` schema bypass.
+    std::fs::write(
+        dir.join("schemas/item.schema.json"),
+        serde_json::to_string(&serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": ["id", "title"],
+            "properties": {
+                "id": { "type": "string" },
+                "title": { "type": "string" }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let gql_spec = dir.join("gql.usage.kdl");
+    let gql_map = dir.join("gql.graphql.kdl");
+    std::fs::write(
+        &gql_spec,
+        r#"name "gql"
+bin "gql"
+cmd "item" {
+    flag "--id <id>" required=#true
+    flag "--filter <json>"
+    flag "--fields <fields>"
+    output "json" framing="json" default=#true {
+        schema file="schemas/item.schema.json"
+    }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &gql_map,
+        r#"endpoint "http://127.0.0.1:1/graphql"
+cmd "item" operation="query" field="item" operation_name="GetItem" {
+    document "query GetItem($id: ID!, $filter: Filter) { item(id: $id, filter: $filter) { __SELECTION__ } }"
+    default_selection "id title"
+    fields_flag "fields"
+    var "id" flag="id"
+    var "filter" flag="filter" json=#true
+}
+"#,
+    )
+    .unwrap();
+    let gql_mod = dir.join("gql.nu");
+    let gql_code = nusage::generate_with(&gql_spec, Some(&gql_mod), &[], Some(&gql_map)).unwrap();
+    std::fs::write(&gql_mod, &gql_code).unwrap();
+
+    // 2. OpenRPC: `by-position` body `index=0`, `either`, and `event=#true`.
+    let rpc_spec = dir.join("rpc.usage.kdl");
+    let rpc_map = dir.join("rpc.rpc.kdl");
+    std::fs::write(
+        &rpc_spec,
+        r#"name "rpc"
+bin "rpc"
+cmd "submit" {
+    flag "--mode <mode>" required=#true
+    output "json" framing="json" default=#true
+}
+cmd "flex" {
+    flag "--a <a>" required=#true
+    output "json" framing="json" default=#true
+}
+cmd "events" {
+    cmd "updated" {
+        flag (int)"--timeout-ms <ms>"
+        flag (int)"--after <seq>"
+        output "json" framing="json" default=#true
+    }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &rpc_map,
+        r#"transport "http"
+endpoint "http://127.0.0.1:1/rpc"
+cmd "submit" method="jobs/submit" param_structure="by-position" {
+    body_param "payload" required=#true index=0
+    param "mode" flag="mode"
+}
+cmd "flex" method="jobs/flex" param_structure="either" {
+    param "a" flag="a"
+}
+cmd "events updated" method="Job.updated" event=#true {
+    param "timeout_ms" flag="timeout-ms"
+    param "after" flag="after"
+}
+"#,
+    )
+    .unwrap();
+    let rpc_mod = dir.join("rpc.nu");
+    let rpc_code = nusage::generate_with(&rpc_spec, Some(&rpc_mod), &[], Some(&rpc_map)).unwrap();
+    assert!(rpc_code.contains("body_index: 0"), "{rpc_code}");
+    assert!(rpc_code.contains("event: true"), "{rpc_code}");
+    assert!(rpc_code.contains("nus rpc wait-event"), "{rpc_code}");
+    std::fs::write(&rpc_mod, &rpc_code).unwrap();
+
+    // 3. MCP: `webmcp`, `session_id`, and `resource_templates_list`.
+    let mcp_spec = dir.join("wmcp.usage.kdl");
+    let mcp_map = dir.join("wmcp.mcp.kdl");
+    std::fs::write(
+        &mcp_spec,
+        r#"name "wmcp"
+bin "wmcp"
+cmd "resources" {
+    cmd "templates" {
+        output "json" framing="json" default=#true
+    }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &mcp_map,
+        r#"transport "webmcp"
+endpoint "ws://127.0.0.1:9222/devtools/browser"
+session_id "cdp-sess-7"
+cmd "resources templates" kind="resource_templates_list"
+"#,
+    )
+    .unwrap();
+    let mcp_mod = dir.join("wmcp.nu");
+    let mcp_code = nusage::generate_with(&mcp_spec, Some(&mcp_mod), &[], Some(&mcp_map)).unwrap();
+    assert!(mcp_code.contains("transport: webmcp"), "{mcp_code}");
+    assert!(
+        mcp_code.contains("session_id: \"cdp-sess-7\""),
+        "{mcp_code}"
+    );
+    std::fs::write(&mcp_mod, &mcp_code).unwrap();
+
+    // 4. gRPC: relative `descriptor` resolved via `path self` works from a different CWD.
+    let grpc_spec = dir.join("gsvc.usage.kdl");
+    let grpc_map = dir.join("gsvc.grpc.kdl");
+    std::fs::write(dir.join("descriptors.binpb"), b"fake-pb").unwrap();
+    std::fs::write(
+        &grpc_spec,
+        r#"name "gsvc"
+bin "gsvc"
+cmd "ping" {
+    flag "--msg <msg>"
+    output "json" framing="json" default=#true
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &grpc_map,
+        r#"endpoint "http://127.0.0.1:50051"
+descriptor "descriptors.binpb"
+cmd "ping" service="demo.Svc" method="Ping" request="demo.PingReq" response="demo.PingResp" streaming="unary" {
+    field "msg" flag="msg"
+}
+"#,
+    )
+    .unwrap();
+    let grpc_mod = dir.join("gsvc.nu");
+    let grpc_code =
+        nusage::generate_with(&grpc_spec, Some(&grpc_mod), &[], Some(&grpc_map)).unwrap();
+    assert!(
+        grpc_code.contains("path self | path dirname | path join"),
+        "{grpc_code}"
+    );
+    std::fs::write(&grpc_mod, &grpc_code).unwrap();
+
+    // Live HTTP server handling 4 requests: 2 GraphQL + 2 OpenRPC.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let mut bodies = Vec::new();
+        for idx in 0..4 {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            let mut len = 0usize;
+            loop {
+                let mut hdr = String::new();
+                reader.read_line(&mut hdr).unwrap();
+                let t = hdr.trim_end();
+                if t.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = t.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut buf = vec![0u8; len];
+            reader.read_exact(&mut buf).unwrap();
+            let body_json: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+            bodies.push(body_json);
+            let reply = match idx {
+                0 => r#"{"data":{"item":{"id":"1","title":"Hello"}}}"#,
+                1 => r#"{"data":{"item":{"id":"1"}}}"#,
+                2 => r#"{"jsonrpc":"2.0","id":1,"result":{"accepted":true}}"#,
+                _ => r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#,
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            reader.get_mut().write_all(resp.as_bytes()).unwrap();
+        }
+        bodies
+    });
+
+    // Shim `nus` to verify `nus mcp resource-templates` + `nus grpc call --descriptor <abs-path>`
+    // even when invoked from a different working directory!
+    let real_nus = env!("CARGO_BIN_EXE_nus");
+    let shim = dir.join("bin/nus");
+    std::fs::write(
+        &shim,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = "mcp" ] && [ "$2" = "resource-templates" ]; then
+    printf '%s\n' '[{{"uriTemplate":"file:///{{path}}","name":"ws"}}]'
+    exit 0
+fi
+if [ "$1" = "grpc" ] && [ "$2" = "call" ]; then
+    desc=""
+    shift 2
+    while [ $# -gt 0 ]; do
+        if [ "$1" = "--descriptor" ]; then
+            desc="$2"
+            shift 2
+            continue
+        fi
+        shift
+    done
+    printf '{{"descriptor":"%s"}}\n' "$desc"
+    exit 0
+fi
+exec "{real_nus}" "$@"
+"#
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&shim).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&shim, perms).unwrap();
+
+    let path_env = std::env::join_paths(std::iter::once(dir.join("bin")).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .unwrap();
+    let script = format!(
+        r#"use {gql:?} *
+use {rpc:?} *
+use {mcp:?} *
+use {grpc:?} *
+let g1 = (gql item --id "1" --filter '{{"tag":"v"}}')
+let g2 = (gql item --id "1" --fields "id")
+let r1 = ({{a: 1}} | rpc submit --mode fast)
+let r2 = (rpc flex --a hello)
+let tmpls = (wmcp resources templates)
+let grpc_out = (gsvc ping --msg hi)
+{{
+    g1: $g1,
+    g2: $g2,
+    r1: $r1,
+    r2: $r2,
+    tmpls: $tmpls,
+    grpc_out: $grpc_out,
+}} | to json -r
+"#,
+        gql = gql_mod.to_string_lossy(),
+        rpc = rpc_mod.to_string_lossy(),
+        mcp = mcp_mod.to_string_lossy(),
+        grpc = grpc_mod.to_string_lossy(),
+    );
+
+    // Run from `/tmp` (a DIFFERENT CWD than `dir`) to prove portable descriptor path resolution!
+    let other_cwd = std::env::temp_dir();
+    let output = Command::new("nu")
+        .current_dir(&other_cwd)
+        .args(["-n", "-c", &script])
+        .env("PATH", &path_env)
+        .env("GQL_URL", &http_url)
+        .env("RPC_URL", &http_url)
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let seen_bodies = server.join().unwrap();
+
+    // Verify GraphQL `operationName` + JSON-parsed extra InputObject variable.
+    assert_eq!(
+        seen_bodies[0]["operationName"],
+        serde_json::json!("GetItem")
+    );
+    assert_eq!(
+        seen_bodies[0]["variables"]["filter"],
+        serde_json::json!({"tag": "v"})
+    );
+    // Verify GraphQL `--fields` selection override.
+    assert!(
+        seen_bodies[1]["query"].as_str().unwrap().contains("{ id }"),
+        "{}",
+        seen_bodies[1]
+    );
+    // Verify OpenRPC `by-position` placed body at true index 0 BEFORE `--mode fast`.
+    assert_eq!(
+        seen_bodies[2]["params"],
+        serde_json::json!([{"a": 1}, "fast"])
+    );
+    // Verify OpenRPC `either` sent named object params cleanly.
+    assert_eq!(seen_bodies[3]["params"], serde_json::json!({"a": "hello"}));
+
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(parsed["g1"]["title"], serde_json::json!("Hello"));
+    assert_eq!(parsed["g2"], serde_json::json!({"id": "1"}));
+    assert_eq!(parsed["r1"]["accepted"], serde_json::json!(true));
+    assert_eq!(parsed["r2"]["ok"], serde_json::json!(true));
+    assert_eq!(
+        parsed["tmpls"][0]["uriTemplate"],
+        serde_json::json!("file:///{path}")
+    );
+    let expected_desc = dir.join("descriptors.binpb");
+    let actual_desc = std::path::PathBuf::from(parsed["grpc_out"]["descriptor"].as_str().unwrap());
+    assert_eq!(
+        actual_desc.canonicalize().unwrap(),
+        expected_desc.canonicalize().unwrap(),
+        "relative gRPC descriptor path must resolve against module directory regardless of CWD"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn protocol_helpers_preserve_positional_and_explicit_nulls_and_grpc_streaming_lists() {
+    use std::process::Command;
+
+    if Command::new("nu").arg("--version").output().is_err() {
+        assert!(
+            std::env::var("CI").as_deref() != Ok("true"),
+            "nu is not on PATH"
+        );
+        eprintln!("skipped: nu is not on PATH");
+        return;
+    }
+
+    let dir = temp_dir("nulls-and-grpc-list");
+    let rpc_spec = dir.join("rpc.usage.kdl");
+    let rpc_map = dir.join("rpc.rpc.kdl");
+    std::fs::write(
+        &rpc_spec,
+        r#"name "rpc"
+bin "rpc"
+cmd "stream" {
+    flag "--topic <topic>"
+    output "json" framing="jsonl" default=#true
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &rpc_map,
+        r#"transport "stdio"
+command "fake-rpc"
+cmd "stream" method="demo/stream" streaming=#true {
+    param "topic" flag="topic"
+}
+"#,
+    )
+    .unwrap();
+    let rpc_mod = dir.join("rpc.nu");
+    let rpc_code = nusage::generate_with(&rpc_spec, Some(&rpc_mod), &[], Some(&rpc_map)).unwrap();
+    assert!(rpc_code.contains("jsonl: true"), "{rpc_code}");
+    assert!(rpc_code.contains("--jsonl --raw"), "{rpc_code}");
+    std::fs::write(&rpc_mod, &rpc_code).unwrap();
+
+    let grpc_spec = dir.join("gsvc.usage.kdl");
+    let grpc_map = dir.join("gsvc.grpc.kdl");
+    std::fs::write(
+        &grpc_spec,
+        r#"name "gsvc"
+bin "gsvc"
+cmd "upload" {
+    output "json" framing="json" default=#true
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &grpc_map,
+        r#"endpoint "http://127.0.0.1:50051"
+reflection #true
+cmd "upload" service="demo.Svc" method="Upload" request="demo.Chunk" response="demo.Ack" streaming="client" {
+    body required=#true
+}
+"#,
+    )
+    .unwrap();
+    let grpc_mod = dir.join("gsvc.nu");
+    let grpc_code =
+        nusage::generate_with(&grpc_spec, Some(&grpc_mod), &[], Some(&grpc_map)).unwrap();
+    std::fs::write(&grpc_mod, &grpc_code).unwrap();
+
+    let script = format!(
+        r#"source {rpc:?}
+source {grpc:?}
+let pos = (nus rpc-prepare {{
+    service: "rpc"
+    transport: "http"
+    endpoint: "http://127.0.0.1:1/rpc"
+    method: "pos/call"
+    param_structure: "by-position"
+    param_list: [null "tail"]
+    body: {{a: null, b: [1 null 3]}}
+    body_index: 1
+}} | get params)
+let named = (nus rpc-prepare {{
+    service: "rpc"
+    transport: "http"
+    endpoint: "http://127.0.0.1:1/rpc"
+    method: "named/call"
+    param_structure: "by-name"
+    params: {{omitted_flag: null, kept_flag: "ok", json_opt: ('{{"a":null,"b":[1,null,3]}}' | nus protocol-json-value)}}
+    body: {{explicit_null: null, list_with_null: [null 2]}}
+}} | get params)
+let grpc_stream_table = (nus grpc-prepare {{
+    service_name: "gsvc"
+    endpoint: "http://127.0.0.1:50051"
+    service: "demo.Svc"
+    method: "Upload"
+    streaming: "client"
+    fields: {{}}
+    body: [{{msg: "first"}} {{msg: null}}]
+}} | get payload_json | from json)
+let grpc_stream_list = (nus grpc-prepare {{
+    service_name: "gsvc"
+    endpoint: "http://127.0.0.1:50051"
+    service: "demo.Svc"
+    method: "Upload"
+    streaming: "bidi"
+    fields: {{}}
+    body: [{{msg: "one"}} {{msg: "two", extra: null}}]
+}} | get payload_json | from json)
+{{
+    pos: $pos
+    named: $named
+    grpc_stream_table: $grpc_stream_table
+    grpc_stream_list: $grpc_stream_list
+}} | to json -r
+"#,
+        rpc = rpc_mod.to_string_lossy(),
+        grpc = grpc_mod.to_string_lossy(),
+    );
+
+    let output = Command::new("nu")
+        .args(["-n", "-c", &script])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        parsed["pos"],
+        serde_json::json!([null, { "a": null, "b": [1, null, 3] }, "tail"])
+    );
+    assert_eq!(
+        parsed["named"],
+        serde_json::json!({
+            "kept_flag": "ok",
+            "json_opt": { "a": null, "b": [1, null, 3] },
+            "explicit_null": null,
+            "list_with_null": [null, 2]
+        })
+    );
+    assert!(parsed["named"].get("omitted_flag").is_none());
+    assert_eq!(
+        parsed["grpc_stream_table"],
+        serde_json::json!([{ "msg": "first" }, { "msg": null }])
+    );
+    assert_eq!(
+        parsed["grpc_stream_list"],
+        serde_json::json!([{ "msg": "one" }, { "msg": "two", "extra": null }])
+    );
 }

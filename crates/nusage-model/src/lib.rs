@@ -65,6 +65,8 @@ pub enum ProtocolService {
         endpoint: Option<String>,
         command: Option<String>,
         args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
         auths: Vec<Auth>,
     },
     Grpc {
@@ -80,6 +82,8 @@ pub enum ProtocolService {
 pub struct ResolvedParam {
     pub wire: String,
     pub var: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub json: bool,
 }
 
 /// A resolved `$in` pipeline body binding.
@@ -88,12 +92,16 @@ pub struct ResolvedBody {
     pub wire: Option<String>,
     pub ty: Option<NuType>,
     pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
 }
 
 /// Resolved GraphQL command execution.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct GraphqlCall {
     pub operation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_name: Option<String>,
     pub field: Option<String>,
     pub document: Option<String>,
     pub default_selection: Option<String>,
@@ -113,6 +121,10 @@ pub struct RpcCall {
     pub method: String,
     pub param_structure: ParamStructure,
     pub notification: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub streaming: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub event: bool,
     pub params: Vec<ResolvedParam>,
     pub body: Option<ResolvedBody>,
 }
@@ -274,7 +286,7 @@ impl Command {
         }
         let ok_ty = match &self.output {
             Some(ty) => ty.as_str(),
-            None if self.execution.script().is_some() => "any",
+            None if self.execution.script().is_some() || self.structured.is_some() => "any",
             None => "string",
         };
         let mut err_members: Vec<String> = Vec::new();
@@ -402,11 +414,23 @@ impl ErrorVariant {
             Some(ErrorMatcher::HttpStatus { status }) => {
                 out.push_str(&format!(" status={status}"));
             }
+            Some(ErrorMatcher::HttpStatusClass { class }) => {
+                out.push_str(&format!(" status=\"{class}XX\""));
+            }
+            Some(ErrorMatcher::HttpDefault) => {
+                out.push_str(" status=\"default\"");
+            }
             Some(ErrorMatcher::RpcCode { code }) => {
                 out.push_str(&format!(" rpc_code={code}"));
             }
             Some(ErrorMatcher::GrpcStatus { status }) => {
                 out.push_str(&format!(" grpc_status={status:?}"));
+            }
+            Some(ErrorMatcher::GraphqlCode { code }) => {
+                out.push_str(&format!(" graphql_code={code:?}"));
+            }
+            Some(ErrorMatcher::McpToolError) => {
+                out.push_str(" mcp_error=#true");
             }
             None => {}
         }

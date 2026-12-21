@@ -207,3 +207,247 @@ fn a_response_that_is_not_a_success_is_an_error_naming_the_status() {
         "{stderr}"
     );
 }
+
+#[test]
+fn http_wrapper_supports_head_options_binary_path_encoding_and_explicit_false() {
+    if Command::new("nu").arg("--version").output().is_err() {
+        assert!(
+            std::env::var("CI").as_deref() != Ok("true"),
+            "nu is not on PATH"
+        );
+        eprintln!("skipped: nu is not on PATH");
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("nusage-http-parity-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let spec_path = dir.join("files.usage.kdl");
+    let http_path = dir.join("files.http.kdl");
+    std::fs::write(
+        &spec_path,
+        r#"name "files"
+bin "files"
+about "File API"
+cmd "ping" {
+    arg "<slug>"
+}
+cmd "opts"
+cmd "download" {
+    arg "<key>"
+    output "binary" media_type="application/octet-stream" default=#true
+}
+cmd "search" {
+    flag (bool)"--active <active>"
+    flag "--verbose"
+    flag "--color" negate="--no-color"
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &http_path,
+        r#"base "http://127.0.0.1:1"
+cmd "ping" method="head" path="/ping/{slug}" {
+    path "slug" arg="slug"
+}
+cmd "opts" method="options" path="/items"
+cmd "download" method="get" path="/files/{key}" {
+    path "key" arg="key"
+}
+cmd "search" method="get" path="/search" {
+    query "active" flag="active"
+    query "verbose" flag="verbose"
+    query "color" flag="color"
+}
+"#,
+    )
+    .unwrap();
+
+    let mod_path = dir.join("files.nu");
+    let generated =
+        nusage::generate_with(&spec_path, Some(&mod_path), &[], Some(&http_path)).unwrap();
+    std::fs::write(&mod_path, &generated).unwrap();
+
+    let raw_bytes: Vec<u8> = vec![0x00, 0x01, 0xfe, 0xff, 0x42];
+    let raw_clone = raw_bytes.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        for idx in 0..5 {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            loop {
+                let mut hdr = String::new();
+                reader.read_line(&mut hdr).unwrap();
+                if hdr.trim_end().is_empty() {
+                    break;
+                }
+            }
+            seen.push(line.trim_end().to_string());
+            let sock = reader.get_mut();
+            match idx {
+                0 => {
+                    sock.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                }
+                1 => {
+                    sock.write_all(
+                        b"HTTP/1.1 200 OK\r\nAllow: GET, OPTIONS\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .unwrap();
+                }
+                2 => {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        raw_clone.len()
+                    );
+                    sock.write_all(hdr.as_bytes()).unwrap();
+                    sock.write_all(&raw_clone).unwrap();
+                }
+                _ => {
+                    sock.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        seen
+    });
+
+    let script = format!(
+        r#"use {mod_lit} *
+let head_res = (files ping "a/b c")
+let opt_res = (files opts)
+let bin_res = (files download "dir/file.bin")
+let s1 = (files search --active false)
+let s2 = (files search --no-color)
+{{
+    opt: $opt_res,
+    bin_type: ($bin_res | describe),
+    bin_hex: ($bin_res | encode hex),
+    s1: $s1,
+    s2: $s2,
+}} | to json -r
+"#,
+        mod_lit = nuon_string(&mod_path.to_string_lossy())
+    );
+
+    let output = Command::new("nu")
+        .args(["-n", "-c", &script])
+        .env("FILES_URL", &url)
+        .output()
+        .unwrap();
+    let seen = server.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(seen[0], "HEAD /ping/a%2Fb%20c HTTP/1.1");
+    assert_eq!(seen[1], "OPTIONS /items HTTP/1.1");
+    assert_eq!(seen[2], "GET /files/dir%2Ffile%2Ebin HTTP/1.1");
+    assert_eq!(seen[3], "GET /search?active=false HTTP/1.1");
+    assert_eq!(seen[4], "GET /search?color=false HTTP/1.1");
+
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(parsed["opt"], serde_json::json!("ok"));
+    assert_eq!(parsed["bin_type"], serde_json::json!("binary"));
+    assert_eq!(parsed["bin_hex"], serde_json::json!("0001FEFF42"));
+}
+
+#[test]
+fn extracted_openapi_boolean_params_send_explicit_false() {
+    if Command::new("nu").arg("--version").output().is_err() {
+        assert!(
+            std::env::var("CI").as_deref() != Ok("true"),
+            "nu is not on PATH"
+        );
+        eprintln!("skipped: nu is not on PATH");
+        return;
+    }
+
+    let doc = serde_json::json!({
+        "openapi": "3.1.0",
+        "info": { "title": "Flags API", "version": "1.0.0" },
+        "paths": {
+            "/items": {
+                "get": {
+                    "operationId": "listItems",
+                    "parameters": [
+                        {
+                            "name": "active",
+                            "in": "query",
+                            "schema": { "type": "boolean" }
+                        },
+                        {
+                            "name": "X-Debug",
+                            "in": "header",
+                            "schema": { "type": "boolean" }
+                        }
+                    ],
+                    "responses": {
+                        "200": { "description": "OK" }
+                    }
+                }
+            }
+        }
+    });
+
+    let transformed = openapi_usage::transform(&doc, &openapi_usage::Options::default()).unwrap();
+    assert!(
+        transformed.spec.contains(r#"arg (bool)"<ACTIVE>""#),
+        "{}",
+        transformed.spec
+    );
+
+    let dir = std::env::temp_dir().join(format!("nusage-openapi-bool-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let spec_path = dir.join("flags.usage.kdl");
+    let http_path = dir.join("flags.http.kdl");
+    let mod_path = dir.join("flags.nu");
+    std::fs::write(&spec_path, &transformed.spec).unwrap();
+    std::fs::write(&http_path, &transformed.http).unwrap();
+    let generated =
+        nusage::generate_with(&spec_path, Some(&mod_path), &[], Some(&http_path)).unwrap();
+    std::fs::write(&mod_path, &generated).unwrap();
+
+    let (url, server) = serve(vec![(200, "ok"), (200, "ok")]);
+    let script = format!(
+        r#"use {mod_lit} *
+let a = (flags-api list-items --active false --x-debug false)
+let b = (flags-api list-items --active true)
+[$a $b] | to json -r
+"#,
+        mod_lit = nuon_string(&mod_path.to_string_lossy())
+    );
+    let output = Command::new("nu")
+        .args(["-n", "-c", &script])
+        .env("FLAGS_API_URL", &url)
+        .output()
+        .unwrap();
+    let seen = server.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(seen[0].line, "GET /items?active=false HTTP/1.1");
+    assert_eq!(seen[0].header("x-debug"), Some("false"));
+    assert_eq!(seen[1].line, "GET /items?active=true HTTP/1.1");
+    assert_eq!(seen[1].header("x-debug"), None);
+}

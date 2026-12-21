@@ -6,7 +6,7 @@ use nusage_client::ClientPool;
 use prost::Message;
 use usage_rs::Cli;
 
-/// Convert a Protobuf `FileDescriptorSet` (`.binpb` / `.pb`) or a live gRPC Server Reflection endpoint (`--reflect <url>`) into a canonical Usage spec, `.grpc.kdl` mapping, and JSON Schemas.
+/// Convert a Protobuf `FileDescriptorSet` (`.binpb` / `.pb`) or a live gRPC Server Reflection endpoint (`--reflect <url>`) into a canonical Usage spec, `.grpc.kdl` mapping, overlay, and JSON Schemas.
 #[derive(Cli)]
 #[usage(bin = "proto-usage", version)]
 struct ProtoUsage {
@@ -100,6 +100,9 @@ fn run(cli: ProtoUsage) -> Result<(), String> {
     };
     write(out.join(format!("{name}.usage.kdl")), transformed.spec)?;
     write(out.join(format!("{name}.grpc.kdl")), transformed.grpc)?;
+    if let Some(overlay) = transformed.overlay {
+        write(out.join(format!("{name}.overlay.kdl")), overlay)?;
+    }
     std::fs::write(out.join("descriptors.binpb"), &bytes)
         .map_err(|err| format!("descriptors.binpb: {err}"))?;
     for (file, schema) in transformed.schemas {

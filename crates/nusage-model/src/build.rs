@@ -110,6 +110,7 @@ fn build(
             endpoint: m.endpoint.clone(),
             command: m.command.clone(),
             args: m.args.clone(),
+            session_id: m.session_id.clone(),
             auths: m.auths.clone(),
         },
         nusage_spec::protocol::Protocol::Grpc(g) => ProtocolService::Grpc {
@@ -471,7 +472,16 @@ impl Context<'_> {
                     .collect();
                 let output = match &structured {
                     Some(structured) => structured.ty.clone(),
-                    None => Some(NuType("string".into())),
+                    None => default_output(&outputs)
+                        .and_then(|out| {
+                            output_annotation(&chain, &out.name).or_else(|| {
+                                out.media_type
+                                    .as_deref()
+                                    .filter(|mt| is_binary_media_type(mt))
+                                    .map(|_| NuType("binary".into()))
+                            })
+                        })
+                        .or_else(|| Some(NuType("string".into()))),
                 };
                 (output, structured, flags)
             }
@@ -786,6 +796,7 @@ impl Context<'_> {
                     Ok(ResolvedParam {
                         wire: b.wire.clone(),
                         var: lookup(&b.param, b.is_arg)?,
+                        json: b.json,
                     })
                 })
                 .collect()
@@ -815,6 +826,7 @@ impl Context<'_> {
                 wire: body.wire.clone(),
                 ty,
                 required: body.required,
+                index: body.index,
             }))
         };
 
@@ -823,6 +835,7 @@ impl Context<'_> {
             nusage_spec::protocol::Protocol::Graphql(gql) => match gql.commands.get(path) {
                 Some(op) => Ok(Execution::Graphql(GraphqlCall {
                     operation: op.operation.clone(),
+                    operation_name: op.operation_name.clone(),
                     field: op.field.clone(),
                     document: op.document.clone(),
                     default_selection: op.default_selection.clone(),
@@ -862,6 +875,8 @@ impl Context<'_> {
                     method: op.method.clone(),
                     param_structure: op.param_structure,
                     notification: op.notification,
+                    streaming: op.streaming,
+                    event: op.event,
                     params: resolve_bindings(&op.params)?,
                     body: resolve_body(&op.body)?,
                 })),
@@ -1429,6 +1444,27 @@ fn output_annotation(chain: &[Level<'_>], name: &str) -> Option<NuType> {
     output_node(chain, name)
         .and_then(|node| node.value_type())
         .map(|ty| NuType(ty.to_string()))
+}
+
+/// Whether an HTTP/binary `media_type` carries raw bytes rather than UTF-8 text.
+fn is_binary_media_type(media: &str) -> bool {
+    let base = media
+        .split(';')
+        .next()
+        .unwrap_or(media)
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "application/octet-stream"
+            | "application/pdf"
+            | "application/zip"
+            | "application/gzip"
+            | "application/wasm"
+    ) || base.starts_with("image/")
+        || base.starts_with("audio/")
+        || base.starts_with("video/")
+        || base.starts_with("font/")
 }
 
 /// How the output is decoded, when it is: the `nusage-decode` pipeline its declaration states, else Nushell's reader for its explicit `media_type`, else `from json` for explicit JSON framings, else Nushell's reader for a well-known bare format name (`nuon`, `json`, `jsonl`, `yaml`, `toml`, `csv`, `tsv`, `xml`).
@@ -2417,9 +2453,21 @@ fn lower_errors(
     for spec in specs {
         match (execution, &spec.matcher) {
             (Execution::External, Some(ErrorMatcher::ExitCode { .. }))
-            | (Execution::Request(_), Some(ErrorMatcher::HttpStatus { .. }))
+            | (
+                Execution::Request(_),
+                Some(
+                    ErrorMatcher::HttpStatus { .. }
+                    | ErrorMatcher::HttpStatusClass { .. }
+                    | ErrorMatcher::HttpDefault,
+                ),
+            )
             | (Execution::Rpc(_), Some(ErrorMatcher::RpcCode { .. }))
             | (Execution::Grpc(_), Some(ErrorMatcher::GrpcStatus { .. }))
+            | (Execution::Graphql(_), Some(ErrorMatcher::GraphqlCode { .. }))
+            | (
+                Execution::Mcp(_),
+                Some(ErrorMatcher::McpToolError | ErrorMatcher::RpcCode { .. }),
+            )
             | (Execution::Script(_) | Execution::Handler { .. }, None) => {}
             (Execution::External, None) => {
                 return Err(at(
@@ -2430,14 +2478,15 @@ fn lower_errors(
             (Execution::External, Some(_)) => {
                 return Err(at(
                     spec,
-                    "a binary command error must match an exit `code`, not an HTTP/RPC/gRPC status"
+                    "a binary command error must match an exit `code`, not an HTTP/RPC/gRPC/GraphQL/MCP status"
                         .to_string(),
                 ));
             }
             (Execution::Request(_), _) => {
                 return Err(at(
                     spec,
-                    "an HTTP command error must declare a non-2xx `status=<code>`".to_string(),
+                    "an HTTP command error must declare a non-2xx `status=<code>`, `status=\"4XX\"`/`\"5XX\"`, or `status=\"default\"`"
+                        .to_string(),
                 ));
             }
             (Execution::Rpc(_), _) => {
@@ -2452,17 +2501,23 @@ fn lower_errors(
                     "a gRPC command error must declare `grpc_status=\"<STATUS>\"`".to_string(),
                 ));
             }
+            (Execution::Graphql(_), _) => {
+                return Err(at(
+                    spec,
+                    "a GraphQL command error must declare `graphql_code=\"<CODE>\"`".to_string(),
+                ));
+            }
+            (Execution::Mcp(_), _) => {
+                return Err(at(
+                    spec,
+                    "an MCP command error must declare `mcp_error=#true` or `rpc_code=<code>`"
+                        .to_string(),
+                ));
+            }
             (Execution::Script(_) | Execution::Handler { .. }, Some(_)) => {
                 return Err(at(
                     spec,
                     "a script `#NUSAGE nusage-error` declares a propagated/returned tag without a wire matcher"
-                        .to_string(),
-                ));
-            }
-            (Execution::Graphql(_) | Execution::Mcp(_), _) => {
-                return Err(at(
-                    spec,
-                    "wire error matchers are supported on binary, HTTP, JSON-RPC, gRPC, and script commands"
                         .to_string(),
                 ));
             }
@@ -2590,6 +2645,15 @@ fn lower_errors(
                 None if matches!(execution, Execution::Grpc(_)) => {
                     NuType("record<status: string, message: string>".into())
                 }
+                None if matches!(execution, Execution::Graphql(_)) => {
+                    NuType("record<code: string, message: string, extensions: any>".into())
+                }
+                None if matches!(execution, Execution::Mcp(_)) => match &spec.matcher {
+                    Some(ErrorMatcher::RpcCode { .. }) => {
+                        NuType("record<code: int, message: string, data: any>".into())
+                    }
+                    _ => NuType("record<message: string, content: any>".into()),
+                },
                 None => NuType("string".into()),
             };
             (None, ty)
