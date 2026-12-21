@@ -1246,8 +1246,9 @@ fn plan_strict_rejects_graphql_usage_generated_raw_query_mutations_and_honors_sp
         ])
         .output()
         .unwrap();
-    assert!(
-        !strict_gql.status.success(),
+    assert_eq!(
+        strict_gql.status.code(),
+        Some(1),
         "nus plan --strict must reject raw GraphQL mutation escape hatch: stdout={}",
         String::from_utf8_lossy(&strict_gql.stdout)
     );
@@ -1295,8 +1296,9 @@ fn plan_strict_rejects_graphql_usage_generated_raw_query_mutations_and_honors_sp
             ])
             .output()
             .unwrap();
-        assert!(
-            !strict_both.status.success(),
+        assert_eq!(
+            strict_both.status.code(),
+            Some(1),
             "{label}: nus plan --strict must reject raw GraphQL mutation even with weaker second spec: stdout={}",
             String::from_utf8_lossy(&strict_both.stdout)
         );
@@ -1403,8 +1405,9 @@ fn plan_strict_rejects_graphql_usage_generated_raw_query_mutations_and_honors_sp
         ])
         .output()
         .unwrap();
-    assert!(
-        !strict_usage_install.status.success(),
+    assert_eq!(
+        strict_usage_install.status.code(),
+        Some(1),
         "nus plan --strict must reject `usage generate completion --usage-cmd ... --install`: stdout={}",
         String::from_utf8_lossy(&strict_usage_install.stdout)
     );
@@ -1525,8 +1528,9 @@ cmd "query" {
                 ])
                 .output()
                 .unwrap();
-            assert!(
-                !strict.status.success(),
+            assert_eq!(
+                strict.status.code(),
+                Some(1),
                 "{label}/{script_label}: nus plan --strict must reject global-flagged raw GraphQL mutation: stdout={}",
                 String::from_utf8_lossy(&strict.stdout)
             );
@@ -1682,12 +1686,208 @@ cmd "query" {
             ])
             .output()
             .unwrap();
-        assert!(
-            !strict.status.success(),
+        assert_eq!(
+            strict.status.code(),
+            Some(1),
             "{file}: nus plan --strict must reject computed dynamic usage generate flags: stdout={}",
             String::from_utf8_lossy(&strict.stdout)
         );
     }
+
+    // 8. Parent command aliases (`admin` -> `a`) and deep (>4 word) nested commands (`one two
+    //    three four query`) MUST preserve the raw GraphQL `unknown`/`network` effect floor
+    //    (strict exit 1) in BOTH spec load orders alongside a weaker root `read/workspace` spec.
+    let gql_nested_spec = dir.join("gql-nested.usage.kdl");
+    std::fs::write(
+        &gql_nested_spec,
+        r#"bin "gql"
+cmd "admin" {
+    alias "a"
+    cmd "query" {
+        arg "<query>"
+    }
+}
+cmd "one" {
+    cmd "two" {
+        cmd "three" {
+            cmd "four" {
+                cmd "query" {
+                    arg "<query>"
+                }
+            }
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("gql-nested.graphql.kdl"),
+        r#"endpoint "https://api.example.com/graphql"
+cmd "admin query" raw=#true {
+    query_arg "query"
+}
+cmd "one two three four query" raw=#true {
+    query_arg "query"
+}
+"#,
+    )
+    .unwrap();
+    let gql_alias_script = dir.join("gql_parent_alias_mutate.nu");
+    std::fs::write(
+        &gql_alias_script,
+        "#!/usr/bin/env nus\n^gql a query \"mutation { deleteAll }\"\n",
+    )
+    .unwrap();
+    let gql_deep_script = dir.join("gql_deep_nested_mutate.nu");
+    std::fs::write(
+        &gql_deep_script,
+        "#!/usr/bin/env nus\n^gql one two three four query \"mutation { deleteAll }\"\n",
+    )
+    .unwrap();
+    for (label, spec_order) in [
+        ("nested_then_root", [&gql_nested_spec, &gql_root_weak]),
+        ("root_then_nested", [&gql_root_weak, &gql_nested_spec]),
+    ] {
+        for (script_label, script_path) in [
+            ("parent_alias", &gql_alias_script),
+            ("five_level_nested", &gql_deep_script),
+        ] {
+            let rep = plan(
+                script_path,
+                &PlanOptions {
+                    specs: spec_order.iter().map(|p| (*p).clone()).collect(),
+                    tools: vec!["gql".into()],
+                    workspace_root: Some(dir.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                rep.static_audit.verdict, "unknown",
+                "{label}/{script_label}"
+            );
+            assert_eq!(
+                rep.partial_eval.verdict, "unknown",
+                "{label}/{script_label}"
+            );
+            assert_eq!(
+                rep.analysis.effect_status,
+                EffectStatus::Unknown,
+                "{label}/{script_label}"
+            );
+            assert_eq!(
+                rep.partial_eval.concrete_calls[0].authority, "network",
+                "{label}/{script_label}"
+            );
+
+            let strict = Command::new(env!("CARGO_BIN_EXE_nus"))
+                .args([
+                    "plan",
+                    "--strict",
+                    "--tool",
+                    "gql",
+                    "--spec",
+                    spec_order[0].to_str().unwrap(),
+                    "--spec",
+                    spec_order[1].to_str().unwrap(),
+                    script_path.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(
+                strict.status.code(),
+                Some(1),
+                "{label}/{script_label}: nus plan --strict must reject aliased/deep raw GraphQL mutation: stdout={}",
+                String::from_utf8_lossy(&strict.stdout)
+            );
+        }
+    }
+
+    // 9. Computed `git diff` operands after `--` escalate conservatively to `observe`/`external-fs`
+    //    rather than reporting `workspace`, while revision-only `^git diff HEAD~ HEAD` remains `workspace`.
+    let git_dyn_after_dd = dir.join("git_diff_dyn_after_dd.nu");
+    std::fs::write(
+        &git_dyn_after_dd,
+        "#!/usr/bin/env nus\n^git diff -- ([\"/etc/hosts\"] | reverse | first) Cargo.toml\n",
+    )
+    .unwrap();
+    let git_dyn_rep = plan(
+        &git_dyn_after_dd,
+        &PlanOptions {
+            tools: vec!["git".into()],
+            workspace_root: Some(dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(git_dyn_rep.static_audit.verdict, "observe");
+    assert_eq!(git_dyn_rep.partial_eval.verdict, "observe");
+    assert_eq!(
+        git_dyn_rep.partial_eval.concrete_calls[0].authority,
+        "external-fs"
+    );
+    let git_dyn_cli = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "plan",
+            "--strict",
+            "--tool",
+            "git",
+            "--workspace",
+            dir.to_str().unwrap(),
+            git_dyn_after_dd.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        git_dyn_cli.status.success(),
+        "external-fs observe has known effects: stderr={}",
+        String::from_utf8_lossy(&git_dyn_cli.stderr)
+    );
+    let git_dyn_json: serde_json::Value = serde_json::from_slice(&git_dyn_cli.stdout).unwrap();
+    assert_eq!(git_dyn_json["static_audit"]["verdict"], json!("observe"));
+    assert_eq!(git_dyn_json["partial_eval"]["verdict"], json!("observe"));
+    assert_eq!(
+        git_dyn_json["partial_eval"]["concrete_calls"][0]["authority"],
+        json!("external-fs")
+    );
+
+    // Computed `git diff` operand BEFORE `--` can also inject write flags, so it escalates to
+    // `unknown`/`external-fs` and exits 1 under `--strict`.
+    let git_dyn_before_dd = dir.join("git_diff_dyn_before_dd.nu");
+    std::fs::write(
+        &git_dyn_before_dd,
+        "#!/usr/bin/env nus\n^git diff ([\"/etc/hosts\"] | reverse | first) Cargo.toml\n",
+    )
+    .unwrap();
+    let git_dyn_before_cli = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "plan",
+            "--strict",
+            "--tool",
+            "git",
+            "--workspace",
+            dir.to_str().unwrap(),
+            git_dyn_before_dd.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        git_dyn_before_cli.status.code(),
+        Some(1),
+        "computed git diff operand before `--` must fail strict mode: stdout={}",
+        String::from_utf8_lossy(&git_dyn_before_cli.stdout)
+    );
+    let git_dyn_before_json: serde_json::Value =
+        serde_json::from_slice(&git_dyn_before_cli.stdout).unwrap();
+    assert_eq!(
+        git_dyn_before_json["partial_eval"]["verdict"],
+        json!("unknown")
+    );
+    assert_eq!(
+        git_dyn_before_json["partial_eval"]["concrete_calls"][0]["authority"],
+        json!("external-fs")
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

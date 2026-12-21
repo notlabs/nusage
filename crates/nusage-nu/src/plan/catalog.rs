@@ -801,6 +801,8 @@ pub struct EffectCatalog {
     entries: BTreeMap<CommandPath, EffectSpec>,
     entry_sources: BTreeMap<CommandPath, EntrySource>,
     flag_arities: BTreeMap<CommandPath, FlagArities>,
+    /// Subcommand aliases keyed by `(canonical_parent_path, alias_word) -> canonical_subcommands`.
+    cmd_aliases: BTreeMap<(CommandPath, String), BTreeSet<String>>,
     /// Raw GraphQL command paths (`raw=#true`) whose minimum effect floor is `Unknown` (`network`) across all spec loads regardless of load order.
     raw_graphql_cmds: BTreeSet<CommandPath>,
     requirements: CommandRequirements,
@@ -972,8 +974,6 @@ impl EffectCatalog {
             }
         }
 
-        let mut command_aliases: Vec<(CommandPath, CommandPath)> = Vec::new();
-
         if let (Some(assembled), Some(bin_name)) = (&assembled, &bin) {
             let mut stack = vec![(vec![bin_name.clone()], &assembled.spec.cmd, Vec::new())];
             while let Some((words, cmd, inherited_globals)) = stack.pop() {
@@ -1052,16 +1052,13 @@ impl EffectCatalog {
                 for (sub_name, sub_cmd) in &cmd.subcommands {
                     let mut child_words = words.clone();
                     child_words.push(sub_name.clone());
-                    let canonical = CommandPath(child_words.clone());
-                    for alias in &sub_cmd.aliases {
-                        let mut alias_words = words.clone();
-                        alias_words.push(alias.clone());
-                        let alias_path = CommandPath(alias_words.clone());
-                        if self.raw_graphql_cmds.contains(&canonical) {
-                            self.register_raw_graphql_cmd(alias_path.clone());
+                    for alias in sub_cmd.aliases.iter().chain(&sub_cmd.hidden_aliases) {
+                        if alias != sub_name {
+                            self.cmd_aliases
+                                .entry((CommandPath(words.clone()), alias.clone()))
+                                .or_default()
+                                .insert(sub_name.clone());
                         }
-                        command_aliases.push((canonical.clone(), alias_path));
-                        stack.push((alias_words, sub_cmd, globals.clone()));
                     }
                     stack.push((child_words, sub_cmd, globals.clone()));
                 }
@@ -1172,20 +1169,6 @@ impl EffectCatalog {
             }
         }
 
-        // Propagate canonical command entries (including sidecar and raw GraphQL floors) to any declared Usage subcommand aliases.
-        for (canonical, alias_path) in command_aliases {
-            if self.raw_graphql_cmds.contains(&canonical) {
-                self.register_raw_graphql_cmd(alias_path.clone());
-            }
-            if let Some(spec) = self.entries.get(&canonical).cloned() {
-                let source = self
-                    .entry_sources
-                    .get(&canonical)
-                    .copied()
-                    .unwrap_or(EntrySource::Sidecar);
-                self.insert_with_source(alias_path, spec, source);
-            }
-        }
         Ok(())
     }
 
@@ -1241,7 +1224,7 @@ impl EffectCatalog {
         self.errors.insert(path, specs);
     }
 
-    /// Resolve effective declared `nusage-error` tags for `(bin, args)` using ancestor inheritance (up to 4 leading non-flag subcommand words).
+    /// Resolve effective declared `nusage-error` tags for `(bin, args)` using ancestor inheritance.
     pub fn resolve_errors(&self, bin: &str, args: &[String]) -> Vec<String> {
         self.lookup_errors(bin, args).unwrap_or_default()
     }
@@ -1424,17 +1407,47 @@ impl EffectCatalog {
                 ambiguous_before_dd = true;
                 break;
             }
-            if key.len() < 5 {
-                let mut candidate = key.clone();
-                candidate.push(tok.to_string());
-                if self.has_subcommand_prefix(&candidate) {
-                    key = candidate;
+            let parent = CommandPath(key.clone());
+            let mut direct_candidate = key.clone();
+            direct_candidate.push(tok.to_string());
+            let direct_matches = self.has_subcommand_prefix(&direct_candidate);
+
+            let alias_targets: Vec<String> = self
+                .cmd_aliases
+                .get(&(parent, tok.to_string()))
+                .into_iter()
+                .flatten()
+                .filter(|canon| {
+                    let mut cand = key.clone();
+                    cand.push((*canon).clone());
+                    self.has_subcommand_prefix(&cand)
+                })
+                .cloned()
+                .collect();
+
+            match (direct_matches, alias_targets.as_slice()) {
+                (true, []) => {
+                    key = direct_candidate;
                     i += 1;
                     checkpoints.push((key.clone(), prefix_flags.len(), i));
                     continue;
                 }
+                (false, [canon]) => {
+                    key.push(canon.clone());
+                    i += 1;
+                    checkpoints.push((key.clone(), prefix_flags.len(), i));
+                    continue;
+                }
+                (false, []) => {
+                    break;
+                }
+                // Either `tok` matches both a direct subcommand and a different alias target,
+                // or conflicting specs map `tok` to multiple canonical subcommands.
+                _ => {
+                    ambiguous_before_dd = true;
+                    break;
+                }
             }
-            break;
         }
 
         ResolvedCommandPath {
@@ -1856,7 +1869,7 @@ fn has_option_capable_unknown_before_dd(
     false
 }
 
-/// Inspect `git diff` positional operands (both before and after `--`) for external filesystem paths that trigger Git's implicit `--no-index` comparison, while preserving workspace-safe git refspecs (`HEAD~`, `main..HEAD`, `origin/main`).
+/// Inspect `git diff` positional operands (both before and after `--`) for external filesystem paths or unresolved dynamic path operands that can trigger Git's implicit `--no-index` comparison, while preserving workspace-safe git refspecs (`HEAD~`, `main..HEAD`, `origin/main`).
 fn collect_git_diff_external_operands(
     tail: &[String],
     value_flags: &BTreeSet<String>,
@@ -1868,10 +1881,10 @@ fn collect_git_diff_external_operands(
     while i < tail.len() {
         let tok = tail[i].as_str();
         if after_dd {
-            if tok != "<unknown>"
-                && tok != UNKNOWN_SPREAD_ARG
-                && is_external_fs_path(tok, workspace_root)
-            {
+            if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG {
+                reads.matched = true;
+                reads.has_unknown = true;
+            } else if is_external_fs_path(tok, workspace_root) {
                 reads.matched = true;
                 push_unique(&mut reads.values, tok);
             }
@@ -1884,15 +1897,17 @@ fn collect_git_diff_external_operands(
             continue;
         }
         if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG {
+            reads.matched = true;
+            reads.has_unknown = true;
             i += 1;
             continue;
         }
         if tok.starts_with("--") {
             if !tok.contains('=')
                 && value_flags.contains(tok)
-                && tail
-                    .get(i + 1)
-                    .is_some_and(|next| !next.starts_with('-') || next == "-")
+                && tail.get(i + 1).is_some_and(|next| {
+                    next != UNKNOWN_SPREAD_ARG && (!next.starts_with('-') || next == "-")
+                })
             {
                 i += 2;
             } else {
@@ -1902,9 +1917,9 @@ fn collect_git_diff_external_operands(
         }
         if tok.starts_with('-') && tok != "-" {
             if value_flags.contains(tok)
-                && tail
-                    .get(i + 1)
-                    .is_some_and(|next| !next.starts_with('-') || next == "-")
+                && tail.get(i + 1).is_some_and(|next| {
+                    next != UNKNOWN_SPREAD_ARG && (!next.starts_with('-') || next == "-")
+                })
             {
                 i += 2;
                 continue;
@@ -1916,9 +1931,9 @@ fn collect_git_diff_external_operands(
                 let after = &rest[byte_pos + ch.len_utf8()..];
                 if value_flags.contains(&flag) {
                     if after.is_empty()
-                        && tail
-                            .get(i + 1)
-                            .is_some_and(|next| !next.starts_with('-') || next == "-")
+                        && tail.get(i + 1).is_some_and(|next| {
+                            next != UNKNOWN_SPREAD_ARG && (!next.starts_with('-') || next == "-")
+                        })
                     {
                         consumes_next = true;
                     }
@@ -2923,10 +2938,11 @@ mod tests {
         let spread_before = cat.resolve_in("git", &s(&["diff", UNKNOWN_SPREAD_ARG]), "/repo");
         assert_eq!(spread_before.kind, EffectKind::Unknown);
         assert_eq!(spread_before.authority, "external-fs");
-        // Spread after `--` cannot inject flags.
+        // Spread after `--` cannot inject write flags (so it does not escalate to `Unknown`/`Mutate`),
+        // but can pass external filesystem paths to Git's implicit `--no-index` diff.
         let spread_after = cat.resolve_in("git", &s(&["diff", "--", UNKNOWN_SPREAD_ARG]), "/repo");
-        assert_eq!(spread_after.kind, EffectKind::Read);
-        assert_eq!(spread_after.authority, "workspace");
+        assert_eq!(spread_after.kind, EffectKind::Observe);
+        assert_eq!(spread_after.authority, "external-fs");
 
         // Subcommands that can mutate or write outside the workspace never understate as Read.
         for sub in ["tag", "stash"] {
@@ -3828,5 +3844,163 @@ cmd "query" raw=#true {
         );
         assert_eq!(git_diff_out_dyn.kind, EffectKind::Mutate);
         assert_eq!(git_diff_out_dyn.authority, "external-fs");
+
+        // Dynamic/computed operands and spreads after `--` in `git diff` escalate as external-fs reads,
+        // while concrete in-workspace paths and git revisions stay workspace reads.
+        for args in [
+            &["diff", "--", "<unknown>", "Cargo.toml"][..],
+            &["diff", "--", UNKNOWN_SPREAD_ARG, "Cargo.toml"][..],
+        ] {
+            let res = cat.resolve_in("git", &s(args), "/repo");
+            assert_eq!(res.kind, EffectKind::Observe, "git {args:?}: {res:?}");
+            assert_eq!(res.authority, "external-fs", "git {args:?}: {res:?}");
+        }
+        for args in [
+            &["diff", "HEAD~", "HEAD"][..],
+            &["diff", "main..HEAD"][..],
+            &["diff", "--", "Cargo.toml"][..],
+            &["diff", "HEAD~", "HEAD", "--", "Cargo.toml"][..],
+        ] {
+            let res = cat.resolve_in("git", &s(args), "/repo");
+            assert_eq!(res.kind, EffectKind::Read, "git {args:?}: {res:?}");
+            assert_eq!(res.authority, "workspace", "git {args:?}: {res:?}");
+            assert!(res.reads.is_empty(), "git {args:?}: {res:?}");
+        }
+    }
+
+    #[test]
+    fn parent_command_aliases_and_deep_subcommands_preserve_raw_graphql_floor_in_both_orders() {
+        let dir = std::env::temp_dir().join(format!(
+            "nusage-catalog-alias-and-deep-gql-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let gql_spec = dir.join("gql.usage.kdl");
+        fs::write(
+            &gql_spec,
+            r#"
+bin "gql"
+flag "-v --verbose" global=#true
+cmd "admin" {
+    alias "a"
+    alias "adm" hide=#true
+    flag "-f --format <fmt>" global=#true
+    cmd "query" {
+        alias "q"
+        arg "<query>"
+    }
+}
+cmd "one" {
+    cmd "two" {
+        cmd "three" {
+            alias "t3"
+            cmd "four" {
+                cmd "query" {
+                    arg "<query>"
+                }
+            }
+        }
+    }
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("gql.graphql.kdl"),
+            r#"
+endpoint "https://api.example.com/graphql"
+cmd "admin query" raw=#true {
+    query_arg "query"
+}
+cmd "one two three four query" raw=#true {
+    query_arg "query"
+}
+"#,
+        )
+        .unwrap();
+
+        let weak_root = dir.join("gql-root.usage.kdl");
+        fs::write(
+            &weak_root,
+            "bin \"gql\"\nnusage-effect \"read\" authority=\"workspace\"\n",
+        )
+        .unwrap();
+
+        for (label, order) in [
+            ("gql_then_root", [&gql_spec, &weak_root]),
+            ("root_then_gql", [&weak_root, &gql_spec]),
+        ] {
+            let mut cat = EffectCatalog::with_defaults();
+            for p in order {
+                cat.load_spec_file(p).unwrap();
+            }
+
+            // Parent alias, hidden parent alias, chained child alias, and interleaved flags all
+            // canonicalize through `admin` and inherit `raw=#true` (`Unknown`/`network`).
+            for args in [
+                &["a", "query", "mutation { deleteAll }"][..],
+                &["adm", "query", "mutation { deleteAll }"][..],
+                &["a", "q", "mutation { deleteAll }"][..],
+                &[
+                    "--verbose",
+                    "a",
+                    "--format",
+                    "json",
+                    "query",
+                    "mutation { deleteAll }",
+                ][..],
+                &["admin", "query", "mutation { deleteAll }"][..],
+            ] {
+                let res = cat.resolve("gql", &s(args));
+                assert_eq!(
+                    res.kind,
+                    EffectKind::Unknown,
+                    "{label}: gql {args:?} -> {res:?}"
+                );
+                assert_eq!(res.authority, "network", "{label}: gql {args:?} -> {res:?}");
+                assert_eq!(
+                    res.matched_key.as_deref(),
+                    Some("gql admin query"),
+                    "{label}: gql {args:?} -> {res:?}"
+                );
+            }
+
+            // 5-level nested subcommand (6 words including bin) resolves without any depth cutoff.
+            for args in [
+                &[
+                    "one",
+                    "two",
+                    "three",
+                    "four",
+                    "query",
+                    "mutation { deleteAll }",
+                ][..],
+                &[
+                    "one",
+                    "two",
+                    "t3",
+                    "four",
+                    "query",
+                    "mutation { deleteAll }",
+                ][..],
+            ] {
+                let res = cat.resolve("gql", &s(args));
+                assert_eq!(
+                    res.kind,
+                    EffectKind::Unknown,
+                    "{label}: gql {args:?} -> {res:?}"
+                );
+                assert_eq!(res.authority, "network", "{label}: gql {args:?} -> {res:?}");
+                assert_eq!(
+                    res.matched_key.as_deref(),
+                    Some("gql one two three four query"),
+                    "{label}: gql {args:?} -> {res:?}"
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

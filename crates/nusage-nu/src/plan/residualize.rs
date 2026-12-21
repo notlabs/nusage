@@ -26,10 +26,13 @@ use super::{
 #[derive(Debug, Clone)]
 enum AbsVal {
     Known(Value),
+    /// A literal `Expr::CellPath` (e.g. `whoami`, `foo.bar?`, `$.whoami`) preserved with AST provenance so argument formatting never wraps it in `(...)` as an executable command.
+    CellPath(String),
     Unknown(Option<String>),
     Closure {
         bid: BlockId,
         source: String,
+        is_row_condition: bool,
     },
     Record {
         fields: BTreeMap<String, AbsVal>,
@@ -45,9 +48,21 @@ impl AbsVal {
     fn as_known(&self) -> Option<&Value> {
         match self {
             Self::Known(v) => Some(v),
-            Self::Unknown(_) | Self::Closure { .. } | Self::Record { .. } | Self::List { .. } => {
-                None
+            Self::CellPath(_)
+            | Self::Unknown(_)
+            | Self::Closure { .. }
+            | Self::Record { .. }
+            | Self::List { .. } => None,
+        }
+    }
+
+    fn raw_cell_path(&self) -> Option<&str> {
+        match self {
+            Self::CellPath(source) => {
+                let trimmed = source.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
             }
+            _ => None,
         }
     }
 
@@ -66,7 +81,7 @@ impl AbsVal {
                 .any(|v| Self::Known(v.clone()).contains_closure()),
             Self::Record { fields, .. } => fields.values().any(Self::contains_closure),
             Self::List { items, .. } => items.iter().any(Self::contains_closure),
-            Self::Known(_) | Self::Unknown(_) => false,
+            Self::Known(_) | Self::CellPath(_) | Self::Unknown(_) => false,
         }
     }
 
@@ -75,7 +90,7 @@ impl AbsVal {
             Self::Unknown(_) => true,
             Self::Record { fields, .. } => fields.values().any(Self::contains_unknown),
             Self::List { items, .. } => items.iter().any(Self::contains_unknown),
-            Self::Known(_) | Self::Closure { .. } => false,
+            Self::Known(_) | Self::CellPath(_) | Self::Closure { .. } => false,
         }
     }
 
@@ -96,7 +111,7 @@ impl AbsVal {
                     v.collect_closures(out);
                 }
             }
-            Self::Known(_) | Self::Unknown(_) => {}
+            Self::Known(_) | Self::CellPath(_) | Self::Unknown(_) => {}
         }
     }
 
@@ -110,8 +125,16 @@ impl AbsVal {
                 items: items.clone(),
                 source: Some(source),
             },
-            Self::Closure { bid, .. } => Self::Closure { bid: *bid, source },
-            Self::Known(_) | Self::Unknown(_) => Self::Unknown(Some(source)),
+            Self::Closure {
+                bid,
+                is_row_condition,
+                ..
+            } => Self::Closure {
+                bid: *bid,
+                source,
+                is_row_condition: *is_row_condition,
+            },
+            Self::Known(_) | Self::CellPath(_) | Self::Unknown(_) => Self::Unknown(Some(source)),
         }
     }
 
@@ -137,7 +160,7 @@ impl AbsVal {
                 },
                 PathMember::String { .. } => None,
             },
-            Self::Unknown(_) | Self::Closure { .. } => None,
+            Self::CellPath(_) | Self::Unknown(_) | Self::Closure { .. } => None,
         }
     }
 
@@ -190,6 +213,16 @@ impl AbsVal {
         match self {
             Self::Known(v) => crate::try_default_text(v)
                 .map_err(|err| format!("runtime value cannot be serialized as NUON: {err}")),
+            Self::CellPath(source) => {
+                let trimmed = source.trim();
+                if trimmed.is_empty() {
+                    Err("empty cell-path literal has no replayable residual".into())
+                } else if trimmed.starts_with("$.") {
+                    Ok(trimmed.to_string())
+                } else {
+                    Ok(format!("$.{trimmed}"))
+                }
+            }
             Self::Unknown(Some(s))
             | Self::Record {
                 source: Some(s), ..
@@ -427,6 +460,10 @@ pub(crate) fn partial_eval(
                         .into(),
                 );
             }
+            AbsVal::CellPath(_) => match last_val.try_to_nu_expr() {
+                Ok(text) => state.statements.push(text),
+                Err(reason) => state.push_unsupported(reason),
+            },
             AbsVal::Known(v) if !v.is_nothing() => {
                 // A preceding effect does not consume the return value.
                 match crate::try_default_text(v) {
@@ -840,7 +877,7 @@ fn eval_pipeline(
             continue;
         }
         match &next {
-            AbsVal::Known(_) => {
+            AbsVal::Known(_) | AbsVal::CellPath(_) => {
                 // If an earlier stage already produced residual text, append this stage too;
                 // otherwise the whole prefix folded purely!
                 if !residual_stages.is_empty() {
@@ -1263,10 +1300,17 @@ fn eval_expr(
             let block = ctx.prog.working_set.get_block(*bid).clone();
             eval_block_ref(ctx, &block, scope, pipe_in, guard, state, false, false).0
         }
+        Expr::CellPath(_) => AbsVal::CellPath(ctx.prog.span_text(expr.span)),
         Expr::Block(bid) => eval_block(ctx, *bid, scope, guard, state, false, emit_stmt),
-        Expr::Closure(bid) | Expr::RowCondition(bid) => AbsVal::Closure {
+        Expr::Closure(bid) => AbsVal::Closure {
             bid: *bid,
             source: ctx.prog.span_text(expr.span),
+            is_row_condition: false,
+        },
+        Expr::RowCondition(bid) => AbsVal::Closure {
+            bid: *bid,
+            source: ctx.prog.span_text(expr.span),
+            is_row_condition: true,
         },
         Expr::ExternalCall(head, args) => {
             eval_external_call(ctx, expr, head, args, scope, guard, state, emit_stmt)
@@ -1590,10 +1634,13 @@ fn eval_call(
     // Evaluate arguments once.
     let mut pos_vals: Vec<AbsVal> = Vec::new();
     let mut pos_is_spread: Vec<bool> = Vec::new();
+    let mut pos_is_cell_path: Vec<bool> = Vec::new();
     let mut named_vals: BTreeMap<String, Option<AbsVal>> = BTreeMap::new();
+    let mut named_is_cell_path: BTreeSet<String> = BTreeSet::new();
     for arg in &call.arguments {
         match arg {
             Argument::Positional(e) | Argument::Unknown(e) => {
+                pos_is_cell_path.push(is_literal_cell_path_expr(e));
                 pos_vals.push(eval_expr(ctx, e, None, scope, guard, state, false));
                 pos_is_spread.push(false);
             }
@@ -1603,10 +1650,12 @@ fn eval_call(
                     for item in arr {
                         pos_vals.push(AbsVal::Known(item.clone()));
                         pos_is_spread.push(false);
+                        pos_is_cell_path.push(false);
                     }
                 } else {
                     pos_vals.push(v);
                     pos_is_spread.push(true);
+                    pos_is_cell_path.push(false);
                 }
             }
             Argument::Named((long, short, val_e)) => {
@@ -1617,6 +1666,9 @@ fn eval_call(
                 } else {
                     continue;
                 };
+                if val_e.as_ref().is_some_and(is_literal_cell_path_expr) {
+                    named_is_cell_path.insert(key.clone());
+                }
                 let evaluated = val_e
                     .as_ref()
                     .map(|e| eval_expr(ctx, e, None, scope, guard, state, false));
@@ -1727,7 +1779,9 @@ fn eval_call(
                 &name,
                 &pos_vals,
                 &pos_is_spread,
+                &pos_is_cell_path,
                 &named_vals,
+                &named_is_cell_path,
                 state,
             ));
         }
@@ -1836,7 +1890,9 @@ fn eval_call(
                 &name,
                 &pos_vals,
                 &pos_is_spread,
+                &pos_is_cell_path,
                 &named_vals,
+                &named_is_cell_path,
                 state,
             ));
         }
@@ -1858,7 +1914,9 @@ fn eval_call(
             &name,
             &pos_vals,
             &pos_is_spread,
+            &pos_is_cell_path,
             &named_vals,
+            &named_is_cell_path,
             state,
         ));
     }
@@ -1947,7 +2005,9 @@ fn eval_call(
             &name,
             &pos_vals,
             &pos_is_spread,
+            &pos_is_cell_path,
             &named_vals,
+            &named_is_cell_path,
             state,
         ));
     }
@@ -2059,7 +2119,15 @@ fn eval_call(
         }
     }
 
-    let residual_call = format_builtin_call(&name, &pos_vals, &pos_is_spread, &named_vals, state);
+    let residual_call = format_builtin_call(
+        &name,
+        &pos_vals,
+        &pos_is_spread,
+        &pos_is_cell_path,
+        &named_vals,
+        &named_is_cell_path,
+        state,
+    );
 
     if eff.kind == EffectKind::Unknown && eff.authority == "nu:dynamic" {
         state.push_unsupported(format!(
@@ -2583,14 +2651,21 @@ fn eval_for(
     {
         let start = state.statements.len();
         for item in items {
-            let iter_before = state.statements.len();
             let mut iter_scope = scope.clone();
             iter_scope.set(vid, AbsVal::Known(item.clone()));
-            let val = eval_expr(ctx, body_e, None, &mut iter_scope, guard, state, true);
-            if state.statements.len() == iter_before {
+            let (val, last_emitted) = eval_for_body(ctx, body_e, &mut iter_scope, guard, state);
+            if !last_emitted {
                 match val {
-                    AbsVal::Unknown(Some(text)) if !text.is_empty() => state.statements.push(text),
-                    AbsVal::Unknown(None) => state.push_unsupported(
+                    AbsVal::Unknown(Some(text))
+                    | AbsVal::Record {
+                        source: Some(text), ..
+                    }
+                    | AbsVal::List {
+                        source: Some(text), ..
+                    } if !text.is_empty() => state.statements.push(text),
+                    AbsVal::Unknown(None)
+                    | AbsVal::Record { source: None, .. }
+                    | AbsVal::List { source: None, .. } => state.push_unsupported(
                         "an unrolled `for` loop body could not be preserved in the residual".into(),
                     ),
                     _ => {}
@@ -2632,6 +2707,28 @@ fn eval_for(
         "unresolved `for` loop cannot be reduced into a self-contained residual".into(),
     );
     AbsVal::Unknown(None)
+}
+
+fn eval_for_body(
+    ctx: &mut PevalCtx<'_>,
+    expr: &Expression,
+    scope: &mut EnvScope,
+    guard: Option<&str>,
+    state: &mut PevalState,
+) -> (AbsVal, bool) {
+    match &expr.expr {
+        Expr::AttributeBlock(ab) => eval_for_body(ctx, &ab.item, scope, guard, state),
+        Expr::Keyword(kw) => eval_for_body(ctx, &kw.expr, scope, guard, state),
+        Expr::Block(bid) => {
+            let block = ctx.prog.working_set.get_block(*bid).clone();
+            eval_block_ref(ctx, &block, scope, None, guard, state, false, true)
+        }
+        _ => {
+            let before = state.statements.len();
+            let val = eval_expr(ctx, expr, None, scope, guard, state, true);
+            (val, state.statements.len() > before)
+        }
+    }
 }
 
 fn eval_try(
@@ -2902,9 +2999,26 @@ fn is_atomic_nu_expr(text: &str) -> bool {
     matches!(trimmed, "true" | "false" | "null")
 }
 
+fn is_literal_cell_path_expr(expr: &Expression) -> bool {
+    match &expr.expr {
+        Expr::CellPath(_) => true,
+        Expr::Keyword(kw) => is_literal_cell_path_expr(&kw.expr),
+        Expr::AttributeBlock(ab) => is_literal_cell_path_expr(&ab.item),
+        _ => false,
+    }
+}
+
 fn format_arg_val(val: &AbsVal, text: &str) -> String {
     let trimmed = text.trim();
-    if (matches!(val, AbsVal::Known(_)) && is_single_nu_item(trimmed)) || is_atomic_nu_expr(trimmed)
+    if matches!(
+        val,
+        AbsVal::CellPath(_)
+            | AbsVal::Closure {
+                is_row_condition: true,
+                ..
+            }
+    ) || (matches!(val, AbsVal::Known(_)) && is_single_nu_item(trimmed))
+        || is_atomic_nu_expr(trimmed)
     {
         trimmed.to_string()
     } else {
@@ -2927,7 +3041,9 @@ fn format_builtin_call(
     name: &str,
     pos_vals: &[AbsVal],
     pos_is_spread: &[bool],
+    pos_is_cell_path: &[bool],
     named_vals: &BTreeMap<String, Option<AbsVal>>,
+    named_is_cell_path: &BTreeSet<String>,
     state: &mut PevalState,
 ) -> Option<String> {
     let mut parts = vec![name.to_string()];
@@ -2939,16 +3055,35 @@ fn format_builtin_call(
         };
         match v_opt {
             None => parts.push(flag),
-            Some(v) => match v.try_to_nu_expr() {
-                Ok(text) => parts.push(format!("{flag}={}", format_arg_val(v, &text))),
-                Err(reason) => {
-                    state.push_unsupported(reason);
-                    return None;
+            Some(v) => {
+                if named_is_cell_path.contains(k)
+                    && let Some(raw) = v.raw_cell_path()
+                {
+                    parts.push(format!("{flag}={raw}"));
+                } else {
+                    match v.try_to_nu_expr() {
+                        Ok(text) => parts.push(format!("{flag}={}", format_arg_val(v, &text))),
+                        Err(reason) => {
+                            state.push_unsupported(reason);
+                            return None;
+                        }
+                    }
                 }
-            },
+            }
         }
     }
-    for (v, is_spread) in pos_vals.iter().zip(pos_is_spread.iter().copied()) {
+    for ((v, is_spread), is_cell_path) in pos_vals
+        .iter()
+        .zip(pos_is_spread.iter().copied())
+        .zip(pos_is_cell_path.iter().copied())
+    {
+        if !is_spread
+            && is_cell_path
+            && let Some(raw) = v.raw_cell_path()
+        {
+            parts.push(raw.to_string());
+            continue;
+        }
         match v.try_to_nu_expr() {
             Ok(text) => {
                 if is_spread {
@@ -4579,5 +4714,257 @@ def main [] {
         });
         assert_eq!(rec.analysis.kind, AnalysisKind::Unsupported);
         assert!(!rec.analysis.pure);
+    }
+
+    #[test]
+    fn literal_cell_paths_and_row_conditions_stay_unparenthesized_in_nu_execution() {
+        let run_nu = |src: &str| {
+            let out = std::process::Command::new("nu")
+                .args(["-n", "-c", src])
+                .output()
+                .expect("failed to execute `nu`");
+            assert!(
+                out.status.success(),
+                "nu failed on `{src}`: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        // Determine the live host username so `{whoami: 1, <user>: 2}` distinguishes literal
+        // cell-path `get whoami` (`1`) from command subexpression `get (whoami)` (`2`) on any host.
+        let current_user = run_nu("whoami").trim().to_string();
+        let whoami_rec = format!("{{whoami: 1, \"{current_user}\": 2}}");
+
+        // 1. Literal `Expr::CellPath` arguments MUST NEVER be wrapped in `(...)` as commands.
+        let cases = [
+            (
+                format!("{whoami_rec} | get whoami"),
+                "get whoami",
+                "get (whoami)",
+                "1",
+            ),
+            (
+                "{whoami: 1, slikts: 2} | get whoami".into(),
+                "get whoami",
+                "get (whoami)",
+                "1",
+            ),
+            ("{foo: 1} | get foo".into(), "get foo", "get (foo)", "1"),
+            (
+                r#"{"a b": {c: 99}} | get "a b".c"#.into(),
+                r#"get "a b".c"#,
+                r#"get ("a b".c)"#,
+                "99",
+            ),
+            (
+                "{a: 1, b: 2} | select a | get a".into(),
+                "select a",
+                "select (a)",
+                "1",
+            ),
+            (
+                "{a: 1} | update a 2 | get a".into(),
+                "update a 2",
+                "update (a)",
+                "2",
+            ),
+            (
+                "[{a: 1} {a: 2}] | where a > 1 | get 0.a".into(),
+                "where a > 1",
+                "where (a > 1)",
+                "2",
+            ),
+        ];
+
+        for (src, must_contain, must_not_contain, expected) in &cases {
+            let plan = plan_script(&PlanInput {
+                source: src.clone(),
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert!(
+                plan.partial_eval.residual_parses,
+                "`{src}` residual failed to parse: {}",
+                plan.partial_eval.residual_script
+            );
+            assert!(
+                plan.partial_eval.residual_script.contains(must_contain),
+                "`{src}` expected `{must_contain}` in residual: {}",
+                plan.partial_eval.residual_script
+            );
+            assert!(
+                !plan.partial_eval.residual_script.contains(must_not_contain),
+                "`{src}` must not contain `{must_not_contain}` in residual: {}",
+                plan.partial_eval.residual_script
+            );
+            let orig_out = run_nu(src);
+            let res_out = run_nu(&plan.partial_eval.residual_script);
+            assert_eq!(orig_out.trim(), *expected, "`{src}` original output");
+            assert_eq!(
+                res_out, orig_out,
+                "`{src}` residual diverged:\n  residual: {}",
+                plan.partial_eval.residual_script
+            );
+        }
+
+        // 2. Actual command subexpression `get (whoami)` MUST stay parenthesized and return `2`.
+        let subexpr_src = format!("{whoami_rec} | get (whoami)");
+        let subexpr_plan = plan_script(&PlanInput {
+            source: subexpr_src.clone(),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert!(subexpr_plan.partial_eval.residual_parses);
+        assert!(
+            subexpr_plan
+                .partial_eval
+                .residual_script
+                .contains("get (whoami)"),
+            "expected parenthesized `get (whoami)`, got: {}",
+            subexpr_plan.partial_eval.residual_script
+        );
+        assert_eq!(run_nu(&subexpr_src).trim(), "2");
+        assert_eq!(
+            run_nu(&subexpr_plan.partial_eval.residual_script).trim(),
+            "2"
+        );
+
+        // 3. Passing a bare cell-path through a helper preserves cell-path semantics everywhere
+        //    (never running `whoami` as a command even in `$p | describe`).
+        for (src, expected) in [
+            (
+                format!("def g [p: cell-path] {{ {whoami_rec} | get $p }}\ng whoami"),
+                "1",
+            ),
+            (
+                "def g [p: cell-path] { $p | describe }\ng whoami".into(),
+                "cell-path",
+            ),
+        ] {
+            let plan = plan_script(&PlanInput {
+                source: src.clone(),
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert!(
+                plan.partial_eval.residual_parses,
+                "`{src}`: {}",
+                plan.partial_eval.residual_script
+            );
+            assert_eq!(run_nu(&src).trim(), expected);
+            assert_eq!(
+                run_nu(&plan.partial_eval.residual_script).trim(),
+                expected,
+                "`{src}` residual: {}",
+                plan.partial_eval.residual_script
+            );
+        }
+    }
+
+    #[test]
+    fn unrolled_for_loops_preserve_final_statements_and_failures_in_nu_execution() {
+        let run_nu_raw = |src: &str| {
+            std::process::Command::new("nu")
+                .args(["-n", "-c", src])
+                .output()
+                .expect("failed to execute `nu`")
+        };
+
+        // 1. Final failing statement (`error make {msg: boom}`) after `print $i` MUST be emitted
+        //    and fail with exit code 1 after printing `1`.
+        let fail_src = "for i in [1 2] { print $i; error make {msg: boom} }";
+        let fail_plan = plan_script(&PlanInput {
+            source: fail_src.into(),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(
+            fail_plan.analysis.kind,
+            AnalysisKind::Closed,
+            "unsupported: {:?}",
+            fail_plan.analysis.unsupported_reasons
+        );
+        assert!(fail_plan.partial_eval.residual_parses);
+        assert!(
+            fail_plan
+                .partial_eval
+                .residual_script
+                .contains("error make"),
+            "unrolled loop dropped `error make`: {}",
+            fail_plan.partial_eval.residual_script
+        );
+
+        let orig_fail = run_nu_raw(fail_src);
+        let res_fail = run_nu_raw(&fail_plan.partial_eval.residual_script);
+        assert_eq!(orig_fail.status.code(), Some(1));
+        assert_eq!(
+            res_fail.status.code(),
+            Some(1),
+            "residual must exit 1 like original:\n  residual: {}\n  stdout: {}\n  stderr: {}",
+            fail_plan.partial_eval.residual_script,
+            String::from_utf8_lossy(&res_fail.stdout),
+            String::from_utf8_lossy(&res_fail.stderr),
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&res_fail.stdout),
+            String::from_utf8_lossy(&orig_fail.stdout),
+            "stdout mismatch for `{fail_src}`"
+        );
+        assert_eq!(String::from_utf8_lossy(&res_fail.stdout).trim(), "1");
+        assert!(
+            String::from_utf8_lossy(&res_fail.stderr).contains("boom"),
+            "stderr missing `boom`: {}",
+            String::from_utf8_lossy(&res_fail.stderr)
+        );
+
+        // 2. Final `print end` statement after `print $i` MUST be emitted for every iteration.
+        let print_src = "for i in [1 2] { print $i; print end }";
+        let print_plan = plan_script(&PlanInput {
+            source: print_src.into(),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(print_plan.analysis.kind, AnalysisKind::Closed);
+        assert!(print_plan.partial_eval.residual_parses);
+
+        let orig_print = run_nu_raw(print_src);
+        let res_print = run_nu_raw(&print_plan.partial_eval.residual_script);
+        assert!(orig_print.status.success());
+        assert!(
+            res_print.status.success(),
+            "residual failed:\n  residual: {}\n  stderr: {}",
+            print_plan.partial_eval.residual_script,
+            String::from_utf8_lossy(&res_print.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&orig_print.stdout),
+            "1\nend\n2\nend\n"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&res_print.stdout),
+            String::from_utf8_lossy(&orig_print.stdout),
+            "residual dropped `print end`:\n  residual: {}",
+            print_plan.partial_eval.residual_script
+        );
+
+        // 3. Expression-position unrolled `for` loop also preserves every iteration's final statement.
+        let expr_loop_src = "let x = (for i in [1 2] { print $i; print end }); $x";
+        let expr_plan = plan_script(&PlanInput {
+            source: expr_loop_src.into(),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert!(expr_plan.partial_eval.residual_parses);
+        let orig_expr = run_nu_raw(expr_loop_src);
+        let res_expr = run_nu_raw(&expr_plan.partial_eval.residual_script);
+        assert!(orig_expr.status.success());
+        assert!(res_expr.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&res_expr.stdout),
+            String::from_utf8_lossy(&orig_expr.stdout),
+            "residual: {}",
+            expr_plan.partial_eval.residual_script
+        );
     }
 }
