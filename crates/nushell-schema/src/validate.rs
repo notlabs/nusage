@@ -7,7 +7,9 @@ use std::sync::LazyLock;
 use jsonschema::{Registry, Resource, Validator};
 use serde_json::Value;
 
-use crate::dialect::{DIALECT_SCHEMA, VOCABULARY_META_ID, VOCABULARY_SCHEMA};
+use crate::dialect::{
+    DIALECT_ID, DIALECT_SCHEMA, VOCABULARY_ID, VOCABULARY_META_ID, VOCABULARY_SCHEMA,
+};
 
 /// Why a schema cannot hold documents.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -35,18 +37,25 @@ pub struct Finding {
     pub what: String,
 }
 
-/// The dialect's meta-schema as a validator: a schema is an instance of it.
-static DIALECT: LazyLock<Validator> = LazyLock::new(|| {
+/// Registry carrying both the dialect meta-schema and its `x-nu` vocabulary meta-schema, so schemas declaring `"$schema": DIALECT_ID` compile without network fetches.
+static REGISTRY: LazyLock<Registry<'static>> = LazyLock::new(|| {
     let vocabulary: Value =
         serde_json::from_str(VOCABULARY_SCHEMA).expect("the vocabulary is JSON");
-    let registry = Registry::new()
+    let dialect: Value = serde_json::from_str(DIALECT_SCHEMA).expect("the dialect is JSON");
+    Registry::new()
         .add(VOCABULARY_META_ID, Resource::from_contents(vocabulary))
         .expect("the vocabulary names itself")
+        .add(DIALECT_ID, Resource::from_contents(dialect))
+        .expect("the dialect names itself")
         .prepare()
-        .expect("the vocabulary is a schema");
+        .expect("the dialect and vocabulary are schemas")
+});
+
+/// The dialect's meta-schema as a validator: a schema is an instance of it.
+static DIALECT: LazyLock<Validator> = LazyLock::new(|| {
     let dialect: Value = serde_json::from_str(DIALECT_SCHEMA).expect("the dialect is JSON");
     jsonschema::options()
-        .with_registry(&registry)
+        .with_registry(&REGISTRY)
         .build(&dialect)
         .expect("the dialect is a schema")
 });
@@ -73,6 +82,8 @@ impl Schema {
     pub fn new(schema: &Value) -> Result<Self, SchemaError> {
         conforms(schema)?;
         let validator = jsonschema::options()
+            .with_registry(&REGISTRY)
+            .with_vocabulary(VOCABULARY_ID)
             .should_validate_formats(true)
             .build(schema)
             .map_err(|err| SchemaError::Compile(err.to_string()))?;
@@ -93,6 +104,78 @@ impl Schema {
     /// Whether the document conforms.
     pub fn is_valid(&self, document: &Value) -> bool {
         self.validator.is_valid(document)
+    }
+}
+
+/// Validate `document` against `subschema` (borrowed from within `root`, so local `#/...` `$ref`s resolve against `root`).
+pub fn subschema_is_valid(root: &Value, subschema: &Value, document: &Value) -> bool {
+    match subschema {
+        Value::Bool(b) => return *b,
+        Value::Object(_) => {}
+        _ => return false,
+    }
+    let vocabulary: Value =
+        serde_json::from_str(VOCABULARY_SCHEMA).expect("the vocabulary is JSON");
+    let dialect: Value = serde_json::from_str(DIALECT_SCHEMA).expect("the dialect is JSON");
+    let (target, registry) = if let Some(pointer) = find_json_pointer(root, subschema) {
+        let base_uri = root
+            .get("$id")
+            .and_then(Value::as_str)
+            .filter(|id| id.contains("://") || id.starts_with("urn:"))
+            .unwrap_or("urn:nusage:root");
+        let Ok(reg) = Registry::new()
+            .add(VOCABULARY_META_ID, Resource::from_contents(vocabulary))
+            .and_then(|r| r.add(DIALECT_ID, Resource::from_contents(dialect)))
+            .and_then(|r| r.add(base_uri, Resource::from_contents(root.clone())))
+            .and_then(|r| r.prepare())
+        else {
+            return false;
+        };
+        (
+            serde_json::json!({ "$ref": format!("{base_uri}#{pointer}") }),
+            reg,
+        )
+    } else {
+        let Ok(reg) = Registry::new()
+            .add(VOCABULARY_META_ID, Resource::from_contents(vocabulary))
+            .and_then(|r| r.add(DIALECT_ID, Resource::from_contents(dialect)))
+            .and_then(|r| r.prepare())
+        else {
+            return false;
+        };
+        (subschema.clone(), reg)
+    };
+    jsonschema::options()
+        .with_registry(&registry)
+        .with_vocabulary(VOCABULARY_ID)
+        .should_validate_formats(true)
+        .build(&target)
+        .is_ok_and(|validator| validator.is_valid(document))
+}
+
+fn find_json_pointer(root: &Value, target: &Value) -> Option<String> {
+    if std::ptr::eq(root, target) {
+        return Some(String::new());
+    }
+    match root {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if let Some(rest) = find_json_pointer(v, target) {
+                    let escaped = k.replace('~', "~0").replace('/', "~1");
+                    return Some(format!("/{escaped}{rest}"));
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for (i, v) in arr.iter().enumerate() {
+                if let Some(rest) = find_json_pointer(v, target) {
+                    return Some(format!("/{i}{rest}"));
+                }
+            }
+            None
+        }
+        _ => None,
     }
 }
 
@@ -179,5 +262,53 @@ mod tests {
         assert_eq!(listed("duration"), crate::UNITS_OF_DURATION);
         assert_eq!(listed("datetime"), crate::UNITS_OF_DATETIME);
         assert_eq!(listed("filesize"), crate::UNITS_OF_FILESIZE);
+    }
+
+    #[test]
+    fn schemas_declaring_dialect_id_compile_and_validate() {
+        let schema = Schema::new(&json!({
+            "$schema": DIALECT_ID,
+            "type": "object",
+            "required": ["took"],
+            "properties": {
+                "took": {
+                    "type": ["integer", "null"],
+                    "x-nu": {"type": "duration", "unit": "ms"}
+                },
+                "ttl": {
+                    "type": "string",
+                    "format": "duration"
+                }
+            }
+        }))
+        .unwrap();
+        assert!(schema.is_valid(&json!({"took": 150, "ttl": "PT30S"})));
+        assert!(schema.is_valid(&json!({"took": null, "ttl": "P1DT2H3M4S"})));
+        assert!(schema.is_valid(&json!({"took": 0, "ttl": "P2W"})));
+        assert!(!schema.is_valid(&json!({"took": "150ms"})));
+        assert!(!schema.is_valid(&json!({"took": 10, "ttl": "not-a-duration"})));
+    }
+
+    #[test]
+    fn nullable_x_nu_conforms_and_invalid_type_arrays_are_rejected() {
+        for good in [
+            json!({"type": ["integer", "null"], "x-nu": {"type": "duration", "unit": "ms"}}),
+            json!({"type": ["null", "number"], "x-nu": {"type": "filesize", "unit": "kB"}}),
+            json!({"type": ["integer", "number", "null"], "x-nu": {"type": "datetime", "unit": "sec"}}),
+        ] {
+            assert_eq!(conforms(&good), Ok(()), "{good}");
+            assert!(Schema::new(&good).is_ok(), "{good}");
+        }
+        for bad in [
+            json!({"type": ["null"], "x-nu": {"type": "duration", "unit": "ms"}}),
+            json!({"type": ["string", "null"], "x-nu": {"type": "duration", "unit": "ms"}}),
+            json!({"type": ["integer", "string"], "x-nu": {"type": "duration", "unit": "ms"}}),
+            json!({"type": [], "x-nu": {"type": "duration", "unit": "ms"}}),
+        ] {
+            match conforms(&bad) {
+                Err(SchemaError::Dialect { path, .. }) => assert_eq!(path, "/type", "{bad}"),
+                other => panic!("{bad}: {other:?}"),
+            }
+        }
     }
 }

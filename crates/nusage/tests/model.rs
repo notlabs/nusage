@@ -202,7 +202,7 @@ fn a_script_output_schema_derives_its_nu_type_and_structured_contract() {
     let root = at(&tree, &["commands"]).into_list().unwrap().remove(0);
     assert_eq!(
         at(&root, &["output"]).coerce_string().unwrap(),
-        "record<verdict: string, score: float>"
+        "record<verdict: string, score: number>"
     );
     assert!(
         at(&root, &["structured", "schema"])
@@ -243,7 +243,7 @@ fn a_script_output_schema_derives_its_nu_type_and_structured_contract() {
         at(&dual_root, &["structured", "ty"])
             .coerce_string()
             .unwrap(),
-        "record<verdict: string, score: float>"
+        "record<verdict: string, score: number>"
     );
 
     // Declaring both a type annotation and a schema on the same output is refused.

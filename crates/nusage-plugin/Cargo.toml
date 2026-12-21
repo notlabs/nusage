@@ -20,6 +20,7 @@ nu-plugin.workspace = true
 nu-protocol.workspace = true
 nusage-spec.workspace = true
 nusage-model.workspace = true
+nushell-schema = { workspace = true, features = ["validate"] }
 serde_json.workspace = true
 nu-plugin-test-support = { workspace = true, optional = true }
 
