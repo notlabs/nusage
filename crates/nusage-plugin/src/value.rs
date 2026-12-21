@@ -9366,6 +9366,17 @@ fn convert_steps(
     }
 }
 
+/// Convert a finite integral `f64` strictly within `[i64::MIN, 2^63)` into its exact `i64` value so unit scaling multiplies with exact 64-bit integer arithmetic rather than lossy `f64` scaling.
+fn exact_f64_as_i64(f: f64) -> Option<i64> {
+    const MIN_I64_F64: f64 = i64::MIN as f64;
+    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+    if f.is_finite() && f.fract() == 0.0 && (MIN_I64_F64..TWO_POW_63).contains(&f) {
+        Some(f as i64)
+    } else {
+        None
+    }
+}
+
 fn convert_leaf(value: &mut Value, ty: &str, unit: Option<&str>) -> Result<(), String> {
     let span = value.span();
     let err = |e: nu_protocol::ShellError| e.to_string();
@@ -9413,10 +9424,16 @@ fn convert_leaf(value: &mut Value, ty: &str, unit: Option<&str>) -> Result<(), S
                 .map_err(|_| format!("invalid unit {name:?}"))?;
             let count = match value {
                 Value::Int { val, .. } => scaled.build_value(*val, span),
-                Value::Float { .. } if unit.is_some() => scaled
-                    .build_value(1, span)
-                    .map_err(err)?
-                    .mul(span, value, span),
+                Value::Float { val, .. } if unit.is_some() => {
+                    if let Some(int_val) = exact_f64_as_i64(*val) {
+                        scaled.build_value(int_val, span)
+                    } else {
+                        scaled
+                            .build_value(1, span)
+                            .map_err(err)?
+                            .mul(span, value, span)
+                    }
+                }
                 _ => return Err(format!("invalid {ty} count, got {}", value.get_type())),
             }
             .map_err(err)?;
@@ -11637,10 +11654,25 @@ mod tests {
         let shape = nushell_schema::shape_of(&schema).unwrap();
 
         let dec = decode_document(json!({"a": "AQ=="}), &shape).unwrap();
-        assert!(dec.as_record().unwrap()["x"].is_nothing());
+        assert!(shape.fills.is_empty(), "{:?}", shape.fills);
+        assert!(dec.as_record().unwrap().get("x").is_none());
         let enc = encode_document(&dec, &shape, &schema).unwrap();
         assert_eq!(enc, json!({"a": "AQ=="}));
         assert!(validator.is_valid(&enc));
+
+        // Defense-in-depth: even when a manually filled shape carries synthetic `x: null`,
+        // `encode_document` still strips `x` jointly with restoring `a`.
+        let mut manual_filled = shape.clone();
+        manual_filled.fills.push(nusage_model::Fill {
+            path: vec!["x".into()],
+            nullable: Vec::new(),
+            tables: Vec::new(),
+        });
+        let dec_manual = decode_document(json!({"a": "AQ=="}), &manual_filled).unwrap();
+        assert!(dec_manual.as_record().unwrap()["x"].is_nothing());
+        let enc_manual = encode_document(&dec_manual, &manual_filled, &schema).unwrap();
+        assert_eq!(enc_manual, json!({"a": "AQ=="}));
+        assert!(validator.is_valid(&enc_manual));
 
         // Joint multi-null case: `then` rejects `a` when `x` is present, so stripping `x` while
         // preserving explicit `y: null` activates `else` and restores `a: "AQ=="` minimally.
@@ -11867,8 +11899,9 @@ mod tests {
             assert_eq!(enc_filled, input, "filled order={order:?}");
             assert!(validator.is_valid(&enc_filled), "filled order={order:?}");
 
-            // Conditional `propertyNames` (under `if`/`then`) where `shape_of` retains fills for
-            // all 7 properties `b..h`.
+            // Conditional `propertyNames` (under `if`/`then`) with `minProperties: 4`: `shape_of`
+            // suppresses synthetic `null` fills for all presence-sensitive nullable fields, while
+            // defense-in-depth manually filled shapes still strip rejected fields order-independently.
             let cond_schema = json!({
                 "type": "object",
                 "properties": props,
@@ -11878,11 +11911,33 @@ mod tests {
             });
             let cond_validator = nushell_schema::validate::Schema::new(&cond_schema).unwrap();
             let cond_shape = nushell_schema::shape_of(&cond_schema).unwrap();
-            assert_eq!(cond_shape.fills.len(), 7, "order={order:?}");
+            assert!(
+                cond_shape.fills.is_empty(),
+                "order={order:?}: {:?}",
+                cond_shape.fills
+            );
             let dec_cond = decode_document(input.clone(), &cond_shape).unwrap();
             let enc_cond = encode_document(&dec_cond, &cond_shape, &cond_schema).unwrap();
             assert_eq!(enc_cond, input, "cond order={order:?}");
             assert!(cond_validator.is_valid(&enc_cond), "cond order={order:?}");
+
+            let mut cond_filled_shape = cond_shape.clone();
+            cond_filled_shape.fills = order
+                .iter()
+                .map(|&name| nusage_model::Fill {
+                    path: vec![name.into()],
+                    nullable: Vec::new(),
+                    tables: Vec::new(),
+                })
+                .collect();
+            let dec_cond_filled = decode_document(input.clone(), &cond_filled_shape).unwrap();
+            let enc_cond_filled =
+                encode_document(&dec_cond_filled, &cond_filled_shape, &cond_schema).unwrap();
+            assert_eq!(enc_cond_filled, input, "cond filled order={order:?}");
+            assert!(
+                cond_validator.is_valid(&enc_cond_filled),
+                "cond filled order={order:?}"
+            );
         }
 
         // Nested `propertyNames` under `properties.nested` (both direct and conditional).
@@ -13369,5 +13424,267 @@ mod tests {
         let enc_int = encode_document(&dec_int, &s_int, &unique_int).unwrap();
         assert_eq!(enc_int, json!([1, 2, null]));
         assert!(v_int.is_valid(&enc_int));
+    }
+
+    #[test]
+    fn re_review_12_blockers_round_trip_soundly() {
+        // Blocker 1: `if.required` + `then.maxProperties` + `else.required` (both alone and in
+        // arrays), `dependentSchemas`, and unconditional `minProperties: 1, maxProperties: 1`
+        // preserve `{"x": null}` and `{"y": null}` without collision.
+        for schema in [
+            json!({
+                "type": "object",
+                "properties": {
+                    "x": {"type": ["string", "null"]},
+                    "y": {"type": ["string", "null"]}
+                },
+                "if": {"required": ["x"]},
+                "then": {"maxProperties": 1},
+                "else": {"required": ["y"]}
+            }),
+            json!({
+                "type": "object",
+                "properties": {
+                    "x": {"type": ["string", "null"]},
+                    "y": {"type": ["string", "null"]}
+                },
+                "dependentSchemas": {
+                    "x": {"maxProperties": 1},
+                    "y": {"maxProperties": 1}
+                }
+            }),
+            json!({
+                "type": "object",
+                "properties": {
+                    "x": {"type": ["string", "null"]},
+                    "y": {"type": ["string", "null"]}
+                },
+                "minProperties": 1,
+                "maxProperties": 1
+            }),
+        ] {
+            let v = nushell_schema::validate::Schema::new(&schema).unwrap();
+            let s = nushell_schema::shape_of(&schema).unwrap();
+            assert!(s.fills.is_empty(), "schema={schema}, fills={:?}", s.fills);
+            let dec_x = decode_document(json!({"x": null}), &s).unwrap();
+            let dec_y = decode_document(json!({"y": null}), &s).unwrap();
+            assert_ne!(dec_x, dec_y, "schema={schema}");
+            let enc_x = encode_document(&dec_x, &s, &schema).unwrap();
+            let enc_y = encode_document(&dec_y, &s, &schema).unwrap();
+            assert_eq!(enc_x, json!({"x": null}), "schema={schema}");
+            assert_eq!(enc_y, json!({"y": null}), "schema={schema}");
+            assert!(v.is_valid(&enc_x), "schema={schema}");
+            assert!(v.is_valid(&enc_y), "schema={schema}");
+        }
+
+        let if_arr_schema = json!({
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "x": {"type": ["string", "null"]},
+                    "y": {"type": ["string", "null"]}
+                },
+                "if": {"required": ["x"]},
+                "then": {"maxProperties": 1},
+                "else": {"required": ["y"]}
+            }
+        });
+        let v_if_arr = nushell_schema::validate::Schema::new(&if_arr_schema).unwrap();
+        let s_if_arr = nushell_schema::shape_of(&if_arr_schema).unwrap();
+        assert!(s_if_arr.fills.is_empty());
+        for doc in [
+            json!([{"x": null}, {"y": null}]),
+            json!([{"y": null}, {"x": null}]),
+        ] {
+            let dec = decode_document(doc.clone(), &s_if_arr).unwrap();
+            let enc = encode_document(&dec, &s_if_arr, &if_arr_schema).unwrap();
+            assert_eq!(enc, doc);
+            assert!(v_if_arr.is_valid(&enc));
+        }
+
+        // Blocker 2: exact integral JSON floats `[9007199254740971.0, 9007199254740970.0]` scale
+        // via exact `i64` arithmetic for `filesize/kB`, `duration/us`, and `datetime/us` without
+        // colliding at `9007199254740970496`.
+        let big_fs_schema = json!({
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+                "type": ["integer", "null"],
+                "x-nu": {"type": "filesize", "unit": "kB"}
+            }
+        });
+        let v_big_fs = nushell_schema::validate::Schema::new(&big_fs_schema).unwrap();
+        let s_big_fs = nushell_schema::shape_of(&big_fs_schema).unwrap();
+        let dec_fs = decode_document(
+            json!([
+                9_007_199_254_740_971.0_f64,
+                9_007_199_254_740_970.0_f64,
+                null
+            ]),
+            &s_big_fs,
+        )
+        .unwrap();
+        let fs_items = dec_fs.as_list().unwrap();
+        assert_eq!(
+            fs_items[0].as_filesize().unwrap().get(),
+            9_007_199_254_740_971_000
+        );
+        assert_eq!(
+            fs_items[1].as_filesize().unwrap().get(),
+            9_007_199_254_740_970_000
+        );
+        assert!(fs_items[2].is_nothing());
+        let enc_fs = encode_document(&dec_fs, &s_big_fs, &big_fs_schema).unwrap();
+        assert_eq!(
+            enc_fs,
+            json!([9_007_199_254_740_971_i64, 9_007_199_254_740_970_i64, null])
+        );
+        assert!(v_big_fs.is_valid(&enc_fs));
+
+        let big_dur_schema = json!({
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+                "type": ["integer", "null"],
+                "x-nu": {"type": "duration", "unit": "us"}
+            }
+        });
+        let v_big_dur = nushell_schema::validate::Schema::new(&big_dur_schema).unwrap();
+        let s_big_dur = nushell_schema::shape_of(&big_dur_schema).unwrap();
+        let dec_dur = decode_document(
+            json!([
+                9_007_199_254_740_971.0_f64,
+                9_007_199_254_740_970.0_f64,
+                null
+            ]),
+            &s_big_dur,
+        )
+        .unwrap();
+        let dur_items = dec_dur.as_list().unwrap();
+        assert_eq!(
+            dur_items[0].as_duration().unwrap(),
+            9_007_199_254_740_971_000
+        );
+        assert_eq!(
+            dur_items[1].as_duration().unwrap(),
+            9_007_199_254_740_970_000
+        );
+        assert!(dur_items[2].is_nothing());
+        let enc_dur = encode_document(&dec_dur, &s_big_dur, &big_dur_schema).unwrap();
+        assert_eq!(
+            enc_dur,
+            json!([9_007_199_254_740_971_i64, 9_007_199_254_740_970_i64, null])
+        );
+        assert!(v_big_dur.is_valid(&enc_dur));
+
+        let big_dt_schema = json!({
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+                "type": ["integer", "null"],
+                "x-nu": {"type": "datetime", "unit": "us"}
+            }
+        });
+        let v_big_dt = nushell_schema::validate::Schema::new(&big_dt_schema).unwrap();
+        let s_big_dt = nushell_schema::shape_of(&big_dt_schema).unwrap();
+        let dec_dt = decode_document(
+            json!([
+                9_007_199_254_740_971.0_f64,
+                9_007_199_254_740_970.0_f64,
+                null
+            ]),
+            &s_big_dt,
+        )
+        .unwrap();
+        let dt_items = dec_dt.as_list().unwrap();
+        assert_eq!(
+            dt_items[0].as_date().unwrap().to_rfc3339(),
+            "2255-06-05T23:47:34.740971+00:00"
+        );
+        assert_eq!(
+            dt_items[1].as_date().unwrap().to_rfc3339(),
+            "2255-06-05T23:47:34.740970+00:00"
+        );
+        assert!(dt_items[2].is_nothing());
+        let enc_dt = encode_document(&dec_dt, &s_big_dt, &big_dt_schema).unwrap();
+        assert_eq!(
+            enc_dt,
+            json!([9_007_199_254_740_971_i64, 9_007_199_254_740_970_i64, null])
+        );
+        assert!(v_big_dt.is_valid(&enc_dt));
+
+        // Blocker 2b: `type: "number"` `x-nu` with `minimum: 9007199254740971` stays lossless
+        // `number` without quantization.
+        let num_min_big = json!({
+            "type": "number",
+            "minimum": 9_007_199_254_740_971_i64,
+            "x-nu": {"type": "filesize", "unit": "kB"}
+        });
+        let v_nmb = nushell_schema::validate::Schema::new(&num_min_big).unwrap();
+        let s_nmb = nushell_schema::shape_of(&num_min_big).unwrap();
+        assert_eq!(s_nmb.ty.0, "number");
+        assert!(s_nmb.conversions.is_empty());
+        let dec_nmb = decode_document(json!(9_007_199_254_740_971.0_f64), &s_nmb).unwrap();
+        let enc_nmb = encode_document(&dec_nmb, &s_nmb, &num_min_big).unwrap();
+        assert!(v_nmb.is_valid(&enc_nmb));
+
+        // Blocker 3: `contains: {"format": "hostname"}` (direct and via `$ref: "#ends"`) keeps
+        // `["AQ", "AQ=="]` and `["AQ==", "AQ"]` lossless, and multi-format `allOf` keeps plain
+        // `string` without falsely erroring.
+        for schema in [
+            json!({
+                "type": "array",
+                "items": {"type": "string", "contentEncoding": "base64url"},
+                "contains": {"format": "hostname"},
+                "maxContains": 1
+            }),
+            json!({
+                "$defs": {"h": {"$anchor": "ends", "format": "hostname"}},
+                "type": "array",
+                "items": {"type": "string", "contentEncoding": "base64url"},
+                "contains": {"$ref": "#ends"},
+                "maxContains": 1
+            }),
+        ] {
+            let v = nushell_schema::validate::Schema::new(&schema).unwrap();
+            let s = nushell_schema::shape_of(&schema).unwrap();
+            assert_eq!(s.ty.0, "list<string>");
+            assert!(s.conversions.is_empty());
+            for doc in [json!(["AQ", "AQ=="]), json!(["AQ==", "AQ"])] {
+                let dec = decode_document(doc.clone(), &s).unwrap();
+                let enc = encode_document(&dec, &s, &schema).unwrap();
+                assert_eq!(enc, doc, "schema={schema}");
+                assert!(v.is_valid(&enc), "schema={schema}");
+            }
+        }
+
+        let dt_idn = json!({
+            "type": "string",
+            "format": "date-time",
+            "allOf": [{"format": "idn-hostname"}]
+        });
+        let v_dt_idn = nushell_schema::validate::Schema::new(&dt_idn).unwrap();
+        let s_dt_idn = nushell_schema::shape_of(&dt_idn).unwrap();
+        assert_eq!(s_dt_idn.ty.0, "string");
+        assert!(s_dt_idn.conversions.is_empty());
+        let dec_dt_idn = decode_document(json!("2024-01-01T00:00:00Z"), &s_dt_idn).unwrap();
+        let enc_dt_idn = encode_document(&dec_dt_idn, &s_dt_idn, &dt_idn).unwrap();
+        assert_eq!(enc_dt_idn, json!("2024-01-01T00:00:00Z"));
+        assert!(v_dt_idn.is_valid(&enc_dt_idn));
+
+        let dur_host = json!({
+            "type": "string",
+            "format": "duration",
+            "allOf": [{"format": "hostname"}]
+        });
+        let v_dur_host = nushell_schema::validate::Schema::new(&dur_host).unwrap();
+        let s_dur_host = nushell_schema::shape_of(&dur_host).unwrap();
+        assert_eq!(s_dur_host.ty.0, "string");
+        assert!(s_dur_host.conversions.is_empty());
+        let dec_dh = decode_document(json!("PT1S"), &s_dur_host).unwrap();
+        let enc_dh = encode_document(&dec_dh, &s_dur_host, &dur_host).unwrap();
+        assert_eq!(enc_dh, json!("PT1S"));
+        assert!(v_dur_host.is_valid(&enc_dh));
     }
 }

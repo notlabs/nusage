@@ -1048,6 +1048,9 @@ const ISO_DURATION_CONVERT: &str = r#"do { let __s = $in; let __m = ($__s | pars
 /// Inline Nushell expression decoding a base64url string on `$in`, accepting valid RFC 4648 padded or unpadded forms while rejecting malformed padding.
 const BASE64URL_DECODE: &str = r#"do { let __b = $in; if ($__b | str contains "=") { $__b | decode base64 --url } else { $__b | decode base64 --url --nopad } }"#;
 
+/// Inline Nushell expression normalizing any exact integral float representable in `i64` to an `int` before unit scaling so values scale with exact 64-bit integer arithmetic rather than lossy `f64` multiplication.
+const INTEGRAL_FLOAT_TO_INT: &str = r#"do { let __n = $in; if ($__n | describe) == "float" and (($__n mod 1) | into string) in ["0", "-0"] { let __i = ($__n | into int); if $__i != 9223372036854775807 and (($__n - ($__i | into float)) | into string) in ["0", "-0"] { $__i } else { $__n } } else { $__n } }"#;
+
 fn leaf_conversion_expr(value: Expr, ty: &str, unit: Option<&str>) -> Result<Expr, SyntaxError> {
     match (ty, unit) {
         ("base64", _) => Ok(Expr::Pipeline(vec![value, call("decode base64", vec![])?])),
@@ -1061,6 +1064,7 @@ fn leaf_conversion_expr(value: Expr, ty: &str, unit: Option<&str>) -> Result<Exp
         ])),
         ("duration", Some(unit)) => Ok(Expr::Pipeline(vec![
             value,
+            Expr::Raw(INTEGRAL_FLOAT_TO_INT.to_string()),
             call(
                 "into duration",
                 vec![Expr::Str("--unit".into()), Expr::Str(unit.to_string())],
@@ -1075,6 +1079,7 @@ fn leaf_conversion_expr(value: Expr, ty: &str, unit: Option<&str>) -> Result<Exp
             op: Infix::Add,
             rhs: Box::new(Expr::Group(Box::new(Expr::Pipeline(vec![
                 value,
+                Expr::Raw(INTEGRAL_FLOAT_TO_INT.to_string()),
                 call(
                     "into duration",
                     vec![Expr::Str("--unit".into()), Expr::Str(unit.to_string())],
@@ -1082,7 +1087,10 @@ fn leaf_conversion_expr(value: Expr, ty: &str, unit: Option<&str>) -> Result<Exp
             ])))),
         }),
         ("filesize", Some(unit)) => Ok(Expr::Infix {
-            lhs: Box::new(value),
+            lhs: Box::new(Expr::Group(Box::new(Expr::Pipeline(vec![
+                value,
+                Expr::Raw(INTEGRAL_FLOAT_TO_INT.to_string()),
+            ])))),
             op: Infix::Mul,
             rhs: Box::new(Expr::Raw(format!("1{unit}"))),
         }),

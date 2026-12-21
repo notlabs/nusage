@@ -122,7 +122,9 @@ pub enum Error {
         ty: String,
     },
     /// A `$ref` into another document.
-    #[error("{place}: `$ref` {reference:?} is not local; only `#/...` is followed")]
+    #[error(
+        "{place}: `$ref` {reference:?} is not local; only local `#/...` pointers and `#<anchor>` references are followed"
+    )]
     ForeignReference {
         /// Where in the value.
         place: String,
@@ -338,8 +340,8 @@ struct MergedNode {
     enum_values: Option<Vec<Json>>,
     const_value: Option<Json>,
     x_nu: Option<Json>,
-    format: Option<String>,
-    content_encoding: Option<String>,
+    formats: Vec<String>,
+    content_encodings: Vec<String>,
     unions: Vec<ScopedUnion>,
     properties: Option<Vec<(String, SchemaExpr)>>,
     has_additional_properties: bool,
@@ -1338,8 +1340,8 @@ impl Reader<'_> {
                 values.retain(|v| value_matches_json_type(v, ty));
             }
             if ty != "string" {
-                one.format = None;
-                one.content_encoding = None;
+                one.formats.clear();
+                one.content_encodings.clear();
             }
             if ty != "object" {
                 one.properties = None;
@@ -1389,21 +1391,34 @@ impl Reader<'_> {
     }
 
     fn string_conversion_kind(merged: &MergedNode) -> Option<(&'static str, &'static str)> {
-        if let Some(format) = merged.format.as_deref() {
-            match format {
-                "date-time" => return Some(("datetime", "datetime")),
-                "duration" => return Some(("iso-duration", "duration")),
-                _ => {}
+        let mut conv: Option<(&'static str, &'static str)> = None;
+        for format in &merged.formats {
+            let candidate = match format.as_str() {
+                "date-time" => Some(("datetime", "datetime")),
+                "duration" => Some(("iso-duration", "duration")),
+                _ => None,
+            };
+            if let Some(c) = candidate {
+                if conv.is_some_and(|prev| prev != c) {
+                    return None;
+                }
+                conv = Some(c);
             }
         }
-        if let Some(encoding) = merged.content_encoding.as_deref() {
-            match encoding {
-                "base64" => return Some(("base64", "binary")),
-                "base64url" => return Some(("base64url", "binary")),
-                _ => {}
+        for encoding in &merged.content_encodings {
+            let candidate = match encoding.as_str() {
+                "base64" => Some(("base64", "binary")),
+                "base64url" => Some(("base64url", "binary")),
+                _ => None,
+            };
+            if let Some(c) = candidate {
+                if conv.is_some_and(|prev| prev != c) {
+                    return None;
+                }
+                conv = Some(c);
             }
         }
-        None
+        conv
     }
 
     /// Whether a string conversion maps multiple distinct JSON wire spellings onto the same native Nushell value.
@@ -1432,10 +1447,24 @@ impl Reader<'_> {
         }
         let uncond_objs = &containers.uncond;
         let branch_objs = &containers.branch;
+        let own_format = match conv_ty {
+            "datetime" => Some("date-time"),
+            "iso-duration" => Some("duration"),
+            _ => None,
+        };
+        let own_encoding = match conv_ty {
+            "base64url" => Some("base64url"),
+            _ => None,
+        };
         let has_string_spelling_kw = |obj: &serde_json::Map<String, Json>| {
             obj.contains_key("pattern")
                 || obj.contains_key("minLength")
                 || obj.contains_key("maxLength")
+                || obj.contains_key("contentMediaType")
+                || obj.get("format").is_some_and(|v| v.as_str() != own_format)
+                || obj
+                    .get("contentEncoding")
+                    .is_some_and(|v| v.as_str() != own_encoding)
         };
         if uncond_objs
             .iter()
@@ -1517,14 +1546,10 @@ impl Reader<'_> {
         }
         let has_uncond_quantization_kw = |obj: &serde_json::Map<String, Json>| {
             obj.contains_key("multipleOf")
+                || obj.contains_key("minimum")
+                || obj.contains_key("maximum")
                 || obj.contains_key("exclusiveMinimum")
                 || obj.contains_key("exclusiveMaximum")
-                || obj
-                    .get("minimum")
-                    .is_some_and(|v| !is_safe_exact_integer_json(v))
-                || obj
-                    .get("maximum")
-                    .is_some_and(|v| !is_safe_exact_integer_json(v))
         };
         if containers
             .uncond
@@ -1762,8 +1787,8 @@ impl Reader<'_> {
         let mut enum_values: Option<Vec<Json>> = None;
         let mut const_value: Option<Json> = None;
         let mut x_nu: Option<Json> = None;
-        let mut format: Option<String> = None;
-        let mut content_encoding: Option<String> = None;
+        let mut formats: Vec<String> = Vec::new();
+        let mut content_encodings: Vec<String> = Vec::new();
         let mut unions: Vec<ScopedUnion> = Vec::new();
 
         for branch in branches {
@@ -1878,21 +1903,17 @@ impl Reader<'_> {
                         Some(_) => return Err(unsatisfiable("x-nu")),
                     },
                     "format" => {
-                        if let Some(s) = value.as_str() {
-                            match &format {
-                                None => format = Some(s.to_string()),
-                                Some(before) if before == s => {}
-                                Some(_) => return Err(unsatisfiable("format")),
-                            }
+                        if let Some(s) = value.as_str()
+                            && !formats.iter().any(|existing| existing == s)
+                        {
+                            formats.push(s.to_string());
                         }
                     }
                     "contentEncoding" => {
-                        if let Some(s) = value.as_str() {
-                            match &content_encoding {
-                                None => content_encoding = Some(s.to_string()),
-                                Some(before) if before == s => {}
-                                Some(_) => return Err(unsatisfiable("contentEncoding")),
-                            }
+                        if let Some(s) = value.as_str()
+                            && !content_encodings.iter().any(|existing| existing == s)
+                        {
+                            content_encodings.push(s.to_string());
                         }
                     }
                     "anyOf" | "oneOf" => {
@@ -2295,8 +2316,8 @@ impl Reader<'_> {
             enum_values,
             const_value,
             x_nu,
-            format,
-            content_encoding,
+            formats,
+            content_encodings,
             unions,
             properties,
             has_additional_properties,
@@ -2403,8 +2424,8 @@ impl Reader<'_> {
                         enum_values: None,
                         const_value: None,
                         x_nu: None,
-                        format: None,
-                        content_encoding: None,
+                        formats: Vec::new(),
+                        content_encodings: Vec::new(),
                         unions: Vec::new(),
                         properties: None,
                         has_additional_properties: false,
@@ -3928,12 +3949,28 @@ impl Reader<'_> {
         out
     }
 
-    fn object_inspects_property_presence(obj: &serde_json::Map<String, Json>, name: &str) -> bool {
-        if obj.contains_key("minProperties")
-            || obj.contains_key("maxProperties")
-            || obj.contains_key("propertyNames")
-        {
+    fn object_inspects_property_presence(&self, b: &ScopedBranch, name: &str) -> bool {
+        let obj = &b.object;
+        if obj.contains_key("minProperties") || obj.contains_key("maxProperties") {
             return true;
+        }
+        if let Some(pn) = obj.get("propertyNames") {
+            let active_res = if embedded_resource_id(obj).is_some() {
+                b.pointer.as_str()
+            } else {
+                b.resource_ptr.as_str()
+            };
+            let mut visited = std::collections::HashSet::new();
+            if self.eval_property_name_schema(
+                pn,
+                &format!("{}/propertyNames", b.pointer),
+                active_res,
+                name,
+                &mut visited,
+            ) != Some(true)
+            {
+                return true;
+            }
         }
         if obj
             .get("required")
@@ -4541,9 +4578,11 @@ impl Reader<'_> {
                     }) || branch_null;
                     let presence_sensitive = (place.in_unique_array
                         || has_opaque_ref
-                        || presence_objs
+                        || uncond_objs
                             .iter()
-                            .any(|b| Self::object_inspects_property_presence(&b.object, name))
+                            .chain(&branch_objs)
+                            .chain(&presence_objs)
+                            .any(|b| self.object_inspects_property_presence(b, name))
                         || branch_objs.iter().chain(&presence_objs).any(|b| {
                             self.object_property_constraint_can_reject_null(b, name, place)
                         }))
@@ -6126,13 +6165,23 @@ mod tests {
         // Branches that cannot all hold.
         for schema in [
             r#"{"allOf": [{"type": "string"}, {"type": "integer"}]}"#,
-            r#"{"allOf": [{"type": "string", "format": "date-time"}, {"type": "string", "format": "email"}]}"#,
+            r#"{"allOf": [{"type": "string", "const": "a"}, {"type": "string", "const": "b"}]}"#,
+            r#"{"allOf": [{"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}, {"type": "integer", "x-nu": {"type": "duration", "unit": "sec"}}]}"#,
         ] {
             assert!(
                 matches!(shape(schema), Err(Error::Unsatisfiable { .. })),
                 "{schema}"
             );
         }
+        // Multiple `format` constraints across `allOf` are not inherently mutually exclusive
+        // (e.g. `duration` + `hostname` accepts `"P1D"`, `date-time` + `regex` accepts timestamps)
+        // and decline lossy conversion to plain lossless `string`.
+        let multi_fmt = shape(
+            r#"{"allOf": [{"type": "string", "format": "date-time"}, {"type": "string", "format": "email"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(multi_fmt.ty.0, "string");
+        assert!(multi_fmt.conversions.is_empty());
         // A branch naming itself adds nothing the second time round.
         let cyclic = r##"{"$defs": {"Node": {"allOf": [{"$ref": "#/$defs/Node"}, {"type": "object",
             "required": ["next"], "properties": {"next": {"$ref": "#/$defs/Node"}}}]}},
@@ -7566,8 +7615,7 @@ mod tests {
             }
             let schema = serde_json::json!({
                 "type": "object",
-                "properties": props,
-                "minProperties": 4,
+                "properties": props.clone(),
                 "propertyNames": {"pattern": "^[bdfh]$"}
             });
             let s = shape_of(&schema).unwrap();
@@ -7578,6 +7626,17 @@ mod tests {
             for rejected in ["c", "e", "g"] {
                 assert!(!fill_names.contains(&rejected), "{order:?}: {fill_names:?}");
             }
+
+            // Adding `minProperties: 4` makes all nullable optional fields presence-sensitive,
+            // so none receive synthetic `null` fills.
+            let schema_with_min = serde_json::json!({
+                "type": "object",
+                "properties": props,
+                "minProperties": 4,
+                "propertyNames": {"pattern": "^[bdfh]$"}
+            });
+            let s_min = shape_of(&schema_with_min).unwrap();
+            assert!(s_min.fills.is_empty(), "{order:?}: {:?}", s_min.fills);
         }
 
         // Nested `propertyNames` and `enum`/`minLength`/`not` constraints likewise omit rejected
@@ -8582,17 +8641,34 @@ mod tests {
         }
 
         // Precision checks:
-        // 1. Plain unconstrained `type: "number"` `x-nu` (and integer `minimum: 0`) still convert.
+        // 1. Plain unconstrained `type: "number"` `x-nu` still converts, while any numeric bound
+        //    (including integer `minimum: 0` or `minimum: 9007199254740971`) keeps `type: "number"`
+        //    plain `number` and `type: "integer"` with `minimum: 0` still converts natively.
         let plain_num =
             shape(r#"{"type":"number","x-nu":{"type":"duration","unit":"sec"}}"#).unwrap();
         assert_eq!(plain_num.ty.0, "duration");
         assert_eq!(plain_num.conversions.len(), 1);
 
-        let nonneg_num =
-            shape(r#"{"type":"number","minimum":0,"x-nu":{"type":"duration","unit":"sec"}}"#)
+        for bounded_num in [
+            r#"{"type":"number","minimum":0,"x-nu":{"type":"duration","unit":"sec"}}"#,
+            r#"{"type":"number","maximum":10,"x-nu":{"type":"duration","unit":"sec"}}"#,
+            r#"{"type":"number","minimum":9007199254740971,"x-nu":{"type":"filesize","unit":"kB"}}"#,
+            r#"{"type":"number","maximum":9007199254740971,"x-nu":{"type":"filesize","unit":"kB"}}"#,
+        ] {
+            let s = shape(bounded_num).unwrap();
+            assert_eq!(s.ty.0, "number", "{bounded_num}");
+            assert!(
+                s.conversions.is_empty(),
+                "{bounded_num}: {:?}",
+                s.conversions
+            );
+        }
+
+        let nonneg_int =
+            shape(r#"{"type":"integer","minimum":0,"x-nu":{"type":"duration","unit":"sec"}}"#)
                 .unwrap();
-        assert_eq!(nonneg_num.ty.0, "duration");
-        assert_eq!(nonneg_num.conversions.len(), 1);
+        assert_eq!(nonneg_int.ty.0, "duration");
+        assert_eq!(nonneg_int.conversions.len(), 1);
 
         // 2. Nullable integer `x-nu` under `uniqueItems: true` stays provably injective and converts!
         let unique_int = shape(
@@ -8611,5 +8687,244 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn re_review_12_presence_constraints_scaled_bounds_asserted_formats_and_foreign_ref_wording() {
+        // Blocker 1: conditional (`if`/`then`/`else`, `dependentSchemas`, `oneOf`) and
+        // unconditional (`minProperties`/`maxProperties`, `dependentRequired`) presence
+        // constraints suppress synthetic `null` fills on nullable optional properties, both at
+        // root and inside arrays.
+        for presence_schema in [
+            r#"{
+                "type": "object",
+                "properties": {
+                    "x": {"type": ["string", "null"]},
+                    "y": {"type": ["string", "null"]}
+                },
+                "if": {"required": ["x"]},
+                "then": {"maxProperties": 1},
+                "else": {"required": ["y"]}
+            }"#,
+            r#"{
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "x": {"type": ["string", "null"]},
+                        "y": {"type": ["string", "null"]}
+                    },
+                    "if": {"required": ["x"]},
+                    "then": {"maxProperties": 1},
+                    "else": {"required": ["y"]}
+                }
+            }"#,
+            r#"{
+                "type": "object",
+                "properties": {
+                    "x": {"type": ["string", "null"]},
+                    "y": {"type": ["string", "null"]}
+                },
+                "dependentSchemas": {
+                    "x": {"maxProperties": 1},
+                    "y": {"maxProperties": 1}
+                }
+            }"#,
+            r#"{
+                "type": "object",
+                "properties": {
+                    "x": {"type": ["string", "null"]},
+                    "y": {"type": ["string", "null"]}
+                },
+                "minProperties": 1,
+                "maxProperties": 1
+            }"#,
+            r#"{
+                "type": "object",
+                "properties": {
+                    "x": {"type": ["string", "null"]},
+                    "y": {"type": ["string", "null"]}
+                },
+                "dependentRequired": {"x": ["y"]}
+            }"#,
+            r#"{
+                "type": "object",
+                "properties": {
+                    "x": {"type": ["string", "null"]},
+                    "y": {"type": ["string", "null"]}
+                },
+                "oneOf": [{"required": ["x"]}, {"required": ["y"]}]
+            }"#,
+        ] {
+            let s = shape(presence_schema).unwrap();
+            assert!(s.fills.is_empty(), "{presence_schema}: {:?}", s.fills);
+        }
+
+        // Blocker 1 benign controls: unrelated `required`, unrelated `dependentRequired` /
+        // `dependentSchemas`, and plain optional nullable `properties` still fill `x`.
+        for benign in [
+            r#"{
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": {"type": "integer"},
+                    "x": {"type": ["string", "null"]}
+                }
+            }"#,
+            r#"{
+                "type": "object",
+                "properties": {
+                    "a": {"type": "string"},
+                    "b": {"type": "string"},
+                    "x": {"type": ["string", "null"]}
+                },
+                "dependentRequired": {"a": ["b"]}
+            }"#,
+            r#"{
+                "type": "object",
+                "properties": {
+                    "a": {"type": "string"},
+                    "b": {"type": "string"},
+                    "x": {"type": ["string", "null"]}
+                },
+                "dependentSchemas": {"a": {"required": ["b"]}}
+            }"#,
+        ] {
+            let s = shape(benign).unwrap();
+            assert!(
+                s.fills.iter().any(|f| f.path == ["x"]),
+                "{benign}: expected `x` fill, got {:?}",
+                s.fills
+            );
+        }
+
+        // Blocker 2: scaled nullable integer `x-nu` under `uniqueItems: true` converts natively,
+        // while `type: "number"` `x-nu` with any numeric bound (`minimum: 9007199254740971`,
+        // `minimum: 1`) stays plain `number`.
+        for (schema_src, expected_ty, expected_conv) in [
+            (
+                r#"{"type":"array","uniqueItems":true,"items":{"type":["integer","null"],"x-nu":{"type":"filesize","unit":"kB"}}}"#,
+                "list<oneof<filesize, nothing>>",
+                Some("filesize"),
+            ),
+            (
+                r#"{"type":"array","uniqueItems":true,"items":{"type":["integer","null"],"x-nu":{"type":"duration","unit":"us"}}}"#,
+                "list<oneof<duration, nothing>>",
+                Some("duration"),
+            ),
+            (
+                r#"{"type":"array","uniqueItems":true,"items":{"type":["integer","null"],"x-nu":{"type":"datetime","unit":"us"}}}"#,
+                "list<oneof<datetime, nothing>>",
+                Some("datetime"),
+            ),
+            (
+                r#"{"type":"number","minimum":9007199254740971,"x-nu":{"type":"filesize","unit":"kB"}}"#,
+                "number",
+                None,
+            ),
+            (
+                r#"{"type":"number","minimum":1,"x-nu":{"type":"filesize","unit":"b"}}"#,
+                "number",
+                None,
+            ),
+        ] {
+            let s = shape(schema_src).unwrap();
+            assert_eq!(s.ty.0, expected_ty, "{schema_src}");
+            match expected_conv {
+                Some(kind) => {
+                    assert_eq!(s.conversions.len(), 1, "{schema_src}");
+                    assert_eq!(s.conversions[0].ty, kind, "{schema_src}");
+                }
+                None => assert!(
+                    s.conversions.is_empty(),
+                    "{schema_src}: {:?}",
+                    s.conversions
+                ),
+            }
+        }
+
+        // Blocker 3: asserted `format` (and `contentEncoding`/`contentMediaType`) constraints that
+        // differ from the leaf's own converted format/encoding keep many-to-one string leaves as
+        // plain lossless `string`.
+        for (schema_src, expected_ty) in [
+            (
+                r#"{"type":"array","items":{"type":"string","contentEncoding":"base64url"},"contains":{"format":"hostname"},"maxContains":1}"#,
+                "list<string>",
+            ),
+            (
+                r##"{"$defs":{"h":{"$anchor":"ends","format":"hostname"}},"type":"array","items":{"type":"string","contentEncoding":"base64url"},"contains":{"$ref":"#ends"},"maxContains":1}"##,
+                "list<string>",
+            ),
+            (
+                r#"{"type":"string","format":"date-time","allOf":[{"format":"idn-hostname"}]}"#,
+                "string",
+            ),
+            (
+                r#"{"type":"string","format":"duration","allOf":[{"format":"hostname"}]}"#,
+                "string",
+            ),
+            (
+                r#"{"type":"string","format":"date-time","allOf":[{"format":"regex"}]}"#,
+                "string",
+            ),
+            (
+                r#"{"type":"string","contentEncoding":"base64url","format":"hostname"}"#,
+                "string",
+            ),
+            (
+                r#"{"type":"string","contentEncoding":"base64url","contentMediaType":"application/octet-stream"}"#,
+                "string",
+            ),
+            (
+                r#"{"type":"string","format":"date-time","contentEncoding":"base64"}"#,
+                "string",
+            ),
+        ] {
+            let s = shape(schema_src).unwrap();
+            assert_eq!(s.ty.0, expected_ty, "{schema_src}");
+            assert!(
+                s.conversions.is_empty(),
+                "{schema_src}: unexpected conversions {:?}",
+                s.conversions
+            );
+        }
+
+        // Blocker 3 benign controls: plain `format: "date-time"`, `format: "duration"`,
+        // `contentEncoding: "base64url"`, and `contains` repeating the leaf's own format still
+        // convert natively.
+        for (schema_src, expected_ty, expected_conv) in [
+            (
+                r#"{"type":"string","format":"date-time"}"#,
+                "datetime",
+                "datetime",
+            ),
+            (
+                r#"{"type":"string","format":"duration"}"#,
+                "duration",
+                "iso-duration",
+            ),
+            (
+                r#"{"type":"string","contentEncoding":"base64url"}"#,
+                "binary",
+                "base64url",
+            ),
+            (
+                r#"{"type":"array","items":{"type":"string","format":"date-time"},"contains":{"format":"date-time"}}"#,
+                "list<datetime>",
+                "datetime",
+            ),
+        ] {
+            let s = shape(schema_src).unwrap();
+            assert_eq!(s.ty.0, expected_ty, "{schema_src}");
+            assert_eq!(s.conversions.len(), 1, "{schema_src}");
+            assert_eq!(s.conversions[0].ty, expected_conv, "{schema_src}");
+        }
+
+        // Non-blocking note: foreign `$ref` diagnostic accurately names `#/...` pointers and
+        // `#<anchor>` references.
+        let err = shape(r#"{"$ref": "https://example.test/other.json"}"#).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("#/..."), "{msg}");
+        assert!(msg.contains("#<anchor>"), "{msg}");
     }
 }
