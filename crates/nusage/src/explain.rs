@@ -292,6 +292,7 @@ pub(crate) fn script(
         false,
     )?
     .for_binding();
+    route.check_supplied_mount_cycles()?;
     let spec_completers: BTreeMap<String, usage::SpecComplete> = route
         .assembled
         .spec

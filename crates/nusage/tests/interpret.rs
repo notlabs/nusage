@@ -4971,3 +4971,87 @@ fn unix_socketpair_stdin_is_accepted_as_stream() {
 
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn bool_value_bare_switch_default_if_provenance_and_external_materialization() {
+    // 1. Bare-switch compatibility for generated `bool_value` flag (`--trace`, `--trace=false`, omitted).
+    let dir1 = scripts(&[
+        (
+            "pack.nu",
+            "#!/usr/bin/env nus\n#USAGE flag \"--trace\" bool_value=#true\n'ran' | save --force mark.txt\n$usage | to nuon\n",
+        ),
+        ("caller.nu", ""),
+    ]);
+    generate_example(&dir1, "pack.nu");
+    let expected_bool =
+        |val: bool| serde_json::json!({"cmd": [], "args": {}, "flags": {"trace": val}});
+    check_pack_call(&dir1, &[], &[], Some(&expected_bool(false)));
+    check_pack_call(&dir1, &["--trace"], &[], Some(&expected_bool(true)));
+    check_pack_call(&dir1, &["--trace=true"], &[], Some(&expected_bool(true)));
+    check_pack_call(&dir1, &["--trace=false"], &[], Some(&expected_bool(false)));
+    std::fs::remove_dir_all(dir1).unwrap();
+
+    // 2. Replay preserves `default_if` provenance: `--json` alone triggers `default_if` `"pretty"`
+    //    without triggering `requires_if "pretty" "--indent"`, while explicit `"pretty"` still requires `--indent`.
+    let dir2 = scripts(&[(
+        "pack.nu",
+        r#"#!/usr/bin/env nus
+#USAGE flag "--json"
+#USAGE flag "--style <style>" {
+#USAGE     default_if "--json" "pretty"
+#USAGE     requires_if "pretty" "--indent"
+#USAGE }
+#USAGE flag "--indent <n>"
+$usage | to nuon
+"#,
+    )]);
+    let parsed = nusage::parse(&dir2.join("pack.nu"), &["--json".into()]).unwrap();
+    let nusage::Parsed::Record(rec) = parsed else {
+        panic!("expected Parsed::Record for --json alone");
+    };
+    let rec_json = nusage_plugin::value::to_json(&rec).unwrap();
+    assert_eq!(rec_json["flags"]["style"], "pretty");
+    assert!(replay_pack(&dir2, &rec_json).status.success());
+
+    let explicit_pretty = serde_json::json!({
+        "cmd": [],
+        "args": {},
+        "flags": {"json": false, "style": "pretty", "indent": null}
+    });
+    assert!(!replay_pack(&dir2, &explicit_pretty).status.success());
+    std::fs::remove_dir_all(dir2).unwrap();
+
+    // 3. `external: []` is materialized consistently across interpretation, generation, and replay.
+    let dir3 = scripts(&[
+        (
+            "pack.nu",
+            r#"#!/usr/bin/env nus
+#USAGE external_subcommand #true
+#USAGE flag "--verbose"
+'ran' | save --force mark.txt
+$usage | to nuon
+"#,
+        ),
+        ("caller.nu", ""),
+    ]);
+    generate_example(&dir3, "pack.nu");
+    let expected_ext = serde_json::json!({
+        "cmd": [],
+        "args": {},
+        "flags": {"verbose": false},
+        "external": []
+    });
+    check_pack_call(&dir3, &[], &[], Some(&expected_ext));
+    let replay_empty = replay_pack(
+        &dir3,
+        &serde_json::json!({"args": {}, "flags": {"verbose": false}}),
+    );
+    assert!(replay_empty.status.success(), "{replay_empty:?}");
+    let report: nusage_nu::plan::PlanReport = serde_json::from_slice(&replay_empty.stdout).unwrap();
+    assert!(
+        report.partial_eval.residual_script.contains("external: []"),
+        "{}",
+        report.partial_eval.residual_script
+    );
+    std::fs::remove_dir_all(dir3).unwrap();
+}

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -30,8 +30,8 @@ pub struct Header {
 }
 
 impl Header {
-    /// Iterate the command's own nodes followed by nodes expanded from `include` and `#MISE extends`, including clause members.
-    pub fn all_nodes(&self) -> impl Iterator<Item = &HeaderNode> {
+    /// Iterate the command's own nodes followed by nodes expanded from `include`, `#MISE extends`, and `mount`, including clause members.
+    pub fn all_nodes(&self) -> impl DoubleEndedIterator<Item = &HeaderNode> {
         self.nodes
             .iter()
             .chain(&self.extra_nodes)
@@ -39,12 +39,12 @@ impl Header {
     }
 
     /// Iterate command-level nodes (excluding members nested inside `clause` blocks).
-    pub fn command_nodes(&self) -> impl Iterator<Item = &HeaderNode> {
+    pub fn command_nodes(&self) -> impl DoubleEndedIterator<Item = &HeaderNode> {
         self.nodes.iter().chain(&self.extra_nodes)
     }
 
     /// Iterate parameter nodes nested inside `clause` blocks.
-    pub fn clause_nodes(&self) -> impl Iterator<Item = &HeaderNode> {
+    pub fn clause_nodes(&self) -> impl DoubleEndedIterator<Item = &HeaderNode> {
         self.nodes
             .iter()
             .chain(&self.extra_nodes)
@@ -481,11 +481,12 @@ pub fn own_output_type_in(path: &Path, texts: &Texts) -> Option<String> {
         (path.to_path_buf(), kdl)
     };
     let spec_dir = spec_path.parent().unwrap_or(Path::new("."));
-    let mut visited = BTreeSet::new();
+    let mut stack = Vec::new();
     if let Ok(abs) = std::path::absolute(&spec_path) {
-        visited.insert(abs);
+        stack.push(abs);
     }
-    let inlined = inline_template_includes(&raw_kdl, spec_dir, texts, &mut visited);
+    let inlined =
+        inline_template_includes(&raw_kdl, spec_dir, &spec_path, texts, &mut stack).ok()?;
     let doc: KdlDocument = inlined.parse().ok()?;
     let mut by_name: Vec<(String, Option<String>, bool, bool, bool)> = Vec::new();
     for node in doc.nodes() {
@@ -600,7 +601,11 @@ fn rewrite_relative_schema_paths(doc: &mut KdlDocument, inc_dir: &Path) {
                 if candidate.is_file() {
                     let abs = std::path::absolute(&candidate).unwrap_or(candidate);
                     if let Some(abs_str) = abs.to_str() {
-                        *entry.value_mut() = usage::kdl::KdlValue::String(abs_str.to_string());
+                        let val = usage::kdl::KdlValue::String(abs_str.to_string());
+                        if let Some(fmt) = entry.format_mut() {
+                            fmt.value_repr = val.to_string();
+                        }
+                        *entry.value_mut() = val;
                     }
                 }
             }
@@ -619,13 +624,15 @@ pub(crate) fn doc_has_includes(doc: &KdlDocument) -> bool {
 }
 
 /// Recursively inline `include file="..."` nodes inside `doc`, including inside `cmd { ... }` blocks.
-/// Returns `true` if any `include` was expanded.
+/// Tracks the active recursion `stack` so cyclic includes return a clean diagnostic while diamond includes succeed.
+/// Returns `Ok(true)` if any `include` was expanded.
 pub(crate) fn inline_includes_in_doc(
     doc: &mut KdlDocument,
     base_dir: &Path,
+    owner: &Path,
     texts: &Texts,
-    visited: &mut BTreeSet<PathBuf>,
-) -> bool {
+    stack: &mut Vec<PathBuf>,
+) -> Result<bool, Diagnostic> {
     let mut changed = false;
     let mut out = Vec::with_capacity(doc.nodes().len());
     for mut node in std::mem::take(doc.nodes_mut()) {
@@ -643,41 +650,49 @@ pub(crate) fn inline_includes_in_doc(
                 base_dir.join(p)
             };
             let target = std::path::absolute(&joined).unwrap_or(joined);
-            if visited.insert(target.clone()) {
-                let inc_text = texts
-                    .get(&target)
-                    .cloned()
-                    .or_else(|| fs::read_to_string(&target).ok());
-                if let Some(inc_text) = inc_text
-                    && let Ok(mut inc_doc) = inc_text.parse::<KdlDocument>()
-                {
-                    let inc_dir = target.parent().unwrap_or(base_dir);
-                    if inc_dir != base_dir {
-                        rewrite_relative_schema_paths(&mut inc_doc, inc_dir);
-                    }
-                    inline_includes_in_doc(&mut inc_doc, inc_dir, texts, visited);
-                    for mut inc_node in inc_doc.nodes_mut().drain(..) {
-                        ensure_node_newline(&mut inc_node);
-                        out.push(inc_node);
-                    }
-                    changed = true;
-                    continue;
+            if let Some(pos) = stack.iter().position(|seen| seen == &target) {
+                let chain = stack[pos..]
+                    .iter()
+                    .chain(std::iter::once(&target))
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(" -> ");
+                return Err(Diagnostic::new(owner, format!("cyclic include: {chain}")));
+            }
+            let inc_text = texts
+                .get(&target)
+                .cloned()
+                .or_else(|| fs::read_to_string(&target).ok());
+            if let Some(inc_text) = inc_text
+                && let Ok(mut inc_doc) = inc_text.parse::<KdlDocument>()
+            {
+                let inc_dir = target.parent().unwrap_or(base_dir).to_path_buf();
+                if inc_dir != base_dir {
+                    rewrite_relative_schema_paths(&mut inc_doc, &inc_dir);
                 }
+                stack.push(target);
+                inline_includes_in_doc(&mut inc_doc, &inc_dir, owner, texts, stack)?;
+                stack.pop();
+                for mut inc_node in inc_doc.nodes_mut().drain(..) {
+                    ensure_node_newline(&mut inc_node);
+                    out.push(inc_node);
+                }
+                changed = true;
+                continue;
             }
         }
-        if let Some(children) = node.children_mut() {
-            let mut child_visited = visited.clone();
-            if inline_includes_in_doc(children, base_dir, texts, &mut child_visited) {
-                changed = true;
-            }
+        if let Some(children) = node.children_mut()
+            && inline_includes_in_doc(children, base_dir, owner, texts, stack)?
+        {
+            changed = true;
         }
         out.push(node);
     }
     *doc.nodes_mut() = out;
-    changed
+    Ok(changed)
 }
 
-/// Harvest `HeaderNode`s (annotations + `nusage-decode`) from `nodes` into `headers` as `extra_nodes`, recursing into `cmd { ... }` blocks and creating `Header` entries for subcommands present in `parent_cmd` that do not yet have one.
+/// Harvest `HeaderNode`s (annotations + `nusage-decode`) from `nodes` into `headers` as `extra_nodes`, recursing into `cmd { ... }` blocks and replacing shadowed subcommand metadata in Usage's effective precedence order.
 pub(crate) fn collect_extra_headers(
     nodes: &[KdlNode],
     parent: &crate::CommandPath,
@@ -700,7 +715,7 @@ pub(crate) fn collect_extra_headers(
             let Some(sub_cmd) = parent_cmd.subcommands.get(&cmd_name) else {
                 continue;
             };
-            headers.entry(cmd_path.clone()).or_insert_with(|| Header {
+            let entry = headers.entry(cmd_path.clone()).or_insert_with(|| Header {
                 path: source_path.to_path_buf(),
                 declaration_span: None,
                 alias_spans: Vec::new(),
@@ -709,6 +724,10 @@ pub(crate) fn collect_extra_headers(
                 about: sub_cmd.help.clone(),
                 about_long: sub_cmd.help_long.clone(),
             });
+            // Usage replaces an earlier `cmd` block with a later declaration of the same name.
+            entry.extra_nodes.clear();
+            entry.about = sub_cmd.help.clone();
+            entry.about_long = sub_cmd.help_long.clone();
             if let Some(children) = node.children() {
                 collect_extra_headers(
                     children.nodes(),
@@ -728,123 +747,21 @@ pub(crate) fn collect_extra_headers(
     }
 }
 
-/// Expand `include file="..."` nodes recursively (both top-level and inside `cmd { ... }` blocks) to collect `HeaderNode`s and subcommand `Header`s (preserving KDL type annotations and `nusage-decode`).
-pub(crate) fn expand_included_headers(
-    nodes: &[KdlNode],
-    parent: &crate::CommandPath,
-    parent_cmd: &usage::SpecCommand,
-    base_dir: &Path,
-    texts: &Texts,
-    visited: &mut BTreeSet<PathBuf>,
-    headers: &mut BTreeMap<crate::CommandPath, Header>,
-) {
-    for node in nodes {
-        let name = node.name().value();
-        if name == "cmd" {
-            let Some(cmd_name) = string_arg(node, 0) else {
-                continue;
-            };
-            let cmd_path = parent.child(&cmd_name);
-            let Some(sub_cmd) = parent_cmd.subcommands.get(&cmd_name) else {
-                continue;
-            };
-            let parent_path = headers
-                .get(parent)
-                .map(|h| h.path.clone())
-                .unwrap_or_else(|| base_dir.to_path_buf());
-            headers.entry(cmd_path.clone()).or_insert_with(|| Header {
-                path: parent_path,
-                declaration_span: None,
-                alias_spans: Vec::new(),
-                nodes: Vec::new(),
-                extra_nodes: Vec::new(),
-                about: sub_cmd.help.clone(),
-                about_long: sub_cmd.help_long.clone(),
-            });
-            if let Some(children) = node.children() {
-                let mut cmd_visited = visited.clone();
-                expand_included_headers(
-                    children.nodes(),
-                    &cmd_path,
-                    sub_cmd,
-                    base_dir,
-                    texts,
-                    &mut cmd_visited,
-                    headers,
-                );
-            }
-            continue;
-        }
-        if name != "include" {
-            continue;
-        }
-        let Some(file) = node
-            .entries()
-            .iter()
-            .find(|e| e.name().is_some_and(|n| n.value() == "file"))
-            .and_then(|e| e.value().as_string())
-        else {
-            continue;
-        };
-        let target = {
-            let p = Path::new(file);
-            let joined = if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                base_dir.join(p)
-            };
-            std::path::absolute(&joined).unwrap_or(joined)
-        };
-        if !visited.insert(target.clone()) {
-            continue;
-        }
-        let text = match texts.get(&target) {
-            Some(t) => t.clone(),
-            None => match fs::read_to_string(&target) {
-                Ok(t) => t,
-                Err(_) => continue,
-            },
-        };
-        let Ok(inc_doc) = text.parse::<KdlDocument>() else {
-            continue;
-        };
-        let line_of = |offset: usize| text[..offset.min(text.len())].matches('\n').count() + 1;
-        collect_extra_headers(
-            inc_doc.nodes(),
-            parent,
-            parent_cmd,
-            &target,
-            &text,
-            &line_of,
-            headers,
-        );
-        let inc_dir = target.parent().unwrap_or(base_dir);
-        expand_included_headers(
-            inc_doc.nodes(),
-            parent,
-            parent_cmd,
-            inc_dir,
-            texts,
-            visited,
-            headers,
-        );
-    }
-}
-
 /// Inline relative `include file="..."` inside KDL against `template_dir` (including inside `cmd { ... }` blocks) so `usage` resolves them cleanly when the KDL is prepended or evaluated in another directory.
 pub(crate) fn inline_template_includes(
     kdl: &str,
     template_dir: &Path,
+    owner: &Path,
     texts: &Texts,
-    visited: &mut BTreeSet<PathBuf>,
-) -> String {
+    stack: &mut Vec<PathBuf>,
+) -> Result<String, Diagnostic> {
     let Ok(mut doc) = kdl.parse::<KdlDocument>() else {
-        return kdl.to_string();
+        return Ok(kdl.to_string());
     };
-    if !inline_includes_in_doc(&mut doc, template_dir, texts, visited) {
-        return kdl.to_string();
+    if !inline_includes_in_doc(&mut doc, template_dir, owner, texts, stack)? {
+        return Ok(kdl.to_string());
     }
-    doc.to_string()
+    Ok(doc.to_string())
 }
 
 fn collect_nusage_decodes(
@@ -920,7 +837,7 @@ fn apply_nusage_decodes(
             .nodes
             .iter_mut()
             .chain(&mut header.extra_nodes)
-            .find(|node| node.name == "output" && node.first.as_deref() == Some(&output_name))
+            .rfind(|node| node.name == "output" && node.first.as_deref() == Some(&output_name))
         {
             existing.decode = Some(pipeline);
         } else {
@@ -1112,9 +1029,15 @@ fn read_source(
             )
             .at_line(extends_line));
         };
-        let mut tpl_visited = BTreeSet::new();
+        let mut tpl_stack = Vec::new();
         let tpl_dir = template.source_dir.as_deref().unwrap_or(spec_dir);
-        let inlined = inline_template_includes(&template.usage, tpl_dir, texts, &mut tpl_visited);
+        let inlined = inline_template_includes(
+            &template.usage,
+            tpl_dir,
+            spec_path_ref,
+            texts,
+            &mut tpl_stack,
+        )?;
         kdl.push_str(&inlined);
         if !kdl.ends_with('\n') {
             kdl.push('\n');
@@ -1125,11 +1048,12 @@ fn read_source(
     // Inline relative `include`s in the KDL fed to `usage` so flags declared before `include`
     // (including flags inherited via `#MISE extends`) are never overwritten by `usage-lib`'s include merge,
     // while `header.nodes` keeps the verbatim `include` directives.
-    let mut own_visited = BTreeSet::new();
+    let mut own_stack = Vec::new();
     if let Ok(abs) = std::path::absolute(spec_path_ref) {
-        own_visited.insert(abs);
+        own_stack.push(abs);
     }
-    let inlined_own = inline_template_includes(&own_kdl, spec_dir, texts, &mut own_visited);
+    let inlined_own =
+        inline_template_includes(&own_kdl, spec_dir, spec_path_ref, texts, &mut own_stack)?;
     kdl.push_str(&inlined_own);
 
     let mut merged_doc: KdlDocument = kdl.parse().map_err(|err| {
@@ -1277,31 +1201,14 @@ fn read_source(
         &mut all_headers,
     )?;
     crate::tree::set_command_spans(own_doc.nodes(), &root, &byte_of, &mut all_headers);
-    let mut visited = BTreeSet::new();
-    if let Ok(abs) = std::path::absolute(spec_path_ref) {
-        visited.insert(abs);
-    }
-    expand_included_headers(
-        own_doc.nodes(),
-        &root,
-        &cmd,
-        spec_dir,
-        texts,
-        &mut visited,
-        &mut all_headers,
-    );
-    if let Some(tpl_text) = tpl_inlined
-        && let Ok(tpl_doc) = tpl_text.parse::<KdlDocument>()
-    {
-        let tpl_line_of =
-            |offset: usize| tpl_text[..offset.min(tpl_text.len())].matches('\n').count() + 1;
+    if tpl_inlined.is_some() || doc_has_includes(&own_doc) {
         collect_extra_headers(
-            tpl_doc.nodes(),
+            merged_doc.nodes(),
             &root,
             &cmd,
             spec_path_ref,
-            &tpl_text,
-            &tpl_line_of,
+            &kdl,
+            &merged_line_of,
             &mut all_headers,
         );
     }
@@ -1801,6 +1708,94 @@ mod tests {
             .unwrap();
         assert_eq!(status_out.value_type(), Some("record<ok: bool>"));
 
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cyclic_includes_fail_cleanly_while_diamond_includes_preserve_annotations() {
+        let dir = dir_of("include-cycle-diamond");
+        let a = dir.join("a.kdl");
+        let b = dir.join("b.kdl");
+        let cyc_script = dir.join("cyc.nu");
+        fs::write(&a, "include file=\"b.kdl\"\n").unwrap();
+        fs::write(&b, "include file=\"a.kdl\"\n").unwrap();
+        fs::write(
+            &cyc_script,
+            "#!/usr/bin/env nus\n#USAGE include file=\"a.kdl\"\n",
+        )
+        .unwrap();
+        let err = read_header(&cyc_script).unwrap_err();
+        assert!(err.message.contains("cyclic include"), "{err}");
+
+        // Legitimate diamond include (`root` -> `left`/`right` -> `common`) succeeds on both branches.
+        let common = dir.join("common.kdl");
+        let left = dir.join("left.kdl");
+        let right = dir.join("right.kdl");
+        let diamond_script = dir.join("diamond.nu");
+        fs::write(&common, "flag (int)\"--limit <n>\"\n").unwrap();
+        fs::write(
+            &left,
+            "cmd \"left\" {\n    include file=\"common.kdl\"\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            &right,
+            "cmd \"right\" {\n    include file=\"common.kdl\"\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            &diamond_script,
+            "#!/usr/bin/env nus\n#USAGE include file=\"left.kdl\"\n#USAGE include file=\"right.kdl\"\n",
+        )
+        .unwrap();
+        let read = read_header(&diamond_script).unwrap();
+        for branch in ["left", "right"] {
+            let hdr = &read.nested[&crate::CommandPath::root().child(branch)];
+            let flag = hdr
+                .command_nodes()
+                .rfind(|n| n.name == "flag" && n.first.as_deref() == Some("--limit <n>"))
+                .unwrap();
+            assert_eq!(flag.value_type(), Some("int"), "{branch}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn included_relative_schema_path_serializes_and_resolves() {
+        let dir = dir_of("included-rel-schema");
+        let sub = dir.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(
+            sub.join("item.schema.json"),
+            r#"{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            sub.join("shared.kdl"),
+            "output \"json\" framing=\"json\" default=#true {\n    schema file=\"item.schema.json\"\n}\n",
+        )
+        .unwrap();
+        let script = dir.join("tool.nu");
+        fs::write(
+            &script,
+            "#!/usr/bin/env nus\n#USAGE include file=\"sub/shared.kdl\"\n",
+        )
+        .unwrap();
+        let read = read_header(&script).unwrap();
+        let out = read
+            .spec
+            .outputs
+            .iter()
+            .chain(&read.cmd.outputs)
+            .find(|o| o.name == "json")
+            .expect("json output");
+        assert!(
+            out.schema
+                .as_deref()
+                .is_some_and(|s| s.contains("\"integer\"")),
+            "expected resolved schema from sub/item.schema.json, got: {:?}",
+            out.schema
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 }

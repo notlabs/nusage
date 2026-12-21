@@ -52,7 +52,7 @@ impl<T> Usage<T> {
             args: fields(&command.positionals, arg)?,
             flags: fields(&command.flags, flag)?,
             clause: None,
-            external: None,
+            external: command.usage.external_subcommand.then(Vec::new),
         })
     }
 
@@ -535,6 +535,7 @@ pub(crate) fn from_json(command: &Command, input: Map<String, Json>) -> Result<V
                     return Err(format!("unknown field $usage.{path}.{section}.{field}"));
                 }
             }
+            apply_default_if_provenance(&mut row_entries);
             check_relationships(&row_entries, &[], false, true, false)?;
             restored.push(value);
         }
@@ -544,6 +545,7 @@ pub(crate) fn from_json(command: &Command, input: Map<String, Json>) -> Result<V
         return Err(format!("unknown clause $usage.clauses.{key}"));
     }
 
+    apply_default_if_provenance(&mut entries);
     check_relationships(
         &entries,
         &command.usage.groups,
@@ -552,8 +554,51 @@ pub(crate) fn from_json(command: &Command, input: Map<String, Json>) -> Result<V
         exclusive_present,
     )?;
 
-    record.external = external;
+    record.external = external.or_else(|| command.usage.external_subcommand.then(Vec::new));
     Ok(record.value())
+}
+
+/// Values produced by a matching `default_if` rule are conditional defaults, not explicit user values.
+/// Mark them inactive (while remaining satisfied) before relationship checks so `requires_if`, conflicts, and exclusive rules match Usage.
+fn apply_default_if_provenance(entries: &mut [BoundEntry<'_>]) {
+    let snapshot: Vec<(bool, Value)> = entries
+        .iter()
+        .map(|entry| (entry.active, entry.value.clone()))
+        .collect();
+    let mut from_default_if = Vec::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        if !entry.active {
+            continue;
+        }
+        let BoundSpec::Flag(flag) = entry.spec else {
+            continue;
+        };
+        if flag.default_if.is_empty() {
+            continue;
+        }
+        let matched = flag.default_if.iter().find(|cond| {
+            entries
+                .iter()
+                .enumerate()
+                .find(|(_, target)| target.matches_selector(&cond.selector))
+                .is_some_and(|(t_idx, _)| {
+                    let (t_active, ref t_val) = snapshot[t_idx];
+                    t_active
+                        && cond
+                            .when
+                            .as_deref()
+                            .is_none_or(|expected| value_matches_text(t_val, expected))
+                })
+        });
+        if let Some(cond) = matched
+            && value_matches_text(&entry.value, &cond.value)
+        {
+            from_default_if.push(idx);
+        }
+    }
+    for idx in from_default_if {
+        entries[idx].active = false;
+    }
 }
 
 fn param_activity(param: &Param, value: &Value, supplied: bool) -> (bool, bool) {

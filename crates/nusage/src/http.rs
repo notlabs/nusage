@@ -359,6 +359,7 @@ fn request_record(
         ("params".to_string(), at(Location::Path)?),
         ("query".to_string(), at(Location::Query)?),
         ("headers".to_string(), at(Location::Header)?),
+        ("cookies".to_string(), at(Location::Cookie)?),
     ];
     if let Some(body) = &request.body {
         fields.push(("body".to_string(), Expr::Var(carried)));

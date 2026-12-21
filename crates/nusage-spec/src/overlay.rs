@@ -59,12 +59,78 @@ fn same_node(candidate: &KdlNode, incoming: &KdlNode) -> bool {
         | "flagset"
         | "use"
         | "env"
+        | "view"
         | crate::errors::NODE
         | crate::require::NODE => first_arg(candidate) == first_arg(incoming),
-        // Singleton directives and nusage singleton extensions (`about`, `version`, `select`,
-        // `nusage-effect`, `nusage-input`, `nusage-args`, `nusage-decode`, `schema`, etc.)
-        // identify by node name alone.
-        _ => true,
+        // Reserve singleton replacement for known Usage and nusage singleton directives so
+        // repeatable rules (`requires_if`, `default_if`, `conflicts_with`, `required_if*`, etc.)
+        // append cleanly instead of overwriting earlier rules on the same declaration.
+        "conflicts"
+        | "requires"
+        | "overrides"
+        | "required_if"
+        | "required_unless"
+        | "required_unless_all"
+        | "name"
+        | "bin"
+        | "version"
+        | "about"
+        | "long_about"
+        | "usage"
+        | "min_usage_version"
+        | "author"
+        | "license"
+        | "before_help"
+        | "before_long_help"
+        | "after_help"
+        | "after_long_help"
+        | "default_subcommand"
+        | "default_subcommand_on_empty"
+        | "default_subcommand_flags"
+        | "subcommand_required"
+        | "hide"
+        | "disable_help_flag"
+        | "disable_help_subcommand"
+        | "disable_version_flag"
+        | "external_subcommand"
+        | "args_conflicts_with_subcommands"
+        | "subcommand_precedence_over_arg"
+        | "unknown_flags"
+        | "unknown_env"
+        | "source_code_link_template"
+        | "help"
+        | "long_help"
+        | "choices"
+        | "schema"
+        | "select"
+        | "framing"
+        | "media_type"
+        | "default"
+        | "validate"
+        | "validate_error"
+        | "negate"
+        | "count"
+        | "global"
+        | "required"
+        | "var"
+        | "var_min"
+        | "var_max"
+        | "double_dash"
+        | "delimiter"
+        | "bool_value"
+        | "value_optional"
+        | "default_missing"
+        | "exclusive"
+        | "deprecated"
+        | "sigil"
+        | "effect"
+        | crate::effect::NODE
+        | crate::input::NODE
+        | crate::args::NODE
+        | crate::header::DECODE
+        | crate::input::ENCODE
+        | crate::input::VIA => true,
+        _ => false,
     }
 }
 
@@ -116,7 +182,23 @@ fn merge_nodes(base: &mut Vec<KdlNode>, overlay: &[KdlNode]) {
             // When an overlay writes a shorthand spelling of a base flag (e.g. `flag (int)"--limit"`
             // or `flag (int)"--limit <n>"` over `flag "-l --limit <n>"`), keep the base's full
             // flag spelling while adopting the overlay's KDL type annotation.
-            if name == "flag"
+            if matches!(
+                name,
+                "conflicts"
+                    | "requires"
+                    | "overrides"
+                    | "required_if"
+                    | "required_unless"
+                    | "required_unless_all"
+            ) {
+                let mut merged = base_args;
+                for entry in args {
+                    if !merged.iter().any(|e| e.value() == entry.value()) {
+                        merged.push(entry);
+                    }
+                }
+                args = merged;
+            } else if name == "flag"
                 && args.len() == 1
                 && base_args.len() == 1
                 && flag_overlay_is_subset(target, node)
@@ -356,5 +438,45 @@ cmd "ls" {
         assert!(flag_text.contains("(int)"), "{flag_text}");
         assert!(flag_text.contains("-l --limit <n>"), "{flag_text}");
         assert!(flag_text.contains("help=\"Max items\""), "{flag_text}");
+    }
+
+    #[test]
+    fn preserves_repeatable_conditional_rules_on_same_flag() {
+        let mut base: KdlDocument = r#"
+name "tool"
+flag "--json"
+flag "--yaml"
+flag "--indent <n>"
+flag "--width <n>"
+flag "--raw"
+flag "--quiet"
+flag "--style <style>" {
+    default_if "--json" "pretty"
+    requires_if "pretty" "--indent"
+    conflicts "--raw"
+}
+"#
+        .parse()
+        .unwrap();
+        let overlay: KdlDocument = r#"
+flag "--style <style>" {
+    default_if "--yaml" "block"
+    requires_if "compact" "--width"
+    conflicts "--quiet"
+}
+"#
+        .parse()
+        .unwrap();
+        merge(&mut base, &overlay);
+        let spec: usage::Spec = base.to_string().parse().unwrap();
+        let style = spec
+            .cmd
+            .flags
+            .iter()
+            .find(|f| f.name == "style")
+            .expect("style flag");
+        assert_eq!(style.default_if.len(), 2, "{:?}", style.default_if);
+        assert_eq!(style.requires_if.len(), 2, "{:?}", style.requires_if);
+        assert_eq!(style.conflicts.len(), 2, "{:?}", style.conflicts);
     }
 }

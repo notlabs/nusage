@@ -7,8 +7,7 @@ use super::Usage;
 use crate::common::{Target, nu_params, param_value};
 
 fn is_bool_value_switch(param: &Param) -> bool {
-    param.kind == ParamKind::Switch
-        && matches!(&param.usage, Some(ParamUsage::Flag(flag)) if flag.bool_value)
+    param.needs_tristate_bool_value()
 }
 
 fn param_has_conditional_rules(param: &Param) -> bool {

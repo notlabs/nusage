@@ -165,7 +165,9 @@ impl Checker<'_> {
             expected_flags.push((
                 long,
                 flag.short.first().copied(),
-                flag.arg.is_some() || flag.count || (!self.binary && flag.bool_value),
+                flag.arg.is_some()
+                    || flag.count
+                    || (!self.binary && nusage_model::Param::flag_needs_tristate_bool_value(flag)),
                 completer,
             ));
             if let Some(negate) = &flag.negate {

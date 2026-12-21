@@ -1400,12 +1400,12 @@ fn list_default(
 }
 
 fn arg_node<'a>(header: &'a Header, arg: &SpecArg, clause: bool) -> Option<&'a HeaderNode> {
-    let mut nodes: Box<dyn Iterator<Item = &'a HeaderNode> + 'a> = if clause {
+    let mut nodes: Box<dyn DoubleEndedIterator<Item = &'a HeaderNode> + 'a> = if clause {
         Box::new(header.clause_nodes())
     } else {
         Box::new(header.command_nodes())
     };
-    nodes.find(|node| {
+    nodes.rfind(|node| {
         node.name == "arg"
             && node.first.as_deref().is_some_and(|first| {
                 first
@@ -1428,12 +1428,12 @@ fn placeholder_name(first: &str) -> String {
 }
 
 fn flag_node<'a>(header: &'a Header, flag: &SpecFlag, clause: bool) -> Option<&'a HeaderNode> {
-    let mut nodes: Box<dyn Iterator<Item = &'a HeaderNode> + 'a> = if clause {
+    let mut nodes: Box<dyn DoubleEndedIterator<Item = &'a HeaderNode> + 'a> = if clause {
         Box::new(header.clause_nodes())
     } else {
         Box::new(header.command_nodes())
     };
-    nodes.find(|node| {
+    nodes.rfind(|node| {
         node.name == "flag"
             && node.first.as_deref().is_some_and(|first| {
                 if let Ok(parsed) = first.parse::<SpecFlag>() {
@@ -1468,7 +1468,7 @@ fn output_node<'a>(chain: &[Level<'a>], name: &str) -> Option<&'a HeaderNode> {
     declaring
         .header
         .command_nodes()
-        .find(|node| node.name == "output" && node.first.as_deref() == Some(name))
+        .rfind(|node| node.name == "output" && node.first.as_deref() == Some(name))
 }
 
 /// The annotation on the declaration of the named output in effect, which is nusage's own and usage ignores.
@@ -3833,5 +3833,103 @@ cmd "get" {
                 objects: true
             }
         );
+    }
+
+    #[test]
+    fn shadowed_mounts_and_includes_use_later_declaration_precedence() {
+        let dir =
+            std::env::temp_dir().join(format!("nusage-model-precedence-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Two mounts redeclaring `cmd "build"`: later mount wins for flag type & output decode.
+        let mounted_script = dir.join("mounted.nu");
+        std::fs::write(
+            &mounted_script,
+            "#!/usr/bin/env nus\n#USAGE mount run=\"first\"\n#USAGE mount run=\"second\"\n$usage\n",
+        )
+        .unwrap();
+        let mut ctx = nusage_spec::SpecContext::default();
+        ctx.mount_outputs.insert(
+            "first".into(),
+            concat!(
+                "cmd \"build\" {\n",
+                "    flag (int)\"--jobs <n>\"\n",
+                "    output (int)\"text\" default=#true { nusage-decode \"into int\" }\n",
+                "}\n",
+            )
+            .into(),
+        );
+        ctx.mount_outputs.insert(
+            "second".into(),
+            concat!(
+                "cmd \"build\" {\n",
+                "    flag (string)\"--jobs <n>\"\n",
+                "    output (string)\"text\" default=#true { nusage-decode \"str trim\" }\n",
+                "}\n",
+            )
+            .into(),
+        );
+        let assembled =
+            nusage_spec::declare_in(&mounted_script, &nusage_spec::Texts::new(), &ctx).unwrap();
+        let tree = model_with_context(&assembled, Some(&ctx)).unwrap();
+        let build = tree
+            .commands
+            .iter()
+            .find(|c| c.path.words() == ["build"])
+            .expect("build command");
+        let jobs = build
+            .flags
+            .iter()
+            .find(|f| f.usage_name == "jobs")
+            .expect("jobs flag");
+        assert_eq!(jobs.ty.as_str(), "string");
+        assert_eq!(build.output.as_ref().map(|t| t.as_str()), Some("string"));
+        let out_node = assembled.headers[&nusage_spec::CommandPath(vec!["build".into()])]
+            .command_nodes()
+            .rfind(|n| n.name == "output" && n.first.as_deref() == Some("text"))
+            .expect("output node");
+        assert_eq!(out_node.decode.as_deref(), Some("str trim"));
+
+        // 2. Two includes redeclaring `cmd "build"`: later include wins.
+        let a = dir.join("a.kdl");
+        let b = dir.join("b.kdl");
+        let spec_file = dir.join("tool.usage.kdl");
+        std::fs::write(
+            &a,
+            "cmd \"build\" {\n    flag (int)\"--jobs <n>\"\n    output (int)\"text\" default=#true { nusage-decode \"into int\" }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &b,
+            "cmd \"build\" {\n    flag (float)\"--jobs <n>\"\n    output (float)\"text\" default=#true { nusage-decode \"into float\" }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &spec_file,
+            "name \"tool\"\nbin \"tool\"\ninclude file=\"a.kdl\"\ninclude file=\"b.kdl\"\n",
+        )
+        .unwrap();
+        let inc_tree = model(&nusage_spec::assemble(&spec_file).unwrap()).unwrap();
+        let inc_build = inc_tree
+            .commands
+            .iter()
+            .find(|c| c.path.words() == ["build"])
+            .expect("included build command");
+        assert_eq!(
+            inc_build
+                .flags
+                .iter()
+                .find(|f| f.usage_name == "jobs")
+                .unwrap()
+                .ty
+                .as_str(),
+            "float"
+        );
+        assert_eq!(
+            inc_build.structured.as_ref().unwrap().decoder,
+            Decoder::Pipeline("into float".into())
+        );
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

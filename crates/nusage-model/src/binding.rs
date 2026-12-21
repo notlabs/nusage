@@ -6,6 +6,27 @@ impl Param {
     /// Usage accepts these exact spellings in boolean defaults and environment values.
     pub const TRUE_FALLBACKS: [&'static str; 4] = ["1", "true", "True", "TRUE"];
 
+    /// Whether a `bool_value` switch needs a tri-state `oneof<bool, nothing>` Nu parameter because omission (truthy default, env, `default_if`, or `required`) differs from explicit `false`.
+    /// Otherwise Nu's native switch `--flag` accepts bare `--flag`, `--flag=true`, and `--flag=false`.
+    pub fn flag_needs_tristate_bool_value(flag: &usage::SpecFlag) -> bool {
+        flag.bool_value
+            && flag.arg.is_none()
+            && !flag.count
+            && (flag.required
+                || !flag.default_if.is_empty()
+                || flag.env_names().next().is_some()
+                || flag
+                    .default
+                    .first()
+                    .is_some_and(|s| Self::TRUE_FALLBACKS.contains(&s.as_str())))
+    }
+
+    /// [`Self::flag_needs_tristate_bool_value`] for a modeled parameter.
+    pub fn needs_tristate_bool_value(&self) -> bool {
+        self.kind == ParamKind::Switch
+            && matches!(&self.usage, Some(ParamUsage::Flag(flag)) if Self::flag_needs_tristate_bool_value(flag))
+    }
+
     /// A flag's value can be mandatory even when the flag itself is optional.
     pub fn required(&self) -> bool {
         match &self.usage {

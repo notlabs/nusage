@@ -95,12 +95,15 @@ pub(crate) fn prepare_protocol_wrapper(
     let mut assembled =
         crate::explain::wrapper::model_declarations(source, overlays, Some(mapping), facts)
             .map_err(|e| e.to_string())?;
+    assembled
+        .check_supplied_mount_cycles(&facts.mount_outputs)
+        .map_err(|e| e.to_string())?;
     let parsed = facts
         .offline_parser(&assembled.spec)
         .parse(argv)
         .map_err(|e| e.to_string())?;
     assembled
-        .apply_route(&parsed.cmds)
+        .apply_route_with_mounts(&parsed.cmds, &facts.mount_outputs)
         .map_err(|e| e.to_string())?;
     let tree =
         nusage_model::model_with_context(&assembled, Some(facts)).map_err(|e| e.to_string())?;

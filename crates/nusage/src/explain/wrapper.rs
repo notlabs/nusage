@@ -614,6 +614,7 @@ pub(crate) fn wrapper(
             |run| Diagnostic::new(source, format!("unresolved mount `{run}`")),
         )
     };
+    assembled.check_supplied_mount_cycles(&facts.mount_outputs)?;
     let mut trace = read(&assembled.spec, &argv);
     let route_mounts = trace
         .parsed()
@@ -623,7 +624,7 @@ pub(crate) fn wrapper(
         })
         .unwrap_or_default();
     if let Ok(out) = &trace.result {
-        assembled.apply_route(&out.cmds)?;
+        assembled.apply_route_with_mounts(&out.cmds, &facts.mount_outputs)?;
     }
     let tree = nusage_model::task_model(&assembled, facts)?;
     let mut injected = 0..0;

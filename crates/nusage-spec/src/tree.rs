@@ -12,8 +12,8 @@ use crate::effect::{CommandEffects, EffectSpec};
 use crate::errors::{CommandErrors, ErrorSpec};
 use crate::header::{
     collect_extra_headers, declaration_header, declaration_inline_header, doc_has_includes,
-    expand_included_headers, header_node, inline_includes_in_doc, is_nusage_extension_node,
-    read_subcommand_header_in, script_text, strip_decodes,
+    header_node, inline_includes_in_doc, is_nusage_extension_node, read_subcommand_header_in,
+    script_text, strip_decodes,
 };
 use crate::input::{CommandInputs, InputSpec};
 use crate::mise::SpecContext;
@@ -599,107 +599,118 @@ fn assemble_spec_text(
     let base_dir = path.parent().unwrap_or(Path::new("."));
     let has_includes = doc_has_includes(&doc);
 
-    let (output_args, effects, requirements, inputs, errors, header_text, header_doc, usage_text) =
-        if has_includes {
-            let mut expanded = doc.clone();
-            let mut inc_visited = BTreeSet::new();
-            if let Ok(abs) = std::path::absolute(path) {
-                inc_visited.insert(abs);
-            }
-            inline_includes_in_doc(&mut expanded, base_dir, texts, &mut inc_visited);
-            let expanded_text = expanded.to_string();
-            let mut expanded_doc: KdlDocument = expanded_text.parse().map_err(|err| {
-                Diagnostic::new(
-                    path,
-                    format!("expanded includes produced invalid KDL: {err}"),
-                )
-            })?;
-            let exp_line_of = |offset: usize| {
-                expanded_text[..offset.min(expanded_text.len())]
-                    .matches('\n')
-                    .count()
-                    + 1
-            };
-            let output_args = crate::args::lift(&mut expanded_doc, path, &exp_line_of)?;
-            let effects = crate::effect::lift(&mut expanded_doc, path, &exp_line_of)?;
-            let requirements = crate::require::lift(&mut expanded_doc, path, &exp_line_of)?;
-            let inputs = crate::input::lift(&mut expanded_doc, path, &overlay_dirs, &exp_line_of)?;
-            let errors = crate::errors::lift(&mut expanded_doc, path, &overlay_dirs, &exp_line_of)?;
-            let mut for_usage = expanded_doc.clone();
-            strip_decodes(&mut for_usage);
-            let usage_text = for_usage.to_string();
-
-            // Strip `nusage-args` / `nusage-*` from `doc` so `header.nodes` mirrors the spec's own nodes cleanly while preserving `include` and `nusage-decode`.
-            let doc_line_of =
-                |offset: usize| doc_text[..offset.min(doc_text.len())].matches('\n').count() + 1;
-            let own_args = crate::args::lift(&mut doc, path, &doc_line_of)?;
-            let own_eff = crate::effect::lift(&mut doc, path, &doc_line_of)?;
-            let own_req = crate::require::lift(&mut doc, path, &doc_line_of)?;
-            let own_in = crate::input::lift(&mut doc, path, &overlay_dirs, &doc_line_of)?;
-            let own_err = crate::errors::lift(&mut doc, path, &overlay_dirs, &doc_line_of)?;
-            let (header_text, header_doc) = if own_args.is_empty()
-                && own_eff.is_empty()
-                && own_req.is_empty()
-                && own_in.is_empty()
-                && own_err.is_empty()
-            {
-                (doc_text, doc)
-            } else {
-                let rendered = doc.to_string();
-                let parsed = rendered.parse::<KdlDocument>().map_err(|err| {
-                    Diagnostic::new(path, format!("header re-rendered into invalid KDL: {err}"))
-                })?;
-                (rendered, parsed)
-            };
-            (
-                output_args,
-                effects,
-                requirements,
-                inputs,
-                errors,
-                header_text,
-                header_doc,
-                usage_text,
+    let (
+        output_args,
+        effects,
+        requirements,
+        inputs,
+        errors,
+        header_text,
+        header_doc,
+        expanded_for_headers,
+        usage_text,
+    ) = if has_includes {
+        let mut expanded = doc.clone();
+        let mut inc_stack = Vec::new();
+        if let Ok(abs) = std::path::absolute(path) {
+            inc_stack.push(abs);
+        }
+        inline_includes_in_doc(&mut expanded, base_dir, path, texts, &mut inc_stack)?;
+        let expanded_text = expanded.to_string();
+        let mut expanded_doc: KdlDocument = expanded_text.parse().map_err(|err| {
+            Diagnostic::new(
+                path,
+                format!("expanded includes produced invalid KDL: {err}"),
             )
-        } else {
-            let doc_line_of =
-                |offset: usize| doc_text[..offset.min(doc_text.len())].matches('\n').count() + 1;
-            let output_args = crate::args::lift(&mut doc, path, &doc_line_of)?;
-            let effects = crate::effect::lift(&mut doc, path, &doc_line_of)?;
-            let requirements = crate::require::lift(&mut doc, path, &doc_line_of)?;
-            let inputs = crate::input::lift(&mut doc, path, &overlay_dirs, &doc_line_of)?;
-            let errors = crate::errors::lift(&mut doc, path, &overlay_dirs, &doc_line_of)?;
-            let (header_text, header_doc) = if output_args.is_empty()
-                && effects.is_empty()
-                && requirements.is_empty()
-                && inputs.is_empty()
-                && errors.is_empty()
-            {
-                (doc_text, doc)
-            } else {
-                let merged = doc.to_string();
-                let parsed = merged.parse::<KdlDocument>().map_err(|err| {
-                    Diagnostic::new(path, format!("the overlays merged into invalid KDL: {err}"))
-                })?;
-                (merged, parsed)
-            };
-            let mut for_usage = header_doc.clone();
-            let usage_text = if strip_decodes(&mut for_usage) {
-                for_usage.to_string()
-            } else {
-                header_text.clone()
-            };
-            (
-                output_args,
-                effects,
-                requirements,
-                inputs,
-                errors,
-                header_text,
-                header_doc,
-                usage_text,
-            )
+        })?;
+        let exp_line_of = |offset: usize| {
+            expanded_text[..offset.min(expanded_text.len())]
+                .matches('\n')
+                .count()
+                + 1
         };
+        let output_args = crate::args::lift(&mut expanded_doc, path, &exp_line_of)?;
+        let effects = crate::effect::lift(&mut expanded_doc, path, &exp_line_of)?;
+        let requirements = crate::require::lift(&mut expanded_doc, path, &exp_line_of)?;
+        let inputs = crate::input::lift(&mut expanded_doc, path, &overlay_dirs, &exp_line_of)?;
+        let errors = crate::errors::lift(&mut expanded_doc, path, &overlay_dirs, &exp_line_of)?;
+        let mut for_usage = expanded_doc.clone();
+        strip_decodes(&mut for_usage);
+        let usage_text = for_usage.to_string();
+
+        // Strip `nusage-args` / `nusage-*` from `doc` so `header.nodes` mirrors the spec's own nodes cleanly while preserving `include` and `nusage-decode`.
+        let doc_line_of =
+            |offset: usize| doc_text[..offset.min(doc_text.len())].matches('\n').count() + 1;
+        let own_args = crate::args::lift(&mut doc, path, &doc_line_of)?;
+        let own_eff = crate::effect::lift(&mut doc, path, &doc_line_of)?;
+        let own_req = crate::require::lift(&mut doc, path, &doc_line_of)?;
+        let own_in = crate::input::lift(&mut doc, path, &overlay_dirs, &doc_line_of)?;
+        let own_err = crate::errors::lift(&mut doc, path, &overlay_dirs, &doc_line_of)?;
+        let (header_text, header_doc) = if own_args.is_empty()
+            && own_eff.is_empty()
+            && own_req.is_empty()
+            && own_in.is_empty()
+            && own_err.is_empty()
+        {
+            (doc_text, doc)
+        } else {
+            let rendered = doc.to_string();
+            let parsed = rendered.parse::<KdlDocument>().map_err(|err| {
+                Diagnostic::new(path, format!("header re-rendered into invalid KDL: {err}"))
+            })?;
+            (rendered, parsed)
+        };
+        (
+            output_args,
+            effects,
+            requirements,
+            inputs,
+            errors,
+            header_text,
+            header_doc,
+            Some((expanded_text, expanded_doc)),
+            usage_text,
+        )
+    } else {
+        let doc_line_of =
+            |offset: usize| doc_text[..offset.min(doc_text.len())].matches('\n').count() + 1;
+        let output_args = crate::args::lift(&mut doc, path, &doc_line_of)?;
+        let effects = crate::effect::lift(&mut doc, path, &doc_line_of)?;
+        let requirements = crate::require::lift(&mut doc, path, &doc_line_of)?;
+        let inputs = crate::input::lift(&mut doc, path, &overlay_dirs, &doc_line_of)?;
+        let errors = crate::errors::lift(&mut doc, path, &overlay_dirs, &doc_line_of)?;
+        let (header_text, header_doc) = if output_args.is_empty()
+            && effects.is_empty()
+            && requirements.is_empty()
+            && inputs.is_empty()
+            && errors.is_empty()
+        {
+            (doc_text, doc)
+        } else {
+            let merged = doc.to_string();
+            let parsed = merged.parse::<KdlDocument>().map_err(|err| {
+                Diagnostic::new(path, format!("the overlays merged into invalid KDL: {err}"))
+            })?;
+            (merged, parsed)
+        };
+        let mut for_usage = header_doc.clone();
+        let usage_text = if strip_decodes(&mut for_usage) {
+            for_usage.to_string()
+        } else {
+            header_text.clone()
+        };
+        (
+            output_args,
+            effects,
+            requirements,
+            inputs,
+            errors,
+            header_text,
+            header_doc,
+            None,
+            usage_text,
+        )
+    };
 
     let mut spec = usage::Spec::parse_str_with_path(&usage_text, path)
         .map_err(|err| Diagnostic::new(path, format!("usage rejects the spec: {err}")))?;
@@ -747,19 +758,23 @@ fn assemble_spec_text(
         &mut headers,
     )?;
     set_command_spans(original.nodes(), &CommandPath::root(), &|i| i, &mut headers);
-    let mut visited = BTreeSet::new();
-    if let Ok(abs) = std::path::absolute(path) {
-        visited.insert(abs);
+    if let Some((expanded_text, expanded_doc)) = expanded_for_headers {
+        let exp_line_of = |offset: usize| {
+            expanded_text[..offset.min(expanded_text.len())]
+                .matches('\n')
+                .count()
+                + 1
+        };
+        collect_extra_headers(
+            expanded_doc.nodes(),
+            &CommandPath::root(),
+            &spec.cmd,
+            path,
+            &expanded_text,
+            &exp_line_of,
+            &mut headers,
+        );
     }
-    expand_included_headers(
-        header_doc.nodes(),
-        &CommandPath::root(),
-        &spec.cmd,
-        base_dir,
-        texts,
-        &mut visited,
-        &mut headers,
-    );
     // A spec's `mount` runs the binary for the mounted commands; here they are unknown, and
     // the node rides along as an attribute like any other.
     fill_headers(&spec.cmd, &CommandPath::root(), path, &mut headers);
@@ -1139,25 +1154,89 @@ impl Assembled {
     /// Adopt the exact commands Usage expanded along one invocation.
     /// A mount may depend on prefix flags and can itself contain deferred providers.
     pub fn apply_route(&mut self, commands: &[SpecCommand]) -> Result<(), Diagnostic> {
+        self.apply_route_with_mounts(commands, &BTreeMap::new())
+    }
+
+    /// [`Self::apply_route`], harvesting mounted KDL annotations, decodes, and `nusage-*` metadata from `mount_outputs`.
+    pub fn apply_route_with_mounts(
+        &mut self,
+        commands: &[SpecCommand],
+        mount_outputs: &BTreeMap<String, String>,
+    ) -> Result<(), Diagnostic> {
         if !commands.iter().any(|c| !c.mounts.is_empty()) {
             return Ok(());
         }
+        let file = self.headers[&CommandPath::root()].path.clone();
+        let mut route_sites = Vec::new();
+        let mut path = CommandPath::root();
         let mut current = &mut self.spec.cmd;
         for (index, cmd) in commands.iter().enumerate() {
             if index != 0 {
+                path = path.child(&cmd.name);
                 current = current.subcommands.get_mut(&cmd.name).ok_or_else(|| {
-                    Diagnostic::new(
-                        &self.headers[&CommandPath::root()].path,
-                        format!("missing routed command `{}`", cmd.name),
-                    )
+                    Diagnostic::new(&file, format!("missing routed command `{}`", cmd.name))
                 })?;
             }
             if !cmd.mounts.is_empty() {
-                current.clone_from(cmd);
+                let expanded = cmd.flags_from_mount
+                    || cmd.subcommands.values().any(|sub| sub.mounted)
+                    || cmd.args.len() != current.args.len()
+                    || cmd.flags.len() != current.flags.len()
+                    || cmd.subcommands.len() != current.subcommands.len();
+                if expanded {
+                    for mount in &cmd.mounts {
+                        route_sites.push((path.clone(), mount.run.clone()));
+                    }
+                    current.clone_from(cmd);
+                }
             }
         }
         self.spec.restamp();
+        if !mount_outputs.is_empty() && !route_sites.is_empty() {
+            let mut parsed_mounts: HashMap<String, ParsedMount> = HashMap::new();
+            let mut pending: Vec<String> = route_sites.iter().map(|(_, run)| run.clone()).collect();
+            while let Some(run) = pending.pop() {
+                if parsed_mounts.contains_key(&run) {
+                    continue;
+                }
+                let Some(raw) = mount_outputs.get(&run) else {
+                    continue;
+                };
+                let parsed = parse_mounted_kdl(&file, &run, raw)?;
+                for (_, nested_run) in &parsed.nested_mounts {
+                    pending.push(nested_run.clone());
+                }
+                parsed_mounts.insert(run, parsed);
+            }
+            check_mount_cycles_in_map(&route_sites, &parsed_mounts, &file)?;
+            self.harvest_parsed_mounts(&route_sites, &parsed_mounts, &file);
+        }
         self.finish_scripts()
+    }
+
+    /// Reject cyclic mount graphs among supplied outputs before handing them to Usage.
+    pub fn check_supplied_mount_cycles(
+        &self,
+        mount_outputs: &BTreeMap<String, String>,
+    ) -> Result<(), Diagnostic> {
+        if mount_outputs.is_empty() {
+            return Ok(());
+        }
+        let file = self.headers[&CommandPath::root()].path.clone();
+        let mut sites = Vec::new();
+        mount_sites_in(&self.spec.cmd, &CommandPath::root(), &mut sites);
+        let mut edges: HashMap<String, Vec<String>> = HashMap::new();
+        for (run, raw) in mount_outputs {
+            if let Ok(doc) = raw.parse::<KdlDocument>() {
+                let mut nested = Vec::new();
+                kdl_mount_sites(doc.nodes(), &CommandPath::root(), &mut nested);
+                edges.insert(
+                    run.clone(),
+                    nested.into_iter().map(|(_, next)| next).collect(),
+                );
+            }
+        }
+        check_mount_cycle_edges(&sites, &edges, &file)
     }
 
     fn finish_scripts(&mut self) -> Result<(), Diagnostic> {
@@ -1210,6 +1289,11 @@ impl Assembled {
             && !self.spec.cmd.mounts.iter().any(|m| m.overrides_default);
         let mut sites = Vec::new();
         mount_sites_in(&self.spec.cmd, &CommandPath::root(), &mut sites);
+        let active_sites: Vec<(CommandPath, String)> = sites
+            .into_iter()
+            .filter(|(path, _)| !(default_outranks_root && path.is_root()))
+            .collect();
+        check_mount_cycles_in_map(&active_sites, parsed_mounts, file)?;
         let usage_outputs: HashMap<String, String> = parsed_mounts
             .iter()
             .map(|(run, parsed)| (run.clone(), parsed.usage_kdl.clone()))
@@ -1217,67 +1301,95 @@ impl Assembled {
         self.spec
             .resolve_mount_outputs(&usage_outputs)
             .map_err(|err| Diagnostic::new(file, format!("{error_prefix}: {err}")))?;
+        self.harvest_parsed_mounts(&active_sites, parsed_mounts, file);
+        Ok(())
+    }
 
-        let mut queue: std::collections::VecDeque<(CommandPath, String)> = sites
-            .into_iter()
-            .filter(|(path, _)| !(default_outranks_root && path.is_root()))
-            .collect();
-        let mut seen = BTreeSet::new();
-        while let Some((mount_path, run)) = queue.pop_front() {
-            if !seen.insert((mount_path.clone(), run.clone())) {
-                continue;
-            }
-            let Some(parsed) = parsed_mounts.get(&run) else {
-                continue;
-            };
-            let source_path = self
-                .headers
-                .get(&mount_path)
-                .or_else(|| self.headers.get(&CommandPath::root()))
-                .map(|h| h.path.clone())
-                .unwrap_or_else(|| file.to_path_buf());
-            insert_nested_output_args(&mount_path, &parsed.output_args, &mut self.output_args);
-            insert_nested_effects(&mount_path, &parsed.effects, &mut self.effects);
-            insert_nested_requirements(&mount_path, &parsed.requirements, &mut self.requirements);
-            insert_nested_inputs(&mount_path, &parsed.inputs, &mut self.inputs);
-            insert_nested_errors(&mount_path, &parsed.errors, &mut self.errors);
-            if let Some(mount_cmd) = command_at(&self.spec.cmd, &mount_path).cloned() {
-                self.headers
-                    .entry(mount_path.clone())
-                    .or_insert_with(|| Header {
-                        path: source_path.clone(),
-                        declaration_span: None,
-                        alias_spans: Vec::new(),
-                        nodes: Vec::new(),
-                        extra_nodes: Vec::new(),
-                        about: mount_cmd.help.clone(),
-                        about_long: mount_cmd.help_long.clone(),
-                    });
-                let line_of = |offset: usize| {
-                    parsed.raw_text[..offset.min(parsed.raw_text.len())]
-                        .matches('\n')
-                        .count()
-                        + 1
-                };
-                collect_extra_headers(
-                    parsed.doc.nodes(),
-                    &mount_path,
-                    &mount_cmd,
-                    &source_path,
-                    &parsed.raw_text,
-                    &line_of,
-                    &mut self.headers,
-                );
-            }
-            for (rel_path, nested_run) in &parsed.nested_mounts {
-                let target_path = rel_path
-                    .words()
-                    .iter()
-                    .fold(mount_path.clone(), |p, word| p.child(word));
-                queue.push_back((target_path, nested_run.clone()));
+    fn clear_subtree_meta(&mut self, prefix: &CommandPath) {
+        let keep = |p: &CommandPath| !p.words().starts_with(prefix.words());
+        self.output_args.retain(|p, _| keep(p));
+        self.effects.retain(|p, _| keep(p));
+        self.requirements.retain(|p, _| keep(p));
+        self.inputs.retain(|p, _| keep(p));
+        self.errors.retain(|p, _| keep(p));
+    }
+
+    /// Harvest mounted metadata in Usage's effective DFS precedence order (later declaration wins).
+    fn harvest_parsed_mounts(
+        &mut self,
+        sites: &[(CommandPath, String)],
+        parsed_mounts: &HashMap<String, ParsedMount>,
+        file: &Path,
+    ) {
+        for (mount_path, run) in sites {
+            self.harvest_one_mount(mount_path, run, parsed_mounts, file);
+        }
+    }
+
+    fn harvest_one_mount(
+        &mut self,
+        mount_path: &CommandPath,
+        run: &str,
+        parsed_mounts: &HashMap<String, ParsedMount>,
+        file: &Path,
+    ) {
+        let Some(parsed) = parsed_mounts.get(run) else {
+            return;
+        };
+        let source_path = self
+            .headers
+            .get(mount_path)
+            .or_else(|| self.headers.get(&CommandPath::root()))
+            .map(|h| h.path.clone())
+            .unwrap_or_else(|| file.to_path_buf());
+        // A later mount declaring `cmd "<name>"` replaces any earlier subcommand metadata.
+        for node in parsed.doc.nodes() {
+            if node.name().value() == "cmd"
+                && let Some(name) = node.get(0).and_then(|v| v.as_string())
+            {
+                self.clear_subtree_meta(&mount_path.child(name));
             }
         }
-        Ok(())
+        insert_nested_output_args(mount_path, &parsed.output_args, &mut self.output_args);
+        insert_nested_effects(mount_path, &parsed.effects, &mut self.effects);
+        insert_nested_requirements(mount_path, &parsed.requirements, &mut self.requirements);
+        insert_nested_inputs(mount_path, &parsed.inputs, &mut self.inputs);
+        insert_nested_errors(mount_path, &parsed.errors, &mut self.errors);
+        if let Some(mount_cmd) = command_at(&self.spec.cmd, mount_path).cloned() {
+            self.headers
+                .entry(mount_path.clone())
+                .or_insert_with(|| Header {
+                    path: source_path.clone(),
+                    declaration_span: None,
+                    alias_spans: Vec::new(),
+                    nodes: Vec::new(),
+                    extra_nodes: Vec::new(),
+                    about: mount_cmd.help.clone(),
+                    about_long: mount_cmd.help_long.clone(),
+                });
+            let line_of = |offset: usize| {
+                parsed.raw_text[..offset.min(parsed.raw_text.len())]
+                    .matches('\n')
+                    .count()
+                    + 1
+            };
+            collect_extra_headers(
+                parsed.doc.nodes(),
+                mount_path,
+                &mount_cmd,
+                &source_path,
+                &parsed.raw_text,
+                &line_of,
+                &mut self.headers,
+            );
+        }
+        for (rel_path, nested_run) in &parsed.nested_mounts {
+            let target_path = rel_path
+                .words()
+                .iter()
+                .fold(mount_path.clone(), |p, word| p.child(word));
+            self.harvest_one_mount(&target_path, nested_run, parsed_mounts, file);
+        }
     }
 
     /// Resolve declared mounts from supplied output alone and report missing facts.
@@ -1498,6 +1610,126 @@ fn mounts_in(cmd: &SpecCommand) -> Vec<String> {
         .map(|mount| mount.run.clone())
         .chain(cmd.subcommands.values().flat_map(mounts_in))
         .collect()
+}
+
+fn check_mount_cycles_in_map(
+    sites: &[(CommandPath, String)],
+    parsed_mounts: &HashMap<String, ParsedMount>,
+    file: &Path,
+) -> Result<(), Diagnostic> {
+    let edges: HashMap<String, Vec<String>> = parsed_mounts
+        .iter()
+        .map(|(run, parsed)| {
+            (
+                run.clone(),
+                parsed
+                    .nested_mounts
+                    .iter()
+                    .map(|(_, next)| next.clone())
+                    .collect(),
+            )
+        })
+        .collect();
+    check_mount_cycle_edges(sites, &edges, file)
+}
+
+fn check_mount_cycle_edges(
+    sites: &[(CommandPath, String)],
+    edges: &HashMap<String, Vec<String>>,
+    file: &Path,
+) -> Result<(), Diagnostic> {
+    fn visit(
+        run: &str,
+        edges: &HashMap<String, Vec<String>>,
+        stack: &mut Vec<String>,
+        file: &Path,
+    ) -> Result<(), Diagnostic> {
+        if let Some(pos) = stack.iter().position(|s| s == run) {
+            let mut chain: Vec<&str> = stack[pos..].iter().map(String::as_str).collect();
+            chain.push(run);
+            return Err(Diagnostic::new(
+                file,
+                format!("cyclic mount: {}", chain.join(" -> ")),
+            ));
+        }
+        let Some(nexts) = edges.get(run) else {
+            return Ok(());
+        };
+        stack.push(run.to_string());
+        for next in nexts {
+            visit(next, edges, stack, file)?;
+        }
+        stack.pop();
+        Ok(())
+    }
+    let mut stack = Vec::new();
+    for (_, run) in sites {
+        visit(run, edges, &mut stack, file)?;
+    }
+    Ok(())
+}
+
+fn strip_unresolved_child_mounts(
+    nodes: &mut Vec<KdlNode>,
+    in_child_cmd: bool,
+    resolved: &BTreeSet<String>,
+) {
+    nodes.retain(|node| {
+        if in_child_cmd
+            && node.name().value() == "mount"
+            && let Some(run) = node.get("run").and_then(|v| v.as_string())
+        {
+            return resolved.contains(run);
+        }
+        true
+    });
+    for node in nodes.iter_mut() {
+        let child_cmd = in_child_cmd || node.name().value() == "cmd";
+        if let Some(children) = node.children_mut() {
+            strip_unresolved_child_mounts(children.nodes_mut(), child_cmd, resolved);
+        }
+    }
+}
+
+/// Sanitize mounted KDL for `usage-lib` (lifting `nusage-*` extensions and stripping `nusage-decode`), returning the cleaned KDL and any nested `(relative_path, run)` mounts declared inside it.
+/// When `keep_child_mounts` is `Some(resolved)`, nested `mount` nodes inside child `cmd` blocks whose `run` is not in `resolved` are temporarily omitted so live routing stays lazy across sibling commands.
+pub fn sanitize_mount_kdl_for_usage(
+    file: &Path,
+    run: &str,
+    raw_kdl: &str,
+    keep_child_mounts: Option<&BTreeSet<String>>,
+) -> Result<(String, Vec<(CommandPath, String)>), Diagnostic> {
+    let parsed = parse_mounted_kdl(file, run, raw_kdl)?;
+    let usage_kdl = if let Some(resolved) = keep_child_mounts
+        && parsed
+            .nested_mounts
+            .iter()
+            .any(|(p, r)| !p.is_root() && !resolved.contains(r))
+    {
+        let mut doc: KdlDocument = parsed.usage_kdl.parse().map_err(|err| {
+            Diagnostic::new(file, format!("mount `{run}` gave invalid KDL: {err}"))
+        })?;
+        strip_unresolved_child_mounts(doc.nodes_mut(), false, resolved);
+        doc.to_string()
+    } else {
+        parsed.usage_kdl
+    };
+    Ok((usage_kdl, parsed.nested_mounts))
+}
+
+/// Execute a mount command, splicing any prefix global flags after the first shell token as Usage does.
+pub fn run_mount_command(run: &str, prefix_flags: &[String]) -> Result<String, String> {
+    let cmd = if prefix_flags.is_empty() {
+        run.to_string()
+    } else {
+        let mut tokens =
+            usage::shell_words::split(run).map_err(|err| format!("invalid shell syntax: {err}"))?;
+        if !tokens.is_empty() {
+            tokens.splice(1..1, prefix_flags.iter().cloned());
+        }
+        usage::shell_words::join(tokens)
+    };
+    run_mount(&cmd)
 }
 
 /// A mount's command, by the shell; its standard output is the spec.
@@ -2085,5 +2317,55 @@ mod tests {
                 .kind,
             crate::effect::EffectKind::Read
         );
+    }
+
+    #[test]
+    fn cyclic_mounts_fail_cleanly_while_diamond_mounts_succeed() {
+        let dir = std::env::temp_dir().join(format!("nusage-mount-cycle-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("tool.nu");
+        fs::write(
+            &script,
+            "#!/usr/bin/env nus\n#USAGE mount run=\"A\"\n$usage\n",
+        )
+        .unwrap();
+
+        // Direct self-cycle `A -> A` must return a clean diagnostic, not stack-overflow.
+        let mut cyc = SpecContext::default();
+        cyc.mount_outputs
+            .insert("A".into(), "mount run=\"A\"\n".into());
+        let err = declare_in(&script, &Texts::new(), &cyc).unwrap_err();
+        assert!(err.message.contains("cyclic mount"), "{err}");
+
+        // Indirect cycle `A -> B -> A` must also return a clean diagnostic.
+        let mut cyc2 = SpecContext::default();
+        cyc2.mount_outputs
+            .insert("A".into(), "mount run=\"B\"\n".into());
+        cyc2.mount_outputs
+            .insert("B".into(), "mount run=\"A\"\n".into());
+        let err2 = declare_in(&script, &Texts::new(), &cyc2).unwrap_err();
+        assert!(err2.message.contains("cyclic mount"), "{err2}");
+
+        // Legitimate diamond mount (`cmd left` and `cmd right` both mount `shared`) succeeds.
+        let diamond_script = dir.join("diamond.nu");
+        fs::write(
+            &diamond_script,
+            "#!/usr/bin/env nus\n#USAGE cmd \"left\" { mount run=\"shared\" }\n#USAGE cmd \"right\" { mount run=\"shared\" }\n$usage\n",
+        )
+        .unwrap();
+        let mut diamond = SpecContext::default();
+        diamond
+            .mount_outputs
+            .insert("shared".into(), "flag (int)\"--jobs <n>\"\n".into());
+        let assembled = declare_in(&diamond_script, &Texts::new(), &diamond).unwrap();
+        for branch in ["left", "right"] {
+            let hdr = &assembled.headers[&CommandPath(vec![branch.into()])];
+            let flag = hdr
+                .command_nodes()
+                .rfind(|n| n.name == "flag" && n.first.as_deref() == Some("--jobs <n>"))
+                .unwrap();
+            assert_eq!(flag.value_type(), Some("int"), "{branch}");
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 }

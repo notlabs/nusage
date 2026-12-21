@@ -54,7 +54,22 @@ def "nus http-send" [request: record]: nothing -> record<status: int, body: any,
             _ => $carried
         }
     }
-    let headers = ($request.headers | nus given) | merge $credentials.headers
+    let cookies = ($request.cookies? | default {} | nus given) | transpose name value | each {|c|
+        if ($c.value | describe --detailed | get type) == list {
+            $c.value | each {|v| $"($c.name)=($v)" }
+        } else {
+            [$"($c.name)=($c.value)"]
+        }
+    } | flatten | str join "; "
+    let base_headers = ($request.headers | nus given)
+    let base_headers = if ($cookies | is-empty) {
+        $base_headers
+    } else if "Cookie" in $base_headers {
+        $base_headers | update Cookie { $"($in); ($cookies)" }
+    } else {
+        $base_headers | insert Cookie $cookies
+    }
+    let headers = $base_headers | merge $credentials.headers
     let query = ($request.query | nus given) | merge $credentials.query
     let url = if ($query | is-empty) {
         $"($base)($path)"

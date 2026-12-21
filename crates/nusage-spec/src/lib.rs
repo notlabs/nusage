@@ -39,5 +39,6 @@ pub use tree::{
     Assembled, CommandPath, Dependency, DependencyKind, Provider, ProviderKind, Source, assemble,
     assemble_directory, assemble_http, assemble_in, assemble_in_with_context, assemble_protocol,
     assemble_text, assemble_with, assemble_with_context, command_at, declare_for_record,
-    declare_in, declare_inline_script, is_task_type_name, task_type_refs,
+    declare_in, declare_inline_script, is_task_type_name, run_mount_command,
+    sanitize_mount_kdl_for_usage, task_type_refs,
 };
