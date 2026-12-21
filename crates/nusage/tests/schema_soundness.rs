@@ -810,6 +810,37 @@ cmd "angle-bracket-col" {
 """#
     }
 }
+
+cmd "if-contains-enum" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "array",
+  "items": {
+    "type": "object",
+    "properties": {"x": {"type": ["string", "null"]}}
+  },
+  "if": {"contains": {"enum": [{}, {"x": null}]}},
+  "else": false
+}
+"""#
+    }
+}
+
+cmd "root-contains-enum" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "array",
+  "items": {
+    "type": "object",
+    "properties": {"x": {"type": ["string", "null"]}}
+  },
+  "contains": {"enum": [{}, {"x": null}]}
+}
+"""#
+    }
+}
 "#####;
 
     let spec_path = dir.path().join("demo.usage.kdl");
@@ -1385,6 +1416,22 @@ cmd "angle-bracket-col" {
         v.as_record().unwrap()["a>b"].as_duration().unwrap(),
         25_000_000
     );
+
+    // Re-review #9 blocker 2: generated Nu preserves absent vs explicit `null` for `if.contains`
+    // and root `contains` container enums (`[{}, {"x": null}]` stays `[{}, {x: null}]`).
+    for cmd_name in ["demo if-contains-enum", "demo root-contains-enum"] {
+        let v = run_module_cmd(&bin_dir, &module_path, cmd_name, r#"[{}, {"x": null}]"#);
+        let items = v.as_list().unwrap();
+        assert_eq!(items.len(), 2, "{cmd_name}: {items:?}");
+        assert!(
+            items[0].as_record().unwrap().is_empty(),
+            "{cmd_name}: expected absent `x` on row 0, got {:?}",
+            items[0]
+        );
+        let row1 = items[1].as_record().unwrap();
+        assert_eq!(row1.len(), 1, "{cmd_name}: {row1:?}");
+        assert!(row1["x"].is_nothing(), "{cmd_name}: {row1:?}");
+    }
 }
 
 fn run_schema_value(schema: &str, nuon_input: &str) -> std::process::Output {
@@ -2225,4 +2272,78 @@ fn schema_value_cli_enforces_all_soundness_boundaries() {
         serde_json::from_slice::<serde_json::Value>(&ok_oneof.stdout).unwrap(),
         serde_json::json!({"id": 1, "a": "AQ==", "b": "AQ=="})
     );
+
+    // Re-review #9 blocker 1: inactive `if` literal does not override valid `else` assignment.
+    let if_else_arr = r#"{"type":"array","items":{"type":"string","contentEncoding":"base64url"},"if":{"prefixItems":[{"const":"AQ=="}]},"then":{"maxItems":1},"else":{"prefixItems":[true,{"const":"AQ=="}]}}"#;
+    let ok_ie = run_schema_value(if_else_arr, "[0x[01], 0x[01]]");
+    assert!(
+        ok_ie.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_ie.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_ie.stdout).unwrap(),
+        serde_json::json!(["AQ", "AQ=="])
+    );
+
+    // Re-review #9 blocker 2: `if.contains` and root `contains` container enums keep absent vs
+    // explicit `null` distinct through `nus schema-value`.
+    for contains_enum in [
+        r#"{"type":"array","items":{"type":"object","properties":{"x":{"type":["string","null"]}}},"if":{"contains":{"enum":[{},{"x":null}]}},"else":false}"#,
+        r#"{"type":"array","items":{"type":"object","properties":{"x":{"type":["string","null"]}}},"contains":{"enum":[{},{"x":null}]}}"#,
+    ] {
+        let ok_ce = run_schema_value(contains_enum, "[{}, {x: null}]");
+        assert!(
+            ok_ce.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ok_ce.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&ok_ce.stdout).unwrap(),
+            serde_json::json!([{}, {"x": null}])
+        );
+    }
+
+    // Re-review #9 blocker 3: `contains: {"const": "AQ"}, maxContains: 1` restores padded `"AQ=="`.
+    let max_contains_unpadded = r#"{"type":"array","items":{"type":"string","contentEncoding":"base64url"},"contains":{"const":"AQ"},"maxContains":1}"#;
+    let ok_mc = run_schema_value(max_contains_unpadded, "[0x[01], 0x[01]]");
+    assert!(
+        ok_mc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_mc.stderr)
+    );
+    let mc_out: serde_json::Value = serde_json::from_slice(&ok_mc.stdout).unwrap();
+    let mc_arr = mc_out.as_array().unwrap();
+    assert_eq!(mc_arr.len(), 2);
+    assert_eq!(
+        mc_arr
+            .iter()
+            .filter(|v| *v == &serde_json::json!("AQ"))
+            .count(),
+        1,
+        "mc_out={mc_out}"
+    );
+    assert_eq!(
+        mc_arr
+            .iter()
+            .filter(|v| *v == &serde_json::json!("AQ=="))
+            .count(),
+        1,
+        "mc_out={mc_out}"
+    );
+
+    // Re-review #9 blocker 4: `uniqueItems: true` + `contains: {"enum": ["AQ==", "Ag=="]}` +
+    // `minContains: 2, maxContains: 2` selects noncontiguous distinct elements.
+    let unique_contains = r#"{"type":"array","items":{"type":"string","contentEncoding":"base64url"},"uniqueItems":true,"contains":{"enum":["AQ==","Ag=="]},"minContains":2,"maxContains":2}"#;
+    let ok_uc = run_schema_value(unique_contains, "[0x[01], 0x[01], 0x[02], 0x[02]]");
+    assert!(
+        ok_uc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_uc.stderr)
+    );
+    let uc_out: serde_json::Value = serde_json::from_slice(&ok_uc.stdout).unwrap();
+    let uc_validator =
+        nushell_schema::validate::Schema::new(&serde_json::from_str(unique_contains).unwrap())
+            .unwrap();
+    assert!(uc_validator.is_valid(&uc_out), "uc_out={uc_out}");
 }

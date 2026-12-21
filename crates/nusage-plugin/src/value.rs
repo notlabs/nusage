@@ -534,6 +534,7 @@ struct LiteralCollection {
     candidates: Vec<LiteralCandidate>,
     saw_guarded_revisit: bool,
     saw_union: bool,
+    saw_conditional: bool,
 }
 
 fn schema_has_container_literals(schema: &serde_json::Value) -> bool {
@@ -577,7 +578,7 @@ fn schema_has_any_literals(schema: &serde_json::Value) -> bool {
     }
 }
 
-/// Restore container-level and leaf-level schema `const`/`enum` literals until the document validates, reaches a fixed point, or repeats a previously seen state.
+/// Restore container-level and leaf-level schema `const`/`enum` literals (and valid alternate wire spellings when canonical encoding fails validation) until the document validates, reaches a fixed point, or repeats a previously seen state.
 #[allow(clippy::too_many_arguments)]
 fn restore_literals(
     schema: &serde_json::Value,
@@ -590,12 +591,16 @@ fn restore_literals(
     has_any_literals: bool,
     validator: &mut nushell_schema::validate::SubschemaValidator,
 ) -> Result<bool, String> {
-    if !has_any_literals || (converted_order.is_empty() && !has_container_literals) {
+    let has_alt_spellings = !converted_order.is_empty()
+        && converted_leaves_have_alternate_spellings(value, converted_leaves, converted_order);
+    if (!has_any_literals && !has_alt_spellings)
+        || (converted_order.is_empty() && !has_container_literals)
+    {
         return validator
             .is_valid("", doc)
             .map_err(|e| format!("failed to validate document: {e}"));
     }
-    if converted_order.is_empty()
+    if (converted_order.is_empty() || !has_any_literals)
         && validator
             .is_valid("", doc)
             .map_err(|e| format!("failed to validate document: {e}"))?
@@ -712,6 +717,7 @@ struct ContainerCollection {
     guarded_ptrs: BTreeMap<Vec<ConcreteSegment>, Vec<(Vec<ContainerCondGuard>, String)>>,
     candidates: Vec<ContainerCandidate>,
     saw_guarded_revisit: bool,
+    saw_conditional: bool,
 }
 
 /// Check whether candidate JSON literal `cand` at `cur_path` matches `nu_val` under decoded native equivalence for converted leaves, exact equality for plain leaves, and omission of synthetic optional `null` fills in `synthetic_null_paths`.
@@ -814,7 +820,7 @@ fn restore_container_literals_pass(
     if collected.candidates.is_empty() && !collected.saw_guarded_revisit {
         return Ok(false);
     }
-    if collected.saw_guarded_revisit {
+    if collected.saw_guarded_revisit || collected.saw_conditional {
         collected = collect_container_candidates(
             root,
             &root_node,
@@ -985,6 +991,7 @@ fn collect_container_candidates<'a>(
         guarded_ptrs: BTreeMap::new(),
         candidates: Vec::new(),
         saw_guarded_revisit: false,
+        saw_conditional: false,
     };
     let mut cur_path = Vec::new();
     let mut guards = Vec::new();
@@ -994,6 +1001,7 @@ fn collect_container_candidates<'a>(
     collect_container_candidates_inner(
         root,
         root_node,
+        value,
         value,
         root_doc,
         &mut cur_path,
@@ -1014,6 +1022,7 @@ fn collect_container_candidates<'a>(
 fn collect_container_candidates_inner<'a>(
     root: &'a serde_json::Value,
     node: &SchemaNode<'a>,
+    root_value: &Value,
     cur_nu: &Value,
     root_doc: &serde_json::Value,
     cur_path: &mut Vec<ConcreteSegment>,
@@ -1118,6 +1127,7 @@ fn collect_container_candidates_inner<'a>(
                 collect_container_candidates_inner(
                     root,
                     &target_node,
+                    root_value,
                     cur_nu,
                     root_doc,
                     cur_path,
@@ -1141,6 +1151,7 @@ fn collect_container_candidates_inner<'a>(
                 collect_container_candidates_inner(
                     root,
                     &branch_node,
+                    root_value,
                     cur_nu,
                     root_doc,
                     cur_path,
@@ -1174,6 +1185,7 @@ fn collect_container_candidates_inner<'a>(
                     collect_container_candidates_inner(
                         root,
                         &dep_node,
+                        root_value,
                         cur_nu,
                         root_doc,
                         cur_path,
@@ -1201,6 +1213,7 @@ fn collect_container_candidates_inner<'a>(
                         collect_container_candidates_inner(
                             root,
                             &target_node,
+                            root_value,
                             cur_nu,
                             root_doc,
                             cur_path,
@@ -1217,7 +1230,60 @@ fn collect_container_candidates_inner<'a>(
                     }
                 }
                 _ => {
+                    if obj.contains_key("then") || obj.contains_key("else") {
+                        out.saw_conditional = true;
+                    }
                     let cond_ptr = format!("{}/if", node.pointer);
+                    let (then_compat, else_compat) = if let Some(val) = validator.as_deref_mut() {
+                        let tc = match obj.get("then") {
+                            Some(serde_json::Value::Bool(false)) => false,
+                            Some(tv) if !matches!(tv, serde_json::Value::Bool(true)) => {
+                                let then_node = SchemaNode::child(
+                                    tv,
+                                    format!("{}/then", node.pointer),
+                                    active_res,
+                                );
+                                branch_compatible_with_plain_doc(
+                                    root,
+                                    &then_node,
+                                    root_value,
+                                    root_doc,
+                                    cur_path,
+                                    converted_leaves,
+                                    synthetic_null_paths,
+                                    val,
+                                )?
+                            }
+                            _ => true,
+                        };
+                        let ec = match obj.get("else") {
+                            Some(serde_json::Value::Bool(false)) => false,
+                            Some(ev) if !matches!(ev, serde_json::Value::Bool(true)) => {
+                                let else_node = SchemaNode::child(
+                                    ev,
+                                    format!("{}/else", node.pointer),
+                                    active_res,
+                                );
+                                branch_compatible_with_plain_doc(
+                                    root,
+                                    &else_node,
+                                    root_value,
+                                    root_doc,
+                                    cur_path,
+                                    converted_leaves,
+                                    synthetic_null_paths,
+                                    val,
+                                )?
+                            }
+                            _ => true,
+                        };
+                        (tc, ec)
+                    } else {
+                        (
+                            obj.get("then") != Some(&serde_json::Value::Bool(false)),
+                            obj.get("else") != Some(&serde_json::Value::Bool(false)),
+                        )
+                    };
                     let branches_to_visit: [(&str, bool, LiteralReach); 2] = if let Some(val) =
                         validator.as_deref_mut()
                         && let Some(cur_doc) = doc_at_path(root_doc, cur_path)
@@ -1264,9 +1330,7 @@ fn collect_container_candidates_inner<'a>(
                         .iter()
                         .find(|(kw, _, _)| *kw == "then")
                         .map_or(reach, |(_, _, r)| *r);
-                    if obj.get("then") != Some(&serde_json::Value::Bool(false))
-                        && (obj.contains_key("then") || obj.contains_key("else"))
-                    {
+                    if then_compat && (obj.contains_key("then") || obj.contains_key("else")) {
                         let if_node = SchemaNode::child(if_val, cond_ptr.clone(), active_res);
                         guards.push(ContainerCondGuard {
                             path: cur_path.clone(),
@@ -1276,6 +1340,7 @@ fn collect_container_candidates_inner<'a>(
                         let if_res = collect_container_candidates_inner(
                             root,
                             &if_node,
+                            root_value,
                             cur_nu,
                             root_doc,
                             cur_path,
@@ -1293,6 +1358,9 @@ fn collect_container_candidates_inner<'a>(
                         if_res?;
                     }
                     for (kw, expected, branch_reach) in branches_to_visit {
+                        if (expected && !then_compat) || (!expected && !else_compat) {
+                            continue;
+                        }
                         if let Some(target) = obj.get(kw) {
                             let target_node = SchemaNode::child(
                                 target,
@@ -1307,6 +1375,7 @@ fn collect_container_candidates_inner<'a>(
                             let branch_res = collect_container_candidates_inner(
                                 root,
                                 &target_node,
+                                root_value,
                                 cur_nu,
                                 root_doc,
                                 cur_path,
@@ -1338,6 +1407,7 @@ fn collect_container_candidates_inner<'a>(
                 collect_container_candidates_inner(
                     root,
                     &inner_node,
+                    root_value,
                     cur_nu,
                     root_doc,
                     cur_path,
@@ -1361,6 +1431,7 @@ fn collect_container_candidates_inner<'a>(
                     collect_container_candidates_inner(
                         root,
                         &branch_node,
+                        root_value,
                         cur_nu,
                         root_doc,
                         cur_path,
@@ -1401,6 +1472,7 @@ fn collect_container_candidates_inner<'a>(
                             collect_container_candidates_inner(
                                 root,
                                 &child,
+                                root_value,
                                 child_nu,
                                 root_doc,
                                 cur_path,
@@ -1433,6 +1505,7 @@ fn collect_container_candidates_inner<'a>(
                             collect_container_candidates_inner(
                                 root,
                                 &child,
+                                root_value,
                                 child_nu,
                                 root_doc,
                                 cur_path,
@@ -1458,6 +1531,7 @@ fn collect_container_candidates_inner<'a>(
                             collect_container_candidates_inner(
                                 root,
                                 &contains_node,
+                                root_value,
                                 child_nu,
                                 root_doc,
                                 cur_path,
@@ -1736,6 +1810,24 @@ fn branch_compatible_with_plain_doc_inner<'a>(
 
             match cur_doc {
                 serde_json::Value::Object(doc_map) => {
+                    if let Some(min) = eff.map.get("minProperties").and_then(|v| v.as_u64())
+                        && (doc_map.len() as u64) < min
+                    {
+                        return Ok(false);
+                    }
+                    if let Some(max) = eff.map.get("maxProperties").and_then(|v| v.as_u64()) {
+                        let non_synthetic = doc_map
+                            .keys()
+                            .filter(|k| {
+                                let mut child_path = cur_path.to_vec();
+                                child_path.push(ConcreteSegment::Field((*k).clone()));
+                                !synthetic_null_paths.contains(&child_path)
+                            })
+                            .count();
+                        if (non_synthetic as u64) > max {
+                            return Ok(false);
+                        }
+                    }
                     if let Some(reqs) = eff.map.get("required").and_then(|v| v.as_array()) {
                         for req in reqs.iter().filter_map(|v| v.as_str()) {
                             if !doc_map.contains_key(req) {
@@ -2585,6 +2677,111 @@ fn collect_scope_leaf_constraints<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Check whether `lit` satisfies all `leaf_ptrs` and violates none of `forbidden_ptrs`.
+fn leaf_literal_satisfies_constraints(
+    lit: &serde_json::Value,
+    leaf_ptrs: &[String],
+    forbidden_ptrs: &[String],
+    validator: &mut nushell_schema::validate::SubschemaValidator,
+) -> Result<bool, String> {
+    for ptr in leaf_ptrs {
+        if !validator
+            .is_valid(ptr, lit)
+            .map_err(|e| format!("failed to validate literal against `{ptr}`: {e}"))?
+        {
+            return Ok(false);
+        }
+    }
+    for f_ptr in forbidden_ptrs {
+        if validator
+            .is_valid(f_ptr, lit)
+            .map_err(|e| format!("failed to validate negated contains `{f_ptr}`: {e}"))?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Collect valid wire spellings (canonical, current document value if distinct and equivalent, and decoder-supported alternate wire spellings) that satisfy `leaf_ptrs` and `forbidden_ptrs`.
+#[allow(clippy::too_many_arguments)]
+fn collect_valid_wire_spellings(
+    leaf_nu: &Value,
+    ty: &str,
+    unit: Option<&str>,
+    cur_doc_val: Option<&serde_json::Value>,
+    leaf_ptrs: &[String],
+    forbidden_ptrs: &[String],
+    validator: &mut nushell_schema::validate::SubschemaValidator,
+) -> Result<Vec<(serde_json::Value, bool)>, String> {
+    let mut raw: Vec<(serde_json::Value, bool)> = Vec::new();
+    if let Ok(canonical_lit) = encode_leaf(leaf_nu, ty, unit) {
+        raw.push((canonical_lit, true));
+    }
+    if let Some(cur) = cur_doc_val
+        && !raw.iter().any(|(prev, _)| json_values_equal(prev, cur))
+        && let Some(exact) = literal_matches_native(cur, leaf_nu, ty, unit)
+    {
+        raw.push((cur.clone(), exact));
+    }
+    for (alt, exact) in alternate_wire_spellings(leaf_nu, ty, unit) {
+        if !raw.iter().any(|(prev, _)| json_values_equal(prev, &alt)) {
+            raw.push((alt, exact));
+        }
+    }
+    let mut valid = Vec::with_capacity(raw.len());
+    for (lit, exact) in raw {
+        if leaf_literal_satisfies_constraints(&lit, leaf_ptrs, forbidden_ptrs, validator)? {
+            valid.push((lit, exact));
+        }
+    }
+    Ok(valid)
+}
+
+/// Collect leaf-level constraint pointers from negated conditional guards (`!g.expected`) that apply directly to `leaf_path`, including array-level `contains` on an immediate parent array guard.
+fn collect_negated_guard_leaf_ptrs(
+    root: &serde_json::Value,
+    root_doc: &serde_json::Value,
+    leaf_path: &[ConcreteSegment],
+    synthetic_null_paths: &HashSet<Vec<ConcreteSegment>>,
+    cond_guards: &[JointCondGuard],
+) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for g in cond_guards {
+        if g.expected || !leaf_path.starts_with(&g.path) {
+            continue;
+        }
+        let Some(g_val) = (if g.pointer.is_empty() {
+            Some(root)
+        } else {
+            root.pointer(&g.pointer)
+        }) else {
+            continue;
+        };
+        let g_node = SchemaNode::child(g_val, g.pointer.clone(), &g.resource_ptr);
+        let (g_leaf, _) = collect_unconditional_leaf_constraints(
+            root,
+            &g_node,
+            root_doc,
+            leaf_path,
+            g.path.len(),
+            synthetic_null_paths,
+        )?;
+        for ptr in g_leaf {
+            push_unique_pointer(&mut out, ptr);
+        }
+        if g.path.len() + 1 == leaf_path.len()
+            && matches!(leaf_path[g.path.len()], ConcreteSegment::Index(_))
+            && let Some(g_obj) = g_val.as_object()
+            && g_obj.get("contains").is_some_and(|v| v.is_object())
+        {
+            push_unique_pointer(&mut out, format!("{}/contains", g.pointer));
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn try_restore_joint_literals_for_scope<'a>(
     root: &'a serde_json::Value,
     container_node: &SchemaNode<'a>,
@@ -2662,9 +2859,6 @@ fn try_restore_joint_literals_for_scope<'a>(
                 raw_cands.push((false, cand));
             }
         }
-        if raw_cands.is_empty() {
-            continue;
-        }
 
         let (mut leaf_ptrs, forbidden_ptrs, _) = collect_scope_leaf_constraints(
             root,
@@ -2678,33 +2872,34 @@ fn try_restore_joint_literals_for_scope<'a>(
         for ptr in extra_uncond_ptrs {
             push_unique_pointer(&mut leaf_ptrs, ptr);
         }
+        let neg_guard_ptrs = collect_negated_guard_leaf_ptrs(
+            root,
+            root_doc,
+            leaf_path,
+            synthetic_null_paths,
+            cond_guards,
+        )?;
+        let cur_doc_val = doc_at_path(root_doc, leaf_path).cloned();
+        let cur_leaf_invalid = match &cur_doc_val {
+            Some(cur) => {
+                !leaf_literal_satisfies_constraints(cur, &leaf_ptrs, &forbidden_ptrs, validator)?
+            }
+            None => false,
+        };
+        if raw_cands.is_empty() && neg_guard_ptrs.is_empty() && !cur_leaf_invalid {
+            continue;
+        }
 
-        type CandScore = (bool, bool, bool, bool);
+        // `(no_guard_conflict, from_scope, guards_ok, prefer_non_triggering_or_unchanged, exact)`
+        type CandScore = (bool, bool, bool, bool, bool);
         let mut valid_cands: Vec<(CandScore, serde_json::Value)> = Vec::new();
         for (from_scope, cand) in raw_cands {
-            let mut ok = true;
-            for ptr in &leaf_ptrs {
-                if !validator
-                    .is_valid(ptr, &cand.lit)
-                    .map_err(|e| format!("failed to validate literal against `{ptr}`: {e}"))?
-                {
-                    ok = false;
-                    break;
-                }
-            }
-            if !ok {
-                continue;
-            }
-            for f_ptr in &forbidden_ptrs {
-                if validator
-                    .is_valid(f_ptr, &cand.lit)
-                    .map_err(|e| format!("failed to validate negated contains `{f_ptr}`: {e}"))?
-                {
-                    ok = false;
-                    break;
-                }
-            }
-            if !ok {
+            if !leaf_literal_satisfies_constraints(
+                &cand.lit,
+                &leaf_ptrs,
+                &forbidden_ptrs,
+                validator,
+            )? {
                 continue;
             }
             if let Some(ptr) = &cand.source_leaf_ptr
@@ -2738,7 +2933,22 @@ fn try_restore_joint_literals_for_scope<'a>(
                     break;
                 }
             }
-            let cand_score: CandScore = (from_scope, no_guard_conflict, guards_ok, cand.exact);
+            let prefer = if !neg_guard_ptrs.is_empty() {
+                let mut breaks = false;
+                for ptr in &neg_guard_ptrs {
+                    if !validator.is_valid(ptr, &cand.lit).map_err(|e| {
+                        format!("failed to validate negated guard leaf `{ptr}`: {e}")
+                    })? {
+                        breaks = true;
+                        break;
+                    }
+                }
+                breaks
+            } else {
+                from_scope
+            };
+            let cand_score: CandScore =
+                (no_guard_conflict, from_scope, guards_ok, prefer, cand.exact);
             if let Some((prev_score, _)) = valid_cands
                 .iter_mut()
                 .find(|(_, prev)| json_values_equal(prev, &cand.lit))
@@ -2750,34 +2960,40 @@ fn try_restore_joint_literals_for_scope<'a>(
                 valid_cands.push((cand_score, cand.lit));
             }
         }
-        if valid_cands.is_empty()
-            && let Ok(canonical_lit) = encode_leaf(leaf_nu, ty, unit.as_deref())
-            && doc_at_path(root_doc, leaf_path)
-                .is_none_or(|cur| !json_values_equal(cur, &canonical_lit))
-        {
-            let mut ok = true;
-            for ptr in &leaf_ptrs {
-                if !validator
-                    .is_valid(ptr, &canonical_lit)
-                    .map_err(|e| format!("failed to validate literal against `{ptr}`: {e}"))?
-                {
-                    ok = false;
-                    break;
-                }
+        // Always retain valid canonical, current, and decoder-supported alternate wire spellings
+        // alongside schema-derived candidates so guard-conflicting or out-of-scope literals never
+        // crowd out valid spellings during guarded assignment search.
+        let wire_spellings = collect_valid_wire_spellings(
+            leaf_nu,
+            ty,
+            unit.as_deref(),
+            cur_doc_val.as_ref(),
+            &leaf_ptrs,
+            &forbidden_ptrs,
+            validator,
+        )?;
+        for (wire_lit, wire_exact) in wire_spellings {
+            if valid_cands
+                .iter()
+                .any(|(_, prev)| json_values_equal(prev, &wire_lit))
+            {
+                continue;
             }
-            if ok {
-                for f_ptr in &forbidden_ptrs {
-                    if validator.is_valid(f_ptr, &canonical_lit).map_err(|e| {
-                        format!("failed to validate negated contains `{f_ptr}`: {e}")
+            let prefer = if !neg_guard_ptrs.is_empty() {
+                let mut breaks = false;
+                for ptr in &neg_guard_ptrs {
+                    if !validator.is_valid(ptr, &wire_lit).map_err(|e| {
+                        format!("failed to validate negated guard leaf `{ptr}`: {e}")
                     })? {
-                        ok = false;
+                        breaks = true;
                         break;
                     }
                 }
-            }
-            if ok {
-                valid_cands.push(((false, true, true, true), canonical_lit));
-            }
+                breaks
+            } else {
+                true
+            };
+            valid_cands.push(((true, false, true, prefer, wire_exact), wire_lit));
         }
         if !valid_cands.is_empty() {
             valid_cands.sort_by_key(|a| std::cmp::Reverse(a.0));
@@ -2785,7 +3001,7 @@ fn try_restore_joint_literals_for_scope<'a>(
                 leaf_path.clone(),
                 valid_cands
                     .into_iter()
-                    .map(|((_, _, _, exact), lit)| (lit, exact))
+                    .map(|((_, _, _, _, exact), lit)| (lit, exact))
                     .collect(),
             ));
         }
@@ -2989,31 +3205,15 @@ fn find_element_assignment_for_contains<'a>(
             }
         }
 
-        let mut valid_cands: Vec<((bool, bool), serde_json::Value)> = Vec::new();
+        let cur_doc_val = doc_at_path(root_doc, leaf_path).cloned();
+        let mut valid_cands: Vec<((bool, bool, bool), serde_json::Value)> = Vec::new();
         for (from_contains, cand) in raw_cands {
-            let mut ok = true;
-            for ptr in &leaf_ptrs {
-                if !validator
-                    .is_valid(ptr, &cand.lit)
-                    .map_err(|e| format!("failed to validate literal against `{ptr}`: {e}"))?
-                {
-                    ok = false;
-                    break;
-                }
-            }
-            if !ok {
-                continue;
-            }
-            for f_ptr in &forbidden_ptrs {
-                if validator
-                    .is_valid(f_ptr, &cand.lit)
-                    .map_err(|e| format!("failed to validate negated contains `{f_ptr}`: {e}"))?
-                {
-                    ok = false;
-                    break;
-                }
-            }
-            if !ok {
+            if !leaf_literal_satisfies_constraints(
+                &cand.lit,
+                &leaf_ptrs,
+                &forbidden_ptrs,
+                validator,
+            )? {
                 continue;
             }
             if let Some(ptr) = &cand.source_leaf_ptr
@@ -3023,7 +3223,11 @@ fn find_element_assignment_for_contains<'a>(
             {
                 continue;
             }
-            let score = (from_contains, cand.exact);
+            let prefer_unchanged = !want_match
+                && cur_doc_val
+                    .as_ref()
+                    .is_some_and(|cur| json_values_equal(cur, &cand.lit));
+            let score = (from_contains, prefer_unchanged, cand.exact);
             if let Some((prev_score, _)) = valid_cands
                 .iter_mut()
                 .find(|(_, prev)| json_values_equal(prev, &cand.lit))
@@ -3035,35 +3239,30 @@ fn find_element_assignment_for_contains<'a>(
                 valid_cands.push((score, cand.lit));
             }
         }
-        if !want_match
-            && let Ok(canonical_lit) = encode_leaf(leaf_nu, ty, unit.as_deref())
-            && !valid_cands
+        // Always supply valid canonical, current, and decoder-supported alternate wire spellings
+        // (e.g. padded `base64url` `"AQ=="` when `"AQ"` matches `contains`) for both matching and
+        // nonmatching element restoration.
+        let wire_spellings = collect_valid_wire_spellings(
+            leaf_nu,
+            ty,
+            unit.as_deref(),
+            cur_doc_val.as_ref(),
+            &leaf_ptrs,
+            &forbidden_ptrs,
+            validator,
+        )?;
+        for (wire_lit, wire_exact) in wire_spellings {
+            if valid_cands
                 .iter()
-                .any(|(_, prev)| json_values_equal(prev, &canonical_lit))
-        {
-            let mut ok = true;
-            for ptr in &leaf_ptrs {
-                if !validator
-                    .is_valid(ptr, &canonical_lit)
-                    .map_err(|e| format!("failed to validate literal against `{ptr}`: {e}"))?
-                {
-                    ok = false;
-                    break;
-                }
+                .any(|(_, prev)| json_values_equal(prev, &wire_lit))
+            {
+                continue;
             }
-            if ok {
-                for f_ptr in &forbidden_ptrs {
-                    if validator.is_valid(f_ptr, &canonical_lit).map_err(|e| {
-                        format!("failed to validate negated contains `{f_ptr}`: {e}")
-                    })? {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            if ok {
-                valid_cands.push(((false, true), canonical_lit));
-            }
+            let prefer_unchanged = !want_match
+                && cur_doc_val
+                    .as_ref()
+                    .is_some_and(|cur| json_values_equal(cur, &wire_lit));
+            valid_cands.push(((false, prefer_unchanged, wire_exact), wire_lit));
         }
         if !valid_cands.is_empty() {
             valid_cands.sort_by_key(|a| std::cmp::Reverse(a.0));
@@ -3071,7 +3270,7 @@ fn find_element_assignment_for_contains<'a>(
                 leaf_path.clone(),
                 valid_cands
                     .into_iter()
-                    .map(|((_, exact), lit)| (lit, exact))
+                    .map(|((_, _, exact), lit)| (lit, exact))
                     .collect(),
             ));
         }
@@ -3130,7 +3329,519 @@ fn find_element_assignment_for_contains<'a>(
     Ok(best.map(|(ex, plain)| (any_currently_invalid || any_guard_constrained, ex, plain)))
 }
 
-/// Restore array elements to satisfy a positive `contains` constraint (including `minContains` and `maxContains`) by testing minimal prefix/suffix, single-element, and uniform replacements against root and guard validation.
+const MAX_CONTAINS_PLANS: usize = 128;
+
+struct EligibleContainsElem {
+    guard_constrained: bool,
+    exact: bool,
+    array_idx: usize,
+    old_key: String,
+    new_key: String,
+    assign: PlainLeafAssignment,
+}
+
+/// Check whether `uniqueItems: true` applies unconditionally to the array at `target_path` from `node` (following `$ref`, `allOf`, boolean `if`, active `dependentSchemas`, and `properties`/`items`).
+fn array_has_unique_items<'a>(
+    root: &'a serde_json::Value,
+    node: &SchemaNode<'a>,
+    root_doc: &serde_json::Value,
+    target_path: &[ConcreteSegment],
+    depth: usize,
+    synthetic_null_paths: &HashSet<Vec<ConcreteSegment>>,
+    visited: &mut HashSet<(usize, String)>,
+) -> Result<bool, String> {
+    let Some(obj) = node.value.as_object() else {
+        return Ok(false);
+    };
+    if !visited.insert((depth, node.pointer.clone())) {
+        return Ok(false);
+    }
+    let active_res = if embedded_resource_id(obj).is_some() {
+        node.pointer.as_str()
+    } else {
+        node.resource_ptr.as_str()
+    };
+    if depth == target_path.len() && obj.get("uniqueItems") == Some(&serde_json::Value::Bool(true))
+    {
+        return Ok(true);
+    }
+    if let Some(reference) = obj.get("$ref").and_then(|v| v.as_str())
+        && let Some(raw_frag) = reference.strip_prefix('#')
+    {
+        let local_pointer = decode_uri_fragment(raw_frag);
+        if let Some(target_node) = resolve_local_ref(root, active_res, &local_pointer)
+            && array_has_unique_items(
+                root,
+                &target_node,
+                root_doc,
+                target_path,
+                depth,
+                synthetic_null_paths,
+                visited,
+            )?
+        {
+            return Ok(true);
+        }
+    }
+    if let Some(branches) = obj.get("allOf").and_then(|v| v.as_array()) {
+        for (i, branch) in branches.iter().enumerate() {
+            let branch_node =
+                SchemaNode::child(branch, format!("{}/allOf/{i}", node.pointer), active_res);
+            if array_has_unique_items(
+                root,
+                &branch_node,
+                root_doc,
+                target_path,
+                depth,
+                synthetic_null_paths,
+                visited,
+            )? {
+                return Ok(true);
+            }
+        }
+    }
+    if let Some(serde_json::Value::Bool(b)) = obj.get("if") {
+        let kw = if *b { "then" } else { "else" };
+        if let Some(target) = obj.get(kw) {
+            let target_node =
+                SchemaNode::child(target, format!("{}/{kw}", node.pointer), active_res);
+            if array_has_unique_items(
+                root,
+                &target_node,
+                root_doc,
+                target_path,
+                depth,
+                synthetic_null_paths,
+                visited,
+            )? {
+                return Ok(true);
+            }
+        }
+    }
+    if let Some(deps) = obj.get("dependentSchemas").and_then(|v| v.as_object())
+        && let Some(doc_obj) =
+            doc_at_path(root_doc, &target_path[..depth]).and_then(|v| v.as_object())
+    {
+        for (k, dep_schema) in deps {
+            if !doc_obj.contains_key(k) {
+                continue;
+            }
+            let mut trigger_path = target_path[..depth].to_vec();
+            trigger_path.push(ConcreteSegment::Field(k.clone()));
+            if synthetic_null_paths.contains(&trigger_path) {
+                continue;
+            }
+            let dep_node = SchemaNode::child(
+                dep_schema,
+                format!(
+                    "{}/dependentSchemas/{}",
+                    node.pointer,
+                    escape_json_pointer(k)
+                ),
+                active_res,
+            );
+            if array_has_unique_items(
+                root,
+                &dep_node,
+                root_doc,
+                target_path,
+                depth,
+                synthetic_null_paths,
+                visited,
+            )? {
+                return Ok(true);
+            }
+        }
+    }
+    if let Some(seg) = target_path.get(depth) {
+        let eff = EffectiveObj {
+            map: obj,
+            pointer: node.pointer.clone(),
+            resource_ptr: active_res.to_string(),
+        };
+        let child_nodes = match seg {
+            ConcreteSegment::Field(k) => collect_property_nodes(&[eff], k)?,
+            ConcreteSegment::Index(i) => collect_item_nodes(&[eff], *i),
+        };
+        for child in child_nodes {
+            if array_has_unique_items(
+                root,
+                &child,
+                root_doc,
+                target_path,
+                depth + 1,
+                synthetic_null_paths,
+                visited,
+            )? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Greedily pick `k` elements from `eligible` in O(N) time prioritizing duplicate-breaking elements that map to unused resulting wire values so `uniqueItems` and distinct value classes are satisfied without combinatorial search.
+fn select_distinct_class_plan(
+    eligible: &[EligibleContainsElem],
+    old_counts: &HashMap<String, usize>,
+    k: usize,
+    reverse: bool,
+) -> Vec<usize> {
+    if k == 0 || eligible.len() < k {
+        return Vec::new();
+    }
+    let mut counts = old_counts.clone();
+    let mut picked = vec![false; eligible.len()];
+    let mut chosen_new_keys: HashSet<&str> = HashSet::new();
+    let mut plan = Vec::with_capacity(k);
+    let order: Vec<usize> = if reverse {
+        (0..eligible.len()).rev().collect()
+    } else {
+        (0..eligible.len()).collect()
+    };
+
+    for phase in 0..5u8 {
+        if plan.len() == k {
+            break;
+        }
+        for &j in &order {
+            if plan.len() == k {
+                break;
+            }
+            if picked[j] {
+                continue;
+            }
+            let e = &eligible[j];
+            let old_c = counts.get(&e.old_key).copied().unwrap_or(0);
+            let new_c = counts.get(&e.new_key).copied().unwrap_or(0);
+            let new_unused_in_plan = !chosen_new_keys.contains(e.new_key.as_str());
+            let take = match phase {
+                0 => old_c > 1 && new_c == 0,
+                1 => new_c == 0,
+                2 => old_c > 1 && new_unused_in_plan,
+                3 => new_unused_in_plan,
+                _ => true,
+            };
+            if take {
+                picked[j] = true;
+                chosen_new_keys.insert(e.new_key.as_str());
+                if let Some(c) = counts.get_mut(&e.old_key) {
+                    *c = c.saturating_sub(1);
+                }
+                *counts.entry(e.new_key.clone()).or_insert(0) += 1;
+                plan.push(j);
+            }
+        }
+    }
+    plan.sort_unstable();
+    plan
+}
+
+/// Enumerate bounded noncontiguous `k`-subsets of `eligible`, pruning subsets that introduce duplicate wire values when `unique_items` is active.
+#[allow(clippy::too_many_arguments)]
+fn enumerate_contains_k_subsets(
+    eligible: &[EligibleContainsElem],
+    k: usize,
+    start: usize,
+    unique_items: bool,
+    require_globally_unused_new: bool,
+    counts: &mut HashMap<String, usize>,
+    chosen_new_keys: &mut HashSet<String>,
+    current: &mut Vec<usize>,
+    plans: &mut Vec<Vec<usize>>,
+) {
+    if plans.len() >= MAX_CONTAINS_PLANS {
+        return;
+    }
+    if current.len() == k {
+        if !plans.contains(current) {
+            plans.push(current.clone());
+        }
+        return;
+    }
+    let remaining_needed = k - current.len();
+    if eligible.len().saturating_sub(start) < remaining_needed {
+        return;
+    }
+    for j in start..=(eligible.len() - remaining_needed) {
+        let e = &eligible[j];
+        if unique_items {
+            if chosen_new_keys.contains(&e.new_key) {
+                continue;
+            }
+            if require_globally_unused_new && counts.get(&e.new_key).copied().unwrap_or(0) > 0 {
+                continue;
+            }
+        }
+        if let Some(c) = counts.get_mut(&e.old_key) {
+            *c = c.saturating_sub(1);
+        }
+        *counts.entry(e.new_key.clone()).or_insert(0) += 1;
+        let inserted_new = chosen_new_keys.insert(e.new_key.clone());
+        current.push(j);
+        enumerate_contains_k_subsets(
+            eligible,
+            k,
+            j + 1,
+            unique_items,
+            require_globally_unused_new,
+            counts,
+            chosen_new_keys,
+            current,
+            plans,
+        );
+        current.pop();
+        if inserted_new {
+            chosen_new_keys.remove(&e.new_key);
+        }
+        if let Some(c) = counts.get_mut(&e.new_key) {
+            *c = c.saturating_sub(1);
+        }
+        *counts.entry(e.old_key.clone()).or_insert(0) += 1;
+        if plans.len() >= MAX_CONTAINS_PLANS {
+            return;
+        }
+    }
+}
+
+/// Find distinct valid element assignments (with their resulting canonical element JSON key) for the array element at `elem_path` using schema candidates plus canonical and alternate wire spellings.
+#[allow(clippy::too_many_arguments)]
+fn find_distinct_element_assignments(
+    root: &serde_json::Value,
+    value: &Value,
+    root_doc: &mut serde_json::Value,
+    elem_path: &[ConcreteSegment],
+    converted_leaves: &ConvertedLeaves,
+    converted_order: &[Vec<ConcreteSegment>],
+    synthetic_null_paths: &HashSet<Vec<ConcreteSegment>>,
+    cond_guards: &[JointCondGuard],
+    preserve_contains_match: Option<(&str, bool)>,
+    validator: &mut nushell_schema::validate::SubschemaValidator,
+) -> Result<Vec<(String, bool, PlainLeafAssignment)>, String> {
+    let root_node = SchemaNode::root(root);
+    let mut leaf_choices: Vec<LeafLiteralChoices> = Vec::new();
+    for leaf_path in converted_order {
+        if !leaf_path.starts_with(elem_path) {
+            continue;
+        }
+        let Some((ty, unit)) = converted_leaves.get(leaf_path) else {
+            continue;
+        };
+        let Some(leaf_nu) = nu_at_path(value, leaf_path) else {
+            continue;
+        };
+        if leaf_nu.is_nothing() {
+            continue;
+        }
+        let root_collected = collect_literal_candidates_from(
+            root,
+            &root_node,
+            value,
+            root_doc,
+            leaf_path,
+            0,
+            leaf_nu,
+            ty,
+            unit.as_deref(),
+            converted_leaves,
+            synthetic_null_paths,
+            Some(validator),
+        )?;
+        let (mut leaf_ptrs, forbidden_ptrs, _) = collect_scope_leaf_constraints(
+            root,
+            &[],
+            root_doc,
+            elem_path,
+            leaf_path,
+            synthetic_null_paths,
+            cond_guards,
+        )?;
+        for ptr in root_collected.unconditional_leaf_ptrs {
+            push_unique_pointer(&mut leaf_ptrs, ptr);
+        }
+        let cur_doc_val = doc_at_path(root_doc, leaf_path).cloned();
+        let mut choices = collect_valid_wire_spellings(
+            leaf_nu,
+            ty,
+            unit.as_deref(),
+            cur_doc_val.as_ref(),
+            &leaf_ptrs,
+            &forbidden_ptrs,
+            validator,
+        )?;
+        for cand in root_collected.candidates {
+            if choices
+                .iter()
+                .any(|(prev, _)| json_values_equal(prev, &cand.lit))
+            {
+                continue;
+            }
+            if !leaf_literal_satisfies_constraints(
+                &cand.lit,
+                &leaf_ptrs,
+                &forbidden_ptrs,
+                validator,
+            )? {
+                continue;
+            }
+            if let Some(ptr) = &cand.source_leaf_ptr
+                && !validator
+                    .is_valid(ptr, &cand.lit)
+                    .map_err(|e| format!("failed to validate literal against `{ptr}`: {e}"))?
+            {
+                continue;
+            }
+            choices.push((cand.lit, cand.exact));
+        }
+        if !choices.is_empty() {
+            leaf_choices.push((leaf_path.clone(), choices));
+        }
+    }
+    if leaf_choices.is_empty() {
+        return Ok(Vec::new());
+    }
+    let assignments = build_joint_leaf_assignments(&leaf_choices);
+    let mut out: Vec<(String, bool, PlainLeafAssignment)> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    for assign in assignments {
+        let mut saved: Vec<(Vec<ConcreteSegment>, serde_json::Value)> =
+            Vec::with_capacity(assign.len());
+        for (path, lit, _) in &assign {
+            if let Some(slot) = doc_at_path_mut(root_doc, path) {
+                let old = std::mem::replace(slot, lit.clone());
+                saved.push((path.clone(), old));
+            }
+        }
+        let elem_eval = (|| -> Result<Option<String>, String> {
+            let Some(elem_doc) = doc_at_path(root_doc, elem_path) else {
+                return Ok(None);
+            };
+            if let Some((c_ptr, want)) = preserve_contains_match {
+                let m = validator
+                    .is_valid(c_ptr, elem_doc)
+                    .map_err(|e| format!("failed to validate `contains` at `{c_ptr}`: {e}"))?;
+                if m != want {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(canonical(elem_doc)))
+        })();
+        for (path, old) in saved.into_iter().rev() {
+            if let Some(slot) = doc_at_path_mut(root_doc, &path) {
+                *slot = old;
+            }
+        }
+        if let Some(elem_key) = elem_eval?
+            && seen_keys.insert(elem_key.clone())
+        {
+            let all_exact = assign.iter().all(|(_, _, ex)| *ex);
+            let plain: PlainLeafAssignment = assign
+                .into_iter()
+                .map(|(path, lit, _)| (path, lit))
+                .collect();
+            out.push((elem_key, all_exact, plain));
+        }
+    }
+    Ok(out)
+}
+
+/// Deduplicate duplicate elements of the array at `cur_path` (optionally skipping `locked_indices` and preserving `contains_ptr` match status), applying changes directly to `root_doc` and appending rollback entries to `saved` and `combined`.
+#[allow(clippy::too_many_arguments)]
+fn deduplicate_array_elements_in_place(
+    root: &serde_json::Value,
+    value: &Value,
+    root_doc: &mut serde_json::Value,
+    cur_path: &[ConcreteSegment],
+    locked_indices: &HashSet<usize>,
+    keep_last: bool,
+    contains_ptr: Option<&str>,
+    converted_leaves: &ConvertedLeaves,
+    converted_order: &[Vec<ConcreteSegment>],
+    synthetic_null_paths: &HashSet<Vec<ConcreteSegment>>,
+    cond_guards: &[JointCondGuard],
+    combined: &mut PlainLeafAssignment,
+    saved: &mut Vec<(Vec<ConcreteSegment>, serde_json::Value)>,
+    all_exact: &mut bool,
+    validator: &mut nushell_schema::validate::SubschemaValidator,
+) -> Result<bool, String> {
+    let elem_keys: Vec<String> = match doc_at_path(root_doc, cur_path) {
+        Some(serde_json::Value::Array(arr)) => arr.iter().map(canonical).collect(),
+        _ => return Ok(false),
+    };
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, k) in elem_keys.iter().enumerate() {
+        groups.entry(k.clone()).or_default().push(i);
+    }
+    if groups.values().all(|v| v.len() <= 1) {
+        return Ok(false);
+    }
+    let mut used_keys: HashSet<String> = elem_keys.iter().cloned().collect();
+    let mut elem_path = cur_path.to_vec();
+    let mut changed_any = false;
+    let mut dup_groups: Vec<Vec<usize>> = groups.into_values().filter(|v| v.len() > 1).collect();
+    dup_groups.sort_by_key(|g| g[0]);
+
+    for mut indices in dup_groups {
+        // Choose which index stays untouched: prefer a locked index if one is in the group,
+        // otherwise keep either the first or last index.
+        let keep_pos = indices
+            .iter()
+            .position(|idx| locked_indices.contains(idx))
+            .unwrap_or(if keep_last { indices.len() - 1 } else { 0 });
+        indices.remove(keep_pos);
+        for idx in indices {
+            if locked_indices.contains(&idx) {
+                continue;
+            }
+            elem_path.push(ConcreteSegment::Index(idx));
+            let has_conv = first_converted_under(converted_leaves, &elem_path).is_some();
+            if has_conv {
+                let preserve_match = if let Some(c_ptr) = contains_ptr {
+                    let cur_match = if let Some(elem_doc) = doc_at_path(root_doc, &elem_path) {
+                        validator.is_valid(c_ptr, elem_doc).map_err(|e| {
+                            format!("failed to validate `contains` at `{c_ptr}`: {e}")
+                        })?
+                    } else {
+                        false
+                    };
+                    Some((c_ptr, cur_match))
+                } else {
+                    None
+                };
+                let cands = find_distinct_element_assignments(
+                    root,
+                    value,
+                    root_doc,
+                    &elem_path,
+                    converted_leaves,
+                    converted_order,
+                    synthetic_null_paths,
+                    cond_guards,
+                    preserve_match,
+                    validator,
+                )?;
+                if let Some((new_key, exact, assign)) =
+                    cands.into_iter().find(|(k, _, _)| !used_keys.contains(k))
+                {
+                    used_keys.insert(new_key);
+                    *all_exact &= exact;
+                    for (path, lit) in assign {
+                        if let Some(slot) = doc_at_path_mut(root_doc, &path) {
+                            let old = std::mem::replace(slot, lit.clone());
+                            saved.push((path.clone(), old));
+                            combined.push((path, lit));
+                            changed_any = true;
+                        }
+                    }
+                }
+            }
+            elem_path.pop();
+        }
+    }
+    Ok(changed_any)
+}
+
+/// Restore array elements to satisfy a positive `contains` constraint (including `minContains`, `maxContains`, and `uniqueItems`) by prioritizing O(N) distinct-value-class selection, fast prefix/suffix plans, and bounded noncontiguous subset enumeration against root and guard validation.
 #[allow(clippy::too_many_arguments)]
 fn try_restore_contains_for_node<'a>(
     root: &'a serde_json::Value,
@@ -3149,10 +3860,26 @@ fn try_restore_contains_for_node<'a>(
     let Some(obj) = node.value.as_object() else {
         return Ok(None);
     };
-    let arr_len = match doc_at_path(root_doc, cur_path) {
-        Some(serde_json::Value::Array(arr)) => arr.len(),
+    let old_elem_keys: Vec<String> = match doc_at_path(root_doc, cur_path) {
+        Some(serde_json::Value::Array(arr)) => arr.iter().map(canonical).collect(),
         _ => return Ok(None),
     };
+    let arr_len = old_elem_keys.len();
+    let mut old_counts: HashMap<String, usize> = HashMap::new();
+    for key in &old_elem_keys {
+        *old_counts.entry(key.clone()).or_insert(0) += 1;
+    }
+    let unique_items = obj.get("uniqueItems") == Some(&serde_json::Value::Bool(true))
+        || array_has_unique_items(
+            root,
+            &SchemaNode::root(root),
+            root_doc,
+            cur_path,
+            0,
+            synthetic_null_paths,
+            &mut HashSet::new(),
+        )?;
+
     let contains_node = SchemaNode::child(
         contains_val,
         format!("{}/contains", node.pointer),
@@ -3188,15 +3915,31 @@ fn try_restore_contains_for_node<'a>(
         }
     }
 
-    let mut eligible: Vec<(bool, bool, usize, PlainLeafAssignment)> = Vec::new();
-    let mut plans: Vec<Vec<usize>> = Vec::new();
-    let mut push_plan = |plan: Vec<usize>| {
-        if !plan.is_empty() && !plans.contains(&plan) {
-            plans.push(plan);
+    let mut eligible: Vec<EligibleContainsElem> = Vec::new();
+    let compute_new_elem_key = |doc: &mut serde_json::Value,
+                                elem_path: &[ConcreteSegment],
+                                assign: &PlainLeafAssignment|
+     -> String {
+        let mut saved: Vec<(Vec<ConcreteSegment>, serde_json::Value)> =
+            Vec::with_capacity(assign.len());
+        for (path, lit) in assign {
+            if let Some(slot) = doc_at_path_mut(doc, path) {
+                let old = std::mem::replace(slot, lit.clone());
+                saved.push((path.clone(), old));
+            }
         }
+        let key = doc_at_path(doc, elem_path)
+            .map(canonical)
+            .unwrap_or_default();
+        for (path, old) in saved.into_iter().rev() {
+            if let Some(slot) = doc_at_path_mut(doc, &path) {
+                *slot = old;
+            }
+        }
+        key
     };
 
-    if matching_indices.len() < min_contains {
+    let (min_k, max_k) = if matching_indices.len() < min_contains {
         let needed = min_contains - matching_indices.len();
         if max_contains.is_some_and(|m| m < min_contains) || non_matching_indices.len() < needed {
             return Ok(None);
@@ -3221,40 +3964,33 @@ fn try_restore_contains_for_node<'a>(
                         validator,
                     )?
             {
-                eligible.push((guard_constrained, exact, i, assign));
+                let new_key = compute_new_elem_key(root_doc, &elem_path, &assign);
+                eligible.push(EligibleContainsElem {
+                    guard_constrained,
+                    exact,
+                    array_idx: i,
+                    old_key: old_elem_keys[i].clone(),
+                    new_key,
+                    assign,
+                });
             }
             elem_path.pop();
         }
         if eligible.len() < needed {
             return Ok(None);
         }
-        eligible.sort_by_key(|(guard_c, exact, _, _)| std::cmp::Reverse((*guard_c, *exact)));
-
-        push_plan((0..needed).collect());
-        if eligible.len() > needed {
-            push_plan(((eligible.len() - needed)..eligible.len()).collect());
-        }
-        if needed == 1 {
-            for j in 1..eligible.len().min(MAX_BRANCH_LEAF_COMBOS) {
-                push_plan(vec![j]);
-            }
-        }
+        eligible.sort_by_key(|e| std::cmp::Reverse((e.guard_constrained, e.exact)));
         let max_extra = max_contains
             .map_or(eligible.len(), |m| m.saturating_sub(matching_indices.len()))
             .min(eligible.len());
-        if max_extra > needed {
-            push_plan((0..max_extra).collect());
-            for k in (needed + 1)..max_extra.min(needed + 16) {
-                push_plan((0..k).collect());
-            }
-        }
+        (needed, max_extra)
     } else if let Some(max_c) = max_contains
         && matching_indices.len() > max_c
     {
         let excess = matching_indices.len() - max_c;
         let mut elem_path = cur_path.to_vec();
-        for i in &matching_indices {
-            elem_path.push(ConcreteSegment::Index(*i));
+        for &i in &matching_indices {
+            elem_path.push(ConcreteSegment::Index(i));
             let has_conv = first_converted_under(converted_leaves, &elem_path).is_some();
             if has_conv
                 && let Some((guard_constrained, exact, assign)) =
@@ -3272,30 +4008,116 @@ fn try_restore_contains_for_node<'a>(
                         validator,
                     )?
             {
-                eligible.push((guard_constrained, exact, *i, assign));
+                let new_key = compute_new_elem_key(root_doc, &elem_path, &assign);
+                eligible.push(EligibleContainsElem {
+                    guard_constrained,
+                    exact,
+                    array_idx: i,
+                    old_key: old_elem_keys[i].clone(),
+                    new_key,
+                    assign,
+                });
             }
             elem_path.pop();
         }
         if eligible.len() < excess {
             return Ok(None);
         }
-        push_plan(((eligible.len() - excess)..eligible.len()).collect());
-        push_plan((0..excess).collect());
-        if matching_indices.len() - eligible.len() >= min_contains {
-            push_plan((0..eligible.len()).collect());
-        }
+        let max_removable = matching_indices
+            .len()
+            .saturating_sub(min_contains)
+            .min(eligible.len());
+        (excess, max_removable.max(excess))
     } else {
         return Ok(None);
+    };
+
+    let mut plans: Vec<Vec<usize>> = Vec::new();
+    let mut push_plan = |mut plan: Vec<usize>| {
+        plan.sort_unstable();
+        if !plan.is_empty() && plans.len() < MAX_CONTAINS_PLANS && !plans.contains(&plan) {
+            plans.push(plan);
+        }
+    };
+
+    // Priority 1: O(N) distinct-value-class & duplicate-breaking selection (forward & reverse).
+    let dup_target = old_counts
+        .values()
+        .map(|&c| c.saturating_sub(1))
+        .sum::<usize>()
+        .clamp(min_k, max_k);
+    for k in [min_k, dup_target, max_k] {
+        push_plan(select_distinct_class_plan(&eligible, &old_counts, k, false));
+        push_plan(select_distinct_class_plan(&eligible, &old_counts, k, true));
+    }
+
+    // Priority 2: Fast O(1) prefix, suffix, single-element, and incremental count plans.
+    push_plan((0..min_k).collect());
+    if eligible.len() > min_k {
+        push_plan(((eligible.len() - min_k)..eligible.len()).collect());
+    }
+    if min_k == 1 {
+        for j in 1..eligible.len().min(MAX_BRANCH_LEAF_COMBOS) {
+            push_plan(vec![j]);
+        }
+    }
+    if max_k > min_k {
+        push_plan((0..max_k).collect());
+        for k in (min_k + 1)..max_k.min(min_k + 16) {
+            push_plan((0..k).collect());
+        }
+    }
+
+    // Priority 3: Bounded noncontiguous `k`-subset enumeration, pruning duplicate-creating
+    // subsets under `uniqueItems`.
+    let mut current = Vec::new();
+    let mut chosen_new = HashSet::new();
+    for k in min_k..=max_k {
+        if plans.len() >= MAX_CONTAINS_PLANS {
+            break;
+        }
+        let mut counts = old_counts.clone();
+        chosen_new.clear();
+        current.clear();
+        enumerate_contains_k_subsets(
+            &eligible,
+            k,
+            0,
+            unique_items,
+            true,
+            &mut counts,
+            &mut chosen_new,
+            &mut current,
+            &mut plans,
+        );
+        if unique_items && plans.len() < MAX_CONTAINS_PLANS {
+            let mut counts_relaxed = old_counts.clone();
+            chosen_new.clear();
+            current.clear();
+            enumerate_contains_k_subsets(
+                &eligible,
+                k,
+                0,
+                true,
+                false,
+                &mut counts_relaxed,
+                &mut chosen_new,
+                &mut current,
+                &mut plans,
+            );
+        }
     }
 
     let mut best: Option<ScoredContainsAssignment> = None;
     for plan in plans {
         let mut combined: PlainLeafAssignment = Vec::new();
         let mut all_exact = true;
+        let mut locked: HashSet<usize> = HashSet::with_capacity(plan.len());
         for &idx in &plan {
-            let (_, exact, _, assign) = &eligible[idx];
-            all_exact &= *exact;
-            combined.extend(assign.iter().cloned());
+            let elem = &eligible[idx];
+            all_exact &= elem.exact;
+            locked.insert(elem.array_idx);
+            combined.extend(elem.assign.iter().cloned());
         }
         let mut saved: Vec<(Vec<ConcreteSegment>, serde_json::Value)> =
             Vec::with_capacity(combined.len());
@@ -3305,32 +4127,143 @@ fn try_restore_contains_for_node<'a>(
                 saved.push((path.clone(), old));
             }
         }
-        let eval_res = (|| -> Result<(bool, bool, bool), String> {
-            for g in cond_guards {
-                let Some(g_doc) = doc_at_path(root_doc, &g.path) else {
-                    return Ok((false, false, false));
-                };
-                let cond = validator.is_valid(&g.pointer, g_doc).map_err(|e| {
-                    format!("failed to validate conditional guard `{}`: {e}", g.pointer)
-                })?;
-                if cond != g.expected {
-                    return Ok((false, false, false));
+        let dedup_res = if unique_items {
+            deduplicate_array_elements_in_place(
+                root,
+                value,
+                root_doc,
+                cur_path,
+                &locked,
+                false,
+                Some(&contains_node.pointer),
+                converted_leaves,
+                converted_order,
+                synthetic_null_paths,
+                cond_guards,
+                &mut combined,
+                &mut saved,
+                &mut all_exact,
+                validator,
+            )
+        } else {
+            Ok(false)
+        };
+        let eval_res = match dedup_res {
+            Err(e) => Err(e),
+            Ok(_) => (|| -> Result<(bool, bool, bool), String> {
+                for g in cond_guards {
+                    let Some(g_doc) = doc_at_path(root_doc, &g.path) else {
+                        return Ok((false, false, false));
+                    };
+                    let cond = validator.is_valid(&g.pointer, g_doc).map_err(|e| {
+                        format!("failed to validate conditional guard `{}`: {e}", g.pointer)
+                    })?;
+                    if cond != g.expected {
+                        return Ok((false, false, false));
+                    }
                 }
+                let full_valid = validator
+                    .is_valid("", root_doc)
+                    .map_err(|e| format!("failed to validate candidate document: {e}"))?;
+                let node_valid = if full_valid {
+                    true
+                } else if let Some(cur_doc) = doc_at_path(root_doc, cur_path) {
+                    validator.is_valid(&node.pointer, cur_doc).map_err(|e| {
+                        format!("failed to validate subschema `{}`: {e}", node.pointer)
+                    })?
+                } else {
+                    false
+                };
+                Ok((true, full_valid, node_valid))
+            })(),
+        };
+        for (path, old) in saved.into_iter().rev() {
+            if let Some(slot) = doc_at_path_mut(root_doc, &path) {
+                *slot = old;
             }
-            let full_valid = validator
-                .is_valid("", root_doc)
-                .map_err(|e| format!("failed to validate candidate document: {e}"))?;
-            let node_valid = if full_valid {
-                true
-            } else if let Some(cur_doc) = doc_at_path(root_doc, cur_path) {
-                validator
-                    .is_valid(&node.pointer, cur_doc)
-                    .map_err(|e| format!("failed to validate subschema `{}`: {e}", node.pointer))?
-            } else {
-                false
-            };
-            Ok((true, full_valid, node_valid))
-        })();
+        }
+        let (guards_ok, full_valid, node_valid) = eval_res?;
+        if !guards_ok || !(full_valid || node_valid) {
+            continue;
+        }
+        let score = (full_valid, node_valid, all_exact);
+        if score == (true, true, true) {
+            return Ok(Some((score, combined)));
+        }
+        if best.as_ref().is_none_or(|(prev, _)| score > *prev) {
+            best = Some((score, combined));
+        }
+    }
+    Ok(best)
+}
+
+/// Deduplicate duplicate wire elements of an array under `uniqueItems: true` using decoder-supported alternate wire spellings and schema candidates.
+#[allow(clippy::too_many_arguments)]
+fn try_restore_unique_items_for_node<'a>(
+    root: &'a serde_json::Value,
+    node: &SchemaNode<'a>,
+    value: &Value,
+    root_doc: &mut serde_json::Value,
+    cur_path: &[ConcreteSegment],
+    converted_leaves: &ConvertedLeaves,
+    converted_order: &[Vec<ConcreteSegment>],
+    synthetic_null_paths: &HashSet<Vec<ConcreteSegment>>,
+    cond_guards: &[JointCondGuard],
+    validator: &mut nushell_schema::validate::SubschemaValidator,
+) -> Result<Option<ScoredContainsAssignment>, String> {
+    let empty_locked = HashSet::new();
+    let mut best: Option<ScoredContainsAssignment> = None;
+    for keep_last in [false, true] {
+        let mut combined: PlainLeafAssignment = Vec::new();
+        let mut saved: Vec<(Vec<ConcreteSegment>, serde_json::Value)> = Vec::new();
+        let mut all_exact = true;
+        let dedup_res = deduplicate_array_elements_in_place(
+            root,
+            value,
+            root_doc,
+            cur_path,
+            &empty_locked,
+            keep_last,
+            None,
+            converted_leaves,
+            converted_order,
+            synthetic_null_paths,
+            cond_guards,
+            &mut combined,
+            &mut saved,
+            &mut all_exact,
+            validator,
+        );
+        let eval_res = match dedup_res {
+            Err(e) => Err(e),
+            Ok(false) => Ok((false, false, false)),
+            Ok(true) => (|| -> Result<(bool, bool, bool), String> {
+                for g in cond_guards {
+                    let Some(g_doc) = doc_at_path(root_doc, &g.path) else {
+                        return Ok((false, false, false));
+                    };
+                    let cond = validator.is_valid(&g.pointer, g_doc).map_err(|e| {
+                        format!("failed to validate conditional guard `{}`: {e}", g.pointer)
+                    })?;
+                    if cond != g.expected {
+                        return Ok((false, false, false));
+                    }
+                }
+                let full_valid = validator
+                    .is_valid("", root_doc)
+                    .map_err(|e| format!("failed to validate candidate document: {e}"))?;
+                let node_valid = if full_valid {
+                    true
+                } else if let Some(cur_doc) = doc_at_path(root_doc, cur_path) {
+                    validator.is_valid(&node.pointer, cur_doc).map_err(|e| {
+                        format!("failed to validate subschema `{}`: {e}", node.pointer)
+                    })?
+                } else {
+                    false
+                };
+                Ok((true, full_valid, node_valid))
+            })(),
+        };
         for (path, old) in saved.into_iter().rev() {
             if let Some(slot) = doc_at_path_mut(root_doc, &path) {
                 *slot = old;
@@ -3389,6 +4322,38 @@ fn restore_correlated_literals_walk<'a>(
             node,
             contains_val,
             active_res,
+            value,
+            root_doc,
+            cur_path,
+            converted_leaves,
+            converted_order,
+            synthetic_null_paths,
+            cond_guards,
+            validator,
+        )?
+    {
+        for (path, lit) in best_assign {
+            if let Some(slot) = doc_at_path_mut(root_doc, &path)
+                && *slot != lit
+            {
+                *slot = lit;
+                *changed = true;
+            }
+        }
+        if full_valid
+            || validator
+                .is_valid("", root_doc)
+                .map_err(|e| format!("failed to validate document: {e}"))?
+        {
+            return Ok(true);
+        }
+    }
+
+    if obj.get("uniqueItems") == Some(&serde_json::Value::Bool(true))
+        && doc_at_path(root_doc, cur_path).is_some_and(|v| v.is_array())
+        && let Some(((full_valid, _, _), best_assign)) = try_restore_unique_items_for_node(
+            root,
+            node,
             value,
             root_doc,
             cur_path,
@@ -3602,6 +4567,48 @@ fn restore_correlated_literals_walk<'a>(
                     let else_val = obj.get("else");
                     let then_is_false = matches!(then_val, Some(serde_json::Value::Bool(false)));
                     let else_is_false = matches!(else_val, Some(serde_json::Value::Bool(false)));
+                    let then_impossible = then_is_false
+                        || match then_val {
+                            Some(tv) if !matches!(tv, serde_json::Value::Bool(true)) => {
+                                let then_node = SchemaNode::child(
+                                    tv,
+                                    format!("{}/then", node.pointer),
+                                    active_res,
+                                );
+                                !branch_compatible_with_plain_doc(
+                                    root,
+                                    &then_node,
+                                    value,
+                                    root_doc,
+                                    cur_path,
+                                    converted_leaves,
+                                    synthetic_null_paths,
+                                    validator,
+                                )?
+                            }
+                            _ => false,
+                        };
+                    let else_impossible = else_is_false
+                        || match else_val {
+                            Some(ev) if !matches!(ev, serde_json::Value::Bool(true)) => {
+                                let else_node = SchemaNode::child(
+                                    ev,
+                                    format!("{}/else", node.pointer),
+                                    active_res,
+                                );
+                                !branch_compatible_with_plain_doc(
+                                    root,
+                                    &else_node,
+                                    value,
+                                    root_doc,
+                                    cur_path,
+                                    converted_leaves,
+                                    synthetic_null_paths,
+                                    validator,
+                                )?
+                            }
+                            _ => false,
+                        };
                     let initial_cond = if let Some(cur_doc) = doc_at_path(root_doc, cur_path) {
                         validator.is_valid(&cond_ptr, cur_doc).map_err(|e| {
                             format!("failed to validate condition `{cond_ptr}`: {e}")
@@ -3617,7 +4624,7 @@ fn restore_correlated_literals_walk<'a>(
                     let mut best_if: Option<ScoredBranchAssignment> = None;
                     for expected in ordered {
                         let (scope_nodes, allow_branch_only) = if expected {
-                            if then_is_false {
+                            if then_impossible {
                                 continue;
                             }
                             let mut nodes = vec![if_node.clone()];
@@ -3632,7 +4639,7 @@ fn restore_correlated_literals_walk<'a>(
                             }
                             (nodes, true)
                         } else {
-                            if else_is_false {
+                            if else_impossible {
                                 continue;
                             }
                             match else_val {
@@ -3704,7 +4711,7 @@ fn restore_correlated_literals_walk<'a>(
                     }
                     for expected in ordered {
                         if expected {
-                            if then_is_false {
+                            if then_impossible {
                                 continue;
                             }
                             cond_guards.push(JointCondGuard {
@@ -3762,7 +4769,7 @@ fn restore_correlated_literals_walk<'a>(
                             if walked_then? {
                                 return Ok(true);
                             }
-                        } else if !else_is_false
+                        } else if !else_impossible
                             && let Some(ev) = else_val
                             && ev.is_object()
                         {
@@ -3795,29 +4802,9 @@ fn restore_correlated_literals_walk<'a>(
                         }
                     }
                     // When `else` is provably ruled out by the plain document, propagate `if`
-                    // (and `then`) constraints to sibling `oneOf`/`anyOf` branches on this node.
-                    let else_impossible = else_is_false
-                        || match else_val {
-                            Some(ev) => {
-                                let else_node = SchemaNode::child(
-                                    ev,
-                                    format!("{}/else", node.pointer),
-                                    active_res,
-                                );
-                                !branch_compatible_with_plain_doc(
-                                    root,
-                                    &else_node,
-                                    value,
-                                    root_doc,
-                                    cur_path,
-                                    converted_leaves,
-                                    synthetic_null_paths,
-                                    validator,
-                                )?
-                            }
-                            None => false,
-                        };
-                    if else_impossible && !then_is_false {
+                    // (and `then`) constraints to sibling `oneOf`/`anyOf` branches on this node;
+                    // symmetrically propagate `not if` (and `else`) when `then` is ruled out.
+                    if else_impossible && !then_impossible {
                         cond_guards.push(JointCondGuard {
                             path: cur_path.clone(),
                             pointer: cond_ptr,
@@ -3830,6 +4817,23 @@ fn restore_correlated_literals_walk<'a>(
                             cond_guards.push(JointCondGuard {
                                 path: cur_path.clone(),
                                 pointer: format!("{}/then", node.pointer),
+                                resource_ptr: active_res.to_string(),
+                                expected: true,
+                            });
+                        }
+                    } else if then_impossible && !else_impossible {
+                        cond_guards.push(JointCondGuard {
+                            path: cur_path.clone(),
+                            pointer: cond_ptr,
+                            resource_ptr: active_res.to_string(),
+                            expected: false,
+                        });
+                        if let Some(ev) = else_val
+                            && ev.is_object()
+                        {
+                            cond_guards.push(JointCondGuard {
+                                path: cur_path.clone(),
+                                pointer: format!("{}/else", node.pointer),
                                 resource_ptr: active_res.to_string(),
                                 expected: true,
                             });
@@ -4048,12 +5052,14 @@ fn select_allowed_literal(
         synthetic_null_paths,
         None,
     )?;
-    if collected.candidates.is_empty() && !collected.saw_guarded_revisit {
+    let alts = alternate_wire_spellings(leaf_nu, ty, unit);
+    if collected.candidates.is_empty() && !collected.saw_guarded_revisit && alts.is_empty() {
         return Ok(None);
     }
-    if collected.saw_guarded_revisit || collected.saw_union {
+    if collected.saw_guarded_revisit || collected.saw_union || collected.saw_conditional {
         // Re-collect with `validator` so diamond `$ref` `if` branches track active guards cleanly
-        // and incompatible `oneOf`/`anyOf` branches are filtered out by plain property constraints.
+        // and incompatible `oneOf`/`anyOf`/`then`/`else` branches are filtered out by plain
+        // constraints.
         collected = collect_literal_candidates_from(
             root,
             &root_node,
@@ -4068,7 +5074,7 @@ fn select_allowed_literal(
             synthetic_null_paths,
             Some(validator),
         )?;
-        if collected.candidates.is_empty() {
+        if collected.candidates.is_empty() && alts.is_empty() {
             return Ok(None);
         }
     }
@@ -4076,6 +5082,9 @@ fn select_allowed_literal(
     let doc_valid_before = validator
         .is_valid("", root_doc)
         .map_err(|e| format!("failed to validate document: {e}"))?;
+    if collected.candidates.is_empty() && doc_valid_before {
+        return Ok(None);
+    }
     let (_, forbidden_leaf_ptrs) = collect_unconditional_leaf_constraints(
         root,
         &root_node,
@@ -4085,8 +5094,104 @@ fn select_allowed_literal(
         synthetic_null_paths,
     )?;
 
+    let cur_leaf_ok = if doc_valid_before {
+        true
+    } else if let Some(cur_val) = doc_at_path(root_doc, full_path) {
+        let mut ok = true;
+        for ptr in &collected.unconditional_leaf_ptrs {
+            if !validator
+                .is_valid(ptr, cur_val)
+                .map_err(|e| format!("failed to validate leaf against `{ptr}`: {e}"))?
+            {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            for f_ptr in &forbidden_leaf_ptrs {
+                if validator
+                    .is_valid(f_ptr, cur_val)
+                    .map_err(|e| format!("failed to validate negated contains `{f_ptr}`: {e}"))?
+                {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            for (leaf_guards, ptr) in &collected.guarded_leaf_ptrs {
+                let mut guards_hold = true;
+                for g in leaf_guards {
+                    let Some(g_doc) = doc_at_path(root_doc, &full_path[..g.prefix_len]) else {
+                        guards_hold = false;
+                        break;
+                    };
+                    let cond = validator.is_valid(&g.pointer, g_doc).map_err(|e| {
+                        format!("failed to validate conditional guard `{}`: {e}", g.pointer)
+                    })?;
+                    if cond != g.expected {
+                        guards_hold = false;
+                        break;
+                    }
+                }
+                if guards_hold
+                    && !validator
+                        .is_valid(ptr, cur_val)
+                        .map_err(|e| format!("failed to validate leaf against `{ptr}`: {e}"))?
+                {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        ok
+    } else {
+        true
+    };
+
+    let mut all_cands: Vec<(bool, LiteralCandidate)> = collected
+        .candidates
+        .into_iter()
+        .map(|c| (false, c))
+        .collect();
+    if !doc_valid_before {
+        if let Ok(canonical_lit) = encode_leaf(leaf_nu, ty, unit)
+            && doc_at_path(root_doc, full_path)
+                .is_none_or(|cur| !json_values_equal(cur, &canonical_lit))
+            && !all_cands
+                .iter()
+                .any(|(_, prev)| json_values_equal(&prev.lit, &canonical_lit))
+        {
+            all_cands.push((
+                true,
+                LiteralCandidate {
+                    lit: canonical_lit,
+                    exact: true,
+                    source_leaf_ptr: None,
+                    guards: Vec::new(),
+                },
+            ));
+        }
+        for (alt_lit, alt_exact) in alts {
+            if !all_cands
+                .iter()
+                .any(|(_, prev)| json_values_equal(&prev.lit, &alt_lit))
+            {
+                all_cands.push((
+                    true,
+                    LiteralCandidate {
+                        lit: alt_lit,
+                        exact: alt_exact,
+                        source_leaf_ptr: None,
+                        guards: Vec::new(),
+                    },
+                ));
+            }
+        }
+    }
+
     let mut best: Option<((bool, bool, bool), serde_json::Value)> = None;
-    for cand in collected.candidates {
+    for (is_synthetic, cand) in all_cands {
         let mut satisfies_leaf = true;
         for ptr in &collected.unconditional_leaf_ptrs {
             if !validator
@@ -4186,6 +5291,9 @@ fn select_allowed_literal(
         if !guards_ok || (!full_valid && doc_valid_before) {
             continue;
         }
+        if is_synthetic && !full_valid && (cur_leaf_ok || !active_guarded_ok) {
+            continue;
+        }
         let score = (full_valid, active_guarded_ok, cand.exact);
         if score == (true, true, true) {
             return Ok(Some(cand.lit));
@@ -4218,6 +5326,7 @@ fn collect_literal_candidates_from<'a>(
         candidates: Vec::new(),
         saw_guarded_revisit: false,
         saw_union: false,
+        saw_conditional: false,
     };
     let mut guards = Vec::new();
     let mut active_stack = HashSet::new();
@@ -4480,7 +5589,60 @@ fn collect_literal_candidates_inner<'a>(
                     }
                 }
                 _ => {
+                    if obj.contains_key("then") || obj.contains_key("else") {
+                        out.saw_conditional = true;
+                    }
                     let cond_ptr = format!("{}/if", node.pointer);
+                    let (then_compat, else_compat) = if let Some(val) = validator.as_deref_mut() {
+                        let tc = match obj.get("then") {
+                            Some(serde_json::Value::Bool(false)) => false,
+                            Some(tv) if !matches!(tv, serde_json::Value::Bool(true)) => {
+                                let then_node = SchemaNode::child(
+                                    tv,
+                                    format!("{}/then", node.pointer),
+                                    active_res,
+                                );
+                                branch_compatible_with_plain_doc(
+                                    root,
+                                    &then_node,
+                                    value,
+                                    root_doc,
+                                    &full_path[..depth],
+                                    converted_leaves,
+                                    synthetic_null_paths,
+                                    val,
+                                )?
+                            }
+                            _ => true,
+                        };
+                        let ec = match obj.get("else") {
+                            Some(serde_json::Value::Bool(false)) => false,
+                            Some(ev) if !matches!(ev, serde_json::Value::Bool(true)) => {
+                                let else_node = SchemaNode::child(
+                                    ev,
+                                    format!("{}/else", node.pointer),
+                                    active_res,
+                                );
+                                branch_compatible_with_plain_doc(
+                                    root,
+                                    &else_node,
+                                    value,
+                                    root_doc,
+                                    &full_path[..depth],
+                                    converted_leaves,
+                                    synthetic_null_paths,
+                                    val,
+                                )?
+                            }
+                            _ => true,
+                        };
+                        (tc, ec)
+                    } else {
+                        (
+                            obj.get("then") != Some(&serde_json::Value::Bool(false)),
+                            obj.get("else") != Some(&serde_json::Value::Bool(false)),
+                        )
+                    };
                     let branches_to_visit: [(&str, bool, LiteralReach); 2] = if let Some(val) =
                         validator.as_deref_mut()
                         && let Some(cur_doc) = doc_at_path(root_doc, &full_path[..depth])
@@ -4526,9 +5688,7 @@ fn collect_literal_candidates_inner<'a>(
                         .iter()
                         .find(|(kw, _, _)| *kw == "then")
                         .map_or(reach, |(_, _, r)| *r);
-                    if obj.get("then") != Some(&serde_json::Value::Bool(false))
-                        && (obj.contains_key("then") || obj.contains_key("else"))
-                    {
+                    if then_compat && (obj.contains_key("then") || obj.contains_key("else")) {
                         let if_node = SchemaNode::child(if_val, cond_ptr.clone(), active_res);
                         guards.push(CondGuard {
                             prefix_len: depth,
@@ -4559,6 +5719,9 @@ fn collect_literal_candidates_inner<'a>(
                         if_res?;
                     }
                     for (kw, expected, branch_reach) in branches_to_visit {
+                        if (expected && !then_compat) || (!expected && !else_compat) {
+                            continue;
+                        }
                         if let Some(target) = obj.get(kw) {
                             let target_node = SchemaNode::child(
                                 target,
@@ -4837,6 +6000,156 @@ fn encode_leaf(value: &Value, ty: &str, unit: Option<&str>) -> Result<serde_json
         },
         _ => Err(format!("cannot encode {ty} from {}", value.get_type())),
     }
+}
+
+/// Supply valid non-canonical wire JSON spellings supported by [`convert_leaf`] for `leaf_nu` under `(ty, unit)` — notably padded `base64url`, exact-offset RFC 3339 `datetime` spellings (`Z` vs `+00:00` and fractional-zero forms), and equivalent RFC 3339 Appendix A `iso-duration` spellings — always excluding the canonical spelling emitted by [`encode_leaf`].
+fn alternate_wire_spellings(
+    leaf_nu: &Value,
+    ty: &str,
+    unit: Option<&str>,
+) -> Vec<(serde_json::Value, bool)> {
+    const MAX_ALTERNATES: usize = 4;
+    if leaf_nu.is_nothing() {
+        return Vec::new();
+    }
+    let Ok(canonical_lit) = encode_leaf(leaf_nu, ty, unit) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(serde_json::Value, bool)> = Vec::new();
+    let mut push_alt = |s: String| {
+        if out.len() >= MAX_ALTERNATES {
+            return;
+        }
+        let cand = serde_json::Value::String(s);
+        if json_values_equal(&cand, &canonical_lit)
+            || out.iter().any(|(prev, _)| json_values_equal(prev, &cand))
+        {
+            return;
+        }
+        if let Some(exact) = literal_matches_native(&cand, leaf_nu, ty, unit)
+            && exact
+        {
+            out.push((cand, true));
+        }
+    };
+
+    match (ty, unit) {
+        ("base64url", None) => {
+            if let Value::Binary { val, .. } = leaf_nu
+                && !val.len().is_multiple_of(3)
+            {
+                push_alt(data_encoding::BASE64URL.encode(val));
+            }
+        }
+        ("datetime", None) => {
+            if let Value::Date { val, .. } = leaf_nu {
+                let rfc = val.to_rfc3339();
+                if let Some(prefix) = rfc.strip_suffix("+00:00") {
+                    push_alt(format!("{prefix}Z"));
+                    if !prefix.contains('.') {
+                        push_alt(format!("{prefix}.000Z"));
+                        push_alt(format!("{prefix}.000+00:00"));
+                    } else if let Some((_, frac)) = prefix.split_once('.')
+                        && frac.len() < 9
+                    {
+                        push_alt(format!("{prefix}0Z"));
+                        push_alt(format!("{prefix}0+00:00"));
+                    }
+                } else if let Some(prefix) = rfc.strip_suffix('Z') {
+                    push_alt(format!("{prefix}+00:00"));
+                    if !prefix.contains('.') {
+                        push_alt(format!("{prefix}.000Z"));
+                        push_alt(format!("{prefix}.000+00:00"));
+                    } else if let Some((_, frac)) = prefix.split_once('.')
+                        && frac.len() < 9
+                    {
+                        push_alt(format!("{prefix}0Z"));
+                        push_alt(format!("{prefix}0+00:00"));
+                    }
+                } else if rfc.len() > 6 {
+                    let (body, offset) = rfc.split_at(rfc.len() - 6);
+                    if !body.contains('.') {
+                        push_alt(format!("{body}.000{offset}"));
+                        push_alt(format!("{body}.000000{offset}"));
+                    } else if let Some((_, frac)) = body.split_once('.')
+                        && frac.len() < 9
+                    {
+                        push_alt(format!("{body}0{offset}"));
+                    }
+                }
+            }
+        }
+        ("iso-duration", None) => {
+            if let Value::Duration { val, .. } = leaf_nu
+                && *val >= 0
+            {
+                const NS_PER_SEC: u128 = 1_000_000_000;
+                let abs = *val as u128;
+                if abs.is_multiple_of(NS_PER_SEC) {
+                    let secs = abs / NS_PER_SEC;
+                    if secs == 0 {
+                        push_alt("P0D".to_string());
+                        push_alt("PT0M".to_string());
+                        push_alt("PT0H".to_string());
+                        push_alt("P0W".to_string());
+                    } else {
+                        push_alt(format!("PT{secs}S"));
+                        if secs.is_multiple_of(86_400) {
+                            let days = secs / 86_400;
+                            push_alt(format!("P{days}D"));
+                            push_alt(format!("P{days}DT0S"));
+                        }
+                        if secs.is_multiple_of(3_600) {
+                            let hours = secs / 3_600;
+                            push_alt(format!("PT{hours}H"));
+                            push_alt(format!("PT{hours}H0M"));
+                        }
+                        if secs.is_multiple_of(60) {
+                            let mins = secs / 60;
+                            push_alt(format!("PT{mins}M"));
+                            push_alt(format!("PT{mins}M0S"));
+                        }
+                        push_alt(format!("PT0M{secs}S"));
+                        push_alt(format!("P0DT{secs}S"));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Fast non-allocating check for whether any converted leaf admits at least one alternate wire spelling.
+fn converted_leaves_have_alternate_spellings(
+    value: &Value,
+    converted_leaves: &ConvertedLeaves,
+    converted_order: &[Vec<ConcreteSegment>],
+) -> bool {
+    for path in converted_order {
+        let Some((ty, unit)) = converted_leaves.get(path) else {
+            continue;
+        };
+        let Some(leaf_nu) = nu_at_path(value, path) else {
+            continue;
+        };
+        if leaf_nu.is_nothing() || unit.is_some() {
+            continue;
+        }
+        match (ty.as_str(), leaf_nu) {
+            ("base64url", Value::Binary { val, .. }) if !val.len().is_multiple_of(3) => {
+                return true;
+            }
+            ("datetime", Value::Date { .. }) => return true,
+            ("iso-duration", Value::Duration { val, .. })
+                if *val >= 0 && (*val as u128).is_multiple_of(1_000_000_000) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Format a Nushell duration (nanoseconds) as an ISO 8601 duration string.
@@ -7228,7 +8541,10 @@ fn strip_invalid_optional_nulls_with_restore(
     if null_paths.is_empty() {
         return Ok(false);
     }
-    let need_restore = has_any_literals && (!converted_order.is_empty() || has_container_literals);
+    let has_alt_spellings = !converted_order.is_empty()
+        && converted_leaves_have_alternate_spellings(value, converted_leaves, converted_order);
+    let need_restore = (has_any_literals || has_alt_spellings)
+        && (!converted_order.is_empty() || has_container_literals);
     let mut tried: HashSet<Vec<usize>> = HashSet::new();
     let n = null_paths.len();
     let mut chosen = Vec::with_capacity(n);
@@ -10702,6 +12018,90 @@ mod tests {
 
         // `contains` under `allOf`, `oneOf`, non-boolean `if`, and `dependentSchemas`, plus
         // `contains` matching object elements.
+        let allof_contains = json!({
+            "type": "array",
+            "items": {"type": "string", "contentEncoding": "base64url"},
+            "allOf": [
+                {"contains": {"const": "AQ=="}, "minContains": 1, "maxContains": 1}
+            ]
+        });
+        let allof_v = nushell_schema::validate::Schema::new(&allof_contains).unwrap();
+        let allof_s = nushell_schema::shape_of(&allof_contains).unwrap();
+        let dec_allof = decode_document(json!(["AQ==", "AQ"]), &allof_s).unwrap();
+        let enc_allof = encode_document(&dec_allof, &allof_s, &allof_contains).unwrap();
+        assert!(allof_v.is_valid(&enc_allof), "enc={enc_allof}");
+        assert_eq!(decode_document(enc_allof, &allof_s).unwrap(), dec_allof);
+
+        let oneof_contains = json!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "required": ["kind", "arr"],
+                    "properties": {
+                        "kind": {"const": "padded"},
+                        "arr": {
+                            "type": "array",
+                            "items": {"type": "string", "contentEncoding": "base64url"},
+                            "contains": {"const": "AQ=="},
+                            "minContains": 1,
+                            "maxContains": 1
+                        }
+                    }
+                },
+                {
+                    "type": "object",
+                    "required": ["kind", "arr"],
+                    "properties": {
+                        "kind": {"const": "plain"},
+                        "arr": {"type": "array", "items": {"type": "string"}}
+                    }
+                }
+            ]
+        });
+        let oneof_v = nushell_schema::validate::Schema::new(&oneof_contains).unwrap();
+        let oneof_s = nushell_schema::shape_of(&oneof_contains).unwrap();
+        let dec_oneof =
+            decode_document(json!({"kind": "padded", "arr": ["AQ==", "AQ"]}), &oneof_s).unwrap();
+        let enc_oneof = encode_document(&dec_oneof, &oneof_s, &oneof_contains).unwrap();
+        assert!(oneof_v.is_valid(&enc_oneof), "enc={enc_oneof}");
+        assert_eq!(decode_document(enc_oneof, &oneof_s).unwrap(), dec_oneof);
+
+        let oneof_nullable_contains = json!({
+            "type": ["array", "null"],
+            "items": {"type": "string", "contentEncoding": "base64url"},
+            "oneOf": [
+                {"type": "null"},
+                {"type": "array", "contains": {"const": "AQ=="}, "minContains": 1, "maxContains": 1}
+            ]
+        });
+        let oneof_null_v = nushell_schema::validate::Schema::new(&oneof_nullable_contains).unwrap();
+        let oneof_null_s = nushell_schema::shape_of(&oneof_nullable_contains).unwrap();
+        let dec_oneof_null = decode_document(json!(["AQ==", "AQ"]), &oneof_null_s).unwrap();
+        let enc_oneof_null =
+            encode_document(&dec_oneof_null, &oneof_null_s, &oneof_nullable_contains).unwrap();
+        assert!(
+            oneof_null_v.is_valid(&enc_oneof_null),
+            "enc={enc_oneof_null}"
+        );
+        assert_eq!(
+            decode_document(enc_oneof_null, &oneof_null_s).unwrap(),
+            dec_oneof_null
+        );
+
+        let nonbool_if_contains = json!({
+            "type": "array",
+            "items": {"type": "string", "contentEncoding": "base64url"},
+            "if": {"minItems": 2},
+            "then": {"contains": {"const": "AQ=="}, "minContains": 1, "maxContains": 1},
+            "else": {"maxItems": 0}
+        });
+        let if_v = nushell_schema::validate::Schema::new(&nonbool_if_contains).unwrap();
+        let if_s = nushell_schema::shape_of(&nonbool_if_contains).unwrap();
+        let dec_if = decode_document(json!(["AQ==", "AQ"]), &if_s).unwrap();
+        let enc_if = encode_document(&dec_if, &if_s, &nonbool_if_contains).unwrap();
+        assert!(if_v.is_valid(&enc_if), "enc={enc_if}");
+        assert_eq!(decode_document(enc_if, &if_s).unwrap(), dec_if);
+
         let nested_obj_contains = json!({
             "type": "object",
             "required": ["flag", "arr"],
@@ -10735,5 +12135,409 @@ mod tests {
         let enc_dep = encode_document(&dec_dep, &dep_s, &nested_obj_contains).unwrap();
         assert!(dep_v.is_valid(&enc_dep), "enc={enc_dep}");
         assert_eq!(decode_document(enc_dep, &dep_s).unwrap(), dec_dep);
+    }
+
+    #[test]
+    fn inactive_if_literal_does_not_override_valid_else_assignment() {
+        // Re-review #9 blocker 1: array reproducer with non-boolean incompatible `then`.
+        let arr_schema = json!({
+            "type": "array",
+            "items": {"type": "string", "contentEncoding": "base64url"},
+            "if": {"prefixItems": [{"const": "AQ=="}]},
+            "then": {"maxItems": 1},
+            "else": {"prefixItems": [true, {"const": "AQ=="}]}
+        });
+        let arr_v = nushell_schema::validate::Schema::new(&arr_schema).unwrap();
+        let arr_s = nushell_schema::shape_of(&arr_schema).unwrap();
+        let dec_arr = decode_document(json!(["AQ", "AQ=="]), &arr_s).unwrap();
+        let enc_arr = encode_document(&dec_arr, &arr_s, &arr_schema).unwrap();
+        assert_eq!(enc_arr, json!(["AQ", "AQ=="]));
+        assert!(arr_v.is_valid(&enc_arr));
+
+        // Inverted `if` matching canonical `"AQ"` (forcing alternate `"AQ=="` to take `else`).
+        for else_branch in [json!({"prefixItems": [true, {"const": "AQ=="}]}), json!({})] {
+            let inv_schema = json!({
+                "type": "array",
+                "items": {"type": "string", "contentEncoding": "base64url"},
+                "if": {"prefixItems": [{"const": "AQ"}]},
+                "then": {"maxItems": 1},
+                "else": else_branch
+            });
+            let inv_v = nushell_schema::validate::Schema::new(&inv_schema).unwrap();
+            let inv_s = nushell_schema::shape_of(&inv_schema).unwrap();
+            let dec_inv = decode_document(json!(["AQ==", "AQ=="]), &inv_s).unwrap();
+            let enc_inv = encode_document(&dec_inv, &inv_s, &inv_schema).unwrap();
+            assert!(
+                inv_v.is_valid(&enc_inv),
+                "schema={inv_schema}, enc={enc_inv}"
+            );
+            assert_eq!(decode_document(enc_inv, &inv_s).unwrap(), dec_inv);
+        }
+
+        // Plain-doc-compatible incompatible `then` (fails only via `not` or converted leaf).
+        for incompat_then in [
+            json!({"not": {"minItems": 2}}),
+            json!({"prefixItems": [true, {"const": "Ag=="}]}),
+        ] {
+            let schema = json!({
+                "type": "array",
+                "items": {"type": "string", "contentEncoding": "base64url"},
+                "if": {"prefixItems": [{"const": "AQ=="}]},
+                "then": incompat_then,
+                "else": {"prefixItems": [true, {"const": "AQ=="}]}
+            });
+            let v = nushell_schema::validate::Schema::new(&schema).unwrap();
+            let s = nushell_schema::shape_of(&schema).unwrap();
+            let dec = decode_document(json!(["AQ", "AQ=="]), &s).unwrap();
+            let enc = encode_document(&dec, &s, &schema).unwrap();
+            assert_eq!(enc, json!(["AQ", "AQ=="]), "schema={schema}");
+            assert!(v.is_valid(&enc));
+        }
+
+        // Object variants in BOTH property orders (`a` before `b` and `b` before `a`), and BOTH
+        // non-boolean incompatible `then` (`maxProperties: 1`) AND non-boolean incompatible `else`!
+        let prop_orders: [(&str, &str); 2] = [("a", "b"), ("b", "a")];
+        for (first, second) in prop_orders {
+            let mut props = serde_json::Map::new();
+            props.insert(
+                first.into(),
+                json!({"type": "string", "contentEncoding": "base64url"}),
+            );
+            props.insert(
+                second.into(),
+                json!({"type": "string", "contentEncoding": "base64url"}),
+            );
+
+            // Incompatible `then`, valid `else`.
+            let obj_incompat_then = json!({
+                "type": "object",
+                "required": [first, second],
+                "properties": props,
+                "if": {"properties": {first: {"const": "AQ=="}}},
+                "then": {"maxProperties": 1},
+                "else": {"properties": {second: {"const": "AQ=="}}}
+            });
+            let v1 = nushell_schema::validate::Schema::new(&obj_incompat_then).unwrap();
+            let s1 = nushell_schema::shape_of(&obj_incompat_then).unwrap();
+            let mut doc1 = serde_json::Map::new();
+            doc1.insert(first.into(), json!("AQ"));
+            doc1.insert(second.into(), json!("AQ=="));
+            let dec1 = decode_document(serde_json::Value::Object(doc1.clone()), &s1).unwrap();
+            let enc1 = encode_document(&dec1, &s1, &obj_incompat_then).unwrap();
+            assert_eq!(enc1, serde_json::Value::Object(doc1));
+            assert!(v1.is_valid(&enc1));
+
+            // Incompatible `else`, valid `then` (with conflicting `else` literal on `first`).
+            let obj_incompat_else = json!({
+                "type": "object",
+                "required": [first, second],
+                "properties": props,
+                "if": {"properties": {first: {"const": "AQ"}}},
+                "then": {"properties": {second: {"const": "AQ=="}}},
+                "else": {"maxProperties": 1, "properties": {first: {"const": "AQ=="}}}
+            });
+            let v2 = nushell_schema::validate::Schema::new(&obj_incompat_else).unwrap();
+            let s2 = nushell_schema::shape_of(&obj_incompat_else).unwrap();
+            let mut doc2 = serde_json::Map::new();
+            doc2.insert(first.into(), json!("AQ"));
+            doc2.insert(second.into(), json!("AQ=="));
+            let dec2 = decode_document(serde_json::Value::Object(doc2.clone()), &s2).unwrap();
+            let enc2 = encode_document(&dec2, &s2, &obj_incompat_else).unwrap();
+            assert_eq!(enc2, serde_json::Value::Object(doc2));
+            assert!(v2.is_valid(&enc2));
+        }
+
+        // Container literal inside incompatible `if`/`then` does not override valid `else`.
+        let container_if = json!({
+            "type": "object",
+            "required": ["a", "b"],
+            "properties": {
+                "a": {"type": "object", "required": ["x"], "properties": {"x": {"type": "string", "contentEncoding": "base64url"}}},
+                "b": {"type": "object", "required": ["x"], "properties": {"x": {"type": "string", "contentEncoding": "base64url"}}}
+            },
+            "if": {"properties": {"a": {"const": {"x": "AQ=="}}}},
+            "then": {"maxProperties": 1},
+            "else": {"properties": {"b": {"const": {"x": "AQ=="}}}}
+        });
+        let cv = nushell_schema::validate::Schema::new(&container_if).unwrap();
+        let cs = nushell_schema::shape_of(&container_if).unwrap();
+        let cdoc = json!({"a": {"x": "AQ"}, "b": {"x": "AQ=="}});
+        let cdec = decode_document(cdoc.clone(), &cs).unwrap();
+        let cenc = encode_document(&cdec, &cs, &container_if).unwrap();
+        assert_eq!(cenc, cdoc);
+        assert!(cv.is_valid(&cenc));
+    }
+
+    #[test]
+    fn contains_container_enums_preserve_absent_vs_explicit_null_round_trip() {
+        // Re-review #9 blocker 2: `if.contains` + `else: false` and root/`allOf`/`oneOf`/`anyOf`
+        // `contains` keep `{}` distinct from `{"x": null}` across decode and encode.
+        for schema in [
+            json!({
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "if": {"contains": {"enum": [{}, {"x": null}]}},
+                "else": false
+            }),
+            json!({
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "contains": {"enum": [{}, {"x": null}]}
+            }),
+            json!({
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "allOf": [{"contains": {"enum": [{}, {"x": null}]}}]
+            }),
+            json!({
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "oneOf": [{"contains": {"enum": [{}, {"x": null}]}}]
+            }),
+            json!({
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "contains": {"const": {"x": null}},
+                "maxContains": 1
+            }),
+        ] {
+            let v = nushell_schema::validate::Schema::new(&schema).unwrap();
+            let s = nushell_schema::shape_of(&schema).unwrap();
+            assert!(s.fills.is_empty(), "schema={schema}, fills={:?}", s.fills);
+            let doc = json!([{}, {"x": null}]);
+            let dec = decode_document(doc.clone(), &s).unwrap();
+            let enc = encode_document(&dec, &s, &schema).unwrap();
+            assert_eq!(enc, doc, "schema={schema}");
+            assert!(v.is_valid(&enc), "schema={schema}");
+        }
+
+        // `contains: {"propertyNames": false}` must not suppress conversions on other items.
+        let non_uncond = json!({
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"x": {"type": "string", "contentEncoding": "base64url"}}
+            },
+            "contains": {"propertyNames": false}
+        });
+        let nv = nushell_schema::validate::Schema::new(&non_uncond).unwrap();
+        let ns = nushell_schema::shape_of(&non_uncond).unwrap();
+        let dec = decode_document(json!([{}, {"x": "AQ"}]), &ns).unwrap();
+        let rows = dec.as_list().unwrap();
+        assert_eq!(
+            rows[1].as_record().unwrap()["x"].as_binary().unwrap(),
+            &[1u8]
+        );
+        let enc = encode_document(&dec, &ns, &non_uncond).unwrap();
+        assert_eq!(enc, json!([{}, {"x": "AQ"}]));
+        assert!(nv.is_valid(&enc));
+        assert!(decode_document(json!([{}, {"x": "!"}]), &ns).is_err());
+    }
+
+    #[test]
+    fn alternate_wire_spellings_restore_nonmatching_negated_and_unique_constraints() {
+        // Re-review #9 blocker 3: `contains: {"const": "AQ"}, maxContains: 1` restores padded
+        // `"AQ=="` for excess matches.
+        let max_contains_unpadded = json!({
+            "type": "array",
+            "items": {"type": "string", "contentEncoding": "base64url"},
+            "contains": {"const": "AQ"},
+            "maxContains": 1
+        });
+        let v1 = nushell_schema::validate::Schema::new(&max_contains_unpadded).unwrap();
+        let s1 = nushell_schema::shape_of(&max_contains_unpadded).unwrap();
+        for doc in [json!(["AQ", "AQ=="]), json!(["AQ", "AQ==", "AQ==", "AQ=="])] {
+            let dec = decode_document(doc, &s1).unwrap();
+            let enc = encode_document(&dec, &s1, &max_contains_unpadded).unwrap();
+            assert!(v1.is_valid(&enc), "enc={enc}");
+            assert_eq!(decode_document(enc, &s1).unwrap(), dec);
+        }
+
+        // `not: {"const": "AQ"}` on scalar and `not: {"contains": {"const": "AQ"}}` on array.
+        let not_const = json!({
+            "type": "string",
+            "contentEncoding": "base64url",
+            "not": {"const": "AQ"}
+        });
+        let v_not = nushell_schema::validate::Schema::new(&not_const).unwrap();
+        let s_not = nushell_schema::shape_of(&not_const).unwrap();
+        let dec_not = decode_document(json!("AQ=="), &s_not).unwrap();
+        let enc_not = encode_document(&dec_not, &s_not, &not_const).unwrap();
+        assert_eq!(enc_not, json!("AQ=="));
+        assert!(v_not.is_valid(&enc_not));
+
+        let not_contains = json!({
+            "type": "array",
+            "items": {"type": "string", "contentEncoding": "base64url"},
+            "not": {"contains": {"const": "AQ"}}
+        });
+        let v_nc = nushell_schema::validate::Schema::new(&not_contains).unwrap();
+        let s_nc = nushell_schema::shape_of(&not_contains).unwrap();
+        let dec_nc = decode_document(json!(["AQ==", "AQ=="]), &s_nc).unwrap();
+        let enc_nc = encode_document(&dec_nc, &s_nc, &not_contains).unwrap();
+        assert_eq!(enc_nc, json!(["AQ==", "AQ=="]));
+        assert!(v_nc.is_valid(&enc_nc));
+
+        // `uniqueItems: true` with duplicate binary bytes (no `const`/`enum` literals at all).
+        let unique_only = json!({
+            "type": "array",
+            "items": {"type": "string", "contentEncoding": "base64url"},
+            "uniqueItems": true
+        });
+        let v_u = nushell_schema::validate::Schema::new(&unique_only).unwrap();
+        let s_u = nushell_schema::shape_of(&unique_only).unwrap();
+        for doc in [json!(["AQ", "AQ=="]), json!(["AQ", "AQ==", "Ag", "Ag=="])] {
+            let dec = decode_document(doc, &s_u).unwrap();
+            let enc = encode_document(&dec, &s_u, &unique_only).unwrap();
+            assert!(v_u.is_valid(&enc), "enc={enc}");
+            assert_eq!(decode_document(enc, &s_u).unwrap(), dec);
+        }
+
+        // `datetime` (`+00:00` vs `Z`) and `iso-duration` (`PT1M` vs `PT60S`) alternate spellings.
+        let dt_max1 = json!({
+            "type": "array",
+            "items": {"type": "string", "format": "date-time"},
+            "contains": {"const": "2024-01-01T00:00:00+00:00"},
+            "maxContains": 1
+        });
+        let v_dt = nushell_schema::validate::Schema::new(&dt_max1).unwrap();
+        let s_dt = nushell_schema::shape_of(&dt_max1).unwrap();
+        let dec_dt = decode_document(
+            json!(["2024-01-01T00:00:00+00:00", "2024-01-01T00:00:00Z"]),
+            &s_dt,
+        )
+        .unwrap();
+        let enc_dt = encode_document(&dec_dt, &s_dt, &dt_max1).unwrap();
+        assert!(v_dt.is_valid(&enc_dt), "enc={enc_dt}");
+        assert_eq!(decode_document(enc_dt, &s_dt).unwrap(), dec_dt);
+
+        let dur_max1 = json!({
+            "type": "array",
+            "items": {"type": "string", "format": "duration"},
+            "contains": {"const": "PT1M"},
+            "maxContains": 1
+        });
+        let v_dur = nushell_schema::validate::Schema::new(&dur_max1).unwrap();
+        let s_dur = nushell_schema::shape_of(&dur_max1).unwrap();
+        let dec_dur = decode_document(json!(["PT1M", "PT60S"]), &s_dur).unwrap();
+        let enc_dur = encode_document(&dec_dur, &s_dur, &dur_max1).unwrap();
+        assert!(v_dur.is_valid(&enc_dur), "enc={enc_dur}");
+        assert_eq!(decode_document(enc_dur, &s_dur).unwrap(), dec_dur);
+    }
+
+    #[test]
+    fn contains_subset_selection_handles_unique_items_and_noncontiguous_subsets() {
+        // Re-review #9 blocker 4: `uniqueItems: true` + `contains: {"enum": ["AQ==", "Ag=="]}` +
+        // `minContains: 2, maxContains: 2` across grouped, reversed, and interleaved orders.
+        let schema = json!({
+            "type": "array",
+            "items": {"type": "string", "contentEncoding": "base64url"},
+            "uniqueItems": true,
+            "contains": {"enum": ["AQ==", "Ag=="]},
+            "minContains": 2,
+            "maxContains": 2
+        });
+        let v = nushell_schema::validate::Schema::new(&schema).unwrap();
+        let s = nushell_schema::shape_of(&schema).unwrap();
+        for doc in [
+            json!(["AQ==", "AQ", "Ag==", "Ag"]),
+            json!(["Ag==", "Ag", "AQ==", "AQ"]),
+            json!(["AQ==", "Ag==", "AQ", "Ag"]),
+            json!(["Ag", "AQ", "Ag==", "AQ=="]),
+        ] {
+            let dec = decode_document(doc, &s).unwrap();
+            let enc = encode_document(&dec, &s, &schema).unwrap();
+            assert!(v.is_valid(&enc), "enc={enc}");
+            assert_eq!(decode_document(enc, &s).unwrap(), dec);
+        }
+
+        // `uniqueItems: true` + `maxContains: 1` (both padded-match and unpadded-match variants,
+        // including untouched duplicate pairs).
+        for max1_schema in [
+            json!({
+                "type": "array",
+                "items": {"type": "string", "contentEncoding": "base64url"},
+                "uniqueItems": true,
+                "contains": {"const": "AQ"},
+                "maxContains": 1
+            }),
+            json!({
+                "type": "array",
+                "items": {"type": "string", "contentEncoding": "base64url"},
+                "uniqueItems": true,
+                "contains": {"const": "AQ=="},
+                "maxContains": 1
+            }),
+        ] {
+            let v1 = nushell_schema::validate::Schema::new(&max1_schema).unwrap();
+            let s1 = nushell_schema::shape_of(&max1_schema).unwrap();
+            for doc in [
+                json!(["AQ", "AQ=="]),
+                json!(["AQ", "AQ==", "Ag", "Ag=="]),
+                json!(["Ag==", "AQ", "Ag", "AQ=="]),
+            ] {
+                let dec = decode_document(doc, &s1).unwrap();
+                let enc = encode_document(&dec, &s1, &max1_schema).unwrap();
+                assert!(v1.is_valid(&enc), "schema={max1_schema}, enc={enc}");
+                assert_eq!(decode_document(enc, &s1).unwrap(), dec);
+            }
+        }
+
+        // `uniqueItems: true` + excess matches (`contains: {"enum": ["AQ", "Ag"]}`, `maxContains: 2`).
+        let excess_unique = json!({
+            "type": "array",
+            "items": {"type": "string", "contentEncoding": "base64url"},
+            "uniqueItems": true,
+            "contains": {"enum": ["AQ", "Ag"]},
+            "minContains": 2,
+            "maxContains": 2
+        });
+        let ve = nushell_schema::validate::Schema::new(&excess_unique).unwrap();
+        let se = nushell_schema::shape_of(&excess_unique).unwrap();
+        let dec_e = decode_document(json!(["AQ", "AQ==", "Ag", "Ag=="]), &se).unwrap();
+        let enc_e = encode_document(&dec_e, &se, &excess_unique).unwrap();
+        assert!(ve.is_valid(&enc_e), "enc={enc_e}");
+        assert_eq!(decode_document(enc_e, &se).unwrap(), dec_e);
+
+        // Noncontiguous subset required without `uniqueItems` (conditional forbids index 1).
+        let noncontig = json!({
+            "type": "array",
+            "items": {"type": "string", "contentEncoding": "base64url"},
+            "if": {"prefixItems": [true, {"const": "AQ=="}]},
+            "then": false,
+            "contains": {"const": "AQ=="},
+            "minContains": 2,
+            "maxContains": 2
+        });
+        let vn = nushell_schema::validate::Schema::new(&noncontig).unwrap();
+        let sn = nushell_schema::shape_of(&noncontig).unwrap();
+        let dec_n = decode_document(json!(["AQ==", "AQ", "AQ==", "AQ"]), &sn).unwrap();
+        let enc_n = encode_document(&dec_n, &sn, &noncontig).unwrap();
+        assert!(vn.is_valid(&enc_n), "enc={enc_n}");
+        assert_eq!(decode_document(enc_n, &sn).unwrap(), dec_n);
+
+        // Object elements with `uniqueItems: true` + `contains` + `minContains: 2, maxContains: 2`.
+        let obj_unique = json!({
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["x"],
+                "properties": {"x": {"type": "string", "contentEncoding": "base64url"}}
+            },
+            "uniqueItems": true,
+            "contains": {"properties": {"x": {"enum": ["AQ==", "Ag=="]}}},
+            "minContains": 2,
+            "maxContains": 2
+        });
+        let vo = nushell_schema::validate::Schema::new(&obj_unique).unwrap();
+        let so = nushell_schema::shape_of(&obj_unique).unwrap();
+        let dec_o = decode_document(
+            json!([{"x": "AQ=="}, {"x": "AQ"}, {"x": "Ag=="}, {"x": "Ag"}]),
+            &so,
+        )
+        .unwrap();
+        let enc_o = encode_document(&dec_o, &so, &obj_unique).unwrap();
+        assert!(vo.is_valid(&enc_o), "enc={enc_o}");
+        assert_eq!(decode_document(enc_o, &so).unwrap(), dec_o);
     }
 }

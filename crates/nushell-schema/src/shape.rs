@@ -3476,9 +3476,17 @@ impl Reader<'_> {
         (uncond_out, branch_out)
     }
 
-    fn project_prefix_item_subschemas(objs: &[ScopedBranch], idx: usize) -> Vec<ScopedSchema> {
-        let mut out = Vec::new();
-        for b in objs {
+    /// Project subschemas applicable to a specific tuple prefix index `idx`.
+    ///
+    /// Any `contains` subschema constrains only matching element(s), never unconditionally every element, so it is always projected into branch scope (`branch_out`).
+    fn project_prefix_item_subschemas(
+        uncond_objs: &[ScopedBranch],
+        branch_objs: &[ScopedBranch],
+        idx: usize,
+    ) -> (Vec<ScopedSchema>, Vec<ScopedSchema>) {
+        let mut uncond_out = Vec::new();
+        let mut branch_out = Vec::new();
+        let project_elem = |b: &ScopedBranch, dst: &mut Vec<ScopedSchema>| {
             let b_prefix = b.object.get("prefixItems").and_then(Json::as_array);
             let (constraint, child_ptr) = match b_prefix {
                 Some(arr) if idx < arr.len() => {
@@ -3489,21 +3497,44 @@ impl Reader<'_> {
             if let Some(schema) = constraint
                 && schema.is_object()
             {
+                push_unique_scoped(dst, schema.clone(), child_ptr, &b.resource_ptr, &b.refs);
+            }
+        };
+        for b in uncond_objs {
+            project_elem(b, &mut uncond_out);
+            if let Some(contains) = b.object.get("contains")
+                && contains.is_object()
+            {
                 push_unique_scoped(
-                    &mut out,
-                    schema.clone(),
-                    child_ptr,
+                    &mut branch_out,
+                    contains.clone(),
+                    format!("{}/contains", b.pointer),
                     &b.resource_ptr,
                     &b.refs,
                 );
             }
         }
-        out
+        for b in branch_objs {
+            project_elem(b, &mut branch_out);
+            if let Some(contains) = b.object.get("contains")
+                && contains.is_object()
+            {
+                push_unique_scoped(
+                    &mut branch_out,
+                    contains.clone(),
+                    format!("{}/contains", b.pointer),
+                    &b.resource_ptr,
+                    &b.refs,
+                );
+            }
+        }
+        (uncond_out, branch_out)
     }
 
     /// Project subschemas applicable to array elements at indices `>= tail_start`.
     ///
     /// A branch's `items` is only unconditional across `>= tail_start` when its own `prefixItems` length is at most `tail_start`; otherwise it applies only to later indices and stays in branch scope alongside any `prefixItems` entries at indices `>= tail_start`.
+    /// Any `contains` subschema constrains only matching element(s) rather than every element, so it is always projected into branch scope (`branch_out`).
     fn project_tail_item_subschemas(
         uncond_objs: &[ScopedBranch],
         branch_objs: &[ScopedBranch],
@@ -3543,6 +3574,17 @@ impl Reader<'_> {
                     }
                 }
             }
+            if let Some(contains) = b.object.get("contains")
+                && contains.is_object()
+            {
+                push_unique_scoped(
+                    &mut branch_out,
+                    contains.clone(),
+                    format!("{}/contains", b.pointer),
+                    &b.resource_ptr,
+                    &b.refs,
+                );
+            }
         }
         for b in branch_objs {
             if let Some(items) = b.object.get("items")
@@ -3568,6 +3610,17 @@ impl Reader<'_> {
                         );
                     }
                 }
+            }
+            if let Some(contains) = b.object.get("contains")
+                && contains.is_object()
+            {
+                push_unique_scoped(
+                    &mut branch_out,
+                    contains.clone(),
+                    format!("{}/contains", b.pointer),
+                    &b.resource_ptr,
+                    &b.refs,
+                );
             }
         }
         (uncond_out, branch_out)
@@ -3659,8 +3712,9 @@ impl Reader<'_> {
                         .iter()
                         .any(|objs| !objs.iter().any(|obj| obj.contains_key(name)));
                 // When one admissible container literal (root or conditional/branch) omits `name`
-                // and another sets `name: null`, filling missing `name` with `null` would erase
-                // the distinction on round trip.
+                // and another sets `name: null` — or when a conditional/branch/`contains` literal
+                // explicitly checks for `name: null` while absence is otherwise unconstrained —
+                // filling missing `name` with `null` would erase the distinction on round trip.
                 let ambiguous_absent_vs_null = optional && {
                     let any_absent = allowed_literal_objs
                         .as_ref()
@@ -3668,14 +3722,15 @@ impl Reader<'_> {
                         || compatible_branch_pools
                             .iter()
                             .any(|objs| objs.iter().any(|obj| !obj.contains_key(name)));
-                    let any_null = allowed_literal_objs.as_ref().is_some_and(|objs| {
-                        objs.iter()
-                            .any(|obj| obj.get(name).is_some_and(Json::is_null))
-                    }) || compatible_branch_pools.iter().any(|objs| {
+                    let branch_null = compatible_branch_pools.iter().any(|objs| {
                         objs.iter()
                             .any(|obj| obj.get(name).is_some_and(Json::is_null))
                     });
-                    any_absent && any_null
+                    let any_null = allowed_literal_objs.as_ref().is_some_and(|objs| {
+                        objs.iter()
+                            .any(|obj| obj.get(name).is_some_and(Json::is_null))
+                    }) || branch_null;
+                    (any_absent && any_null) || (allowed_literal_objs.is_none() && branch_null)
                 };
                 let filled = optional
                     && place.reached()
@@ -3860,15 +3915,14 @@ impl Reader<'_> {
                         (!vals.is_empty()).then_some(vals)
                     })
                     .collect();
+                let (elem_uncond_subschemas, elem_branch_subschemas) =
+                    Self::project_prefix_item_subschemas(&uncond_objs, &branch_objs, idx);
                 let elem_place = place
                     .tuple_item(idx)
                     .with_container_literals(idx_lits)
                     .with_branch_container_literals(idx_branch_lits)
-                    .with_uncond_subschemas(Self::project_prefix_item_subschemas(&uncond_objs, idx))
-                    .with_branch_subschemas(Self::project_prefix_item_subschemas(
-                        &branch_objs,
-                        idx,
-                    ));
+                    .with_uncond_subschemas(elem_uncond_subschemas)
+                    .with_branch_subschemas(elem_branch_subschemas);
                 let fills_len = self.fills.len();
                 let convs_len = self.conversions.len();
                 match self.eval_expr(item_expr, &elem_place) {
@@ -6507,5 +6561,119 @@ mod tests {
         }"#;
         let s = shape(tuple_tail).unwrap();
         assert_eq!(s.conversions.len(), 2, "{:?}", s.conversions);
+    }
+
+    #[test]
+    fn contains_container_enums_suppress_ambiguous_fills_without_unconditional_item_projection() {
+        // Re-review #9 blocker 2: `if.contains: {"enum": [{}, {"x": null}]}` with `else: false`
+        // suppresses synthetic `null` fill for `x` so absent vs explicit `null` stay distinct.
+        let if_contains = r#"{
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"x": {"type": ["string", "null"]}}
+            },
+            "if": {"contains": {"enum": [{}, {"x": null}]}},
+            "else": false
+        }"#;
+        let s = shape(if_contains).unwrap();
+        assert_eq!(s.ty.0, "list<record>");
+        assert!(s.fills.is_empty(), "{:?}", s.fills);
+
+        // Root `contains`, `allOf`, `oneOf`, `anyOf`, `then`, `else`, and `dependentSchemas`
+        // `contains` all suppress ambiguous fills on array items.
+        for schema_src in [
+            r#"{
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "contains": {"enum": [{}, {"x": null}]}
+            }"#,
+            r#"{
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "allOf": [{"contains": {"enum": [{}, {"x": null}]}}]
+            }"#,
+            r#"{
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "oneOf": [{"contains": {"enum": [{}, {"x": null}]}}]
+            }"#,
+            r#"{
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "anyOf": [{"contains": {"enum": [{}, {"x": null}]}}]
+            }"#,
+            r#"{
+                "type": "array",
+                "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}},
+                "contains": {"const": {"x": null}},
+                "maxContains": 1
+            }"#,
+        ] {
+            let s = shape(schema_src).unwrap();
+            assert!(s.fills.is_empty(), "{schema_src}: {:?}", s.fills);
+        }
+
+        // `dependentSchemas` + nested `properties.arr.contains` and nested `contains.properties.o`.
+        let dep_contains = r#"{
+            "type": "object",
+            "required": ["flag", "arr"],
+            "properties": {
+                "flag": {"type": "boolean"},
+                "arr": {
+                    "type": "array",
+                    "items": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}}
+                }
+            },
+            "dependentSchemas": {
+                "flag": {
+                    "properties": {
+                        "arr": {"contains": {"enum": [{}, {"x": null}]}}
+                    }
+                }
+            }
+        }"#;
+        let s = shape(dep_contains).unwrap();
+        assert!(s.fills.is_empty(), "{:?}", s.fills);
+
+        let nested_prop_contains = r#"{
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["o"],
+                "properties": {
+                    "o": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}}
+                }
+            },
+            "contains": {"properties": {"o": {"enum": [{}, {"x": null}]}}}
+        }"#;
+        let s = shape(nested_prop_contains).unwrap();
+        assert!(s.fills.is_empty(), "{:?}", s.fills);
+
+        // `contains` must NOT be treated as an unconditional constraint on every element:
+        // `contains: {"propertyNames": false}` (or `{"properties": {"x": false}}`) preserves
+        // `base64url` conversions on array items.
+        for non_uncond in [
+            r#"{
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"x": {"type": "string", "contentEncoding": "base64url"}}
+                },
+                "contains": {"propertyNames": false}
+            }"#,
+            r#"{
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"x": {"type": "string", "contentEncoding": "base64url"}}
+                },
+                "contains": {"properties": {"x": false}}
+            }"#,
+        ] {
+            let s = shape(non_uncond).unwrap();
+            assert_eq!(s.conversions.len(), 1, "{non_uncond}: {:?}", s.conversions);
+            assert_eq!(s.conversions[0].ty, "base64url");
+        }
     }
 }
