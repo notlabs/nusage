@@ -741,6 +741,54 @@ pub struct ResolvedCliEffect {
 /// Sentinel argument token emitted by static analysis / partial evaluation for an unresolved spread (`...$args`) so CLI resolution can distinguish an arbitrary-length spread from a single positional argument.
 pub(crate) const UNKNOWN_SPREAD_ARG: &str = "<spread>";
 
+/// Sentinel prefix tagging an unquoted Nushell glob argument (`Expr::GlobPattern(_, false)` or `Expr::GlobInterpolation(_, false)` containing `*`, `?`, or `[`) that Nu expands at runtime into 0, 1, or multiple argv tokens.
+/// Leading NUL cannot appear in any valid OS argv string.
+pub(crate) const GLOB_ARG_PREFIX: &str = "\0glob:";
+
+/// Return `true` when an unquoted Nushell glob pattern performs runtime wildcard expansion (`*`, `?`, or `[`) when passed to an external command.
+pub(crate) fn has_nu_glob_wildcards(s: &str) -> bool {
+    s.contains('*') || s.contains('?') || s.contains('[')
+}
+
+/// Return `true` when an unquoted Nushell glob/path triggers runtime tilde expansion (`~`, `~/...`, `~\...`) when passed to an external command.
+pub(crate) fn is_nu_tilde_path(s: &str) -> bool {
+    s == "~" || s.starts_with("~/") || s.starts_with("~\\")
+}
+
+/// Encode an expanding Nushell glob argument for [`EffectCatalog`] resolution.
+pub(crate) fn encode_glob_arg(pattern: &str) -> String {
+    format!("{GLOB_ARG_PREFIX}{pattern}")
+}
+
+/// Decode an encoded expanding Nushell glob argument back into its raw pattern.
+pub(crate) fn decode_glob_arg(arg: &str) -> Option<&str> {
+    arg.strip_prefix(GLOB_ARG_PREFIX)
+}
+
+/// Return `true` when an expanding Nushell glob pattern could match paths outside `workspace_root` (including absolute/tilde/`..` paths, character classes that can match `.`/`/`/`~` such as `.[.]/*`, or dot-prefixed wildcards such as `.*/*`).
+pub(crate) fn is_external_glob_pattern(pattern: &str, workspace_root: &str) -> bool {
+    if is_external_fs_path(pattern, workspace_root) {
+        return true;
+    }
+    pattern.split(['/', '\\']).any(|seg| {
+        seg.contains('[')
+            || seg.contains(']')
+            || (seg.starts_with('.') && (seg.contains('*') || seg.contains('?')))
+    })
+}
+
+fn has_glob_before_dd(tail: &[String]) -> bool {
+    for tok in tail {
+        if tok == "--" {
+            return false;
+        }
+        if decode_glob_arg(tok).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
 /// Precedence layer of a catalog entry so explicit user `--spec` files (including native Usage `effect=` and protocol sidecars) override builtin defaults while preserving explicit `nusage-effect` precedence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum EntrySource {
@@ -829,6 +877,17 @@ struct ResolvedCommandPath {
     external_subcommand_hit: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DefaultSubcommandDecl {
+    target: String,
+    /// Direct child subcommand names and aliases declared on the parent in the spec that declared this `default_subcommand` (`None` when registered synthetically).
+    /// A matching direct/alias token only skips this default route when that same spec declared the sibling.
+    known_siblings: Option<BTreeSet<String>>,
+    /// Flag names (`--long`, `-s`, `--no-...`) declared on the parent in the same spec.
+    known_flags: Option<BTreeSet<String>>,
+    default_subcommand_flags: bool,
+}
+
 /// Merged CLI effect, requirement, and declared-error catalog keyed by command word sequence (e.g. `["jj", "git", "fetch"]`).
 #[derive(Debug, Clone, Default)]
 pub struct EffectCatalog {
@@ -837,16 +896,16 @@ pub struct EffectCatalog {
     flag_arities: BTreeMap<CommandPath, FlagArities>,
     /// Command paths whose loaded spec declares `subcommand_precedence_over_arg #true`.
     subcommand_precedence_over_arg: BTreeSet<CommandPath>,
-    /// Default subcommand targets declared on a command path across all loaded specs.
-    default_subcommands: BTreeMap<CommandPath, BTreeSet<String>>,
+    /// Default subcommand declarations on a command path across all loaded specs.
+    default_subcommands: BTreeMap<CommandPath, Vec<DefaultSubcommandDecl>>,
     /// Command paths whose loaded spec declares `default_subcommand_flags #true`.
     default_subcommand_flags: BTreeSet<CommandPath>,
     /// Command paths whose loaded spec declares `default_subcommand_on_empty #true`.
     default_subcommand_on_empty: BTreeSet<CommandPath>,
     /// Positional argument sigil prefixes declared on a command path (skipped during Usage subcommand routing without terminating subcommand lookup).
     sigil_prefixes: BTreeMap<CommandPath, BTreeSet<String>>,
-    /// Command paths declaring `external_subcommand #true` (unmatched words forward externally).
-    external_subcommands: BTreeSet<CommandPath>,
+    /// Command paths declaring `external_subcommand #true` (unmatched words forward externally), storing the direct child subcommand/alias names declared in each spec that enabled it.
+    external_subcommands: BTreeMap<CommandPath, Vec<BTreeSet<String>>>,
     /// Subcommand aliases keyed by `(canonical_parent_path, alias_word) -> canonical_subcommands`.
     cmd_aliases: BTreeMap<(CommandPath, String), BTreeSet<String>>,
     /// Raw GraphQL command paths (`raw=#true`) whose minimum effect floor is `Unknown` (`network`) across all spec loads regardless of load order.
@@ -1061,10 +1120,38 @@ impl EffectCatalog {
                         .find_subcommand(default_name)
                         .map(|c| c.name.clone())
                         .unwrap_or_else(|| default_name.to_string());
-                    self.default_subcommands
+                    let mut root_siblings = BTreeSet::new();
+                    for (sub_name, sub_cmd) in &spec.cmd.subcommands {
+                        root_siblings.insert(sub_name.clone());
+                        for alias in sub_cmd.aliases.iter().chain(&sub_cmd.hidden_aliases) {
+                            root_siblings.insert(alias.clone());
+                        }
+                    }
+                    let mut root_flags = BTreeSet::new();
+                    for flag in &spec.cmd.flags {
+                        for name in flag.long.iter().chain(&flag.hidden_aliases) {
+                            root_flags.insert(format!("--{name}"));
+                        }
+                        for ch in flag.short.iter().chain(&flag.hidden_short_aliases) {
+                            root_flags.insert(format!("-{ch}"));
+                        }
+                        if let Some(neg) = flag.negate.as_deref() {
+                            root_flags.insert(neg.to_string());
+                        }
+                    }
+                    let decl = DefaultSubcommandDecl {
+                        target: canonical,
+                        known_siblings: Some(root_siblings),
+                        known_flags: Some(root_flags),
+                        default_subcommand_flags: spec.default_subcommand_flags,
+                    };
+                    let entry = self
+                        .default_subcommands
                         .entry(root_path.clone())
-                        .or_default()
-                        .insert(canonical);
+                        .or_default();
+                    if !entry.contains(&decl) {
+                        entry.push(decl);
+                    }
                 }
                 if spec.default_subcommand_flags {
                     self.default_subcommand_flags.insert(root_path.clone());
@@ -1131,7 +1218,20 @@ impl EffectCatalog {
                         self.subcommand_precedence_over_arg.insert(cmd_path.clone());
                     }
                     if cmd.external_subcommand {
-                        self.external_subcommands.insert(cmd_path.clone());
+                        let mut siblings = BTreeSet::new();
+                        for (sub_name, sub_cmd) in &cmd.subcommands {
+                            siblings.insert(sub_name.clone());
+                            for alias in sub_cmd.aliases.iter().chain(&sub_cmd.hidden_aliases) {
+                                siblings.insert(alias.clone());
+                            }
+                        }
+                        let entry = self
+                            .external_subcommands
+                            .entry(cmd_path.clone())
+                            .or_default();
+                        if !entry.contains(&siblings) {
+                            entry.push(siblings);
+                        }
                     }
                     for arg in &cmd.args {
                         if let Some(sigil) = arg.sigil.as_deref()
@@ -1328,12 +1428,21 @@ impl EffectCatalog {
     /// Register a `default_subcommand` edge on a command path (supports nested/chained defaults in specs and tests).
     pub fn insert_default_subcommand(&mut self, parent_words: &[&str], default_subcmd: &str) {
         if !parent_words.is_empty() && !default_subcmd.is_empty() {
-            self.default_subcommands
+            let decl = DefaultSubcommandDecl {
+                target: default_subcmd.to_string(),
+                known_siblings: None,
+                known_flags: None,
+                default_subcommand_flags: false,
+            };
+            let entry = self
+                .default_subcommands
                 .entry(CommandPath(
                     parent_words.iter().map(|s| (*s).to_string()).collect(),
                 ))
-                .or_default()
-                .insert(default_subcmd.to_string());
+                .or_default();
+            if !entry.contains(&decl) {
+                entry.push(decl);
+            }
         }
     }
 
@@ -1470,7 +1579,7 @@ impl EffectCatalog {
             || self.authoritative_errors.iter().any(matches)
             || self.default_subcommands.keys().any(matches)
             || self.subcommand_precedence_over_arg.iter().any(matches)
-            || self.external_subcommands.iter().any(matches)
+            || self.external_subcommands.keys().any(matches)
     }
 
     fn matches_sigil_chain(&self, key: &[String], tok: &str) -> bool {
@@ -1588,7 +1697,7 @@ impl EffectCatalog {
                 let Some(next) = args.get(*i).map(String::as_str) else {
                     return false;
                 };
-                if next == UNKNOWN_SPREAD_ARG {
+                if next == UNKNOWN_SPREAD_ARG || decode_glob_arg(next).is_some() {
                     return false;
                 }
                 if shape.delimiter.is_some() && (next == "<unknown>" || next.starts_with('$')) {
@@ -1640,28 +1749,108 @@ impl EffectCatalog {
         }
     }
 
+    fn push_canonical_default_target(
+        &self,
+        parent: &CommandPath,
+        key: &[String],
+        name: &str,
+        targets: &mut BTreeSet<String>,
+    ) {
+        let mut direct = key.to_vec();
+        direct.push(name.to_string());
+        if self.has_subcommand_prefix(&direct) {
+            targets.insert(name.to_string());
+        }
+        if let Some(aliased) = self.cmd_aliases.get(&(parent.clone(), name.to_string())) {
+            for canon in aliased {
+                targets.insert(canon.clone());
+            }
+        } else {
+            targets.insert(name.to_string());
+        }
+    }
+
     /// Resolve declared `default_subcommand` targets for `key`, canonicalizing through any cross-spec subcommand aliases so a default declared by alias in one spec still hits the canonical child declared in another spec.
     fn default_targets_for(&self, key: &[String]) -> Vec<String> {
         let parent = CommandPath(key.to_vec());
-        let Some(raw) = self.default_subcommands.get(&parent) else {
+        let Some(decls) = self.default_subcommands.get(&parent) else {
             return Vec::new();
         };
         let mut targets = BTreeSet::new();
-        for name in raw {
-            let mut direct = key.to_vec();
-            direct.push(name.clone());
-            if self.has_subcommand_prefix(&direct) {
-                targets.insert(name.clone());
-            }
-            if let Some(aliased) = self.cmd_aliases.get(&(parent.clone(), name.clone())) {
-                for canon in aliased {
-                    targets.insert(canon.clone());
-                }
-            } else {
-                targets.insert(name.clone());
+        for decl in decls {
+            self.push_canonical_default_target(&parent, key, &decl.target, &mut targets);
+        }
+        targets.into_iter().collect()
+    }
+
+    /// Resolve declared `default_subcommand` targets on `key` that remain reachable even when `matched_tok` matched a direct subcommand or alias (i.e. from a competing spec whose own subcommands did NOT declare `matched_tok`, or a synthetic default).
+    fn competing_default_targets_for(&self, key: &[String], matched_tok: &str) -> Vec<String> {
+        let parent = CommandPath(key.to_vec());
+        let Some(decls) = self.default_subcommands.get(&parent) else {
+            return Vec::new();
+        };
+        let mut targets = BTreeSet::new();
+        for decl in decls {
+            if decl
+                .known_siblings
+                .as_ref()
+                .is_none_or(|siblings| !siblings.contains(matched_tok))
+            {
+                self.push_canonical_default_target(&parent, key, &decl.target, &mut targets);
             }
         }
         targets.into_iter().collect()
+    }
+
+    /// Resolve declared `default_subcommand` targets on `key` that can intercept `flag_tok` under `default_subcommand_flags #true` when a competing spec declared `flag_tok` on `key`.
+    fn competing_default_flag_targets_for(&self, key: &[String], flag_tok: &str) -> Vec<String> {
+        let parent = CommandPath(key.to_vec());
+        let Some(decls) = self.default_subcommands.get(&parent) else {
+            return Vec::new();
+        };
+        let flag_key = if flag_tok.starts_with("--") {
+            flag_tok
+                .split_once('=')
+                .map_or(flag_tok, |(name, _)| name)
+                .to_string()
+        } else if flag_tok.starts_with('-') && flag_tok != "-" {
+            match flag_tok[1..].chars().next() {
+                Some(ch) => format!("-{ch}"),
+                None => return Vec::new(),
+            }
+        } else {
+            return Vec::new();
+        };
+        let mut targets = BTreeSet::new();
+        for decl in decls {
+            if !decl.default_subcommand_flags {
+                continue;
+            }
+            if decl
+                .known_flags
+                .as_ref()
+                .is_some_and(|flags| flags.contains(&flag_key))
+            {
+                continue;
+            }
+            let mut candidates = BTreeSet::new();
+            self.push_canonical_default_target(&parent, key, &decl.target, &mut candidates);
+            for cand in candidates {
+                let mut cand_key = key.to_vec();
+                cand_key.push(cand.clone());
+                if self.flag_known_on_command(&cand_key, flag_tok) {
+                    targets.insert(cand);
+                }
+            }
+        }
+        targets.into_iter().collect()
+    }
+
+    /// Return `true` when `key` has an `external_subcommand #true` spec that did NOT declare `matched_tok` as a direct child subcommand or alias.
+    fn has_competing_external_subcommand(&self, key: &[String], matched_tok: &str) -> bool {
+        self.external_subcommands
+            .get(&CommandPath(key.to_vec()))
+            .is_some_and(|specs| specs.iter().any(|siblings| !siblings.contains(matched_tok)))
     }
 
     /// Walk command words across all Usage routing features — declared global/local flags (long, short, attached, multi-value, clustered), aliases, `subcommand_precedence_over_arg`, nested/chained `default_subcommand` (including `default_subcommand_flags` and empty-token routing), sigil-prefixed positionals, and `external_subcommand` — returning every reachable command-path candidate for conservative worst-case joining.
@@ -1700,10 +1889,21 @@ impl EffectCatalog {
             while !st.terminal_only && st.i < args.len() {
                 let tok = args[st.i].as_str();
                 if tok == "--" {
+                    if st.i + 1 < args.len()
+                        && self
+                            .external_subcommands
+                            .contains_key(&CommandPath(st.key.clone()))
+                    {
+                        external_subcommand_hit = true;
+                    }
                     st.terminal_only = true;
                     break;
                 }
-                if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG || tok.starts_with('$') {
+                if tok == "<unknown>"
+                    || tok == UNKNOWN_SPREAD_ARG
+                    || tok.starts_with('$')
+                    || decode_glob_arg(tok).is_some()
+                {
                     ambiguous_before_dd = true;
                     break;
                 }
@@ -1715,6 +1915,33 @@ impl EffectCatalog {
                     };
                     match arities.and_then(|a| a.get(flag_name)) {
                         Some(FlagArity::Known(shape)) => {
+                            for def_name in self.competing_default_flag_targets_for(&st.key, tok) {
+                                if st.visited_defaults.len() < MAX_DEFAULT_DEPTH
+                                    && !st
+                                        .visited_defaults
+                                        .contains(&(st.key.clone(), def_name.clone()))
+                                {
+                                    if pushed_branches < MAX_BRANCHES {
+                                        let mut def_st = st.clone();
+                                        def_st
+                                            .visited_defaults
+                                            .insert((st.key.clone(), def_name.clone()));
+                                        def_st.key.push(def_name);
+                                        def_st.checkpoints.push((
+                                            def_st.key.clone(),
+                                            def_st.prefix_flags.len(),
+                                            def_st.i,
+                                        ));
+                                        worklist.push(def_st);
+                                        pushed_branches += 1;
+                                    } else {
+                                        ambiguous_before_dd = true;
+                                    }
+                                }
+                            }
+                            if ambiguous_before_dd {
+                                break;
+                            }
                             if self.consume_flag_values(
                                 &st.key,
                                 shape,
@@ -1818,6 +2045,33 @@ impl EffectCatalog {
                         }
                     }
                     if valid {
+                        for def_name in self.competing_default_flag_targets_for(&st.key, tok) {
+                            if st.visited_defaults.len() < MAX_DEFAULT_DEPTH
+                                && !st
+                                    .visited_defaults
+                                    .contains(&(st.key.clone(), def_name.clone()))
+                            {
+                                if pushed_branches < MAX_BRANCHES {
+                                    let mut def_st = st.clone();
+                                    def_st
+                                        .visited_defaults
+                                        .insert((st.key.clone(), def_name.clone()));
+                                    def_st.key.push(def_name);
+                                    def_st.checkpoints.push((
+                                        def_st.key.clone(),
+                                        def_st.prefix_flags.len(),
+                                        def_st.i,
+                                    ));
+                                    worklist.push(def_st);
+                                    pushed_branches += 1;
+                                } else {
+                                    ambiguous_before_dd = true;
+                                }
+                            }
+                        }
+                        if ambiguous_before_dd {
+                            break;
+                        }
                         if let Some((shape, attached_val)) = terminal_shape {
                             if self.consume_flag_values(
                                 &st.key,
@@ -1881,6 +2135,44 @@ impl EffectCatalog {
 
                 match (direct_matches, alias_targets.as_slice()) {
                     (true, []) => {
+                        // Explore competing `default_subcommand` routes from specs that did NOT
+                        // declare `tok` as a direct sibling (so a weaker command in another spec
+                        // can never mask a raw GraphQL or stricter default route).
+                        for def_name in self.competing_default_targets_for(&st.key, tok) {
+                            if st.visited_defaults.len() < MAX_DEFAULT_DEPTH
+                                && !st
+                                    .visited_defaults
+                                    .contains(&(st.key.clone(), def_name.clone()))
+                            {
+                                if pushed_branches < MAX_BRANCHES {
+                                    let mut def_st = st.clone();
+                                    def_st
+                                        .visited_defaults
+                                        .insert((st.key.clone(), def_name.clone()));
+                                    def_st.key.push(def_name);
+                                    def_st.checkpoints.push((
+                                        def_st.key.clone(),
+                                        def_st.prefix_flags.len(),
+                                        def_st.i,
+                                    ));
+                                    worklist.push(def_st);
+                                    pushed_branches += 1;
+                                } else {
+                                    ambiguous_before_dd = true;
+                                }
+                            }
+                        }
+                        if self.has_competing_external_subcommand(&st.key, tok) {
+                            results.push(ResolvedCommandPath {
+                                checkpoints: st.checkpoints.clone(),
+                                prefix_flags: st.prefix_flags.clone(),
+                                ambiguous_before_dd: false,
+                                external_subcommand_hit: true,
+                            });
+                        }
+                        if ambiguous_before_dd {
+                            break;
+                        }
                         st.key = direct_candidate;
                         st.i += 1;
                         st.checkpoints
@@ -1888,6 +2180,41 @@ impl EffectCatalog {
                         continue;
                     }
                     (false, [canon]) => {
+                        for def_name in self.competing_default_targets_for(&st.key, tok) {
+                            if st.visited_defaults.len() < MAX_DEFAULT_DEPTH
+                                && !st
+                                    .visited_defaults
+                                    .contains(&(st.key.clone(), def_name.clone()))
+                            {
+                                if pushed_branches < MAX_BRANCHES {
+                                    let mut def_st = st.clone();
+                                    def_st
+                                        .visited_defaults
+                                        .insert((st.key.clone(), def_name.clone()));
+                                    def_st.key.push(def_name);
+                                    def_st.checkpoints.push((
+                                        def_st.key.clone(),
+                                        def_st.prefix_flags.len(),
+                                        def_st.i,
+                                    ));
+                                    worklist.push(def_st);
+                                    pushed_branches += 1;
+                                } else {
+                                    ambiguous_before_dd = true;
+                                }
+                            }
+                        }
+                        if self.has_competing_external_subcommand(&st.key, tok) {
+                            results.push(ResolvedCommandPath {
+                                checkpoints: st.checkpoints.clone(),
+                                prefix_flags: st.prefix_flags.clone(),
+                                ambiguous_before_dd: false,
+                                external_subcommand_hit: true,
+                            });
+                        }
+                        if ambiguous_before_dd {
+                            break;
+                        }
                         st.key.push(canon.clone());
                         st.i += 1;
                         st.checkpoints
@@ -1896,6 +2223,7 @@ impl EffectCatalog {
                     }
                     (false, []) => {
                         let has_precedence = self.subcommand_precedence_over_arg.contains(&parent);
+                        let is_external = self.external_subcommands.contains_key(&parent);
                         let defaults: Vec<String> = self
                             .default_targets_for(&st.key)
                             .into_iter()
@@ -1908,9 +2236,19 @@ impl EffectCatalog {
                             .collect();
 
                         if !defaults.is_empty() {
-                            // If `subcommand_precedence_over_arg` is also enabled, explore skipping
-                            // the unmatched positional at the current command too.
-                            if has_precedence && pushed_branches < MAX_BRANCHES {
+                            if is_external {
+                                results.push(ResolvedCommandPath {
+                                    checkpoints: st.checkpoints.clone(),
+                                    prefix_flags: st.prefix_flags.clone(),
+                                    ambiguous_before_dd: false,
+                                    external_subcommand_hit: true,
+                                });
+                            }
+                            // If `subcommand_precedence_over_arg` or a sigil prefix is also enabled,
+                            // explore skipping the unmatched positional at the current command too.
+                            if (has_precedence || self.matches_sigil_chain(&st.key, tok))
+                                && pushed_branches < MAX_BRANCHES
+                            {
                                 let mut skip_st = st.clone();
                                 skip_st.prefix_flags.push(args[skip_st.i].clone());
                                 skip_st.i += 1;
@@ -1963,14 +2301,15 @@ impl EffectCatalog {
 
                         // Under `subcommand_precedence_over_arg #true`, an unmatched positional
                         // token does NOT terminate subcommand matching: preserve the current
-                        // command as a candidate (never weakening a stronger parent) and keep
-                        // scanning subsequent tokens (including flags) for matching subcommands.
+                        // command as a candidate (including external dispatch when
+                        // `external_subcommand #true` is set!) and keep scanning subsequent tokens
+                        // for matching subcommands.
                         if has_precedence {
                             results.push(ResolvedCommandPath {
                                 checkpoints: st.checkpoints.clone(),
                                 prefix_flags: st.prefix_flags.clone(),
                                 ambiguous_before_dd: false,
-                                external_subcommand_hit: false,
+                                external_subcommand_hit: is_external,
                             });
                             st.prefix_flags.push(args[st.i].clone());
                             st.i += 1;
@@ -1979,7 +2318,7 @@ impl EffectCatalog {
 
                         // `external_subcommand #true` forwards any unmatched word as an external
                         // command rather than binding it to a safe parent.
-                        if self.external_subcommands.contains(&parent) {
+                        if is_external {
                             external_subcommand_hit = true;
                             break;
                         }
@@ -2142,8 +2481,20 @@ impl EffectCatalog {
                     if is_usage_generate {
                         value_flags.insert("--template".into());
                     }
-                    let reads = bind_io_specs(&spec.reads, &tail, &value_flags, &bool_flags);
-                    let writes = bind_io_specs(&spec.writes, &tail, &value_flags, &bool_flags);
+                    let reads = bind_io_specs(
+                        &spec.reads,
+                        &tail,
+                        &value_flags,
+                        &bool_flags,
+                        workspace_root,
+                    );
+                    let writes = bind_io_specs(
+                        &spec.writes,
+                        &tail,
+                        &value_flags,
+                        &bool_flags,
+                        workspace_root,
+                    );
                     (reads, writes, false, false)
                 };
 
@@ -2156,9 +2507,10 @@ impl EffectCatalog {
                     };
                 let mut authority = spec.authority.clone();
 
-                // When command-path resolution stopped at an unresolved flag/dynamic token before
-                // `--`, any reachable descendant subcommand (especially a `raw=#true` GraphQL
-                // runner or a stricter subcommand effect) remains reachable at runtime.
+                // When command-path resolution stopped at an unresolved flag/dynamic/glob token
+                // before `--`, any reachable descendant subcommand (including a `raw=#true`
+                // GraphQL runner, an `external_subcommand #true` dispatcher, or a stricter
+                // subcommand effect) remains reachable at runtime.
                 if resolved_path.ambiguous_before_dd {
                     if self.raw_graphql_cmds.iter().any(|raw_path| {
                         raw_path.words().len() >= key.len()
@@ -2167,6 +2519,15 @@ impl EffectCatalog {
                         kind = EffectKind::Unknown;
                         if authority.is_empty() || authority == "workspace" {
                             authority = "network".into();
+                        }
+                    }
+                    if self.external_subcommands.keys().any(|ext_path| {
+                        ext_path.words().len() >= key.len()
+                            && ext_path.words()[..key.len()] == key[..]
+                    }) {
+                        kind = EffectKind::Unknown;
+                        if authority.is_empty() || authority == "workspace" {
+                            authority = format!("external:{bin}");
                         }
                     }
                     for (desc_path, desc_spec) in &self.entries {
@@ -2245,17 +2606,22 @@ impl EffectCatalog {
                     }
                 }
 
-                // Unresolved spreads or unconsumed dynamic arguments before `--` on commands with
-                // write/mutating/escalating flags (or custom Git subcommands not in the built-in
-                // closed-world table) can inject arbitrary flags and must escalate.
+                // Unresolved spreads, expanding globs, or unconsumed dynamic arguments before `--`
+                // on option-capable commands (including commands with write/mutating/escalating
+                // flags, custom Git subcommands, or `usage generate`) can inject arbitrary flags
+                // (such as `-Otrue` from `*true`) and must escalate.
+                let has_glob_before = has_glob_before_dd(&tail);
                 if !used_git_scanner
-                    && has_option_capable_unknown_before_dd(&tail, &value_flags, &bool_flags)
-                    && (!spec.writes.is_empty() || is_git || is_usage_generate)
+                    && (has_glob_before
+                        || (has_option_capable_unknown_before_dd(&tail, &value_flags, &bool_flags)
+                            && (!spec.writes.is_empty() || is_git || is_usage_generate)))
                 {
                     kind = EffectKind::Unknown;
                     if authority == "workspace" {
                         authority = if is_usage_generate {
                             "external:usage".into()
+                        } else if has_glob_before {
+                            format!("external:{bin}")
                         } else {
                             "external-fs".into()
                         };
@@ -2442,10 +2808,12 @@ fn is_negative_number(token: &str) -> bool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GitOptSyntax {
-    /// Boolean flag (`--stat`, `-v`); rejects attached `=value`.
+    /// Boolean flag (`--stat`, `-v`, `blame --reverse`); rejects attached `=value`.
     Bool,
     /// Optional value ONLY when attached (`--color[=<when>]`, `-O[=<pager>]`); never consumes the following argv token.
     OptionalEquals,
+    /// Required value ONLY when attached (`--since=<date>`, `--glob=<pat>`, `--format=<fmt>`, `--min-parents=<n>`, `--filter=<spec>`, `--missing=<action>`, `--path-format=<mode>`); never consumes the following argv token, and bare usage without `=` escalates while continuing to scan the following token.
+    RequiredEquals,
     /// Required value, either attached (`--opt=val`, `-fval`) or next argv token (`--opt val`, `-f val`).
     /// Consumes the next argv token BEFORE `--` is recognized as the option terminator.
     Value,
@@ -2608,7 +2976,7 @@ fn has_dangerous_git_global_flag(tokens: &[String]) -> bool {
         if tok == "--" {
             break;
         }
-        if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG {
+        if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG || decode_glob_arg(tok).is_some() {
             return true;
         }
         if tok.starts_with("--") {
@@ -2670,7 +3038,7 @@ fn scan_git_subcommand_tail(
                           reads: &mut BoundIo,
                           writes: &mut BoundIo,
                           escalate: &mut Option<&'static str>| {
-        if val == UNKNOWN_SPREAD_ARG {
+        if val == UNKNOWN_SPREAD_ARG || decode_glob_arg(val).is_some() {
             set_escalate(escalate, "external-fs");
             return;
         }
@@ -2705,14 +3073,26 @@ fn scan_git_subcommand_tail(
         let tok = tail[i].as_str();
 
         if after_dd {
+            let glob_pat = decode_glob_arg(tok);
+            let raw_tok = glob_pat.unwrap_or(tok);
+            let is_ext_path = match glob_pat {
+                Some(pat) => is_external_glob_pattern(pat, workspace_root),
+                None => is_external_fs_path(tok, workspace_root),
+            };
             match spec.positionals {
                 GitPositionalMode::DiffImplicitExternal => {
                     if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG {
                         reads.matched = true;
                         reads.has_unknown = true;
-                    } else if positional_reads_enabled || is_external_fs_path(tok, workspace_root) {
+                    } else if is_ext_path {
                         reads.matched = true;
-                        push_unique(&mut reads.values, tok);
+                        if glob_pat.is_some() {
+                            reads.has_unknown = true;
+                        }
+                        push_unique(&mut reads.values, raw_tok);
+                    } else if positional_reads_enabled {
+                        reads.matched = true;
+                        push_unique(&mut reads.values, raw_tok);
                     }
                 }
                 GitPositionalMode::GrepOperands => {
@@ -2721,16 +3101,22 @@ fn scan_git_subcommand_tail(
                         reads.has_unknown = true;
                     } else {
                         reads.matched = true;
-                        push_unique(&mut reads.values, tok);
+                        if glob_pat.is_some() && is_ext_path {
+                            reads.has_unknown = true;
+                        }
+                        push_unique(&mut reads.values, raw_tok);
                     }
                 }
                 GitPositionalMode::AllReadPaths => {
-                    if tok != "-" {
+                    if raw_tok != "-" {
                         reads.matched = true;
                         if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG {
                             reads.has_unknown = true;
                         } else {
-                            push_unique(&mut reads.values, tok);
+                            if glob_pat.is_some() && is_ext_path {
+                                reads.has_unknown = true;
+                            }
+                            push_unique(&mut reads.values, raw_tok);
                         }
                     }
                 }
@@ -2740,7 +3126,10 @@ fn scan_git_subcommand_tail(
                         if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG {
                             writes.has_unknown = true;
                         } else {
-                            push_unique(&mut writes.values, tok);
+                            if glob_pat.is_some() && is_ext_path {
+                                writes.has_unknown = true;
+                            }
+                            push_unique(&mut writes.values, raw_tok);
                         }
                     }
                 }
@@ -2749,25 +3138,34 @@ fn scan_git_subcommand_tail(
                     if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG {
                         writes.has_unknown = true;
                     } else {
-                        push_unique(&mut writes.values, tok);
+                        if glob_pat.is_some() && is_ext_path {
+                            writes.has_unknown = true;
+                        }
+                        push_unique(&mut writes.values, raw_tok);
                     }
                 }
                 GitPositionalMode::CheckExternalReads => {
                     if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG {
                         reads.matched = true;
                         reads.has_unknown = true;
-                    } else if is_external_fs_path(tok, workspace_root) {
+                    } else if is_ext_path {
                         reads.matched = true;
-                        push_unique(&mut reads.values, tok);
+                        if glob_pat.is_some() {
+                            reads.has_unknown = true;
+                        }
+                        push_unique(&mut reads.values, raw_tok);
                     }
                 }
                 GitPositionalMode::CheckExternalWrites => {
                     if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG {
                         writes.matched = true;
                         writes.has_unknown = true;
-                    } else if is_external_fs_path(tok, workspace_root) {
+                    } else if is_ext_path {
                         writes.matched = true;
-                        push_unique(&mut writes.values, tok);
+                        if glob_pat.is_some() {
+                            writes.has_unknown = true;
+                        }
+                        push_unique(&mut writes.values, raw_tok);
                     }
                 }
                 GitPositionalMode::BranchOperands => {
@@ -2776,13 +3174,16 @@ fn scan_git_subcommand_tail(
                     }
                 }
                 GitPositionalMode::CloneDest => {
-                    if positional_idx == 1 {
+                    if positional_idx == 1 || (positional_idx == 0 && glob_pat.is_some()) {
                         if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG {
                             writes.matched = true;
                             writes.has_unknown = true;
-                        } else if is_external_fs_path(tok, workspace_root) {
+                        } else if is_ext_path {
                             writes.matched = true;
-                            push_unique(&mut writes.values, tok);
+                            if glob_pat.is_some() {
+                                writes.has_unknown = true;
+                            }
+                            push_unique(&mut writes.values, raw_tok);
                         }
                     }
                 }
@@ -2799,10 +3200,11 @@ fn scan_git_subcommand_tail(
             continue;
         }
 
-        // Unconsumed dynamic arguments or spreads before the genuine `--` option terminator sit in
-        // option-capable positions and can inject arbitrary escalating flags (pagers, `--output`,
-        // `--exec`, `--exclude-from`, etc.), so fail closed to `Unknown` on EVERY Git subcommand.
-        if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG {
+        // Unconsumed dynamic arguments, spreads, or expanding globs before the genuine `--` option
+        // terminator sit in option-capable positions and can inject arbitrary escalating flags
+        // (pagers like `-Otrue`, `--output`, `--exec`, `--exclude-from`, etc.), so fail closed to
+        // `Unknown` on EVERY Git subcommand.
+        if tok == "<unknown>" || tok == UNKNOWN_SPREAD_ARG || decode_glob_arg(tok).is_some() {
             set_escalate(&mut escalate_unknown, "external-fs");
             i += 1;
             continue;
@@ -2848,6 +3250,23 @@ fn scan_git_subcommand_tail(
                                     &mut writes,
                                     &mut escalate_unknown,
                                 );
+                            }
+                            i += 1;
+                        }
+                        GitOptSyntax::RequiredEquals => {
+                            if let Some(val) = attached {
+                                record_opt_val(
+                                    opt.effect,
+                                    val,
+                                    &mut reads,
+                                    &mut writes,
+                                    &mut escalate_unknown,
+                                );
+                            } else {
+                                // Equals-only option (`--since=`, `--glob=`, `--format=`, etc.)
+                                // NEVER consumes a detached next token; fail closed while still
+                                // scanning the following token!
+                                set_escalate(&mut escalate_unknown, "external-fs");
                             }
                             i += 1;
                         }
@@ -2928,6 +3347,21 @@ fn scan_git_subcommand_tail(
                                 &mut writes,
                                 &mut escalate_unknown,
                             );
+                        }
+                        break;
+                    }
+                    GitOptSyntax::RequiredEquals => {
+                        if !after.is_empty() {
+                            let val = after.strip_prefix('=').unwrap_or(after);
+                            record_opt_val(
+                                opt.effect,
+                                val,
+                                &mut reads,
+                                &mut writes,
+                                &mut escalate_unknown,
+                            );
+                        } else {
+                            set_escalate(&mut escalate_unknown, "external-fs");
                         }
                         break;
                     }
@@ -3274,7 +3708,7 @@ const GIT_LOG_SHOW_OPTS: &[GitOptDef] = &[
     git_opt("--fixed-strings", Some('F'), GSyn::Bool, GEff::Safe, false),
     git_opt("--perl-regexp", Some('P'), GSyn::Bool, GEff::Safe, false),
     git_opt("--oneline", None, GSyn::Bool, GEff::Safe, false),
-    git_opt("--format", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--format", None, GSyn::RequiredEquals, GEff::Safe, false),
     git_opt("--pretty", None, GSyn::OptionalEquals, GEff::Safe, false),
     git_opt("--abbrev-commit", None, GSyn::Bool, GEff::Safe, true),
     git_opt("--graph", None, GSyn::Bool, GEff::Safe, false),
@@ -3483,7 +3917,6 @@ const GIT_GREP_OPTS: &[GitOptDef] = &[
     git_opt("--quiet", Some('q'), GSyn::Bool, GEff::Safe, true),
     git_opt("--all-match", None, GSyn::Bool, GEff::Safe, true),
     git_opt("--max-count", Some('m'), GSyn::Value, GEff::Safe, true),
-    git_opt("--parent-basename", None, GSyn::Value, GEff::Safe, false),
     git_opt("--debug", None, GSyn::Bool, GEff::Safe, false),
 ];
 
@@ -3546,7 +3979,7 @@ const GIT_BLAME_OPTS: &[GitOptDef] = &[
     git_opt("--ignore-rev", None, GSyn::Value, GEff::Safe, false),
     git_opt("--root", None, GSyn::Bool, GEff::Safe, false),
     git_opt("--show-stats", None, GSyn::Bool, GEff::Safe, false),
-    git_opt("--reverse", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--reverse", None, GSyn::Bool, GEff::Safe, false),
     git_opt("--porcelain", Some('p'), GSyn::Bool, GEff::Safe, false),
     git_opt("--line-porcelain", None, GSyn::Bool, GEff::Safe, false),
     git_opt("--incremental", None, GSyn::Bool, GEff::Safe, false),
@@ -3608,8 +4041,20 @@ const GIT_REV_LIST_OPTS: &[GitOptDef] = &[
     git_opt("--perl-regexp", Some('P'), GSyn::Bool, GEff::Safe, false),
     git_opt("--remove-empty", None, GSyn::Bool, GEff::Safe, false),
     git_opt("--merges", None, GSyn::Bool, GEff::Safe, true),
-    git_opt("--min-parents", None, GSyn::Value, GEff::Safe, true),
-    git_opt("--max-parents", None, GSyn::Value, GEff::Safe, true),
+    git_opt(
+        "--min-parents",
+        None,
+        GSyn::RequiredEquals,
+        GEff::Safe,
+        true,
+    ),
+    git_opt(
+        "--max-parents",
+        None,
+        GSyn::RequiredEquals,
+        GEff::Safe,
+        true,
+    ),
     git_opt("--first-parent", None, GSyn::Bool, GEff::Safe, false),
     git_opt("--not", None, GSyn::Bool, GEff::Safe, false),
     git_opt("--all", None, GSyn::Bool, GEff::Safe, false),
@@ -3671,13 +4116,13 @@ const GIT_REV_LIST_OPTS: &[GitOptDef] = &[
     ),
     git_opt("--abbrev-commit", None, GSyn::Bool, GEff::Safe, true),
     git_opt("--oneline", None, GSyn::Bool, GEff::Safe, false),
-    git_opt("--format", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--format", None, GSyn::RequiredEquals, GEff::Safe, false),
     git_opt("--pretty", None, GSyn::OptionalEquals, GEff::Safe, false),
     git_opt("--abbrev", None, GSyn::OptionalEquals, GEff::Safe, true),
     git_opt("--no-walk", None, GSyn::OptionalEquals, GEff::Safe, false),
     git_opt("--do-walk", None, GSyn::Bool, GEff::Safe, false),
-    git_opt("--missing", None, GSyn::Value, GEff::Safe, false),
-    git_opt("--filter", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--missing", None, GSyn::RequiredEquals, GEff::Safe, false),
+    git_opt("--filter", None, GSyn::RequiredEquals, GEff::Safe, false),
     git_opt(
         "--filter-print-omitted",
         None,
@@ -3700,7 +4145,7 @@ const GIT_SHORTLOG_OPTS: &[GitOptDef] = &[
     git_opt("--numbered", Some('n'), GSyn::Bool, GEff::Safe, true),
     git_opt("--summary", Some('s'), GSyn::Bool, GEff::Safe, true),
     git_opt("--email", Some('e'), GSyn::Bool, GEff::Safe, true),
-    git_opt("--format", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--format", None, GSyn::RequiredEquals, GEff::Safe, false),
     git_opt("--group", None, GSyn::Value, GEff::Safe, false),
     git_opt("--committer", Some('c'), GSyn::Bool, GEff::Safe, false),
     git_opt("", Some('w'), GSyn::OptionalEquals, GEff::Safe, false),
@@ -3748,12 +4193,30 @@ const GIT_REV_PARSE_OPTS: &[GitOptDef] = &[
     git_opt("--branches", None, GSyn::OptionalEquals, GEff::Safe, false),
     git_opt("--tags", None, GSyn::OptionalEquals, GEff::Safe, false),
     git_opt("--remotes", None, GSyn::OptionalEquals, GEff::Safe, false),
-    git_opt("--glob", None, GSyn::Value, GEff::Safe, false),
-    git_opt("--exclude", None, GSyn::Value, GEff::Safe, false),
-    git_opt("--exclude-hidden", None, GSyn::Value, GEff::Safe, false),
-    git_opt("--disambiguate", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--glob", None, GSyn::RequiredEquals, GEff::Safe, false),
+    git_opt("--exclude", None, GSyn::RequiredEquals, GEff::Safe, false),
+    git_opt(
+        "--exclude-hidden",
+        None,
+        GSyn::RequiredEquals,
+        GEff::Safe,
+        false,
+    ),
+    git_opt(
+        "--disambiguate",
+        None,
+        GSyn::RequiredEquals,
+        GEff::Safe,
+        false,
+    ),
     git_opt("--local-env-vars", None, GSyn::Bool, GEff::Safe, false),
-    git_opt("--path-format", None, GSyn::Value, GEff::Safe, false),
+    git_opt(
+        "--path-format",
+        None,
+        GSyn::RequiredEquals,
+        GEff::Safe,
+        false,
+    ),
     git_opt("--git-dir", None, GSyn::Bool, GEff::Safe, false),
     git_opt("--git-common-dir", None, GSyn::Bool, GEff::Safe, false),
     git_opt("--git-path", None, GSyn::Value, GEff::Safe, false),
@@ -3787,10 +4250,10 @@ const GIT_REV_PARSE_OPTS: &[GitOptDef] = &[
         false,
     ),
     git_opt("--show-ref-format", None, GSyn::Bool, GEff::Safe, false),
-    git_opt("--since", None, GSyn::Value, GEff::Safe, false),
-    git_opt("--after", None, GSyn::Value, GEff::Safe, false),
-    git_opt("--until", None, GSyn::Value, GEff::Safe, false),
-    git_opt("--before", None, GSyn::Value, GEff::Safe, false),
+    git_opt("--since", None, GSyn::RequiredEquals, GEff::Safe, false),
+    git_opt("--after", None, GSyn::RequiredEquals, GEff::Safe, false),
+    git_opt("--until", None, GSyn::RequiredEquals, GEff::Safe, false),
+    git_opt("--before", None, GSyn::RequiredEquals, GEff::Safe, false),
     git_opt("--end-of-options", None, GSyn::Bool, GEff::Safe, false),
 ];
 
@@ -4702,7 +5165,7 @@ fn git_subcommand_spec(subcmd: &str) -> Option<&'static GitSubcommandSpec> {
     static SHORTLOG: GitSubcommandSpec = GitSubcommandSpec {
         options: GIT_SHORTLOG_OPTS,
         positionals: GitPositionalMode::CheckExternalReads,
-        allow_numeric_short: false,
+        allow_numeric_short: true,
     };
     static REV_PARSE: GitSubcommandSpec = GitSubcommandSpec {
         options: GIT_REV_PARSE_OPTS,
@@ -4924,7 +5387,7 @@ fn has_option_capable_unknown_before_dd(
         if tok == "--" {
             return false;
         }
-        if tok == UNKNOWN_SPREAD_ARG || tok == "<unknown>" {
+        if tok == UNKNOWN_SPREAD_ARG || tok == "<unknown>" || decode_glob_arg(tok).is_some() {
             return true;
         }
         if tok.starts_with("--") {
@@ -4932,7 +5395,7 @@ fn has_option_capable_unknown_before_dd(
                 i += 1;
             } else if value_flags.contains(tok) {
                 if let Some(next) = tail.get(i + 1) {
-                    if next == UNKNOWN_SPREAD_ARG {
+                    if next == UNKNOWN_SPREAD_ARG || decode_glob_arg(next).is_some() {
                         return true;
                     }
                     if !next.starts_with('-') || next == "-" {
@@ -4948,7 +5411,7 @@ fn has_option_capable_unknown_before_dd(
         } else if tok.starts_with('-') && tok != "-" {
             if value_flags.contains(tok) {
                 if let Some(next) = tail.get(i + 1) {
-                    if next == UNKNOWN_SPREAD_ARG {
+                    if next == UNKNOWN_SPREAD_ARG || decode_glob_arg(next).is_some() {
                         return true;
                     }
                     if !next.starts_with('-') || next == "-" {
@@ -4971,7 +5434,7 @@ fn has_option_capable_unknown_before_dd(
                             && !saw_unknown
                             && let Some(next) = tail.get(i + 1)
                         {
-                            if next == UNKNOWN_SPREAD_ARG {
+                            if next == UNKNOWN_SPREAD_ARG || decode_glob_arg(next).is_some() {
                                 return true;
                             }
                             if !next.starts_with('-') || next == "-" {
@@ -5030,6 +5493,7 @@ fn bind_io_specs(
     tail: &[String],
     value_flags: &BTreeSet<String>,
     bool_flags: &BTreeSet<String>,
+    workspace_root: &str,
 ) -> BoundIo {
     if selectors.is_empty() || tail.is_empty() {
         return BoundIo {
@@ -5054,6 +5518,17 @@ fn bind_io_specs(
             if tok == UNKNOWN_SPREAD_ARG {
                 positional_tainted_from.get_or_insert(positionals.len());
                 saw_tainted_non_flag = true;
+            } else if let Some(pat) = decode_glob_arg(tok) {
+                if positional_tainted_from.is_none() {
+                    positionals.push(if is_external_glob_pattern(pat, workspace_root) {
+                        None
+                    } else {
+                        Some(pat)
+                    });
+                } else {
+                    saw_tainted_non_flag = true;
+                }
+                positional_tainted_from.get_or_insert(positionals.len());
             } else if positional_tainted_from.is_none() {
                 positionals.push((tok != "<unknown>").then_some(tok.as_str()));
             } else {
@@ -5067,7 +5542,7 @@ fn bind_io_specs(
             i += 1;
             continue;
         }
-        if tok == UNKNOWN_SPREAD_ARG {
+        if tok == UNKNOWN_SPREAD_ARG || decode_glob_arg(tok).is_some() {
             saw_unknown_before_dd = true;
             positional_tainted_from.get_or_insert(positionals.len());
             saw_tainted_non_flag = true;
@@ -5100,7 +5575,10 @@ fn bind_io_specs(
                 present_flags.insert(tok.clone());
                 if value_flags.contains(tok) {
                     if let Some(next) = tail.get(i + 1) {
-                        if next == "<unknown>" || next == UNKNOWN_SPREAD_ARG {
+                        if next == "<unknown>"
+                            || next == UNKNOWN_SPREAD_ARG
+                            || decode_glob_arg(next).is_some()
+                        {
                             unknown_flags.insert(tok.clone());
                             i += 2;
                         } else if !next.starts_with('-') || next == "-" {
@@ -5142,7 +5620,10 @@ fn bind_io_specs(
             if value_flags.contains(tok) {
                 present_flags.insert(tok.clone());
                 if let Some(next) = tail.get(i + 1) {
-                    if next == "<unknown>" || next == UNKNOWN_SPREAD_ARG {
+                    if next == "<unknown>"
+                        || next == UNKNOWN_SPREAD_ARG
+                        || decode_glob_arg(next).is_some()
+                    {
                         unknown_flags.insert(tok.clone());
                         i += 2;
                     } else if !next.starts_with('-') || next == "-" {
@@ -5188,7 +5669,10 @@ fn bind_io_specs(
                             break;
                         }
                         if let Some(next) = tail.get(i + 1) {
-                            if next == "<unknown>" || next == UNKNOWN_SPREAD_ARG {
+                            if next == "<unknown>"
+                                || next == UNKNOWN_SPREAD_ARG
+                                || decode_glob_arg(next).is_some()
+                            {
                                 unknown_flags.insert(flag);
                                 consumed_next = true;
                             } else if !next.starts_with('-') || next == "-" {
@@ -8253,6 +8737,394 @@ cmd "admin" {
         ] {
             let res = cat.resolve_in("git", &s(args), "/repo");
             assert_eq!(res.kind, EffectKind::Unknown, "git {args:?}: {res:?}");
+        }
+    }
+
+    #[test]
+    fn competing_direct_command_never_masks_raw_graphql_default_route() {
+        let dir = std::env::temp_dir().join(format!(
+            "nusage-catalog-competing-default-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let spec_default = dir.join("gql-default.usage.kdl");
+        fs::write(
+            &spec_default,
+            r#"
+bin "gql"
+default_subcommand "admin"
+default_subcommand_flags #true
+cmd "viewer" effect="read"
+cmd "admin" {
+    flag "--raw-mode"
+    cmd "query" {
+        arg "<query>"
+    }
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("gql-default.graphql.kdl"),
+            r#"
+endpoint "https://api.example.com/graphql"
+cmd "admin query" raw=#true {
+    query_arg "query"
+}
+"#,
+        )
+        .unwrap();
+
+        let spec_direct = dir.join("gql-direct-query.usage.kdl");
+        fs::write(
+            &spec_direct,
+            r#"
+bin "gql"
+flag "--raw-mode <val>" global=#true
+cmd "query" effect="read" {
+    arg "<query>"
+}
+"#,
+        )
+        .unwrap();
+
+        let spec_alias = dir.join("gql-alias-query.usage.kdl");
+        fs::write(
+            &spec_alias,
+            r#"
+bin "gql"
+cmd "read-op" effect="read" {
+    alias "query"
+    arg "<query>"
+}
+"#,
+        )
+        .unwrap();
+
+        for (label, order) in [
+            ("default_then_direct", [&spec_default, &spec_direct]),
+            ("direct_then_default", [&spec_direct, &spec_default]),
+            ("default_then_alias", [&spec_default, &spec_alias]),
+            ("alias_then_default", [&spec_alias, &spec_default]),
+        ] {
+            let mut cat = EffectCatalog::with_defaults();
+            for p in order {
+                cat.load_spec_file(p).unwrap();
+            }
+            let res = cat.resolve("gql", &s(&["query", "mutation { deleteAll }"]));
+            assert_eq!(
+                res.kind,
+                EffectKind::Unknown,
+                "{label}: competing read command must NOT mask raw GraphQL default route: {res:?}"
+            );
+            assert_eq!(res.authority, "network", "{label}: {res:?}");
+
+            // Declared sibling `viewer` inside the same spec as `default_subcommand "admin"`
+            // still resolves cleanly to `viewer` without spurious escalation.
+            let viewer = cat.resolve("gql", &s(&["viewer"]));
+            assert_eq!(viewer.kind, EffectKind::Observe, "{label}: {viewer:?}");
+            assert_eq!(viewer.matched_key.as_deref(), Some("gql viewer"));
+        }
+
+        // Cross-spec flag shadowing on `default_subcommand_flags`: spec_direct declares
+        // `--raw-mode <val>` on root, while spec_default only declares `--raw-mode` (bool) on
+        // `admin`; `--raw-mode query "mutation { deleteAll }"` must still reach `admin query`.
+        for (label, order) in [
+            ("flag_default_then_direct", [&spec_default, &spec_direct]),
+            ("flag_direct_then_default", [&spec_direct, &spec_default]),
+        ] {
+            let mut cat = EffectCatalog::with_defaults();
+            for p in order {
+                cat.load_spec_file(p).unwrap();
+            }
+            let res = cat.resolve(
+                "gql",
+                &s(&["--raw-mode", "query", "mutation { deleteAll }"]),
+            );
+            assert_eq!(res.kind, EffectKind::Unknown, "{label}: {res:?}");
+            assert_eq!(res.authority, "network", "{label}: {res:?}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_subcommands_never_inherit_read_only_parent_effect() {
+        let dir =
+            std::env::temp_dir().join(format!("nusage-catalog-ext-subcmd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let with_prec = dir.join("gql-ext-prec.usage.kdl");
+        fs::write(
+            &with_prec,
+            r#"
+bin "gql"
+cmd "plugin" effect="read" {
+    external_subcommand #true
+    subcommand_precedence_over_arg #true
+    cmd "viewer" effect="read"
+}
+"#,
+        )
+        .unwrap();
+
+        let without_prec = dir.join("gql-ext-plain.usage.kdl");
+        fs::write(
+            &without_prec,
+            r#"
+bin "gql"
+cmd "plugin" effect="read" {
+    external_subcommand #true
+    cmd "viewer" effect="read"
+}
+"#,
+        )
+        .unwrap();
+
+        for (label, spec_path) in [
+            ("with_subcommand_precedence", &with_prec),
+            ("without_subcommand_precedence", &without_prec),
+        ] {
+            let mut cat = EffectCatalog::with_defaults();
+            cat.load_spec_file(spec_path).unwrap();
+
+            for args in [
+                vec![
+                    "plugin".into(),
+                    "arbitrary-plugin".into(),
+                    "--danger".into(),
+                ],
+                vec!["plugin".into(), "<unknown>".into()],
+                vec!["plugin".into(), UNKNOWN_SPREAD_ARG.into()],
+                vec!["plugin".into(), "--danger".into()],
+                vec!["plugin".into(), "--".into(), "arbitrary-plugin".into()],
+                vec!["plugin".into(), encode_glob_arg("*plugin")],
+            ] {
+                let res = cat.resolve("gql", &args);
+                assert_eq!(
+                    res.kind,
+                    EffectKind::Unknown,
+                    "{label}: gql {args:?} must escalate to Unknown, got {res:?}"
+                );
+            }
+
+            // Known read-only child `gql plugin viewer` still preserves `read/workspace`.
+            let viewer = cat.resolve("gql", &s(&["plugin", "viewer"]));
+            assert_eq!(viewer.kind, EffectKind::Read, "{label}: {viewer:?}");
+            assert_eq!(viewer.authority, "workspace", "{label}: {viewer:?}");
+        }
+
+        // Competing spec adding `cmd "viewer" effect="read"` must not mask external dispatch from
+        // another spec whose `plugin` did not declare `viewer`.
+        let ext_only = dir.join("gql-ext-only.usage.kdl");
+        fs::write(
+            &ext_only,
+            "bin \"gql\"\ncmd \"plugin\" effect=\"read\" {\n    external_subcommand #true\n}\n",
+        )
+        .unwrap();
+        let viewer_only = dir.join("gql-viewer-only.usage.kdl");
+        fs::write(
+            &viewer_only,
+            "bin \"gql\"\ncmd \"plugin\" {\n    cmd \"viewer\" effect=\"read\"\n}\n",
+        )
+        .unwrap();
+        for (label, order) in [
+            ("ext_then_viewer", [&ext_only, &viewer_only]),
+            ("viewer_then_ext", [&viewer_only, &ext_only]),
+        ] {
+            let mut cat = EffectCatalog::with_defaults();
+            for p in order {
+                cat.load_spec_file(p).unwrap();
+            }
+            let res = cat.resolve("gql", &s(&["plugin", "viewer"]));
+            assert_eq!(res.kind, EffectKind::Unknown, "{label}: {res:?}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_blame_reverse_and_equals_only_git_options_never_swallow_following_flags() {
+        let cat = EffectCatalog::with_defaults();
+
+        // Blocker 4: `git blame --reverse` is a boolean switch, never swallowing `-S`,
+        // `--ignore-revs-file`, or a dynamic option token.
+        for (args, expected_read) in [
+            (
+                &[
+                    "blame",
+                    "--reverse",
+                    "-S/etc/hosts",
+                    "HEAD~..HEAD",
+                    "--",
+                    "mise.toml",
+                ][..],
+                "/etc/hosts",
+            ),
+            (
+                &[
+                    "blame",
+                    "--reverse",
+                    "--ignore-revs-file=/etc/hosts",
+                    "HEAD~..HEAD",
+                    "--",
+                    "mise.toml",
+                ][..],
+                "/etc/hosts",
+            ),
+        ] {
+            let res = cat.resolve_in("git", &s(args), "/repo");
+            assert_eq!(res.kind, EffectKind::Observe, "git {args:?}: {res:?}");
+            assert_eq!(res.authority, "external-fs", "git {args:?}: {res:?}");
+            assert!(
+                res.reads.contains(&expected_read.to_string()),
+                "git {args:?}: expected read `{expected_read}`, got {:?}",
+                res.reads
+            );
+        }
+        let blame_dyn = cat.resolve_in(
+            "git",
+            &s(&[
+                "blame",
+                "--reverse",
+                "<unknown>",
+                "HEAD~..HEAD",
+                "--",
+                "mise.toml",
+            ]),
+            "/repo",
+        );
+        assert_eq!(blame_dyn.kind, EffectKind::Unknown, "{blame_dyn:?}");
+        let blame_safe = cat.resolve_in(
+            "git",
+            &s(&["blame", "--reverse", "HEAD~..HEAD", "--", "mise.toml"]),
+            "/repo",
+        );
+        assert_eq!(blame_safe.kind, EffectKind::Read, "{blame_safe:?}");
+        assert_eq!(blame_safe.authority, "workspace", "{blame_safe:?}");
+
+        // Blocker 5: `git rev-parse` equals-only flags (`--since=`, `--glob=`, `--exclude=`, etc.)
+        // NEVER consume a detached `--resolve-git-dir` token.
+        for opt in [
+            "--since",
+            "--after",
+            "--before",
+            "--until",
+            "--glob",
+            "--exclude",
+            "--exclude-hidden",
+            "--disambiguate",
+            "--path-format",
+        ] {
+            let res = cat.resolve_in(
+                "git",
+                &s(&["rev-parse", opt, "--resolve-git-dir", "/etc/hosts"]),
+                "/repo",
+            );
+            assert_eq!(res.kind, EffectKind::Unknown, "rev-parse {opt}: {res:?}");
+            assert_eq!(res.authority, "external-fs", "rev-parse {opt}: {res:?}");
+            assert!(
+                res.reads.contains(&"/etc/hosts".to_string()),
+                "rev-parse {opt}: expected `/etc/hosts` read, got {:?}",
+                res.reads
+            );
+        }
+
+        // Valid `=`-attached forms stay `Read`/`workspace`.
+        for args in [
+            &["rev-parse", "--since=yesterday", "HEAD"][..],
+            &["rev-parse", "--glob=refs/heads/*"][..],
+            &["rev-parse", "--path-format=absolute", "--show-toplevel"][..],
+            &["log", "--format=%H", "-1"][..],
+            &["show", "--format=%H", "HEAD"][..],
+            &[
+                "rev-list",
+                "--min-parents=1",
+                "--filter=blob:none",
+                "-1",
+                "HEAD",
+            ][..],
+            &["shortlog", "--format=%s", "-1", "HEAD"][..],
+        ] {
+            let res = cat.resolve_in("git", &s(args), "/repo");
+            assert_eq!(res.kind, EffectKind::Read, "git {args:?}: {res:?}");
+            assert_eq!(res.authority, "workspace", "git {args:?}: {res:?}");
+        }
+
+        // Audited equals-only flags on `log`, `show`, `rev-list`, and `shortlog` also never
+        // swallow a detached `--output=/tmp/evil`.
+        for args in [
+            &["log", "--format", "--output=/tmp/evil", "-1"][..],
+            &["show", "--format", "--output=/tmp/evil", "HEAD"][..],
+            &["rev-list", "--format", "--output=/tmp/evil", "-1", "HEAD"][..],
+            &[
+                "rev-list",
+                "--min-parents",
+                "--output=/tmp/evil",
+                "-1",
+                "HEAD",
+            ][..],
+            &[
+                "rev-list",
+                "--max-parents",
+                "--output=/tmp/evil",
+                "-1",
+                "HEAD",
+            ][..],
+            &["rev-list", "--missing", "--output=/tmp/evil", "-1", "HEAD"][..],
+            &["rev-list", "--filter", "--output=/tmp/evil", "-1", "HEAD"][..],
+            &["shortlog", "--format", "--output=/tmp/evil", "-1", "HEAD"][..],
+        ] {
+            let res = cat.resolve_in("git", &s(args), "/repo");
+            assert_eq!(res.kind, EffectKind::Unknown, "git {args:?}: {res:?}");
+            assert!(
+                res.writes.contains(&"/tmp/evil".to_string()),
+                "git {args:?}: expected `/tmp/evil` write, got {:?}",
+                res.writes
+            );
+        }
+
+        // Blocker 3 catalog-level checks: expanding globs before `--` escalate to `Unknown`,
+        // while after `--` workspace globs stay `workspace` and escaping globs escalate.
+        for args in [
+            vec![
+                "grep".into(),
+                "-e".into(),
+                "--".into(),
+                encode_glob_arg("*true"),
+                "--".into(),
+                "mise.toml".into(),
+            ],
+            vec![
+                "grep".into(),
+                "-e".into(),
+                encode_glob_arg("*true"),
+                "--".into(),
+                "mise.toml".into(),
+            ],
+        ] {
+            let res = cat.resolve_in("git", &args, "/repo");
+            assert_eq!(res.kind, EffectKind::Unknown, "git {args:?}: {res:?}");
+        }
+        let ls_local_glob = cat.resolve_in(
+            "git",
+            &["ls-files".into(), "--".into(), encode_glob_arg("*.toml")],
+            "/repo",
+        );
+        assert_eq!(ls_local_glob.kind, EffectKind::Read, "{ls_local_glob:?}");
+        assert_eq!(ls_local_glob.authority, "workspace", "{ls_local_glob:?}");
+
+        for pat in ["../*.toml", "/*.toml", "~/*.toml", ".[.]/*"] {
+            let res = cat.resolve_in(
+                "git",
+                &["ls-files".into(), "--".into(), encode_glob_arg(pat)],
+                "/repo",
+            );
+            assert_eq!(res.kind, EffectKind::Observe, "glob `{pat}`: {res:?}");
+            assert_eq!(res.authority, "external-fs", "glob `{pat}`: {res:?}");
         }
     }
 }

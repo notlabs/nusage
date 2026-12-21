@@ -16,7 +16,8 @@ use serde_json::Value as JVal;
 
 use super::catalog::{
     EffectCatalog, FsNamedFlag, UNKNOWN_SPREAD_ARG, accepts_optional_closure_callback,
-    classify_effects, classify_fs_named_flag, is_external_fs_path, lookup_builtin_effect_io,
+    classify_effects, classify_fs_named_flag, decode_glob_arg, encode_glob_arg,
+    has_nu_glob_wildcards, is_external_fs_path, is_nu_tilde_path, lookup_builtin_effect_io,
 };
 use super::{
     ConcreteCall, ParsedProgram, PartialEval, PipelineInput, PlanDiagnostic, RequirementEntry,
@@ -28,6 +29,8 @@ enum AbsVal {
     Known(Value),
     /// A literal `Expr::CellPath` (e.g. `whoami`, `foo.bar?`, `$.whoami`) preserved with AST provenance so argument formatting never wraps it in `(...)` as an executable command.
     CellPath(String),
+    /// An unresolved unquoted `Expr::GlobInterpolation(_, false)` (e.g. `*.($env.EXT)`) preserved unquoted and unparenthesized so live Nushell glob expansion stays intact.
+    GlobInterp(String),
     Unknown(Option<String>),
     Closure {
         bid: BlockId,
@@ -49,6 +52,7 @@ impl AbsVal {
         match self {
             Self::Known(v) => Some(v),
             Self::CellPath(_)
+            | Self::GlobInterp(_)
             | Self::Unknown(_)
             | Self::Closure { .. }
             | Self::Record { .. }
@@ -81,13 +85,13 @@ impl AbsVal {
                 .any(|v| Self::Known(v.clone()).contains_closure()),
             Self::Record { fields, .. } => fields.values().any(Self::contains_closure),
             Self::List { items, .. } => items.iter().any(Self::contains_closure),
-            Self::Known(_) | Self::CellPath(_) | Self::Unknown(_) => false,
+            Self::Known(_) | Self::CellPath(_) | Self::GlobInterp(_) | Self::Unknown(_) => false,
         }
     }
 
     fn contains_unknown(&self) -> bool {
         match self {
-            Self::Unknown(_) => true,
+            Self::Unknown(_) | Self::GlobInterp(_) => true,
             Self::Record { fields, .. } => fields.values().any(Self::contains_unknown),
             Self::List { items, .. } => items.iter().any(Self::contains_unknown),
             Self::Known(_) | Self::CellPath(_) | Self::Closure { .. } => false,
@@ -111,7 +115,7 @@ impl AbsVal {
                     v.collect_closures(out);
                 }
             }
-            Self::Known(_) | Self::CellPath(_) | Self::Unknown(_) => {}
+            Self::Known(_) | Self::CellPath(_) | Self::GlobInterp(_) | Self::Unknown(_) => {}
         }
     }
 
@@ -134,7 +138,9 @@ impl AbsVal {
                 source,
                 is_row_condition: *is_row_condition,
             },
-            Self::Known(_) | Self::CellPath(_) | Self::Unknown(_) => Self::Unknown(Some(source)),
+            Self::Known(_) | Self::CellPath(_) | Self::GlobInterp(_) | Self::Unknown(_) => {
+                Self::Unknown(Some(source))
+            }
         }
     }
 
@@ -160,16 +166,20 @@ impl AbsVal {
                 },
                 PathMember::String { .. } => None,
             },
-            Self::CellPath(_) | Self::Unknown(_) | Self::Closure { .. } => None,
+            Self::CellPath(_) | Self::GlobInterp(_) | Self::Unknown(_) | Self::Closure { .. } => {
+                None
+            }
         }
     }
 
     fn interpolation_text(&self) -> Option<String> {
         match self.as_known()? {
             Value::Nothing { .. } => Some(String::new()),
-            Value::String { .. } | Value::Int { .. } | Value::Bool { .. } | Value::Float { .. } => {
-                self.as_string_val()
-            }
+            Value::String { .. }
+            | Value::Glob { .. }
+            | Value::Int { .. }
+            | Value::Bool { .. }
+            | Value::Float { .. } => self.as_string_val(),
             // Nu formats dates relative to the runtime clock and sizes using the user's config.
             _ => None,
         }
@@ -177,26 +187,56 @@ impl AbsVal {
 
     fn push_external_arg(
         &self,
+        expr_is_glob_type: bool,
         concrete: &mut Vec<String>,
         residual: &mut Vec<String>,
         state: &mut PevalState,
     ) {
-        if let Some(text) = self.as_string_val() {
-            residual.push(format_ext_arg(&text));
-            concrete.push(text);
-        } else {
-            concrete.push("<unknown>".into());
-            match self.try_to_nu_expr() {
-                Ok(expr_text) => {
-                    // A bare NUON unit literal would become text in an external call, and a
-                    // command/subexpression/pipeline must stay parenthesized as a single argument.
-                    residual.push(match self {
-                        Self::Known(_) => format!("({expr_text})"),
-                        _ => format_arg_val(self, &expr_text),
-                    });
+        match self {
+            Self::Known(Value::Glob {
+                val,
+                no_expand: false,
+                ..
+            }) => {
+                if has_nu_glob_wildcards(val) {
+                    residual.push(format_ext_glob_arg(val));
+                    concrete.push(encode_glob_arg(val));
+                } else if is_nu_tilde_path(val) {
+                    residual.push(format_ext_glob_arg(val));
+                    concrete.push(val.clone());
+                } else {
+                    residual.push(format_ext_arg(val));
+                    concrete.push(val.clone());
                 }
-                Err(reason) => {
-                    state.push_unsupported(reason);
+            }
+            Self::GlobInterp(src) => {
+                concrete.push(UNKNOWN_SPREAD_ARG.into());
+                residual.push(src.clone());
+            }
+            _ => {
+                if let Some(text) = self.as_string_val() {
+                    residual.push(format_ext_arg(&text));
+                    concrete.push(text);
+                } else {
+                    concrete.push(if expr_is_glob_type {
+                        UNKNOWN_SPREAD_ARG.into()
+                    } else {
+                        "<unknown>".into()
+                    });
+                    match self.try_to_nu_expr() {
+                        Ok(expr_text) => {
+                            // A bare NUON unit literal would become text in an external call, and a
+                            // command/subexpression/pipeline must stay parenthesized as a single
+                            // argument.
+                            residual.push(match self {
+                                Self::Known(_) => format!("({expr_text})"),
+                                _ => format_arg_val(self, &expr_text),
+                            });
+                        }
+                        Err(reason) => {
+                            state.push_unsupported(reason);
+                        }
+                    }
                 }
             }
         }
@@ -211,6 +251,14 @@ impl AbsVal {
 
     fn try_to_nu_expr(&self) -> Result<String, String> {
         match self {
+            Self::Known(Value::Glob {
+                val,
+                no_expand: false,
+                ..
+            }) if has_nu_glob_wildcards(val) || is_nu_tilde_path(val) => Ok(format!(
+                "({} | into glob)",
+                serde_json::to_string(val).unwrap_or_else(|_| format!("\"{val}\""))
+            )),
             Self::Known(v) => crate::try_default_text(v)
                 .map_err(|err| format!("runtime value cannot be serialized as NUON: {err}")),
             Self::CellPath(source) => {
@@ -223,6 +271,7 @@ impl AbsVal {
                     Ok(format!("$.{trimmed}"))
                 }
             }
+            Self::GlobInterp(source) if !source.is_empty() => Ok(source.clone()),
             Self::Unknown(Some(s))
             | Self::Record {
                 source: Some(s), ..
@@ -230,7 +279,7 @@ impl AbsVal {
             | Self::List {
                 source: Some(s), ..
             } if !s.is_empty() => Ok(s.clone()),
-            Self::Unknown(_) | Self::Record { .. } | Self::List { .. } => {
+            Self::GlobInterp(_) | Self::Unknown(_) | Self::Record { .. } | Self::List { .. } => {
                 Err("unresolved runtime expression has no replayable residual".into())
             }
             Self::Closure { source, .. } => Ok(source.clone()),
@@ -442,7 +491,8 @@ pub(crate) fn partial_eval(
     // Never silently drop an unresolved runtime return value from the entrypoint!
     if !last_emitted {
         match &last_val {
-            AbsVal::Unknown(Some(expr_src))
+            AbsVal::GlobInterp(expr_src)
+            | AbsVal::Unknown(Some(expr_src))
             | AbsVal::Record {
                 source: Some(expr_src),
                 ..
@@ -453,7 +503,8 @@ pub(crate) fn partial_eval(
             } if !expr_src.is_empty() => {
                 state.statements.push(expr_src.clone());
             }
-            AbsVal::Unknown(_)
+            AbsVal::GlobInterp(_)
+            | AbsVal::Unknown(_)
             | AbsVal::Closure { .. }
             | AbsVal::Record { .. }
             | AbsVal::List { .. } => {
@@ -924,6 +975,20 @@ fn eval_pipeline(
                     residual_stages.push((ctx.prog.span_text(elem.expr.span), pipe_op));
                 }
             }
+            AbsVal::GlobInterp(t) => {
+                if residual_stages.is_empty()
+                    && idx > 0
+                    && let Some(prev) = &pipe_in
+                {
+                    match prev.try_to_nu_expr() {
+                        Ok(text) => residual_stages.push((text, prev_pipe_op)),
+                        Err(reason) => state.push_unsupported(reason),
+                    }
+                }
+                if !t.is_empty() {
+                    residual_stages.push((t.clone(), pipe_op));
+                }
+            }
             AbsVal::Unknown(res_txt)
             | AbsVal::Record {
                 source: res_txt, ..
@@ -1043,11 +1108,10 @@ fn eval_expr(
                 .map(AbsVal::Known)
                 .unwrap_or_else(|_| AbsVal::Unknown(Some(ctx.prog.span_text(expr.span))))
         }
-        Expr::String(s)
-        | Expr::RawString(s)
-        | Expr::Filepath(s, _)
-        | Expr::Directory(s, _)
-        | Expr::GlobPattern(s, _) => AbsVal::Known(Value::string(s, expr.span)),
+        Expr::String(s) | Expr::RawString(s) | Expr::Filepath(s, _) | Expr::Directory(s, _) => {
+            AbsVal::Known(Value::string(s, expr.span))
+        }
+        Expr::GlobPattern(s, no_expand) => AbsVal::Known(Value::glob(s, *no_expand, expr.span)),
         Expr::Keyword(kw) => eval_expr(ctx, &kw.expr, pipe_in, scope, guard, state, emit_stmt),
         Expr::Collect(vid, inner) => {
             if let Some(pin) = pipe_in {
@@ -1074,7 +1138,7 @@ fn eval_expr(
         Expr::FullCellPath(fcp) => {
             eval_full_cell_path(ctx, expr, fcp, pipe_in, scope, guard, state)
         }
-        Expr::StringInterpolation(parts) | Expr::GlobInterpolation(parts, _) => {
+        Expr::StringInterpolation(parts) => {
             let mut all_known = true;
             let mut out = String::new();
             let mut evaluated = Vec::new();
@@ -1091,6 +1155,30 @@ fn eval_expr(
                 AbsVal::Known(Value::string(out, expr.span))
             } else {
                 residual_composite(ctx.prog, expr, evaluated, state)
+            }
+        }
+        Expr::GlobInterpolation(parts, no_expand) => {
+            let mut all_known = true;
+            let mut out = String::new();
+            let mut evaluated = Vec::new();
+            for p in parts {
+                let v = eval_expr(ctx, p, None, scope, guard, state, false);
+                if let Some(s) = v.interpolation_text() {
+                    out.push_str(&s);
+                } else {
+                    all_known = false;
+                }
+                evaluated.push((p, v));
+            }
+            if all_known {
+                AbsVal::Known(Value::glob(out, *no_expand, expr.span))
+            } else {
+                let res = residual_composite(ctx.prog, expr, evaluated, state);
+                if !*no_expand && let AbsVal::Unknown(Some(src)) = res {
+                    AbsVal::GlobInterp(src)
+                } else {
+                    res
+                }
             }
         }
         Expr::List(items) => {
@@ -1344,7 +1432,7 @@ fn eval_expr(
                 if let Some(env_key) = env_target {
                     match env_key {
                         Some(ref k) => {
-                            state.mutated_env_keys.insert(k.clone());
+                            state.mutated_env_keys.insert(normalize_env_key(k));
                         }
                         None => {
                             state.mutated_all_env = true;
@@ -1423,6 +1511,25 @@ fn eval_expr(
     }
 }
 
+fn normalize_env_key(key: &str) -> String {
+    key.to_ascii_lowercase()
+}
+
+fn lookup_env_var<'a>(
+    env_vars: &'a BTreeMap<String, JVal>,
+    key: &str,
+) -> Option<(&'a str, &'a JVal)> {
+    if let Some((k, v)) = env_vars.get_key_value(key) {
+        return Some((k.as_str(), v));
+    }
+    let mut matches = env_vars.iter().filter(|(k, _)| k.eq_ignore_ascii_case(key));
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some((first.0.as_str(), first.1))
+}
+
 fn eval_full_cell_path(
     ctx: &mut PevalCtx<'_>,
     expr: &Expression,
@@ -1432,7 +1539,7 @@ fn eval_full_cell_path(
     guard: Option<&str>,
     state: &mut PevalState,
 ) -> AbsVal {
-    // Handle `$env.<KEY>` with concrete `--var` overrides.
+    // Handle `$env.<KEY>` with concrete `--var` overrides (case-insensitive, matching Nushell).
     if let Expr::Var(vid) = fcp.head.expr
         && (vid == nu_protocol::ENV_VARIABLE_ID || ctx.prog.span_text(fcp.head.span) == "$env")
         && let Some(first) = fcp.tail.first()
@@ -1441,11 +1548,12 @@ fn eval_full_cell_path(
             PathMember::String { val, .. } => val.as_str(),
             PathMember::Int { .. } => return AbsVal::Unknown(Some(ctx.prog.span_text(expr.span))),
         };
-        if state.mutated_all_env || state.mutated_env_keys.contains(key) {
+        let norm_key = normalize_env_key(key);
+        if state.mutated_all_env || state.mutated_env_keys.contains(&norm_key) {
             return AbsVal::Unknown(Some(ctx.prog.span_text(expr.span)));
         }
-        if let Some(val) = ctx.env_vars.get(key) {
-            state.env_reads.insert(key.to_string(), val.clone());
+        if let Some((actual_key, val)) = lookup_env_var(ctx.env_vars, key) {
+            state.env_reads.insert(actual_key.to_string(), val.clone());
             return match apply_cell_path(&jval_to_nu_value(val), &fcp.tail[1..]) {
                 Some(res) => AbsVal::Known(res),
                 None => {
@@ -1542,7 +1650,12 @@ fn eval_external_call(
             ExternalArgument::Regular(e) => {
                 let v = eval_expr(ctx, e, None, scope, guard, state, false);
                 v.collect_closures(&mut closure_bids);
-                v.push_external_arg(&mut concrete_args, &mut residual_args, state);
+                v.push_external_arg(
+                    e.ty == nu_protocol::Type::Glob,
+                    &mut concrete_args,
+                    &mut residual_args,
+                    state,
+                );
             }
             ExternalArgument::Spread(e) => {
                 let v = eval_expr(ctx, e, None, scope, guard, state, false);
@@ -1550,6 +1663,7 @@ fn eval_external_call(
                 if let Some(arr) = v.as_known().and_then(|v| v.as_list().ok()) {
                     for item in arr {
                         AbsVal::Known(item.clone()).push_external_arg(
+                            matches!(item, Value::Glob { .. }),
                             &mut concrete_args,
                             &mut residual_args,
                             state,
@@ -1565,11 +1679,17 @@ fn eval_external_call(
             }
         }
     }
+    let static_bin = match &head_val {
+        AbsVal::Known(Value::Glob {
+            val,
+            no_expand: false,
+            ..
+        }) if has_nu_glob_wildcards(val) => None,
+        AbsVal::GlobInterp(_) => None,
+        _ => head_val.as_string_val(),
+    };
     for bid in closure_bids {
-        let cb_guard = join_guard(
-            guard,
-            head_val.as_string_val().as_deref().unwrap_or("external"),
-        );
+        let cb_guard = join_guard(guard, static_bin.as_deref().unwrap_or("external"));
         let mut closure_scope = scope.clone();
         let _ = eval_def_body(
             ctx,
@@ -1582,7 +1702,7 @@ fn eval_external_call(
         );
     }
 
-    let Some(bin) = head_val.as_string_val() else {
+    let Some(bin) = static_bin else {
         let head_src = match head_val.try_to_nu_expr() {
             Ok(text) => text,
             Err(reason) => {
@@ -1603,7 +1723,10 @@ fn eval_external_call(
             kind: EffectKind::Unknown,
             authority: "external:dynamic".into(),
             command: head_src,
-            args: concrete_args,
+            args: concrete_args
+                .into_iter()
+                .map(|a| decode_glob_arg(&a).unwrap_or(&a).to_string())
+                .collect(),
             escaped,
             guard: guard.map(str::to_string),
             line,
@@ -1686,7 +1809,10 @@ fn record_concrete_cli(
         kind: resolved.kind,
         authority: resolved.authority,
         command: command_label,
-        args: concrete_args,
+        args: concrete_args
+            .into_iter()
+            .map(|a| decode_glob_arg(&a).unwrap_or(&a).to_string())
+            .collect(),
         escaped,
         guard: guard.map(str::to_string),
         line,
@@ -1810,7 +1936,7 @@ fn eval_call(
                     }
                     concrete_args.push(UNKNOWN_SPREAD_ARG.into());
                 } else {
-                    v.push_external_arg(&mut concrete_args, &mut residual_args, state);
+                    v.push_external_arg(false, &mut concrete_args, &mut residual_args, state);
                 }
             }
             for (k, v_opt) in &named_vals {
@@ -1841,6 +1967,7 @@ fn eval_call(
                                 concrete_args.push(flag.clone());
                                 residual_args.push(flag.clone());
                                 AbsVal::Known(item.clone()).push_external_arg(
+                                    matches!(item, Value::Glob { .. }),
                                     &mut concrete_args,
                                     &mut residual_args,
                                     state,
@@ -1850,7 +1977,7 @@ fn eval_call(
                         }
                         concrete_args.push(flag.clone());
                         residual_args.push(flag);
-                        v.push_external_arg(&mut concrete_args, &mut residual_args, state);
+                        v.push_external_arg(false, &mut concrete_args, &mut residual_args, state);
                     }
                 }
             }
@@ -2184,6 +2311,20 @@ fn eval_call(
         ctx.workspace_root,
     );
 
+    // Invalidate ambient `$env` facts BEFORE evaluating callback bodies (so `with-env` /
+    // `export-env` closures never fold stale outer `--var` values) and invalidate `pwd` / `oldpwd`
+    // case-insensitively on directory changes (`cd`).
+    if matches!(
+        name.as_str(),
+        "load-env" | "hide-env" | "export-env" | "with-env" | "source-env"
+    ) || name.starts_with("overlay ")
+    {
+        state.mutated_all_env = true;
+    } else if name == "cd" {
+        state.mutated_env_keys.insert("pwd".into());
+        state.mutated_env_keys.insert("oldpwd".into());
+    }
+
     // Only inspect and evaluate callback arguments on builtins that can actually invoke a closure
     // (higher-order / non-pure builtins plus `accepts_optional_closure_callback`). Value-passing
     // pure builtins like `echo` or `describe` never execute closure values passed through them.
@@ -2236,10 +2377,6 @@ fn eval_call(
             eff.kind = EffectKind::Unknown;
             eff.authority = format!("nu:higher-order:{name}");
         }
-    }
-
-    if matches!(name.as_str(), "load-env" | "hide-env") {
-        state.mutated_all_env = true;
     }
 
     let residual_call = format_builtin_call(
@@ -3450,6 +3587,7 @@ fn format_arg_val(val: &AbsVal, text: &str) -> String {
     if matches!(
         val,
         AbsVal::CellPath(_)
+            | AbsVal::GlobInterp(_)
             | AbsVal::Closure {
                 is_row_condition: true,
                 ..
@@ -3568,6 +3706,44 @@ fn jval_to_plain_string(v: &JVal) -> String {
         JVal::Number(n) => n.to_string(),
         JVal::String(s) => s.clone(),
         other => other.to_string(),
+    }
+}
+
+fn is_bare_ext_glob(arg: &str) -> bool {
+    if arg.is_empty() || arg.starts_with('$') || arg.starts_with('[') || arg.starts_with('{') {
+        return false;
+    }
+    let mut bracket_depth = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '[' => bracket_depth += 1,
+            ']' => {
+                if bracket_depth == 0 {
+                    return false;
+                }
+                bracket_depth -= 1;
+            }
+            c if c.is_ascii_alphanumeric()
+                || matches!(
+                    c,
+                    '_' | '.' | '/' | ':' | '@' | '=' | '+' | '-' | '*' | '?' | '~'
+                ) => {}
+            _ => return false,
+        }
+    }
+    bracket_depth == 0
+}
+
+fn format_ext_glob_arg(arg: &str) -> String {
+    if is_bare_ext_glob(arg) {
+        arg.to_string()
+    } else if !arg.contains('`') && !arg.chars().any(char::is_control) {
+        format!("`{arg}`")
+    } else {
+        format!(
+            "({} | into glob)",
+            serde_json::to_string(arg).unwrap_or_else(|_| format!("\"{arg}\""))
+        )
     }
 }
 
@@ -3721,6 +3897,10 @@ fn eval_run_child(
     for (k, v) in child_state.env_reads {
         state.env_reads.insert(k, v);
     }
+    if child_state.mutated_all_env {
+        state.mutated_all_env = true;
+    }
+    state.mutated_env_keys.extend(child_state.mutated_env_keys);
     for mut req in child_state.missing_requirements {
         req.line = call_line;
         push_requirement(&mut state.missing_requirements, req);
@@ -5758,5 +5938,318 @@ def main [] {
                 plan.partial_eval.residual_script
             );
         }
+    }
+
+    #[test]
+    fn nu_glob_expansion_audits_conservatively_and_stays_unquoted_in_residual_nu_execution() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+
+        // 1. Pre-`--` unquoted glob patterns (and glob interpolations / `into glob` values)
+        //    escalate to `unknown` in BOTH phases (catching `*true` -> `-Otrue` pager execution!).
+        for src in [
+            "^git grep -e -- *true -- mise.toml",
+            "^git grep -e *true -- mise.toml",
+            "^git grep -e foo ?Otrue -- mise.toml",
+            "let suffix = \"true\"; ^git grep -e -- *($suffix) -- mise.toml",
+            "let g = (\"*true\" | into glob); ^git grep -e -- $g -- mise.toml",
+        ] {
+            let plan = plan_script(&PlanInput {
+                source: src.into(),
+                workspace_root: Some(workspace_root.to_path_buf()),
+                declared_tools: vec!["git".into()],
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert_eq!(
+                plan.partial_eval.verdict, "unknown",
+                "Phase B must escalate pre-`--` glob `{src}`: {plan:?}"
+            );
+            assert_eq!(
+                plan.analysis.effect_status,
+                EffectStatus::Unknown,
+                "`{src}`"
+            );
+            if !src.contains("\"*true\"") {
+                assert!(
+                    !plan.partial_eval.residual_script.contains("\"*true\""),
+                    "residual must NOT quote unquoted glob `{src}`: {}",
+                    plan.partial_eval.residual_script
+                );
+            }
+            // Ensure no raw NUL sentinel leaks into recorded call args.
+            for call in &plan.partial_eval.concrete_calls {
+                assert!(
+                    call.args.iter().all(|a| !a.contains('\0')),
+                    "NUL sentinel leaked into concrete call args: {:?}",
+                    call.args
+                );
+            }
+        }
+        // Static audit (Phase A) also escalates the literal pre-`--` glob.
+        let static_glob = plan_script(&PlanInput {
+            source: "^git grep -e -- *true -- mise.toml".into(),
+            workspace_root: Some(workspace_root.to_path_buf()),
+            declared_tools: vec!["git".into()],
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(static_glob.static_audit.verdict, "unknown");
+        assert!(
+            static_glob
+                .static_audit
+                .must_effects
+                .iter()
+                .all(|e| e.args_summary.as_deref().is_none_or(|s| !s.contains('\0')))
+        );
+
+        // 2. Post-`--` workspace glob stays `workspace` AND stays unquoted in the residual,
+        //    preserving identical live Nu 0.117 output (8 paths vs 49 when quoted)!
+        let run_nu_in_ws = |src: &str| {
+            let out = std::process::Command::new("nu")
+                .current_dir(workspace_root)
+                .args(["-n", "-c", src])
+                .output()
+                .expect("failed to execute `nu`");
+            assert!(
+                out.status.success(),
+                "nu failed on `{src}`: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        for (label, src, expect_unquoted) in [
+            (
+                "unquoted_glob_in_for",
+                "for i in [1] { ^git ls-files -- *.toml }",
+                true,
+            ),
+            (
+                "quoted_glob_in_for",
+                "for i in [1] { ^git ls-files -- \"*.toml\" }",
+                false,
+            ),
+            (
+                "folded_glob_interp_in_for",
+                "let ext = \"toml\"\nfor i in [1] { ^git ls-files -- *.($ext) }",
+                true,
+            ),
+        ] {
+            let plan = plan_script(&PlanInput {
+                source: src.into(),
+                workspace_root: Some(workspace_root.to_path_buf()),
+                declared_tools: vec!["git".into()],
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert_eq!(plan.partial_eval.verdict, "workspace", "{label}: {plan:?}");
+            assert_eq!(plan.analysis.kind, AnalysisKind::Closed, "{label}");
+            assert!(
+                plan.partial_eval.residual_parses,
+                "{label}: {}",
+                plan.partial_eval.residual_script
+            );
+            if expect_unquoted {
+                assert!(
+                    plan.partial_eval.residual_script.contains(" -- *.toml"),
+                    "{label}: expected unquoted `*.toml`, got:\n{}",
+                    plan.partial_eval.residual_script
+                );
+            } else {
+                assert!(
+                    plan.partial_eval.residual_script.contains(" -- \"*.toml\""),
+                    "{label}: expected quoted `\"*.toml\"`, got:\n{}",
+                    plan.partial_eval.residual_script
+                );
+            }
+            let orig_out = run_nu_in_ws(src);
+            let res_out = run_nu_in_ws(&plan.partial_eval.residual_script);
+            assert_eq!(
+                res_out, orig_out,
+                "{label}: residual stdout diverged from original!\n  residual: {}",
+                plan.partial_eval.residual_script
+            );
+            if expect_unquoted {
+                assert_eq!(
+                    orig_out.lines().count(),
+                    8,
+                    "{label}: expected 8 top-level *.toml paths in workspace"
+                );
+            } else {
+                assert!(
+                    orig_out.lines().count() > 8,
+                    "{label}: quoted *.toml should match nested tracked toml files too"
+                );
+            }
+        }
+
+        // 3. Post-`--` escaping globs and unresolved glob interpolations escalate to `external-fs`.
+        for src in [
+            "^git ls-files -- ../*.toml",
+            "^git ls-files -- /*.toml",
+            "^git ls-files -- ~/*.toml",
+            "^git ls-files -- `.[.]/*`",
+            "^git ls-files -- *.($env.EXT)",
+        ] {
+            let plan = plan_script(&PlanInput {
+                source: src.into(),
+                workspace_root: Some(workspace_root.to_path_buf()),
+                declared_tools: vec!["git".into()],
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert_eq!(plan.static_audit.verdict, "observe", "Phase A `{src}`");
+            assert_eq!(plan.partial_eval.verdict, "observe", "Phase B `{src}`");
+            assert_eq!(
+                plan.partial_eval.concrete_calls[0].authority, "external-fs",
+                "`{src}`"
+            );
+            assert!(
+                plan.partial_eval.residual_parses,
+                "`{src}` residual: {}",
+                plan.partial_eval.residual_script
+            );
+        }
+    }
+
+    #[test]
+    fn env_mutation_invalidation_is_case_insensitive_and_cd_invalidates_pwd_in_nu() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+
+        // Blocker 6 reproducer 1: `$env.mixedCASE = "new"` invalidates `$env.MIXEDCASE`!
+        let mixed_src = "for i in [1] { $env.mixedCASE = \"new\" }\nif $env.MIXEDCASE == \"new\" { print reached } else { print stale }";
+        let mut vars = BTreeMap::new();
+        vars.insert("MIXEDCASE".into(), JVal::String("old".into()));
+        let mixed_plan = plan_script(&PlanInput {
+            source: mixed_src.into(),
+            vars,
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(mixed_plan.analysis.kind, AnalysisKind::Closed);
+        assert!(mixed_plan.partial_eval.residual_parses);
+        assert!(
+            mixed_plan
+                .partial_eval
+                .residual_script
+                .contains("$env.MIXEDCASE"),
+            "must NOT fold stale `$env.MIXEDCASE`:\n{}",
+            mixed_plan.partial_eval.residual_script
+        );
+        let run_with_env = |src: &str, key: &str, val: &str| {
+            let out = std::process::Command::new("nu")
+                .env(key, val)
+                .args(["-n", "-c", src])
+                .output()
+                .expect("failed to execute `nu`");
+            assert!(
+                out.status.success(),
+                "nu failed on `{src}`: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        assert_eq!(run_with_env(mixed_src, "MIXEDCASE", "old"), "reached\n");
+        assert_eq!(
+            run_with_env(&mixed_plan.partial_eval.residual_script, "MIXEDCASE", "old"),
+            "reached\n"
+        );
+
+        // Blocker 6 reproducer 2: differently-cased Git pager injection (`$env.pager_arg` -> `$env.PAGER_ARG`).
+        for src in [
+            "for i in [1] { $env.pager_arg = \"-Otrue\" }\n^git grep -e foo $env.PAGER_ARG -- mise.toml",
+            "with-env { pager_arg: \"-Otrue\" } { ^git grep -e foo $env.PAGER_ARG -- mise.toml }",
+        ] {
+            let mut pager_vars = BTreeMap::new();
+            pager_vars.insert("PAGER_ARG".into(), JVal::String("--ignore-case".into()));
+            let pager_plan = plan_script(&PlanInput {
+                source: src.into(),
+                vars: pager_vars,
+                workspace_root: Some(workspace_root.to_path_buf()),
+                declared_tools: vec!["git".into()],
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert_eq!(
+                pager_plan.partial_eval.verdict, "unknown",
+                "must escalate differently-cased env pager injection `{src}`: {pager_plan:?}"
+            );
+            assert!(
+                !pager_plan
+                    .partial_eval
+                    .residual_script
+                    .contains("--ignore-case"),
+                "must NOT substitute stale `--ignore-case` in `{src}`:\n{}",
+                pager_plan.partial_eval.residual_script
+            );
+        }
+
+        // Blocker 7 reproducer: `cd /tmp` invalidates `$env.PWD` and `$env.OLDPWD` case-insensitively!
+        let checkout = workspace_root.to_string_lossy().into_owned();
+        let cd_src = "for i in [1] { cd /tmp }\nprint $env.PWD";
+        let mut pwd_vars = BTreeMap::new();
+        pwd_vars.insert("PWD".into(), JVal::String(checkout.clone()));
+        let cd_plan = plan_script(&PlanInput {
+            source: cd_src.into(),
+            vars: pwd_vars,
+            workspace_root: Some(workspace_root.to_path_buf()),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(cd_plan.analysis.kind, AnalysisKind::Closed);
+        assert!(cd_plan.partial_eval.residual_parses);
+        assert!(
+            cd_plan.partial_eval.residual_script.contains("$env.PWD"),
+            "must NOT fold stale `$env.PWD` after `cd`:\n{}",
+            cd_plan.partial_eval.residual_script
+        );
+        let run_in_ws = |src: &str| {
+            let out = std::process::Command::new("nu")
+                .current_dir(workspace_root)
+                .args(["-n", "-c", src])
+                .output()
+                .expect("failed to execute `nu`");
+            assert!(
+                out.status.success(),
+                "nu failed on `{src}`: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        assert_eq!(run_in_ws(cd_src), "/tmp\n");
+        assert_eq!(run_in_ws(&cd_plan.partial_eval.residual_script), "/tmp\n");
+
+        // Also check `$env.OLDPWD` and lowercase `$env.pwd` after `cd /tmp`.
+        let oldpwd_src = "for i in [1] { cd /tmp }\nprint $\"($env.pwd)|($env.OLDPWD)\"";
+        let mut both_vars = BTreeMap::new();
+        both_vars.insert("PWD".into(), JVal::String(checkout.clone()));
+        both_vars.insert("OLDPWD".into(), JVal::String("/stale/oldpwd".into()));
+        let oldpwd_plan = plan_script(&PlanInput {
+            source: oldpwd_src.into(),
+            vars: both_vars,
+            workspace_root: Some(workspace_root.to_path_buf()),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(oldpwd_plan.analysis.kind, AnalysisKind::Closed);
+        assert!(oldpwd_plan.partial_eval.residual_parses);
+        assert!(
+            !oldpwd_plan
+                .partial_eval
+                .residual_script
+                .contains("/stale/oldpwd"),
+            "must NOT fold stale `$env.OLDPWD` after `cd`:\n{}",
+            oldpwd_plan.partial_eval.residual_script
+        );
+        assert_eq!(
+            run_in_ws(&oldpwd_plan.partial_eval.residual_script),
+            run_in_ws(oldpwd_src)
+        );
     }
 }

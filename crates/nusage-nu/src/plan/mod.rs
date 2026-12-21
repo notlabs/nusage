@@ -984,12 +984,12 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
             return true;
         }
         if let Some(env_key) = &req.env
-            && input.vars.contains_key(env_key)
+            && input.vars.keys().any(|k| k.eq_ignore_ascii_case(env_key))
         {
             return true;
         }
         if let Some(env_key) = req.capability.strip_prefix("env:")
-            && input.vars.contains_key(env_key)
+            && input.vars.keys().any(|k| k.eq_ignore_ascii_case(env_key))
         {
             return true;
         }

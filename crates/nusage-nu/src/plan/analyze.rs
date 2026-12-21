@@ -12,7 +12,8 @@ use nusage_spec::EffectKind;
 
 use super::catalog::{
     EffectCatalog, FsNamedFlag, UNKNOWN_SPREAD_ARG, accepts_optional_closure_callback,
-    classify_effects, classify_fs_named_flag, is_external_fs_path, lookup_builtin_effect_io,
+    classify_effects, classify_fs_named_flag, decode_glob_arg, encode_glob_arg,
+    has_nu_glob_wildcards, is_external_fs_path, is_external_glob_pattern, lookup_builtin_effect_io,
 };
 use super::{
     ConstFunction, EffectEntry, EnvRead, Gate, MiseTaskCall, ParsedProgram, PlanDiagnostic,
@@ -580,6 +581,29 @@ pub(crate) fn static_literal_string(expr: &Expression) -> Option<String> {
     }
 }
 
+fn static_external_arg(expr: &Expression) -> String {
+    match &expr.expr {
+        Expr::GlobPattern(s, false) if has_nu_glob_wildcards(s) => encode_glob_arg(s),
+        Expr::GlobInterpolation(_, false) => UNKNOWN_SPREAD_ARG.into(),
+        _ => static_literal_string(expr).unwrap_or_else(|| {
+            if expr.ty == Type::Glob {
+                UNKNOWN_SPREAD_ARG.into()
+            } else {
+                "<unknown>".into()
+            }
+        }),
+    }
+}
+
+fn display_arg_summary(args: &[String]) -> Option<String> {
+    (!args.is_empty()).then(|| {
+        args.iter()
+            .map(|a| decode_glob_arg(a).unwrap_or(a.as_str()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    })
+}
+
 fn walk_external_call(
     ctx: &mut AuditCtx<'_>,
     expr: &Expression,
@@ -604,7 +628,7 @@ fn walk_external_call(
                         arg_closures.push(bid);
                     }
                 }
-                arg_strings.push(static_literal_string(e).unwrap_or_else(|| "<unknown>".into()));
+                arg_strings.push(static_external_arg(e));
             }
             ExternalArgument::Spread(e) => {
                 walk_expr(ctx, e, guard, state);
@@ -617,17 +641,19 @@ fn walk_external_call(
             }
         }
     }
+    let static_head = match &head.expr {
+        Expr::GlobPattern(s, false) if has_nu_glob_wildcards(s) => None,
+        Expr::GlobInterpolation(_, false) => None,
+        _ => static_literal_string(head),
+    };
     if !arg_closures.is_empty() {
-        let cb_guard = join_guard(
-            guard,
-            static_literal_string(head).as_deref().unwrap_or("external"),
-        );
+        let cb_guard = join_guard(guard, static_head.as_deref().unwrap_or("external"));
         for bid in arg_closures {
             walk_block(ctx, bid, Some(&cb_guard), state);
         }
     }
 
-    let Some(bin) = static_literal_string(head) else {
+    let Some(bin) = static_head else {
         let head_src = ctx.prog.span_text(head.span);
         state.dynamic.insert(head_src.clone());
         state.push_effect(
@@ -635,7 +661,7 @@ fn walk_external_call(
                 kind: EffectKind::Unknown,
                 authority: "external:dynamic".into(),
                 command: head_src,
-                args_summary: (!arg_strings.is_empty()).then(|| arg_strings.join(" ")),
+                args_summary: display_arg_summary(&arg_strings),
                 escaped,
                 guard: None,
                 reads: Vec::new(),
@@ -730,7 +756,7 @@ fn record_cli_invocation(
             kind: resolved.kind,
             authority: resolved.authority,
             command: command_label,
-            args_summary: (!arg_strings.is_empty()).then(|| arg_strings.join(" ")),
+            args_summary: display_arg_summary(arg_strings),
             escaped,
             guard: None,
             reads: resolved.reads,
@@ -934,8 +960,7 @@ fn walk_call(
             for arg in &call.arguments {
                 match arg {
                     Argument::Positional(e) | Argument::Unknown(e) => {
-                        arg_strings
-                            .push(static_literal_string(e).unwrap_or_else(|| "<unknown>".into()));
+                        arg_strings.push(static_external_arg(e));
                     }
                     Argument::Named((long, short, val)) => {
                         let flag = if !long.item.is_empty() {
@@ -947,9 +972,7 @@ fn walk_call(
                         };
                         arg_strings.push(flag);
                         if let Some(v) = val {
-                            arg_strings.push(
-                                static_literal_string(v).unwrap_or_else(|| "<unknown>".into()),
-                            );
+                            arg_strings.push(static_external_arg(v));
                         }
                     }
                     Argument::Spread(_) => arg_strings.push(UNKNOWN_SPREAD_ARG.into()),
@@ -1197,7 +1220,16 @@ fn walk_call(
     for arg in &call.arguments {
         match arg {
             Argument::Positional(e) | Argument::Unknown(e) => {
-                pos_paths.push(static_literal_string(e));
+                let pos_path = match &e.expr {
+                    Expr::GlobPattern(s, false)
+                        if has_nu_glob_wildcards(s)
+                            && is_external_glob_pattern(s, ctx.workspace_root) =>
+                    {
+                        None
+                    }
+                    _ => static_literal_string(e),
+                };
+                pos_paths.push(pos_path);
                 for bid in collect_expr_closures(ctx, e) {
                     if !arg_closures.contains(&bid) {
                         arg_closures.push(bid);
