@@ -11,7 +11,8 @@ use crate::args::OutputArgs;
 use crate::effect::{CommandEffects, EffectSpec};
 use crate::errors::{CommandErrors, ErrorSpec};
 use crate::header::{
-    declaration_header, header_node, read_subcommand_header_in, script_text, strip_decodes,
+    declaration_header, declaration_inline_header, header_node, read_subcommand_header_in,
+    script_text, strip_decodes,
 };
 use crate::input::{CommandInputs, InputSpec};
 use crate::mise::SpecContext;
@@ -356,6 +357,21 @@ pub fn declare_in(
     declarations(source, texts, context, None)
 }
 
+/// Read declarations from an inline Nushell script without requiring a shebang or touching disk.
+pub fn declare_inline_script(
+    source: &str,
+    base_dir: &Path,
+    context: &SpecContext,
+) -> Result<Assembled, Diagnostic> {
+    let abs_dir = std::path::absolute(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
+    let anchor = abs_dir.join("<inline>");
+    let texts = Texts::from([(anchor.clone(), source.to_string())]);
+    let script = declaration_inline_header(&anchor, source, &abs_dir, &texts, Some(context))?;
+    let mut out = assemble_single_header(&anchor, script, Some("nus"), &texts)?;
+    out.apply_supplied(context, None)?;
+    Ok(out)
+}
+
 /// Read the declarations for a record whose canonical command is already known.
 pub fn declare_for_record(
     source: &Path,
@@ -490,11 +506,23 @@ fn assemble_single(
     context: Option<&SpecContext>,
 ) -> Result<Assembled, Diagnostic> {
     let script = declaration_header(path, texts, context)?;
+    assemble_single_header(path, script, None, texts)
+}
+
+fn assemble_single_header(
+    path: &Path,
+    script: crate::ScriptHeader,
+    default_bin: Option<&str>,
+    texts: &Texts,
+) -> Result<Assembled, Diagnostic> {
     let mut spec = script.spec.clone();
     if spec.name.is_empty() {
-        let stem = file_stem(path)?;
-        spec.name = stem.clone();
-        spec.bin = stem;
+        let name = match default_bin {
+            Some(bin) => bin.to_string(),
+            None => file_stem(path)?,
+        };
+        spec.name = name.clone();
+        spec.bin = name;
     }
     spec.cmd.name = spec.bin.clone();
     let file = script.header.path.clone();

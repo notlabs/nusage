@@ -38,7 +38,7 @@ mod validate;
 use std::path::{Path, PathBuf};
 
 pub use inspect::inspect;
-pub use interpret::{Parsed, interpret, parse, parse_with_context, route};
+pub use interpret::{Parsed, interpret, interpret_inline, parse, parse_with_context, route};
 pub use nusage_nu::plan::{
     AnalysisKind, EffectStatus, MiseContext, MiseContextKind, MiseTaskContext, MiseTool,
     PLAN_REPORT_SCHEMA_VERSION, PipelineInput,

@@ -8,6 +8,7 @@ use usage_rs::{Args, Cli, Run, Subcommands};
 /// Typed Nushell commands from usage-annotated scripts
 ///
 /// As an interpreter, `nus <script> [args...]` runs a script whose first line is `#!/usr/bin/env nus`: the arguments are parsed against its `#USAGE` header and the script runs in Nushell with its `$usage` record, as the generated module would run it.
+/// For inline scripts (including Mise's `shell = "nus -c"`), `nus -c <script> [-- <args>...]` and `nus --commands <script> [-- <args>...]` run the same interpreter pipeline directly without a shebang file.
 ///
 /// The script runs in the `nu` on PATH.
 /// Such a script calls another by its path, `./x.nu ...`, or as `nus x.nu ...` or `nu x.nu ...`: the call is that script's typed command, which runs it in the same Nushell and returns its value typed, while what it prints passes through.
@@ -957,7 +958,7 @@ impl Run for MiseContext {
 
     fn run(self) -> Self::Output {
         let binding = crate::mise_host::task_binding()?.ok_or(
-            "the script needs $mise, but this invocation has no Mise task context (NUS_MISE_VARS)",
+            "the script needs $mise, but this invocation has no Mise task context (MISE_TASK_* or NUS_MISE_VARS)",
         )?;
         println!("{}", serde_json::Value::Object(binding));
         Ok(())

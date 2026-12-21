@@ -9,6 +9,7 @@
 //! The project supplies resolved Tera fields, the task supplies its effective variables, and the task process supplies the execution fields below.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
 
@@ -20,7 +21,7 @@ use nusage_spec::{
 use serde_json::{Map, Value};
 use usage::kdl::KdlDocument;
 
-// Mise v2026.12.6 src/task/task_executor.rs, plus the profile selector.
+// Mise v2026.12.14 src/task/task_executor.rs, plus the profile selector.
 // MISE_* also names settings and credentials. Only the execution fields belong in $mise.
 const TASK_ENV: &[&str] = &[
     "MISE_ORIGINAL_CWD",
@@ -32,11 +33,23 @@ const TASK_ENV: &[&str] = &[
     "MISE_TASK_DIR",
     "MISE_TASK_COLOR",
     "MISE_TASK_TIMINGS",
+    "MISE_TASK_MATRIX",
+    "MISE_TASK_LOCKS",
     "MISE_AFFECTED",
     "MISE_AFFECTED_BASE",
     "MISE_AFFECTED_HEAD",
     "MISE_ENV",
     "MISE_ENV_FILE",
+];
+
+// Native env vars that Mise sets only during task execution, separating task context from
+// ambient shell vars such as MISE_ENV, MISE_PROJECT_ROOT, or MISE_TASK_TIMINGS.
+const TASK_CONTEXT_MARKERS: &[&str] = &[
+    "MISE_TASK_NAME",
+    "MISE_TASK_FILE",
+    "MISE_TASK_DIR",
+    "MISE_TASK_MATRIX",
+    "MISE_TASK_LOCKS",
 ];
 
 /// Keep Tera's fields and group related execution fields under a common prefix.
@@ -73,37 +86,58 @@ pub(crate) fn project(mut fields: Map<String, Value>) -> Result<Map<String, Valu
     Ok(fields)
 }
 
-/// The project export can exist outside a task.
-/// The task template supplies the effective variables, including an empty list when there are none.
+/// Build the task's `$mise` record from native `MISE_*` task variables and optional `NUS_MISE` / `NUS_MISE_VARS` exports.
+///
+/// The project export `NUS_MISE` can exist outside a task, so `$mise` is only bound when a native Mise task marker (`MISE_TASK_NAME`, `MISE_TASK_FILE`, `MISE_TASK_DIR`, `MISE_TASK_MATRIX`, or `MISE_TASK_LOCKS`) or `NUS_MISE_VARS` is present.
 pub(crate) fn task_binding() -> Result<Option<Map<String, Value>>, String> {
-    let Some(vars) = std::env::var_os("NUS_MISE_VARS") else {
+    task_binding_from(|name| std::env::var_os(name))
+}
+
+fn task_binding_from(
+    get: impl Fn(&str) -> Option<OsString>,
+) -> Result<Option<Map<String, Value>>, String> {
+    let raw_vars = get("NUS_MISE_VARS");
+    let raw_mise = get("NUS_MISE");
+    let has_task_marker = TASK_CONTEXT_MARKERS
+        .iter()
+        .any(|name| get(name).is_some_and(|value| !value.is_empty()));
+    if raw_vars.is_none() && !has_task_marker {
         return Ok(None);
-    };
-    let raw = std::env::var("NUS_MISE").map_err(|_| "NUS_MISE_VARS requires NUS_MISE")?;
-    let mut fields: Map<String, Value> =
-        serde_json::from_str(&raw).map_err(|_| "NUS_MISE must be a JSON object")?;
-    if fields
-        .get("env")
-        .is_some_and(|v| !v.as_object().is_some_and(Map::is_empty))
-    {
-        return Err("NUS_MISE must omit or empty the process environment".into());
     }
-    // These are specific to template rendering. The interpreter already binds $usage.
-    fields.remove("config_source");
-    fields.remove("usage");
-    let pairs: Vec<(String, Value)> =
-        serde_json::from_str(vars.to_str().ok_or("invalid NUS_MISE_VARS")?)
-            .map_err(|_| "NUS_MISE_VARS must contain JSON [name, value] pairs")?;
-    let mut vars = Map::new();
-    for (key, value) in pairs {
-        if vars.insert(key, value).is_some() {
-            return Err("duplicate variable in NUS_MISE_VARS".into());
+    let mut fields = match raw_mise {
+        Some(raw) => {
+            let raw = raw.to_str().ok_or("NUS_MISE must be a JSON object")?;
+            let mut fields: Map<String, Value> =
+                serde_json::from_str(raw).map_err(|_| "NUS_MISE must be a JSON object")?;
+            if fields
+                .get("env")
+                .is_some_and(|v| !v.as_object().is_some_and(Map::is_empty))
+            {
+                return Err("NUS_MISE must omit or empty the process environment".into());
+            }
+            // These are specific to template rendering. The interpreter already binds $usage.
+            fields.remove("config_source");
+            fields.remove("usage");
+            fields
         }
+        None if raw_vars.is_some() => return Err("NUS_MISE_VARS requires NUS_MISE".into()),
+        None => Map::new(),
+    };
+    if let Some(vars) = raw_vars {
+        let pairs: Vec<(String, Value)> =
+            serde_json::from_str(vars.to_str().ok_or("invalid NUS_MISE_VARS")?)
+                .map_err(|_| "NUS_MISE_VARS must contain JSON [name, value] pairs")?;
+        let mut vars_map = Map::new();
+        for (key, value) in pairs {
+            if vars_map.insert(key, value).is_some() {
+                return Err("duplicate variable in NUS_MISE_VARS".into());
+            }
+        }
+        fields.insert("vars".into(), Value::Object(vars_map));
     }
-    fields.insert("vars".into(), Value::Object(vars));
     let mut env = Map::new();
     for &name in TASK_ENV {
-        if let Ok(value) = std::env::var(name) {
+        if let Some(value) = get(name).and_then(|v| v.into_string().ok()) {
             env.insert(name.into(), Value::String(value));
         }
     }
@@ -659,4 +693,214 @@ pub fn template_from_usage_spec_json(
         usage: kept,
         source_dir,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn binding(entries: &[(&str, &str)]) -> Result<Option<Value>, String> {
+        let map: BTreeMap<&str, &str> = entries.iter().copied().collect();
+        task_binding_from(|name| map.get(name).map(OsString::from))
+            .map(|opt| opt.map(Value::Object))
+    }
+
+    #[test]
+    fn native_task_env_binds_without_nus_mise_exports() {
+        let got = binding(&[
+            ("MISE_ORIGINAL_CWD", "/orig"),
+            ("MISE_PROJECT_ROOT", "/proj"),
+            ("MISE_MONOREPO_ROOT", "/mono"),
+            ("MISE_CONFIG_ROOT", "/cfg"),
+            ("MISE_TASK_NAME", "//app:build"),
+            ("MISE_TASK_FILE", "/cfg/mise.toml"),
+            ("MISE_TASK_DIR", "/cfg"),
+            ("MISE_TASK_COLOR", ""),
+            ("MISE_TASK_TIMINGS", "0"),
+            ("MISE_TASK_MATRIX", "node@20 pnpm@9"),
+            ("MISE_TASK_LOCKS", "cargo,db"),
+            ("MISE_AFFECTED", "1"),
+            ("MISE_AFFECTED_BASE", "main"),
+            ("MISE_AFFECTED_HEAD", "HEAD"),
+            ("MISE_ENV", "dev,local"),
+            ("MISE_ENV_FILE", ".env.dev"),
+            ("MISE_GITHUB_TOKEN", "secret-must-not-leak"),
+        ])
+        .unwrap()
+        .expect("task context should bind $mise");
+
+        assert_eq!(got["original"]["cwd"], "/orig");
+        assert_eq!(got["project"]["root"], "/proj");
+        assert_eq!(got["monorepo"]["root"], "/mono");
+        assert_eq!(got["config_root"], "/cfg");
+        assert_eq!(got["config"]["root"], "/cfg");
+        assert_eq!(got["task"]["name"], "//app:build");
+        assert_eq!(got["task"]["file"], "/cfg/mise.toml");
+        assert_eq!(got["task"]["dir"], "/cfg");
+        assert_eq!(got["task"]["color"], "");
+        assert_eq!(got["task"]["timings"], "0");
+        assert_eq!(got["task"]["matrix"], "node@20 pnpm@9");
+        assert_eq!(got["task"]["locks"], "cargo,db");
+        assert_eq!(got["affected"]["value"], "1");
+        assert_eq!(got["affected"]["base"], "main");
+        assert_eq!(got["affected"]["head"], "HEAD");
+        assert_eq!(got["env"]["value"], "dev,local");
+        assert_eq!(got["env"]["file"], ".env.dev");
+        assert!(!got.to_string().contains("secret-must-not-leak"));
+    }
+
+    #[test]
+    fn each_task_context_marker_activates_native_binding() {
+        for (marker, field, sample) in [
+            ("MISE_TASK_NAME", "name", "lint"),
+            ("MISE_TASK_FILE", "file", "/repo/mise.toml"),
+            ("MISE_TASK_DIR", "dir", "/repo"),
+            ("MISE_TASK_MATRIX", "matrix", "rust@1.85"),
+            ("MISE_TASK_LOCKS", "locks", "build"),
+        ] {
+            let got = binding(&[(marker, sample)])
+                .unwrap()
+                .unwrap_or_else(|| panic!("{marker} should activate $mise"));
+            assert_eq!(got["task"][field], sample, "{marker}");
+        }
+    }
+
+    #[test]
+    fn non_task_shell_env_does_not_spuriously_bind_mise() {
+        assert_eq!(binding(&[]).unwrap(), None);
+        assert_eq!(
+            binding(&[
+                ("MISE_ENV", "dev"),
+                ("MISE_ENV_FILE", ".env"),
+                ("MISE_PROJECT_ROOT", "/proj"),
+                ("MISE_CONFIG_ROOT", "/proj"),
+                ("MISE_MONOREPO_ROOT", "/mono"),
+                ("MISE_ORIGINAL_CWD", "/orig"),
+                ("MISE_TASK_TIMINGS", "1"),
+                ("MISE_TASK_COLOR", ""),
+                ("MISE_TASK_NAME", ""),
+            ])
+            .unwrap(),
+            None
+        );
+        // Project `[env] NUS_MISE` exists outside tasks when `mise activate`/`mise exec` is active.
+        assert_eq!(
+            binding(&[("NUS_MISE", r#"{"env":{},"mise_env":["dev"]}"#)]).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn task_marker_merges_nus_mise_without_requiring_nus_mise_vars() {
+        let got = binding(&[
+            (
+                "NUS_MISE",
+                r#"{"env":{},"config_source":"drop","usage":{"k":"v"},"mise_env":["work"]}"#,
+            ),
+            ("MISE_TASK_NAME", "status"),
+            ("MISE_TASK_LOCKS", "deploy"),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(got["mise_env"], json!(["work"]));
+        assert_eq!(got["task"]["name"], "status");
+        assert_eq!(got["task"]["locks"], "deploy");
+        assert!(got.get("config_source").is_none());
+        assert!(got.get("usage").is_none());
+    }
+
+    #[test]
+    fn merges_nus_mise_and_nus_mise_vars_with_native_task_env() {
+        let got = binding(&[
+            ("NUS_MISE", r#"{"env":{},"mise_env":["ci"]}"#),
+            ("NUS_MISE_VARS", r#"[["channel","beta"],["n",3]]"#),
+            ("MISE_TASK_NAME", "release"),
+            ("MISE_TASK_MATRIX", "os@linux"),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(got["mise_env"], json!(["ci"]));
+        assert_eq!(got["vars"], json!({"channel": "beta", "n": 3}));
+        assert_eq!(got["task"]["name"], "release");
+        assert_eq!(got["task"]["matrix"], "os@linux");
+    }
+
+    #[test]
+    fn preserves_validation_errors_for_invalid_combinations_and_payloads() {
+        assert_eq!(
+            binding(&[("NUS_MISE_VARS", "[]")]).unwrap_err(),
+            "NUS_MISE_VARS requires NUS_MISE"
+        );
+        assert_eq!(
+            binding(&[("MISE_TASK_NAME", "t"), ("NUS_MISE_VARS", "[]")]).unwrap_err(),
+            "NUS_MISE_VARS requires NUS_MISE"
+        );
+        assert_eq!(
+            binding(&[("MISE_TASK_NAME", "t"), ("NUS_MISE", "not-json")]).unwrap_err(),
+            "NUS_MISE must be a JSON object"
+        );
+        assert_eq!(
+            binding(&[
+                ("MISE_TASK_NAME", "t"),
+                ("NUS_MISE", r#"{"env":{"SECRET":"x"}}"#),
+            ])
+            .unwrap_err(),
+            "NUS_MISE must omit or empty the process environment"
+        );
+        assert_eq!(
+            binding(&[
+                ("NUS_MISE", r#"{"env":{}}"#),
+                ("NUS_MISE_VARS", r#"{"bad":1}"#),
+            ])
+            .unwrap_err(),
+            "NUS_MISE_VARS must contain JSON [name, value] pairs"
+        );
+        assert_eq!(
+            binding(&[
+                ("NUS_MISE", r#"{"env":{}}"#),
+                ("NUS_MISE_VARS", r#"[["a",1],["a",2]]"#),
+            ])
+            .unwrap_err(),
+            "duplicate variable in NUS_MISE_VARS"
+        );
+        assert_eq!(
+            binding(&[
+                ("NUS_MISE", r#"{"env":{},"task":"conflict"}"#),
+                ("MISE_TASK_NAME", "t"),
+            ])
+            .unwrap_err(),
+            "conflicting Mise context field for MISE_TASK_NAME"
+        );
+    }
+
+    #[test]
+    fn project_accepts_matrix_and_locks_and_rejects_unknown_env() {
+        let projected = project(
+            json!({
+                "env": {
+                    "MISE_TASK_MATRIX": "py@3.12",
+                    "MISE_TASK_LOCKS": "gpu"
+                }
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap();
+        assert_eq!(projected["task"]["matrix"], "py@3.12");
+        assert_eq!(projected["task"]["locks"], "gpu");
+
+        let rejected = project(
+            json!({ "env": { "MISE_UNKNOWN_SECRET": "x" } })
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap_err();
+        assert!(
+            rejected.contains("native task execution fields"),
+            "{rejected}"
+        );
+    }
 }
