@@ -375,6 +375,8 @@ struct Place {
     needs_steps: bool,
     container_literals: Option<Vec<Json>>,
     branch_container_literals: Vec<Vec<Json>>,
+    uncond_subschemas: Vec<ScopedSchema>,
+    branch_subschemas: Vec<ScopedSchema>,
 }
 
 impl Place {
@@ -391,6 +393,8 @@ impl Place {
             needs_steps: false,
             container_literals: None,
             branch_container_literals: Vec::new(),
+            uncond_subschemas: Vec::new(),
+            branch_subschemas: Vec::new(),
         }
     }
 
@@ -401,6 +405,16 @@ impl Place {
 
     fn with_branch_container_literals(mut self, branch_container_literals: Vec<Vec<Json>>) -> Self {
         self.branch_container_literals = branch_container_literals;
+        self
+    }
+
+    fn with_uncond_subschemas(mut self, uncond_subschemas: Vec<ScopedSchema>) -> Self {
+        self.uncond_subschemas = uncond_subschemas;
+        self
+    }
+
+    fn with_branch_subschemas(mut self, branch_subschemas: Vec<ScopedSchema>) -> Self {
+        self.branch_subschemas = branch_subschemas;
         self
     }
 
@@ -436,6 +450,8 @@ impl Place {
             needs_steps: self.needs_steps || (optional && !filled),
             container_literals: None,
             branch_container_literals: Vec::new(),
+            uncond_subschemas: Vec::new(),
+            branch_subschemas: Vec::new(),
         }
     }
 
@@ -463,6 +479,8 @@ impl Place {
             needs_steps: self.needs_steps,
             container_literals: self.container_literals.clone(),
             branch_container_literals: self.branch_container_literals.clone(),
+            uncond_subschemas: self.uncond_subschemas.clone(),
+            branch_subschemas: self.branch_subschemas.clone(),
         }
     }
 
@@ -481,6 +499,8 @@ impl Place {
             needs_steps: true,
             container_literals: None,
             branch_container_literals: Vec::new(),
+            uncond_subschemas: Vec::new(),
+            branch_subschemas: Vec::new(),
         }
     }
 
@@ -499,6 +519,8 @@ impl Place {
             needs_steps: true,
             container_literals: None,
             branch_container_literals: Vec::new(),
+            uncond_subschemas: Vec::new(),
+            branch_subschemas: Vec::new(),
         }
     }
 
@@ -520,6 +542,8 @@ impl Place {
             needs_steps: true,
             container_literals: None,
             branch_container_literals: Vec::new(),
+            uncond_subschemas: Vec::new(),
+            branch_subschemas: Vec::new(),
         }
     }
 
@@ -543,6 +567,8 @@ impl Place {
             needs_steps: self.needs_steps,
             container_literals: None,
             branch_container_literals: Vec::new(),
+            uncond_subschemas: Vec::new(),
+            branch_subschemas: Vec::new(),
         }
     }
 
@@ -562,6 +588,8 @@ impl Place {
             needs_steps: true,
             container_literals: self.container_literals.clone(),
             branch_container_literals: self.branch_container_literals.clone(),
+            uncond_subschemas: self.uncond_subschemas.clone(),
+            branch_subschemas: self.branch_subschemas.clone(),
         }
     }
 
@@ -579,6 +607,8 @@ impl Place {
             needs_steps: self.needs_steps,
             container_literals: self.container_literals.clone(),
             branch_container_literals: self.branch_container_literals.clone(),
+            uncond_subschemas: self.uncond_subschemas.clone(),
+            branch_subschemas: self.branch_subschemas.clone(),
         }
     }
 
@@ -600,6 +630,7 @@ fn is_constraining_keyword(key: &str) -> bool {
             | "type"
             | "properties"
             | "patternProperties"
+            | "propertyNames"
             | "required"
             | "additionalProperties"
             | "items"
@@ -612,6 +643,10 @@ fn is_constraining_keyword(key: &str) -> bool {
             | "format"
             | "contentEncoding"
             | "discriminator"
+            | "if"
+            | "then"
+            | "else"
+            | "dependentSchemas"
     )
 }
 
@@ -993,11 +1028,29 @@ impl Reader<'_> {
         obj: &serde_json::Map<String, Json>,
         place: &Place,
     ) -> bool {
+        self.object_literal_compatible_with_branches(merged, &merged.branches, obj, place)
+    }
+
+    fn object_literal_compatible_with_branches(
+        &self,
+        merged: &MergedNode,
+        branches: &[ScopedBranch],
+        obj: &serde_json::Map<String, Json>,
+        place: &Place,
+    ) -> bool {
         if !merged.required.iter().all(|req| obj.contains_key(req)) {
             return false;
         }
         for key in obj.keys() {
-            for b in &merged.branches {
+            for b in branches {
+                if self.object_branch_rejects_property_name(
+                    &b.object,
+                    &b.pointer,
+                    &b.resource_ptr,
+                    key,
+                ) {
+                    return false;
+                }
                 let prop = b
                     .object
                     .get("properties")
@@ -2682,63 +2735,407 @@ impl Reader<'_> {
         Ok(kind.to_string())
     }
 
-    /// Collect unconditional and conditional/branch container literal pools (`const`/`enum`) reachable from `branches` through local `$ref`, `allOf`, `if`/`then`/`else` (treating literal `if: true` -> `then` and `if: false` -> `else` as unconditional), `dependentSchemas`, `oneOf`, and `anyOf`.
-    fn collect_container_literal_pools(
-        &self,
-        branches: &[ScopedBranch],
-    ) -> (Vec<Vec<Json>>, Vec<Vec<Json>>) {
-        let mut unconditional_pools = Vec::new();
-        let mut branch_pools = Vec::new();
-        let mut visited = std::collections::HashSet::new();
-        for b in branches {
-            self.collect_container_literal_pools_obj(
-                &b.object,
-                &b.pointer,
-                &b.resource_ptr,
-                true,
-                &mut visited,
-                &mut unconditional_pools,
-                &mut branch_pools,
-            );
-        }
-        (unconditional_pools, branch_pools)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn collect_container_literal_pools_node(
+    /// Evaluate whether a `propertyNames` subschema accepts (`Some(true)`), rejects (`Some(false)`), or cannot statically decide (`None`) the string property name `key`.
+    fn eval_property_name_schema(
         &self,
         schema: &Json,
         pointer: &str,
         resource_ptr: &str,
-        unconditional: bool,
-        visited: &mut std::collections::HashSet<(String, bool)>,
-        unconditional_pools: &mut Vec<Vec<Json>>,
-        branch_pools: &mut Vec<Vec<Json>>,
-    ) {
-        let Some(obj) = schema.as_object() else {
-            return;
-        };
-        self.collect_container_literal_pools_obj(
-            obj,
-            pointer,
-            resource_ptr,
-            unconditional,
-            visited,
-            unconditional_pools,
-            branch_pools,
-        );
+        key: &str,
+        visited: &mut std::collections::HashSet<String>,
+    ) -> Option<bool> {
+        match schema {
+            Json::Bool(b) => Some(*b),
+            Json::Object(obj) => {
+                if !visited.insert(pointer.to_string()) {
+                    return None;
+                }
+                let res = (|| {
+                    let active_res = if embedded_resource_id(obj).is_some() {
+                        pointer
+                    } else {
+                        resource_ptr
+                    };
+                    let mut all_known = true;
+                    let char_len = key.chars().count() as u64;
+                    for (kw, val) in obj {
+                        match kw.as_str() {
+                            "type" => {
+                                let ok = match val {
+                                    Json::String(s) => s == "string",
+                                    Json::Array(arr) => {
+                                        arr.iter().any(|v| v.as_str() == Some("string"))
+                                    }
+                                    _ => true,
+                                };
+                                if !ok {
+                                    return Some(false);
+                                }
+                            }
+                            "const" => {
+                                if val.as_str() != Some(key) {
+                                    return Some(false);
+                                }
+                            }
+                            "enum" => {
+                                if let Some(arr) = val.as_array()
+                                    && !arr.iter().any(|v| v.as_str() == Some(key))
+                                {
+                                    return Some(false);
+                                }
+                            }
+                            "pattern" => {
+                                if let Some(pat) = val.as_str() {
+                                    match ecma_regex_is_match(pat, key) {
+                                        Ok(false) => return Some(false),
+                                        Ok(true) => {}
+                                        Err(_) => all_known = false,
+                                    }
+                                }
+                            }
+                            "minLength" => {
+                                if let Some(min) = val.as_u64() {
+                                    if char_len < min {
+                                        return Some(false);
+                                    }
+                                } else if let Some(min_f) = val.as_f64() {
+                                    if (char_len as f64) < min_f {
+                                        return Some(false);
+                                    }
+                                } else {
+                                    all_known = false;
+                                }
+                            }
+                            "maxLength" => {
+                                if let Some(max) = val.as_u64() {
+                                    if char_len > max {
+                                        return Some(false);
+                                    }
+                                } else if let Some(max_f) = val.as_f64() {
+                                    if (char_len as f64) > max_f {
+                                        return Some(false);
+                                    }
+                                } else {
+                                    all_known = false;
+                                }
+                            }
+                            "$ref" => {
+                                let Some(reference) = val.as_str() else {
+                                    all_known = false;
+                                    continue;
+                                };
+                                let Some(raw_frag) = reference.strip_prefix('#') else {
+                                    all_known = false;
+                                    continue;
+                                };
+                                let local_pointer = decode_uri_fragment(raw_frag);
+                                let Some((target, target_ptr, target_res)) =
+                                    resolve_local_ref(self.root, active_res, &local_pointer)
+                                else {
+                                    all_known = false;
+                                    continue;
+                                };
+                                match self.eval_property_name_schema(
+                                    target,
+                                    &target_ptr,
+                                    &target_res,
+                                    key,
+                                    visited,
+                                ) {
+                                    Some(false) => return Some(false),
+                                    Some(true) => {}
+                                    None => all_known = false,
+                                }
+                            }
+                            "allOf" => {
+                                if let Some(branches) = val.as_array() {
+                                    for (i, b) in branches.iter().enumerate() {
+                                        match self.eval_property_name_schema(
+                                            b,
+                                            &format!("{pointer}/allOf/{i}"),
+                                            active_res,
+                                            key,
+                                            visited,
+                                        ) {
+                                            Some(false) => return Some(false),
+                                            Some(true) => {}
+                                            None => all_known = false,
+                                        }
+                                    }
+                                }
+                            }
+                            "anyOf" => {
+                                if let Some(branches) = val.as_array() {
+                                    let mut any_true = false;
+                                    let mut any_unknown = false;
+                                    for (i, b) in branches.iter().enumerate() {
+                                        match self.eval_property_name_schema(
+                                            b,
+                                            &format!("{pointer}/anyOf/{i}"),
+                                            active_res,
+                                            key,
+                                            visited,
+                                        ) {
+                                            Some(true) => {
+                                                any_true = true;
+                                                break;
+                                            }
+                                            Some(false) => {}
+                                            None => any_unknown = true,
+                                        }
+                                    }
+                                    if !any_true {
+                                        if !any_unknown {
+                                            return Some(false);
+                                        }
+                                        all_known = false;
+                                    }
+                                }
+                            }
+                            "oneOf" => {
+                                if let Some(branches) = val.as_array() {
+                                    let mut true_count = 0usize;
+                                    let mut unknown_count = 0usize;
+                                    for (i, b) in branches.iter().enumerate() {
+                                        match self.eval_property_name_schema(
+                                            b,
+                                            &format!("{pointer}/oneOf/{i}"),
+                                            active_res,
+                                            key,
+                                            visited,
+                                        ) {
+                                            Some(true) => true_count += 1,
+                                            Some(false) => {}
+                                            None => unknown_count += 1,
+                                        }
+                                    }
+                                    if true_count > 1 || (true_count == 0 && unknown_count == 0) {
+                                        return Some(false);
+                                    }
+                                    if unknown_count > 0 {
+                                        all_known = false;
+                                    }
+                                }
+                            }
+                            "not" => match self.eval_property_name_schema(
+                                val,
+                                &format!("{pointer}/not"),
+                                active_res,
+                                key,
+                                visited,
+                            ) {
+                                Some(true) => return Some(false),
+                                Some(false) => {}
+                                None => all_known = false,
+                            },
+                            "if" => match self.eval_property_name_schema(
+                                val,
+                                &format!("{pointer}/if"),
+                                active_res,
+                                key,
+                                visited,
+                            ) {
+                                Some(true) => {
+                                    if let Some(then_val) = obj.get("then") {
+                                        match self.eval_property_name_schema(
+                                            then_val,
+                                            &format!("{pointer}/then"),
+                                            active_res,
+                                            key,
+                                            visited,
+                                        ) {
+                                            Some(false) => return Some(false),
+                                            Some(true) => {}
+                                            None => all_known = false,
+                                        }
+                                    }
+                                }
+                                Some(false) => {
+                                    if let Some(else_val) = obj.get("else") {
+                                        match self.eval_property_name_schema(
+                                            else_val,
+                                            &format!("{pointer}/else"),
+                                            active_res,
+                                            key,
+                                            visited,
+                                        ) {
+                                            Some(false) => return Some(false),
+                                            Some(true) => {}
+                                            None => all_known = false,
+                                        }
+                                    }
+                                }
+                                None => all_known = false,
+                            },
+                            "then"
+                            | "else"
+                            | "$id"
+                            | "$schema"
+                            | "$defs"
+                            | "definitions"
+                            | "$comment"
+                            | "$anchor"
+                            | "$dynamicAnchor"
+                            | "$vocabulary"
+                            | "title"
+                            | "description"
+                            | "default"
+                            | "examples"
+                            | "readOnly"
+                            | "writeOnly"
+                            | "deprecated"
+                            | "contentMediaType"
+                            | "contentEncoding"
+                            | "contentSchema"
+                            | "properties"
+                            | "patternProperties"
+                            | "additionalProperties"
+                            | "unevaluatedProperties"
+                            | "propertyNames"
+                            | "required"
+                            | "dependentRequired"
+                            | "dependentSchemas"
+                            | "minProperties"
+                            | "maxProperties"
+                            | "items"
+                            | "prefixItems"
+                            | "unevaluatedItems"
+                            | "contains"
+                            | "minContains"
+                            | "maxContains"
+                            | "minItems"
+                            | "maxItems"
+                            | "uniqueItems"
+                            | "minimum"
+                            | "maximum"
+                            | "exclusiveMinimum"
+                            | "exclusiveMaximum"
+                            | "multipleOf" => {}
+                            _ => {
+                                all_known = false;
+                            }
+                        }
+                    }
+                    if all_known { Some(true) } else { None }
+                })();
+                visited.remove(pointer);
+                res
+            }
+            _ => Some(true),
+        }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn collect_container_literal_pools_obj(
+    fn object_branch_rejects_property_name(
         &self,
         obj: &serde_json::Map<String, Json>,
         pointer: &str,
         resource_ptr: &str,
+        key: &str,
+    ) -> bool {
+        let Some(pn) = obj.get("propertyNames") else {
+            return false;
+        };
+        let active_res = if embedded_resource_id(obj).is_some() {
+            pointer
+        } else {
+            resource_ptr
+        };
+        let mut visited = std::collections::HashSet::new();
+        self.eval_property_name_schema(
+            pn,
+            &format!("{pointer}/propertyNames"),
+            active_res,
+            key,
+            &mut visited,
+        ) == Some(false)
+    }
+
+    /// Collect effective unconditional and conditional/branch schema objects at the current container from `branches` and any subschemas propagated through `place`, following local `$ref`, `allOf`, `if`/`then`/`else` (treating literal `if: true` -> `then` and `if: false` -> `else` as unconditional), `dependentSchemas`, `oneOf`, and `anyOf`.
+    fn collect_active_and_branch_objects(
+        &self,
+        branches: &[ScopedBranch],
+        place: &Place,
+    ) -> (Vec<ScopedBranch>, Vec<ScopedBranch>) {
+        let mut uncond_objs = Vec::new();
+        let mut branch_objs = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        for b in branches {
+            self.collect_container_objects_obj(
+                &b.object,
+                &b.pointer,
+                &b.resource_ptr,
+                &b.refs,
+                true,
+                &mut visited,
+                &mut uncond_objs,
+                &mut branch_objs,
+            );
+        }
+        for s in &place.uncond_subschemas {
+            self.collect_container_objects_node(
+                &s.schema,
+                &s.pointer,
+                &s.resource_ptr,
+                &s.refs,
+                true,
+                &mut visited,
+                &mut uncond_objs,
+                &mut branch_objs,
+            );
+        }
+        for s in &place.branch_subschemas {
+            self.collect_container_objects_node(
+                &s.schema,
+                &s.pointer,
+                &s.resource_ptr,
+                &s.refs,
+                false,
+                &mut visited,
+                &mut uncond_objs,
+                &mut branch_objs,
+            );
+        }
+        (uncond_objs, branch_objs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_container_objects_node(
+        &self,
+        schema: &Json,
+        pointer: &str,
+        resource_ptr: &str,
+        refs: &[String],
         unconditional: bool,
         visited: &mut std::collections::HashSet<(String, bool)>,
-        unconditional_pools: &mut Vec<Vec<Json>>,
-        branch_pools: &mut Vec<Vec<Json>>,
+        uncond_objs: &mut Vec<ScopedBranch>,
+        branch_objs: &mut Vec<ScopedBranch>,
+    ) {
+        let Some(obj) = schema.as_object() else {
+            return;
+        };
+        self.collect_container_objects_obj(
+            obj,
+            pointer,
+            resource_ptr,
+            refs,
+            unconditional,
+            visited,
+            uncond_objs,
+            branch_objs,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_container_objects_obj(
+        &self,
+        obj: &serde_json::Map<String, Json>,
+        pointer: &str,
+        resource_ptr: &str,
+        refs: &[String],
+        unconditional: bool,
+        visited: &mut std::collections::HashSet<(String, bool)>,
+        uncond_objs: &mut Vec<ScopedBranch>,
+        branch_objs: &mut Vec<ScopedBranch>,
     ) {
         if !visited.insert((pointer.to_string(), unconditional)) {
             return;
@@ -2748,18 +3145,16 @@ impl Reader<'_> {
         } else {
             resource_ptr
         };
-        let target_pools = if unconditional {
-            &mut *unconditional_pools
-        } else {
-            &mut *branch_pools
+        let scoped = ScopedBranch {
+            object: obj.clone(),
+            pointer: pointer.to_string(),
+            resource_ptr: active_res.to_string(),
+            refs: refs.to_vec(),
         };
-        if let Some(c) = obj.get("const") {
-            target_pools.push(vec![c.clone()]);
-        }
-        if let Some(arr) = obj.get("enum").and_then(Json::as_array)
-            && !arr.is_empty()
-        {
-            target_pools.push(arr.clone());
+        if unconditional {
+            uncond_objs.push(scoped);
+        } else {
+            branch_objs.push(scoped);
         }
         if let Some(reference) = obj.get("$ref").and_then(Json::as_str)
             && let Some(raw_frag) = reference.strip_prefix('#')
@@ -2768,27 +3163,29 @@ impl Reader<'_> {
             if let Some((target, target_ptr, target_res)) =
                 resolve_local_ref(self.root, active_res, &local_pointer)
             {
-                self.collect_container_literal_pools_node(
+                self.collect_container_objects_node(
                     target,
                     &target_ptr,
                     &target_res,
+                    refs,
                     unconditional,
                     visited,
-                    unconditional_pools,
-                    branch_pools,
+                    uncond_objs,
+                    branch_objs,
                 );
             }
         }
         if let Some(sub_branches) = obj.get("allOf").and_then(Json::as_array) {
             for (i, sub) in sub_branches.iter().enumerate() {
-                self.collect_container_literal_pools_node(
+                self.collect_container_objects_node(
                     sub,
                     &format!("{pointer}/allOf/{i}"),
                     active_res,
+                    refs,
                     unconditional,
                     visited,
-                    unconditional_pools,
-                    branch_pools,
+                    uncond_objs,
+                    branch_objs,
                 );
             }
         }
@@ -2796,41 +3193,44 @@ impl Reader<'_> {
             match if_val {
                 Json::Bool(true) => {
                     if let Some(then_val) = obj.get("then") {
-                        self.collect_container_literal_pools_node(
+                        self.collect_container_objects_node(
                             then_val,
                             &format!("{pointer}/then"),
                             active_res,
+                            refs,
                             unconditional,
                             visited,
-                            unconditional_pools,
-                            branch_pools,
+                            uncond_objs,
+                            branch_objs,
                         );
                     }
                 }
                 Json::Bool(false) => {
                     if let Some(else_val) = obj.get("else") {
-                        self.collect_container_literal_pools_node(
+                        self.collect_container_objects_node(
                             else_val,
                             &format!("{pointer}/else"),
                             active_res,
+                            refs,
                             unconditional,
                             visited,
-                            unconditional_pools,
-                            branch_pools,
+                            uncond_objs,
+                            branch_objs,
                         );
                     }
                 }
                 _ => {
                     for kw in ["then", "else"] {
                         if let Some(target) = obj.get(kw) {
-                            self.collect_container_literal_pools_node(
+                            self.collect_container_objects_node(
                                 target,
                                 &format!("{pointer}/{kw}"),
                                 active_res,
+                                refs,
                                 false,
                                 visited,
-                                unconditional_pools,
-                                branch_pools,
+                                uncond_objs,
+                                branch_objs,
                             );
                         }
                     }
@@ -2839,35 +3239,206 @@ impl Reader<'_> {
         }
         if let Some(deps) = obj.get("dependentSchemas").and_then(Json::as_object) {
             for (k, dep) in deps {
-                self.collect_container_literal_pools_node(
+                self.collect_container_objects_node(
                     dep,
                     &format!(
                         "{pointer}/dependentSchemas/{}",
                         escape_json_pointer_segment(k)
                     ),
                     active_res,
+                    refs,
                     false,
                     visited,
-                    unconditional_pools,
-                    branch_pools,
+                    uncond_objs,
+                    branch_objs,
                 );
             }
         }
         for kw in ["oneOf", "anyOf"] {
             if let Some(members) = obj.get(kw).and_then(Json::as_array) {
                 for (i, m) in members.iter().enumerate() {
-                    self.collect_container_literal_pools_node(
+                    self.collect_container_objects_node(
                         m,
                         &format!("{pointer}/{kw}/{i}"),
                         active_res,
+                        refs,
                         false,
                         visited,
-                        unconditional_pools,
-                        branch_pools,
+                        uncond_objs,
+                        branch_objs,
                     );
                 }
             }
         }
+    }
+
+    fn pools_from_objects(objs: &[ScopedBranch]) -> Vec<Vec<Json>> {
+        let mut pools = Vec::new();
+        for b in objs {
+            if let Some(c) = b.object.get("const") {
+                pools.push(vec![c.clone()]);
+            }
+            if let Some(arr) = b.object.get("enum").and_then(Json::as_array)
+                && !arr.is_empty()
+            {
+                pools.push(arr.clone());
+            }
+        }
+        pools
+    }
+
+    fn project_property_subschemas(
+        objs: &[ScopedBranch],
+        name: &str,
+        place: &Place,
+    ) -> (Vec<ScopedSchema>, bool) {
+        let mut out = Vec::new();
+        let mut forbidden = false;
+        for b in objs {
+            let mut matched_local = false;
+            if let Some(prop) = b
+                .object
+                .get("properties")
+                .and_then(Json::as_object)
+                .and_then(|props| props.get(name))
+            {
+                matched_local = true;
+                if prop == &Json::Bool(false) {
+                    forbidden = true;
+                } else if prop != &Json::Bool(true) {
+                    push_unique_scoped(
+                        &mut out,
+                        prop.clone(),
+                        format!(
+                            "{}/properties/{}",
+                            b.pointer,
+                            escape_json_pointer_segment(name)
+                        ),
+                        &b.resource_ptr,
+                        &b.refs,
+                    );
+                }
+            }
+            if let Some(patterns) = b.object.get("patternProperties").and_then(Json::as_object) {
+                for (pat, pat_schema) in patterns {
+                    if pattern_matches(pat, name, place).unwrap_or(false) {
+                        matched_local = true;
+                        if pat_schema == &Json::Bool(false) {
+                            forbidden = true;
+                        } else if pat_schema != &Json::Bool(true) {
+                            push_unique_scoped(
+                                &mut out,
+                                pat_schema.clone(),
+                                format!(
+                                    "{}/patternProperties/{}",
+                                    b.pointer,
+                                    escape_json_pointer_segment(pat)
+                                ),
+                                &b.resource_ptr,
+                                &b.refs,
+                            );
+                        }
+                    }
+                }
+            }
+            if !matched_local {
+                match b.object.get("additionalProperties") {
+                    Some(Json::Bool(false)) => forbidden = true,
+                    Some(addl) if addl.is_object() => {
+                        push_unique_scoped(
+                            &mut out,
+                            addl.clone(),
+                            format!("{}/additionalProperties", b.pointer),
+                            &b.resource_ptr,
+                            &b.refs,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (out, forbidden)
+    }
+
+    fn project_additional_property_subschemas(objs: &[ScopedBranch]) -> Vec<ScopedSchema> {
+        let mut out = Vec::new();
+        for b in objs {
+            if let Some(addl) = b.object.get("additionalProperties")
+                && addl.is_object()
+            {
+                push_unique_scoped(
+                    &mut out,
+                    addl.clone(),
+                    format!("{}/additionalProperties", b.pointer),
+                    &b.resource_ptr,
+                    &b.refs,
+                );
+            }
+        }
+        out
+    }
+
+    fn project_prefix_item_subschemas(objs: &[ScopedBranch], idx: usize) -> Vec<ScopedSchema> {
+        let mut out = Vec::new();
+        for b in objs {
+            let b_prefix = b.object.get("prefixItems").and_then(Json::as_array);
+            let (constraint, child_ptr) = match b_prefix {
+                Some(arr) if idx < arr.len() => {
+                    (arr.get(idx), format!("{}/prefixItems/{idx}", b.pointer))
+                }
+                _ => (b.object.get("items"), format!("{}/items", b.pointer)),
+            };
+            if let Some(schema) = constraint
+                && schema.is_object()
+            {
+                push_unique_scoped(
+                    &mut out,
+                    schema.clone(),
+                    child_ptr,
+                    &b.resource_ptr,
+                    &b.refs,
+                );
+            }
+        }
+        out
+    }
+
+    fn project_tail_item_subschemas(objs: &[ScopedBranch]) -> Vec<ScopedSchema> {
+        let mut out = Vec::new();
+        for b in objs {
+            if let Some(items) = b.object.get("items")
+                && items.is_object()
+            {
+                push_unique_scoped(
+                    &mut out,
+                    items.clone(),
+                    format!("{}/items", b.pointer),
+                    &b.resource_ptr,
+                    &b.refs,
+                );
+            }
+        }
+        out
+    }
+
+    fn project_any_prefix_item_subschemas(objs: &[ScopedBranch]) -> Vec<ScopedSchema> {
+        let mut out = Vec::new();
+        for b in objs {
+            if let Some(arr) = b.object.get("prefixItems").and_then(Json::as_array) {
+                for (idx, schema) in arr.iter().enumerate() {
+                    if schema.is_object() {
+                        push_unique_scoped(
+                            &mut out,
+                            schema.clone(),
+                            format!("{}/prefixItems/{idx}", b.pointer),
+                            &b.resource_ptr,
+                            &b.refs,
+                        );
+                    }
+                }
+            }
+        }
+        out
     }
 
     fn object(&mut self, merged: &MergedNode, place: &Place) -> Result<String, Error> {
@@ -2882,8 +3453,10 @@ impl Reader<'_> {
         if let Some(values) = &merged.enum_values {
             intersect_pool(&mut literal_pool, values.clone());
         }
-        let (uncond_pools, mut branch_pools) =
-            self.collect_container_literal_pools(&merged.branches);
+        let (uncond_objs, branch_objs) =
+            self.collect_active_and_branch_objects(&merged.branches, place);
+        let uncond_pools = Self::pools_from_objects(&uncond_objs);
+        let mut branch_pools = Self::pools_from_objects(&branch_objs);
         for pool in uncond_pools {
             intersect_pool(&mut literal_pool, pool);
         }
@@ -2894,7 +3467,14 @@ impl Reader<'_> {
                 let objs: Vec<&serde_json::Map<String, Json>> = values
                     .iter()
                     .filter_map(Json::as_object)
-                    .filter(|obj| self.object_literal_compatible(merged, obj, place))
+                    .filter(|obj| {
+                        self.object_literal_compatible_with_branches(
+                            merged,
+                            &uncond_objs,
+                            obj,
+                            place,
+                        )
+                    })
                     .collect();
                 (!objs.is_empty()).then_some(objs)
             });
@@ -2904,7 +3484,14 @@ impl Reader<'_> {
                 let objs: Vec<&serde_json::Map<String, Json>> = values
                     .iter()
                     .filter_map(Json::as_object)
-                    .filter(|obj| self.object_literal_compatible(merged, obj, place))
+                    .filter(|obj| {
+                        self.object_literal_compatible_with_branches(
+                            merged,
+                            &uncond_objs,
+                            obj,
+                            place,
+                        )
+                    })
                     .collect();
                 (!objs.is_empty()).then_some(objs)
             })
@@ -2916,6 +3503,21 @@ impl Reader<'_> {
             for (name, prop_expr) in properties {
                 fixed_names.push(name.clone());
                 let optional = !merged.required.iter().any(|r| r == name);
+                let (child_uncond_subschemas, forbidden_by_uncond_prop) =
+                    Self::project_property_subschemas(&uncond_objs, name, place);
+                let (child_branch_subschemas, _) =
+                    Self::project_property_subschemas(&branch_objs, name, place);
+                let forbidden_by_property_names = optional
+                    && uncond_objs.iter().any(|b| {
+                        self.object_branch_rejects_property_name(
+                            &b.object,
+                            &b.pointer,
+                            &b.resource_ptr,
+                            name,
+                        )
+                    });
+                let forbidden_by_uncond =
+                    optional && (forbidden_by_uncond_prop || forbidden_by_property_names);
                 let forbidden_by_container_literal = optional
                     && allowed_literal_objs
                         .as_ref()
@@ -2947,7 +3549,8 @@ impl Reader<'_> {
                     && place.reached()
                     && !forbidden_by_container_literal
                     && !forbidden_by_branch_literal
-                    && !ambiguous_absent_vs_null;
+                    && !ambiguous_absent_vs_null
+                    && !forbidden_by_uncond;
                 let projected_literals = allowed_literal_objs.as_ref().and_then(|objs| {
                     let vals: Vec<Json> = objs
                         .iter()
@@ -2968,7 +3571,9 @@ impl Reader<'_> {
                 let field = place
                     .field(name, optional, filled)
                     .with_container_literals(projected_literals)
-                    .with_branch_container_literals(projected_branch_literals);
+                    .with_branch_container_literals(projected_branch_literals)
+                    .with_uncond_subschemas(child_uncond_subschemas)
+                    .with_branch_subschemas(child_branch_subschemas);
                 let fills_len = self.fills.len();
                 let convs_len = self.conversions.len();
                 if filled {
@@ -2991,9 +3596,10 @@ impl Reader<'_> {
                     }
                     Err(err) => return Err(err),
                 };
-                if forbidden_by_container_literal {
-                    // Optional properties absent from every valid container literal cannot appear
-                    // in any valid instance, so drop any fills or conversions under them.
+                if forbidden_by_container_literal || forbidden_by_uncond {
+                    // Optional properties forbidden by container literals, `propertyNames`, or
+                    // unconditional conditional branches cannot appear in any valid instance, so
+                    // drop any fills or conversions under them.
                     self.fills.truncate(fills_len);
                     self.conversions.truncate(convs_len);
                     continue;
@@ -3036,7 +3642,10 @@ impl Reader<'_> {
         if let Some((addl_expr, exclude_patterns)) = &merged.additional_properties {
             let fills_len = self.fills.len();
             let convs_len = self.conversions.len();
-            let map_place = place.map_values(fixed_names, exclude_patterns.clone());
+            let map_place = place
+                .map_values(fixed_names, exclude_patterns.clone())
+                .with_uncond_subschemas(Self::project_additional_property_subschemas(&uncond_objs))
+                .with_branch_subschemas(Self::project_additional_property_subschemas(&branch_objs));
             match self.eval_expr(addl_expr, &map_place) {
                 Ok(_) => {}
                 Err(Error::Unsatisfiable { .. }) => {
@@ -3074,8 +3683,10 @@ impl Reader<'_> {
         if let Some(values) = &merged.enum_values {
             intersect_pool(&mut literal_pool, values.clone());
         }
-        let (uncond_pools, mut branch_pools) =
-            self.collect_container_literal_pools(&merged.branches);
+        let (uncond_objs, branch_objs) =
+            self.collect_active_and_branch_objects(&merged.branches, place);
+        let uncond_pools = Self::pools_from_objects(&uncond_objs);
+        let mut branch_pools = Self::pools_from_objects(&branch_objs);
         for pool in uncond_pools {
             intersect_pool(&mut literal_pool, pool);
         }
@@ -3112,7 +3723,12 @@ impl Reader<'_> {
                 let elem_place = place
                     .tuple_item(idx)
                     .with_container_literals(idx_lits)
-                    .with_branch_container_literals(idx_branch_lits);
+                    .with_branch_container_literals(idx_branch_lits)
+                    .with_uncond_subschemas(Self::project_prefix_item_subschemas(&uncond_objs, idx))
+                    .with_branch_subschemas(Self::project_prefix_item_subschemas(
+                        &branch_objs,
+                        idx,
+                    ));
                 let fills_len = self.fills.len();
                 let convs_len = self.conversions.len();
                 match self.eval_expr(item_expr, &elem_place) {
@@ -3169,7 +3785,9 @@ impl Reader<'_> {
                 let tail_place = place
                     .list_item(prefix.len())
                     .with_container_literals(tail_lits)
-                    .with_branch_container_literals(tail_branch_lits);
+                    .with_branch_container_literals(tail_branch_lits)
+                    .with_uncond_subschemas(Self::project_tail_item_subschemas(&uncond_objs))
+                    .with_branch_subschemas(Self::project_tail_item_subschemas(&branch_objs));
                 let fills_len = self.fills.len();
                 let convs_len = self.conversions.len();
                 match self.eval_expr(tail_expr, &tail_place) {
@@ -3229,6 +3847,20 @@ impl Reader<'_> {
                         (!vals.is_empty()).then_some(vals)
                     })
                     .collect();
+                let item_uncond_subschemas = Self::project_tail_item_subschemas(&uncond_objs);
+                let mut item_branch_subschemas = Self::project_tail_item_subschemas(&branch_objs);
+                for s in Self::project_any_prefix_item_subschemas(&uncond_objs)
+                    .into_iter()
+                    .chain(Self::project_any_prefix_item_subschemas(&branch_objs))
+                {
+                    push_unique_scoped(
+                        &mut item_branch_subschemas,
+                        s.schema,
+                        s.pointer,
+                        &s.resource_ptr,
+                        &s.refs,
+                    );
+                }
                 // A column of a table is a cell path, as a record's field is, where the table is
                 // reached; the items of any other list use explicit `Step::Each` navigation.
                 let rows = self.is_structured_object(items_expr);
@@ -3238,7 +3870,9 @@ impl Reader<'_> {
                     place.list_item(0)
                 }
                 .with_container_literals(item_lits)
-                .with_branch_container_literals(item_branch_lits);
+                .with_branch_container_literals(item_branch_lits)
+                .with_uncond_subschemas(item_uncond_subschemas)
+                .with_branch_subschemas(item_branch_subschemas);
                 let fills_len = self.fills.len();
                 let convs_len = self.conversions.len();
                 let ty = match self.eval_expr(items_expr, &item_place) {
@@ -5458,6 +6092,136 @@ mod tests {
             "then": {"enum": [{"a": {}}, {"a": {"x": null}}]}
         }"#;
         let s = shape(nested_cond_enum).unwrap();
+        assert!(s.fills.is_empty(), "{:?}", s.fills);
+    }
+
+    #[test]
+    fn property_names_omits_synthetic_fills_for_rejected_optional_properties() {
+        // Re-review #7 blocker 1: 7 optional nullable properties `b..h` with
+        // `propertyNames: {"pattern": "^[bdfh]$"}` omits fills for `c`, `e`, `g` regardless of
+        // property order.
+        let orders: [&[&str]; 2] = [
+            &["b", "c", "d", "e", "f", "g", "h"],
+            &["h", "c", "f", "g", "b", "e", "d"],
+        ];
+        for order in orders {
+            let mut props = serde_json::Map::new();
+            for &name in order {
+                props.insert(name.into(), serde_json::json!({"type": ["string", "null"]}));
+            }
+            let schema = serde_json::json!({
+                "type": "object",
+                "properties": props,
+                "minProperties": 4,
+                "propertyNames": {"pattern": "^[bdfh]$"}
+            });
+            let s = shape_of(&schema).unwrap();
+            let fill_names: Vec<&str> = s.fills.iter().map(|f| f.path[0].as_str()).collect();
+            for allowed in ["b", "d", "f", "h"] {
+                assert!(fill_names.contains(&allowed), "{order:?}: {fill_names:?}");
+            }
+            for rejected in ["c", "e", "g"] {
+                assert!(!fill_names.contains(&rejected), "{order:?}: {fill_names:?}");
+            }
+        }
+
+        // Nested `propertyNames` and `enum`/`minLength`/`not` constraints likewise omit rejected
+        // optional fills.
+        let nested = serde_json::json!({
+            "type": "object",
+            "required": ["nested"],
+            "properties": {
+                "nested": {
+                    "type": "object",
+                    "properties": {
+                        "ok": {"type": ["string", "null"]},
+                        "bad": {"type": ["string", "null"]},
+                        "x": {"type": ["string", "null"]}
+                    },
+                    "propertyNames": {
+                        "allOf": [
+                            {"minLength": 2},
+                            {"not": {"const": "bad"}}
+                        ]
+                    }
+                }
+            }
+        });
+        let s = shape_of(&nested).unwrap();
+        assert_eq!(s.fills, vec![fill(&["nested", "ok"], &[], &[])]);
+    }
+
+    #[test]
+    fn conditional_enums_beneath_properties_and_items_suppress_ambiguous_fills() {
+        // Re-review #7 blocker 2: `if: true, then: {properties: {o: {enum: [{}, {"x": null}]}}}`
+        // propagates `then.properties.o` into child `o` so `o.x` is not synthetically filled.
+        let then_prop_o = r#"{
+            "type": "object",
+            "properties": {
+                "o": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}}
+            },
+            "if": true,
+            "then": {"properties": {"o": {"enum": [{}, {"x": null}]}}}
+        }"#;
+        let s = shape(then_prop_o).unwrap();
+        assert_eq!(s.fills, vec![fill(&["o"], &[], &[])]);
+
+        // Non-boolean conditional `if` -> `then.properties.o` also suppresses `o.x`.
+        let cond_prop_o = r#"{
+            "type": "object",
+            "required": ["k", "o"],
+            "properties": {
+                "k": {"type": "string"},
+                "o": {"type": "object", "properties": {"x": {"type": ["string", "null"]}}}
+            },
+            "if": {"properties": {"k": {"const": "a"}}},
+            "then": {"properties": {"o": {"enum": [{}, {"x": null}]}}}
+        }"#;
+        let s = shape(cond_prop_o).unwrap();
+        assert!(s.fills.is_empty(), "{:?}", s.fills);
+
+        // Nested `items` conditional `enum: [{}, {"x": null}]` suppresses row `x` fill.
+        let then_items = r#"{
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"x": {"type": ["string", "null"]}}
+            },
+            "if": true,
+            "then": {"items": {"enum": [{}, {"x": null}]}}
+        }"#;
+        let s = shape(then_items).unwrap();
+        assert!(s.fills.is_empty(), "{:?}", s.fills);
+
+        // Multi-level `then.properties.a.properties.o.enum` and nullable `o` preserve propagation.
+        let deep = r#"{
+            "type": "object",
+            "required": ["a"],
+            "properties": {
+                "a": {
+                    "type": "object",
+                    "required": ["o"],
+                    "properties": {
+                        "o": {
+                            "anyOf": [
+                                {
+                                    "type": "object",
+                                    "properties": {"x": {"type": ["string", "null"]}}
+                                },
+                                {"type": "null"}
+                            ]
+                        }
+                    }
+                }
+            },
+            "if": true,
+            "then": {
+                "properties": {
+                    "a": {"properties": {"o": {"enum": [{}, {"x": null}]}}}
+                }
+            }
+        }"#;
+        let s = shape(deep).unwrap();
         assert!(s.fills.is_empty(), "{:?}", s.fills);
     }
 
