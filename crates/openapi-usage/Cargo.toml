@@ -13,6 +13,7 @@ name = "openapi-usage"
 path = "src/main.rs"
 
 [dependencies]
+nusage-spec.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # A YAML document read as it is written, by the reader Nushell reads YAML with.

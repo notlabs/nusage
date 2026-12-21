@@ -6,10 +6,155 @@
 #![warn(missing_docs)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
+use nusage_client::ClientPool;
+use nusage_client::mcp::McpTarget;
+pub use nusage_spec::emit::kebab_case;
+use nusage_spec::emit::{Node, OutputBundle, one_line, parse_headers, render_nodes, unique_name};
 use rmcp::model::{Prompt, Resource, ResourceTemplate, Tool, ToolAnnotations};
 use serde::Deserialize;
 use serde_json::Value;
+use usage_rs::{Args, Run};
+
+/// CLI arguments shared by `mcp-usage` and `nus extract mcp`.
+///
+/// Introspect a live MCP server (stdio, Streamable HTTP, or WebMCP over CDP) or read a snapshot JSON and write a canonical Usage spec (`<name>.usage.kdl`), `.mcp.kdl` wire mapping, capability/effect overlay, and schemas.
+#[derive(Debug, Clone, Default, Args)]
+pub struct CliArgs {
+    /// Offline MCP catalog snapshot JSON path (alternative to `--from-json`)
+    #[usage(value_hint = usage_rs::ValueHint::FilePath)]
+    pub snapshot: Option<PathBuf>,
+    /// Offline MCP catalog snapshot JSON (`{ "tools": [...], "resources": [...], ... }`)
+    #[usage(long, value_hint = usage_rs::ValueHint::FilePath)]
+    pub from_json: Option<PathBuf>,
+    /// Streamable HTTP MCP server URL to introspect
+    #[usage(long)]
+    pub url: Option<String>,
+    /// WebMCP Chrome DevTools Protocol WebSocket URL (`ws://...`) to introspect
+    #[usage(long)]
+    pub webmcp: Option<String>,
+    /// Optional CDP flat-session `sessionId` (used with `--webmcp`)
+    #[usage(long)]
+    pub session_id: Option<String>,
+    /// Stdio MCP server executable to spawn and introspect
+    #[usage(long)]
+    pub command: Option<String>,
+    /// Arguments passed to `--command` (repeatable)
+    #[usage(long, allow_hyphen_values)]
+    pub arg: Vec<String>,
+    /// Extra HTTP headers (`Key: Value`, repeatable) used for HTTP or WebMCP introspection
+    #[usage(long)]
+    pub header: Vec<String>,
+    /// Directory to write `<name>.usage.kdl`, `<name>.mcp.kdl`, overlay, and `schemas/` into
+    #[usage(long, short = 'o', value_hint = usage_rs::ValueHint::DirPath)]
+    pub out: Option<PathBuf>,
+    /// Spec `name`
+    #[usage(long)]
+    pub name: Option<String>,
+    /// Spec `bin` (defaults to `name`)
+    #[usage(long)]
+    pub bin: Option<String>,
+    /// Auth scheme(s) recorded in `.mcp.kdl` (`bearer`, `header:<Name>`, `basic`)
+    #[usage(long)]
+    pub auth: Vec<String>,
+    /// Emit a self-contained `usage mount run=` KDL fragment (no top-level `name`/`bin` or `schemas/` files)
+    #[usage(long)]
+    pub mount: bool,
+}
+
+impl CliArgs {
+    /// Introspect or read the MCP catalog, transform it, and write `--out` or print the spec.
+    pub fn execute(&self) -> Result<(), String> {
+        let transformed = extract_from_args(self)?;
+        match &self.out {
+            Some(out) => transformed.write_to(out),
+            None => {
+                print!("{}", transformed.spec);
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Run for CliArgs {
+    type Output = Result<(), String>;
+
+    fn run(self) -> Self::Output {
+        self.execute()
+    }
+}
+
+/// Load or introspect an MCP server catalog and transform it according to `args`.
+pub fn extract_from_args(args: &CliArgs) -> Result<Transformed, String> {
+    if args.snapshot.is_some() && args.from_json.is_some() {
+        return Err("provide either a positional snapshot path or `--from-json`, not both".into());
+    }
+    let headers = parse_headers(&args.header)?;
+    let snapshot_path = args.from_json.as_deref().or(args.snapshot.as_deref());
+    let catalog = if let Some(path) = snapshot_path {
+        let text =
+            std::fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
+        serde_json::from_str(&text).map_err(|err| format!("{}: {err}", path.display()))?
+    } else {
+        let target = if let Some(cdp_url) = &args.webmcp {
+            McpTarget::WebMcp {
+                cdp_url: cdp_url.clone(),
+                headers: headers.clone(),
+                session_id: args.session_id.clone(),
+            }
+        } else if let Some(url) = &args.url {
+            McpTarget::Http {
+                url: url.clone(),
+                headers: headers.clone(),
+            }
+        } else if let Some(cmd) = &args.command {
+            McpTarget::Stdio {
+                command: cmd.clone(),
+                args: args.arg.clone(),
+            }
+        } else {
+            return Err(
+                "provide `<snapshot>`, `--from-json <file>`, `--command <exe>`, `--url <http://...>`, or `--webmcp <ws://...>`"
+                    .into(),
+            );
+        };
+        let pool = ClientPool::new().map_err(|e| e.to_string())?;
+        let intro = pool
+            .block_on(pool.mcp_introspect(&target))
+            .map_err(|e| e.to_string())?;
+        if !pool.uses_pitchfork().unwrap_or(false) {
+            let _ = pool.block_on(pool.mcp.close(None));
+        }
+        Catalog {
+            tools: intro.tools,
+            resources: intro.resources,
+            resource_templates: intro.resource_templates,
+            prompts: intro.prompts,
+        }
+    };
+
+    let (transport, endpoint) = if let Some(cdp_url) = &args.webmcp {
+        (Some("webmcp".into()), Some(cdp_url.clone()))
+    } else if let Some(url) = &args.url {
+        (Some("http".into()), Some(url.clone()))
+    } else {
+        (Some("stdio".into()), None)
+    };
+    let options = Options {
+        name: args.name.clone(),
+        bin: args.bin.clone(),
+        transport,
+        endpoint,
+        command: args.command.clone(),
+        args: args.arg.clone(),
+        headers,
+        session_id: args.session_id.clone(),
+        auths: args.auth.clone(),
+        mount: args.mount,
+    };
+    transform(&catalog, &options).map_err(|e| e.to_string())
+}
 
 /// Options controlling the generated MCP spec and `.mcp.kdl` mapping.
 #[derive(Debug, Clone, Default)]
@@ -56,6 +201,8 @@ pub struct Catalog {
 /// Generated canonical `.usage.kdl`, `.mcp.kdl` mapping, overlay, and bundled JSON Schemas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transformed {
+    /// Resolved spec `name` used as filename stem when writing to disk.
+    pub name: String,
     /// Canonical `.usage.kdl` spec.
     pub spec: String,
     /// Companion `.mcp.kdl` mapping.
@@ -66,6 +213,28 @@ pub struct Transformed {
     pub schemas: BTreeMap<String, Value>,
 }
 
+impl Transformed {
+    /// Write the spec, `.mcp.kdl` mapping, optional overlay, and JSON Schemas into `out_dir`.
+    pub fn write_to(&self, out_dir: &Path) -> Result<(), String> {
+        let stem = if self.name.is_empty() {
+            "mcp"
+        } else {
+            self.name.as_str()
+        };
+        OutputBundle {
+            name: stem,
+            spec: &self.spec,
+            sidecar_ext: "mcp",
+            sidecar: &self.mcp,
+            overlay: self.overlay.as_deref(),
+            errors_overlay: None,
+            schemas: &self.schemas,
+            extra_files: Vec::new(),
+        }
+        .write_to(out_dir)
+    }
+}
+
 /// Errors while projecting an MCP catalog.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -73,6 +242,15 @@ pub enum Error {
     /// Snapshot JSON failed to deserialize.
     #[error("invalid MCP catalog JSON: {0}")]
     Snapshot(String),
+}
+
+/// Assign deterministic, collision-free CLI command names for a slice of MCP tools.
+pub fn tool_command_names(tools: &[Tool]) -> Vec<(String, &Tool)> {
+    let mut used = BTreeSet::new();
+    tools
+        .iter()
+        .map(|tool| (unique_name(kebab_case(&tool.name), &mut used), tool))
+        .collect()
 }
 
 /// Transform an MCP [`Catalog`] into `.usage.kdl` + `.mcp.kdl` + `schemas/*.schema.json`.
@@ -120,10 +298,8 @@ pub fn transform(catalog: &Catalog, options: &Options) -> Result<Transformed, Er
 
     let mut overlay_nodes = build_auth_requirements(&bin, &options.auths);
     let mut schemas = BTreeMap::new();
-    let mut used_cmds = BTreeSet::new();
 
-    for tool in &catalog.tools {
-        let cmd_name = unique_name(kebab_case(&tool.name), &mut used_cmds);
+    for (cmd_name, tool) in tool_command_names(&catalog.tools) {
         let (s_cmd, m_cmd, o_cmd) = build_tool_nodes(tool, &cmd_name, &mut schemas, options.mount);
         spec_nodes.push(s_cmd);
         mcp_nodes.push(m_cmd);
@@ -309,6 +485,7 @@ pub fn transform(catalog: &Catalog, options: &Options) -> Result<Transformed, Er
     }
 
     Ok(Transformed {
+        name,
         spec: render_nodes(&spec_nodes),
         mcp: render_nodes(&mcp_nodes),
         overlay: (!overlay_nodes.is_empty()).then(|| render_nodes(&overlay_nodes)),
@@ -981,167 +1158,6 @@ fn schema_flag(schema: &Value, root: &Value, flag_name: &str, required: bool) ->
         f.push(c);
     }
     f
-}
-
-fn unique_name(base: String, used: &mut BTreeSet<String>) -> String {
-    if used.insert(base.clone()) {
-        return base;
-    }
-    let mut i = 2usize;
-    loop {
-        let c = format!("{base}-{i}");
-        if used.insert(c.clone()) {
-            return c;
-        }
-        i += 1;
-    }
-}
-
-/// Convert an MCP tool or property identifier into canonical kebab-case CLI naming.
-pub fn kebab_case(s: &str) -> String {
-    let mut out = String::new();
-    let mut prev_lower = false;
-    for ch in s.chars() {
-        if !ch.is_ascii_alphanumeric() {
-            if !out.ends_with('-') && !out.is_empty() {
-                out.push('-');
-            }
-            prev_lower = false;
-        } else if ch.is_ascii_uppercase() {
-            if prev_lower && !out.ends_with('-') {
-                out.push('-');
-            }
-            out.push(ch.to_ascii_lowercase());
-            prev_lower = false;
-        } else {
-            out.push(ch);
-            prev_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
-        }
-    }
-    out.trim_matches('-').to_string()
-}
-
-fn one_line(s: &str) -> String {
-    s.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-#[derive(Clone)]
-struct Node {
-    name: String,
-    ty: Option<String>,
-    args: Vec<String>,
-    props: Vec<(String, PropVal)>,
-    children: Vec<Node>,
-}
-
-#[derive(Clone)]
-enum PropVal {
-    Str(String),
-    Bool(bool),
-}
-
-impl Node {
-    fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            ty: None,
-            args: Vec::new(),
-            props: Vec::new(),
-            children: Vec::new(),
-        }
-    }
-
-    fn ty(mut self, ty: impl Into<String>) -> Self {
-        self.ty = Some(ty.into());
-        self
-    }
-
-    fn arg(mut self, v: impl Into<String>) -> Self {
-        self.args.push(v.into());
-        self
-    }
-
-    fn prop(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
-        self.props.push((k.into(), PropVal::Str(v.into())));
-        self
-    }
-
-    fn prop_bool(mut self, k: impl Into<String>, v: bool) -> Self {
-        self.props.push((k.into(), PropVal::Bool(v)));
-        self
-    }
-
-    fn push(&mut self, child: Node) {
-        self.children.push(child);
-    }
-
-    fn write(&self, indent: usize, out: &mut String) {
-        for _ in 0..indent {
-            out.push_str("    ");
-        }
-        out.push_str(&self.name);
-        if let Some(ty) = &self.ty {
-            out.push(' ');
-            out.push('(');
-            out.push_str(ty);
-            out.push(')');
-        }
-        for (i, arg) in self.args.iter().enumerate() {
-            if !(i == 0 && self.ty.is_some()) {
-                out.push(' ');
-            }
-            out.push_str(&kdl_str(arg));
-        }
-        for (k, v) in &self.props {
-            out.push(' ');
-            out.push_str(k);
-            out.push('=');
-            match v {
-                PropVal::Str(s) => out.push_str(&kdl_str(s)),
-                PropVal::Bool(b) => out.push_str(if *b { "#true" } else { "#false" }),
-            }
-        }
-        if !self.children.is_empty() {
-            out.push_str(" {\n");
-            for child in &self.children {
-                child.write(indent + 1, out);
-            }
-            for _ in 0..indent {
-                out.push_str("    ");
-            }
-            out.push('}');
-        }
-        out.push('\n');
-    }
-}
-
-fn render_nodes(nodes: &[Node]) -> String {
-    let mut out = String::new();
-    for node in nodes {
-        node.write(0, &mut out);
-    }
-    out
-}
-
-fn kdl_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 #[cfg(test)]

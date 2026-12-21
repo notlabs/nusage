@@ -92,10 +92,14 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASED_TAG: ${{ needs.tag.outputs.tag }}
           SHA: ${{ github.event.workflow_run.head_sha }}
-          # Releases and prereleases both build the Linux x86_64 target.
+          # Releases and prereleases build all five tier-1 platform targets.
           TARGETS: |
             [
-              {"target": "x86_64-unknown-linux-gnu", "os": "ubuntu-latest", "build-tool": "cargo"}
+              {"target": "x86_64-unknown-linux-gnu", "os": "ubuntu-latest", "build-tool": "cargo"},
+              {"target": "aarch64-unknown-linux-gnu", "os": "ubuntu-24.04-arm", "build-tool": "cargo"},
+              {"target": "aarch64-apple-darwin", "os": "macos-15", "build-tool": "cargo"},
+              {"target": "x86_64-apple-darwin", "os": "macos-15", "build-tool": "cargo"},
+              {"target": "x86_64-pc-windows-msvc", "os": "windows-latest", "build-tool": "cargo"}
             ]
         run: |
           if [ -n "$RELEASED_TAG" ]; then
@@ -146,13 +150,35 @@ jobs:
         with:
           ref: refs/tags/${{ needs.plan.outputs.tag }}
           persist-credentials: false
-      - uses: ./.github/actions/setup-mise
+      # Install only the locked release build toolchain on each runner platform so cross-OS
+      # runners do not try to install Linux-only dev bootstrap tools.
+      - uses: jdx/mise-action@6be3c7ed4c21d4f76b208d351d95aac273ebb76d # v5.2.4
+        with:
+          auto_update: true
+          minimum_release_age: 0s
+          install: false
+          env: false
+          export_path: false
+          cache: false
+      - shell: bash
+        run: mise plugins link --force nusage-graph ./graph/plugin
+      - uses: jdx/mise-action@6be3c7ed4c21d4f76b208d351d95aac273ebb76d # v5.2.4
+        with:
+          auto_update: true
+          minimum_release_age: 0s
+          install_args: rust release-plz mr-boxington
+          monorepo: false
+          cache: false
       # A prerelease's version is set in this checkout alone, so the binary reports it.
       - if: needs.plan.outputs.prerelease == 'true'
+        shell: bash
         env:
           VERSION: ${{ needs.plan.outputs.version }}
         run: release-plz set-version "$VERSION"
-      - run: rustup target add ${{ matrix.target }}
+      - shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: rustup target add "$TARGET"
       - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
         if: matrix.build-tool == 'cross'
         with:
@@ -160,10 +186,10 @@ jobs:
       - uses: taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6 # v1.30.2
         id: upload
         with:
-          bin: nus
+          bin: nus,nu_plugin_nus
           target: ${{ matrix.target }}
           build-tool: ${{ matrix.build-tool }}
-          archive: $bin-$tag-$target
+          archive: nus-$tag-$target
           checksum: sha256
           locked: true
           ref: refs/tags/${{ needs.plan.outputs.tag }}

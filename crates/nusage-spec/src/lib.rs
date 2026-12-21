@@ -8,6 +8,7 @@
 
 mod args;
 pub mod effect;
+pub mod emit;
 mod error;
 pub mod errors;
 mod header;
