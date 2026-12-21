@@ -6139,6 +6139,29 @@ fn literal_matches_native(
     }
 }
 
+/// Check whether a JSON numeric value round-trips through [`convert_leaf`] back to the exact expected `i128` native count (bytes for `filesize`, nanoseconds for `duration`, nanoseconds since Unix epoch for `datetime`).
+fn x_nu_number_round_trips(
+    encoded: &serde_json::Value,
+    expected_raw: i128,
+    ty: &str,
+    unit_label: &str,
+) -> bool {
+    let mut decoded = from_json(encoded.clone(), Span::unknown());
+    if convert_leaf(&mut decoded, ty, Some(unit_label)).is_err() {
+        return false;
+    }
+    match (ty, &decoded) {
+        ("filesize", Value::Filesize { val, .. }) => i128::from(val.get()) == expected_raw,
+        ("duration", Value::Duration { val, .. }) => i128::from(*val) == expected_raw,
+        ("datetime", Value::Date { val, .. }) => {
+            let nanos =
+                (val.timestamp() as i128) * 1_000_000_000 + (val.timestamp_subsec_nanos() as i128);
+            nanos == expected_raw
+        }
+        _ => false,
+    }
+}
+
 fn encode_leaf(
     value: &Value,
     ty: &str,
@@ -6153,7 +6176,11 @@ fn encode_leaf(
         if raw % scale == 0 {
             let quotient = raw / scale;
             if let Ok(n) = i64::try_from(quotient) {
-                return Ok(Json::Number(n.into()));
+                let encoded = Json::Number(n.into());
+                if !x_nu_number_round_trips(&encoded, raw, ty, unit_label) {
+                    return Err(format!("{ty} count overflows i64 for {unit_label}"));
+                }
+                return Ok(encoded);
             }
             if require_integer {
                 return Err(format!("{ty} count overflows i64 for {unit_label}"));
@@ -6164,9 +6191,15 @@ fn encode_leaf(
             ));
         }
         let f = (raw as f64) / (scale as f64);
-        Number::from_f64(f)
+        let encoded = Number::from_f64(f)
             .map(Json::Number)
-            .ok_or_else(|| format!("non-finite numeric value for {ty}"))
+            .ok_or_else(|| format!("non-finite numeric value for {ty}"))?;
+        if !x_nu_number_round_trips(&encoded, raw, ty, unit_label) {
+            return Err(format!(
+                "{ty} count loses precision when encoded as float {unit_label}"
+            ));
+        }
+        Ok(encoded)
     };
     match (ty, unit) {
         ("datetime", None) => match value {
@@ -7831,13 +7864,10 @@ fn verify_encoded_x_nu_leaf(
                 format_concrete_path(path)
             ));
         }
-    } else if objs
-        .iter()
-        .any(|eff| eff.map.contains_key("const") || eff.map.contains_key("enum"))
-        && literal_matches_native(doc_val, value, ty, Some(unit)) != Some(true)
-    {
+    }
+    if !x_nu_number_round_trips(doc_val, raw, ty, unit) {
         return Err(format!(
-            "{}: encoded {ty} value lost precision against schema literal",
+            "{}: encoded {ty} value lost precision or overflows {unit}",
             format_concrete_path(path)
         ));
     }
@@ -9549,11 +9579,10 @@ fn convert_steps(
     }
 }
 
-/// Convert a finite integral `f64` strictly within `[i64::MIN, 2^63)` into its exact `i64` value so unit scaling multiplies with exact 64-bit integer arithmetic rather than lossy `f64` scaling.
+/// Convert a finite integral `f64` strictly inside `(-2^53, 2^53)` into its exact `i64` value so unit scaling multiplies with exact 64-bit integer arithmetic rather than lossy `f64` scaling.
 fn exact_f64_as_i64(f: f64) -> Option<i64> {
-    const MIN_I64_F64: f64 = i64::MIN as f64;
-    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
-    if f.is_finite() && f.fract() == 0.0 && (MIN_I64_F64..TWO_POW_63).contains(&f) {
+    const MAX_SAFE_INT_F64: f64 = 9_007_199_254_740_992.0;
+    if f.is_finite() && f.fract() == 0.0 && f > -MAX_SAFE_INT_F64 && f < MAX_SAFE_INT_F64 {
         Some(f as i64)
     } else {
         None
@@ -9618,11 +9647,14 @@ fn convert_leaf(value: &mut Value, ty: &str, unit: Option<&str>) -> Result<(), S
                     scaled.build_value(*val, span)
                 }
                 Value::Float { val, .. } if unit.is_some() => {
+                    const MAX_SAFE_INT_F64: f64 = 9_007_199_254_740_992.0;
                     const MIN_I64_F64: f64 = i64::MIN as f64;
                     const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
                     let f = *val;
-                    if !f.is_finite() || !(MIN_I64_F64..TWO_POW_63).contains(&f) {
-                        return Err(format!("{ty} count overflows i64: {f}"));
+                    if !f.is_finite() || f <= -MAX_SAFE_INT_F64 || f >= MAX_SAFE_INT_F64 {
+                        return Err(format!(
+                            "{ty} count overflows or loses precision as float: {f}"
+                        ));
                     }
                     if let Some(int_val) = exact_f64_as_i64(f) {
                         i64::try_from(i128::from(int_val) * unit_scale)
@@ -13962,10 +13994,17 @@ mod tests {
                 "{ty}/{unit} expected overflow error, got: {err_lo}"
             );
 
-            // `-9223372036854775808.0` (`i64::MIN` exact) and `i64::MAX` MUST succeed and
-            // round-trip cleanly.
-            let dec_min =
-                decode_document(json!([-9_223_372_036_854_775_808.0_f64, i64::MAX]), &s).unwrap();
+            // `-9223372036854775808.0` (float at `-2^63`, indistinguishable from `-2^63 - 1` after
+            // IEEE-754 parsing) MUST be rejected, while exact integer `i64::MIN` and `i64::MAX`
+            // succeed and round-trip cleanly.
+            let err_min_float =
+                decode_document(json!([-9_223_372_036_854_775_808.0_f64, i64::MAX]), &s)
+                    .unwrap_err();
+            assert!(
+                err_min_float.contains("overflow"),
+                "{ty}/{unit} expected overflow/precision error, got: {err_min_float}"
+            );
+            let dec_min = decode_document(json!([i64::MIN, i64::MAX]), &s).unwrap();
             let items = dec_min.as_list().unwrap();
             match ty {
                 "duration" => {
@@ -14259,6 +14298,240 @@ mod tests {
         assert_eq!(
             encode_document(&frac_dur, &s_num_dur, &num_dur_schema).unwrap(),
             json!([1.5, null])
+        );
+    }
+
+    #[test]
+    fn re_review_14_blockers_round_trip_soundly() {
+        // Blocker 1: floats with |f| >= 2^53 (including `-9223372036854775809`,
+        // `-9223372036854775809.0`, `9007199254740993.0`, `-9007199254740993.0`,
+        // `9007199254740992.0`, `-9007199254740992.0`, `9223372036854775808`) reject cleanly,
+        // while exact `i64` integers (including `i64::MIN`, `i64::MAX`, `9007199254740992`) and
+        // exact floats strictly inside `(-2^53, 2^53)` (`9007199254740971.0`, `9007199254740970.0`)
+        // decode and round-trip identically.
+        for (ty, unit) in [("duration", "ns"), ("filesize", "b"), ("datetime", "ns")] {
+            let schema = json!({
+                "type": "array",
+                "uniqueItems": true,
+                "items": {
+                    "type": "integer",
+                    "x-nu": {"type": ty, "unit": unit}
+                }
+            });
+            let s = nushell_schema::shape_of(&schema).unwrap();
+            let v = nushell_schema::validate::Schema::new(&schema).unwrap();
+
+            for raw_bad in [
+                "[-9223372036854775809, 9223372036854775807]",
+                "[-9223372036854775809.0, 9223372036854775807]",
+                "[9007199254740993.0, 9007199254740992]",
+                "[9007199254740993.0]",
+                "[-9007199254740993.0]",
+                "[9007199254740992.0]",
+                "[-9007199254740992.0]",
+                "[9223372036854775808]",
+            ] {
+                let doc: serde_json::Value = serde_json::from_str(raw_bad).unwrap();
+                assert!(
+                    decode_document(doc, &s).is_err(),
+                    "{ty}/{unit} should reject {raw_bad}"
+                );
+            }
+
+            let ok_int_doc: serde_json::Value =
+                serde_json::from_str("[-9223372036854775808, 9223372036854775807]").unwrap();
+            let dec_int = decode_document(ok_int_doc.clone(), &s).unwrap();
+            let enc_int = encode_document(&dec_int, &s, &schema).unwrap();
+            assert_eq!(enc_int, ok_int_doc);
+            assert!(v.is_valid(&enc_int));
+
+            let ok_float_doc: serde_json::Value =
+                serde_json::from_str("[9007199254740971.0, 9007199254740970.0]").unwrap();
+            let dec_float = decode_document(ok_float_doc, &s).unwrap();
+            let items = dec_float.as_list().unwrap();
+            match ty {
+                "duration" => {
+                    assert_eq!(items[0].as_duration().unwrap(), 9_007_199_254_740_971);
+                    assert_eq!(items[1].as_duration().unwrap(), 9_007_199_254_740_970);
+                }
+                "filesize" => {
+                    assert_eq!(items[0].as_filesize().unwrap().get(), 9_007_199_254_740_971);
+                    assert_eq!(items[1].as_filesize().unwrap().get(), 9_007_199_254_740_970);
+                }
+                "datetime" => {
+                    assert_eq!(
+                        items[0].as_date().unwrap().timestamp_nanos_opt().unwrap(),
+                        9_007_199_254_740_971
+                    );
+                    assert_eq!(
+                        items[1].as_date().unwrap().timestamp_nanos_opt().unwrap(),
+                        9_007_199_254_740_970
+                    );
+                }
+                _ => unreachable!(),
+            }
+            let enc_float = encode_document(&dec_float, &s, &schema).unwrap();
+            assert_eq!(
+                enc_float,
+                json!([9_007_199_254_740_971_i64, 9_007_199_254_740_970_i64])
+            );
+            assert!(v.is_valid(&enc_float));
+        }
+
+        // Blocker 2: enclosing array `enum`, array `const`, and object `const` cannot be bypassed
+        // by lossy `f64` division on `type: ["number", "null"]` `x-nu` leaves (`filesize`,
+        // `duration`, `datetime`), while exact fractional encodings (`1.5sec`, `1.25kB`, `1.001kB`)
+        // still succeed.
+        let fs_arr_enum = json!({
+            "type": "array",
+            "items": {
+                "type": ["number", "null"],
+                "x-nu": {"type": "filesize", "unit": "kB"}
+            },
+            "enum": [[9_007_199_254_740_970_i64, null]]
+        });
+        let s_fs_enum = nushell_schema::shape_of(&fs_arr_enum).unwrap();
+        let bad_fs = Value::list(
+            vec![
+                Value::test_filesize(9_007_199_254_740_971_001_i64),
+                Value::nothing(Span::test_data()),
+            ],
+            Span::test_data(),
+        );
+        assert!(encode_document(&bad_fs, &s_fs_enum, &fs_arr_enum).is_err());
+        let ok_fs = Value::list(
+            vec![
+                Value::test_filesize(9_007_199_254_740_970_000_i64),
+                Value::nothing(Span::test_data()),
+            ],
+            Span::test_data(),
+        );
+        assert_eq!(
+            encode_document(&ok_fs, &s_fs_enum, &fs_arr_enum).unwrap(),
+            json!([9_007_199_254_740_970_i64, null])
+        );
+
+        let dur_arr_const = json!({
+            "type": "array",
+            "items": {
+                "type": ["number", "null"],
+                "x-nu": {"type": "duration", "unit": "us"}
+            },
+            "const": [9_007_199_254_740_970_i64, null]
+        });
+        let s_dur_const = nushell_schema::shape_of(&dur_arr_const).unwrap();
+        let bad_dur = Value::list(
+            vec![
+                Value::duration(9_007_199_254_740_971_001_i64, Span::test_data()),
+                Value::nothing(Span::test_data()),
+            ],
+            Span::test_data(),
+        );
+        assert!(encode_document(&bad_dur, &s_dur_const, &dur_arr_const).is_err());
+        let ok_dur = Value::list(
+            vec![
+                Value::duration(9_007_199_254_740_970_000_i64, Span::test_data()),
+                Value::nothing(Span::test_data()),
+            ],
+            Span::test_data(),
+        );
+        assert_eq!(
+            encode_document(&ok_dur, &s_dur_const, &dur_arr_const).unwrap(),
+            json!([9_007_199_254_740_970_i64, null])
+        );
+
+        let dt_obj_const = json!({
+            "type": "object",
+            "required": ["at"],
+            "properties": {
+                "at": {
+                    "type": ["number", "null"],
+                    "x-nu": {"type": "datetime", "unit": "us"}
+                }
+            },
+            "const": {"at": 9_007_199_254_740_970_i64}
+        });
+        let s_dt_const = nushell_schema::shape_of(&dt_obj_const).unwrap();
+        let bad_dt = Value::test_record(nu_protocol::record! {
+            "at" => Value::date(
+                "2255-06-05T23:47:34.740971001+00:00".parse().unwrap(),
+                Span::test_data(),
+            ),
+        });
+        assert!(encode_document(&bad_dt, &s_dt_const, &dt_obj_const).is_err());
+        let ok_dt = Value::test_record(nu_protocol::record! {
+            "at" => Value::date(
+                "2255-06-05T23:47:34.740970+00:00".parse().unwrap(),
+                Span::test_data(),
+            ),
+        });
+        assert_eq!(
+            encode_document(&ok_dt, &s_dt_const, &dt_obj_const).unwrap(),
+            json!({"at": 9_007_199_254_740_970_i64})
+        );
+
+        // Exact fractional controls (`1500ms/sec`, `1250b/kB`, `1001b/kB`) still succeed.
+        let sec_schema = json!({"type": "number", "x-nu": {"type": "duration", "unit": "sec"}});
+        let s_sec = nushell_schema::shape_of(&sec_schema).unwrap();
+        assert_eq!(
+            encode_document(
+                &Value::duration(1_500_000_000, Span::test_data()),
+                &s_sec,
+                &sec_schema
+            )
+            .unwrap(),
+            json!(1.5)
+        );
+        let kb_schema = json!({"type": "number", "x-nu": {"type": "filesize", "unit": "kB"}});
+        let s_kb = nushell_schema::shape_of(&kb_schema).unwrap();
+        assert_eq!(
+            encode_document(&Value::test_filesize(1_250), &s_kb, &kb_schema).unwrap(),
+            json!(1.25)
+        );
+        assert_eq!(
+            encode_document(&Value::test_filesize(1_001), &s_kb, &kb_schema).unwrap(),
+            json!(1.001)
+        );
+
+        // Blocker 3: untyped container schemas leave scalars untouched and convert matching
+        // containers cleanly on both decode and encode.
+        for schema in [
+            json!({"items": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}}),
+            json!({"prefixItems": [{"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}]}),
+            json!({"additionalProperties": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}}),
+            json!({"properties": {"a": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}, "opt": {"type": "string"}}}),
+        ] {
+            let s = nushell_schema::shape_of(&schema).unwrap();
+            assert_eq!(decode_document(json!(42), &s).unwrap(), Value::test_int(42));
+            assert_eq!(
+                decode_document(json!("ok"), &s).unwrap(),
+                Value::test_string("ok")
+            );
+            assert_eq!(
+                encode_document(&Value::test_int(42), &s, &schema).unwrap(),
+                json!(42)
+            );
+            assert_eq!(
+                encode_document(&Value::test_string("ok"), &s, &schema).unwrap(),
+                json!("ok")
+            );
+        }
+        let nested = json!({
+            "type": "object",
+            "required": ["v"],
+            "properties": {
+                "v": {"items": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}}
+            }
+        });
+        let s_nested = nushell_schema::shape_of(&nested).unwrap();
+        let dec_scalar = decode_document(json!({"v": 42}), &s_nested).unwrap();
+        assert_eq!(dec_scalar.as_record().unwrap()["v"], Value::test_int(42));
+        let dec_list = decode_document(json!({"v": [42]}), &s_nested).unwrap();
+        assert_eq!(
+            dec_list.as_record().unwrap()["v"].as_list().unwrap()[0]
+                .as_duration()
+                .unwrap(),
+            42_000_000
         );
     }
 }

@@ -1074,15 +1074,15 @@ fn counted_unit_scale(ty: &str, unit: &str) -> Result<i64, SyntaxError> {
     }
 }
 
-/// Inline Nushell expression guarding float counts against silent saturation outside `[i64::MIN, 2^63)` (both unscaled and after unit multiplication) and normalizing any exact integral float in `[i64::MIN, 2^63)` to `int` so unit scaling runs with exact checked 64-bit integer arithmetic.
+/// Inline Nushell expression guarding float counts against IEEE-754 precision loss at/beyond `±2^53` (`±9007199254740992.0`) and scaled `i64` overflow, while normalizing exact integral floats strictly inside `(-2^53, 2^53)` to `int` so unit scaling runs with exact checked 64-bit integer arithmetic.
 ///
-/// Differences against `±9223372036854775808.0` are compared with `0` rather than comparing directly because Nushell's float comparison operators apply a relative epsilon that equates `2^63 - 1024` with `2^63` and `-2^63 - 2048` with `-2^63`.
+/// Differences against `±9007199254740992.0` and `±9223372036854775808.0` are compared with `0` rather than comparing directly because Nushell's float comparison operators apply a relative epsilon.
 fn float_count_guard(scale: i64) -> String {
     if scale == 1 {
-        r#"do { let __n = $in; if ($__n | describe) == "float" { if ($__n | into string) in ["NaN", "inf", "-inf"] or (($__n - -9223372036854775808.0) < 0) or (($__n - 9223372036854775808.0) >= 0) { error make --unspanned {msg: $"numeric count overflows i64: ($__n)"} }; if (($__n mod 1) | into string) in ["0", "-0"] { $__n | into int } else { $__n } } else { $__n } }"#.to_string()
+        r#"do { let __n = $in; if ($__n | describe) == "float" { if ($__n | into string) in ["NaN", "inf", "-inf"] or (($__n - 9007199254740992.0) >= 0) or (($__n + 9007199254740992.0) <= 0) { error make --unspanned {msg: $"numeric count overflows or loses precision as float: ($__n)"} }; if (($__n mod 1) | into string) in ["0", "-0"] { $__n | into int } else { $__n } } else { $__n } }"#.to_string()
     } else {
         format!(
-            r#"do {{ let __n = $in; if ($__n | describe) == "float" {{ if ($__n | into string) in ["NaN", "inf", "-inf"] or (($__n - -9223372036854775808.0) < 0) or (($__n - 9223372036854775808.0) >= 0) {{ error make --unspanned {{msg: $"numeric count overflows i64: ($__n)"}} }}; if (($__n mod 1) | into string) in ["0", "-0"] {{ $__n | into int }} else {{ let __p = ($__n * {scale}.0); if ($__p | into string) in ["NaN", "inf", "-inf"] or (($__p - -9223372036854775808.0) <= 0) or (($__p - 9223372036854775808.0) >= 0) {{ error make --unspanned {{msg: $"numeric count overflows i64: ($__n)"}} }}; $__n }} }} else {{ $__n }} }}"#
+            r#"do {{ let __n = $in; if ($__n | describe) == "float" {{ if ($__n | into string) in ["NaN", "inf", "-inf"] or (($__n - 9007199254740992.0) >= 0) or (($__n + 9007199254740992.0) <= 0) {{ error make --unspanned {{msg: $"numeric count overflows or loses precision as float: ($__n)"}} }}; if (($__n mod 1) | into string) in ["0", "-0"] {{ $__n | into int }} else {{ let __p = ($__n * {scale}.0); if ($__p | into string) in ["NaN", "inf", "-inf"] or (($__p - -9223372036854775808.0) <= 0) or (($__p - 9223372036854775808.0) >= 0) {{ error make --unspanned {{msg: $"numeric count overflows i64: ($__n)"}} }}; $__n }} }} else {{ $__n }} }}"#
         )
     }
 }
@@ -1288,18 +1288,22 @@ fn step_stage(steps: &[Step], conversion: &Conversion) -> Result<Expr, SyntaxErr
             if *optional {
                 let key_lit = nu_string_lit(name);
                 Ok(Expr::Raw(format!(
-                    "do {{ let __v = $in; if ({key_lit} in $__v) {{ $__v | {upd} }} else {{ $__v }} }}"
+                    r#"do {{ let __v = $in; if ($__v | describe -d).type == "record" and ({key_lit} in $__v) {{ $__v | {upd} }} else {{ $__v }} }}"#
                 )))
             } else {
-                Ok(Expr::Raw(upd))
+                Ok(Expr::Raw(format!(
+                    r#"do {{ let __v = $in; if ($__v | describe -d).type == "record" {{ $__v | {upd} }} else {{ $__v }} }}"#
+                )))
             }
         }
-        Step::Each { from: 0 } => Ok(Expr::Raw(format!("each --keep-empty {{ {inner_line} }}"))),
+        Step::Each { from: 0 } => Ok(Expr::Raw(format!(
+            r#"do {{ let __v = $in; let __t = ($__v | describe -d).type; if $__t == "list" or $__t == "table" {{ $__v | each --keep-empty {{ {inner_line} }} }} else {{ $__v }} }}"#
+        ))),
         Step::Each { from } => Ok(Expr::Raw(format!(
-            "enumerate | each --keep-empty {{|__e| if $__e.index >= {from} {{ $__e.item | {inner_line} }} else {{ $__e.item }} }}"
+            r#"do {{ let __v = $in; let __t = ($__v | describe -d).type; if $__t == "list" or $__t == "table" {{ $__v | enumerate | each --keep-empty {{|__e| if $__e.index >= {from} {{ $__e.item | {inner_line} }} else {{ $__e.item }} }} }} else {{ $__v }} }}"#
         ))),
         Step::Index { index } => Ok(Expr::Raw(format!(
-            "do {{ let __v = $in; if ($__v | length) > {index} {{ $__v | update {index} {{ {inner_line} }} }} else {{ $__v }} }}"
+            r#"do {{ let __v = $in; let __t = ($__v | describe -d).type; if ($__t == "list" or $__t == "table") and ($__v | length) > {index} {{ $__v | update {index} {{ {inner_line} }} }} else {{ $__v }} }}"#
         ))),
         Step::Values {
             exclude,
@@ -1335,7 +1339,7 @@ fn step_stage(steps: &[Step], conversion: &Conversion) -> Result<Expr, SyntaxErr
                 )
             };
             Ok(Expr::Raw(format!(
-                "items {{|__k, __v| [$__k {val_expr}] }} | into record"
+                r#"do {{ let __v = $in; if ($__v | describe -d).type == "record" {{ $__v | items {{|__k, __v| [$__k {val_expr}] }} | into record }} else {{ $__v }} }}"#
             )))
         }
         Step::When { field, values } => {
@@ -1346,7 +1350,7 @@ fn step_stage(steps: &[Step], conversion: &Conversion) -> Result<Expr, SyntaxErr
                 .collect::<Vec<_>>()
                 .join(" or ");
             Ok(Expr::Raw(format!(
-                "do {{ let __v = $in; if ({key_lit} in $__v) {{ let __tag = ($__v | get {key_lit}); if {cond} {{ $__v | {inner_line} }} else {{ $__v }} }} else {{ $__v }} }}"
+                r#"do {{ let __v = $in; if ($__v | describe -d).type == "record" and ({key_lit} in $__v) {{ let __tag = ($__v | get {key_lit}); if {cond} {{ $__v | {inner_line} }} else {{ $__v }} }} else {{ $__v }} }}"#
             )))
         }
     }

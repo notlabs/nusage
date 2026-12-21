@@ -1527,6 +1527,108 @@ cmd "num-kb-fs" {
 """#
     }
 }
+
+cmd "implicit-items" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "items": {
+    "type": "integer",
+    "x-nu": {"type": "duration", "unit": "ms"}
+  }
+}
+"""#
+    }
+}
+
+cmd "implicit-prefix-items" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "prefixItems": [
+    {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+  ]
+}
+"""#
+    }
+}
+
+cmd "implicit-addl-props" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "additionalProperties": {
+    "type": "integer",
+    "x-nu": {"type": "duration", "unit": "ms"}
+  }
+}
+"""#
+    }
+}
+
+cmd "implicit-props" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "properties": {
+    "a": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}},
+    "opt": {"type": "string"}
+  }
+}
+"""#
+    }
+}
+
+cmd "implicit-props-req" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "required": ["a"],
+  "properties": {
+    "a": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+  }
+}
+"""#
+    }
+}
+
+cmd "nested-implicit-items" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "object",
+  "required": ["v"],
+  "properties": {
+    "v": {
+      "items": {
+        "type": "integer",
+        "x-nu": {"type": "duration", "unit": "ms"}
+      }
+    }
+  }
+}
+"""#
+    }
+}
+
+cmd "nested-implicit-props" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "type": "object",
+  "required": ["v"],
+  "properties": {
+    "v": {
+      "properties": {
+        "a": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}},
+        "opt": {"type": "string"}
+      }
+    }
+  }
+}
+"""#
+    }
+}
 "#####;
 
     let spec_path = dir.path().join("demo.usage.kdl");
@@ -2531,35 +2633,36 @@ cmd "num-kb-fs" {
         assert!(b_items[1].as_record().unwrap().is_empty(), "{cmd_name}");
     }
 
-    // Re-review #13 blocker 2: out-of-range integral and scaled floats reject with an overflow
-    // error in generated Nu 0.117 instead of silently saturating, while exact `i64::MIN`
-    // (`-9223372036854775808.0` and `-9223372036854775808`) still succeeds.
+    // Re-review #13/#14 blocker 1/2: out-of-range and inexact floats (`|f| >= 2^53`, including
+    // `-9223372036854775809`, `-9223372036854775809.0`, `-9223372036854775808.0`,
+    // `9223372036854775808.0`, and `9007199254740993.0`) reject in generated Nu 0.117 instead of
+    // silently rounding/saturating, while exact `i64` integers (`-9223372036854775808`,
+    // `9223372036854775807`) and exact floats strictly inside `(-2^53, 2^53)`
+    // (`9007199254740971.0`, `9007199254740970.0`) succeed identically.
     for (cmd_name, kind) in [
         ("demo unique-int-ns-dur", "duration"),
         ("demo unique-int-b-fs", "filesize"),
         ("demo unique-int-ns-dt", "datetime"),
     ] {
-        let fail_hi = run_module_cmd_raw(
-            &bin_dir,
-            &module_path,
-            cmd_name,
+        for bad_json in [
             "[9223372036854775808.0, 9223372036854775807]",
-        );
-        assert!(
-            !fail_hi.status.success(),
-            "{cmd_name} should reject 2^63 float instead of saturating"
-        );
-        let fail_lo =
-            run_module_cmd_raw(&bin_dir, &module_path, cmd_name, "[-9223372036854777856.0]");
-        assert!(
-            !fail_lo.status.success(),
-            "{cmd_name} should reject -2^63-2048 float instead of saturating"
-        );
+            "[-9223372036854777856.0]",
+            "[-9223372036854775809, 9223372036854775807]",
+            "[-9223372036854775809.0, 9223372036854775807]",
+            "[-9223372036854775808.0, 9223372036854775807]",
+            "[9007199254740993.0, 9007199254740992]",
+        ] {
+            let rej = run_module_cmd_raw(&bin_dir, &module_path, cmd_name, bad_json);
+            assert!(
+                !rej.status.success(),
+                "{cmd_name} should reject {bad_json} instead of rounding/saturating"
+            );
+        }
         let ok_min = run_module_cmd(
             &bin_dir,
             &module_path,
             cmd_name,
-            "[-9223372036854775808.0, 9223372036854775807]",
+            "[-9223372036854775808, 9223372036854775807]",
         );
         let items = ok_min.as_list().unwrap();
         match kind {
@@ -2579,6 +2682,48 @@ cmd "num-kb-fs" {
                 assert_eq!(
                     items[1].as_date().unwrap().to_rfc3339(),
                     "2262-04-11T23:47:16.854775807+00:00"
+                );
+            }
+            _ => unreachable!(),
+        }
+        let ok_safe_floats = run_module_cmd(
+            &bin_dir,
+            &module_path,
+            cmd_name,
+            "[9007199254740971.0, 9007199254740970.0]",
+        );
+        let safe_items = ok_safe_floats.as_list().unwrap();
+        match kind {
+            "duration" => {
+                assert_eq!(safe_items[0].as_duration().unwrap(), 9_007_199_254_740_971);
+                assert_eq!(safe_items[1].as_duration().unwrap(), 9_007_199_254_740_970);
+            }
+            "filesize" => {
+                assert_eq!(
+                    safe_items[0].as_filesize().unwrap().get(),
+                    9_007_199_254_740_971
+                );
+                assert_eq!(
+                    safe_items[1].as_filesize().unwrap().get(),
+                    9_007_199_254_740_970
+                );
+            }
+            "datetime" => {
+                assert_eq!(
+                    safe_items[0]
+                        .as_date()
+                        .unwrap()
+                        .timestamp_nanos_opt()
+                        .unwrap(),
+                    9_007_199_254_740_971
+                );
+                assert_eq!(
+                    safe_items[1]
+                        .as_date()
+                        .unwrap()
+                        .timestamp_nanos_opt()
+                        .unwrap(),
+                    9_007_199_254_740_970
                 );
             }
             _ => unreachable!(),
@@ -2638,6 +2783,176 @@ cmd "num-kb-fs" {
             .unwrap()
             .get(),
         1_500
+    );
+
+    // Re-review #14 blocker 3: implicit untyped container schemas (`items`, `prefixItems`,
+    // `additionalProperties`, `properties`, and nested inside a required property) pass valid
+    // scalars (`42`, `"ok"`, `true`, `null`) through untouched in generated Nu 0.117 while
+    // converting matching container values identically to the CLI.
+    for cmd_name in [
+        "demo implicit-items",
+        "demo implicit-prefix-items",
+        "demo implicit-addl-props",
+        "demo implicit-props",
+        "demo implicit-props-req",
+    ] {
+        assert_eq!(
+            run_module_cmd(&bin_dir, &module_path, cmd_name, "42")
+                .as_int()
+                .unwrap(),
+            42,
+            "{cmd_name} should leave 42 untouched"
+        );
+        assert_eq!(
+            run_module_cmd(&bin_dir, &module_path, cmd_name, r#""ok""#)
+                .as_str()
+                .unwrap(),
+            "ok",
+            "{cmd_name} should leave \"ok\" untouched"
+        );
+        assert!(
+            run_module_cmd(&bin_dir, &module_path, cmd_name, "null").is_nothing(),
+            "{cmd_name} should leave null untouched"
+        );
+    }
+    assert_eq!(
+        run_module_cmd(&bin_dir, &module_path, "demo implicit-items", "[42]")
+            .as_list()
+            .unwrap()[0]
+            .as_duration()
+            .unwrap(),
+        42_000_000
+    );
+    assert_eq!(
+        run_module_cmd(&bin_dir, &module_path, "demo implicit-prefix-items", "[42]")
+            .as_list()
+            .unwrap()[0]
+            .as_duration()
+            .unwrap(),
+        42_000_000
+    );
+    assert_eq!(
+        run_module_cmd(
+            &bin_dir,
+            &module_path,
+            "demo implicit-addl-props",
+            r#"{"k": 42}"#
+        )
+        .as_record()
+        .unwrap()["k"]
+            .as_duration()
+            .unwrap(),
+        42_000_000
+    );
+    assert_eq!(
+        run_module_cmd(
+            &bin_dir,
+            &module_path,
+            "demo implicit-props",
+            r#"{"a": 42}"#
+        )
+        .as_record()
+        .unwrap()["a"]
+            .as_duration()
+            .unwrap(),
+        42_000_000
+    );
+    assert!(
+        run_module_cmd(&bin_dir, &module_path, "demo implicit-props", "{}")
+            .as_record()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        run_module_cmd(
+            &bin_dir,
+            &module_path,
+            "demo implicit-props-req",
+            r#"{"a": 42}"#
+        )
+        .as_record()
+        .unwrap()["a"]
+            .as_duration()
+            .unwrap(),
+        42_000_000
+    );
+    assert!(
+        !run_module_cmd_raw(&bin_dir, &module_path, "demo implicit-props-req", "{}")
+            .status
+            .success(),
+        "empty record violates required `a` on implicit-props-req"
+    );
+
+    // Nested inside a required object property (`{"v": 42}`, `{"v": "ok"}`, `{"v": [42]}`,
+    // `{"v": {"a": 42}}`, `{"v": {}}`).
+    assert_eq!(
+        run_module_cmd(
+            &bin_dir,
+            &module_path,
+            "demo nested-implicit-items",
+            r#"{"v": 42}"#
+        )
+        .as_record()
+        .unwrap()["v"]
+            .as_int()
+            .unwrap(),
+        42
+    );
+    assert_eq!(
+        run_module_cmd(
+            &bin_dir,
+            &module_path,
+            "demo nested-implicit-items",
+            r#"{"v": "ok"}"#
+        )
+        .as_record()
+        .unwrap()["v"]
+            .as_str()
+            .unwrap(),
+        "ok"
+    );
+    assert_eq!(
+        run_module_cmd(
+            &bin_dir,
+            &module_path,
+            "demo nested-implicit-items",
+            r#"{"v": [42]}"#
+        )
+        .as_record()
+        .unwrap()["v"]
+            .as_list()
+            .unwrap()[0]
+            .as_duration()
+            .unwrap(),
+        42_000_000
+    );
+    assert_eq!(
+        run_module_cmd(
+            &bin_dir,
+            &module_path,
+            "demo nested-implicit-props",
+            r#"{"v": 42}"#
+        )
+        .as_record()
+        .unwrap()["v"]
+            .as_int()
+            .unwrap(),
+        42
+    );
+    assert_eq!(
+        run_module_cmd(
+            &bin_dir,
+            &module_path,
+            "demo nested-implicit-props",
+            r#"{"v": {"a": 42}}"#
+        )
+        .as_record()
+        .unwrap()["v"]
+            .as_record()
+            .unwrap()["a"]
+            .as_duration()
+            .unwrap(),
+        42_000_000
     );
 }
 
@@ -4027,26 +4342,42 @@ fn schema_value_cli_enforces_all_soundness_boundaries() {
         }
     }
 
-    // Re-review #13 blocker 2: `nus schema-value --from-json` rejects out-of-range floats
-    // (`9223372036854775808.0` and scaled overflows) instead of saturating, while accepting exact
-    // `i64::MIN` (`-9223372036854775808.0`).
+    // Re-review #13/#14 blocker 1/2: `nus schema-value --from-json` rejects out-of-range and
+    // inexact floats (`|f| >= 2^53`, including `-9223372036854775809`, `-9223372036854775809.0`,
+    // `-9223372036854775808.0`, `9223372036854775808.0`, and `9007199254740993.0`), while
+    // accepting exact `i64::MIN`/`i64::MAX` integers and exact floats strictly inside
+    // `(-2^53, 2^53)`.
     for (ty, unit) in [("duration", "ns"), ("filesize", "b"), ("datetime", "ns")] {
         let s = format!(
             r#"{{"type":"array","uniqueItems":true,"items":{{"type":"integer","x-nu":{{"type":"{ty}","unit":"{unit}"}}}}}}"#
         );
-        let rej = run_schema_value_from_json(&s, "[9223372036854775808.0, 9223372036854775807]");
-        assert_eq!(
-            rej.status.code(),
-            Some(1),
-            "{ty}/{unit} expected rejection, stdout={}, stderr={}",
-            String::from_utf8_lossy(&rej.stdout),
-            String::from_utf8_lossy(&rej.stderr)
-        );
-        let ok = run_schema_value_from_json(&s, "[-9223372036854775808.0, 9223372036854775807]");
+        for bad_json in [
+            "[9223372036854775808.0, 9223372036854775807]",
+            "[-9223372036854775809, 9223372036854775807]",
+            "[-9223372036854775809.0, 9223372036854775807]",
+            "[-9223372036854775808.0, 9223372036854775807]",
+            "[9007199254740993.0, 9007199254740992]",
+        ] {
+            let rej = run_schema_value_from_json(&s, bad_json);
+            assert_eq!(
+                rej.status.code(),
+                Some(1),
+                "{ty}/{unit} expected rejection for {bad_json}, stdout={}, stderr={}",
+                String::from_utf8_lossy(&rej.stdout),
+                String::from_utf8_lossy(&rej.stderr)
+            );
+        }
+        let ok_int = run_schema_value_from_json(&s, "[-9223372036854775808, 9223372036854775807]");
         assert!(
-            ok.status.success(),
-            "{ty}/{unit} i64::MIN failed: {}",
-            String::from_utf8_lossy(&ok.stderr)
+            ok_int.status.success(),
+            "{ty}/{unit} exact i64::MIN failed: {}",
+            String::from_utf8_lossy(&ok_int.stderr)
+        );
+        let ok_float = run_schema_value_from_json(&s, "[9007199254740971.0, 9007199254740970.0]");
+        assert!(
+            ok_float.status.success(),
+            "{ty}/{unit} safe floats failed: {}",
+            String::from_utf8_lossy(&ok_float.stderr)
         );
     }
     let ms_overflow_schema = r#"{"type":"number","x-nu":{"type":"duration","unit":"ms"}}"#;
@@ -4149,5 +4480,115 @@ fn schema_value_cli_enforces_all_soundness_boundaries() {
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&ok_num_frac.stdout).unwrap(),
         serde_json::json!([1.5, null])
+    );
+
+    // Re-review #14 blocker 2: enclosing container `enum` and `const` cannot be bypassed via lossy
+    // float division on `type: ["number", "null"]` `x-nu` leaves (`filesize`, `duration`,
+    // `datetime`), while exact fractional encodings (`1.5sec`, `1.25kB`, `1.001kB`) succeed.
+    let fs_arr_enum = r#"{"type":"array","items":{"type":["number","null"],"x-nu":{"type":"filesize","unit":"kB"}},"enum":[[9007199254740970,null]]}"#;
+    assert_eq!(
+        run_schema_value(fs_arr_enum, "[9007199254740971001b, null]")
+            .status
+            .code(),
+        Some(1)
+    );
+    assert!(
+        run_schema_value(fs_arr_enum, "[9007199254740970000b, null]")
+            .status
+            .success()
+    );
+
+    let dur_arr_const = r#"{"type":"array","items":{"type":["number","null"],"x-nu":{"type":"duration","unit":"us"}},"const":[9007199254740970,null]}"#;
+    assert_eq!(
+        run_schema_value(dur_arr_const, "[9007199254740971001ns, null]")
+            .status
+            .code(),
+        Some(1)
+    );
+    assert!(
+        run_schema_value(dur_arr_const, "[9007199254740970000ns, null]")
+            .status
+            .success()
+    );
+
+    let dt_obj_const = r#"{"type":"object","required":["at"],"properties":{"at":{"type":["number","null"],"x-nu":{"type":"datetime","unit":"us"}}},"const":{"at":9007199254740970}}"#;
+    assert_eq!(
+        run_schema_value(dt_obj_const, "{at: 2255-06-05T23:47:34.740971001+00:00}")
+            .status
+            .code(),
+        Some(1)
+    );
+    assert!(
+        run_schema_value(dt_obj_const, "{at: 2255-06-05T23:47:34.740970+00:00}")
+            .status
+            .success()
+    );
+
+    let sec_num = r#"{"type":"number","x-nu":{"type":"duration","unit":"sec"}}"#;
+    let ok_sec = run_schema_value(sec_num, "1500ms");
+    assert!(ok_sec.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_sec.stdout).unwrap(),
+        serde_json::json!(1.5)
+    );
+    let kb_num = r#"{"type":"number","x-nu":{"type":"filesize","unit":"kB"}}"#;
+    let ok_kb1 = run_schema_value(kb_num, "1250b");
+    assert!(ok_kb1.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_kb1.stdout).unwrap(),
+        serde_json::json!(1.25)
+    );
+    let ok_kb2 = run_schema_value(kb_num, "1001b");
+    assert!(ok_kb2.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok_kb2.stdout).unwrap(),
+        serde_json::json!(1.001)
+    );
+
+    // Re-review #14 blocker 3: CLI `--from-json` parity on implicit untyped containers (`items`,
+    // `prefixItems`, `additionalProperties`, `properties`, and nested inside a required property).
+    for schema in [
+        r#"{"items":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}}"#,
+        r#"{"prefixItems":[{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}]}"#,
+        r#"{"additionalProperties":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}}"#,
+        r#"{"properties":{"a":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}},"opt":{"type":"string"}}}"#,
+    ] {
+        let out_int = run_schema_value_from_json(schema, "42");
+        assert!(out_int.status.success(), "{schema}");
+        assert_eq!(String::from_utf8_lossy(&out_int.stdout).trim(), "42");
+        let out_str = run_schema_value_from_json(schema, r#""ok""#);
+        assert!(out_str.status.success(), "{schema}");
+        assert_eq!(
+            nuon::from_nuon(String::from_utf8_lossy(&out_str.stdout).trim(), None)
+                .unwrap()
+                .as_str()
+                .unwrap(),
+            "ok"
+        );
+    }
+    let nested_schema = r#"{"type":"object","required":["v"],"properties":{"v":{"items":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}}}}"#;
+    let nested_scalar = run_schema_value_from_json(nested_schema, r#"{"v":42}"#);
+    assert!(nested_scalar.status.success());
+    assert_eq!(
+        nuon::from_nuon(String::from_utf8_lossy(&nested_scalar.stdout).trim(), None)
+            .unwrap()
+            .as_record()
+            .unwrap()["v"]
+            .as_int()
+            .unwrap(),
+        42
+    );
+    let nested_list = run_schema_value_from_json(nested_schema, r#"{"v":[42]}"#);
+    assert!(nested_list.status.success());
+    assert_eq!(
+        nuon::from_nuon(String::from_utf8_lossy(&nested_list.stdout).trim(), None)
+            .unwrap()
+            .as_record()
+            .unwrap()["v"]
+            .as_list()
+            .unwrap()[0]
+            .as_duration()
+            .unwrap(),
+        42_000_000
     );
 }

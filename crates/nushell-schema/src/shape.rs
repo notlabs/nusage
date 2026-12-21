@@ -643,6 +643,28 @@ impl Place {
         }
     }
 
+    /// The same place inside an untyped container schema (`properties`, `additionalProperties`, `patternProperties`, `items`, or `prefixItems` without an explicit constraining `type`): scalars and other JSON types remain valid, so no optional-field `Fill` may be emitted and every conversion beneath it must navigate with explicit runtime-guarded `Step`s.
+    fn untyped_container(&self) -> Self {
+        Place {
+            path: self.path.clone(),
+            in_list: true,
+            in_union: self.in_union,
+            in_undiscriminated_union: self.in_undiscriminated_union,
+            in_unfilled_optional: self.in_unfilled_optional,
+            in_unique_array: self.in_unique_array,
+            in_opaque_ref: self.in_opaque_ref,
+            nullable: self.nullable.clone(),
+            tables: self.tables.clone(),
+            steps: self.steps.clone(),
+            needs_steps: true,
+            container_literals: self.container_literals.clone(),
+            branch_container_literals: self.branch_container_literals.clone(),
+            uncond_subschemas: self.uncond_subschemas.clone(),
+            branch_subschemas: self.branch_subschemas.clone(),
+            presence_subschemas: self.presence_subschemas.clone(),
+        }
+    }
+
     /// The same place, as one member of an undiscriminated union of several shapes sees it.
     fn undiscriminated_member(&self) -> Self {
         Place {
@@ -1084,16 +1106,40 @@ impl Reader<'_> {
                 place: place.describe(),
                 ty: other.to_string(),
             }),
-            None if merged.properties.is_some()
-                || merged.has_additional_properties
-                || merged.has_pattern_properties =>
-            {
-                self.object(merged, place)
+            None => {
+                let has_obj = merged.properties.is_some()
+                    || merged.has_additional_properties
+                    || merged.has_pattern_properties;
+                let has_arr = merged.items.is_some() || merged.prefix_items.is_some();
+                if has_obj || has_arr {
+                    let untyped_place = place.untyped_container();
+                    if has_obj {
+                        let fills_len = self.fills.len();
+                        let convs_len = self.conversions.len();
+                        match self.object(merged, &untyped_place) {
+                            Ok(_) => {}
+                            Err(Error::Unsatisfiable { .. }) => {
+                                self.fills.truncate(fills_len);
+                                self.conversions.truncate(convs_len);
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    if has_arr {
+                        let fills_len = self.fills.len();
+                        let convs_len = self.conversions.len();
+                        match self.array(merged, &untyped_place) {
+                            Ok(_) => {}
+                            Err(Error::Unsatisfiable { .. }) => {
+                                self.fills.truncate(fills_len);
+                                self.conversions.truncate(convs_len);
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
+                Ok("any".to_string())
             }
-            None if merged.items.is_some() || merged.prefix_items.is_some() => {
-                self.array(merged, place)
-            }
-            None => Ok("any".to_string()),
         }
     }
 
@@ -2924,8 +2970,8 @@ impl Reader<'_> {
     ) -> Option<(String, Vec<Option<Vec<Json>>>)> {
         for &idx in non_null_indices {
             let m = &members[idx].merged;
-            let is_obj =
-                m.ty.as_ref().and_then(Json::as_str) == Some("object") || m.properties.is_some();
+            let is_obj = m.ty.as_ref().and_then(Json::as_str) == Some("object")
+                || (m.properties.is_some() && m.items.is_none() && m.prefix_items.is_none());
             if !is_obj {
                 return None;
             }
@@ -5063,10 +5109,14 @@ impl Reader<'_> {
             return false;
         }
         match &merged.ty {
-            None => {}
             Some(Json::String(s)) if s == "object" => {}
             Some(Json::Array(arr))
                 if !arr.is_empty() && arr.iter().all(|v| v.as_str() == Some("object")) => {}
+            None if merged.const_value.as_ref().is_some_and(Json::is_object)
+                || merged
+                    .enum_values
+                    .as_ref()
+                    .is_some_and(|en| !en.is_empty() && en.iter().all(Json::is_object)) => {}
             _ => return false,
         }
         if let Some(en) = &merged.enum_values
@@ -5499,7 +5549,7 @@ fn is_safe_exact_integer_json(v: &Json) -> bool {
         return u <= MAX_SAFE_INT_I64 as u64;
     }
     n.as_f64().is_some_and(|f| {
-        f.is_finite() && f.fract() == 0.0 && (-MAX_SAFE_INT_F64..=MAX_SAFE_INT_F64).contains(&f)
+        f.is_finite() && f.fract() == 0.0 && f > -MAX_SAFE_INT_F64 && f < MAX_SAFE_INT_F64
     })
 }
 
@@ -8997,5 +9047,152 @@ mod tests {
             "{:?}",
             s_uncond.fills
         );
+    }
+
+    #[test]
+    fn re_review_14_implicit_untyped_containers_and_safe_float_bounds() {
+        // Blocker 3: untyped container schemas (`items`, `prefixItems`, `additionalProperties`,
+        // `properties`) without a constraining `type` permit arbitrary scalars (`42`, `"ok"`,
+        // `null`, `true`, `{}` / `[]`), so their type widens to `any`, no unguarded optional
+        // `Fill` is emitted, and every conversion navigates through explicit guarded `Step`s.
+        for (schema_src, expected_steps) in [
+            (
+                r#"{"items":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}}"#,
+                vec![Step::Each { from: 0 }],
+            ),
+            (
+                r#"{"prefixItems":[{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}]}"#,
+                vec![Step::Index { index: 0 }],
+            ),
+            (
+                r#"{"additionalProperties":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}}"#,
+                vec![Step::Values {
+                    exclude: Vec::new(),
+                    exclude_patterns: Vec::new(),
+                }],
+            ),
+            (
+                r#"{"properties":{"a":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}},"opt":{"type":"string"}}}"#,
+                vec![Step::Field {
+                    name: "a".into(),
+                    optional: true,
+                }],
+            ),
+            (
+                r#"{"required":["a"],"properties":{"a":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}},"opt":{"type":"string"}}}"#,
+                vec![Step::Field {
+                    name: "a".into(),
+                    optional: false,
+                }],
+            ),
+            (
+                r#"{"items":{"type":"object","required":["a"],"properties":{"a":{"type":"integer","x-nu":{"type":"duration","unit":"ms"}},"opt":{"type":"string"}}}}"#,
+                vec![
+                    Step::Each { from: 0 },
+                    Step::Field {
+                        name: "a".into(),
+                        optional: false,
+                    },
+                ],
+            ),
+        ] {
+            let s = shape(schema_src).unwrap();
+            assert_eq!(s.ty.0, "any", "{schema_src}");
+            assert!(s.fills.is_empty(), "{schema_src}: {:?}", s.fills);
+            assert_eq!(s.conversions.len(), 1, "{schema_src}");
+            assert_eq!(s.conversions[0].steps, expected_steps, "{schema_src}");
+        }
+
+        // Combined untyped `properties` + `items` preserves both conversions with `any` type.
+        let both = shape(
+            r#"{
+                "properties": {"a": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}},
+                "items": {"type": "integer", "x-nu": {"type": "filesize", "unit": "b"}}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(both.ty.0, "any");
+        assert!(both.fills.is_empty());
+        assert_eq!(both.conversions.len(), 2);
+        assert_eq!(
+            both.conversions[0].steps,
+            vec![Step::Field {
+                name: "a".into(),
+                optional: true
+            }]
+        );
+        assert_eq!(both.conversions[1].steps, vec![Step::Each { from: 0 }]);
+
+        // Nested untyped container inside a required object property widens the property to `any`
+        // without fills and prefixes conversions with `Step::Field`.
+        let nested_items = shape(
+            r#"{
+                "type": "object",
+                "required": ["v"],
+                "properties": {
+                    "v": {"items": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}}
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(nested_items.ty.0, "record<v: any>");
+        assert!(nested_items.fills.is_empty());
+        assert_eq!(
+            nested_items.conversions[0].steps,
+            vec![
+                Step::Field {
+                    name: "v".into(),
+                    optional: false
+                },
+                Step::Each { from: 0 }
+            ]
+        );
+
+        // Typed `array` whose `items` is an untyped `properties` schema stays `list<any>` (never
+        // `table<...>`) and emits no fills.
+        let arr_untyped_obj = shape(
+            r#"{
+                "type": "array",
+                "items": {
+                    "properties": {
+                        "a": {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}},
+                        "opt": {"type": "string"}
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(arr_untyped_obj.ty.0, "list<any>");
+        assert!(arr_untyped_obj.fills.is_empty());
+        assert_eq!(
+            arr_untyped_obj.conversions[0].steps,
+            vec![
+                Step::Each { from: 0 },
+                Step::Field {
+                    name: "a".into(),
+                    optional: true
+                }
+            ]
+        );
+
+        // Untyped optional-only `properties` emits no fill.
+        let untyped_opt = shape(r#"{"properties":{"opt":{"type":"string"}}}"#).unwrap();
+        assert_eq!(untyped_opt.ty.0, "any");
+        assert!(untyped_opt.fills.is_empty());
+
+        // Blocker 1 helper consistency: float `±2^53` is NOT a safe exact integer literal, while
+        // integer `±2^53` is.
+        let float_2_53 = shape(
+            r#"{"type":"number","const":9007199254740992.0,"x-nu":{"type":"filesize","unit":"b"}}"#,
+        )
+        .unwrap();
+        assert_eq!(float_2_53.ty.0, "number");
+        assert!(float_2_53.conversions.is_empty());
+        let int_2_53 = shape(
+            r#"{"type":"number","const":9007199254740992,"x-nu":{"type":"filesize","unit":"b"}}"#,
+        )
+        .unwrap();
+        assert_eq!(int_2_53.ty.0, "filesize");
+        assert_eq!(int_2_53.conversions.len(), 1);
     }
 }
