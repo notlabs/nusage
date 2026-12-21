@@ -682,12 +682,16 @@ impl Observe {
             } else {
                 explain(&self.args).map_err(|e| e.to_string())?
             };
-            if draft.is_some()
-                && (report["valid"] == false
-                    || report["fallbacks_applied"] != true
-                    || !report["builtin"].is_null())
+            if report["valid"] == false
+                || report["fallbacks_applied"] != true
+                || !report["builtin"].is_null()
             {
-                return Err(format!("invalid draft: {}", report["diagnostics"]));
+                let label = if draft.is_some() {
+                    "invalid draft"
+                } else {
+                    "invalid wrapper arguments"
+                };
+                return Err(format!("{label}: {}", report["diagnostics"]));
             }
             let argv: Vec<String> = serde_json::from_value(report["argv"].clone())
                 .map_err(|why| format!("missing wrapper argv: {why}"))?;
@@ -698,21 +702,15 @@ impl Observe {
                 return Err("wrapper spec declares no executable `bin`".into());
             }
             if let Some(mapping) = mapping {
-                if report["valid"] == false
-                    || report["fallbacks_applied"] != true
-                    || !report["builtin"].is_null()
-                {
-                    return Err(format!(
-                        "invalid wrapper arguments: {}",
-                        report["diagnostics"]
-                    ));
-                }
+                // Validation context is for draft validation only; live execution
+                // resolves defaults and environment variables against the live environment.
+                let live = crate::SpecContext::default();
                 return crate::observe::prepare_protocol_wrapper(
                     &self.target,
                     &self.overlay,
                     mapping,
                     &argv,
-                    &facts,
+                    &live,
                     options.stdin_null,
                 );
             }

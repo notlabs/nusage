@@ -999,6 +999,29 @@ cmd "ls" {
     assert_eq!(event["event"], "finished");
     assert_eq!(event["failure"]["kind"], "validation");
     assert!(!dir.join("invoked").exists());
+
+    // 4. Invalid direct binary wrapper arguments also fail pre-spawn and never run the binary.
+    let _ = fs::remove_file(dir.join("invoked"));
+    let invalid = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args([
+            "observe",
+            "--overlay",
+            "wraptool.overlay.kdl",
+            "wraptool.usage.kdl",
+            "--",
+            "ls",
+            "not-an-int",
+        ])
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success(), "{invalid:?}");
+    let event: Value = serde_json::from_slice(&invalid.stdout).unwrap();
+    assert_eq!(event["event"], "finished");
+    assert_eq!(event["reason"], "validation");
+    assert_eq!(event["failure"]["kind"], "validation");
+    assert!(!dir.join("invoked").exists());
 }
 
 #[test]
@@ -1110,4 +1133,174 @@ fn observe_runs_http_kdl_wrapper_and_draft() {
     let body: Value = serde_json::from_slice(&stream(&evs, "stdout")).unwrap();
     assert_eq!(body[0]["id"], 1);
     server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn cancellation_kills_same_group_descendant_after_leader_exits_and_pipes_close() {
+    use nix::{
+        errno::Errno,
+        sys::signal::{Signal, kill},
+        unistd::Pid,
+    };
+    use std::{
+        io::{BufRead, BufReader},
+        time::{Duration, Instant},
+    };
+    let Some((dir, mut cmd)) = project(
+        "group-kill",
+        r#"exec sh -c 'sh -c "trap \"\" TERM; exec >/dev/null 2>&1; echo \$\$ > child.pid.tmp; mv child.pid.tmp child.pid; exec sleep 10" & while [ ! -f child.pid ]; do sleep 0.01; done; trap "exit 0" TERM; echo ready; sleep 20 & wait'"#,
+    ) else {
+        return;
+    };
+    let mut observer = cmd
+        .args(["--grace-ms", "150", "--timeout-ms", "15000", "run.nu"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(observer.stdout.take().unwrap())
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap());
+    assert_eq!(reader.next().unwrap()["event"], "started");
+    let first_out = reader.next().unwrap();
+    assert_eq!(first_out["event"], "stdout", "{first_out}");
+
+    let child_pid = Pid::from_raw(
+        fs::read_to_string(dir.path().join("child.pid"))
+            .unwrap()
+            .trim()
+            .parse::<i32>()
+            .unwrap(),
+    );
+    assert!(
+        kill(child_pid, None).is_ok(),
+        "descendant should be alive before cancellation"
+    );
+
+    let before = Instant::now();
+    kill(Pid::from_raw(observer.id() as i32), Signal::SIGTERM).unwrap();
+    let rest: Vec<Value> = reader.collect();
+    let elapsed = before.elapsed();
+    let status = observer.wait().unwrap();
+
+    // Wait briefly for init/subreaper to reap the SIGKILLed descendant.
+    let reap_deadline = Instant::now() + Duration::from_millis(500);
+    let mut dead = false;
+    while Instant::now() < reap_deadline {
+        if matches!(kill(child_pid, None), Err(Errno::ESRCH)) {
+            dead = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if !dead {
+        let _ = kill(child_pid, Signal::SIGKILL);
+    }
+    assert!(
+        dead,
+        "same-group descendant {child_pid} survived cancellation after leader exited"
+    );
+    assert_eq!(status.code(), Some(143));
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    let finished = rest.last().unwrap();
+    assert_eq!(finished["event"], "finished");
+    assert_eq!(finished["reason"], "terminate");
+    assert_eq!(finished["output_incomplete"], false);
+}
+
+#[test]
+fn observe_protocol_wrapper_draft_context_does_not_leak_into_live_execution() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+    };
+    let Some(nu) = installed_nu() else {
+        return;
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut req_line = String::new();
+        reader.read_line(&mut req_line).unwrap();
+        loop {
+            let mut hdr = String::new();
+            reader.read_line(&mut hdr).unwrap();
+            if hdr.trim().is_empty() {
+                break;
+            }
+        }
+        let body = r#"{"ok":true}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        reader.get_mut().write_all(resp.as_bytes()).unwrap();
+        req_line
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("ctxapi.usage.kdl"),
+        r#"name "ctxapi"
+bin "ctxapi"
+cmd "ping" {
+    flag (int)"--limit <n>" env="CTXAPI_LIMIT" required=#true
+    output "json" framing="json" default=#true
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("ctxapi.http.kdl"),
+        r#"base "http://127.0.0.1:0"
+cmd "ping" method="get" path="/ping" {
+    query "limit" flag="limit"
+}
+"#,
+    )
+    .unwrap();
+
+    let nus_dir = Path::new(env!("CARGO_BIN_EXE_nus"))
+        .parent()
+        .unwrap()
+        .to_owned();
+    let nu_dir = Path::new(nu).parent().unwrap().to_owned();
+    let path = std::env::join_paths(
+        [nus_dir, nu_dir]
+            .into_iter()
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let cache = tempfile::tempdir().unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .env("XDG_CACHE_HOME", cache.path())
+        .env("CTXAPI_URL", &url)
+        .env("CTXAPI_LIMIT", "7")
+        .args([
+            "observe",
+            "--http",
+            "ctxapi.http.kdl",
+            "--draft-json",
+            r#"{"version":1,"command":["ping"],"fields":[]}"#,
+            "--context-json",
+            r#"{"usage_env":{"CTXAPI_LIMIT":"99"}}"#,
+            "ctxapi.usage.kdl",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let evs = events(&out.stdout);
+    let body: Value = serde_json::from_slice(&stream(&evs, "stdout")).unwrap();
+    assert_eq!(body["ok"], true);
+    let req_line = server.join().unwrap();
+    assert!(
+        req_line.contains("/ping?limit=7 "),
+        "validation context leaked into live HTTP wrapper request: {req_line:?}"
+    );
 }

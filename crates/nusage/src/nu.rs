@@ -249,6 +249,10 @@ mod tests {
             Some(words("-c --lsp"))
         );
         assert_eq!(
+            lsp_requested(&words("-c --lsp -n --lsp")),
+            Some(words("-c --lsp -n"))
+        );
+        assert_eq!(
             lsp_requested(&words("--lsp -c --lsp")),
             Some(words("-c --lsp"))
         );
@@ -260,6 +264,9 @@ mod tests {
             lsp_requested(&words("--lsp -- script.nu --lsp")),
             Some(words("-- script.nu --lsp"))
         );
+        assert_eq!(lsp_requested(&words("-- --lsp")), None);
+        // Nushell rejects `--lsp=true` itself; forward it to `nu` to refuse.
+        assert_eq!(lsp_requested(&words("--lsp=true")), None);
         assert_eq!(
             lsp_requested(&words("--plugins a --plugins b --lsp")),
             Some(words("--plugins a --plugins b"))

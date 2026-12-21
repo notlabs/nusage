@@ -5,7 +5,6 @@
 //! - Script shim + `nus` interpreter enforcement of `#USAGE nusage-input`
 //! - Explicit distinction between `PipelineInput::Absent` and `PipelineInput::Present { value: null }` and rejection of undeclared `$in` as a pure/closed input.
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -59,8 +58,10 @@ fn run_nu(script: &str, extra_path: &[&Path]) -> std::process::Output {
         .unwrap()
 }
 
+#[cfg(unix)]
 #[test]
 fn binary_nusage_input_via_replaces_schema_jsonl_encode_and_errors_live() {
+    use std::os::unix::fs::PermissionsExt;
     if find_nu().is_none() {
         eprintln!("skipped: nu is not available");
         return;

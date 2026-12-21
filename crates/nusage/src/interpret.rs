@@ -820,7 +820,7 @@ pub(crate) fn usage_record(
     usage_record_in(command, parsed, None, None)
 }
 
-fn usage_record_in(
+pub(crate) fn usage_record_in(
     command: &nusage_model::Command,
     parsed: &ParseOutput,
     tree: Option<&nusage_model::CommandTree>,

@@ -4567,6 +4567,31 @@ $usage | to nuon
         8000
     );
 
+    // `explain` must produce the exact same typed `$usage` record as `parse` and runtime.
+    let explained = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(&dir)
+        .args(["explain", "mod.nu", "--"])
+        .args(&args)
+        .output()
+        .unwrap();
+    assert!(explained.status.success(), "{explained:?}");
+    let report: serde_json::Value = serde_json::from_slice(&explained.stdout).unwrap();
+    assert_eq!(report["valid"], true, "{report}");
+    let expected_json = nusage_plugin::value::to_json(&record).unwrap();
+    assert_eq!(report["usage"], expected_json, "{report}");
+    assert_eq!(report["usage"]["flags"]["port"], 8080);
+    assert_eq!(report["usage"]["flags"]["hidden_count"], 9);
+
+    let bad_explained = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(&dir)
+        .args(["explain", "mod.nu", "--", "--port", "nope", "sub"])
+        .output()
+        .unwrap();
+    assert!(bad_explained.status.success(), "{bad_explained:?}");
+    let bad_report: serde_json::Value = serde_json::from_slice(&bad_explained.stdout).unwrap();
+    assert_eq!(bad_report["valid"], false, "{bad_report}");
+    assert!(bad_report["usage"].is_null(), "{bad_report}");
+
     // Invalid types on ancestor non-global or hidden flags are rejected rather than passed as strings.
     for bad in [
         &["--port", "nope", "sub"][..],

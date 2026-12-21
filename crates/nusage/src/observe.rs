@@ -33,7 +33,6 @@ pub(crate) struct Options {
 }
 
 impl Options {
-    #[cfg(unix)]
     fn grace(self) -> Duration {
         self.grace_ms
             .map(Duration::from_millis)
@@ -111,7 +110,8 @@ pub(crate) fn prepare_protocol_wrapper(
         .iter()
         .find(|candidate| candidate.path == selected)
         .ok_or_else(|| format!("no command for `{selected}`"))?;
-    let record = crate::interpret::usage_record(command, &parsed)?;
+    let record =
+        crate::interpret::usage_record_in(command, &parsed, Some(&tree), Some(&assembled.headers))?;
     let module_text =
         crate::generate_with(source, None, overlays, Some(mapping)).map_err(|e| e.to_string())?;
     let module_file = written_wrapper(&tree.bin, &module_text)
@@ -333,9 +333,38 @@ enum Cancellation {
     Timeout,
 }
 
-#[cfg(unix)]
 const SIGNAL_GRACE: Duration = Duration::from_millis(250);
 const DRAIN_LIMIT: Duration = Duration::from_millis(250);
+const GROUP_PROBE_INTERVAL: Duration = Duration::from_millis(10);
+
+#[cfg(unix)]
+fn group_exists(pgid: Option<u32>) -> bool {
+    let Some(pgid) = pgid.and_then(|id| i32::try_from(id).ok()) else {
+        return false;
+    };
+    matches!(
+        nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), None),
+        Ok(()) | Err(nix::errno::Errno::EPERM)
+    )
+}
+
+#[cfg(not(unix))]
+fn group_exists(_pgid: Option<u32>) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn kill_group(pgid: Option<u32>) {
+    if let Some(pgid) = pgid.and_then(|id| i32::try_from(id).ok()) {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pgid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_group(_pgid: Option<u32>) {}
 
 /// Buffered JSONL event writer that reuses one `tokio::io::Stdout` handle and line buffer.
 struct EventSink {
@@ -466,17 +495,20 @@ async fn forward(
     } else {
         terminal::give_to(child)?
     };
+    let pgid = child.id();
     let mut stdout = child.stdout().take().expect("piped stdout");
     let mut stderr = child.stderr().take().expect("piped stderr");
     // Keep at most one write in flight. Backpressure pauses both reads, but
     // the same write stays pinned while we supervise and reap the group.
     let mut sink_slot: Option<EventSink> = None;
-    let mut write = pin!(sink.emit(json!({"event": "started", "pid": child.id()})));
+    let mut write = pin!(sink.emit(json!({"event": "started", "pid": pgid})));
     let mut writing = true;
     let mut cancel = pin!(cancel);
     let mut cancelled = None;
     let mut deadline = pin!(sleep(Duration::ZERO));
     let mut deadline_active = false;
+    let mut group_kill_pending = false;
+    let mut group_probe = pin!(sleep(Duration::ZERO));
     let mut stopped = None;
     let (mut out, mut err) = ([0; 8192], [0; 8192]);
     let (mut stdout_bytes, mut stderr_bytes) = (0_u64, 0_u64);
@@ -484,7 +516,10 @@ async fn forward(
 
     let status = loop {
         let drained = !out_open && !err_open;
-        if drained && let Some(status) = stopped {
+        if drained
+            && !group_kill_pending
+            && let Some(status) = stopped
+        {
             break status;
         }
         let (event, bytes, total) = tokio::select! {
@@ -494,11 +529,34 @@ async fn forward(
                 {
                     terminal = None;
                 }
+                if cancelled.is_some() && group_exists(pgid) {
+                    group_kill_pending = true;
+                    if !deadline_active {
+                        deadline.set(sleep(options.grace()));
+                        deadline_active = true;
+                    }
+                    group_probe.set(sleep(GROUP_PROBE_INTERVAL));
+                    continue;
+                }
                 if drained {
                     deadline_active = false;
                 } else {
                     deadline.set(sleep(options.drain()));
                     deadline_active = true;
+                }
+                continue;
+            }
+            _ = &mut group_probe, if group_kill_pending => {
+                if group_exists(pgid) {
+                    group_probe.set(sleep(GROUP_PROBE_INTERVAL));
+                } else {
+                    group_kill_pending = false;
+                    if drained {
+                        deadline_active = false;
+                    } else {
+                        deadline.set(sleep(options.drain()));
+                        deadline_active = true;
+                    }
                 }
                 continue;
             }
@@ -535,6 +593,17 @@ async fn forward(
                 continue;
             }
             _ = &mut deadline, if deadline_active => {
+                if group_kill_pending {
+                    kill_group(pgid);
+                    group_kill_pending = false;
+                    if drained {
+                        deadline_active = false;
+                    } else {
+                        deadline.set(sleep(options.drain()));
+                        deadline_active = true;
+                    }
+                    continue;
+                }
                 if let Some(status) = stopped {
                     // A descendant still holds stdout or stderr open past the drain limit.
                     break status;
