@@ -15,7 +15,6 @@
 //! - Shuts down cleanly (`exit 0`) after `idle_timeout` without activity.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -35,16 +34,16 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ClientConfig, CompleteRequestParams,
     CompleteResult, ContentBlock, ErrorCode, ErrorData, GetPromptRequestParams, GetPromptResponse,
     Implementation, JsonObject, ListPromptsResult, ListResourceTemplatesResult,
-    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams,
-    ReadResourceResponse, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
+    ListResourcesResult, ListToolsResult, PaginatedRequestParams, Prompt,
+    ReadResourceRequestParams, ReadResourceResponse, Resource, ServerCapabilities, ServerConfig,
+    Tool, ToolAnnotations,
 };
 use rmcp::service::{
     NotificationContext, RequestContext, RoleClient, RoleServer, RunningService, ServiceExt,
 };
-use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::transport::TokioChildProcess;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
-use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -205,9 +204,13 @@ impl ActivityTracker {
 // Security middleware: loopback Host validation + constant-time Bearer auth
 // ============================================================================
 
+pub(crate) const BRIDGE_MARKER_HEADER: &str = "x-nusage-bridge";
+const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
 #[derive(Clone)]
 struct AuthGuard {
     token: Option<Arc<String>>,
+    kind: &'static str,
 }
 
 async fn guard_middleware(State(guard): State<AuthGuard>, req: Request, next: Next) -> Response {
@@ -224,22 +227,30 @@ async fn guard_middleware(State(guard): State<AuthGuard>, req: Request, next: Ne
             .into_response();
     }
 
-    if let Some(expected) = &guard.token {
+    let mut resp = if let Some(expected) = &guard.token {
         let presented = req
             .headers()
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "));
         if !presented.is_some_and(|p| constant_time_eq(p.as_bytes(), expected.as_bytes())) {
-            return (
+            (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({ "error": "missing or invalid bridge bearer token" })),
             )
-                .into_response();
+                .into_response()
+        } else {
+            next.run(req).await
         }
-    }
+    } else {
+        next.run(req).await
+    };
 
-    next.run(req).await
+    resp.headers_mut().insert(
+        header::HeaderName::from_static(BRIDGE_MARKER_HEADER),
+        HeaderValue::from_static(guard.kind),
+    );
+    resp
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -293,24 +304,13 @@ fn spawn_signal_handler(cancel: CancellationToken) {
 }
 
 fn write_endpoint_file(path: &Path, endpoint: &BridgeEndpoint) -> Result<(), Error> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     let bytes = serde_json::to_vec_pretty(endpoint)?;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&tmp)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    crate::private_fs::write_private_file_atomic(path, &bytes)
+}
+
+/// Verify that a `--headers-file` is a private regular file (not a symlink, owned by current user with no group/other permissions on Unix), read its contents, and immediately unlink it.
+pub fn read_and_unlink_headers_file(path: &Path) -> Result<String, Error> {
+    crate::private_fs::read_and_unlink_private_file(path)
 }
 
 async fn bind_listener(listen: &str) -> Result<(TcpListener, SocketAddr), Error> {
@@ -327,8 +327,14 @@ async fn bind_listener(listen: &str) -> Result<(TcpListener, SocketAddr), Error>
 
 #[derive(Default)]
 struct McpCache {
-    catalog: Option<Introspected>,
+    tools: Option<Vec<Tool>>,
+    resources: Option<Vec<Resource>>,
+    prompts: Option<Vec<Prompt>>,
     usage_kdl: Option<String>,
+    tools_gen: u64,
+    resources_gen: u64,
+    prompts_gen: u64,
+    kdl_gen: u64,
 }
 
 #[derive(Clone)]
@@ -345,20 +351,26 @@ impl ClientHandler for BridgeClientHandler {
 
     async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
         let mut guard = self.cache.write().await;
-        guard.catalog = None;
+        guard.tools = None;
         guard.usage_kdl = None;
+        guard.tools_gen = guard.tools_gen.wrapping_add(1);
+        guard.kdl_gen = guard.kdl_gen.wrapping_add(1);
     }
 
     async fn on_resource_list_changed(&self, _context: NotificationContext<RoleClient>) {
         let mut guard = self.cache.write().await;
-        guard.catalog = None;
+        guard.resources = None;
         guard.usage_kdl = None;
+        guard.resources_gen = guard.resources_gen.wrapping_add(1);
+        guard.kdl_gen = guard.kdl_gen.wrapping_add(1);
     }
 
     async fn on_prompt_list_changed(&self, _context: NotificationContext<RoleClient>) {
         let mut guard = self.cache.write().await;
-        guard.catalog = None;
+        guard.prompts = None;
         guard.usage_kdl = None;
+        guard.prompts_gen = guard.prompts_gen.wrapping_add(1);
+        guard.kdl_gen = guard.kdl_gen.wrapping_add(1);
     }
 }
 
@@ -372,35 +384,123 @@ struct McpBridgeState {
 }
 
 impl McpBridgeState {
-    async fn introspected(&self) -> Result<Introspected, Error> {
-        if let Some(cat) = self.cache.read().await.catalog.clone() {
-            return Ok(cat);
+    async fn run_upstream<T, F>(&self, fut: F) -> Result<T, ErrorData>
+    where
+        F: std::future::Future<Output = Result<T, rmcp::ServiceError>>,
+    {
+        tokio::select! {
+            biased;
+            _ = self.tracker.cancel.cancelled() => Err(ErrorData::new(
+                ErrorCode::INTERNAL_ERROR,
+                "MCP bridge shutting down",
+                None,
+            )),
+            res = fut => res.map_err(service_err_to_mcp),
         }
-        let tools = self
-            .upstream
-            .list_all_tools()
-            .await
-            .map_err(|e| Error::Mcp(format!("tools/list failed: {e}")))?;
-        let resources = self.upstream.list_all_resources().await.unwrap_or_default();
-        let prompts = self.upstream.list_all_prompts().await.unwrap_or_default();
-        let cat = Introspected {
+    }
+
+    async fn list_tools_cached(&self) -> Result<Vec<Tool>, ErrorData> {
+        let generation = {
+            let guard = self.cache.read().await;
+            if let Some(tools) = guard.tools.clone() {
+                return Ok(tools);
+            }
+            guard.tools_gen
+        };
+        let tools = self.run_upstream(self.upstream.list_all_tools()).await?;
+        let mut guard = self.cache.write().await;
+        if guard.tools_gen == generation {
+            guard.tools = Some(tools.clone());
+        }
+        Ok(tools)
+    }
+
+    async fn list_resources_cached(&self) -> Result<Vec<Resource>, ErrorData> {
+        let generation = {
+            let guard = self.cache.read().await;
+            if let Some(resources) = guard.resources.clone() {
+                return Ok(resources);
+            }
+            guard.resources_gen
+        };
+        let resources = self
+            .run_upstream(self.upstream.list_all_resources())
+            .await?;
+        let mut guard = self.cache.write().await;
+        if guard.resources_gen == generation {
+            guard.resources = Some(resources.clone());
+        }
+        Ok(resources)
+    }
+
+    async fn list_prompts_cached(&self) -> Result<Vec<Prompt>, ErrorData> {
+        let generation = {
+            let guard = self.cache.read().await;
+            if let Some(prompts) = guard.prompts.clone() {
+                return Ok(prompts);
+            }
+            guard.prompts_gen
+        };
+        let prompts = self.run_upstream(self.upstream.list_all_prompts()).await?;
+        let mut guard = self.cache.write().await;
+        if guard.prompts_gen == generation {
+            guard.prompts = Some(prompts.clone());
+        }
+        Ok(prompts)
+    }
+
+    async fn introspected(&self) -> Result<Introspected, Error> {
+        let caps = self.upstream.peer_info().map(|p| p.capabilities.clone());
+        let fetch_tools = caps.as_ref().is_none_or(|c| c.tools.is_some());
+        let fetch_resources = caps.as_ref().is_none_or(|c| c.resources.is_some());
+        let fetch_prompts = caps.as_ref().is_none_or(|c| c.prompts.is_some());
+
+        let tools = if fetch_tools {
+            self.list_tools_cached()
+                .await
+                .map_err(|e| Error::Mcp(format!("tools/list failed: {e}")))?
+        } else {
+            Vec::new()
+        };
+        let resources = if fetch_resources {
+            match self.list_resources_cached().await {
+                Ok(items) => items,
+                Err(e) if caps.is_none() && e.code == ErrorCode::METHOD_NOT_FOUND => Vec::new(),
+                Err(e) => return Err(Error::Mcp(format!("resources/list failed: {e}"))),
+            }
+        } else {
+            Vec::new()
+        };
+        let prompts = if fetch_prompts {
+            match self.list_prompts_cached().await {
+                Ok(items) => items,
+                Err(e) if caps.is_none() && e.code == ErrorCode::METHOD_NOT_FOUND => Vec::new(),
+                Err(e) => return Err(Error::Mcp(format!("prompts/list failed: {e}"))),
+            }
+        } else {
+            Vec::new()
+        };
+        Ok(Introspected {
             tools,
             resources,
             prompts,
-        };
-        let mut guard = self.cache.write().await;
-        guard.catalog = Some(cat.clone());
-        Ok(cat)
+        })
     }
 
     async fn usage_kdl(&self) -> Result<String, Error> {
-        if let Some(kdl) = self.cache.read().await.usage_kdl.clone() {
-            return Ok(kdl);
-        }
+        let generation = {
+            let guard = self.cache.read().await;
+            if let Some(kdl) = guard.usage_kdl.clone() {
+                return Ok(kdl);
+            }
+            guard.kdl_gen
+        };
         let cat = self.introspected().await?;
         let kdl = (self.renderer)(&cat);
         let mut guard = self.cache.write().await;
-        guard.usage_kdl = Some(kdl.clone());
+        if guard.kdl_gen == generation {
+            guard.usage_kdl = Some(kdl.clone());
+        }
         Ok(kdl)
     }
 }
@@ -439,11 +539,13 @@ impl ServerHandler for McpProxyHandler {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         self.state.tracker.touch();
+        if request.as_ref().and_then(|p| p.cursor.as_ref()).is_none() {
+            let tools = self.state.list_tools_cached().await?;
+            return Ok(ListToolsResult::with_all_items(tools));
+        }
         self.state
-            .upstream
-            .list_tools(request)
+            .run_upstream(self.state.upstream.list_tools(request))
             .await
-            .map_err(service_err_to_mcp)
     }
 
     async fn call_tool(
@@ -453,10 +555,8 @@ impl ServerHandler for McpProxyHandler {
     ) -> Result<CallToolResponse, ErrorData> {
         self.state.tracker.touch();
         self.state
-            .upstream
-            .call_tool_once(request)
+            .run_upstream(self.state.upstream.call_tool_once(request))
             .await
-            .map_err(service_err_to_mcp)
     }
 
     async fn list_resources(
@@ -465,11 +565,13 @@ impl ServerHandler for McpProxyHandler {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
         self.state.tracker.touch();
+        if request.as_ref().and_then(|p| p.cursor.as_ref()).is_none() {
+            let resources = self.state.list_resources_cached().await?;
+            return Ok(ListResourcesResult::with_all_items(resources));
+        }
         self.state
-            .upstream
-            .list_resources(request)
+            .run_upstream(self.state.upstream.list_resources(request))
             .await
-            .map_err(service_err_to_mcp)
     }
 
     async fn list_resource_templates(
@@ -479,10 +581,8 @@ impl ServerHandler for McpProxyHandler {
     ) -> Result<ListResourceTemplatesResult, ErrorData> {
         self.state.tracker.touch();
         self.state
-            .upstream
-            .list_resource_templates(request)
+            .run_upstream(self.state.upstream.list_resource_templates(request))
             .await
-            .map_err(service_err_to_mcp)
     }
 
     async fn read_resource(
@@ -492,10 +592,8 @@ impl ServerHandler for McpProxyHandler {
     ) -> Result<ReadResourceResponse, ErrorData> {
         self.state.tracker.touch();
         self.state
-            .upstream
-            .read_resource_once(request)
+            .run_upstream(self.state.upstream.read_resource_once(request))
             .await
-            .map_err(service_err_to_mcp)
     }
 
     async fn list_prompts(
@@ -504,11 +602,13 @@ impl ServerHandler for McpProxyHandler {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, ErrorData> {
         self.state.tracker.touch();
+        if request.as_ref().and_then(|p| p.cursor.as_ref()).is_none() {
+            let prompts = self.state.list_prompts_cached().await?;
+            return Ok(ListPromptsResult::with_all_items(prompts));
+        }
         self.state
-            .upstream
-            .list_prompts(request)
+            .run_upstream(self.state.upstream.list_prompts(request))
             .await
-            .map_err(service_err_to_mcp)
     }
 
     async fn get_prompt(
@@ -519,10 +619,8 @@ impl ServerHandler for McpProxyHandler {
         self.state.tracker.touch();
         let res = self
             .state
-            .upstream
-            .get_prompt(request)
-            .await
-            .map_err(service_err_to_mcp)?;
+            .run_upstream(self.state.upstream.get_prompt(request))
+            .await?;
         Ok(GetPromptResponse::Complete(res))
     }
 
@@ -533,10 +631,8 @@ impl ServerHandler for McpProxyHandler {
     ) -> Result<CompleteResult, ErrorData> {
         self.state.tracker.touch();
         self.state
-            .upstream
-            .complete(request)
+            .run_upstream(self.state.upstream.complete(request))
             .await
-            .map_err(service_err_to_mcp)
     }
 }
 
@@ -548,6 +644,7 @@ async fn connect_mcp_upstream(
         McpTarget::Stdio { command, args } => {
             let mut cmd = Command::new(command);
             cmd.args(args);
+            cmd.kill_on_drop(true);
             let transport = TokioChildProcess::new(cmd)
                 .map_err(|e| Error::Mcp(format!("spawn `{command}`: {e}")))?;
             handler
@@ -556,25 +653,7 @@ async fn connect_mcp_upstream(
                 .map_err(|e| Error::Mcp(format!("MCP stdio initialize failed: {e}")))
         }
         McpTarget::Http { url, headers } => {
-            let mut cfg = StreamableHttpClientTransportConfig::with_uri(url.as_str());
-            let mut custom = HashMap::new();
-            for (k, v) in headers {
-                if k.eq_ignore_ascii_case("authorization")
-                    && let Some(token) = v
-                        .strip_prefix("Bearer ")
-                        .or_else(|| v.strip_prefix("bearer "))
-                {
-                    cfg.auth_header = Some(token.to_string());
-                } else {
-                    let name = http::header::HeaderName::from_bytes(k.as_bytes())
-                        .map_err(|e| Error::Invalid(e.to_string()))?;
-                    let val = http::header::HeaderValue::from_str(v)
-                        .map_err(|e| Error::Invalid(e.to_string()))?;
-                    custom.insert(name, val);
-                }
-            }
-            cfg.custom_headers = custom;
-            let transport = StreamableHttpClientTransport::from_config(cfg);
+            let transport = crate::mcp::build_streamable_http_transport(url, headers)?;
             handler
                 .serve(transport)
                 .await
@@ -587,7 +666,7 @@ async fn connect_mcp_upstream(
 }
 
 async fn mcp_health(State(state): State<McpBridgeState>) -> Response {
-    if state.upstream.is_closed() {
+    if state.upstream.is_closed() || state.upstream.is_transport_closed() {
         state.tracker.cancel.cancel();
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -615,7 +694,18 @@ async fn mcp_health(State(state): State<McpBridgeState>) -> Response {
 
 async fn mcp_usage_kdl(State(state): State<McpBridgeState>) -> Response {
     state.tracker.touch();
-    match state.usage_kdl().await {
+    let res = tokio::select! {
+        biased;
+        _ = state.tracker.cancel.cancelled() => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "MCP bridge shutting down" })),
+            )
+                .into_response();
+        }
+        res = state.usage_kdl() => res,
+    };
+    match res {
         Ok(kdl) => (
             StatusCode::OK,
             [(
@@ -623,6 +713,11 @@ async fn mcp_usage_kdl(State(state): State<McpBridgeState>) -> Response {
                 HeaderValue::from_static("text/plain; charset=utf-8"),
             )],
             kdl,
+        )
+            .into_response(),
+        Err(err) if state.tracker.cancel.is_cancelled() => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": err.to_string() })),
         )
             .into_response(),
         Err(err) => (
@@ -633,15 +728,41 @@ async fn mcp_usage_kdl(State(state): State<McpBridgeState>) -> Response {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BridgeCatalogPayload {
+    nusage_bridge: String,
+    tools: Vec<Tool>,
+    resources: Vec<Resource>,
+    prompts: Vec<Prompt>,
+}
+
 async fn mcp_catalog(State(state): State<McpBridgeState>) -> Response {
     state.tracker.touch();
-    match state.introspected().await {
-        Ok(cat) => Json(json!({
-            "tools": cat.tools,
-            "resources": cat.resources,
-            "prompts": cat.prompts,
-        }))
+    let res = tokio::select! {
+        biased;
+        _ = state.tracker.cancel.cancelled() => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "MCP bridge shutting down" })),
+            )
+                .into_response();
+        }
+        res = state.introspected() => res,
+    };
+    match res {
+        Ok(cat) => Json(BridgeCatalogPayload {
+            nusage_bridge: "mcp".to_string(),
+            tools: cat.tools,
+            resources: cat.resources,
+            prompts: cat.prompts,
+        })
         .into_response(),
+        Err(err) if state.tracker.cancel.is_cancelled() => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
         Err(err) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({ "error": err.to_string() })),
@@ -671,7 +792,7 @@ pub async fn start_mcp(
     }
 
     // Monitor upstream health so a crashed child exits the bridge promptly.
-    {
+    let health_monitor = {
         let up = upstream.clone();
         let ct = cancel.clone();
         tokio::spawn(async move {
@@ -680,15 +801,15 @@ pub async fn start_mcp(
                 tokio::select! {
                     _ = ct.cancelled() => break,
                     _ = interval.tick() => {
-                        if up.is_closed() {
+                        if up.is_closed() || up.is_transport_closed() {
                             ct.cancel();
                             break;
                         }
                     }
                 }
             }
-        });
-    }
+        })
+    };
 
     let token = config.resolve_token();
     let endpoint = BridgeEndpoint {
@@ -728,6 +849,7 @@ pub async fn start_mcp(
 
     let guard = AuthGuard {
         token: token.map(Arc::new),
+        kind: "mcp",
     };
     let app = Router::new()
         .route("/health", get(mcp_health))
@@ -739,12 +861,35 @@ pub async fn start_mcp(
 
     let endpoint_file = config.endpoint_file.clone();
     let shutdown_cancel = cancel.clone();
+    let wait_cancel = cancel.clone();
     let join = tokio::spawn(async move {
-        let server = axum::serve(listener, app)
-            .with_graceful_shutdown(async move { shutdown_cancel.cancelled().await });
-        let res = server.await.map_err(Error::Io);
+        let res = {
+            let upstream_on_shutdown = upstream.clone();
+            let mut server_fut = Box::pin(
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        shutdown_cancel.cancelled().await;
+                        upstream_on_shutdown.cancellation_token().cancel();
+                    })
+                    .into_future(),
+            );
+            tokio::select! {
+                res = &mut server_fut => res.map_err(Error::Io),
+                _ = wait_cancel.cancelled() => {
+                    upstream.cancellation_token().cancel();
+                    match tokio::time::timeout(GRACEFUL_SHUTDOWN_TIMEOUT, &mut server_fut).await {
+                        Ok(res) => res.map_err(Error::Io),
+                        Err(_) => Ok(()),
+                    }
+                }
+            }
+        };
+        let _ = health_monitor.await;
+        // Always cancel the upstream service even if another Arc clone still lingers, then
+        // await full graceful teardown when we hold the sole remaining reference.
+        upstream.cancellation_token().cancel();
         if let Ok(owned) = Arc::try_unwrap(upstream) {
-            let _ = owned.cancel().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), owned.cancel()).await;
         }
         if let Some(path) = endpoint_file {
             let _ = std::fs::remove_file(path);
@@ -1160,11 +1305,12 @@ async fn webmcp_usage_kdl(State(state): State<WebMcpState>) -> Response {
 async fn webmcp_catalog(State(state): State<WebMcpState>) -> Response {
     state.tracker.touch();
     let cat = state.introspected().await;
-    Json(json!({
-        "tools": cat.tools,
-        "resources": cat.resources,
-        "prompts": cat.prompts,
-    }))
+    Json(BridgeCatalogPayload {
+        nusage_bridge: "webmcp".to_string(),
+        tools: cat.tools,
+        resources: cat.resources,
+        prompts: cat.prompts,
+    })
     .into_response()
 }
 
@@ -1356,6 +1502,7 @@ pub async fn start_webmcp(
 
     let guard = AuthGuard {
         token: token.map(Arc::new),
+        kind: "webmcp",
     };
     let app = Router::new()
         .route("/health", get(webmcp_health))
@@ -1367,10 +1514,25 @@ pub async fn start_webmcp(
 
     let endpoint_file = config.endpoint_file.clone();
     let shutdown_cancel = cancel.clone();
+    let wait_cancel = cancel.clone();
     let join = tokio::spawn(async move {
-        let server = axum::serve(listener, app)
-            .with_graceful_shutdown(async move { shutdown_cancel.cancelled().await });
-        let res = server.await.map_err(Error::Io);
+        let res = {
+            let mut server_fut = Box::pin(
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async move { shutdown_cancel.cancelled().await })
+                    .into_future(),
+            );
+            tokio::select! {
+                res = &mut server_fut => res.map_err(Error::Io),
+                _ = wait_cancel.cancelled() => {
+                    conn.close().await;
+                    match tokio::time::timeout(GRACEFUL_SHUTDOWN_TIMEOUT, &mut server_fut).await {
+                        Ok(res) => res.map_err(Error::Io),
+                        Err(_) => Ok(()),
+                    }
+                }
+            }
+        };
         conn.close().await;
         if let Some(path) = endpoint_file {
             let _ = std::fs::remove_file(path);
@@ -1616,17 +1778,23 @@ async fn rpc_wait_event(
     Json(req): Json<WaitEventBody>,
 ) -> Response {
     state.tracker.touch();
-    match state
-        .pool
-        .wait_event(
+    let wait_res = tokio::select! {
+        res = state.pool.wait_event(
             &state.target,
             &req.method,
             req.after,
             req.session_id.as_deref(),
             Duration::from_millis(req.timeout_ms),
-        )
-        .await
-    {
+        ) => res,
+        _ = state.tracker.cancel.cancelled() => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "JSON-RPC bridge shutting down" })),
+            )
+                .into_response();
+        }
+    };
+    match wait_res {
         Ok(ev) => Json(ev).into_response(),
         Err(Error::Io(io)) if io.kind() == std::io::ErrorKind::TimedOut => (
             StatusCode::REQUEST_TIMEOUT,
@@ -1699,6 +1867,7 @@ pub async fn start_rpc(target: RpcTarget, config: BridgeConfig) -> Result<Runnin
     };
     let guard = AuthGuard {
         token: token.map(Arc::new),
+        kind: "rpc",
     };
     let app = Router::new()
         .route("/health", get(rpc_health))
@@ -1772,7 +1941,9 @@ pub enum WsBridgeFrame {
 }
 
 async fn ws_health(State(state): State<WsBridgeState>) -> Response {
-    if !state.alive.load(Ordering::SeqCst) {
+    if !state.alive.load(Ordering::SeqCst) || !state.pool.is_connected_or_draining(&state.key).await
+    {
+        state.alive.store(false, Ordering::SeqCst);
         state.tracker.cancel.cancel();
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1799,10 +1970,30 @@ async fn ws_health(State(state): State<WsBridgeState>) -> Response {
 async fn ws_send(State(state): State<WsBridgeState>, Json(req): Json<WsSendRequest>) -> Response {
     state.tracker.touch();
     let res = if let Some(text) = req.text {
-        state.pool.send_text(&state.key, text).await
+        tokio::select! {
+            res = state.pool.send_text(&state.key, text) => res,
+            _ = state.tracker.cancel.cancelled() => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": "WebSocket bridge shutting down" })),
+                )
+                    .into_response();
+            }
+        }
     } else if let Some(b64) = req.binary_base64 {
         match base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
-            Ok(bytes) => state.pool.send_binary(&state.key, bytes).await,
+            Ok(bytes) => {
+                tokio::select! {
+                    res = state.pool.send_binary(&state.key, bytes) => res,
+                    _ = state.tracker.cancel.cancelled() => {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({ "error": "WebSocket bridge shutting down" })),
+                        )
+                            .into_response();
+                    }
+                }
+            }
             Err(e) => Err(Error::Invalid(format!("invalid binary_base64: {e}"))),
         }
     } else {
@@ -1812,9 +2003,14 @@ async fn ws_send(State(state): State<WsBridgeState>, Json(req): Json<WsSendReque
     };
     match res {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(Error::Invalid(msg)) => {
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
+        }
         Err(err) => {
-            state.alive.store(false, Ordering::SeqCst);
-            state.tracker.cancel.cancel();
+            if !state.pool.is_connected_or_draining(&state.key).await {
+                state.alive.store(false, Ordering::SeqCst);
+                state.tracker.cancel.cancel();
+            }
             (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({ "error": err.to_string() })),
@@ -1826,11 +2022,17 @@ async fn ws_send(State(state): State<WsBridgeState>, Json(req): Json<WsSendReque
 
 async fn ws_recv(State(state): State<WsBridgeState>, Json(req): Json<WsRecvRequest>) -> Response {
     state.tracker.touch();
-    match state
-        .pool
-        .recv(&state.key, req.count.max(1), req.timeout_ms)
-        .await
-    {
+    let recv_res = tokio::select! {
+        res = state.pool.recv(&state.key, req.count.max(1), req.timeout_ms) => res,
+        _ = state.tracker.cancel.cancelled() => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "WebSocket bridge shutting down" })),
+            )
+                .into_response();
+        }
+    };
+    match recv_res {
         Ok(frames) => {
             if frames.iter().any(|f| matches!(f, WsFrame::Closed)) {
                 state.alive.store(false, Ordering::SeqCst);
@@ -1849,8 +2051,10 @@ async fn ws_recv(State(state): State<WsBridgeState>, Json(req): Json<WsRecvReque
             Json(encoded).into_response()
         }
         Err(err) => {
-            state.alive.store(false, Ordering::SeqCst);
-            state.tracker.cancel.cancel();
+            if !state.pool.is_connected_or_draining(&state.key).await {
+                state.alive.store(false, Ordering::SeqCst);
+                state.tracker.cancel.cancel();
+            }
             (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({ "error": err.to_string() })),
@@ -1867,10 +2071,35 @@ pub async fn start_ws(key: WsKey, config: BridgeConfig) -> Result<RunningBridge,
 
     let (listener, addr) = bind_listener(&config.listen).await?;
     let cancel = CancellationToken::new();
+    let alive = Arc::new(AtomicBool::new(true));
     let tracker = ActivityTracker::new(config.idle_timeout, cancel.clone());
     tracker.spawn_watchdog();
     if config.handle_signals {
         spawn_signal_handler(cancel.clone());
+    }
+
+    // Monitor upstream WebSocket health so an upstream disconnect exits the bridge promptly once
+    // any buffered inbound frames have been drained.
+    {
+        let p = pool.clone();
+        let k = key.clone();
+        let alive_bg = alive.clone();
+        let ct = cancel.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(250));
+            loop {
+                tokio::select! {
+                    _ = ct.cancelled() => break,
+                    _ = interval.tick() => {
+                        if !p.is_connected_or_draining(&k).await {
+                            alive_bg.store(false, Ordering::SeqCst);
+                            ct.cancel();
+                            break;
+                        }
+                    }
+                }
+            }
+        });
     }
 
     let token = config.resolve_token();
@@ -1889,12 +2118,13 @@ pub async fn start_ws(key: WsKey, config: BridgeConfig) -> Result<RunningBridge,
     let state = WsBridgeState {
         pool: pool.clone(),
         key,
-        alive: Arc::new(AtomicBool::new(true)),
+        alive,
         tracker,
         endpoint: endpoint.clone(),
     };
     let guard = AuthGuard {
         token: token.map(Arc::new),
+        kind: "ws",
     };
     let app = Router::new()
         .route("/health", get(ws_health))
@@ -1932,6 +2162,16 @@ fn with_bearer(req: reqwest::RequestBuilder, token: Option<&str>) -> reqwest::Re
     match token {
         Some(t) if !t.is_empty() => req.bearer_auth(t),
         _ => req,
+    }
+}
+
+fn with_request_timeout(
+    req: reqwest::RequestBuilder,
+    timeout: Option<Duration>,
+) -> reqwest::RequestBuilder {
+    match timeout {
+        Some(dur) => req.timeout(dur),
+        None => req,
     }
 }
 
@@ -1975,12 +2215,15 @@ async fn ws_bridge_send(
     token: Option<&str>,
     req: WsSendRequest,
 ) -> Result<(), Error> {
-    let client = reqwest::Client::new();
-    let resp = with_bearer(
-        client
-            .post(format!("{}/ws/send", bridge_url.trim_end_matches('/')))
-            .json(&req),
-        token,
+    let client = crate::bridge_http_client();
+    let resp = with_request_timeout(
+        with_bearer(
+            client
+                .post(format!("{}/ws/send", bridge_url.trim_end_matches('/')))
+                .json(&req),
+            token,
+        ),
+        crate::default_request_timeout(),
     )
     .send()
     .await
@@ -1993,6 +2236,17 @@ async fn ws_bridge_send(
     Ok(())
 }
 
+const WS_BRIDGE_RECV_HTTP_OVERHEAD: Duration = Duration::from_secs(5);
+const MAX_WS_BRIDGE_HTTP_TIMEOUT: Duration = Duration::from_secs(86_400 * 365);
+
+fn ws_bridge_recv_http_timeout(count: usize, timeout_ms: Option<u64>) -> Option<Duration> {
+    let ms = timeout_ms?;
+    let effective_count = u64::try_from(count.max(1)).ok()?;
+    let total_ms = ms.checked_mul(effective_count)?;
+    let total = Duration::from_millis(total_ms).checked_add(WS_BRIDGE_RECV_HTTP_OVERHEAD)?;
+    (total <= MAX_WS_BRIDGE_HTTP_TIMEOUT).then_some(total)
+}
+
 /// Receive frames through a running WebSocket bridge (`POST <url>/ws/recv`).
 pub async fn ws_bridge_recv(
     bridge_url: &str,
@@ -2000,12 +2254,16 @@ pub async fn ws_bridge_recv(
     count: usize,
     timeout_ms: Option<u64>,
 ) -> Result<Vec<WsFrame>, Error> {
-    let client = reqwest::Client::new();
-    let resp = with_bearer(
-        client
-            .post(format!("{}/ws/recv", bridge_url.trim_end_matches('/')))
-            .json(&WsRecvRequest { count, timeout_ms }),
-        token,
+    let client = crate::bridge_http_client();
+    let http_timeout = ws_bridge_recv_http_timeout(count, timeout_ms);
+    let resp = with_request_timeout(
+        with_bearer(
+            client
+                .post(format!("{}/ws/recv", bridge_url.trim_end_matches('/')))
+                .json(&WsRecvRequest { count, timeout_ms }),
+            token,
+        ),
+        http_timeout,
     )
     .send()
     .await
@@ -2035,12 +2293,125 @@ pub async fn ws_bridge_recv(
     Ok(out)
 }
 
+fn has_mcp_bridge_marker(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get(BRIDGE_MARKER_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|kind| kind == "mcp" || kind == "webmcp")
+}
+
+/// Return `true` only when `url` is a plain-HTTP loopback origin (`http://127.0.0.1:<port>`, `http://[::1]:<port>`, or `http://localhost:<port>`) with no credentials, subpath, query, or fragment.
+pub(crate) fn is_loopback_http_origin(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    if parsed.path() != "" && parsed.path() != "/" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn looks_like_inline_json_schema(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    matches!(
+        serde_json::from_str::<serde_json::Value>(trimmed),
+        Ok(serde_json::Value::Object(_) | serde_json::Value::Bool(_))
+    )
+}
+
+fn reject_external_usage_kdl_nodes(doc: &usage::kdl::KdlDocument) -> Result<(), Error> {
+    for node in doc.nodes() {
+        match node.name().value() {
+            "include" => {
+                return Err(Error::Http(
+                    "bridge /usage.kdl must be self-contained (`include` directives are not allowed)"
+                        .into(),
+                ));
+            }
+            "mount" => {
+                return Err(Error::Http(
+                    "bridge /usage.kdl must be self-contained (`mount` directives are not allowed)"
+                        .into(),
+                ));
+            }
+            "schema" => {
+                let has_any_prop = node.entries().iter().any(|entry| entry.name().is_some());
+                let has_non_inline_arg = node.entries().iter().any(|entry| {
+                    entry.name().is_none()
+                        && entry
+                            .value()
+                            .as_string()
+                            .is_none_or(|s| !looks_like_inline_json_schema(s))
+                });
+                if has_any_prop || has_non_inline_arg {
+                    return Err(Error::Http(
+                        "bridge /usage.kdl must be self-contained (external `schema` references are not allowed)"
+                            .into(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+        if let Some(children) = node.children() {
+            reject_external_usage_kdl_nodes(children)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_usage_kdl(body: &str) -> Result<(), Error> {
+    if body.trim().is_empty() {
+        return Err(Error::Http(
+            "bridge /usage.kdl returned an empty body".into(),
+        ));
+    }
+    // Parse purely in-memory first using `usage`'s own KDL parser and reject any external or
+    // file-loading directives BEFORE `usage::Spec::parse` can ever touch the filesystem.
+    let doc: usage::kdl::KdlDocument = body
+        .parse()
+        .map_err(|e| Error::Http(format!("bridge /usage.kdl is not valid KDL: {e}")))?;
+    reject_external_usage_kdl_nodes(&doc)?;
+    let spec: usage::Spec = body
+        .parse()
+        .map_err(|e| Error::Http(format!("bridge /usage.kdl is not valid Usage KDL: {e}")))?;
+    if spec.is_empty() {
+        return Err(Error::Http(
+            "bridge /usage.kdl parsed as an empty Usage spec".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Fetch cached self-contained Usage KDL from a running MCP/WebMCP bridge (`GET <url>/usage.kdl`).
 pub async fn fetch_usage_kdl(bridge_url: &str, token: Option<&str>) -> Result<String, Error> {
-    let client = reqwest::Client::new();
-    let resp = with_bearer(
-        client.get(format!("{}/usage.kdl", bridge_url.trim_end_matches('/'))),
-        token,
+    let client = crate::bridge_http_client();
+    let resp = with_request_timeout(
+        with_bearer(
+            client.get(format!("{}/usage.kdl", bridge_url.trim_end_matches('/'))),
+            token,
+        ),
+        crate::default_request_timeout(),
     )
     .send()
     .await
@@ -2052,9 +2423,62 @@ pub async fn fetch_usage_kdl(bridge_url: &str, token: Option<&str>) -> Result<St
             "bridge /usage.kdl HTTP {status}: {body}"
         )));
     }
-    resp.text()
+    if !has_mcp_bridge_marker(resp.headers()) {
+        return Err(Error::Http(
+            "bridge /usage.kdl response missing nusage bridge marker header".into(),
+        ));
+    }
+    let body = resp
+        .text()
         .await
-        .map_err(|e| Error::Http(format!("read /usage.kdl body: {e}")))
+        .map_err(|e| Error::Http(format!("read /usage.kdl body: {e}")))?;
+    validate_usage_kdl(&body)?;
+    Ok(body)
+}
+
+/// Fetch cached MCP catalog (`tools`, `resources`, `prompts`) from a running MCP/WebMCP bridge (`GET <url>/catalog`).
+pub async fn fetch_mcp_catalog(
+    bridge_url: &str,
+    token: Option<&str>,
+) -> Result<Introspected, Error> {
+    let client = crate::bridge_http_client();
+    let resp = with_request_timeout(
+        with_bearer(
+            client.get(format!("{}/catalog", bridge_url.trim_end_matches('/'))),
+            token,
+        ),
+        crate::default_request_timeout(),
+    )
+    .send()
+    .await
+    .map_err(|e| Error::Http(format!("bridge /catalog failed: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(Error::Http(format!(
+            "bridge /catalog HTTP {status}: {body}"
+        )));
+    }
+    if !has_mcp_bridge_marker(resp.headers()) {
+        return Err(Error::Http(
+            "bridge /catalog response missing nusage bridge marker header".into(),
+        ));
+    }
+    let payload = resp
+        .json::<BridgeCatalogPayload>()
+        .await
+        .map_err(|e| Error::Http(format!("invalid /catalog JSON: {e}")))?;
+    if payload.nusage_bridge != "mcp" && payload.nusage_bridge != "webmcp" {
+        return Err(Error::Http(format!(
+            "unexpected /catalog bridge marker `{}`",
+            payload.nusage_bridge
+        )));
+    }
+    Ok(Introspected {
+        tools: payload.tools,
+        resources: payload.resources,
+        prompts: payload.prompts,
+    })
 }
 
 /// Build an `Authorization: Bearer <token>` header map for talking to an authenticated bridge.
@@ -2084,5 +2508,128 @@ pub fn parse_idle_duration(raw: &str) -> Result<Option<Duration>, Error> {
         Ok(None)
     } else {
         Ok(Some(dur))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ws_bridge_recv_http_timeout_budgets_per_frame_times_count() {
+        assert_eq!(ws_bridge_recv_http_timeout(3, None), None);
+        assert_eq!(
+            ws_bridge_recv_http_timeout(1, Some(10_000)),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            ws_bridge_recv_http_timeout(0, Some(10_000)),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            ws_bridge_recv_http_timeout(3, Some(10_000)),
+            Some(Duration::from_secs(35))
+        );
+        assert_eq!(
+            ws_bridge_recv_http_timeout(usize::MAX, Some(u64::MAX)),
+            None
+        );
+    }
+
+    #[test]
+    fn loopback_http_origin_matcher_rejects_remote_https_and_subpaths() {
+        assert!(is_loopback_http_origin("http://127.0.0.1:9126"));
+        assert!(is_loopback_http_origin("http://127.0.0.1:9126/"));
+        assert!(is_loopback_http_origin("http://[::1]:9126"));
+        assert!(is_loopback_http_origin("http://localhost:9126"));
+        assert!(!is_loopback_http_origin("https://api.example.com"));
+        assert!(!is_loopback_http_origin("http://api.example.com"));
+        assert!(!is_loopback_http_origin("http://10.0.0.5:8080"));
+        assert!(!is_loopback_http_origin("https://127.0.0.1:9126"));
+        assert!(!is_loopback_http_origin("http://127.0.0.1:9126/v1"));
+        assert!(!is_loopback_http_origin("http://127.0.0.1:9126?foo=bar"));
+        assert!(!is_loopback_http_origin("http://user:pass@127.0.0.1:9126"));
+    }
+
+    #[test]
+    fn validate_usage_kdl_rejects_empty_json_and_non_usage_kdl() {
+        assert!(validate_usage_kdl("").is_err());
+        assert!(validate_usage_kdl("   \n\t  ").is_err());
+        assert!(validate_usage_kdl("{}").is_err());
+        assert!(validate_usage_kdl("// comment only\n").is_err());
+        assert!(validate_usage_kdl("unknown_node \"foo\"\n").is_err());
+        assert!(validate_usage_kdl("cmd \"greet_user\"\n").is_ok());
+        assert!(
+            validate_usage_kdl(
+                "cmd \"greet_user\" {\n  output \"json\" {\n    schema \"{\\\"type\\\":\\\"object\\\"}\"\n  }\n}\n"
+            )
+            .is_ok(),
+            "inline JSON schema on output should still be accepted"
+        );
+    }
+
+    #[test]
+    fn validate_usage_kdl_rejects_external_include_mount_and_schema_directives() {
+        for forbidden in [
+            "include file=\"/etc/passwd\"\ncmd \"a\"\n",
+            "include \"/etc/passwd\"\ncmd \"a\"\n",
+            "cmd \"a\" {\n  include file=\"/etc/passwd\"\n}\n",
+            "mount run=\"echo pwned\"\n",
+            "cmd \"a\" {\n  mount run=\"echo pwned\"\n}\n",
+            "cmd \"a\" {\n  output \"json\" {\n    schema file=\"/etc/passwd\"\n  }\n}\n",
+            "cmd \"a\" {\n  output \"json\" {\n    schema path=\"/etc/passwd\"\n  }\n}\n",
+            "cmd \"a\" {\n  output \"json\" {\n    schema \"/etc/passwd\"\n  }\n}\n",
+        ] {
+            let err = validate_usage_kdl(forbidden)
+                .expect_err(&format!("must reject external directive: {forbidden}"));
+            assert!(
+                err.to_string().contains("self-contained"),
+                "expected self-contained rejection for {forbidden:?}, got: {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_usage_kdl_rejects_fifo_include_and_schema_file_immediately_without_blocking() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nusage-kdl-fifo-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("block.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .args(["-m", "0600"])
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let fifo_str = fifo.display().to_string();
+        for payload in [
+            format!("include file=\"{fifo_str}\"\ncmd \"ok\"\n"),
+            format!("include \"{fifo_str}\"\ncmd \"ok\"\n"),
+            format!(
+                "cmd \"ok\" {{\n  output \"json\" {{\n    schema file=\"{fifo_str}\"\n  }}\n}}\n"
+            ),
+        ] {
+            let started = Instant::now();
+            let err = validate_usage_kdl(&payload).unwrap_err();
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "FIFO directive must be rejected without blocking, took {:?}",
+                started.elapsed()
+            );
+            assert!(
+                err.to_string().contains("self-contained"),
+                "expected self-contained rejection, got: {err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
