@@ -40,12 +40,20 @@ pub struct Context {
 
 impl Context {
     pub fn from_env() -> Result<Self, String> {
-        let Some(modules) = record(MODULES)? else {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    pub fn from_env_map(env: &BTreeMap<String, String>) -> Result<Self, String> {
+        Self::from_lookup(|name| env.get(name).cloned())
+    }
+
+    fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let Some(modules) = record_from(MODULES, &get)? else {
             return Ok(Self::default());
         };
         Ok(Self {
             modules,
-            tools: record(TOOLS)?,
+            tools: record_from(TOOLS, &get)?,
             packages: RefCell::new(BTreeMap::new()),
         })
     }
@@ -254,10 +262,14 @@ fn check(
 
 /// A record variable as names to strings: none when it is unset or empty.
 fn record(var: &str) -> Result<Option<BTreeMap<String, String>>, String> {
-    let Some(text) = std::env::var(var)
-        .ok()
-        .filter(|text| !text.trim().is_empty())
-    else {
+    record_from(var, |name| std::env::var(name).ok())
+}
+
+fn record_from(
+    var: &str,
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<Option<BTreeMap<String, String>>, String> {
+    let Some(text) = get(var).filter(|text| !text.trim().is_empty()) else {
         return Ok(None);
     };
     strings(var, &text).map(Some)
@@ -404,8 +416,8 @@ mod tests {
             CheckOutcome::Ok
         ));
         assert_eq!(cache.len(), 1);
-        // Remove `package.nuon` after first read; second check hits the per-invocation memo cache.
-        std::fs::remove_file(root.join("package.nuon")).unwrap();
+        // Overwrite `package.nuon` with invalid NUON after first read; second check hits the per-invocation memo cache instead of re-reading from disk.
+        std::fs::write(root.join("package.nuon"), "not valid nuon {{{").unwrap();
         assert!(matches!(
             check("greet2", &existing, Some(&tools), &mut cache),
             CheckOutcome::Ok

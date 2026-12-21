@@ -125,6 +125,7 @@ impl Run for Explain {
     ) -> Result<PipelineData, LabeledError> {
         let span = args.head;
         let cwd = PathBuf::from(cx.cwd()?);
+        let env = super::hotpaths::env_map(cx)?;
         let script_raw: String = args.req(0)?;
         let tail = args.rest_strings(1)?;
         let (draft, context) = read_invocation_input(&cwd, args, &tail)?;
@@ -141,10 +142,13 @@ impl Run for Explain {
             .get_flag::<String>("protocol")?
             .map(|p| resolve_path(&cwd, &p));
         let mapping = protocol.as_deref().or(http.as_deref());
-        let facts = context
+        let mut facts = context
             .as_ref()
             .map(crate::MiseContext::spec_context)
             .unwrap_or_default();
+        if facts.usage_env.is_none() {
+            facts.usage_env = Some(env.clone());
+        }
 
         let mut report = if script.extension().is_some_and(|ext| ext == "kdl") {
             let explain = |words: &[String]| {
@@ -166,10 +170,17 @@ impl Run for Explain {
                 span,
             ));
         } else {
-            let task = crate::task_surface::Surface::resolve_in(&script, context.as_ref(), &cwd)
-                .map_err(|e| err_at(e.to_string(), span))?;
+            let task = crate::task_surface::Surface::resolve_in_env(
+                &script,
+                context.as_ref(),
+                &cwd,
+                Some(&env),
+            )
+            .map_err(|e| err_at(e.to_string(), span))?;
             match (&draft, task) {
-                (Some(draft), task) => draft.for_target(&script, context.as_ref(), task),
+                (Some(draft), task) => {
+                    draft.for_target_in_env(&script, context.as_ref(), task, Some(&env))
+                }
                 (None, Some(task)) => task.explain(&tail),
                 (None, None) => crate::explain::script(&script, &tail, &facts),
             }
@@ -207,6 +218,7 @@ impl Run for Plan {
     ) -> Result<PipelineData, LabeledError> {
         let span = args.head;
         let cwd = PathBuf::from(cx.cwd()?);
+        let env = super::hotpaths::env_map(cx)?;
         let script_raw: String = args.req(0)?;
         let tail = args.rest_strings(1)?;
         let (draft, context) = read_invocation_input(&cwd, args, &tail)?;
@@ -247,8 +259,7 @@ impl Run for Plan {
         };
         let workspace_root = args
             .get_flag::<String>("workspace")?
-            .map(|p| resolve_path(&cwd, &p))
-            .or_else(|| (!script.is_file()).then(|| cwd.clone()));
+            .map(|p| resolve_path(&cwd, &p));
         let options = crate::PlanOptions {
             specs,
             tools,
@@ -260,8 +271,14 @@ impl Run for Plan {
             workspace_root,
             context,
         };
-        let report = crate::plan::plan_with_draft(&script, &options, draft.as_ref())
-            .map_err(|e| err_at(e.to_string(), span))?;
+        let report = crate::plan::plan_with_draft_in(
+            &script,
+            &options,
+            draft.as_ref(),
+            Some(&cwd),
+            Some(&env),
+        )
+        .map_err(|e| err_at(e.to_string(), span))?;
         if args.has_flag("strict") {
             let has_err = report.diagnostics.iter().any(|d| d.level == "error");
             let has_undeclared = !report.static_audit.tools.undeclared.is_empty();
@@ -310,6 +327,7 @@ impl Run for Model {
     ) -> Result<PipelineData, LabeledError> {
         let span = args.head;
         let cwd = PathBuf::from(cx.cwd()?);
+        let env = super::hotpaths::env_map(cx)?;
         let source_raw: String = args.req(0)?;
         let source = resolve_target(&cwd, &source_raw);
         let context_path = args
@@ -331,9 +349,13 @@ impl Run for Model {
             .map(|p| resolve_path(&cwd, &p));
         let mapping = protocol.as_deref().or(http.as_deref());
 
-        let doc = if let Some(task) =
-            crate::task_surface::Surface::resolve_in(&source, context.as_ref(), &cwd)
-                .map_err(|e| err_at(e.to_string(), span))?
+        let doc = if let Some(task) = crate::task_surface::Surface::resolve_in_env(
+            &source,
+            context.as_ref(),
+            &cwd,
+            Some(&env),
+        )
+        .map_err(|e| err_at(e.to_string(), span))?
         {
             if !overlays.is_empty() || mapping.is_some() {
                 return Err(err_at(
@@ -343,12 +365,11 @@ impl Run for Model {
             }
             task.model_value()
         } else {
-            crate::model_value_with_context(
-                &source,
-                &overlays,
-                mapping,
-                &context.unwrap_or_default().spec_context(),
-            )
+            let mut spec_ctx = context.unwrap_or_default().spec_context();
+            if spec_ctx.usage_env.is_none() {
+                spec_ctx.usage_env = Some(env);
+            }
+            crate::model_value_with_context(&source, &overlays, mapping, &spec_ctx)
         }
         .map_err(|e| err_at(e.to_string(), span))?;
 
@@ -379,11 +400,16 @@ impl Run for Parse {
     ) -> Result<PipelineData, LabeledError> {
         let span = args.head;
         let cwd = PathBuf::from(cx.cwd()?);
+        let env = super::hotpaths::env_map(cx)?;
         let script_raw: String = args.req(0)?;
         let script = resolve_path(&cwd, &script_raw);
         let tail = args.rest_strings(1)?;
         let context_json = args.get_flag::<String>("context-json")?;
-        let context = crate::cli::facts(context_json.as_deref()).map_err(|e| err_at(e, span))?;
+        let mut context =
+            crate::cli::facts(context_json.as_deref()).map_err(|e| err_at(e, span))?;
+        if context.usage_env.is_none() {
+            context.usage_env = Some(env);
+        }
         match crate::parse_with_context(&script, &tail, Some(&context))
             .map_err(|e| err_at(e.to_string(), span))?
         {
@@ -417,11 +443,16 @@ impl Run for Inspect {
     ) -> Result<PipelineData, LabeledError> {
         let span = args.head;
         let cwd = PathBuf::from(cx.cwd()?);
+        let env = super::hotpaths::env_map(cx)?;
         let script_raw: String = args.req(0)?;
         let script = resolve_path(&cwd, &script_raw);
         let context_json = args.get_flag::<String>("context-json")?;
-        let context = crate::cli::facts(context_json.as_deref()).map_err(|e| err_at(e, span))?;
-        let inspection = crate::inspect::with_context(&script, &context)
+        let mut context =
+            crate::cli::facts(context_json.as_deref()).map_err(|e| err_at(e, span))?;
+        if context.usage_env.is_none() {
+            context.usage_env = Some(env.clone());
+        }
+        let inspection = crate::inspect::with_context_in(&script, &context, Some(&env))
             .map_err(|e| err_at(e.to_string(), span))?;
         Ok(PipelineData::value(
             value::from_json(inspection, span),
@@ -453,6 +484,7 @@ impl Run for Search {
     ) -> Result<PipelineData, LabeledError> {
         let span = args.head;
         let cwd = PathBuf::from(cx.cwd()?);
+        let env = super::hotpaths::env_map(cx)?;
         let task: String = args.req(0)?;
         let prefix = args.opt::<String>(1)?.unwrap_or_default();
         if !nusage_spec::is_task_type_name(&task) {
@@ -464,7 +496,8 @@ impl Run for Search {
                 .map_err(|e| err_at(e, span))?
                 .task_types
         } else {
-            crate::mise_host::search_provider_in(&task, &cwd).map_err(|e| err_at(e, span))?
+            crate::mise_host::search_provider_in_env(&task, &cwd, Some(&env))
+                .map_err(|e| err_at(e, span))?
         };
         let supplied = providers.remove(&task).ok_or_else(|| {
             err_at(
@@ -474,7 +507,8 @@ impl Run for Search {
         })?;
         let tt =
             nusage_model::TaskType::from_module(&task, &supplied).map_err(|e| err_at(e, span))?;
-        let rows = crate::interpret::search_value(&tt, &prefix).map_err(|e| err_at(e, span))?;
+        let rows = crate::interpret::search_value_in(&tt, &prefix, Some(&cwd), Some(&env))
+            .map_err(|e| err_at(e, span))?;
         Ok(PipelineData::value(rows, None))
     }
 }

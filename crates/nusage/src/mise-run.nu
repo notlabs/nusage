@@ -56,12 +56,25 @@ def __nus_decode_mise_output [output: record, data: string] {
 }
 
 export def --wrapped "mise run" [...words] {
-    # Let Nu apply external argument quoting and conversions just as it does for ^mise.
+    # Let Nu apply external argument quoting and glob expansion just as it does for ^mise.
     let output = if (which "nus mise-output" | where type == plugin | is-not-empty) {
-        let str_words = ($words | each { into string })
-        nus mise-output -- ...$str_words
-    } else {
+        let expanded = ($words | each {|w|
+            if ($w | describe) == "glob" {
+                let matches = (try { glob ($w | into string) | sort } catch { [] })
+                if ($matches | is-not-empty) {
+                    $matches | each {|p| try { $p | path relative-to $env.PWD } catch { $p } }
+                } else {
+                    [($w | into string)]
+                }
+            } else {
+                [($w | into string)]
+            }
+        } | flatten)
+        nus mise-output -- ...$expanded
+    } else if (($__nus_reader | path type) == "file") or (which --all $__nus_reader | where type == external | is-not-empty) {
         ^$__nus_reader mise-output -- ...$words | from json --strict
+    } else {
+        null
     }
     if $output == null {
         $in | ^mise run ...$words

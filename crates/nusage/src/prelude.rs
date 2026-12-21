@@ -28,9 +28,10 @@ fn prepare(
     source: &str,
     texts: &Texts,
     facts: Option<&SpecContext>,
+    caller_env: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<Prepared, Diagnostic> {
     let mut host = crate::mise_host::Resolver::default();
-    prepare_with_host(script, source, texts, facts, &mut host)
+    prepare_with_host(script, source, texts, facts, &mut host, caller_env)
 }
 
 fn prepare_with_host(
@@ -39,8 +40,13 @@ fn prepare_with_host(
     texts: &Texts,
     facts: Option<&SpecContext>,
     host: &mut crate::mise_host::Resolver,
+    caller_env: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<Prepared, Diagnostic> {
-    let context = modules::Context::from_env().map_err(|why| Diagnostic::new(script, why))?;
+    let context = match caller_env {
+        Some(env) => modules::Context::from_env_map(env),
+        None => modules::Context::from_env(),
+    }
+    .map_err(|why| Diagnostic::new(script, why))?;
     let wants_modules = context.has_modules();
     let wants_nu_calls = source.contains(".nu");
     let parsed_calls = if wants_modules || wants_nu_calls {
@@ -117,6 +123,26 @@ pub fn analyze_with_context(
     explicit_nu_lib_dirs: Option<&[PathBuf]>,
     spec_context: Option<&SpecContext>,
 ) -> Result<Analysis, Diagnostic> {
+    analyze_with_context_in_env(
+        script,
+        source,
+        texts,
+        specs,
+        explicit_nu_lib_dirs,
+        spec_context,
+        None,
+    )
+}
+
+pub(crate) fn analyze_with_context_in_env(
+    script: &Path,
+    source: &str,
+    texts: &Texts,
+    specs: &[PathBuf],
+    explicit_nu_lib_dirs: Option<&[PathBuf]>,
+    spec_context: Option<&SpecContext>,
+    caller_env: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<Analysis, Diagnostic> {
     if !calls::names_nusage(source) {
         return Err(Diagnostic::new(
             script,
@@ -132,23 +158,24 @@ pub fn analyze_with_context(
     // The modules the script's calls get come first, as the interpreter gives them.
     let empty = SpecContext::default();
     let facts = spec_context.unwrap_or(&empty);
-    let (mut line, calls, defs, modules) = match prepare(script, source, &texts, Some(facts)) {
-        Ok(prepared) => (
-            modules::uses(&prepared.modules)
-                .into_iter()
-                .map(|line| line + "; ")
-                .collect::<String>(),
-            prepared.calls,
-            prepared.definitions,
-            None,
-        ),
-        Err(why) => (
-            String::new(),
-            Calls::default(),
-            Vec::new(),
-            Some(why.to_string()),
-        ),
-    };
+    let (mut line, calls, defs, modules) =
+        match prepare(script, source, &texts, Some(facts), caller_env) {
+            Ok(prepared) => (
+                modules::uses(&prepared.modules)
+                    .into_iter()
+                    .map(|line| line + "; ")
+                    .collect::<String>(),
+                prepared.calls,
+                prepared.definitions,
+                None,
+            ),
+            Err(why) => (
+                String::new(),
+                Calls::default(),
+                Vec::new(),
+                Some(why.to_string()),
+            ),
+        };
     let usage_start = line.len();
     let mut handlers = Vec::new();
     let (resolved_commands, header) = match command_of(script, &texts, facts, &mut handlers) {
@@ -201,7 +228,11 @@ pub fn analyze_with_context(
     match explicit_nu_lib_dirs {
         Some(dirs) => nu_lib_dirs.extend(dirs.iter().cloned()),
         None => {
-            if let Some(raw_dirs) = std::env::var_os("NU_LIB_DIRS") {
+            let raw_dirs = match caller_env {
+                Some(env) => env.get("NU_LIB_DIRS").map(std::ffi::OsString::from),
+                None => std::env::var_os("NU_LIB_DIRS"),
+            };
+            if let Some(raw_dirs) = raw_dirs {
                 for dir in std::env::split_paths(&raw_dirs) {
                     if !dir.as_os_str().is_empty() && !nu_lib_dirs.contains(&dir) {
                         nu_lib_dirs.push(dir);
@@ -307,7 +338,7 @@ pub(crate) fn runtime_with(
     texts: &Texts,
     host: &mut crate::mise_host::Resolver,
 ) -> Result<RuntimePrepared, Diagnostic> {
-    let prepared = prepare_with_host(script, source, texts, None, host)?;
+    let prepared = prepare_with_host(script, source, texts, None, host, None)?;
     let definitions = if prepared.modules.is_empty() && prepared.definitions.is_empty() {
         String::new()
     } else {
@@ -332,7 +363,7 @@ fn definitions_of(
     source: &str,
     facts: Option<&SpecContext>,
 ) -> Result<String, Diagnostic> {
-    let prepared = prepare(script, source, &Texts::new(), facts)?;
+    let prepared = prepare(script, source, &Texts::new(), facts, None)?;
     if facts.is_some()
         && let Some(finding) = prepared.calls.findings.first()
     {

@@ -57,35 +57,47 @@ impl SchemaRunner {
         let exe = self.exe_word();
         let lines_flag = if lines { " --lines" } else { "" };
         let from_json_flag = if from_json { " --from-json" } else { "" };
-        let schema_lit = nu_string_literal(schema);
-        let plugin_cmd = format!(
-            "${val_var} | nus schema-value --schema-json {schema_lit}{lines_flag}{from_json_flag} --emit {emit} --label {label}"
-        );
         let cached = match self {
             Self::Runtime { .. } => crate::interpret::written_schema(schema).ok(),
             Self::Portable => None,
         };
-        let (cli_pipe_input, cli_schema_flag) = match cached {
+        let (plugin_pipe_input, plugin_schema_flag, cli_pipe_input, cli_schema_flag) = match cached
+        {
             Some(path) => {
-                let input = if from_json {
+                let flag = format!(" --schema {}", nusage_nu::word(&path.to_string_lossy()));
+                let cli_in = if from_json {
                     format!("${val_var}")
                 } else {
                     format!("(${val_var} | to nuon)")
                 };
-                (
-                    input,
-                    format!(" --schema {}", nusage_nu::word(&path.to_string_lossy())),
-                )
+                (format!("${val_var}"), flag.clone(), cli_in, flag)
             }
             None => {
-                let input = if from_json {
-                    format!("${val_var}")
+                let schema_lit = nu_string_literal(schema);
+                if schema.len() > 32 * 1024 {
+                    // Large schema in a portable module: pass via stdin NUON envelope to avoid E2BIG on CLI argv.
+                    let field = if from_json { "text" } else { "value" };
+                    let env_rec = format!("{{schema: {schema_lit}, {field}: ${val_var}}}");
+                    (
+                        env_rec.clone(),
+                        String::new(),
+                        format!("({env_rec} | to nuon)"),
+                        String::new(),
+                    )
                 } else {
-                    format!("(${val_var} | to nuon)")
-                };
-                (input, format!(" --schema-json {schema_lit}"))
+                    let flag = format!(" --schema-json {schema_lit}");
+                    let cli_in = if from_json {
+                        format!("${val_var}")
+                    } else {
+                        format!("(${val_var} | to nuon)")
+                    };
+                    (format!("${val_var}"), flag.clone(), cli_in, flag)
+                }
             }
         };
+        let plugin_cmd = format!(
+            "{plugin_pipe_input} | nus schema-value{plugin_schema_flag}{lines_flag}{from_json_flag} --emit {emit} --label {label}"
+        );
         let cli_cmd = format!(
             "^{exe} schema-value{cli_schema_flag}{lines_flag}{from_json_flag} --emit {emit} --label {label}"
         );

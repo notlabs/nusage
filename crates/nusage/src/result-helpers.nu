@@ -32,7 +32,7 @@ def "nus decoded-strict" [
                 msg: $"the payload does not match its schema\n($report)"
             }
         }
-    } else if (which nus | where type == external | is-not-empty) {
+    } else if (which --all nus | where type == external | is-not-empty) {
         let flags = if $lines { [--lines] } else { [] }
         let checked = $text | ^nus validate --schema-json $schema - ...$flags | complete
         match $checked.exit_code {

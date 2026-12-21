@@ -1833,3 +1833,62 @@ cmd "go" {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn large_schema_exceeding_argv_limit_validates_without_argument_list_too_long() {
+    if find_nu().is_none() {
+        eprintln!("skipped: nu is not available");
+        return;
+    }
+    let dir = temp_dir("large-schema");
+    let mut props = serde_json::Map::new();
+    props.insert("ok".into(), json!({"type": "boolean"}));
+    // Generate >140 KB schema (exceeding Linux MAX_ARG_STRLEN = 128 KiB).
+    for i in 0..1600 {
+        props.insert(
+            format!("field_{i:04}"),
+            json!({
+                "type": "string",
+                "description": format!("padding description number {i:04} to exceed 140KB argv limit cleanly")
+            }),
+        );
+    }
+    let schema_text = serde_json::to_string(&json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "required": ["ok"],
+        "properties": props
+    }))
+    .unwrap();
+    assert!(
+        schema_text.len() > 140_000,
+        "expected >140 KB schema, got {} bytes",
+        schema_text.len()
+    );
+    std::fs::write(dir.join("schemas/huge.schema.json"), &schema_text).unwrap();
+
+    let script = dir.join("huge.nu");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env nus
+#USAGE output "json" framing="json" default=#true {
+#USAGE   schema file="schemas/huge.schema.json"
+#USAGE }
+{ok: true}
+"#,
+    )
+    .unwrap();
+
+    let nus = env!("CARGO_BIN_EXE_nus");
+    let out = Command::new(nus).arg(&script).output().unwrap();
+    assert!(
+        out.status.success(),
+        "large schema script failed (E2BIG?)\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed, json!({"ok": true}));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -42,7 +42,7 @@ def "nus decoded" [
                 msg: $"the output does not match its schema\n($report)"
             }
         }
-        if (which nus | where type == external | is-empty) {
+        if (which --all nus | where type == external | is-empty) {
             error make $err
         }
         let flags = if $lines { [--lines] } else { [] }

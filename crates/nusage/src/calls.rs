@@ -69,6 +69,7 @@ pub(crate) fn script_may_invoke_mise(source: &str) -> bool {
 
 /// The calls of scripts in `source`, the text of the script at `path`, with each script it calls read from `texts` when that holds it.
 /// A call whose script cannot be read as a nusage script is left the external it is: running it says why, and so does a finding here.
+#[cfg(test)]
 pub fn scan(path: &Path, source: &str, texts: &Texts, facts: Option<&SpecContext>) -> Calls {
     // Every call of a script names a `.nu` file; most scripts have none to parse for.
     if !source.contains(".nu") {
@@ -79,7 +80,7 @@ pub fn scan(path: &Path, source: &str, texts: &Texts, facts: Option<&SpecContext
     scan_from_calls(path, &parsed, texts, facts, &mut host)
 }
 
-/// [`scan`], reusing already-parsed [`ScriptCall`]s and a shared [`crate::mise_host::Resolver`].
+/// Scans script calls in `path`, reusing already-parsed [`ScriptCall`]s and a shared [`crate::mise_host::Resolver`].
 pub(crate) fn scan_from_calls(
     path: &Path,
     script_calls: &[ScriptCall],

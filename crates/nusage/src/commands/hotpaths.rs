@@ -44,11 +44,6 @@ pub(super) fn env_map(cx: &dyn Context) -> Result<BTreeMap<String, String>, Labe
             }
         }
     }
-    if !out.keys().any(|k| k.eq_ignore_ascii_case("PATH"))
-        && let Ok(path) = std::env::var("PATH")
-    {
-        out.insert("PATH".to_owned(), path);
-    }
     Ok(out)
 }
 

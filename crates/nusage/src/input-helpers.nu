@@ -25,7 +25,7 @@ def "nus encoded-strict" [doc: string, schema: string, --lines]: nothing -> stri
         }
         return $doc
     }
-    if (which nus | where type == external | is-empty) {
+    if (which --all nus | where type == external | is-empty) {
         error make --unspanned {
             msg: "cannot validate input against declared schema: neither `nu_plugin_nus` nor `nus` on PATH is available"
         }

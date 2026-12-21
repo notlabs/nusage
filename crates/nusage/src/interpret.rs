@@ -211,7 +211,9 @@ impl Target<'_> {
         host: &mut crate::mise_host::Resolver,
     ) -> Result<crate::prelude::RuntimePrepared, Diagnostic> {
         match self {
-            Self::File { run, source, .. } => crate::prelude::runtime_with(run, source, texts, host),
+            Self::File { run, source, .. } => {
+                crate::prelude::runtime_with(run, source, texts, host)
+            }
             Self::Inline { anchor, source } => {
                 crate::prelude::runtime_with(anchor, source, texts, host)
             }
@@ -441,6 +443,16 @@ pub(crate) fn search(tt: &TaskType, prefix: &str) -> Result<(), String> {
 
 /// [`search`], returning the parsed native Nushell value directly (used by `nu_plugin_nus`).
 pub(crate) fn search_value(tt: &TaskType, prefix: &str) -> Result<Value, String> {
+    search_value_in(tt, prefix, None, None)
+}
+
+/// [`search_value`], running the provider script in caller `cwd` and environment when supplied.
+pub(crate) fn search_value_in(
+    tt: &TaskType,
+    prefix: &str,
+    cwd: Option<&Path>,
+    env: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<Value, String> {
     let output = tt
         .search
         .as_ref()
@@ -454,8 +466,23 @@ if ($rows | each {{|row| $row.id }} | uniq | length) != ($rows | length) {{
 }}
 $rows | to nuon"#
     );
-    let out = Process::new(crate::nu::real_nu())
-        .args(["-n", "-c", &code])
+    let nu_bin = match env.and_then(|vars| {
+        vars.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .map(|(_, v)| v.as_str())
+    }) {
+        Some(path) => crate::nu::real_nu_from_path(Some(path)),
+        None => crate::nu::real_nu(),
+    };
+    let mut cmd = Process::new(nu_bin);
+    cmd.args(["-n", "-c", &code]);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    if let Some(vars) = env {
+        cmd.env_clear().envs(vars);
+    }
+    let out = cmd
         .env("NUS_SEARCH_PREFIX", prefix)
         .output()
         .map_err(|why| why.to_string())?;
@@ -825,13 +852,22 @@ fn emit_input_boundary(
 const MAX_CACHE_ENTRIES: usize = 256;
 /// Maximum age of cached entries before pruning on a cache miss (30 days).
 const MAX_CACHE_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 60 * 60);
+/// Minimum age before a cache entry becomes eligible for LRU eviction, protecting active and current-invocation files.
+const ACTIVE_CACHE_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 /// Stale orphan temporary files older than this are pruned on a cache miss.
 const ORPHAN_TMP_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// Write a script's output JSON Schema into the content-addressed cache for runtime validation.
 pub(crate) fn written_schema(text: &str) -> std::io::Result<PathBuf> {
     let dir = crate::common::cache_dir().join("nusage").join("schemas");
-    written_cached(&dir, ".schema.json", text, MAX_CACHE_ENTRIES, MAX_CACHE_AGE)
+    written_cached(
+        &dir,
+        ".schema.json",
+        text,
+        MAX_CACHE_ENTRIES,
+        MAX_CACHE_AGE,
+        ACTIVE_CACHE_GRACE,
+    )
 }
 
 /// `text` in the user's cache, in a file named by its BLAKE3 digest: written atomically when no matching file exists yet, without re-reading the file on cache hits, with bounded retention pruned on misses.
@@ -839,7 +875,14 @@ fn written(text: &str) -> std::io::Result<PathBuf> {
     let dir = crate::common::cache_dir()
         .join("nusage")
         .join("definitions");
-    written_cached(&dir, ".nu", text, MAX_CACHE_ENTRIES, MAX_CACHE_AGE)
+    written_cached(
+        &dir,
+        ".nu",
+        text,
+        MAX_CACHE_ENTRIES,
+        MAX_CACHE_AGE,
+        ACTIVE_CACHE_GRACE,
+    )
 }
 
 fn written_cached(
@@ -848,6 +891,7 @@ fn written_cached(
     text: &str,
     max_entries: usize,
     max_age: std::time::Duration,
+    min_prune_age: std::time::Duration,
 ) -> std::io::Result<PathBuf> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -855,11 +899,16 @@ fn written_cached(
     let hash = blake3::hash(text.as_bytes()).to_hex();
     let file = dir.join(format!("{hash}{suffix}"));
     // With 256-bit BLAKE3 addressing, checking file existence and exact byte length avoids
-    // reading back the entire cached file on every cache hit.
+    // reading back the entire cached file on every cache hit. Refresh mtime so hot entries stay
+    // active and survive LRU eviction.
     if let Ok(meta) = std::fs::metadata(&file)
         && meta.is_file()
         && meta.len() == text.len() as u64
     {
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .and_then(|f| f.set_modified(std::time::SystemTime::now()));
         return Ok(file);
     }
     std::fs::create_dir_all(dir)?;
@@ -867,23 +916,25 @@ fn written_cached(
     let partial = dir.join(format!(".{hash}.{}.{seq}", std::process::id()));
     std::fs::write(&partial, text)?;
     std::fs::rename(&partial, &file)?;
-    prune_cache_dir(dir, suffix, &file, max_entries, max_age);
+    prune_cache_dir(dir, suffix, &file, max_entries, max_age, min_prune_age);
     Ok(file)
 }
 
-/// Prune expired and excess entries (plus old orphan temp files) from a cache directory, never removing `keep`.
+/// Prune expired and excess entries (plus old orphan temp files) from a cache directory, never removing `keep` or entries within `min_prune_age`.
 fn prune_cache_dir(
     dir: &Path,
     suffix: &str,
     keep: &Path,
     max_entries: usize,
     max_age: std::time::Duration,
+    min_prune_age: std::time::Duration,
 ) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     let now = std::time::SystemTime::now();
-    let mut retained: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
+    let mut active_count: usize = 1; // `keep` itself
+    let mut evictable: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if path == keep {
@@ -912,15 +963,17 @@ fn prune_cache_dir(
         }
         if age > max_age {
             let _ = std::fs::remove_file(&path);
+        } else if age < min_prune_age {
+            active_count += 1;
         } else {
-            retained.push((path, modified));
+            evictable.push((path, modified));
         }
     }
-    let limit = max_entries.saturating_sub(1);
-    if retained.len() > limit {
-        retained.sort_by_key(|(_, modified)| *modified);
-        let remove_count = retained.len() - limit;
-        for (path, _) in retained.into_iter().take(remove_count) {
+    let allowed_evictable = max_entries.saturating_sub(active_count);
+    if evictable.len() > allowed_evictable {
+        evictable.sort_by_key(|(_, modified)| *modified);
+        let remove_count = evictable.len() - allowed_evictable;
+        for (path, _) in evictable.into_iter().take(remove_count) {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -1473,6 +1526,7 @@ mod tests {
             r#"{"type":"string"}"#,
             3,
             MAX_CACHE_AGE,
+            std::time::Duration::ZERO,
         )
         .unwrap();
         let stem = first
@@ -1495,6 +1549,7 @@ mod tests {
             r#"{"type":"string"}"#,
             3,
             MAX_CACHE_AGE,
+            std::time::Duration::ZERO,
         )
         .unwrap();
         assert_eq!(hit, first);
@@ -1504,7 +1559,15 @@ mod tests {
         for i in 0..5 {
             std::thread::sleep(std::time::Duration::from_millis(5));
             let doc = format!(r#"{{"const":{i}}}"#);
-            last = written_cached(&dir, ".schema.json", &doc, 3, MAX_CACHE_AGE).unwrap();
+            last = written_cached(
+                &dir,
+                ".schema.json",
+                &doc,
+                3,
+                MAX_CACHE_AGE,
+                std::time::Duration::ZERO,
+            )
+            .unwrap();
         }
         assert!(last.is_file());
         let remaining: Vec<_> = std::fs::read_dir(&dir)
@@ -1518,6 +1581,85 @@ mod tests {
             remaining.len()
         );
 
+        // Touching on cache hit refreshes mtime so a hot older entry survives LRU eviction, and
+        // active entries within `min_prune_age` are never pruned even when exceeding `max_entries`.
+        let active_dir =
+            std::env::temp_dir().join(format!("nusage-cache-active-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&active_dir);
+        std::fs::create_dir_all(&active_dir).unwrap();
+
+        let hot = written_cached(
+            &active_dir,
+            ".schema.json",
+            r#"{"const":"hot"}"#,
+            2,
+            MAX_CACHE_AGE,
+            std::time::Duration::ZERO,
+        )
+        .unwrap();
+        let cold = written_cached(
+            &active_dir,
+            ".schema.json",
+            r#"{"const":"cold"}"#,
+            2,
+            MAX_CACHE_AGE,
+            std::time::Duration::ZERO,
+        )
+        .unwrap();
+        // Age both back well past the active grace window, with `hot` older than `cold`.
+        let old_hot = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        let old_cold = std::time::SystemTime::now() - std::time::Duration::from_secs(300);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&hot)
+            .unwrap()
+            .set_modified(old_hot)
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&cold)
+            .unwrap()
+            .set_modified(old_cold)
+            .unwrap();
+        // Hitting `hot` refreshes its mtime to now, so inserting a 3rd entry evicts `cold`, not `hot`.
+        let _ = written_cached(
+            &active_dir,
+            ".schema.json",
+            r#"{"const":"hot"}"#,
+            2,
+            MAX_CACHE_AGE,
+            ACTIVE_CACHE_GRACE,
+        )
+        .unwrap();
+        let third = written_cached(
+            &active_dir,
+            ".schema.json",
+            r#"{"const":"third"}"#,
+            2,
+            MAX_CACHE_AGE,
+            ACTIVE_CACHE_GRACE,
+        )
+        .unwrap();
+        assert!(
+            hot.is_file(),
+            "cache hit should protect hot entry from eviction"
+        );
+        assert!(third.is_file());
+        assert!(!cold.exists(), "cold older entry should be evicted");
+
+        // Writing a 4th entry while `hot` and `third` are within `ACTIVE_CACHE_GRACE` keeps all active files.
+        let fourth = written_cached(
+            &active_dir,
+            ".schema.json",
+            r#"{"const":"fourth"}"#,
+            2,
+            MAX_CACHE_AGE,
+            ACTIVE_CACHE_GRACE,
+        )
+        .unwrap();
+        assert!(hot.is_file() && third.is_file() && fourth.is_file());
+
+        std::fs::remove_dir_all(&active_dir).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

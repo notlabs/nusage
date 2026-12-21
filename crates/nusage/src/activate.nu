@@ -73,14 +73,8 @@ export def --env --wrapped "mise shell" [...args: string] {
     | each { str substring ("set,__MISE_DIFF," | str length).. }
     | get -o 0
     | default ""
-    let result = with-env {MISE_SHELL: nu, __MISE_DIFF: $diff} { ^mise shell ...$args | complete }
-    if ($result.stderr | is-not-empty) {
-        print --stderr --no-newline $result.stderr
-    }
-    if $result.exit_code != 0 {
-        error make --unspanned {msg: $"mise shell exited with code ($result.exit_code)"}
-    }
-    let rows = $result.stdout
+    let stdout = with-env {MISE_SHELL: nu, __MISE_DIFF: $diff} { ^mise shell ...$args }
+    let rows = $stdout
     | lines
     | where $it != ""
     | each {|line| $line | split row --number 3 "," }
@@ -94,8 +88,8 @@ export def --env --wrapped "mise sh" [...args: string] {
 }
 '##
 
-# Stat a single path (file or directory) into a lightweight [path, mtime_ns, size] entry when it
-# exists, avoiding external commands on every prompt.
+# Stat a single path (file or directory) into a lightweight metadata entry when it exists,
+# following symlinks via `path expand` so edits to symlink targets invalidate the fingerprint.
 def nus-stat-entry [p: path]: nothing -> any {
     if not ($p | path exists) {
         return null
@@ -104,17 +98,33 @@ def nus-stat-entry [p: path]: nothing -> any {
     if $meta == null {
         return null
     }
+    let real = try { $p | path expand } catch { $p }
+    if $real != $p {
+        let real_meta = try { ls --all --directory $real | get -o 0 } catch { null }
+        if $real_meta != null {
+            return [$p ($meta.modified | into int) $meta.size $real ($real_meta.modified | into int) $real_meta.size]
+        }
+        return [$p ($meta.modified | into int) $meta.size $real null null]
+    }
     [$p ($meta.modified | into int) $meta.size]
 }
 
-# Stat a conf.d directory and its entries when it exists.
+# Stat a conf.d directory and its entries (following symlinks) when it exists.
 def nus-stat-dir-entries [dir: path]: nothing -> list<any> {
     if not ($dir | path exists) {
         return []
     }
     let self = nus-stat-entry $dir
-    let children = try { ls --all $dir } catch { [] }
-    | each {|child| [$child.name ($child.modified | into int) $child.size] }
+    let real_dir = try { $dir | path expand } catch { $dir }
+    let children = try { ls --all $real_dir } catch { [] }
+    | each {|child|
+        if $child.type == "symlink" {
+            nus-stat-entry $child.name
+        } else {
+            [$child.name ($child.modified | into int) $child.size]
+        }
+    }
+    | compact
     if $self != null {
         [$self] | append $children
     } else {
@@ -122,10 +132,70 @@ def nus-stat-dir-entries [dir: path]: nothing -> list<any> {
     }
 }
 
+# Extract Mise dotenv references (`[env] _.file` / `[settings] env_file`) from a TOML config file.
+# Returns `{unknown: true}` whenever dotenv paths are dynamic (Tera) or cannot be resolved statically,
+# signaling the fast-path to refresh conservatively.
+def nus-config-dotenv [toml_path: path]: nothing -> record {
+    let real = try { $toml_path | path expand } catch { $toml_path }
+    let raw = try { open --raw $real } catch { return {unknown: true, entries: []} }
+    if (not ($raw | str contains "_.file")) and (not ($raw | str contains "env_file")) {
+        return {unknown: false, entries: []}
+    }
+    let doc = try { $raw | from toml } catch { return {unknown: true, entries: []} }
+    let base = $real | path dirname
+    mut candidates = []
+    let env_file_setting = $doc.settings?.env_file?
+    if $env_file_setting != null {
+        $candidates = ($candidates | append $env_file_setting)
+    }
+    let env_sec = $doc.env?
+    let dot_file = if ($env_sec != null) and (($env_sec | describe) | str starts-with "record") {
+        let nested = $env_sec | get -o _
+        let from_nested = if ($nested != null) and (($nested | describe) | str starts-with "record") {
+            $nested | get -o file
+        } else {
+            null
+        }
+        if $from_nested != null { $from_nested } else { $env_sec | get -o "_.file" }
+    } else {
+        null
+    }
+    if $dot_file != null {
+        let items = if (($dot_file | describe) | str starts-with "list") { $dot_file } else { [$dot_file] }
+        for item in $items {
+            if ($item | describe) == "string" {
+                $candidates = ($candidates | append $item)
+            } else if (($item | describe) | str starts-with "record") and (($item.path? | describe) == "string") {
+                $candidates = ($candidates | append $item.path)
+            } else {
+                return {unknown: true, entries: []}
+            }
+        }
+    }
+    if ($candidates | is-empty) {
+        return {unknown: true, entries: []}
+    }
+    mut entries = []
+    for c in $candidates {
+        if (($c | describe) != "string") or ($c | str contains "{{") or ($c | str contains "{%") {
+            return {unknown: true, entries: []}
+        }
+        let resolved = if ($c | str starts-with "/") or ($c | str starts-with "~") {
+            $c
+        } else {
+            $base | path join $c
+        }
+        let st = nus-stat-entry $resolved
+        $entries = ($entries | append (if $st != null { $st } else { [$resolved null] }))
+    }
+    {unknown: false, entries: $entries}
+}
+
 # Fingerprint everything that can change `^mise env --json` output for this prompt: `PWD`,
-# `MISE_*` selector variables (excluding internal `__MISE_*`), and mtimes/sizes of mise config
-# and lockfiles along the ancestor chain plus global config.
-def nus-mise-fingerprint []: nothing -> string {
+# `MISE_*` selector variables (excluding internal `__MISE_*`), and resolved mtimes/sizes of
+# mise config, lockfiles, and dotenv files along the ancestor chain plus global config.
+# Returns `null` when a config references dynamic/unknown dotenv files so the caller refreshes.
+def nus-mise-fingerprint []: nothing -> any {
     let pwd = $env.PWD
     let mise_vars = $env
     | transpose key val
@@ -160,6 +230,8 @@ def nus-mise-fingerprint []: nothing -> string {
             $"mise.($e).local.toml"
             $".mise.($e).toml"
             $".mise.($e).local.toml"
+            $".env.($e)"
+            $".env.($e).local"
             $".config/mise.($e).toml"
             $".config/mise/config.($e).toml"
             $".mise/config.($e).toml"
@@ -193,12 +265,32 @@ def nus-mise-fingerprint []: nothing -> string {
     let global_files = ($global_rels | each {|rel| nus-stat-entry ($global_dir | path join $rel) } | compact)
     | append (nus-stat-dir-entries ($global_dir | path join conf.d))
 
-    let extra_files = [$env.MISE_GLOBAL_CONFIG_FILE? $env.MISE_CONFIG_FILE? $env.MISE_ENV_FILE?]
+    let extra_files = [$env.MISE_GLOBAL_CONFIG_FILE? $env.MISE_CONFIG_FILE?]
     | where {|p| ($p != null) and ($p != "") }
     | each {|p| nus-stat-entry $p }
     | compact
 
-    let files = $ancestor_files | append $global_files | append $extra_files
+    let env_file_entries = ($env.MISE_ENV_FILE? | default "" | split row "," | each { str trim } | where $it != "")
+    | each {|p|
+        let resolved = if ($p | str starts-with "/") or ($p | str starts-with "~") { $p } else { $pwd | path join $p }
+        let st = nus-stat-entry $resolved
+        if $st != null { $st } else { [$resolved null] }
+    }
+
+    let base_files = $ancestor_files | append $global_files | append $extra_files
+    mut dotenv_entries = []
+    for entry in $base_files {
+        let p = $entry.0? | default ""
+        if ($p | str ends-with ".toml") {
+            let dot = nus-config-dotenv $p
+            if $dot.unknown {
+                return null
+            }
+            $dotenv_entries = ($dotenv_entries | append $dot.entries)
+        }
+    }
+
+    let files = $base_files | append $env_file_entries | append $dotenv_entries
     {pwd: $pwd, mise_vars: $mise_vars, files: $files} | to nuon | hash sha256
 }
 
@@ -257,14 +349,14 @@ def nus-overlays [dir: path]: nothing -> bool {
     let can_wrap_now = $has_plugin or ((with-env {PATH: $pstate.cur_path} {
         which --all nus | where type == external | get path.0?
     }) != null)
-    let prompt_needs_upgrade = (not ($prompt | path exists)) or ((not $prev_has_wrapper) and $can_wrap_now)
+    let prompt_needs_reload = (not ($prompt | path exists)) or ($prev_has_wrapper != $can_wrap_now)
 
-    # Fast-path: skip spawning `^mise env --json` when PWD, MISE_*, and config/lockfile
-    # mtimes are unchanged, the previous refresh succeeded, and prompt.nu needs no upgrade.
+    # Fast-path: skip spawning `^mise env --json` when PWD, MISE_*, and config/lockfile/dotenv
+    # mtimes are unchanged, the previous refresh succeeded, and prompt.nu needs no reload.
     let stamp = nus-mise-fingerprint
     let prev_stamp = try { open --raw ($dir | path join stamp) } catch { "" }
     let prev_key = try { open --raw ($dir | path join key) } catch { "" }
-    if ($stamp == $prev_stamp) and ($prev_key != "") and (not $prompt_needs_upgrade) {
+    if ($stamp != null) and ($stamp == $prev_stamp) and ($prev_key != "") and (not $prompt_needs_reload) {
         if $pstate.path_dirty {
             $pstate.cur_path | to nuon | save --force ($dir | path join last-path.nuon)
         }
@@ -283,8 +375,12 @@ def nus-overlays [dir: path]: nothing -> bool {
     }
     rm --force ($dir | path join why)
     let key = $found.stdout | hash sha256
-    if ($prev_key == $key) and (not $prompt_needs_upgrade) and (not $pstate.path_dirty) {
-        $stamp | save --force ($dir | path join stamp)
+    if ($prev_key == $key) and (not $prompt_needs_reload) and (not $pstate.path_dirty) {
+        if $stamp != null {
+            $stamp | save --force ($dir | path join stamp)
+        } else {
+            rm --force ($dir | path join stamp)
+        }
         return false
     }
 
@@ -365,7 +461,7 @@ def nus-overlays [dir: path]: nothing -> bool {
     }
     let can_wrap = $has_plugin or ($nus != null)
     mut reload_prompt = false
-    if (not ($prompt | path exists)) or ((not $prev_has_wrapper) and $can_wrap) {
+    if (not ($prompt | path exists)) or ($prev_has_wrapper != $can_wrap) {
         let wrapper = if $has_plugin {
             try { nus mise-output --module } catch { "" }
         } else if $nus != null {
@@ -411,7 +507,11 @@ def nus-overlays [dir: path]: nothing -> bool {
     if $modules_ok {
         let post_stamp = with-env $vars { nus-mise-fingerprint }
         $key | save --force ($dir | path join key)
-        $post_stamp | save --force ($dir | path join stamp)
+        if $post_stamp != null {
+            $post_stamp | save --force ($dir | path join stamp)
+        } else {
+            rm --force ($dir | path join stamp)
+        }
     } else {
         rm --force ($dir | path join key) ($dir | path join stamp)
     }

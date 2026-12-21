@@ -74,10 +74,11 @@ pub(crate) fn single_task(args: &[String]) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub(crate) fn resolve(
+pub(crate) fn resolve_in_env(
     target: &Path,
     supplied: Option<&MiseContext>,
     dir: &Path,
+    env: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<MiseTaskContext, Diagnostic> {
     let name = task_name(target)?;
     if let Some(context) = supplied {
@@ -96,23 +97,7 @@ pub(crate) fn resolve(
         }
         return Ok(task.clone());
     }
-    query(target, dir, &[])
-}
-
-pub(crate) fn query(
-    target: &Path,
-    dir: &Path,
-    context: &[&str],
-) -> Result<MiseTaskContext, Diagnostic> {
-    query_with_usage(target, dir, context).map(|(task, _)| task)
-}
-
-pub(crate) fn query_with_usage(
-    target: &Path,
-    dir: &Path,
-    context: &[&str],
-) -> Result<(MiseTaskContext, Option<String>), Diagnostic> {
-    query_with_usage_in(target, dir, context, None)
+    query_with_usage_in(target, dir, &[], env).map(|(task, _)| task)
 }
 
 pub(crate) fn query_with_usage_in(
@@ -313,10 +298,6 @@ impl TaskUsage {
     }
     pub fn parser(&self, facts: &nusage_spec::SpecContext) -> usage::parse::Parser<'_> {
         facts.offline_parser(&self.spec)
-    }
-
-    pub fn live_parser(&self) -> usage::parse::Parser<'_> {
-        usage::parse::Parser::new(&self.spec)
     }
     /// Bind fileless tasks like scripts.
     /// Use the canonical command path after resolving aliases and defaults.

@@ -145,10 +145,25 @@ impl Draft {
         context: Option<&MiseContext>,
         task: Option<crate::task_surface::Surface>,
     ) -> Result<ExplainReport, Diagnostic> {
+        self.for_target_in_env(target, context, task, None)
+    }
+
+    pub(crate) fn for_target_in_env(
+        &self,
+        target: &Path,
+        context: Option<&MiseContext>,
+        task: Option<crate::task_surface::Surface>,
+        env: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> Result<ExplainReport, Diagnostic> {
         if let Some(task) = task {
             return self.for_task(task).map(|(report, _)| report);
         }
-        let facts = context.map(MiseContext::spec_context).unwrap_or_default();
+        let mut facts = context.map(MiseContext::spec_context).unwrap_or_default();
+        if facts.usage_env.is_none()
+            && let Some(vars) = env
+        {
+            facts.usage_env = Some(vars.clone());
+        }
         let (tree, prefix) = crate::route::script_tree(target, &facts, Some(&self.command))?;
         self.preview(&tree, prefix.words(), |args| {
             super::script(target, args, &facts)
@@ -194,8 +209,18 @@ impl Draft {
         context: Option<&MiseContext>,
         task: Option<crate::task_surface::Surface>,
     ) -> Result<Vec<String>, String> {
+        self.words_in_env(target, context, task, None)
+    }
+
+    pub(crate) fn words_in_env(
+        &self,
+        target: &Path,
+        context: Option<&MiseContext>,
+        task: Option<crate::task_surface::Surface>,
+        env: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> Result<Vec<String>, String> {
         let report = self
-            .for_target(target, context, task)
+            .for_target_in_env(target, context, task, env)
             .map_err(|e| e.to_string())?;
         Self::checked_words(report)
     }

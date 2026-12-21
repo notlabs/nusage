@@ -66,14 +66,29 @@ fn usage_spec_is_empty(usage_spec: Option<&Value>) -> bool {
         && empty_obj(cmd.get("subcommands"))
 }
 
+fn live_parser<'a>(
+    spec: &'a usage::Spec,
+    env: Option<&std::collections::BTreeMap<String, String>>,
+) -> usage::parse::Parser<'a> {
+    let parser = usage::parse::Parser::new(spec);
+    match env {
+        Some(vars) => parser.with_env(vars.clone().into_iter().collect()),
+        None => parser,
+    }
+}
+
 impl ResolvedTask {
     fn resolve(
         task: &MiseTaskContext,
         raw_usage: Option<&str>,
         args: &[String],
         root: &Path,
+        env: Option<&std::collections::BTreeMap<String, String>>,
     ) -> Result<Option<Self>, String> {
         let mut facts = SpecContext::default();
+        if let Some(vars) = env {
+            facts.usage_env = Some(vars.clone());
+        }
         let file = task::backing(task, root);
         let script_backing = if let Some(path) = file {
             let source = std::fs::read_to_string(&path).ok();
@@ -99,7 +114,7 @@ impl ResolvedTask {
             let mut argv = vec![script_assembled.spec.bin.clone()];
             argv.extend(prefix.words().iter().cloned());
             argv.extend(args.iter().cloned());
-            let Ok(parsed) = usage::parse::Parser::new(&script_assembled.spec).parse(&argv) else {
+            let Ok(parsed) = live_parser(&script_assembled.spec, env).parse(&argv) else {
                 return Ok(None);
             };
             let command = nusage_model::model_with_context(&script_assembled, Some(&facts))
@@ -135,7 +150,7 @@ impl ResolvedTask {
         if let Some(backing) = &script_backing {
             crate::task_surface::normalize_sibling_choices(&mut call.spec, backing);
         }
-        let Ok(parsed) = call.live_parser().parse(&call.argv) else {
+        let Ok(parsed) = live_parser(&call.spec, env).parse(&call.argv) else {
             return Ok(None);
         };
         let inline_backing = if script_backing.is_none() {
@@ -175,8 +190,9 @@ impl ResolvedTask {
         task: &MiseTaskContext,
         raw_usage: Option<&str>,
         root: &Path,
+        env: Option<&std::collections::BTreeMap<String, String>>,
     ) -> Result<Option<(Option<Structured>, bool)>, String> {
-        let Some(resolved) = Self::resolve(task, raw_usage, &[], root)? else {
+        let Some(resolved) = Self::resolve(task, raw_usage, &[], root, env)? else {
             return Ok(None);
         };
         let has_subcommands = !resolved.spec.cmd.subcommands.is_empty();
@@ -337,7 +353,7 @@ pub(crate) fn select_in(
         return Ok(None);
     };
     let Some(resolved) =
-        ResolvedTask::resolve(&task, raw_usage.as_deref(), &words[index + 1..], root)?
+        ResolvedTask::resolve(&task, raw_usage.as_deref(), &words[index + 1..], root, env)?
     else {
         return Ok(None);
     };
@@ -425,12 +441,12 @@ pub(crate) fn select_in(
         };
         proposed.extend_from_slice(&argv[index + 1..]);
         let next = if let Some(call) = &resolved.call {
-            let Ok(next) = call.live_parser().parse(&proposed) else {
+            let Ok(next) = live_parser(&call.spec, env).parse(&proposed) else {
                 return Ok(None);
             };
             next
         } else {
-            let Ok(next) = usage::parse::Parser::new(&resolved.spec).parse(&proposed) else {
+            let Ok(next) = live_parser(&resolved.spec, env).parse(&proposed) else {
                 return Ok(None);
             };
             next
@@ -624,7 +640,7 @@ fn resolve_depends_facade(
 
         if args_have_tera {
             if let Some(unconditional) =
-                ResolvedTask::unconditional_default(&dep_task, dep_raw_usage.as_deref(), root)?
+                ResolvedTask::unconditional_default(&dep_task, dep_raw_usage.as_deref(), root, env)?
             {
                 return Ok(Some(unconditional));
             }
@@ -636,7 +652,7 @@ fn resolve_depends_facade(
         }
 
         if let Some(dep_resolved) =
-            ResolvedTask::resolve(&dep_task, dep_raw_usage.as_deref(), &dep_args, root)?
+            ResolvedTask::resolve(&dep_task, dep_raw_usage.as_deref(), &dep_args, root, env)?
         {
             if !dep_resolved.effective_outputs.is_empty() {
                 let output = dep_resolved.output.filter(|o| o.args.is_empty());

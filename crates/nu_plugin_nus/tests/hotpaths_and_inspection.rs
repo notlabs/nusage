@@ -424,6 +424,7 @@ export def search [prefix: string]: nothing -> table<id: string, label: string> 
 }
 
 /// Real `nu -n --plugins [nu_plugin_nus]` with NO external `nus` on `PATH`: proves generated helpers (`nus decoded`, `nus decoded-strict`, `nus encoded-strict`), `nus schema-value`, and `nus mise-context` run purely in-process through the plugin with zero temp files or forks.
+#[cfg(unix)]
 #[test]
 fn binary_plugin_serves_hotpaths_and_helpers_without_nus_on_path() {
     if std::process::Command::new("nu")
@@ -480,7 +481,7 @@ cmd "check" {
     let clean_paths: Vec<PathBuf> = std::iter::once(bin_dir)
         .chain(
             std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                .filter(|p| !p.join("nus").is_file()),
+                .filter(|p| !p.join("nus").is_file() && !p.join("nus.exe").is_file()),
         )
         .collect();
     let path_env = std::env::join_paths(clean_paths).unwrap();
@@ -518,6 +519,258 @@ let parsed_val = ({{n: 3}} | nus schema-value --schema-json '{{"type":"object","
     );
     assert_eq!(val["ctx_k"], "v");
     assert_eq!(val["parsed_n"], 3);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn plugin_inspection_threads_caller_env_and_cwd_without_overriding_workspace_root() {
+    let dir = scratch("caller-env-cwd");
+    let other_cwd = dir.join("other-cwd");
+    let ws = dir.join("workspace");
+    std::fs::create_dir_all(&other_cwd).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let script = ws.join("envflag.nu");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env nus
+#USAGE flag "--mode <mode>" env="NUSAGE_PLUGIN_MODE" default="fallback"
+#USAGE output (string)"nuon" default=#true
+$usage.flags.mode
+"#,
+    )
+    .unwrap();
+
+    let mut test = harness("nus", NusagePlugin::new().unwrap()).unwrap();
+    test.engine_state_mut().add_env_var(
+        "PWD".into(),
+        Value::string(ws.to_string_lossy(), Span::test_data()),
+    );
+    test.engine_state_mut().add_env_var(
+        "NUSAGE_PLUGIN_MODE".into(),
+        Value::string("from-caller", Span::test_data()),
+    );
+    test.engine_state_mut().add_env_var(
+        "MISE_ENV".into(),
+        Value::string("staging,local", Span::test_data()),
+    );
+
+    // 1. `nus parse`, `nus explain`, and `nus plan` all see caller env for Usage env-backed flags.
+    let parsed = value(&mut test, "nus parse envflag.nu").unwrap();
+    assert_eq!(
+        parsed.as_record().unwrap()["flags"].as_record().unwrap()["mode"]
+            .as_str()
+            .unwrap(),
+        "from-caller"
+    );
+
+    let explained = value(&mut test, "nus explain envflag.nu").unwrap();
+    assert_eq!(
+        explained.as_record().unwrap()["usage"].as_record().unwrap()["flags"]
+            .as_record()
+            .unwrap()["mode"]
+            .as_str()
+            .unwrap(),
+        "from-caller"
+    );
+
+    let planned = value(&mut test, "nus plan envflag.nu").unwrap();
+    let plan_rec = planned.as_record().unwrap();
+    assert_eq!(
+        plan_rec["partial_eval"].as_record().unwrap()["residual_script"]
+            .as_str()
+            .unwrap()
+            .trim(),
+        r#""from-caller""#
+    );
+    let profiles: Vec<String> = plan_rec["context"].as_record().unwrap()["active_profiles"]
+        .as_list()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(profiles, vec!["staging", "local"]);
+
+    // 2. Caller cwd must NOT override an explicit `workspace_root` in `--context-json`.
+    let rel_task_script = ws.join("task_body.nu");
+    std::fs::write(&rel_task_script, "#!/usr/bin/env nus\n42\n").unwrap();
+    test.engine_state_mut().add_env_var(
+        "PWD".into(),
+        Value::string(other_cwd.to_string_lossy(), Span::test_data()),
+    );
+    let explicit_ctx = json!({
+        "workspace_root": ws.to_string_lossy(),
+        "task": {
+            "name": "demo:run",
+            "file": "task_body.nu"
+        }
+    });
+    let task_plan = value(
+        &mut test,
+        &format!("nus plan --context-json r#'{explicit_ctx}'# demo:run"),
+    )
+    .unwrap();
+    assert_eq!(
+        task_plan.as_record().unwrap()["partial_eval"]
+            .as_record()
+            .unwrap()["residual_script"]
+            .as_str()
+            .unwrap()
+            .trim(),
+        "42"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn mise_output_threads_caller_env_to_usage_and_facades_without_process_path_fallback() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = scratch("mise-output-env-facade");
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let fake_mise = bin.join("mise");
+    std::fs::write(
+        &fake_mise,
+        r#"#!/bin/sh
+if [ "$1" = "tasks" ] && [ "$2" = "info" ]; then
+  task="$5"
+  case "$task" in
+    facade)
+      printf '{"name":"facade","aliases":[],"depends":["leaf"],"usage":"","usage_spec":{"cmd":{"name":"facade"}}}\n'
+      ;;
+    leaf)
+      printf '{"name":"leaf","aliases":[],"usage":"","usage_spec":{"cmd":{"name":"leaf","select":"--format","flags":[{"name":"format","long":["format"],"arg":{"name":"fmt","required":true},"env":"DEMO_FMT","default":["text"]}],"outputs":[{"name":"text","default":true},{"name":"json","framing":"json"}]}}}\n'
+      ;;
+  esac
+fi
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_mise, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Without PATH in caller env, plugin must NOT fall back to the plugin process's PATH.
+    let mut empty_test = harness("nus", NusagePlugin::new().unwrap()).unwrap();
+    empty_test.engine_state_mut().add_env_var(
+        "PWD".into(),
+        Value::string(dir.to_string_lossy(), Span::test_data()),
+    );
+    let no_path = value(&mut empty_test, "nus mise-output -- facade").unwrap();
+    assert!(
+        no_path.is_nothing(),
+        "expected null when caller PATH is absent, got {no_path:?}"
+    );
+
+    // 2. With caller PATH + DEMO_FMT=json, facade resolution evaluates leaf's env-backed flag via caller env.
+    let mut test = harness("nus", NusagePlugin::new().unwrap()).unwrap();
+    let path_vals = vec![
+        Value::string(bin.to_string_lossy(), Span::test_data()),
+        Value::string("/bin", Span::test_data()),
+        Value::string("/usr/bin", Span::test_data()),
+    ];
+    test.engine_state_mut().add_env_var(
+        "PWD".into(),
+        Value::string(dir.to_string_lossy(), Span::test_data()),
+    );
+    test.engine_state_mut()
+        .add_env_var("PATH".into(), Value::list(path_vals, Span::test_data()));
+    test.engine_state_mut()
+        .add_env_var("DEMO_FMT".into(), Value::string("json", Span::test_data()));
+
+    let plan = value(&mut test, "nus mise-output -- facade").unwrap();
+    let rec = plan.as_record().unwrap();
+    assert_eq!(rec["format"].as_str().unwrap(), "json");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn mise_run_wrapper_preserves_glob_expansion_with_plugin() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if std::process::Command::new("nu")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+
+    let dir = scratch("mise-run-glob");
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(dir.join("a.toml"), "a = 1\n").unwrap();
+    std::fs::write(dir.join("b.toml"), "b = 2\n").unwrap();
+
+    let fake_mise = bin.join("mise");
+    std::fs::write(
+        &fake_mise,
+        r#"#!/bin/sh
+if [ "$1" = "tasks" ] && [ "$2" = "info" ]; then
+  printf '{"name":"echo-args","aliases":[],"usage":"","usage_spec":{"cmd":{"name":"echo-args","args":[{"name":"items","var":true}],"outputs":[{"name":"json","framing":"json","default":true}]}}}\n'
+  exit 0
+fi
+if [ "$1" = "run" ]; then
+  shift
+  if [ "$1" = "--quiet" ]; then shift; fi
+  shift # task name
+  printf '['
+  first=1
+  for a in "$@"; do
+    if [ "$first" = 0 ]; then printf ','; fi
+    first=0
+    printf '"%s"' "$a"
+  done
+  printf ']\n'
+  exit 0
+fi
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_mise, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let plugin = env!("CARGO_BIN_EXE_nu_plugin_nus");
+    let wrapper = dir.join("mise-run.nu");
+    let mod_out = std::process::Command::new("nu")
+        .args([
+            "-n",
+            "--plugins",
+            &format!("[{plugin:?}]"),
+            "-c",
+            "nus mise-output --module",
+        ])
+        .output()
+        .unwrap();
+    assert!(mod_out.status.success(), "{mod_out:?}");
+    std::fs::write(&wrapper, &mod_out.stdout).unwrap();
+
+    let mut paths = vec![bin];
+    if let Some(existing) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    let path_env = std::env::join_paths(paths).unwrap();
+    let code = format!(
+        r#"use {:?} *; mise run echo-args *.toml '*.toml' | to json -r"#,
+        wrapper.to_string_lossy()
+    );
+    let out = std::process::Command::new("nu")
+        .current_dir(&dir)
+        .args(["-n", "--plugins", &format!("[{plugin:?}]"), "-c", &code])
+        .env("PATH", path_env)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let args: Vec<String> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(args, vec!["a.toml", "b.toml", "*.toml"]);
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
