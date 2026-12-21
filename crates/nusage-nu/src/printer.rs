@@ -206,24 +206,261 @@ fn block_body_line(expr: &Expr) -> String {
     }
 }
 
-/// Flatten arbitrary raw Nushell source onto one safe line for [`print_line`]: strips `#` line comments outside strings (so they cannot swallow the rest of the single-line `def`), joins statement-separating newlines with `;` using `nu_parser::parse` pipeline spans, and escapes literal newlines inside string literals.
+/// Flatten arbitrary raw Nushell source onto one safe line for [`print_line`]: strips `#` line comments outside strings (so they cannot swallow the rest of the single-line `def`), preserves `match` arm commas using the full `nu_parser::parse` AST, joins statement-separating newlines with `;` using parsed pipeline spans, and escapes literal newlines inside string literals.
 fn flatten_raw(text: &str) -> String {
     flatten_nu_source(text, true)
+}
+
+struct MatchArmSpan {
+    pattern: (usize, usize),
+    guard: Option<(usize, usize)>,
+    body: (usize, usize),
+}
+
+#[derive(Default)]
+struct AstFlattenCtx {
+    match_blocks: std::collections::BTreeMap<(usize, usize), Vec<MatchArmSpan>>,
+    block_pipelines: std::collections::BTreeMap<(usize, usize), Vec<(usize, usize)>>,
+    records: std::collections::BTreeSet<(usize, usize)>,
+}
+
+fn local_span(span: nu_protocol::Span, base: usize, len: usize) -> Option<(usize, usize)> {
+    if span.start >= base && span.end >= span.start && span.end <= base + len {
+        Some((span.start - base, span.end - base))
+    } else {
+        None
+    }
+}
+
+fn collect_ast_flatten_ctx(text: &str) -> (AstFlattenCtx, Vec<(usize, usize)>) {
+    let mut ws = nu_protocol::engine::StateWorkingSet::new(&crate::check::ENGINE);
+    let base = ws.next_span_start();
+    let block = nu_parser::parse(&mut ws, None, text.as_bytes(), false);
+    let top_pipelines = extract_block_pipeline_spans(&ws, &block, base);
+    let mut ctx = AstFlattenCtx::default();
+    walk_block_for_flatten(&ws, &block, base, text.len(), &mut ctx);
+    (ctx, top_pipelines)
+}
+
+fn walk_block_for_flatten(
+    ws: &nu_protocol::engine::StateWorkingSet<'_>,
+    block: &nu_protocol::ast::Block,
+    base: usize,
+    len: usize,
+    ctx: &mut AstFlattenCtx,
+) {
+    for pipe in &block.pipelines {
+        for elem in &pipe.elements {
+            walk_expr_for_flatten(ws, &elem.expr, base, len, ctx);
+            if let Some(redir) = &elem.redirection {
+                match redir {
+                    nu_protocol::ast::PipelineRedirection::Single { target, .. } => {
+                        if let nu_protocol::ast::RedirectionTarget::File { expr, .. } = target {
+                            walk_expr_for_flatten(ws, expr, base, len, ctx);
+                        }
+                    }
+                    nu_protocol::ast::PipelineRedirection::Separate { out, err } => {
+                        for target in [out, err] {
+                            if let nu_protocol::ast::RedirectionTarget::File { expr, .. } = target {
+                                walk_expr_for_flatten(ws, expr, base, len, ctx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn walk_pattern_for_flatten(
+    ws: &nu_protocol::engine::StateWorkingSet<'_>,
+    pat: &nu_protocol::ast::MatchPattern,
+    base: usize,
+    len: usize,
+    ctx: &mut AstFlattenCtx,
+) {
+    use nu_protocol::ast::Pattern;
+    match &pat.pattern {
+        Pattern::Record(fields) => {
+            if let Some(range) = local_span(pat.span, base, len) {
+                ctx.records.insert(range);
+            }
+            for (_, sub) in fields {
+                walk_pattern_for_flatten(ws, sub, base, len, ctx);
+            }
+        }
+        Pattern::List(items) | Pattern::Or(items) => {
+            for sub in items {
+                walk_pattern_for_flatten(ws, sub, base, len, ctx);
+            }
+        }
+        Pattern::Expression(e) => walk_expr_for_flatten(ws, e, base, len, ctx),
+        _ => {}
+    }
+    if let Some(g) = &pat.guard {
+        walk_expr_for_flatten(ws, g, base, len, ctx);
+    }
+}
+
+fn walk_expr_for_flatten(
+    ws: &nu_protocol::engine::StateWorkingSet<'_>,
+    expr: &nu_protocol::ast::Expression,
+    base: usize,
+    len: usize,
+    ctx: &mut AstFlattenCtx,
+) {
+    use nu_protocol::ast::{Argument, Expr as NuExpr, ExternalArgument, RecordItem};
+    match &expr.expr {
+        NuExpr::MatchBlock(arms) => {
+            if let Some(mb_range) = local_span(expr.span, base, len) {
+                let mut arm_spans = Vec::with_capacity(arms.len());
+                let mut valid = true;
+                for (pat, body) in arms {
+                    let Some(p_range) = local_span(pat.span, base, len) else {
+                        valid = false;
+                        break;
+                    };
+                    let g_range = match &pat.guard {
+                        Some(g) => match local_span(g.span, base, len) {
+                            Some(r) => Some(r),
+                            None => {
+                                valid = false;
+                                break;
+                            }
+                        },
+                        None => None,
+                    };
+                    let Some(b_range) = local_span(body.span, base, len) else {
+                        valid = false;
+                        break;
+                    };
+                    arm_spans.push(MatchArmSpan {
+                        pattern: p_range,
+                        guard: g_range,
+                        body: b_range,
+                    });
+                    walk_pattern_for_flatten(ws, pat, base, len, ctx);
+                    walk_expr_for_flatten(ws, body, base, len, ctx);
+                }
+                if valid {
+                    ctx.match_blocks.insert(mb_range, arm_spans);
+                }
+            }
+        }
+        NuExpr::Block(bid) | NuExpr::Closure(bid) | NuExpr::Subexpression(bid) => {
+            let inner_block = ws.get_block(*bid);
+            if let Some(range) = local_span(expr.span, base, len) {
+                let pipes = extract_block_pipeline_spans(ws, inner_block, base);
+                ctx.block_pipelines.insert(range, pipes);
+            }
+            walk_block_for_flatten(ws, inner_block, base, len, ctx);
+        }
+        NuExpr::RowCondition(bid) => {
+            walk_block_for_flatten(ws, ws.get_block(*bid), base, len, ctx);
+        }
+        NuExpr::Record(items) => {
+            if let Some(range) = local_span(expr.span, base, len) {
+                ctx.records.insert(range);
+            }
+            for item in items {
+                match item {
+                    RecordItem::Pair(k, v) => {
+                        walk_expr_for_flatten(ws, k, base, len, ctx);
+                        walk_expr_for_flatten(ws, v, base, len, ctx);
+                    }
+                    RecordItem::Spread(_, e) => walk_expr_for_flatten(ws, e, base, len, ctx),
+                }
+            }
+        }
+        NuExpr::List(items) => {
+            for item in items {
+                walk_expr_for_flatten(ws, item.expr(), base, len, ctx);
+            }
+        }
+        NuExpr::Table(tbl) => {
+            for col in tbl.columns.iter() {
+                walk_expr_for_flatten(ws, col, base, len, ctx);
+            }
+            for row in tbl.rows.iter() {
+                for cell in row.iter() {
+                    walk_expr_for_flatten(ws, cell, base, len, ctx);
+                }
+            }
+        }
+        NuExpr::Range(r) => {
+            if let Some(f) = &r.from {
+                walk_expr_for_flatten(ws, f, base, len, ctx);
+            }
+            if let Some(n) = &r.next {
+                walk_expr_for_flatten(ws, n, base, len, ctx);
+            }
+            if let Some(t) = &r.to {
+                walk_expr_for_flatten(ws, t, base, len, ctx);
+            }
+        }
+        NuExpr::FullCellPath(fcp) => walk_expr_for_flatten(ws, &fcp.head, base, len, ctx),
+        NuExpr::BinaryOp(l, _, r) => {
+            walk_expr_for_flatten(ws, l, base, len, ctx);
+            walk_expr_for_flatten(ws, r, base, len, ctx);
+        }
+        NuExpr::UnaryNot(inner) | NuExpr::Collect(_, inner) => {
+            walk_expr_for_flatten(ws, inner, base, len, ctx);
+        }
+        NuExpr::Keyword(kw) => walk_expr_for_flatten(ws, &kw.expr, base, len, ctx),
+        NuExpr::AttributeBlock(ab) => walk_expr_for_flatten(ws, &ab.item, base, len, ctx),
+        NuExpr::StringInterpolation(parts) | NuExpr::GlobInterpolation(parts, _) => {
+            for p in parts {
+                walk_expr_for_flatten(ws, p, base, len, ctx);
+            }
+        }
+        NuExpr::ExternalCall(head, args) => {
+            walk_expr_for_flatten(ws, head, base, len, ctx);
+            for arg in args {
+                match arg {
+                    ExternalArgument::Regular(e) | ExternalArgument::Spread(e) => {
+                        walk_expr_for_flatten(ws, e, base, len, ctx);
+                    }
+                }
+            }
+        }
+        NuExpr::Call(call) => {
+            for arg in &call.arguments {
+                match arg {
+                    Argument::Positional(e)
+                    | Argument::Unknown(e)
+                    | Argument::Spread(e)
+                    | Argument::Named((_, _, Some(e))) => {
+                        walk_expr_for_flatten(ws, e, base, len, ctx);
+                    }
+                    Argument::Named((_, _, None)) => {}
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn flatten_nu_source(text: &str, eol_as_semicolon: bool) -> String {
     if !text.contains(['\n', '\r', '#']) {
         return text.trim().to_string();
     }
-    let parsed_ranges = eol_as_semicolon.then(|| parse_top_level_pipeline_spans(text));
-    flatten_nu_source_with_pipelines(text, parsed_ranges.as_deref())
+    let (ast, top_pipelines) = collect_ast_flatten_ctx(text);
+    let pipelines = eol_as_semicolon.then_some(top_pipelines.as_slice());
+    flatten_slice(text, 0, text.len(), &ast, pipelines)
 }
 
-fn flatten_nu_source_with_pipelines(text: &str, pipelines: Option<&[(usize, usize)]>) -> String {
+fn flatten_slice(
+    full: &str,
+    start: usize,
+    end: usize,
+    ast: &AstFlattenCtx,
+    pipelines: Option<&[(usize, usize)]>,
+) -> String {
+    let text = &full[start..end];
     if !text.contains(['\n', '\r', '#']) {
         return text.trim().to_string();
     }
-    let (tokens, err) = nu_parser::lex(text.as_bytes(), 0, &[], &[], false);
+    let (tokens, err) = nu_parser::lex(text.as_bytes(), start, &[], &[], false);
     if err.is_some() {
         return fallback_flatten_raw(text);
     }
@@ -243,8 +480,7 @@ fn flatten_nu_source_with_pipelines(text: &str, pipelines: Option<&[(usize, usiz
             }
             continue;
         }
-        let raw = &text[tok.span.start..tok.span.end];
-        let piece = flatten_token(raw);
+        let piece = flatten_token_in_ast(full, tok.span.start, tok.span.end, ast);
         if let Some(prev) = prev_kind {
             if pending_eol {
                 let needs_semi = if let Some(ranges) = pipelines {
@@ -420,7 +656,8 @@ fn escape_single_line_double_quoted(inner: &str) -> String {
     out
 }
 
-fn flatten_token(raw: &str) -> String {
+fn flatten_token_in_ast(full: &str, start: usize, end: usize, ast: &AstFlattenCtx) -> String {
+    let raw = &full[start..end];
     if !raw.contains(['\n', '\r', '#']) {
         return raw.to_string();
     }
@@ -454,33 +691,89 @@ fn flatten_token(raw: &str) -> String {
             raw.to_string()
         };
     }
-    if let Some(inner) = raw.strip_prefix("$\"").and_then(|s| s.strip_suffix('"')) {
-        return format!("$\"{}\"", flatten_interpolated(inner, true));
+    if raw.starts_with("$\"") && raw.ends_with('"') && raw.len() >= 3 {
+        return format!(
+            "$\"{}\"",
+            flatten_interpolated_in_ast(full, start + 2, end - 1, true, ast)
+        );
     }
-    if let Some(inner) = raw.strip_prefix("$'").and_then(|s| s.strip_suffix('\'')) {
+    if raw.starts_with("$'") && raw.ends_with('\'') && raw.len() >= 3 {
         return if raw.contains(['\n', '\r']) {
-            format!("$\"{}\"", flatten_interpolated(inner, false))
+            format!(
+                "$\"{}\"",
+                flatten_interpolated_in_ast(full, start + 2, end - 1, false, ast)
+            )
         } else {
             raw.to_string()
         };
     }
     if let Some((open, inner, suffix)) = split_delimited_token(raw) {
+        let inner_start = start + 1;
+        let inner_end = inner_start + inner.len();
+        let delim_end = inner_end + 1;
+        let delim_span = (start, delim_end);
+
         let flattened = match open {
             '{' => {
-                if let Some((params, rest)) = split_closure_params(inner) {
-                    let wrapped = format!("{{|{params}|{rest}}}");
-                    let ranges = parse_wrapped_pipeline_spans(&wrapped, params.len() + 3)
-                        .unwrap_or_else(|| parse_top_level_pipeline_spans(rest));
-                    let body = flatten_nu_source_with_pipelines(rest, Some(&ranges));
+                if let Some(arms) = ast.match_blocks.get(&delim_span) {
+                    if arms.is_empty() {
+                        "{}".to_string()
+                    } else {
+                        let rendered: Vec<String> = arms
+                            .iter()
+                            .map(|arm| {
+                                let pat =
+                                    flatten_slice(full, arm.pattern.0, arm.pattern.1, ast, None);
+                                let body = flatten_slice(full, arm.body.0, arm.body.1, ast, None);
+                                match arm.guard {
+                                    Some((gs, ge)) => {
+                                        let guard = flatten_slice(full, gs, ge, ast, None);
+                                        format!("{pat} if {guard} => {body}")
+                                    }
+                                    None => format!("{pat} => {body}"),
+                                }
+                            })
+                            .collect();
+                        format!("{{ {} }}", rendered.join(", "))
+                    }
+                } else if ast.records.contains(&delim_span) {
+                    let body = flatten_slice(full, inner_start, inner_end, ast, None);
+                    if body.is_empty() {
+                        "{}".to_string()
+                    } else {
+                        format!("{{ {body} }}")
+                    }
+                } else if let Some((params, rest)) = split_closure_params(inner) {
+                    let rest_start = inner_end - rest.len();
+                    let body = if let Some(ranges) = ast.block_pipelines.get(&delim_span) {
+                        flatten_slice(full, rest_start, inner_end, ast, Some(ranges))
+                    } else {
+                        let wrapped = format!("{{|{params}|{rest}}}");
+                        let shifted: Vec<(usize, usize)> =
+                            parse_wrapped_pipeline_spans(&wrapped, params.len() + 3)
+                                .unwrap_or_else(|| parse_top_level_pipeline_spans(rest))
+                                .into_iter()
+                                .map(|(s, e)| (s + rest_start, e + rest_start))
+                                .collect();
+                        flatten_slice(full, rest_start, inner_end, ast, Some(&shifted))
+                    };
                     if body.is_empty() {
                         format!("{{|{params}|}}")
                     } else {
                         format!("{{|{params}| {body} }}")
                     }
                 } else {
-                    let braced = format!("{{{inner}}}");
-                    let ranges = parse_wrapped_pipeline_spans(&braced, 1);
-                    let body = flatten_nu_source_with_pipelines(inner, ranges.as_deref());
+                    let body = if let Some(ranges) = ast.block_pipelines.get(&delim_span) {
+                        flatten_slice(full, inner_start, inner_end, ast, Some(ranges))
+                    } else {
+                        let braced = format!("{{{inner}}}");
+                        let shifted = parse_wrapped_pipeline_spans(&braced, 1).map(|v| {
+                            v.into_iter()
+                                .map(|(s, e)| (s + inner_start, e + inner_start))
+                                .collect::<Vec<_>>()
+                        });
+                        flatten_slice(full, inner_start, inner_end, ast, shifted.as_deref())
+                    };
                     if body.is_empty() {
                         "{}".to_string()
                     } else {
@@ -489,19 +782,27 @@ fn flatten_token(raw: &str) -> String {
                 }
             }
             '(' => {
-                let wrapped = format!("({inner})");
-                let ranges = parse_wrapped_pipeline_spans(&wrapped, 1)
-                    .unwrap_or_else(|| parse_top_level_pipeline_spans(inner));
-                format!(
-                    "({})",
-                    flatten_nu_source_with_pipelines(inner, Some(&ranges))
-                )
+                let body = if let Some(ranges) = ast.block_pipelines.get(&delim_span) {
+                    flatten_slice(full, inner_start, inner_end, ast, Some(ranges))
+                } else {
+                    let wrapped = format!("({inner})");
+                    let shifted: Vec<(usize, usize)> = parse_wrapped_pipeline_spans(&wrapped, 1)
+                        .unwrap_or_else(|| parse_top_level_pipeline_spans(inner))
+                        .into_iter()
+                        .map(|(s, e)| (s + inner_start, e + inner_start))
+                        .collect();
+                    flatten_slice(full, inner_start, inner_end, ast, Some(&shifted))
+                };
+                format!("({body})")
             }
-            '[' => format!("[{}]", flatten_nu_source_with_pipelines(inner, None)),
+            '[' => format!(
+                "[{}]",
+                flatten_slice(full, inner_start, inner_end, ast, None)
+            ),
             _ => unreachable!(),
         };
         let suffix_flat = if suffix.contains(['\n', '\r', '#']) {
-            flatten_nu_source_with_pipelines(suffix, None)
+            flatten_slice(full, delim_end, end, ast, None)
         } else {
             suffix.to_string()
         };
@@ -658,7 +959,14 @@ fn split_delimited_token(raw: &str) -> Option<(char, &str, &str)> {
     None
 }
 
-fn flatten_interpolated(inner: &str, was_double_quoted: bool) -> String {
+fn flatten_interpolated_in_ast(
+    full: &str,
+    start: usize,
+    end: usize,
+    was_double_quoted: bool,
+    ast: &AstFlattenCtx,
+) -> String {
+    let inner = &full[start..end];
     let mut out = String::new();
     let bytes = inner.as_bytes();
     let mut i = 0usize;
@@ -672,8 +980,20 @@ fn flatten_interpolated(inner: &str, was_double_quoted: bool) -> String {
         if bytes[i] == b'('
             && let Some((_, expr_inner, _)) = split_delimited_token(&inner[i..])
         {
+            let sub_start = start + i;
+            let sub_end = sub_start + expr_inner.len() + 2;
             out.push('(');
-            out.push_str(&flatten_nu_source(expr_inner, true));
+            if let Some(ranges) = ast.block_pipelines.get(&(sub_start, sub_end)) {
+                out.push_str(&flatten_slice(
+                    full,
+                    sub_start + 1,
+                    sub_end - 1,
+                    ast,
+                    Some(ranges),
+                ));
+            } else {
+                out.push_str(&flatten_nu_source(expr_inner, true));
+            }
             out.push(')');
             i += expr_inner.len() + 2;
             continue;
@@ -1470,5 +1790,113 @@ export def "demo status" [
                 "single-line execution diverged from multiline for `{raw_expr}`:\n  one_line: {one_line}\n  multi: {multi}"
             );
         }
+    }
+
+    #[test]
+    fn print_line_preserves_multiline_match_arms_guards_blocks_and_nested_matches_in_nu() {
+        let cases = [
+            (
+                "match 1 {\n  1 => 'one'\n  _ => 'other'\n}",
+                "match 1 { 1 => 'one', _ => 'other' }",
+            ),
+            (
+                "match 2 {\n  1 => 'one'\n  $x if ($x > 1) => {\n    let y = $x + 1\n    $y\n  }\n  _ => 0\n}",
+                "match 2 { 1 => 'one', $x if ($x > 1) => { let y = $x + 1; $y }, _ => 0 }",
+            ),
+            (
+                "match 2 {\n  $x if (do {\n    let threshold = 1\n    $x > $threshold\n  }) => {\n    match $x {\n      2 => {\n        let k = 10\n        $k + $x\n      }\n      _ => 0\n    }\n  }\n  _ => -1\n}",
+                "match 2 { $x if (do { let threshold = 1; $x > $threshold }) => { match $x { 2 => { let k = 10; $k + $x }, _ => 0 } }, _ => -1 }",
+            ),
+            (
+                "match 2 {\n  $x if (\n    $x > 1\n    and $x < 5\n  ) => 'mid'\n  _ => 'other'\n}",
+                "match 2 { $x if ($x > 1 and $x < 5) => 'mid', _ => 'other' }",
+            ),
+            (
+                "match {a: 1, b: 2} {\n  {\n    a: $x\n    b: $y\n  } => ($x + $y)\n  _ => 0\n}",
+                "match {a: 1, b: 2} { { a: $x b: $y } => ($x + $y), _ => 0 }",
+            ),
+            (
+                "$\"res=(match 1 {\n  1 => 'one'\n  _ => 'other'\n})\"",
+                "$\"res=(match 1 { 1 => 'one', _ => 'other' })\"",
+            ),
+        ];
+
+        for (raw_expr, expected_body) in cases {
+            let def = Def {
+                export: false,
+                doc: vec![],
+                attrs: vec![],
+                name: CommandName::new("match_equiv").unwrap(),
+                params: Params::new(vec![]).unwrap(),
+                io: None,
+                body: vec![Stmt::Pipeline(vec![Expr::Raw(raw_expr.into())])],
+            };
+            let one_line = print_line(&def);
+            assert!(
+                !one_line.contains('\n') && !one_line.contains('\r'),
+                "expected single line for `{raw_expr}`, got:\n{one_line}"
+            );
+            assert!(
+                one_line.contains(expected_body),
+                "expected `{expected_body}` in `{one_line}` for `{raw_expr}`"
+            );
+            crate::check_module("match_mod", &one_line, None).unwrap_or_else(|err| {
+                panic!("print_line output for `{raw_expr}` failed nu_parser:\n{one_line}\n{err}")
+            });
+
+            let multi = print(&Module {
+                preamble: vec![],
+                items: vec![Item::Def(def)],
+            });
+
+            let run_nu = |src: &str| {
+                let script = format!("{src}\nmatch_equiv | print\n");
+                let out = std::process::Command::new("nu")
+                    .args(["-n", "-c", &script])
+                    .output()
+                    .expect("failed to execute `nu`");
+                assert!(
+                    out.status.success(),
+                    "nu failed on:\n{script}\nstderr: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                String::from_utf8_lossy(&out.stdout).into_owned()
+            };
+            assert_eq!(
+                run_nu(&one_line),
+                run_nu(&multi),
+                "single-line execution diverged from multiline for `{raw_expr}`:\n  one_line: {one_line}\n  multi: {multi}"
+            );
+        }
+
+        // Parameterized `def` where the scrutinee variable `$x` comes from the enclosing Def signature.
+        let param_def = Def {
+            export: false,
+            doc: vec![],
+            attrs: vec![],
+            name: CommandName::new("match_param").unwrap(),
+            params: Params::new(vec![Param::Positional {
+                name: ident("x"),
+                ty: Type::new("int").unwrap(),
+                optional: false,
+                default: None,
+                completer: None,
+                doc: None,
+            }])
+            .unwrap(),
+            io: None,
+            body: vec![Stmt::Pipeline(vec![Expr::Raw(
+                "match $x {\n  1 => 'one'\n  _ => {\n    let msg = 'other'\n    $msg\n  }\n}"
+                    .into(),
+            )])],
+        };
+        let one_line = print_line(&param_def);
+        assert!(
+            one_line.contains("match $x { 1 => 'one', _ => { let msg = 'other'; $msg } }"),
+            "unexpected parameterized match print_line: {one_line}"
+        );
+        crate::check_module("match_param_mod", &one_line, None).unwrap_or_else(|err| {
+            panic!("parameterized match failed nu_parser:\n{one_line}\n{err}")
+        });
     }
 }

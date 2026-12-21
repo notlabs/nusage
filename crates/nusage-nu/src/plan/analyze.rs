@@ -1,10 +1,10 @@
 //! Phase A — Static Effect, Authority, Gate, Mise Tool-Graph, and `@const` Purity Analyzer directly on `nu_protocol::ast`.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use nu_protocol::ast::{
-    Argument, Block, Call, Expr, Expression, ExternalArgument, ListItem, PathMember,
+    Argument, Block, Call, Expr, Expression, ExternalArgument, ListItem, Operator, PathMember,
     PipelineRedirection, RecordItem, RedirectionTarget,
 };
 use nu_protocol::{BlockId, DeclId, Type, VarId};
@@ -63,6 +63,7 @@ struct AuditCtx<'a> {
     nu_lib_dirs: &'a [PathBuf],
     visiting: HashSet<DeclId>,
     visited_files: HashSet<PathBuf>,
+    closure_vars: HashMap<VarId, Vec<BlockId>>,
     at_entrypoint_pipeline_head: bool,
 }
 
@@ -111,9 +112,18 @@ pub(crate) fn analyze_static(
             nu_lib_dirs,
             visiting: HashSet::from([decl_id]),
             visited_files: initial_files.clone(),
+            closure_vars: HashMap::new(),
             at_entrypoint_pipeline_head: false,
         };
         walk_block(&mut ctx, bid, None, &mut fn_state);
+        if declared_const {
+            let block = prog.working_set.get_block(bid).clone();
+            if let Some(last_elem) = block.pipelines.last().and_then(|p| p.elements.last()) {
+                for cb_bid in collect_expr_closures(&ctx, &last_elem.expr) {
+                    walk_block(&mut ctx, cb_bid, Some("returned closure"), &mut fn_state);
+                }
+            }
+        }
 
         let mut violations = Vec::new();
         for eff in fn_state
@@ -178,6 +188,7 @@ pub(crate) fn analyze_static(
         nu_lib_dirs,
         visiting: HashSet::new(),
         visited_files: initial_files,
+        closure_vars: HashMap::new(),
         at_entrypoint_pipeline_head: false,
     };
     if let Some(main_id) = prog.entrypoint_decl {
@@ -393,8 +404,13 @@ fn walk_expr(
                 ctx.at_entrypoint_pipeline_head,
             );
         }
-        Expr::Closure(bid) | Expr::RowCondition(bid) => {
+        Expr::RowCondition(bid) => {
             walk_block(ctx, *bid, guard, state);
+        }
+        Expr::Closure(_) => {
+            // Constructing a closure literal does not execute its body; closure bodies are
+            // audited at invocation sites (`do`, `try`/`catch`/`finally`, higher-order builtins,
+            // and indirect callback calls) via `collect_expr_closures` and `ctx.closure_vars`.
         }
         Expr::Keyword(kw) => {
             walk_expr(ctx, &kw.expr, guard, state);
@@ -402,9 +418,22 @@ fn walk_expr(
         Expr::UnaryNot(inner) | Expr::Collect(_, inner) => {
             walk_expr(ctx, inner, guard, state);
         }
-        Expr::BinaryOp(lhs, _op, rhs) => {
+        Expr::BinaryOp(lhs, op, rhs) => {
             walk_expr(ctx, lhs, guard, state);
             walk_expr(ctx, rhs, guard, state);
+            if matches!(op.expr, Expr::Operator(Operator::Assignment(_)))
+                && let Expr::Var(vid) | Expr::VarDecl(vid) = lhs.expr
+            {
+                let closures = collect_expr_closures(ctx, rhs);
+                if !closures.is_empty() {
+                    let entry = ctx.closure_vars.entry(vid).or_default();
+                    for bid in closures {
+                        if !entry.contains(&bid) {
+                            entry.push(bid);
+                        }
+                    }
+                }
+            }
         }
         Expr::StringInterpolation(parts) | Expr::GlobInterpolation(parts, _) => {
             for p in parts {
@@ -534,16 +563,36 @@ fn walk_external_call(
     // Walk subexpressions inside head and arguments first.
     walk_expr(ctx, head, guard, state);
     let mut arg_strings = Vec::new();
+    let mut arg_closures = Vec::new();
     for arg in args {
         match arg {
             ExternalArgument::Regular(e) => {
                 walk_expr(ctx, e, guard, state);
+                for bid in collect_expr_closures(ctx, e) {
+                    if !arg_closures.contains(&bid) {
+                        arg_closures.push(bid);
+                    }
+                }
                 arg_strings.push(static_literal_string(e).unwrap_or_else(|| "<unknown>".into()));
             }
             ExternalArgument::Spread(e) => {
                 walk_expr(ctx, e, guard, state);
+                for bid in collect_expr_closures(ctx, e) {
+                    if !arg_closures.contains(&bid) {
+                        arg_closures.push(bid);
+                    }
+                }
                 arg_strings.push(UNKNOWN_SPREAD_ARG.into());
             }
+        }
+    }
+    if !arg_closures.is_empty() {
+        let cb_guard = join_guard(
+            guard,
+            static_literal_string(head).as_deref().unwrap_or("external"),
+        );
+        for bid in arg_closures {
+            walk_block(ctx, bid, Some(&cb_guard), state);
         }
     }
 
@@ -695,6 +744,16 @@ fn walk_call(
         "let" | "mut" => {
             if let Some(rhs) = call.positional_iter().nth(1) {
                 walk_expr(ctx, rhs, guard, state);
+                if let Some(lhs) = call.positional_iter().next()
+                    && let Expr::VarDecl(vid) | Expr::Var(vid) = lhs.expr
+                {
+                    let closures = collect_expr_closures(ctx, rhs);
+                    if closures.is_empty() {
+                        ctx.closure_vars.remove(&vid);
+                    } else {
+                        ctx.closure_vars.insert(vid, closures);
+                    }
+                }
             }
             return;
         }
@@ -873,7 +932,64 @@ fn walk_call(
     // If custom user `def` (local or imported module helper), traverse its body transitively.
     if let Some(bid) = decl.block_id() {
         if ctx.visiting.insert(call.decl_id) {
+            let sig = decl.signature();
+            let saved_closures = ctx.closure_vars.clone();
+            let mut pos_idx = 0usize;
+            let mut unbound_closures: Vec<BlockId> = Vec::new();
+            for arg in &call.arguments {
+                match arg {
+                    Argument::Positional(e) | Argument::Unknown(e) => {
+                        let closures = collect_expr_closures(ctx, e);
+                        if !closures.is_empty() {
+                            if let Some(var_id) = sig
+                                .required_positional
+                                .iter()
+                                .chain(sig.optional_positional.iter())
+                                .nth(pos_idx)
+                                .and_then(|p| p.var_id)
+                            {
+                                ctx.closure_vars.insert(var_id, closures);
+                            } else {
+                                unbound_closures.extend(closures);
+                            }
+                        }
+                        pos_idx += 1;
+                    }
+                    Argument::Spread(e) => {
+                        unbound_closures.extend(collect_expr_closures(ctx, e));
+                    }
+                    Argument::Named((long, short, Some(e))) => {
+                        let closures = collect_expr_closures(ctx, e);
+                        if !closures.is_empty() {
+                            if let Some(var_id) = sig
+                                .named
+                                .iter()
+                                .find(|f| {
+                                    (!long.item.is_empty() && f.long == long.item)
+                                        || short
+                                            .as_ref()
+                                            .and_then(|s| s.item.chars().next())
+                                            .is_some_and(|c| f.short == Some(c))
+                                })
+                                .and_then(|f| f.var_id)
+                            {
+                                ctx.closure_vars.insert(var_id, closures);
+                            } else {
+                                unbound_closures.extend(closures);
+                            }
+                        }
+                    }
+                    Argument::Named((_, _, None)) => {}
+                }
+            }
             walk_block(ctx, bid, guard, state);
+            if !unbound_closures.is_empty() {
+                let cb_guard = join_guard(guard, &name);
+                for cb_bid in unbound_closures {
+                    walk_block(ctx, cb_bid, Some(&cb_guard), state);
+                }
+            }
+            ctx.closure_vars = saved_closures;
             ctx.visiting.remove(&call.decl_id);
         }
         return;
@@ -941,17 +1057,19 @@ fn walk_call(
         return;
     }
 
-    // Handle `do <closure>` — literal closures were already walked via arguments; dynamic closure
-    // values cannot be bounded statically.
+    // Handle `do <closure>` — walk any statically bound closure target (literal or tracked via
+    // `closure_vars`); dynamic closure values cannot be bounded statically.
     if name == "do" {
-        let is_literal_closure = call
-            .positional_iter()
-            .next()
-            .is_some_and(|e| matches!(e.expr, Expr::Closure(_) | Expr::Block(_)));
+        let target_expr = call.positional_iter().next();
+        if let Some(e) = target_expr {
+            for cb_bid in collect_expr_closures(ctx, e) {
+                walk_block(ctx, cb_bid, guard, state);
+            }
+        }
+        let is_literal_closure =
+            target_expr.is_some_and(|e| matches!(e.expr, Expr::Closure(_) | Expr::Block(_)));
         if !is_literal_closure {
-            let target_src = call
-                .positional_iter()
-                .next()
+            let target_src = target_expr
                 .map(|e| ctx.prog.span_text(e.span))
                 .unwrap_or_else(|| "<unknown>".into());
             state.push_unsupported(format!(
@@ -980,12 +1098,18 @@ fn walk_call(
     let mut pos_paths: Vec<Option<String>> = Vec::new();
     let mut extra_reads: Vec<Option<String>> = Vec::new();
     let mut extra_writes: Vec<Option<String>> = Vec::new();
+    let mut arg_closures: Vec<BlockId> = Vec::new();
     let mut has_callable_arg = false;
     let mut may_have_callable_arg = false;
     for arg in &call.arguments {
         match arg {
             Argument::Positional(e) | Argument::Unknown(e) => {
                 pos_paths.push(static_literal_string(e));
+                for bid in collect_expr_closures(ctx, e) {
+                    if !arg_closures.contains(&bid) {
+                        arg_closures.push(bid);
+                    }
+                }
                 if expr_contains_callable(e) {
                     has_callable_arg = true;
                 }
@@ -995,6 +1119,11 @@ fn walk_call(
             }
             Argument::Spread(e) => {
                 pos_paths.push(None);
+                for bid in collect_expr_closures(ctx, e) {
+                    if !arg_closures.contains(&bid) {
+                        arg_closures.push(bid);
+                    }
+                }
                 if expr_contains_callable(e) {
                     has_callable_arg = true;
                 }
@@ -1002,6 +1131,11 @@ fn walk_call(
             }
             Argument::Named((long, short, val)) => {
                 if let Some(e) = val {
+                    for bid in collect_expr_closures(ctx, e) {
+                        if !arg_closures.contains(&bid) {
+                            arg_closures.push(bid);
+                        }
+                    }
                     if expr_contains_callable(e) {
                         has_callable_arg = true;
                     }
@@ -1024,6 +1158,9 @@ fn walk_call(
             }
         }
     }
+    if !arg_closures.is_empty() {
+        has_callable_arg = true;
+    }
     let path_refs: Vec<Option<&str>> = pos_paths.iter().map(|p| p.as_deref()).collect();
     let read_refs: Vec<Option<&str>> = extra_reads.iter().map(|p| p.as_deref()).collect();
     let write_refs: Vec<Option<&str>> = extra_writes.iter().map(|p| p.as_deref()).collect();
@@ -1034,6 +1171,14 @@ fn walk_call(
         &write_refs,
         ctx.workspace_root,
     );
+    let may_invoke_callbacks =
+        eff.kind != EffectKind::Pure || accepts_optional_closure_callback(&name);
+    if may_invoke_callbacks && !arg_closures.is_empty() {
+        let cb_guard = join_guard(guard, &name);
+        for cb_bid in arg_closures {
+            walk_block(ctx, cb_bid, Some(&cb_guard), state);
+        }
+    }
     if accepts_optional_closure_callback(&name)
         && (has_callable_arg || may_have_callable_arg)
         && eff.kind == EffectKind::Pure
@@ -1081,6 +1226,9 @@ fn walk_try_clause(
         _ => expr,
     };
     walk_expr(ctx, inner, guard, state);
+    for cb_bid in collect_expr_closures(ctx, inner) {
+        walk_block(ctx, cb_bid, guard, state);
+    }
     if !matches!(inner.expr, Expr::Block(_) | Expr::Closure(_)) {
         state.push_effect(
             EffectEntry {
@@ -1096,6 +1244,72 @@ fn walk_try_clause(
             },
             guard,
         );
+    }
+}
+
+fn collect_expr_closures(ctx: &AuditCtx<'_>, expr: &Expression) -> Vec<BlockId> {
+    let mut out = Vec::new();
+    collect_expr_closures_into(ctx, expr, &mut out);
+    out
+}
+
+fn collect_expr_closures_into(ctx: &AuditCtx<'_>, expr: &Expression, out: &mut Vec<BlockId>) {
+    match &expr.expr {
+        Expr::Closure(bid) => {
+            if !out.contains(bid) {
+                out.push(*bid);
+            }
+        }
+        Expr::Var(vid) => {
+            if let Some(bids) = ctx.closure_vars.get(vid) {
+                for &bid in bids {
+                    if !out.contains(&bid) {
+                        out.push(bid);
+                    }
+                }
+            }
+        }
+        Expr::FullCellPath(fcp) => collect_expr_closures_into(ctx, &fcp.head, out),
+        Expr::Keyword(kw) => collect_expr_closures_into(ctx, &kw.expr, out),
+        Expr::AttributeBlock(ab) => collect_expr_closures_into(ctx, &ab.item, out),
+        Expr::Collect(_, inner) => collect_expr_closures_into(ctx, inner, out),
+        Expr::List(items) => {
+            for item in items {
+                collect_expr_closures_into(ctx, item.expr(), out);
+            }
+        }
+        Expr::Record(items) => {
+            for item in items {
+                match item {
+                    RecordItem::Pair(k, v) => {
+                        collect_expr_closures_into(ctx, k, out);
+                        collect_expr_closures_into(ctx, v, out);
+                    }
+                    RecordItem::Spread(_, e) => collect_expr_closures_into(ctx, e, out),
+                }
+            }
+        }
+        Expr::Subexpression(bid) | Expr::Block(bid) => {
+            let block = ctx.prog.working_set.get_block(*bid);
+            if let Some(last_elem) = block.pipelines.last().and_then(|p| p.elements.last()) {
+                collect_expr_closures_into(ctx, &last_elem.expr, out);
+            }
+        }
+        Expr::Call(call) => {
+            let name = ctx.prog.working_set.get_decl(call.decl_id).name();
+            if name == "echo" {
+                for arg in &call.arguments {
+                    match arg {
+                        Argument::Positional(e) | Argument::Unknown(e) | Argument::Spread(e) => {
+                            collect_expr_closures_into(ctx, e, out);
+                        }
+                        Argument::Named((_, _, Some(e))) => collect_expr_closures_into(ctx, e, out),
+                        Argument::Named((_, _, None)) => {}
+                    }
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1170,6 +1384,7 @@ fn audit_run_child(
         nu_lib_dirs: ctx.nu_lib_dirs,
         visiting: HashSet::new(),
         visited_files: ctx.visited_files.clone(),
+        closure_vars: HashMap::new(),
         at_entrypoint_pipeline_head: false,
     };
     if let Some(main_id) = child_prog.entrypoint_decl {

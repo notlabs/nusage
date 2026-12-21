@@ -14,7 +14,6 @@ use nu_protocol::{BlockId, DeclId, Record, Span, Value, VarId};
 use nusage_spec::{EffectKind, InputSpec};
 use serde_json::Value as JVal;
 
-use super::analyze::static_literal_string;
 use super::catalog::{
     EffectCatalog, FsNamedFlag, UNKNOWN_SPREAD_ARG, accepts_optional_closure_callback,
     classify_effects, classify_fs_named_flag, is_external_fs_path, lookup_builtin_effect_io,
@@ -166,10 +165,11 @@ impl AbsVal {
             concrete.push("<unknown>".into());
             match self.try_to_nu_expr() {
                 Ok(expr_text) => {
-                    // A bare NUON unit literal would become text in an external call.
+                    // A bare NUON unit literal would become text in an external call, and a
+                    // compound expression/pipeline must stay parenthesized as a single argument.
                     residual.push(match self {
                         Self::Known(_) => format!("({expr_text})"),
-                        _ => expr_text,
+                        _ => format_arg_expr(&expr_text),
                     });
                 }
                 Err(reason) => {
@@ -776,15 +776,19 @@ fn eval_pipeline(
         }
     }
 
-    // Evaluate pipeline stages left-to-right, tracking concrete value and residual segments.
+    // Evaluate pipeline stages left-to-right, tracking concrete value, residual segments, and exact
+    // pipe routing (`|`, `e>|`, `o+e>|`) between stages.
     let mut cur_val: Option<AbsVal> = initial_pipe_in.cloned();
-    let mut residual_stages: Vec<String> = Vec::new();
+    let mut residual_stages: Vec<(String, &'static str)> = Vec::new();
+    let mut prev_pipe_op: &'static str = " | ";
     let calls_before = state.calls.len();
     let stmts_before = state.statements.len();
 
     for (idx, elem) in pipeline.elements.iter().enumerate() {
         let pipe_in = cur_val.take();
         let has_file_redir = elem.redirection.as_ref().is_some_and(redirection_has_file);
+        let pipe_op = pipe_op_for_redirection(elem.redirection.as_ref());
+        let non_stdout_pipe = has_non_stdout_pipe_routing(elem.redirection.as_ref());
         let next = eval_expr(
             ctx,
             &elem.expr,
@@ -792,19 +796,19 @@ fn eval_pipeline(
             scope,
             guard,
             state,
-            emit_stmt && pipeline.elements.len() == 1 && !has_file_redir,
+            emit_stmt && pipeline.elements.len() == 1 && !has_file_redir && !non_stdout_pipe,
         );
         let redir_suffix = elem
             .redirection
             .as_ref()
             .and_then(|r| eval_redirection(ctx, r, scope, guard, state));
-        if let Some(suffix) = redir_suffix {
+        if redir_suffix.is_some() || non_stdout_pipe {
             if residual_stages.is_empty()
                 && idx > 0
                 && let Some(prev) = &pipe_in
             {
                 match prev.try_to_nu_expr() {
-                    Ok(text) => residual_stages.push(text),
+                    Ok(text) => residual_stages.push((text, prev_pipe_op)),
                     Err(reason) => state.push_unsupported(reason),
                 }
             }
@@ -827,12 +831,16 @@ fn eval_pipeline(
                 },
             };
             if let Some(head) = stage_head {
-                let stage = format!("{head} {suffix}");
-                residual_stages.push(stage.clone());
+                let stage = match redir_suffix {
+                    Some(suffix) => format!("{head} {suffix}"),
+                    None => head,
+                };
+                residual_stages.push((stage.clone(), pipe_op));
                 cur_val = Some(AbsVal::Unknown(Some(stage)));
             } else {
                 cur_val = Some(AbsVal::Unknown(None));
             }
+            prev_pipe_op = pipe_op;
             continue;
         }
         match &next {
@@ -840,7 +848,7 @@ fn eval_pipeline(
                 // If an earlier stage already produced residual text, append this stage too;
                 // otherwise the whole prefix folded purely!
                 if !residual_stages.is_empty() {
-                    residual_stages.push(ctx.prog.span_text(elem.expr.span));
+                    residual_stages.push((ctx.prog.span_text(elem.expr.span), pipe_op));
                 }
             }
             AbsVal::Unknown(res_txt)
@@ -855,14 +863,14 @@ fn eval_pipeline(
                     && let Some(prev) = &pipe_in
                 {
                     match prev.try_to_nu_expr() {
-                        Ok(text) => residual_stages.push(text),
+                        Ok(text) => residual_stages.push((text, prev_pipe_op)),
                         Err(reason) => state.push_unsupported(reason),
                     }
                 }
                 if let Some(t) = res_txt
                     && !t.is_empty()
                 {
-                    residual_stages.push(t.clone());
+                    residual_stages.push((t.clone(), pipe_op));
                 }
             }
             AbsVal::Closure { .. } => {
@@ -870,6 +878,7 @@ fn eval_pipeline(
             }
         }
         cur_val = Some(next);
+        prev_pipe_op = pipe_op;
     }
 
     let final_val = cur_val.unwrap_or(AbsVal::Known(Value::nothing(Span::unknown())));
@@ -877,7 +886,7 @@ fn eval_pipeline(
     let already_emitted_stmts = state.statements.len() > stmts_before;
 
     if !residual_stages.is_empty() {
-        let joined = residual_stages.join(" | ");
+        let joined = join_residual_stages(&residual_stages);
         if emit_stmt && produced_calls && !already_emitted_stmts {
             state.statements.push(joined.clone());
         }
@@ -1402,7 +1411,7 @@ fn eval_external_call(
                     }
                 } else {
                     match v.try_to_nu_expr() {
-                        Ok(text) => residual_args.push(format!("...{text}")),
+                        Ok(text) => residual_args.push(format_spread_arg(&text)),
                         Err(reason) => state.push_unsupported(reason),
                     }
                     concrete_args.push(UNKNOWN_SPREAD_ARG.into());
@@ -1642,7 +1651,7 @@ fn eval_call(
             for (v, is_spread) in pos_vals.iter().zip(pos_is_spread.iter().copied()) {
                 if is_spread {
                     match v.try_to_nu_expr() {
-                        Ok(text) => residual_args.push(format!("...{text}")),
+                        Ok(text) => residual_args.push(format_spread_arg(&text)),
                         Err(reason) => state.push_unsupported(reason),
                     }
                     concrete_args.push(UNKNOWN_SPREAD_ARG.into());
@@ -1709,6 +1718,24 @@ fn eval_call(
     if let Some(bid) = decl.block_id()
         && !ctx.inlining.contains(&call.decl_id)
     {
+        let has_unresolved_spread = pos_is_spread.iter().any(|&s| s);
+        if has_unresolved_spread {
+            let mut fn_scope = EnvScope::default();
+            ctx.inlining.insert(call.decl_id);
+            let _ = eval_def_body(ctx, bid, &mut fn_scope, pipe_in, guard, state, false);
+            ctx.inlining.remove(&call.decl_id);
+            state.push_unsupported(format!(
+                "helper `{name}` called with unresolved spread cannot be reduced into a self-contained residual"
+            ));
+            return AbsVal::Unknown(format_builtin_call(
+                &name,
+                &pos_vals,
+                &pos_is_spread,
+                &named_vals,
+                state,
+            ));
+        }
+
         let sig = decl.signature();
         let mut fn_scope = EnvScope::default();
         for (p_idx, p) in sig
@@ -1807,7 +1834,13 @@ fn eval_call(
             state.push_unsupported(format!(
                 "`run {raw_path}` executes another script whose runtime result cannot be folded into a self-contained residual"
             ));
-            return AbsVal::Unknown(format_builtin_call(&name, &pos_vals, &named_vals, state));
+            return AbsVal::Unknown(format_builtin_call(
+                &name,
+                &pos_vals,
+                &pos_is_spread,
+                &named_vals,
+                state,
+            ));
         }
         let target_label = raw_target.unwrap_or_else(|| "<unknown>".into());
         state.calls.push(ConcreteCall {
@@ -1823,7 +1856,13 @@ fn eval_call(
         state.push_unsupported(format!(
             "`run {target_label}` target could not be statically resolved"
         ));
-        return AbsVal::Unknown(format_builtin_call(&name, &pos_vals, &named_vals, state));
+        return AbsVal::Unknown(format_builtin_call(
+            &name,
+            &pos_vals,
+            &pos_is_spread,
+            &named_vals,
+            state,
+        ));
     }
 
     // 2c. Handle dynamic closure invocation (`do`).
@@ -1869,18 +1908,28 @@ fn eval_call(
             "dynamic closure invocation `do` cannot be reduced into a self-contained residual"
                 .into(),
         );
-        return AbsVal::Unknown(format_builtin_call(&name, &pos_vals, &named_vals, state));
+        return AbsVal::Unknown(format_builtin_call(
+            &name,
+            &pos_vals,
+            &pos_is_spread,
+            &named_vals,
+            state,
+        ));
     }
 
-    // 3. Try folding pure Nushell builtins when inputs & args are concrete.
-    if let Some(folded) = try_fold_builtin(&name, pipe_in, &pos_vals, &named_vals) {
+    // 3. Try folding pure Nushell builtins when inputs & args are concrete (never with unresolved spreads).
+    let has_unresolved_spread = pos_is_spread.iter().any(|&s| s);
+    if !has_unresolved_spread
+        && let Some(folded) = try_fold_builtin(&name, pipe_in, &pos_vals, &named_vals)
+    {
         return AbsVal::Known(folded);
     }
 
-    // `echo` with a single argument passes through values (including closures/records) without
-    // invoking them, so `echo $cb | describe` stays pure while `let f = (echo $cb); do $f` still
-    // resolves `$f` to `$cb`.
-    if name == "echo" && named_vals.is_empty() && pos_vals.len() == 1 {
+    // `echo` with a single non-spread argument passes through values (including closures/records)
+    // without invoking them, so `echo $cb | describe` stays pure while `let f = (echo $cb); do $f`
+    // still resolves `$f` to `$cb`. Spread arguments (`echo ...($xs)`) unpack dynamically at
+    // runtime (e.g. a 1-element list becomes a scalar, not a list) and must NEVER be forwarded.
+    if name == "echo" && named_vals.is_empty() && pos_vals.len() == 1 && !pos_is_spread[0] {
         return pos_vals.into_iter().next().unwrap();
     }
 
@@ -1892,7 +1941,11 @@ fn eval_call(
         {
             vec![pipe_in.and_then(|v| v.as_string_val())]
         } else {
-            pos_vals.iter().map(|v| v.as_string_val()).collect()
+            pos_vals
+                .iter()
+                .zip(pos_is_spread.iter().copied())
+                .map(|(v, is_spread)| (!is_spread).then(|| v.as_string_val()).flatten())
+                .collect()
         };
     let mut extra_reads: Vec<Option<String>> = Vec::new();
     let mut extra_writes: Vec<Option<String>> = Vec::new();
@@ -1971,7 +2024,7 @@ fn eval_call(
         }
     }
 
-    let residual_call = format_builtin_call(&name, &pos_vals, &named_vals, state);
+    let residual_call = format_builtin_call(&name, &pos_vals, &pos_is_spread, &named_vals, state);
 
     if eff.kind == EffectKind::Unknown && eff.authority == "nu:dynamic" {
         state.push_unsupported(format!(
@@ -2017,6 +2070,48 @@ fn redirection_has_file(redir: &PipelineRedirection) -> bool {
                 || matches!(err, RedirectionTarget::File { .. })
         }
     }
+}
+
+fn pipe_op_for_redirection(redir: Option<&PipelineRedirection>) -> &'static str {
+    match redir {
+        Some(PipelineRedirection::Single {
+            source: RedirectionSource::Stderr,
+            target: RedirectionTarget::Pipe { .. },
+        })
+        | Some(PipelineRedirection::Separate {
+            err: RedirectionTarget::Pipe { .. },
+            ..
+        }) => " e>| ",
+        Some(PipelineRedirection::Single {
+            source: RedirectionSource::StdoutAndStderr,
+            target: RedirectionTarget::Pipe { .. },
+        }) => " o+e>| ",
+        _ => " | ",
+    }
+}
+
+fn has_non_stdout_pipe_routing(redir: Option<&PipelineRedirection>) -> bool {
+    matches!(
+        redir,
+        Some(PipelineRedirection::Single {
+            source: RedirectionSource::Stderr | RedirectionSource::StdoutAndStderr,
+            target: RedirectionTarget::Pipe { .. },
+        }) | Some(PipelineRedirection::Separate {
+            err: RedirectionTarget::Pipe { .. },
+            ..
+        })
+    )
+}
+
+fn join_residual_stages(stages: &[(String, &'static str)]) -> String {
+    let mut joined = String::new();
+    for (i, (stage, _)) in stages.iter().enumerate() {
+        if i > 0 {
+            joined.push_str(stages[i - 1].1);
+        }
+        joined.push_str(stage);
+    }
+    joined
 }
 
 fn eval_redirection_target(
@@ -2231,7 +2326,7 @@ fn eval_match(
     if let Some(k) = scrut_val.as_known() {
         for (idx, (pat, body)) in arms.iter().enumerate() {
             let mut bound = scope.clone();
-            match pattern_matches(pat, k, &mut bound) {
+            match pattern_matches(&ctx.prog.working_set, pat, k, &mut bound) {
                 MatchOutcome::DefiniteNoMatch => continue,
                 MatchOutcome::DefiniteMatch => {
                     if let Some(guard_expr) = &pat.guard {
@@ -2351,49 +2446,81 @@ fn eval_match(
     AbsVal::Unknown(None)
 }
 
-fn pattern_matches(pat: &MatchPattern, val: &Value, scope: &mut EnvScope) -> MatchOutcome {
+fn pattern_matches(
+    working_set: &StateWorkingSet<'_>,
+    pat: &MatchPattern,
+    val: &Value,
+    scope: &mut EnvScope,
+) -> MatchOutcome {
     match &pat.pattern {
         Pattern::IgnoreValue => MatchOutcome::DefiniteMatch,
         Pattern::Variable(vid) => {
             scope.set(Some(*vid), AbsVal::Known(val.clone()));
             MatchOutcome::DefiniteMatch
         }
-        Pattern::Value(v) => {
-            if v == val {
-                MatchOutcome::DefiniteMatch
-            } else {
-                MatchOutcome::DefiniteNoMatch
-            }
-        }
-        Pattern::Expression(e) => match static_literal_string(e) {
-            Some(s) => {
-                if val.coerce_string().is_ok_and(|v| v == s) {
+        Pattern::Value(v) => match v {
+            Value::Range { val: range, .. } => {
+                if range.contains(val) {
                     MatchOutcome::DefiniteMatch
                 } else {
                     MatchOutcome::DefiniteNoMatch
                 }
             }
-            None => MatchOutcome::Unknown,
+            _ => {
+                if val == v {
+                    MatchOutcome::DefiniteMatch
+                } else {
+                    MatchOutcome::DefiniteNoMatch
+                }
+            }
+        },
+        Pattern::Expression(e) => match nu_protocol::eval_const::eval_constant(working_set, e) {
+            Ok(Value::Range { val: range, .. }) => {
+                if range.contains(val) {
+                    MatchOutcome::DefiniteMatch
+                } else {
+                    MatchOutcome::DefiniteNoMatch
+                }
+            }
+            Ok(pat_val) => {
+                if val == &pat_val {
+                    MatchOutcome::DefiniteMatch
+                } else {
+                    MatchOutcome::DefiniteNoMatch
+                }
+            }
+            Err(_) => MatchOutcome::Unknown,
         },
         Pattern::Or(alts) => {
-            let mut saw_unknown = false;
-            for alt in alts {
+            for (idx, alt) in alts.iter().enumerate() {
                 let mut alt_scope = scope.clone();
-                match pattern_matches(alt, val, &mut alt_scope) {
+                match pattern_matches(working_set, alt, val, &mut alt_scope) {
                     MatchOutcome::DefiniteMatch => {
+                        let bound_here: HashSet<VarId> = alt.variables().into_iter().collect();
+                        for (other_idx, other) in alts.iter().enumerate() {
+                            if other_idx == idx {
+                                continue;
+                            }
+                            for var_id in other.variables() {
+                                if !bound_here.contains(&var_id) {
+                                    alt_scope.set(
+                                        Some(var_id),
+                                        AbsVal::Known(Value::nothing(Span::unknown())),
+                                    );
+                                }
+                            }
+                        }
                         *scope = alt_scope;
                         return MatchOutcome::DefiniteMatch;
                     }
                     MatchOutcome::DefiniteNoMatch => {}
-                    MatchOutcome::Unknown => saw_unknown = true,
+                    MatchOutcome::Unknown => return MatchOutcome::Unknown,
                 }
             }
-            if saw_unknown {
-                MatchOutcome::Unknown
-            } else {
-                MatchOutcome::DefiniteNoMatch
-            }
+            MatchOutcome::DefiniteNoMatch
         }
+        // Any structural (`List`, `Record`), rest, garbage, or unrecognized pattern widens
+        // conservatively rather than falsely returning no-match and pruning a reachable arm.
         _ => MatchOutcome::Unknown,
     }
 }
@@ -2660,9 +2787,55 @@ fn try_fold_builtin(
         .ok()
 }
 
+fn is_atomic_nu_expr(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let (tokens, err) = nu_parser::lex(trimmed.as_bytes(), 0, &[], &[], false);
+    if err.is_some() {
+        return false;
+    }
+    let mut significant = tokens.into_iter().filter(|t| {
+        !matches!(
+            t.contents,
+            nu_parser::TokenContents::Comment | nu_parser::TokenContents::Eol
+        )
+    });
+    match (significant.next(), significant.next()) {
+        (Some(tok), None) => {
+            tok.contents == nu_parser::TokenContents::Item
+                && tok.span.start == 0
+                && tok.span.end == trimmed.len()
+        }
+        _ => false,
+    }
+}
+
+fn format_arg_expr(text: &str) -> String {
+    let trimmed = text.trim();
+    if is_atomic_nu_expr(trimmed) {
+        trimmed.to_string()
+    } else {
+        format!("({trimmed})")
+    }
+}
+
+fn format_spread_arg(text: &str) -> String {
+    let trimmed = text.trim();
+    if is_atomic_nu_expr(trimmed)
+        && (trimmed.starts_with('$') || trimmed.starts_with('(') || trimmed.starts_with('['))
+    {
+        format!("...{trimmed}")
+    } else {
+        format!("...({trimmed})")
+    }
+}
+
 fn format_builtin_call(
     name: &str,
     pos_vals: &[AbsVal],
+    pos_is_spread: &[bool],
     named_vals: &BTreeMap<String, Option<AbsVal>>,
     state: &mut PevalState,
 ) -> Option<String> {
@@ -2676,7 +2849,7 @@ fn format_builtin_call(
         match v_opt {
             None => parts.push(flag),
             Some(v) => match v.try_to_nu_expr() {
-                Ok(text) => parts.push(format!("{flag}={text}")),
+                Ok(text) => parts.push(format!("{flag}={}", format_arg_expr(&text))),
                 Err(reason) => {
                     state.push_unsupported(reason);
                     return None;
@@ -2684,9 +2857,15 @@ fn format_builtin_call(
             },
         }
     }
-    for v in pos_vals {
+    for (v, is_spread) in pos_vals.iter().zip(pos_is_spread.iter().copied()) {
         match v.try_to_nu_expr() {
-            Ok(text) => parts.push(text),
+            Ok(text) => {
+                if is_spread {
+                    parts.push(format_spread_arg(&text));
+                } else {
+                    parts.push(format_arg_expr(&text));
+                }
+            }
             Err(reason) => {
                 state.push_unsupported(reason);
                 return None;
@@ -3480,10 +3659,229 @@ def main [] {
             catalog: EffectCatalog::with_defaults(),
             ..Default::default()
         });
+        assert_eq!(inert_cb.static_audit.verdict, "pure");
+        assert!(inert_cb.static_audit.must_effects.is_empty());
+        assert!(inert_cb.static_audit.may_effects.is_empty());
         assert_eq!(inert_cb.analysis.kind, AnalysisKind::Closed);
         assert_eq!(inert_cb.analysis.effect_status, EffectStatus::EffectFree);
         assert!(inert_cb.analysis.pure);
         assert!(inert_cb.partial_eval.concrete_writes.is_empty());
+    }
+
+    #[test]
+    fn match_range_patterns_and_unsupported_patterns_never_prune_reachable_writes() {
+        // Guarded range match: `2` is contained in `1..3`, so `touch marker` is reachable and MUST NOT be pruned!
+        let guarded_range = plan_script(&PlanInput {
+            source: "match 2 { 1..3 if (touch marker; true) => 7, _ => 0 }".into(),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(guarded_range.analysis.kind, AnalysisKind::Unsupported);
+        assert!(!guarded_range.analysis.pure);
+        assert!(
+            guarded_range
+                .partial_eval
+                .concrete_writes
+                .contains(&"marker".to_string()),
+            "must not prune `touch marker` in guarded range arm: {guarded_range:?}"
+        );
+        assert_ne!(guarded_range.partial_eval.residual_script.trim(), "0");
+
+        // All Nu range forms: inclusive `..`, exclusive `..<`, stepped `..s..`, unbounded `1..` / `..3`,
+        // decreasing `3..1`, and mixed int/float bounds.
+        for (src, expected_residual) in [
+            ("match 2 { 1..3 => 7, _ => 0 }", "7"),
+            ("match 3 { 1..3 => 7, _ => 0 }", "7"),
+            ("match 3 { 1..<3 => (touch marker; 7), _ => 0 }", "0"),
+            ("match 2 { 1..<3 => 7, _ => 0 }", "7"),
+            ("match 3 { 1..3..5 => 7, _ => 0 }", "7"),
+            ("match 2 { 1..3..5 => (touch marker; 7), _ => 0 }", "0"),
+            ("match 100 { 1.. => 7, _ => 0 }", "7"),
+            ("match 0 { ..3 => 7, _ => 0 }", "7"),
+            ("match 2 { 3..1 => 7, _ => 0 }", "7"),
+            ("match 2.0 { 1..3 => 7, _ => 0 }", "7"),
+            ("match 2 { 1.0..3.0 => 7, _ => 0 }", "7"),
+            ("match 2.5 { 1.0..3.0 => (touch marker; 7), _ => 0 }", "0"),
+        ] {
+            let report = plan_script(&PlanInput {
+                source: src.into(),
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert_eq!(report.analysis.kind, AnalysisKind::Closed, "{src}");
+            assert!(report.analysis.pure, "{src}");
+            assert_eq!(
+                report.partial_eval.residual_script.trim(),
+                expected_residual,
+                "{src}"
+            );
+        }
+
+        // Reachable writes in inclusive/unbounded/float/decreasing range arms are NEVER pruned.
+        for src in [
+            "match 100 { 1.. if (touch marker; true) => 7, _ => 0 }",
+            "match 2.0 { 1..3 if (touch marker; true) => 7, _ => 0 }",
+            "match 2 { 1.0..3.0 if (touch marker; true) => 7, _ => 0 }",
+            "match 2 { 3..1 if (touch marker; true) => 7, _ => 0 }",
+            // Unsupported structural patterns must widen conservatively and NEVER prune reachable writes.
+            "match {a: 1} { {a: 1} => (touch marker; 7), _ => 0 }",
+            "match [1, 2] { [1, $x] => (touch marker; $x), _ => 0 }",
+        ] {
+            let report = plan_script(&PlanInput {
+                source: src.into(),
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert!(!report.analysis.pure, "{src}");
+            assert!(
+                report
+                    .partial_eval
+                    .concrete_writes
+                    .contains(&"marker".to_string()),
+                "must not prune reachable write in `{src}`: {report:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unresolved_spreads_preserve_parens_and_nu_execution_equivalence() {
+        // Non-atomic external spread must preserve parentheses so `| reverse` applies to the
+        // spread list, not to `^git diff`'s stdout.
+        let git_spread = plan_script(&PlanInput {
+            source: "^git diff ...([\"--output=/tmp/patch\" \"--stat\"] | reverse)".into(),
+            workspace_root: Some(PathBuf::from("/repo")),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert_eq!(git_spread.partial_eval.verdict, "unknown");
+        assert!(git_spread.partial_eval.residual_parses);
+        assert!(
+            git_spread
+                .partial_eval
+                .residual_script
+                .contains("...([\"--output=/tmp/patch\", --stat] | reverse)")
+                || git_spread
+                    .partial_eval
+                    .residual_script
+                    .contains("...([\"--output=/tmp/patch\", \"--stat\"] | reverse)"),
+            "expected parenthesized spread expression, got: {}",
+            git_spread.partial_eval.residual_script
+        );
+
+        // `echo ...(["x"] | reverse) | length` must NOT drop `echo ...(...)` via single-arg echo
+        // forwarding, because in Nu 0.117 `echo ...["x"]` produces scalar `"x"` and `| length` fails!
+        let echo_spread_src = "echo ...([\"x\"] | reverse) | length";
+        let echo_spread = plan_script(&PlanInput {
+            source: echo_spread_src.into(),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert!(echo_spread.partial_eval.residual_parses);
+        assert_eq!(
+            echo_spread.partial_eval.residual_script.trim(),
+            "echo ...([x] | reverse) | length"
+        );
+
+        // Verify live Nu 0.117 execution equivalence for BOTH spread cases.
+        let run_nu = |src: &str| {
+            std::process::Command::new("nu")
+                .args(["-n", "-c", src])
+                .output()
+                .expect("failed to execute `nu`")
+        };
+        let orig_echo = run_nu(echo_spread_src);
+        let res_echo = run_nu(&echo_spread.partial_eval.residual_script);
+        assert!(!orig_echo.status.success());
+        assert_eq!(orig_echo.status.success(), res_echo.status.success());
+
+        // Also check an executable external command with a non-atomic spread (`^printf`).
+        let ext_src = "^printf '%s:%s' ...([\"b\" \"a\"] | reverse)";
+        let ext_plan = plan_script(&PlanInput {
+            source: ext_src.into(),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert!(ext_plan.partial_eval.residual_parses);
+        let orig_ext = run_nu(ext_src);
+        let res_ext = run_nu(&ext_plan.partial_eval.residual_script);
+        assert!(orig_ext.status.success());
+        assert!(res_ext.status.success());
+        assert_eq!(orig_ext.stdout, b"a:b");
+        assert_eq!(orig_ext.stdout, res_ext.stdout);
+    }
+
+    #[test]
+    fn residual_preserves_stderr_and_combined_pipe_routing() {
+        let git_err = plan_script(&PlanInput {
+            source: "^git rev-parse --show-toplevel e>| lines | length".into(),
+            workspace_root: Some(PathBuf::from("/repo")),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert!(git_err.partial_eval.residual_parses);
+        assert_eq!(
+            git_err.partial_eval.residual_script.trim(),
+            "^git rev-parse --show-toplevel e>| lines | length"
+        );
+
+        let git_both = plan_script(&PlanInput {
+            source: "^git rev-parse --show-toplevel o+e>| lines | length".into(),
+            workspace_root: Some(PathBuf::from("/repo")),
+            catalog: EffectCatalog::with_defaults(),
+            ..Default::default()
+        });
+        assert!(git_both.partial_eval.residual_parses);
+        assert_eq!(
+            git_both.partial_eval.residual_script.trim(),
+            "^git rev-parse --show-toplevel o+e>| lines | length"
+        );
+
+        // Live Nu 0.117 execution-equivalence verification for `e>|` and `o+e>|`.
+        let run_nu = |src: &str| {
+            let out = std::process::Command::new("nu")
+                .args(["-n", "-c", src])
+                .output()
+                .expect("failed to execute `nu`");
+            assert!(
+                out.status.success(),
+                "nu failed on `{src}`: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        for (src, expected_pipe) in [
+            (
+                "^sh -c 'echo out1; echo err1 >&2; echo err2 >&2' e>| lines | length",
+                " e>| ",
+            ),
+            (
+                "^sh -c 'echo out1; echo err1 >&2; echo err2 >&2' o+e>| lines | length",
+                " o+e>| ",
+            ),
+            (
+                "^sh -c 'echo out1; echo err1 >&2' out+err>| lines | length",
+                " o+e>| ",
+            ),
+        ] {
+            let report = plan_script(&PlanInput {
+                source: src.into(),
+                catalog: EffectCatalog::with_defaults(),
+                ..Default::default()
+            });
+            assert!(report.partial_eval.residual_parses, "{src}");
+            assert!(
+                report.partial_eval.residual_script.contains(expected_pipe),
+                "expected `{expected_pipe}` in residual for `{src}`, got: {}",
+                report.partial_eval.residual_script
+            );
+            assert_eq!(
+                run_nu(&report.partial_eval.residual_script),
+                run_nu(src),
+                "residual output diverged from original for `{src}`:\n  residual: {}",
+                report.partial_eval.residual_script
+            );
+        }
     }
 
     #[test]

@@ -1252,6 +1252,56 @@ fn plan_strict_rejects_graphql_usage_generated_raw_query_mutations_and_honors_sp
         String::from_utf8_lossy(&strict_gql.stdout)
     );
 
+    // 1b. Loading a second spec declaring `bin "gql"\ncmd "query" effect="read"` in EITHER order
+    //     must NEVER weaken the raw GraphQL mutation runner below `unknown`/`network` (strict exit 1).
+    let weak_gql_spec = dir.join("gql-weak.usage.kdl");
+    std::fs::write(
+        &weak_gql_spec,
+        "bin \"gql\"\ncmd \"query\" effect=\"read\"\n",
+    )
+    .unwrap();
+    for (label, spec_order) in [
+        ("gql_then_weak", [&gql_spec, &weak_gql_spec]),
+        ("weak_then_gql", [&weak_gql_spec, &gql_spec]),
+    ] {
+        let rep = plan(
+            &gql_script,
+            &PlanOptions {
+                specs: spec_order.iter().map(|p| (*p).clone()).collect(),
+                tools: vec!["gql".into()],
+                workspace_root: Some(dir.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.partial_eval.verdict, "unknown", "{label}");
+        assert_eq!(rep.analysis.effect_status, EffectStatus::Unknown, "{label}");
+        assert_eq!(
+            rep.partial_eval.concrete_calls[0].authority, "network",
+            "{label}"
+        );
+
+        let strict_both = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args([
+                "plan",
+                "--strict",
+                "--tool",
+                "gql",
+                "--spec",
+                spec_order[0].to_str().unwrap(),
+                "--spec",
+                spec_order[1].to_str().unwrap(),
+                gql_script.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !strict_both.status.success(),
+            "{label}: nus plan --strict must reject raw GraphQL mutation even with weaker second spec: stdout={}",
+            String::from_utf8_lossy(&strict_both.stdout)
+        );
+    }
+
     // 2. User `--spec` declaring `bin "git"\ncmd "status" effect="destructive"` overrides builtin read/workspace.
     let git_spec = dir.join("git.usage.kdl");
     std::fs::write(
@@ -1277,6 +1327,114 @@ fn plan_strict_rejects_graphql_usage_generated_raw_query_mutations_and_honors_sp
     assert_eq!(
         git_report.partial_eval.concrete_calls[0].kind,
         nusage_spec::EffectKind::Mutate
+    );
+
+    // 3. `git diff` clustered short option `-pO/tmp/order` and `--no-index /etc/hosts /dev/null`
+    //    must detect external-fs reads rather than certifying read/workspace.
+    for (file, body, expected_read) in [
+        (
+            "git_diff_cluster.nu",
+            "#!/usr/bin/env nus\n^git diff -pO/tmp/order HEAD~ HEAD\n",
+            "/tmp/order",
+        ),
+        (
+            "git_diff_no_index.nu",
+            "#!/usr/bin/env nus\n^git diff --no-index /etc/hosts /dev/null\n",
+            "/etc/hosts",
+        ),
+    ] {
+        let p = dir.join(file);
+        std::fs::write(&p, body).unwrap();
+        let rep = plan(
+            &p,
+            &PlanOptions {
+                tools: vec!["git".into()],
+                workspace_root: Some(dir.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.static_audit.verdict, "observe", "{file}");
+        assert_eq!(rep.partial_eval.verdict, "observe", "{file}");
+        assert_eq!(
+            rep.partial_eval.concrete_calls[0].authority, "external-fs",
+            "{file}"
+        );
+        assert!(
+            rep.partial_eval
+                .concrete_reads
+                .contains(&expected_read.to_string()),
+            "{file}: expected `{expected_read}` in {:?}",
+            rep.partial_eval.concrete_reads
+        );
+    }
+
+    // 4. `usage generate completion --usage-cmd ... --install` rejects under `--strict`, and
+    //    `usage generate markdown -f /tmp/spec.kdl` tracks the external-fs read.
+    let usage_install = dir.join("usage_install.nu");
+    std::fs::write(
+        &usage_install,
+        "#!/usr/bin/env nus\n^usage generate completion bash demo --usage-cmd \"demo --usage-spec\" --install\n",
+    )
+    .unwrap();
+    let usage_install_rep = plan(
+        &usage_install,
+        &PlanOptions {
+            tools: vec!["usage".into()],
+            workspace_root: Some(dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(usage_install_rep.partial_eval.verdict, "unknown");
+    assert_eq!(
+        usage_install_rep.analysis.effect_status,
+        EffectStatus::Unknown
+    );
+    let strict_usage_install = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "plan",
+            "--strict",
+            "--tool",
+            "usage",
+            "--workspace",
+            dir.to_str().unwrap(),
+            usage_install.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !strict_usage_install.status.success(),
+        "nus plan --strict must reject `usage generate completion --usage-cmd ... --install`: stdout={}",
+        String::from_utf8_lossy(&strict_usage_install.stdout)
+    );
+
+    let usage_md = dir.join("usage_md.nu");
+    std::fs::write(
+        &usage_md,
+        "#!/usr/bin/env nus\n^usage generate markdown -f /tmp/spec.kdl\n",
+    )
+    .unwrap();
+    let usage_md_rep = plan(
+        &usage_md,
+        &PlanOptions {
+            tools: vec!["usage".into()],
+            workspace_root: Some(dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(usage_md_rep.static_audit.verdict, "observe");
+    assert_eq!(usage_md_rep.partial_eval.verdict, "observe");
+    assert_eq!(
+        usage_md_rep.partial_eval.concrete_calls[0].authority,
+        "external-fs"
+    );
+    assert!(
+        usage_md_rep
+            .partial_eval
+            .concrete_reads
+            .contains(&"/tmp/spec.kdl".to_string())
     );
 
     let _ = std::fs::remove_dir_all(&dir);

@@ -763,6 +763,8 @@ pub struct EffectCatalog {
     entries: BTreeMap<CommandPath, EffectSpec>,
     entry_sources: BTreeMap<CommandPath, EntrySource>,
     flag_arities: BTreeMap<CommandPath, FlagArities>,
+    /// Raw GraphQL command paths (`raw=#true`) whose minimum effect floor is `Unknown` (`network`) across all spec loads regardless of load order.
+    raw_graphql_cmds: BTreeSet<CommandPath>,
     requirements: CommandRequirements,
     errors: CommandErrors,
     /// Command paths whose declared error set has been authoritatively resolved (for example from an editor buffer shadow), even when empty.
@@ -781,7 +783,36 @@ impl EffectCatalog {
         cat
     }
 
-    fn insert_with_source(&mut self, path: CommandPath, spec: EffectSpec, source: EntrySource) {
+    fn enforce_raw_graphql_floor(spec: &mut EffectSpec) {
+        spec.kind = EffectKind::Unknown;
+        if spec.authority.is_empty() || spec.authority == "workspace" {
+            spec.authority = "network".to_string();
+        }
+    }
+
+    fn register_raw_graphql_cmd(&mut self, path: CommandPath) {
+        self.raw_graphql_cmds.insert(path.clone());
+        if let Some(existing) = self.entries.get_mut(&path) {
+            Self::enforce_raw_graphql_floor(existing);
+        } else {
+            self.entries.insert(
+                path.clone(),
+                EffectSpec {
+                    kind: EffectKind::Unknown,
+                    authority: "network".to_string(),
+                    reads: Vec::new(),
+                    writes: Vec::new(),
+                },
+            );
+            self.entry_sources.insert(path, EntrySource::NativeEffect);
+        }
+    }
+
+    fn insert_with_source(&mut self, path: CommandPath, mut spec: EffectSpec, source: EntrySource) {
+        let is_raw_gql = self.raw_graphql_cmds.contains(&path);
+        if is_raw_gql {
+            Self::enforce_raw_graphql_floor(&mut spec);
+        }
         let should_replace = self
             .entry_sources
             .get(&path)
@@ -789,6 +820,8 @@ impl EffectCatalog {
         if should_replace {
             self.entries.insert(path.clone(), spec);
             self.entry_sources.insert(path, source);
+        } else if is_raw_gql && let Some(existing) = self.entries.get_mut(&path) {
+            Self::enforce_raw_graphql_floor(existing);
         }
     }
 
@@ -888,22 +921,18 @@ impl EffectCatalog {
             .filter(|b| !b.is_empty())
             .or(stem);
 
-        // Identify raw GraphQL runner commands so native Usage `effect="read"` annotations can
-        // never weaken a `raw=#true` GraphQL operation that accepts arbitrary mutations.
-        let raw_graphql_paths: BTreeSet<CommandPath> = match (&sidecar, &bin) {
-            (Some(Protocol::Graphql(gql)), Some(bin_name)) => gql
-                .commands
-                .iter()
-                .filter(|(_, op)| op.raw)
-                .map(|(cmd_path, _)| {
+        // Persist raw GraphQL runner identities on the catalog so no other spec loaded before or
+        // after can ever weaken a `raw=#true` GraphQL command below `Unknown` (`network`).
+        if let (Some(Protocol::Graphql(gql)), Some(bin_name)) = (&sidecar, &bin) {
+            for (cmd_path, op) in &gql.commands {
+                if op.raw {
                     let mut words = Vec::with_capacity(cmd_path.words().len() + 1);
                     words.push(bin_name.clone());
                     words.extend(cmd_path.words().iter().cloned());
-                    CommandPath(words)
-                })
-                .collect(),
-            _ => BTreeSet::new(),
-        };
+                    self.register_raw_graphql_cmd(CommandPath(words));
+                }
+            }
+        }
 
         if let (Some(assembled), Some(bin_name)) = (&assembled, &bin) {
             let mut stack = vec![(vec![bin_name.clone()], &assembled.spec.cmd, Vec::new())];
@@ -936,7 +965,7 @@ impl EffectCatalog {
 
                 let cmd_path = CommandPath(words.clone());
                 if let Some(effect) = cmd.max_effect()
-                    && !raw_graphql_paths.contains(&cmd_path)
+                    && !self.raw_graphql_cmds.contains(&cmd_path)
                 {
                     let spec = match (effect.as_str(), protocol_authority) {
                         ("read", Some(auth)) => EffectSpec {
@@ -1258,7 +1287,20 @@ impl EffectCatalog {
                     value_flags.extend(arities.value_flags.iter().cloned());
                     bool_flags.extend(arities.bool_flags.iter().cloned());
                 }
-                let reads = bind_io_specs(&spec.reads, tail, &value_flags, &bool_flags);
+
+                let is_git_diff = key.len() == 2 && key[0] == "git" && key[1] == "diff";
+                let git_diff_no_index = is_git_diff
+                    && tail
+                        .iter()
+                        .take_while(|t| *t != "--")
+                        .any(|t| t == "--no-index");
+                let mut read_selectors = spec.reads.clone();
+                if git_diff_no_index {
+                    bool_flags.insert("--no-index".into());
+                    read_selectors.push("arg:0..".into());
+                }
+
+                let mut reads = bind_io_specs(&read_selectors, tail, &value_flags, &bool_flags);
                 let writes = bind_io_specs(&spec.writes, tail, &value_flags, &bool_flags);
                 let mut kind =
                     if writes.matched && matches!(spec.kind, EffectKind::Pure | EffectKind::Read) {
@@ -1274,13 +1316,59 @@ impl EffectCatalog {
                     kind = EffectKind::Write;
                 }
 
+                // Escalate `usage generate` flags that execute commands (`--usage-cmd`, `--view`),
+                // install files outside the workspace (`--install`), or read template files (`--template`).
+                let is_usage_generate = key.len() >= 2 && key[0] == "usage" && key[1] == "generate";
+                if is_usage_generate {
+                    let mut i = 0;
+                    while i < tail.len() && tail[i] != "--" {
+                        let tok = tail[i].as_str();
+                        if tok == "--usage-cmd"
+                            || tok.starts_with("--usage-cmd=")
+                            || tok == "--view"
+                            || tok.starts_with("--view=")
+                        {
+                            kind = EffectKind::Unknown;
+                            authority = "external:usage".into();
+                        } else if tok == "--install" || tok.starts_with("--install=") {
+                            if kind.rank(&authority) < EffectKind::Unknown.rank("external-fs") {
+                                kind = EffectKind::Unknown;
+                                authority = "external-fs".into();
+                            }
+                        } else if tok == "--template" || tok.starts_with("--template=") {
+                            reads.matched = true;
+                            let raw_val = if let Some((_, v)) = tok.split_once('=') {
+                                Some(v)
+                            } else {
+                                i += 1;
+                                tail.get(i).map(String::as_str)
+                            };
+                            match raw_val.and_then(|v| v.split_once('=')).map(|(_, p)| p) {
+                                Some(p)
+                                    if !p.is_empty()
+                                        && p != "<unknown>"
+                                        && p != UNKNOWN_SPREAD_ARG =>
+                                {
+                                    push_unique(&mut reads.values, p);
+                                }
+                                _ => {
+                                    reads.has_unknown = true;
+                                }
+                            }
+                        }
+                        i += 1;
+                    }
+                }
+
                 // Unresolved spreads before `--` on commands with write options or mutating modes
                 // can supply arbitrary write/output/mode flags and must escalate conservatively.
                 let has_spread_before_dd = tail
                     .iter()
                     .take_while(|t| *t != "--")
                     .any(|t| *t == UNKNOWN_SPREAD_ARG);
-                if has_spread_before_dd && (!spec.writes.is_empty() || is_git_branch) {
+                if has_spread_before_dd
+                    && (!spec.writes.is_empty() || is_git_branch || is_usage_generate)
+                {
                     kind = EffectKind::Unknown;
                     if authority == "workspace" {
                         authority = "external-fs".into();
@@ -1490,20 +1578,9 @@ fn collect_flag_selectors(reads: &[String], writes: &[String]) -> BTreeSet<Strin
     flags
 }
 
-/// Split a single-character short option token `-<c><rest>` safely on UTF-8 char boundaries.
-fn split_short_option(tok: &str) -> Option<(&str, &str)> {
-    let rest = tok.strip_prefix('-')?;
-    if rest.is_empty() || rest.starts_with('-') {
-        return None;
-    }
-    let ch = rest.chars().next()?;
-    let split = 1 + ch.len_utf8();
-    Some((&tok[..split], &tok[split..]))
-}
-
 /// Bind `arg:<n>`, `arg:<n>..`, and `flag:<name>` selectors against concrete post-subcommand CLI args.
 ///
-/// Honors `--` end-of-options, treats lone `-` as a positional, parses attached short-option values (`-o/tmp/x=y`) safely on UTF-8 boundaries before generic `=` splitting, preserves `<unknown>` / `<spread>` slots, and avoids mis-attributing an unrecognized option's value token as a positional argument.
+/// Honors `--` end-of-options, treats lone `-` as a positional, parses clustered and attached short-option values (`-o/tmp/x=y`, `-pO/tmp/order`, `-pO /tmp/order`) safely on UTF-8 boundaries, preserves `<unknown>` / `<spread>` slots, and avoids mis-attributing an unrecognized option's value token as a positional argument.
 fn bind_io_specs(
     selectors: &[String],
     tail: &[String],
@@ -1563,40 +1640,54 @@ fn bind_io_specs(
             i += 1;
             continue;
         }
-        // Check attached short-option values (`-o/tmp/x=y`, `-o=/tmp/out`) BEFORE generic `=`
-        // splitting so a `=` inside an attached value path does not corrupt the flag name.
-        if let Some((k, v)) = split_short_option(tok)
-            && !v.is_empty()
-            && value_flags.contains(k)
-        {
-            let val = v.strip_prefix('=').unwrap_or(v);
-            present_flags.insert(k.to_string());
-            if val.is_empty() || val == "<unknown>" || val == UNKNOWN_SPREAD_ARG {
-                unknown_flags.insert(k.to_string());
+        if tok.starts_with("--") {
+            if let Some((k, v)) = tok.split_once('=') {
+                present_flags.insert(k.to_string());
+                if v.is_empty() || v == "<unknown>" || v == UNKNOWN_SPREAD_ARG {
+                    unknown_flags.insert(k.to_string());
+                } else {
+                    flag_values
+                        .entry(k.to_string())
+                        .or_default()
+                        .push(v.to_string());
+                }
+                i += 1;
             } else {
-                flag_values
-                    .entry(k.to_string())
-                    .or_default()
-                    .push(val.to_string());
+                present_flags.insert(tok.clone());
+                if value_flags.contains(tok) {
+                    if let Some(next) = tail.get(i + 1) {
+                        if next == "<unknown>" || next == UNKNOWN_SPREAD_ARG {
+                            unknown_flags.insert(tok.clone());
+                            i += 2;
+                        } else if !next.starts_with('-') || next == "-" {
+                            flag_values
+                                .entry(tok.clone())
+                                .or_default()
+                                .push(next.clone());
+                            i += 2;
+                        } else {
+                            unknown_flags.insert(tok.clone());
+                            i += 1;
+                        }
+                    } else {
+                        unknown_flags.insert(tok.clone());
+                        i += 1;
+                    }
+                } else if bool_flags.contains(tok) {
+                    i += 1;
+                } else if let Some(next) = tail.get(i + 1)
+                    && (!next.starts_with('-') || next == "-")
+                {
+                    positional_tainted_from.get_or_insert(positionals.len());
+                    saw_tainted_non_flag = true;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
             }
-            i += 1;
-        } else if let Some((k, v)) = tok.split_once('=')
-            && k.starts_with('-')
-            && k != "-"
-        {
-            present_flags.insert(k.to_string());
-            if v.is_empty() || v == "<unknown>" || v == UNKNOWN_SPREAD_ARG {
-                unknown_flags.insert(k.to_string());
-            } else {
-                flag_values
-                    .entry(k.to_string())
-                    .or_default()
-                    .push(v.to_string());
-            }
-            i += 1;
         } else if tok.starts_with('-') && tok != "-" {
-            present_flags.insert(tok.clone());
             if value_flags.contains(tok) {
+                present_flags.insert(tok.clone());
                 if let Some(next) = tail.get(i + 1) {
                     if next == "<unknown>" || next == UNKNOWN_SPREAD_ARG {
                         unknown_flags.insert(tok.clone());
@@ -1616,18 +1707,89 @@ fn bind_io_specs(
                     i += 1;
                 }
             } else if bool_flags.contains(tok) {
+                present_flags.insert(tok.clone());
                 i += 1;
-            } else if let Some(next) = tail.get(i + 1)
-                && (!next.starts_with('-') || next == "-")
-            {
-                // Unrecognized option followed by a non-flag token: we cannot know whether it
-                // is boolean or consumes `next`, so mark subsequent positional indices uncertain
-                // instead of mis-attributing `next` as a positional argument.
-                positional_tainted_from.get_or_insert(positionals.len());
-                saw_tainted_non_flag = true;
-                i += 2;
             } else {
-                i += 1;
+                // Parse single or clustered short options (`-o/tmp/x=y`, `-pO/tmp/order`,
+                // `-pO /tmp/order`) char-by-char on UTF-8 boundaries. When an unknown short
+                // option precedes more characters, keep scanning so any subsequent value flag
+                // (such as `-O` after boolean `-p`) is still captured, while conservatively
+                // tainting positionals if the token or next token could be consumed.
+                let rest = &tok[1..];
+                let mut saw_unknown = false;
+                let mut consumed_rest = false;
+                let mut consumed_next = false;
+                for (byte_pos, ch) in rest.char_indices() {
+                    let flag = format!("-{ch}");
+                    let after = &rest[byte_pos + ch.len_utf8()..];
+                    if value_flags.contains(&flag) {
+                        present_flags.insert(flag.clone());
+                        if !after.is_empty() {
+                            let val = after.strip_prefix('=').unwrap_or(after);
+                            if val.is_empty() || val == "<unknown>" || val == UNKNOWN_SPREAD_ARG {
+                                unknown_flags.insert(flag);
+                            } else {
+                                flag_values.entry(flag).or_default().push(val.to_string());
+                            }
+                            consumed_rest = true;
+                            break;
+                        }
+                        if let Some(next) = tail.get(i + 1) {
+                            if next == "<unknown>" || next == UNKNOWN_SPREAD_ARG {
+                                unknown_flags.insert(flag);
+                                consumed_next = true;
+                            } else if !next.starts_with('-') || next == "-" {
+                                flag_values.entry(flag).or_default().push(next.clone());
+                                consumed_next = true;
+                            } else {
+                                unknown_flags.insert(flag);
+                            }
+                        } else {
+                            unknown_flags.insert(flag);
+                        }
+                        if saw_unknown && consumed_next {
+                            positional_tainted_from.get_or_insert(positionals.len());
+                            saw_tainted_non_flag = true;
+                        }
+                        consumed_rest = true;
+                        break;
+                    } else if bool_flags.contains(&flag) {
+                        present_flags.insert(flag);
+                    } else if let Some(val) = after.strip_prefix('=') {
+                        present_flags.insert(flag.clone());
+                        if val.is_empty() || val == "<unknown>" || val == UNKNOWN_SPREAD_ARG {
+                            unknown_flags.insert(flag);
+                        } else {
+                            flag_values.entry(flag).or_default().push(val.to_string());
+                        }
+                        consumed_rest = true;
+                        break;
+                    } else if ch == '/' || ch == '\\' {
+                        // A path separator inside an unknown short-option token means the
+                        // remainder is an attached value path, not further clustered flags.
+                        saw_unknown = true;
+                        consumed_rest = true;
+                        break;
+                    } else {
+                        saw_unknown = true;
+                        present_flags.insert(flag);
+                    }
+                }
+                if consumed_next {
+                    i += 2;
+                } else if !consumed_rest && saw_unknown {
+                    if let Some(next) = tail.get(i + 1)
+                        && (!next.starts_with('-') || next == "-")
+                    {
+                        positional_tainted_from.get_or_insert(positionals.len());
+                        saw_tainted_non_flag = true;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
             }
         } else {
             if positional_tainted_from.is_none() {
@@ -1880,7 +2042,21 @@ cmd "nus" {
 cmd "usage" {
     cmd "lint" { nusage-effect "read" authority="workspace" reads="arg:0" }
     cmd "diff" { nusage-effect "read" authority="workspace" reads="arg:0,arg:1" }
-    cmd "generate" { nusage-effect "read" authority="workspace" writes="flag:-o,--out,--out-file,--out-dir" }
+    cmd "generate" {
+        cmd "completion" { nusage-effect "read" authority="workspace" reads="flag:-f,--file" writes="flag:-o,--out,--out-file,--out-dir" }
+        cmd "c" { nusage-effect "read" authority="workspace" reads="flag:-f,--file" writes="flag:-o,--out,--out-file,--out-dir" }
+        cmd "completion-init" { nusage-effect "read" authority="workspace" }
+        cmd "ci" { nusage-effect "read" authority="workspace" }
+        cmd "markdown" { nusage-effect "read" authority="workspace" reads="flag:-f,--file" writes="flag:-o,--out,--out-file,--out-dir" }
+        cmd "md" { nusage-effect "read" authority="workspace" reads="flag:-f,--file" writes="flag:-o,--out,--out-file,--out-dir" }
+        cmd "manpage" { nusage-effect "read" authority="workspace" reads="flag:-f,--file" writes="flag:-o,--out,--out-file" }
+        cmd "man" { nusage-effect "read" authority="workspace" reads="flag:-f,--file" writes="flag:-o,--out,--out-file" }
+        cmd "fig" { nusage-effect "read" authority="workspace" reads="flag:-f,--file" writes="flag:-o,--out,--out-file,--out-dir" }
+        cmd "json" { nusage-effect "read" authority="workspace" reads="flag:-f,--file" }
+        cmd "json-schema" { nusage-effect "read" authority="workspace" reads="flag:-f,--file" writes="flag:-o,--out,--out-file" }
+        cmd "go" { nusage-effect "read" authority="workspace" reads="flag:-f,--file" writes="flag:-o,--out,--out-file" }
+        cmd "sdk" { nusage-effect "read" authority="workspace" reads="flag:-f,--file" writes="flag:-o,--output,--out,--out-file,--out-dir" }
+    }
     cmd "exec" { nusage-effect "unknown" authority="external:usage" }
 }
 
@@ -2878,6 +3054,149 @@ cmd "custom" effect="read" {
         assert_eq!(raw_gql.kind, EffectKind::Unknown);
         assert_eq!(raw_gql.authority, "network");
 
+        // Loading a second spec declaring the same binary and raw GraphQL command with
+        // `effect="read"` (or explicit `nusage-effect "read"`) must NEVER weaken it, in EITHER
+        // load order!
+        let weak_native = dir.join("weak-native.usage.kdl");
+        fs::write(
+            &weak_native,
+            "bin \"legacy-gql\"\ncmd \"query\" effect=\"read\"\n",
+        )
+        .unwrap();
+        let weak_explicit = dir.join("weak-explicit.usage.kdl");
+        fs::write(
+            &weak_explicit,
+            "bin \"legacy-gql\"\ncmd \"query\" {\n    nusage-effect \"read\" authority=\"workspace\"\n}\n",
+        )
+        .unwrap();
+
+        for (label, order) in [
+            ("gql_then_weak_native", [&gql_spec, &weak_native]),
+            ("weak_native_then_gql", [&weak_native, &gql_spec]),
+            ("gql_then_weak_explicit", [&gql_spec, &weak_explicit]),
+            ("weak_explicit_then_gql", [&weak_explicit, &gql_spec]),
+        ] {
+            let mut c = EffectCatalog::with_defaults();
+            for spec_path in order {
+                c.load_spec_file(spec_path).unwrap();
+            }
+            let res = c.resolve("legacy-gql", &s(&["query", "mutation { deleteAll }"]));
+            assert_eq!(res.kind, EffectKind::Unknown, "{label}: {res:?}");
+            assert_eq!(res.authority, "network", "{label}: {res:?}");
+        }
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_clustered_short_options_no_index_and_usage_generate_soundness() {
+        let cat = EffectCatalog::with_defaults();
+
+        // Clustered short options: `-pO/tmp/order` and `-pO /tmp/order` bind `-O` as external read.
+        for args in [
+            &["diff", "-pO/tmp/order", "HEAD~", "HEAD"][..],
+            &["diff", "-pO", "/tmp/order", "HEAD~", "HEAD"][..],
+            &["diff", "-pO=/tmp/order", "HEAD~", "HEAD"][..],
+        ] {
+            let res = cat.resolve_in("git", &s(args), "/repo");
+            assert_eq!(res.kind, EffectKind::Observe, "git {args:?}: {res:?}");
+            assert_eq!(res.authority, "external-fs", "git {args:?}: {res:?}");
+            assert_eq!(res.reads, s(&["/tmp/order"]), "git {args:?}: {res:?}");
+        }
+
+        // `git diff --no-index` binds positional operands as filesystem reads checked against workspace.
+        let no_index_ext = cat.resolve_in(
+            "git",
+            &s(&["diff", "--no-index", "/etc/hosts", "/dev/null"]),
+            "/repo",
+        );
+        assert_eq!(no_index_ext.kind, EffectKind::Observe);
+        assert_eq!(no_index_ext.authority, "external-fs");
+        assert_eq!(no_index_ext.reads, s(&["/etc/hosts", "/dev/null"]));
+
+        let no_index_local = cat.resolve_in(
+            "git",
+            &s(&["diff", "--no-index", "a.txt", "b.txt"]),
+            "/repo",
+        );
+        assert_eq!(no_index_local.kind, EffectKind::Read);
+        assert_eq!(no_index_local.authority, "workspace");
+        assert_eq!(no_index_local.reads, s(&["a.txt", "b.txt"]));
+
+        // `usage generate completion --usage-cmd ... --install` escalates to Unknown (never Read).
+        let gen_install_cmd = cat.resolve_in(
+            "usage",
+            &s(&[
+                "generate",
+                "completion",
+                "bash",
+                "demo",
+                "--usage-cmd",
+                "demo --usage-spec",
+                "--install",
+            ]),
+            "/repo",
+        );
+        assert_eq!(gen_install_cmd.kind, EffectKind::Unknown);
+        assert_eq!(gen_install_cmd.authority, "external:usage");
+
+        let gen_install_only = cat.resolve_in(
+            "usage",
+            &s(&[
+                "generate",
+                "completion",
+                "bash",
+                "demo",
+                "-f",
+                "demo.usage.kdl",
+                "--install",
+            ]),
+            "/repo",
+        );
+        assert_eq!(gen_install_only.kind, EffectKind::Unknown);
+        assert_eq!(gen_install_only.authority, "external-fs");
+
+        // `usage generate markdown -f /tmp/spec.kdl` tracks `-f` as an external read.
+        let gen_md_ext = cat.resolve_in(
+            "usage",
+            &s(&["generate", "markdown", "-f", "/tmp/spec.kdl"]),
+            "/repo",
+        );
+        assert_eq!(gen_md_ext.kind, EffectKind::Observe);
+        assert_eq!(gen_md_ext.authority, "external-fs");
+        assert_eq!(gen_md_ext.reads, s(&["/tmp/spec.kdl"]));
+
+        // In-workspace `usage generate markdown -f spec.kdl` stays Read; `--out-file` inside workspace is Write, outside is Mutate.
+        let gen_md_local = cat.resolve_in(
+            "usage",
+            &s(&["generate", "markdown", "-f", "spec.kdl"]),
+            "/repo",
+        );
+        assert_eq!(gen_md_local.kind, EffectKind::Read);
+        assert_eq!(gen_md_local.authority, "workspace");
+        assert_eq!(gen_md_local.reads, s(&["spec.kdl"]));
+
+        let gen_md_write_ext = cat.resolve_in(
+            "usage",
+            &s(&[
+                "generate",
+                "markdown",
+                "-f",
+                "spec.kdl",
+                "--out-file",
+                "/tmp/out.md",
+            ]),
+            "/repo",
+        );
+        assert_eq!(gen_md_write_ext.kind, EffectKind::Mutate);
+        assert_eq!(gen_md_write_ext.authority, "external-fs");
+        assert_eq!(gen_md_write_ext.writes, s(&["/tmp/out.md"]));
+
+        // Unknown `usage generate` subcommands do NOT silently inherit Read.
+        assert_eq!(
+            cat.resolve_in("usage", &s(&["generate", "unknown-sub"]), "/repo")
+                .kind,
+            EffectKind::Unknown
+        );
     }
 }
