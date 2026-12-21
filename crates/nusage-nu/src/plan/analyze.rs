@@ -1,6 +1,6 @@
 //! Phase A — Static Effect, Authority, Gate, Mise Tool-Graph, and `@const` Purity Analyzer directly on `nu_protocol::ast`.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use nu_protocol::ast::{
@@ -14,9 +14,9 @@ use super::catalog::{
     EffectCatalog, classify_effects, is_external_fs_path, lookup_builtin_effect_paths,
 };
 use super::{
-    ConstFunction, EffectEntry, EnvRead, Gate, MiseTaskCall, ParsedProgram, PlanDiagnostic,
-    RequirementEntry, StaticAudit, ToolAudit, build_engine, parse_program, push_requirement,
-    resolve_run_script,
+    CalleeSource, ConstFunction, EffectEntry, EnvRead, Gate, MiseTaskCall, ParsedProgram,
+    PlanDiagnostic, RequirementEntry, StaticAudit, ToolAudit, build_engine, lookup_callee_source,
+    parse_program_with_header, push_requirement, resolve_run_script,
 };
 
 #[derive(Default)]
@@ -60,6 +60,7 @@ struct AuditCtx<'a> {
     declared_tools: &'a [String],
     workspace_root: &'a str,
     nu_lib_dirs: &'a [PathBuf],
+    callee_sources: &'a BTreeMap<PathBuf, CalleeSource>,
     visiting: HashSet<DeclId>,
     visited_files: HashSet<PathBuf>,
     at_entrypoint_pipeline_head: bool,
@@ -67,12 +68,14 @@ struct AuditCtx<'a> {
 
 /// Run Phase A static audit on `prog`.
 /// Returns `(StaticAudit, statically-proven pure DeclIds, diagnostics, unsupported_reasons, reads_top_level_in)`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn analyze_static(
     prog: &ParsedProgram<'_>,
     catalog: &EffectCatalog,
     declared_tools: &[String],
     workspace_root: &str,
     nu_lib_dirs: &[PathBuf],
+    callee_sources: &BTreeMap<PathBuf, CalleeSource>,
     _has_declared_input: bool,
 ) -> (
     StaticAudit,
@@ -111,6 +114,7 @@ pub(crate) fn analyze_static(
             declared_tools,
             workspace_root,
             nu_lib_dirs,
+            callee_sources,
             visiting: HashSet::from([decl_id]),
             visited_files: initial_files.clone(),
             at_entrypoint_pipeline_head: false,
@@ -190,6 +194,7 @@ pub(crate) fn analyze_static(
         declared_tools,
         workspace_root,
         nu_lib_dirs,
+        callee_sources,
         visiting: HashSet::new(),
         visited_files: initial_files,
         at_entrypoint_pipeline_head: false,
@@ -975,8 +980,26 @@ fn walk_call(
             )
         {
             if ctx.visited_files.insert(resolved_path.clone()) {
-                if let Ok(child_src) = std::fs::read_to_string(&resolved_path) {
-                    audit_run_child(ctx, &resolved_path, &child_src, line, guard, state);
+                if let Some(callee) = lookup_callee_source(ctx.callee_sources, &resolved_path) {
+                    audit_run_child(
+                        ctx,
+                        &resolved_path,
+                        &callee.source,
+                        &callee.header_source,
+                        line,
+                        guard,
+                        state,
+                    );
+                } else if let Ok(child_src) = std::fs::read_to_string(&resolved_path) {
+                    audit_run_child(
+                        ctx,
+                        &resolved_path,
+                        &child_src,
+                        &child_src,
+                        line,
+                        guard,
+                        state,
+                    );
                 } else {
                     state.push_unsupported(format!(
                         "cannot read `run {raw_path}` target `{}`",
@@ -1101,16 +1124,19 @@ fn walk_call(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn audit_run_child(
     ctx: &AuditCtx<'_>,
     child_path: &Path,
     child_src: &str,
+    child_header_src: &str,
     call_line: usize,
     guard: Option<&str>,
     state: &mut AuditState,
 ) {
     let child_engine = build_engine(Some(child_path), ctx.nu_lib_dirs);
-    let child_prog = parse_program(&child_engine, child_src, Some(child_path));
+    let child_prog =
+        parse_program_with_header(&child_engine, child_src, child_header_src, Some(child_path));
     let mut child_state = AuditState::default();
     let mut child_ctx = AuditCtx {
         prog: &child_prog,
@@ -1118,6 +1144,7 @@ fn audit_run_child(
         declared_tools: ctx.declared_tools,
         workspace_root: ctx.workspace_root,
         nu_lib_dirs: ctx.nu_lib_dirs,
+        callee_sources: ctx.callee_sources,
         visiting: HashSet::new(),
         visited_files: ctx.visited_files.clone(),
         at_entrypoint_pipeline_head: false,

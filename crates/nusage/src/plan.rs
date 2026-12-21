@@ -914,8 +914,8 @@ pub(crate) fn plan_with_draft(
         || context.workspace_root.is_some()
         || context.cwd.is_some();
 
-    let mut parse_source = source.clone();
-    if let Some(ref script) = script_opt
+    let mut callee_sources = BTreeMap::new();
+    let parse_source = if let Some(ref script) = script_opt
         && crate::calls::names_nusage(&source)
     {
         let mod_ctx = if has_explicit_context {
@@ -923,44 +923,21 @@ pub(crate) fn plan_with_draft(
         } else {
             crate::modules::Context::from_env().unwrap_or_default()
         };
-        let implicit_mods = mod_ctx.implicit(script, &source).unwrap_or_default();
-        let mut scanned =
-            crate::calls::scan(script, &source, &Texts::new(), explicit_spec_ctx.as_ref());
-        for shadow in &scanned.shadows {
-            let words: Vec<&str> = shadow.name.split_whitespace().collect();
-            let tags: Vec<&str> = shadow
-                .command
-                .errors
-                .iter()
-                .map(|e| e.tag.as_str())
-                .collect();
-            if !words.is_empty() {
-                catalog.set_errors(&words, &tags);
-            }
-        }
-        let shadow_defs = crate::calls::definitions(
+        let mut visited = std::collections::HashSet::new();
+        let root_key = std::path::absolute(script).unwrap_or_else(|_| script.clone());
+        visited.insert(root_key);
+        collect_script_preludes(
             script,
-            &mut scanned,
-            crate::calls::Paths::Absolute,
-            &Texts::new(),
+            &source,
             &mod_ctx,
             explicit_spec_ctx.as_ref(),
+            &mut catalog,
+            &mut callee_sources,
+            &mut visited,
         )
-        .unwrap_or_default();
-        if !implicit_mods.is_empty() || !shadow_defs.is_empty() {
-            let mut parts: Vec<String> = crate::modules::uses(&implicit_mods);
-            let printed_defs: Vec<String> = shadow_defs.iter().map(nusage_nu::print_line).collect();
-            if printed_defs.iter().any(|d| d.contains("__nus_mise")) {
-                parts.push("let __nus_mise = $mise".into());
-            }
-            parts.extend(printed_defs);
-            let prelude_line = parts.join("; ");
-            parse_source = match source.split_once('\n') {
-                Some((_, rest)) => format!("{prelude_line}\n{rest}"),
-                None => prelude_line,
-            };
-        }
-    }
+    } else {
+        source.clone()
+    };
 
     let input_validated = pipeline.is_some();
     let contract_check = selected
@@ -994,6 +971,7 @@ pub(crate) fn plan_with_draft(
         catalog,
         external_requirements,
         external_unsupported,
+        callee_sources,
     });
     let declared_effect = contract_check
         .as_ref()
@@ -1273,6 +1251,89 @@ fn validate_pipeline_input_schema(
         }
     }
     Ok(())
+}
+
+fn collect_script_preludes(
+    script: &Path,
+    source: &str,
+    mod_ctx: &crate::modules::Context,
+    explicit_spec_ctx: Option<&nusage_spec::SpecContext>,
+    catalog: &mut EffectCatalog,
+    callee_sources: &mut BTreeMap<PathBuf, nusage_nu::plan::CalleeSource>,
+    visited: &mut std::collections::HashSet<PathBuf>,
+) -> String {
+    let implicit_mods = mod_ctx.implicit(script, source).unwrap_or_default();
+    let mut scanned = crate::calls::scan(script, source, &Texts::new(), explicit_spec_ctx);
+    let mut shadow_targets: Vec<PathBuf> = Vec::new();
+    for shadow in &scanned.shadows {
+        let words: Vec<&str> = shadow.name.split_whitespace().collect();
+        let tags: Vec<&str> = shadow
+            .command
+            .errors
+            .iter()
+            .map(|e| e.tag.as_str())
+            .collect();
+        if !words.is_empty() {
+            catalog.set_errors(&words, &tags);
+        }
+        shadow_targets.push(shadow.target.clone());
+    }
+    let shadow_defs = crate::calls::definitions(
+        script,
+        &mut scanned,
+        crate::calls::Paths::Absolute,
+        &Texts::new(),
+        mod_ctx,
+        explicit_spec_ctx,
+    )
+    .unwrap_or_default();
+    let parse_source = if !implicit_mods.is_empty() || !shadow_defs.is_empty() {
+        let mut parts: Vec<String> = crate::modules::uses(&implicit_mods);
+        let printed_defs: Vec<String> = shadow_defs.iter().map(nusage_nu::print_line).collect();
+        if printed_defs.iter().any(|d| d.contains("__nus_mise")) {
+            parts.push("let __nus_mise = $mise".into());
+        }
+        parts.extend(printed_defs);
+        let prelude_line = parts.join("; ");
+        match source.split_once('\n') {
+            Some((_, rest)) => format!("{prelude_line}\n{rest}"),
+            None => prelude_line,
+        }
+    } else {
+        source.to_string()
+    };
+
+    for target in shadow_targets {
+        let key = std::path::absolute(&target).unwrap_or_else(|_| target.clone());
+        if !visited.insert(key.clone()) {
+            continue;
+        }
+        let Ok(child_raw) = std::fs::read_to_string(&key) else {
+            continue;
+        };
+        let child_parse = if crate::calls::names_nusage(&child_raw) {
+            collect_script_preludes(
+                &key,
+                &child_raw,
+                mod_ctx,
+                explicit_spec_ctx,
+                catalog,
+                callee_sources,
+                visited,
+            )
+        } else {
+            child_raw.clone()
+        };
+        callee_sources.insert(
+            key,
+            nusage_nu::plan::CalleeSource {
+                source: child_parse,
+                header_source: child_raw,
+            },
+        );
+    }
+
+    parse_source
 }
 
 fn empty_usage_bindings() -> serde_json::Map<String, JVal> {

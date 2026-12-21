@@ -1502,3 +1502,65 @@ let sum = ([3, 1, 2, 2] | uniq | sort | math sum)
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn plan_resolves_nested_script_preludes_beyond_depth_one() {
+    let dir = std::env::temp_dir().join(format!(
+        "nusage-plan-nested-preludes-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("a.nu");
+    let b = dir.join("b.nu");
+    let c = dir.join("c.nu");
+    std::fs::write(&c, "#!/usr/bin/env nus\nrm victim.txt\n").unwrap();
+    std::fs::write(&b, "#!/usr/bin/env nus\n./c.nu\n").unwrap();
+    std::fs::write(&a, "#!/usr/bin/env nus\n./b.nu\n").unwrap();
+
+    let report = plan(
+        &a,
+        &PlanOptions {
+            workspace_root: Some(dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!report.analysis.pure, "{report:?}");
+    assert_eq!(report.analysis.effect_status, EffectStatus::Effectful);
+    assert!(
+        report
+            .partial_eval
+            .concrete_calls
+            .iter()
+            .any(|call| call.command == "rm" && call.args == vec!["victim.txt"]),
+        "expected nested callee ./c.nu `rm victim.txt` to be analyzed: {:?}",
+        report.partial_eval.concrete_calls
+    );
+    assert!(
+        report
+            .static_audit
+            .must_effects
+            .iter()
+            .any(|eff| eff.command == "rm"),
+        "expected Phase A static audit to see nested ./c.nu `rm`: {:?}",
+        report.static_audit.must_effects
+    );
+
+    // Cycle safety: mutually recursive scripts terminate cleanly.
+    let cyc_a = dir.join("cyc_a.nu");
+    let cyc_b = dir.join("cyc_b.nu");
+    std::fs::write(&cyc_a, "#!/usr/bin/env nus\n./cyc_b.nu\n").unwrap();
+    std::fs::write(&cyc_b, "#!/usr/bin/env nus\n./cyc_a.nu\n").unwrap();
+    let cyc_report = plan(
+        &cyc_a,
+        &PlanOptions {
+            workspace_root: Some(dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(cyc_report.schema_version, 3);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

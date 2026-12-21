@@ -340,6 +340,15 @@ pub struct PlanInput {
     pub external_requirements: Vec<RequirementEntry>,
     /// Additional unsupported analysis reasons carried from a host wrapper (e.g. unexpanded complex Tera run template).
     pub external_unsupported: Vec<String>,
+    /// Pre-built synthetic-prelude sources for nested callee scripts (keyed by absolute path).
+    pub callee_sources: BTreeMap<PathBuf, CalleeSource>,
+}
+
+/// Pre-built parse source (with synthetic shadow prelude) and original header source for a nested callee script.
+#[derive(Debug, Clone, Default)]
+pub struct CalleeSource {
+    pub source: String,
+    pub header_source: String,
 }
 
 /// Current wire schema version emitted by [`PlanReport`] (`plan-report.schema.json`).
@@ -766,7 +775,20 @@ pub(crate) fn resolve_run_script(
     None
 }
 
-/// Parse `#MISE tags=[...]`, `sources=[...]`, `outputs=[...]` comment lines.
+pub(crate) fn lookup_callee_source<'a>(
+    callee_sources: &'a BTreeMap<PathBuf, CalleeSource>,
+    resolved_path: &Path,
+) -> Option<&'a CalleeSource> {
+    if let Some(found) = callee_sources.get(resolved_path) {
+        return Some(found);
+    }
+    let abs = std::path::absolute(resolved_path).ok()?;
+    if let Some(found) = callee_sources.get(&abs) {
+        return Some(found);
+    }
+    let canon = std::fs::canonicalize(resolved_path).ok()?;
+    callee_sources.get(&canon)
+}
 pub(crate) fn parse_mise_header(source: &str) -> MiseHeader {
     let mut header = MiseHeader::default();
     for line in source.lines() {
@@ -1007,6 +1029,7 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
         &input.declared_tools,
         &workspace_root,
         &input.nu_lib_dirs,
+        &input.callee_sources,
         declared_input.is_some(),
     );
 

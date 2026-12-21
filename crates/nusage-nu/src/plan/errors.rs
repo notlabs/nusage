@@ -94,6 +94,8 @@ struct ErrorChecker<'a> {
     local_fn_returns: HashMap<DeclId, ResultInfo>,
     /// Stack of accumulated explicit `return` results for active inline `do { ... }` closures.
     do_return_stack: Vec<Option<ResultInfo>>,
+    /// Active helper `def`s being checked with a piped `Result` (cycle guard).
+    checking_helpers: HashSet<DeclId>,
     diagnostics: Vec<PlanDiagnostic>,
 }
 
@@ -114,6 +116,7 @@ pub(crate) fn check_program_errors_with_header(
         active_errors: root_errors.clone(),
         local_fn_returns: HashMap::new(),
         do_return_stack: Vec::new(),
+        checking_helpers: HashSet::new(),
         diagnostics: Vec::new(),
     };
 
@@ -1701,10 +1704,34 @@ impl ErrorChecker<'_> {
         }
 
         // Passing a Result via pipeline into another command handles it ONLY when the target is
-        // a local/imported helper `def` (or `match` / `do` / `tee` / `inspect` handled above).
+        // a helper `def` that actually inspects/handles/forwards `$in` (or `match` / `do` / `tee` / `inspect` above).
+        let mut helper_piped_ret = None;
         if let Some(rv) = piped {
             if is_helper {
                 scope.mark_source_vars_consumed(&rv);
+                if let Some(bid) = decl.block_id()
+                    && self.checking_helpers.insert(call.decl_id)
+                {
+                    let blk = self.prog.working_set.get_block(bid).clone();
+                    let mut clean_rv = rv;
+                    clean_rv.source_vars.clear();
+                    let mut helper_scope = Scope::default();
+                    self.do_return_stack.push(None);
+                    let tail = self.check_block(
+                        &blk,
+                        &mut helper_scope,
+                        false,
+                        ReturnPolicy::LocalHelper,
+                        Some(clean_rv),
+                    );
+                    let explicit_ret = self.do_return_stack.pop().flatten();
+                    if let Some(ref ret_rv) = tail {
+                        helper_scope.mark_source_vars_consumed(ret_rv);
+                    }
+                    self.report_unconsumed(&helper_scope);
+                    self.checking_helpers.remove(&call.decl_id);
+                    helper_piped_ret = merge_result_info(explicit_ret, tail);
+                }
             } else {
                 let tags = format_tags(&rv.tags);
                 scope.mark_source_vars_consumed(&rv);
@@ -1720,7 +1747,7 @@ impl ErrorChecker<'_> {
             }
         }
 
-        self.resolve_call_result(expr, call)
+        merge_result_info(helper_piped_ret, self.resolve_call_result(expr, call))
     }
 
     fn check_catch_expr(
@@ -1818,16 +1845,27 @@ impl ErrorChecker<'_> {
             }
         }
 
-        // 2. Bubble up outer `mut` variables newly assigned a `Result` inside any branch.
+        // 2. Bubble up outer `mut` variables newly assigned an unconsumed `Result` inside any branch
+        //    (including when `outer` already held a previously-consumed binding for that `mut` var).
+        let mut newly_assigned: BTreeSet<VarId> = BTreeSet::new();
         for (b_scope, b_ret) in &branches {
             for (vid, rv) in &b_scope.results {
-                if !b_scope.declared_in_scope.contains(vid)
-                    && !outer.results.contains_key(vid)
-                    && !rv.consumed
-                {
+                if !b_scope.declared_in_scope.contains(vid) && !rv.consumed {
                     let returned = b_ret.as_ref().is_some_and(|r| r.source_vars.contains(vid));
                     if !returned {
-                        outer.results.insert(*vid, rv.clone());
+                        match outer.results.get_mut(vid) {
+                            None => {
+                                outer.results.insert(*vid, rv.clone());
+                                newly_assigned.insert(*vid);
+                            }
+                            Some(outer_rv) if outer_rv.consumed => {
+                                *outer_rv = rv.clone();
+                                newly_assigned.insert(*vid);
+                            }
+                            Some(outer_rv) => {
+                                outer_rv.info.tags.extend(rv.info.tags.iter().cloned());
+                            }
+                        }
                     }
                 }
             }
@@ -1838,7 +1876,9 @@ impl ErrorChecker<'_> {
         if exhaustive && !branches.is_empty() {
             let outer_vids: Vec<VarId> = outer.results.keys().copied().collect();
             for vid in outer_vids {
-                if outer.results.get(&vid).is_some_and(|r| r.consumed) {
+                if newly_assigned.contains(&vid)
+                    || outer.results.get(&vid).is_some_and(|r| r.consumed)
+                {
                     continue;
                 }
                 let mut all_consumed = true;
@@ -1890,8 +1930,18 @@ impl ErrorChecker<'_> {
                 if !rv.consumed {
                     self.push_unconsumed(rv);
                 }
-            } else if !outer.results.contains_key(vid) && !rv.consumed {
-                outer.results.insert(*vid, rv.clone());
+            } else if !rv.consumed {
+                match outer.results.get_mut(vid) {
+                    None => {
+                        outer.results.insert(*vid, rv.clone());
+                    }
+                    Some(outer_rv) if outer_rv.consumed => {
+                        *outer_rv = rv.clone();
+                    }
+                    Some(outer_rv) => {
+                        outer_rv.info.tags.extend(rv.info.tags.iter().cloned());
+                    }
+                }
             }
         }
     }
@@ -2834,6 +2884,9 @@ fn merge_outer_mut_results_pure(outer: &mut Scope, child: &Scope) {
         if !child.declared_in_scope.contains(vid) {
             if let Some(existing) = outer.results.get_mut(vid) {
                 existing.info.tags.extend(rv.info.tags.iter().cloned());
+                if !rv.consumed {
+                    existing.consumed = false;
+                }
             } else {
                 outer.results.insert(*vid, rv.clone());
             }
@@ -3572,5 +3625,81 @@ tool check
 "#;
         let diags = check_script_errors(shadowed, None, &[], &cat);
         assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn helper_ignoring_in_and_branch_reassigned_mut_result_are_caught() {
+        let cat = catalog_with_tool();
+
+        // 1. Helper that ignores `$in` must NOT silently consume a piped Result.
+        let discard_helper = r#"
+def discard [] { "done" }
+tool check | discard
+"#;
+        let diags = check_script_errors(discard_helper, None, &[], &cat);
+        assert!(
+            diags.iter().any(|d| d.code == "unhandled_expected_error"),
+            "{diags:?}"
+        );
+
+        // Forwarding helper (`$in`) must still require the caller to handle the Result.
+        let forward_discard = r#"
+def forward [] { $in }
+tool check | forward
+"done"
+"#;
+        let diags_fwd = check_script_errors(forward_discard, None, &[], &cat);
+        assert!(
+            diags_fwd
+                .iter()
+                .any(|d| d.code == "unhandled_expected_error"),
+            "{diags_fwd:?}"
+        );
+        let forward_handled = r#"
+def forward [] { $in }
+tool check | forward | match $in {
+    { _tag: "Ok", value: $v } => $v
+    _ => null
+}
+"#;
+        assert!(check_script_errors(forward_handled, None, &[], &cat).is_empty());
+
+        // 2. Branch join must preserve a newly-assigned `mut` Result even when the outer `mut`
+        //    binding was already consumed before the `if`.
+        let mut_branch_reassign = r#"
+mut r = (tool check)
+match $r {
+    { _tag: "Ok", value: $v } => $v
+    _ => null
+}
+if ($env.FLAG? == "1") {
+    $r = (tool check)
+}
+"done"
+"#;
+        let diags_mut = check_script_errors(mut_branch_reassign, None, &[], &cat);
+        assert!(
+            diags_mut
+                .iter()
+                .any(|d| d.code == "unhandled_expected_error"),
+            "{diags_mut:?}"
+        );
+
+        // Handling `$r` again after the branch satisfies the checker.
+        let mut_branch_rehandled = r#"
+mut r = (tool check)
+match $r {
+    { _tag: "Ok", value: $v } => $v
+    _ => null
+}
+if ($env.FLAG? == "1") {
+    $r = (tool check)
+}
+match $r {
+    { _tag: "Ok", value: $v } => $v
+    _ => null
+}
+"#;
+        assert!(check_script_errors(mut_branch_rehandled, None, &[], &cat).is_empty());
     }
 }
