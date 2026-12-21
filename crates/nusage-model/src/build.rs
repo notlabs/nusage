@@ -1560,12 +1560,6 @@ fn schema_structured(
         .as_deref()
         .expect("schema_structured requires output.schema");
     let decoder = match decoder_of(output, chain) {
-        Some(decoder) if !decoder.is_json() => {
-            return Err(format!(
-                "output `{}` has a schema, which describes JSON, but is not decoded by `from json`; annotate its Nushell type instead",
-                output.name
-            ));
-        }
         Some(decoder) => decoder,
         None => Decoder::From {
             format: "json".to_string(),
@@ -1853,12 +1847,6 @@ impl Command {
             (Some(_), Some(_)) => {
                 return Err(format!(
                     "output `{}` has both a schema and a type annotation; declare one",
-                    output.name
-                ));
-            }
-            (Some(_), None) if decoder.as_ref().is_some_and(|d| !d.is_json()) => {
-                return Err(format!(
-                    "output `{}` has a schema, which describes JSON, but is not decoded by `from json`; annotate its Nushell type instead",
                     output.name
                 ));
             }
@@ -2208,12 +2196,6 @@ fn structured_output(
         (Some(_), Some(_)) => {
             return Err(format!(
                 "output `{}` has both a schema and a type annotation; declare one",
-                output.name
-            ));
-        }
-        (Some(_), None) if !decoder.is_json() => {
-            return Err(format!(
-                "output `{}` has a schema, which describes JSON, but is not decoded by `from json`; annotate its Nushell type instead",
                 output.name
             ));
         }

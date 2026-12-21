@@ -187,6 +187,7 @@ struct Emitter<'a> {
     active: Option<(usize, &'a SpecArg)>,
     active_bare: Option<(usize, &'a SpecFlag)>,
     dont_delimit_trailing: bool,
+    separated: bool,
 }
 
 impl Emitter<'_> {
@@ -269,7 +270,6 @@ impl<'a> Group<'a> {
             out.active_bare = self.trailing_bare_flag;
             out.words.argv.extend(self.flags);
         }
-        let mut separated = false;
         if (!self.args.is_empty() || before_separator)
             && let Some((field, arg)) = out.active.take()
             && arg.var_max != Some(1)
@@ -282,9 +282,9 @@ impl<'a> Group<'a> {
                     "unrepresentable",
                     "A variadic flag needs a value terminator before the next clause separator",
                 );
-            } else {
+            } else if !out.separated {
                 out.words.argv.push("--".into());
-                separated = true;
+                out.separated = true;
             }
         }
         if !self.args.is_empty()
@@ -296,9 +296,9 @@ impl<'a> Group<'a> {
                     "unrepresentable",
                     "A bare optional-value flag before clause positionals needs a -- that would hide the next clause separator",
                 );
-            } else if !separated {
+            } else if !out.separated {
                 out.words.argv.push("--".into());
-                separated = true;
+                out.separated = true;
             }
         } else if before_separator {
             // Usage closes bare optional-value flags cleanly at a clause separator.
@@ -347,7 +347,7 @@ impl<'a> Group<'a> {
                     || (delimiter.is_some() && arg.double_dash != Dash::Automatic)
                     || (!before_separator && flag_like)
                     || Some(value) == separator;
-                if !separated && needs_separator && arg.double_dash != Dash::Preserve {
+                if !out.separated && needs_separator && arg.double_dash != Dash::Preserve {
                     if before_separator {
                         out.error(
                             field,
@@ -357,13 +357,13 @@ impl<'a> Group<'a> {
                         continue;
                     }
                     out.words.argv.push("--".into());
-                    separated = true;
+                    out.separated = true;
                 }
-                if !separated && flag_like {
+                if !out.separated && flag_like {
                     if arg.double_dash == Dash::Preserve && value == "--" {
                         // Usage keeps `--` as a value for `double_dash=preserve` and disables
                         // flag parsing for all following tokens.
-                        separated = true;
+                        out.separated = true;
                     } else if before_separator {
                         out.words.unquoted.insert(
                             out.words.argv.len(),

@@ -92,7 +92,7 @@ pub(super) fn editable(tokens: &[TokenBinding], parsed: Option<&ParseOutput>) ->
                     return false;
                 }
                 if flag.arg.is_some()
-                    && !matches!(roles.peek(), Some((_, TokenRole::Value { flag: f, .. })) if f.name == flag.name)
+                    && !matches!(roles.peek(), Some((_, TokenRole::Value { flag: f, values, .. })) if f.name == flag.name && !values.is_empty())
                     && !(flag.value_optional || flag.default_missing.is_some())
                 {
                     return false;
@@ -184,7 +184,7 @@ pub(super) fn collect(
             TokenRole::Flag { flag, .. }
                 if flag.arg.is_some()
                     && (flag.value_optional || flag.default_missing.is_some())
-                    && !matches!(stream.peek(), Some((_, TokenRole::Value { flag: f, .. })) if f.name == flag.name) =>
+                    && !matches!(stream.peek(), Some((_, TokenRole::Value { flag: f, values, .. })) if f.name == flag.name && !values.is_empty()) =>
             {
                 ("flags", &flag.name, vec![None])
             }

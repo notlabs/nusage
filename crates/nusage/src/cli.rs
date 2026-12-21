@@ -743,9 +743,7 @@ impl Observe {
             } else {
                 explain(&self.args).map_err(|e| e.to_string())?
             };
-            if report.valid == Some(false)
-                || !report.fallbacks_applied
-                || report.builtin.is_some()
+            if report.valid == Some(false) || !report.fallbacks_applied || report.builtin.is_some()
             {
                 let label = if draft.is_some() {
                     "invalid draft"

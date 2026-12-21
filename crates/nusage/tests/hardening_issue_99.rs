@@ -138,6 +138,50 @@ $usage
     );
     assert_eq!(resumed_explicit["valid"], true, "{resumed_explicit}");
     assert_eq!(resumed_explicit["usage"], explicit["usage"]);
+
+    // Scalar `value_optional=#true` without `default_missing` binds bare `--color` as null
+    // across `explain`, draft replay, and `nus parse`.
+    let bare_opt = temp.path().join("bare_opt.nu");
+    fs::write(
+        &bare_opt,
+        r#"#!/usr/bin/env nus
+#USAGE flag "--color [mode]" value_optional=#true
+#USAGE arg "[file]"
+$usage
+"#,
+    )
+    .unwrap();
+    let bare_opt_str = bare_opt.to_str().unwrap();
+    let opt_bare = run_explain(&[bare_opt_str, "--", "--color", "--", "main.rs"], &[]);
+    assert_eq!(opt_bare["valid"], true, "{opt_bare}");
+    assert!(opt_bare["usage"]["flags"]["color"].is_null(), "{opt_bare}");
+    assert_eq!(opt_bare["usage"]["args"]["file"], "main.rs");
+    assert!(opt_bare["occurrences"][0]["value"].is_null());
+
+    let opt_replayed = run_explain(
+        &["--draft-json", &opt_bare["draft"].to_string(), bare_opt_str],
+        &[],
+    );
+    assert_eq!(opt_replayed["valid"], true, "{opt_replayed}");
+    assert_eq!(opt_replayed["usage"], opt_bare["usage"]);
+
+    let parse_out = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args(["parse", bare_opt_str, "--", "--color", "--", "main.rs"])
+        .output()
+        .unwrap();
+    assert!(
+        parse_out.status.success(),
+        "nus parse bare value_optional failed: {}",
+        String::from_utf8_lossy(&parse_out.stderr)
+    );
+    let parsed_nuon = nuon::from_nuon(&String::from_utf8_lossy(&parse_out.stdout), None).unwrap();
+    assert!(
+        parsed_nuon
+            .get_data_by_key("flags")
+            .and_then(|f| f.get_data_by_key("color"))
+            .is_some_and(|v| v.is_nothing()),
+        "expected null color in {parsed_nuon:?}"
+    );
 }
 
 #[test]
@@ -626,6 +670,100 @@ cmd "run" {
         "credential:api"
     );
     assert_eq!(req_report["requirements"][0]["env"], "API_TOKEN");
+
+    // Injected selector with Usage `effect="write"` contributes to `effect.usage_effect`
+    // while retaining `"wrapper"` origin attribution.
+    let eff_spec = temp.path().join("eff.usage.kdl");
+    fs::write(
+        &eff_spec,
+        r#"bin "eff"
+cmd "run" {
+    flag "--json" effect="write"
+    output "json" framing="json" select="--json"
+}
+"#,
+    )
+    .unwrap();
+    let eff_report = run_explain(&[eff_spec.to_str().unwrap(), "--", "run"], &[]);
+    assert_eq!(eff_report["valid"], true, "{eff_report}");
+    assert_eq!(eff_report["injected"], json!([2]));
+    assert_eq!(eff_report["origins"]["flags"]["json"][0]["kind"], "wrapper");
+    assert_eq!(eff_report["effect"]["usage_effect"], "write");
+
+    // HTTP path parameters are URL-encoded to match `http-helpers.nu`.
+    let http_encoded = run_explain(
+        &[
+            "--http",
+            http_dir.join("petstore.http.kdl").to_str().unwrap(),
+            http_dir.join("petstore.usage.kdl").to_str().unwrap(),
+            "--",
+            "show-pet-by-id",
+            "a b?x=1",
+        ],
+        &[],
+    );
+    assert_eq!(
+        http_encoded["wire"]["resolved_path"], "/pets/a%20b%3Fx%3D1",
+        "{http_encoded}"
+    );
+
+    // GraphQL `__EXTRA__` placeholder is substituted in place (matching `graphql-helpers.nu`).
+    let gql_spec = temp.path().join("gql.usage.kdl");
+    let gql_map = temp.path().join("gql.graphql.kdl");
+    fs::write(
+        &gql_spec,
+        r#"name "gql"
+bin "gql"
+cmd "user" {
+    flag "--select <field>" var=#true {
+        choices "email"
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &gql_map,
+        r#"endpoint "https://api.example/graphql"
+cmd "user" operation="query" field="user" {
+    document "query { user { __SELECTION__ } }"
+    default_selection "id __EXTRA__ name"
+    select "email" "email"
+    select_flag "select"
+}
+"#,
+    )
+    .unwrap();
+    let gql_with_extra = run_explain(
+        &[
+            "--protocol",
+            gql_map.to_str().unwrap(),
+            gql_spec.to_str().unwrap(),
+            "--",
+            "user",
+            "--select",
+            "email",
+        ],
+        &[],
+    );
+    assert_eq!(
+        gql_with_extra["wire"]["document"], "query { user { id email name } }",
+        "{gql_with_extra}"
+    );
+    let gql_without_extra = run_explain(
+        &[
+            "--protocol",
+            gql_map.to_str().unwrap(),
+            gql_spec.to_str().unwrap(),
+            "--",
+            "user",
+        ],
+        &[],
+    );
+    assert_eq!(
+        gql_without_extra["wire"]["document"], "query { user { id  name } }",
+        "{gql_without_extra}"
+    );
 }
 
 #[test]
@@ -706,6 +844,177 @@ fn explain_task_mod_nu_backing_script_and_usage_7_6_parity() {
         !out.status.success(),
         "malformed usage_spec.cmd.flags[].long element must fail cleanly"
     );
+
+    // 3. Duplicate or empty positional/flag names (including in clauses) fail cleanly without panicking.
+    for malformed in [
+        json!({
+            "name": "dup:arg",
+            "usage_spec": {
+                "name": "dup:arg",
+                "cmd": {
+                    "name": "dup:arg",
+                    "args": [{"name": "x"}, {"name": "x", "var": true}]
+                }
+            }
+        }),
+        json!({
+            "name": "empty:arg",
+            "usage_spec": {
+                "name": "empty:arg",
+                "cmd": {
+                    "name": "empty:arg",
+                    "args": [{"name": ""}]
+                }
+            }
+        }),
+        json!({
+            "name": "dup:flag",
+            "usage_spec": {
+                "name": "dup:flag",
+                "cmd": {
+                    "name": "dup:flag",
+                    "flags": [{"name": "mode", "long": ["mode"]}, {"name": "mode", "long": ["m2"]}]
+                }
+            }
+        }),
+        json!({
+            "name": "dup:clause",
+            "usage_spec": {
+                "name": "dup:clause",
+                "cmd": {
+                    "name": "dup:clause",
+                    "clause": {
+                        "name": "step",
+                        "args": [{"name": "a"}, {"name": "a"}]
+                    }
+                }
+            }
+        }),
+    ] {
+        let task_name = malformed["name"].as_str().unwrap();
+        let res = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args([
+                "explain",
+                "--context-json",
+                &malformed.to_string(),
+                task_name,
+                "--",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !res.status.success(),
+            "expected clean rejection for {task_name}: {}",
+            String::from_utf8_lossy(&res.stdout)
+        );
+    }
+
+    // 4. Nested Mise task preserves sibling provider identity and normalizes sibling choices before parsing.
+    let temp = tempfile::tempdir().unwrap();
+    let sib_dir = temp.path().join("db");
+    fs::create_dir_all(&sib_dir).unwrap();
+    fs::write(sib_dir.join("mod.nu"), "#!/usr/bin/env nus\n$usage\n").unwrap();
+    fs::write(
+        sib_dir.join("targets.nu"),
+        r#"#!/usr/bin/env nus
+#USAGE output ("list<string>")"nuon" default=#true
+["dev" "staging"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        sib_dir.join("migrate.nu"),
+        r#"#!/usr/bin/env nus
+#USAGE arg "<target>" {
+#USAGE   choices run="./targets.nu"
+#USAGE }
+$usage
+"#,
+    )
+    .unwrap();
+    let sib_ctx = json!({
+        "task": {
+            "name": "db:migrate",
+            "source": temp.path().join("mise.toml"),
+            "file": "db/migrate.nu",
+            "usage_spec": {
+                "name": "db:migrate",
+                "cmd": {
+                    "name": "db:migrate",
+                    "args": [{
+                        "name": "target",
+                        "required": true,
+                        "usage": "<target>",
+                        "choices": {"choices": [], "strict": true, "run": "./targets.nu"}
+                    }]
+                }
+            }
+        },
+        "usage_env": {}
+    });
+    let sib_model_out = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "model",
+            "--json",
+            "--context-json",
+            &sib_ctx.to_string(),
+            "db:migrate",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sib_model_out.status.success(),
+        "sibling model failed: {}",
+        String::from_utf8_lossy(&sib_model_out.stderr)
+    );
+    let sib_model: Value = serde_json::from_slice(&sib_model_out.stdout).unwrap();
+    assert_eq!(
+        sib_model["commands"][0]["positionals"][0]["completer"],
+        json!({"command": ["targets"]}),
+        "{sib_model}"
+    );
+    let sib_explain = run_explain(
+        &[
+            "--context-json",
+            &sib_ctx.to_string(),
+            "db:migrate",
+            "--",
+            "staging",
+        ],
+        &[],
+    );
+    assert_eq!(sib_explain["valid"], true, "{sib_explain}");
+    assert_eq!(sib_explain["usage"]["args"]["target"], "staging");
+
+    // 5. Superseded scalar `InvalidValue` locates the effective occurrence (ordinal 1, not 0).
+    let sup_script = temp.path().join("sup.nu");
+    fs::write(
+        &sup_script,
+        r#"#!/usr/bin/env nus
+#USAGE flag "--mode" { arg "<m>" validate="value == 'fast' || value == 'safe'" }
+$usage
+"#,
+    )
+    .unwrap();
+    let sup_report = run_explain(
+        &[
+            sup_script.to_str().unwrap(),
+            "--",
+            "--mode",
+            "bad",
+            "--mode",
+            "bad",
+        ],
+        &[],
+    );
+    assert_eq!(sup_report["valid"], false, "{sup_report}");
+    let inv = sup_report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "invalid_value")
+        .unwrap_or_else(|| panic!("expected invalid_value diagnostic: {sup_report}"));
+    assert_eq!(inv["occurrence"], 1, "{inv}");
 }
 
 #[test]
@@ -743,6 +1052,22 @@ file = "pipe_kv.nu"
 [tasks.yaml_out]
 usage = 'output "yaml" media_type="application/yaml" default=#true'
 run = 'print "at: 0\nname: demo"'
+
+[tasks.yaml_schema]
+usage = '''
+output "yaml" media_type="application/yaml" default=#true {{
+  schema #"{{"type":"object","required":["at"],"properties":{{"at":{{"type":"integer","x-nu":{{"type":"datetime","unit":"sec"}}}}}}}}"#
+}}
+'''
+run = 'print "at: 0"'
+
+[tasks.yaml_schema_bad]
+usage = '''
+output "yaml" media_type="application/yaml" default=#true {{
+  schema #"{{"type":"object","required":["at"],"properties":{{"at":{{"type":"integer","x-nu":{{"type":"datetime","unit":"sec"}}}}}}}}"#
+}}
+'''
+run = 'print "at: nope"'
 
 [tasks.toml_out]
 usage = 'output "toml" media_type="application/toml" default=#true'
@@ -925,6 +1250,27 @@ if $usage.flags.fail {
         r#"[{"k":"a","v":"1"},{"k":"b","v":"2"}]"#
     );
     assert_eq!(run_caller("mise run yaml_out | get name"), "demo");
+    let yaml_schema_plan = mise_output(&["yaml_schema"]);
+    assert_eq!(yaml_schema_plan["format"], "yaml", "{yaml_schema_plan}");
+    assert!(yaml_schema_plan["schema"].is_string(), "{yaml_schema_plan}");
+    assert_eq!(
+        run_caller("mise run yaml_schema | get at | describe"),
+        "datetime"
+    );
+    let bad_caller = dir.join("caller_bad.nu");
+    fs::write(
+        &bad_caller,
+        "#!/usr/bin/env nus\nmise run yaml_schema_bad\n",
+    )
+    .unwrap();
+    let bad_yaml = isolated_mise_command(dir, nus_exe)
+        .arg(&bad_caller)
+        .output()
+        .unwrap();
+    assert!(
+        !bad_yaml.status.success(),
+        "invalid schema-backed YAML should fail: {bad_yaml:?}"
+    );
     assert_eq!(run_caller("mise run toml_out | get at"), "0");
     assert_eq!(run_caller("mise run nuon_out | get at"), "0");
     assert_eq!(

@@ -230,6 +230,35 @@ fn live_explain_reports_and_drafts_conform_to_schemas() {
         stale["diagnostics"][0]["fields"][1]["status"],
         "unknown_field"
     );
+
+    // 6. Malformed draft with `path: []` is rejected instead of emitting a schema-violating report.
+    let empty_path_draft = json!({
+        "version": 1,
+        "command": [],
+        "fields": [{"path": [], "value": "x"}]
+    });
+    let draft_schema_doc: Value = serde_json::from_str(draft_schema).unwrap();
+    assert!(
+        !Schema::new(&draft_schema_doc)
+            .unwrap()
+            .findings(&empty_path_draft)
+            .is_empty(),
+        "draft.schema.json should reject empty path"
+    );
+    let bad_draft_out = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "explain",
+            "--draft-json",
+            &empty_path_draft.to_string(),
+            minimal_str,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_draft_out.status.success(),
+        "explain should reject draft with empty field path: {}",
+        String::from_utf8_lossy(&bad_draft_out.stdout)
+    );
 }
 
 #[test]
@@ -260,7 +289,12 @@ fn context_shapes_conform_to_context_schema_and_match_parser() {
             "cwd": "/repo/sub",
             "tools": {"nu": {"version": "0.117.0", "path": "/usr/bin/nu"}},
             "vars": {"region": "eu-west-1"},
-            "env": {"MISE_TASK_NAME": "demo:build", "MISE_PROJECT_ROOT": "/repo"}
+            "env": {
+                "MISE_TASK_NAME": "demo:build",
+                "MISE_PROJECT_ROOT": "/repo",
+                "MISE_TASK_MATRIX": "x86_64",
+                "MISE_TASK_LOCKS": "build"
+            }
         }),
         // 3. Explicit nusage MiseContext
         json!({
@@ -292,6 +326,9 @@ fn context_shapes_conform_to_context_schema_and_match_parser() {
         json!({"config_root": "/repo", "capabilities": ["network"]}),
         json!({"config_root": "/repo", "env": {"PATH": "/usr/bin"}}),
         json!({"name": "t", "tools": {"nu": {"version": "0.117.0"}}}),
+        json!({"kind": "task_info"}),
+        json!({"kind": "template_context"}),
+        json!({"usage_env": null}),
         json!({"unknown_key": 123}),
     ];
 

@@ -123,6 +123,19 @@ impl Draft {
         if draft.version.is_some_and(|v| v != 1) {
             return Err("unsupported draft version".into());
         }
+        for field in &draft.fields {
+            if field.path.len() < 2
+                || !field
+                    .path
+                    .iter()
+                    .all(|seg| seg.is_string() || seg.as_u64().is_some())
+            {
+                return Err(
+                    "invalid draft: each field path must contain at least 2 string or non-negative integer segments"
+                        .into(),
+                );
+            }
+        }
         Ok(Some(draft))
     }
 

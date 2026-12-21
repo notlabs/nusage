@@ -34,11 +34,14 @@ impl Param {
     /// Type of the field the handler receives after applying defaults.
     pub fn bound_type(&self) -> String {
         let ty = self.ty.as_str();
+        let bare_value_optional = matches!(
+            &self.usage,
+            Some(ParamUsage::Flag(flag)) if flag.value_optional && flag.default_missing.is_none()
+        );
         if self.is_list() {
             format!("list<{ty}>")
         } else if matches!(self.kind, ParamKind::Optional | ParamKind::Valued)
-            && !self.required()
-            && self.default.is_none()
+            && (bare_value_optional || (!self.required() && self.default.is_none()))
         {
             format!("oneof<{ty}, nothing>")
         } else {

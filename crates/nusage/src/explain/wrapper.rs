@@ -339,11 +339,26 @@ fn bound_vars(cmd: &Command, out: &ParseOutput) -> BTreeMap<String, Value> {
     vars
 }
 
+/// Percent-encode an HTTP path parameter to match `http-helpers.nu` (`$param.value | nus word | url encode`).
+fn url_encode_path_value(input: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'/' | b':') {
+            out.push(byte as char);
+        } else {
+            let _ = write!(&mut out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
 fn scalar_path_value(val: &Value) -> String {
-    match val {
+    let raw = match val {
         Value::String(s) => s.clone(),
         other => other.to_string(),
-    }
+    };
+    url_encode_path_value(&raw)
 }
 
 fn wire_preview(tree: &CommandTree, cmd: &Command, out: &ParseOutput) -> Option<WirePreview> {
@@ -423,6 +438,9 @@ fn wire_preview(tree: &CommandTree, cmd: &Command, out: &ParseOutput) -> Option<
                     .map(str::to_string)
             } else {
                 call.document.as_ref().map(|doc| {
+                    if !doc.contains("__SELECTION__") {
+                        return doc.clone();
+                    }
                     let selection = call
                         .fields_var
                         .as_deref()
@@ -430,18 +448,35 @@ fn wire_preview(tree: &CommandTree, cmd: &Command, out: &ParseOutput) -> Option<
                         .and_then(Value::as_str)
                         .map(str::to_string)
                         .unwrap_or_else(|| {
-                            let mut parts: Vec<String> =
-                                call.default_selection.iter().cloned().collect();
+                            let base_sel =
+                                call.default_selection.as_deref().unwrap_or("__typename");
+                            let mut extras = Vec::new();
                             if let Some(sel_var) = call.select_var.as_deref()
-                                && let Some(Value::Array(keys)) = vars.get(sel_var)
+                                && let Some(val) = vars.get(sel_var)
                             {
-                                for k in keys.iter().filter_map(Value::as_str) {
-                                    if let Some(frag) = call.selections.get(k) {
-                                        parts.push(frag.clone());
+                                let push_key = |k: &str, extras: &mut Vec<String>| {
+                                    let frag =
+                                        call.selections.get(k).map(String::as_str).unwrap_or(k);
+                                    extras.push(frag.to_string());
+                                };
+                                match val {
+                                    Value::Array(keys) => {
+                                        for k in keys.iter().filter_map(Value::as_str) {
+                                            push_key(k, &mut extras);
+                                        }
                                     }
+                                    Value::String(k) => push_key(k, &mut extras),
+                                    _ => {}
                                 }
                             }
-                            parts.join(" ")
+                            let joined = extras.join(" ");
+                            if base_sel.contains("__EXTRA__") {
+                                base_sel.replace("__EXTRA__", &joined)
+                            } else if joined.is_empty() {
+                                base_sel.to_string()
+                            } else {
+                                format!("{base_sel} {joined}")
+                            }
                         });
                     doc.replace("__SELECTION__", &selection)
                 })

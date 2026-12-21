@@ -139,6 +139,8 @@
         "MISE_TASK_DIR": { "type": "string" },
         "MISE_TASK_COLOR": { "type": "string" },
         "MISE_TASK_TIMINGS": { "type": "string" },
+        "MISE_TASK_MATRIX": { "type": "string" },
+        "MISE_TASK_LOCKS": { "type": "string" },
         "MISE_AFFECTED": { "type": "string" },
         "MISE_AFFECTED_BASE": { "type": "string" },
         "MISE_AFFECTED_HEAD": { "type": "string" },
@@ -203,7 +205,7 @@
       "properties": {
         "kind": {
           "type": ["string", "null"],
-          "enum": ["task_info", "template_context", "explicit", null]
+          "enum": ["explicit", null]
         },
         "task": {
           "oneOf": [
@@ -237,10 +239,8 @@
           "additionalProperties": { "$ref": "#/$defs/supplied_task_type" }
         },
         "usage_env": {
-          "oneOf": [
-            { "type": "null" },
-            { "type": "object", "additionalProperties": { "type": "string" } }
-          ]
+          "type": "object",
+          "additionalProperties": { "type": "string" }
         },
         "mount_outputs": {
           "type": "object",

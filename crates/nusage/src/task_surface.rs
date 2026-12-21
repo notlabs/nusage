@@ -183,6 +183,7 @@ impl TaskUsage {
         let mut deferred = Vec::new();
         if let Some((script, prefix)) = backing {
             merge_backing_subtree(&mut assembled, script, &prefix, &mut deferred);
+            crate::route::prepare_choices(&mut assembled, false);
         }
         assembled.apply_supplied(facts, None)?;
         for need in deferred {
@@ -192,6 +193,69 @@ impl TaskUsage {
         }
         nusage_model::task_model(&assembled, facts)
     }
+}
+
+/// Normalize sibling completion providers on a task's hydrated Usage spec before parsing, matching [`crate::route::prepare_choices`] for direct scripts.
+pub(crate) fn normalize_sibling_choices(
+    spec: &mut usage::Spec,
+    backing: &(nusage_spec::Assembled, CommandPath),
+) {
+    let (script, prefix) = backing;
+    for provider in &script.providers {
+        let Some(consumer) = rebase_provider_consumer(provider, prefix) else {
+            continue;
+        };
+        let Some(cmd) = consumer
+            .words()
+            .iter()
+            .try_fold(&mut spec.cmd, |cmd, word| cmd.subcommands.get_mut(word))
+        else {
+            continue;
+        };
+        let clear = |choices: &mut Option<usage::SpecChoices>| {
+            if let Some(choices) = choices {
+                choices.run = None;
+                choices.strict = false;
+            }
+        };
+        match provider.kind {
+            nusage_spec::ProviderKind::Arg => {
+                for arg in cmd
+                    .args
+                    .iter_mut()
+                    .chain(cmd.clause.iter_mut().flat_map(|c| &mut c.args))
+                {
+                    if arg.name == provider.param {
+                        clear(&mut arg.choices);
+                    }
+                }
+            }
+            nusage_spec::ProviderKind::Flag => {
+                for flag in cmd
+                    .flags
+                    .iter_mut()
+                    .chain(cmd.clause.iter_mut().flat_map(|c| &mut c.flags))
+                {
+                    if flag.name == provider.param
+                        && let Some(arg) = &mut flag.arg
+                    {
+                        clear(&mut arg.choices);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn rebase_provider_consumer(
+    provider: &nusage_spec::Provider,
+    prefix: &CommandPath,
+) -> Option<CommandPath> {
+    rebase_path(&provider.consumer, prefix).or_else(|| {
+        (provider.kind == nusage_spec::ProviderKind::Flag
+            && prefix.words().starts_with(provider.consumer.words()))
+        .then(CommandPath::root)
+    })
 }
 
 fn rebase_path(path: &CommandPath, prefix: &CommandPath) -> Option<CommandPath> {
@@ -286,10 +350,8 @@ fn merge_backing_subtree(
         }
     }
     for provider in script.providers {
-        if let (Some(consumer), Some(prov)) = (
-            rebase_path(&provider.consumer, prefix),
-            rebase_path(&provider.provider, prefix),
-        ) {
+        if let Some(consumer) = rebase_provider_consumer(&provider, prefix) {
+            let prov = rebase_path(&provider.provider, prefix).unwrap_or(provider.provider);
             target.providers.push(nusage_spec::Provider {
                 consumer,
                 kind: provider.kind,

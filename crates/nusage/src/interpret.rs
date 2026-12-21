@@ -1051,6 +1051,9 @@ fn as_bound_flag(
     Ok(match value {
         ParseValue::String(text) if repeated => Value::list(vec![convert(text)?], span),
         ParseValue::String(text) => convert(text)?,
+        ParseValue::MultiString(items) if !repeated && flag.value_optional && items.is_empty() => {
+            Value::nothing(span)
+        }
         ParseValue::MultiString(items) => Value::list(
             items
                 .iter()
@@ -1131,6 +1134,15 @@ fn flag_value(param: &Param, found: Option<&ParseValue>) -> Result<Value, String
         }
         (ParamKind::Valued, None) => Value::nothing(span),
         (ParamKind::Valued, Some(ParseValue::String(text))) => typed(text)?,
+        (ParamKind::Valued, Some(ParseValue::MultiString(items)))
+            if items.is_empty()
+                && matches!(
+                    &param.usage,
+                    Some(nusage_model::ParamUsage::Flag(flag)) if flag.value_optional
+                ) =>
+        {
+            Value::nothing(span)
+        }
         (_, Some(other)) => {
             return Err(format!(
                 "usage parsed `--{}` as {other:?}, which its kind does not take",

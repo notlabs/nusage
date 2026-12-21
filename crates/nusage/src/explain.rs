@@ -345,6 +345,20 @@ pub(crate) fn task(
     facts: &SpecContext,
     script: Option<&Path>,
 ) -> Result<ExplainReport, Diagnostic> {
+    let backing = script
+        .map(|path| crate::task_surface::backing_declarations(path, facts))
+        .transpose()?;
+    let mut normalized;
+    let usage = if let Some(backing) = &backing {
+        normalized = crate::task::TaskUsage {
+            spec: usage.spec.clone(),
+            argv: usage.argv.clone(),
+        };
+        crate::task_surface::normalize_sibling_choices(&mut normalized.spec, backing);
+        &normalized
+    } else {
+        usage
+    };
     let spec_completers: BTreeMap<String, usage::SpecComplete> = usage
         .spec
         .complete
@@ -368,9 +382,6 @@ pub(crate) fn task(
             collect_route_mounts(&usage.spec.cmd, selected.words())
         })
         .unwrap_or_default();
-    let backing = script
-        .map(|path| crate::task_surface::backing_declarations(path, facts))
-        .transpose()?;
     let script_prefix = backing.as_ref().map(|(_, prefix)| prefix.clone());
     let tree = usage.model(facts, backing)?;
     let mut pending = Vec::new();
@@ -595,7 +606,7 @@ impl Trace {
         } else {
             pending_messages.is_empty().then_some(true)
         };
-        let usage_effect = parsed.and_then(|out| effective_usage_effect(tokens, out, injected));
+        let usage_effect = parsed.and_then(|out| effective_usage_effect(tokens, out));
         let effect = selected.and_then(|cmd| ExplainEffect::from_command(cmd, usage_effect));
         let requirements = selected
             .map(|cmd| cmd.requirements.clone())
@@ -642,17 +653,10 @@ impl Trace {
     }
 }
 
-fn effective_usage_effect(
-    tokens: &[TokenBinding],
-    parsed: &ParseOutput,
-    injected: Option<&Range<usize>>,
-) -> Option<String> {
+fn effective_usage_effect(tokens: &[TokenBinding], parsed: &ParseOutput) -> Option<String> {
     let mut flags = Vec::new();
     let mut args = Vec::new();
     for token in tokens {
-        if injected.is_some_and(|range| range.contains(&token.index)) {
-            continue;
-        }
         for role in &token.roles {
             match role {
                 TokenRole::Flag { flag, .. } => flags.push(flag.as_ref()),

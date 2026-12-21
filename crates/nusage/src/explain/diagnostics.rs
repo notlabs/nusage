@@ -449,12 +449,32 @@ pub(super) fn native(
         InvalidValue { name, value, .. } => {
             let mut item = issue("invalid_value", "error", error);
             let key = identifier(name).key;
+            let is_superseded = |idx: usize, f: &ExplainOccurrence| -> bool {
+                if clause_prefix(&f.path).is_some()
+                    || f.path.first().and_then(Value::as_str) != Some("flags")
+                {
+                    return false;
+                }
+                if f.owner.is_none() && out.overridden_flags.contains_key(name) {
+                    return true;
+                }
+                let scalar_override = out.cmd.args_override_self
+                    && out
+                        .available_flags
+                        .values()
+                        .find(|fl| fl.name == *name)
+                        .is_some_and(|fl| !fl.var && !fl.arg.as_ref().is_some_and(|a| a.var));
+                scalar_override && fields[idx + 1..].iter().any(|later| same_field(later, f))
+            };
             let matches: Vec<&ExplainOccurrence> = fields
                 .iter()
-                .filter(|f| {
-                    f.value.as_deref() == Some(value.as_str())
+                .enumerate()
+                .filter(|(idx, f)| {
+                    !is_superseded(*idx, f)
+                        && f.value.as_deref() == Some(value.as_str())
                         && f.path.last().is_some_and(|k| k == &key)
                 })
+                .map(|(_, f)| f)
                 .collect();
             let err_ord = out
                 .errors

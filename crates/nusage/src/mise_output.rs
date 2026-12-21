@@ -36,6 +36,7 @@ pub(crate) fn module(nus: &Path) -> String {
 /// Extracted task contract and live parse output for one resolved Mise task.
 struct ResolvedTask {
     spec: usage::Spec,
+    prefix: CommandPath,
     call: Option<TaskUsage>,
     parsed: ParseOutput,
     command: Option<Command>,
@@ -118,6 +119,7 @@ impl ResolvedTask {
             let typed_errors = command.as_ref().is_some_and(Command::has_errors);
             return Ok(Some(Self {
                 spec: script_assembled.spec,
+                prefix,
                 call: None,
                 parsed,
                 command,
@@ -127,9 +129,12 @@ impl ResolvedTask {
             }));
         }
 
-        let Ok(call) = TaskUsage::new(task, args) else {
+        let Ok(mut call) = TaskUsage::new(task, args) else {
             return Ok(None);
         };
+        if let Some(backing) = &script_backing {
+            crate::task_surface::normalize_sibling_choices(&mut call.spec, backing);
+        }
         let Ok(parsed) = call.live_parser().parse(&call.argv) else {
             return Ok(None);
         };
@@ -154,6 +159,7 @@ impl ResolvedTask {
         let typed_errors = command.as_ref().is_some_and(Command::has_errors);
         Ok(Some(Self {
             spec: call.spec.clone(),
+            prefix: CommandPath::root(),
             call: Some(call),
             parsed,
             command,
@@ -397,7 +403,9 @@ pub(crate) fn select(words: Vec<String>) -> Result<Option<MiseOutputPlan>, Strin
         let mut proposed = if let Some(call) = &resolved.call {
             vec![call.argv[0].clone()]
         } else {
-            vec![resolved.spec.bin.clone()]
+            let mut words = vec![resolved.spec.bin.clone()];
+            words.extend(resolved.prefix.words().iter().cloned());
+            words
         };
         proposed.extend_from_slice(&argv[index + 1..]);
         let next = if let Some(call) = &resolved.call {

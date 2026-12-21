@@ -539,16 +539,32 @@ fn command_from_usage_json(val: &JVal, fallback_name: &str) -> Result<SpecComman
         let arr = val
             .as_array()
             .ok_or_else(|| "usage_spec `args` must be a JSON array".to_string())?;
+        let mut seen = std::collections::BTreeSet::new();
         for a in arr {
-            cmd.args.push(arg_from_usage_json(a)?);
+            let arg = arg_from_usage_json(a)?;
+            if !seen.insert(arg.name.clone()) {
+                return Err(format!(
+                    "duplicate positional argument name `{}` in usage_spec command `{}`",
+                    arg.name, cmd.name
+                ));
+            }
+            cmd.args.push(arg);
         }
     }
     if let Some(val) = obj.get("flags").filter(|v| !v.is_null()) {
         let arr = val
             .as_array()
             .ok_or_else(|| "usage_spec `flags` must be a JSON array".to_string())?;
+        let mut seen = std::collections::BTreeSet::new();
         for f in arr {
-            cmd.flags.push(flag_from_usage_json(f)?);
+            let flag = flag_from_usage_json(f)?;
+            if !seen.insert(flag.name.clone()) {
+                return Err(format!(
+                    "duplicate flag name `{}` in usage_spec command `{}`",
+                    flag.name, cmd.name
+                ));
+            }
+            cmd.flags.push(flag);
         }
     }
     if let Some(val) = obj.get("groups").filter(|v| !v.is_null()) {
@@ -580,16 +596,32 @@ fn command_from_usage_json(val: &JVal, fallback_name: &str) -> Result<SpecComman
             let arr = val
                 .as_array()
                 .ok_or_else(|| "usage_spec clause `args` must be a JSON array".to_string())?;
+            let mut seen = std::collections::BTreeSet::new();
             for a in arr {
-                clause.args.push(arg_from_usage_json(a)?);
+                let arg = arg_from_usage_json(a)?;
+                if !seen.insert(arg.name.clone()) {
+                    return Err(format!(
+                        "duplicate positional argument name `{}` in usage_spec clause `{}`",
+                        arg.name, clause.name
+                    ));
+                }
+                clause.args.push(arg);
             }
         }
         if let Some(val) = cobj.get("flags").filter(|v| !v.is_null()) {
             let arr = val
                 .as_array()
                 .ok_or_else(|| "usage_spec clause `flags` must be a JSON array".to_string())?;
+            let mut seen = std::collections::BTreeSet::new();
             for f in arr {
-                clause.flags.push(flag_from_usage_json(f)?);
+                let flag = flag_from_usage_json(f)?;
+                if !seen.insert(flag.name.clone()) {
+                    return Err(format!(
+                        "duplicate flag name `{}` in usage_spec clause `{}`",
+                        flag.name, clause.name
+                    ));
+                }
+                clause.flags.push(flag);
             }
         }
         cmd.clause = Some(clause);
@@ -611,7 +643,9 @@ fn arg_from_usage_json(val: &JVal) -> Result<SpecArg, String> {
         .as_object()
         .ok_or_else(|| "usage_spec arg must be a JSON object".to_string())?;
     let mut arg = SpecArg::default();
-    arg.name = opt_str_field(obj, "name")?.unwrap_or_default();
+    arg.name = opt_str_field(obj, "name")?
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "usage_spec arg requires a non-empty `name`".to_string())?;
     arg.sigil = opt_str_field(obj, "sigil")?;
     arg.value_names = string_vec(obj.get("value_names"), "value_names")?;
     arg.required = opt_bool_field(obj, "required")?.unwrap_or(false);
@@ -713,7 +747,9 @@ fn flag_from_usage_json(val: &JVal) -> Result<SpecFlag, String> {
         .as_object()
         .ok_or_else(|| "usage_spec flag must be a JSON object".to_string())?;
     let mut flag = SpecFlag::default();
-    flag.name = opt_str_field(obj, "name")?.unwrap_or_default();
+    flag.name = opt_str_field(obj, "name")?
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "usage_spec flag requires a non-empty `name`".to_string())?;
     flag.usage = opt_str_field(obj, "usage")?.unwrap_or_default();
     flag.help = opt_str_field(obj, "help")?;
     flag.help_long = opt_str_field(obj, "help_long")?;
