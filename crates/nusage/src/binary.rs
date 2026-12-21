@@ -991,7 +991,7 @@ fn conversion_stage(conversion: &Conversion) -> Result<Expr, SyntaxError> {
     let plain = conversion.unit.is_none()
         && !matches!(
             conversion.ty.as_str(),
-            "base64" | "base64url" | "iso-duration"
+            "base64" | "base64url" | "iso-duration" | "int"
         );
     if plain && !nullable {
         let args = if conversion.path.is_empty() {
@@ -1048,6 +1048,9 @@ const ISO_DURATION_CONVERT: &str = r#"do { let __s = $in; let __m = ($__s | pars
 /// Inline Nushell expression decoding a base64url string on `$in`, accepting valid RFC 4648 padded or unpadded forms while rejecting malformed padding.
 const BASE64URL_DECODE: &str = r#"do { let __b = $in; if ($__b | str contains "=") { $__b | decode base64 --url } else { $__b | decode base64 --url --nopad } }"#;
 
+/// Inline Nushell expression normalizing an exact integral `float` (such as JSON `1.0`) into a 64-bit signed `int`, rejecting fractional floats, non-integers, and out-of-`i64`-range values (such as `9223372036854775808.0`, which bare `into int` would silently clamp).
+const INT_NORMALIZE: &str = r#"do { let __n = $in; let __t = ($__n | describe); if $__t == "int" { $__n } else if $__t == "float" { if ($__n | into string) in ["NaN", "inf", "-inf"] or (($__n mod 1 | into string) not-in ["0", "-0"]) or (($__n - 9223372036854775808.0) >= 0) or (($__n - -9223372036854775808.0) < 0) { error make --unspanned {msg: $"JSON integer ($__n) is outside Nushell's exact 64-bit signed integer range"} }; $__n | into int } else { error make --unspanned {msg: $"expected int, got ($__t)"} } }"#;
+
 /// Integer scaling factor for a counted `x-nu` `(ty, unit)` pair.
 fn counted_unit_scale(ty: &str, unit: &str) -> Result<i64, SyntaxError> {
     match (ty, unit) {
@@ -1097,6 +1100,10 @@ fn leaf_conversion_expr(value: Expr, ty: &str, unit: Option<&str>) -> Result<Exp
         ("iso-duration", None) => Ok(Expr::Pipeline(vec![
             value,
             Expr::Raw(ISO_DURATION_CONVERT.to_string()),
+        ])),
+        ("int", None) => Ok(Expr::Pipeline(vec![
+            value,
+            Expr::Raw(INT_NORMALIZE.to_string()),
         ])),
         ("duration", Some(unit)) => {
             let guard = float_count_guard(counted_unit_scale("duration", unit)?);

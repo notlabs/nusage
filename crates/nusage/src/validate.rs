@@ -79,6 +79,9 @@ pub fn validate(
                 return;
             }
         };
+        if let Err(why) = nusage_plugin::value::check_raw_json_integers(text) {
+            findings.push(format!("{name}:: {why}"));
+        }
         for finding in schema.findings(&document) {
             findings.push(format!("{name}:{}: {}", finding.path, finding.what));
         }
@@ -209,6 +212,7 @@ pub(crate) fn validate_json_text(
             };
             let document: Value =
                 serde_json::from_str(raw).map_err(|err| Ok(loc("", &err.to_string())))?;
+            nusage_plugin::value::check_raw_json_integers(raw).map_err(|why| Ok(loc("", &why)))?;
             let findings = validator.findings(&document);
             if !findings.is_empty() {
                 let msg = findings
@@ -218,7 +222,6 @@ pub(crate) fn validate_json_text(
                     .join("; ");
                 return Err(Ok(msg));
             }
-            nusage_plugin::value::check_raw_json_integers(raw).map_err(|why| Ok(loc("", &why)))?;
             nusage_plugin::value::decode_document(document, &shape).map_err(|why| Ok(loc("", &why)))
         };
 
@@ -466,6 +469,40 @@ mod tests {
             findings[0].starts_with(&format!("{}:2:/id: ", docs.display())),
             "{findings:?}"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn validate_rejects_lossy_decimal_and_exponent_json_numbers() {
+        let dir = std::env::temp_dir().join(format!("nusage-validate-num-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let schema = file(
+            &dir,
+            "max.schema.json",
+            r#"{"type":"number","maximum":9007199254740992,"x-nu":{"type":"filesize","unit":"b"}}"#,
+        );
+        for (name, text) in [
+            ("bad_dec.json", "9007199254740993.0"),
+            ("bad_exp.json", "9007199254740993e0"),
+            ("bad_half.json", "9007199254740992.5"),
+            ("bad_underflow.json", "1e-400"),
+        ] {
+            let doc = file(&dir, name, text);
+            let findings = validate(&schema, &[&doc], false).unwrap();
+            assert!(!findings.is_empty(), "{name} ({text}) must be rejected");
+        }
+        for (name, text) in [
+            ("ok_exact.json", "9007199254740992.0"),
+            ("ok_exp.json", "9007199254740992e0"),
+            ("ok_frac.json", "1.5"),
+        ] {
+            let doc = file(&dir, name, text);
+            assert_eq!(
+                validate(&schema, &[&doc], false).unwrap(),
+                Vec::<String>::new(),
+                "{name} ({text}) should be valid"
+            );
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

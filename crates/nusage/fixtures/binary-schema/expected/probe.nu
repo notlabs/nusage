@@ -66,11 +66,96 @@ def "nus decoded" [
     --lines
 ]: nothing -> any {
     try {
-        if ($text =~ '\d{19}') {
+        if ($text =~ '(?:\d{16}|[.\d][eE]|\d\.)') {
             let stripped = ($text | str replace --all --regex '"(?:\\.|[^"\\])*"' '""')
-            for row in ($stripped | parse --regex '(?<![.\dEe+-])(?<n>-?\d{19,})(?![.\dEe])') {
-                if (try { ($row.n | into int | into string) != $row.n } catch { true }) {
-                    error make --unspanned {msg: $"JSON integer ($row.n) is outside Nushell's exact 64-bit signed integer range"}
+            for row in ($stripped | parse --regex '(?<![.\dEe+-])(?<n>-?(?:\d+\.\d+[eE][+-]?\d+|\d+\.\d+|\d+[eE][+-]?\d+|\d{19,}))(?![.\dEe])') {
+                let tok = $row.n
+                if ($tok !~ '[.eE]') {
+                    if (try { ($tok | into int | into string) != $tok } catch { true }) {
+                        error make --unspanned {msg: $"JSON integer ($tok) is outside Nushell's exact 64-bit signed integer range"}
+                    }
+                } else {
+                    let f = (try { $tok | into float } catch { null })
+                    if $f == null or (($f | into string) in ["NaN", "inf", "-inf"]) {
+                        error make --unspanned {msg: $"JSON number ($tok) overflows IEEE-754 float64"}
+                    }
+                    let body = ($tok | str trim --left --char "-")
+                    let ep = ($body | split row --regex '[eE]')
+                    let mp = ($ep.0 | split row ".")
+                    let frac = ($mp | get --optional 1 | default "")
+                    let raw_digits = ($"($mp.0)($frac)" | str trim --left --char "0")
+                    if ($raw_digits | is-not-empty) {
+                        let digits = ($raw_digits | str trim --right --char "0")
+                        let tz = ($raw_digits | str length) - ($digits | str length)
+                        let raw_exp = if ($ep | length) > 1 {
+                            let neg_exp = ($ep.1 | str starts-with "-")
+                            let abs_exp = ($ep.1 | str trim --left --char "-" | str trim --left --char "+" | str trim --left --char "0")
+                            if ($abs_exp | is-empty) {
+                                0
+                            } else {
+                                let mag = (try { $abs_exp | into int } catch { 1000000000 })
+                                if $neg_exp { -$mag } else { $mag }
+                            }
+                        } else { 0 }
+                        let exp = $raw_exp - ($frac | str length) + $tz
+                        if $exp < 0 {
+                            if (($f mod 1 | into string) in ["0", "-0"]) {
+                                error make --unspanned {msg: $"JSON number ($tok) loses fractional precision in IEEE-754 float64"}
+                            }
+                        } else {
+                            mut exact = ($exp <= 22)
+                            if $exact {
+                                mut m = 0
+                                if ($digits | str length) <= 18 {
+                                    $m = ($digits | into int)
+                                    while ($m mod 2) == 0 { $m = ($m // 2) }
+                                } else {
+                                    mut chunks = []
+                                    mut rem = $digits
+                                    while ($rem | str length) > 9 {
+                                        let cut = ($rem | str length) - 9
+                                        $chunks = ([($rem | str substring $cut.. | into int)] | append $chunks)
+                                        $rem = ($rem | str substring 0..<$cut)
+                                    }
+                                    $chunks = ([($rem | into int)] | append $chunks)
+                                    while (($chunks | last) mod 2) == 0 {
+                                        mut carry = 0
+                                        mut next = []
+                                        for c in $chunks {
+                                            let v = $carry * 1000000000 + $c
+                                            let q = $v // 2
+                                            $carry = $v mod 2
+                                            if ($next | is-not-empty) or $q > 0 {
+                                                $next = ($next | append $q)
+                                            }
+                                        }
+                                        $chunks = $next
+                                    }
+                                    if ($chunks | length) > 2 {
+                                        $exact = false
+                                    } else if ($chunks | length) == 2 {
+                                        $m = $chunks.0 * 1000000000 + $chunks.1
+                                    } else {
+                                        $m = $chunks.0
+                                    }
+                                }
+                                if $exact {
+                                    if $m > 9007199254740991 {
+                                        $exact = false
+                                    } else {
+                                        for _ in 0..<$exp {
+                                            if $m > 1801439850948198 { $exact = false; break }
+                                            $m = $m * 5
+                                        }
+                                        if $m > 9007199254740991 { $exact = false }
+                                    }
+                                }
+                            }
+                            if not $exact {
+                                error make --unspanned {msg: $"JSON number ($tok) loses integer precision in IEEE-754 float64"}
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -176,5 +261,5 @@ export def "probe report" []: nothing -> record<name: string, dependencies: tabl
     }'
 export def "probe peer" []: nothing -> oneof<nothing, record<host: string, port: oneof<int, nothing>, since: oneof<datetime, nothing>, link: oneof<nothing, record<up: bool, latency: oneof<duration, nothing>>>>> {
     let text = ^probe peer ...(nus argv [] {})
-    nus decoded $text "{\"oneOf\":[{\"type\":\"null\"},{\"type\":\"object\",\"required\":[\"host\"],\"properties\":{\"host\":{\"type\":\"string\"},\"port\":{\"type\":\"integer\"},\"since\":{\"type\":\"string\",\"format\":\"date-time\"},\"link\":{\"oneOf\":[{\"type\":\"null\"},{\"type\":\"object\",\"required\":[\"up\"],\"properties\":{\"up\":{\"type\":\"boolean\"},\"latency\":{\"type\":\"integer\",\"x-nu\":{\"type\":\"duration\",\"unit\":\"ms\"}}}}]}}}]}" { from json | if $in == null { null } else { $in | default null port | default null since | default null link | update link {|row| if $row.link == null { null } else { $row.link | default null latency } } | update since {|row| if $row.since == null { null } else { $row.since | into datetime } } | update link {|row| if $row.link == null { null } else { $row.link | update latency {|row| if $row.latency == null { null } else { $row.latency | do { let __n = $in; if ($__n | describe) == "float" { if ($__n | into string) in ["NaN", "inf", "-inf"] or (($__n - 9007199254740992.0) >= 0) or (($__n + 9007199254740992.0) <= 0) { error make --unspanned {msg: $"numeric count overflows or loses precision as float: ($__n)"} }; if (($__n mod 1) | into string) in ["0", "-0"] { $__n | into int } else { let __p = ($__n * 1000000.0); if ($__p | into string) in ["NaN", "inf", "-inf"] or (($__p - -9223372036854775808.0) <= 0) or (($__p - 9223372036854775808.0) >= 0) { error make --unspanned {msg: $"numeric count overflows i64: ($__n)"} }; $__n } } else { $__n } } | into duration --unit ms } } } } } }
+    nus decoded $text "{\"oneOf\":[{\"type\":\"null\"},{\"type\":\"object\",\"required\":[\"host\"],\"properties\":{\"host\":{\"type\":\"string\"},\"port\":{\"type\":\"integer\"},\"since\":{\"type\":\"string\",\"format\":\"date-time\"},\"link\":{\"oneOf\":[{\"type\":\"null\"},{\"type\":\"object\",\"required\":[\"up\"],\"properties\":{\"up\":{\"type\":\"boolean\"},\"latency\":{\"type\":\"integer\",\"x-nu\":{\"type\":\"duration\",\"unit\":\"ms\"}}}}]}}}]}" { from json | if $in == null { null } else { $in | default null port | default null since | default null link | update link {|row| if $row.link == null { null } else { $row.link | default null latency } } | update port {|row| if $row.port == null { null } else { $row.port | do { let __n = $in; let __t = ($__n | describe); if $__t == "int" { $__n } else if $__t == "float" { if ($__n | into string) in ["NaN", "inf", "-inf"] or (($__n mod 1 | into string) not-in ["0", "-0"]) or (($__n - 9223372036854775808.0) >= 0) or (($__n - -9223372036854775808.0) < 0) { error make --unspanned {msg: $"JSON integer ($__n) is outside Nushell's exact 64-bit signed integer range"} }; $__n | into int } else { error make --unspanned {msg: $"expected int, got ($__t)"} } } } } | update since {|row| if $row.since == null { null } else { $row.since | into datetime } } | update link {|row| if $row.link == null { null } else { $row.link | update latency {|row| if $row.latency == null { null } else { $row.latency | do { let __n = $in; if ($__n | describe) == "float" { if ($__n | into string) in ["NaN", "inf", "-inf"] or (($__n - 9007199254740992.0) >= 0) or (($__n + 9007199254740992.0) <= 0) { error make --unspanned {msg: $"numeric count overflows or loses precision as float: ($__n)"} }; if (($__n mod 1) | into string) in ["0", "-0"] { $__n | into int } else { let __p = ($__n * 1000000.0); if ($__p | into string) in ["NaN", "inf", "-inf"] or (($__p - -9223372036854775808.0) <= 0) or (($__p - 9223372036854775808.0) >= 0) { error make --unspanned {msg: $"numeric count overflows i64: ($__n)"} }; $__n } } else { $__n } } | into duration --unit ms } } } } } }
 }

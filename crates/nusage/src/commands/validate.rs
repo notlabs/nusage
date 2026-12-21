@@ -90,7 +90,12 @@ impl Held {
 
     fn one(&mut self, name: &str, line: Option<usize>, text: &str) {
         match serde_json::from_str::<serde_json::Value>(text) {
-            Ok(document) => self.json(name, line, &document),
+            Ok(document) => {
+                if let Err(why) = value::check_raw_json_integers(text) {
+                    self.findings.push(row(name, line, "", &why, self.span));
+                }
+                self.json(name, line, &document);
+            }
             Err(err) => self
                 .findings
                 .push(row(name, line, "", &err.to_string(), self.span)),

@@ -1945,6 +1945,144 @@ cmd "redir-prop-names" {
 """#
     }
 }
+
+cmd "num-max-safe-fs" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{"type": "number", "maximum": 9007199254740992, "x-nu": {"type": "filesize", "unit": "b"}}
+"""#
+    }
+}
+
+cmd "num-strict-err" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{"type": "number", "maximum": 9007199254740992, "x-nu": {"type": "filesize", "unit": "b"}}
+"""#
+    }
+    nusage-error "Boom" code=10
+}
+
+cmd "contra-contains-false-oneof" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "oneOf": [
+    {"type": ["array", "null"], "contains": false},
+    {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+  ]
+}
+"""#
+    }
+}
+
+cmd "contra-contains-false-anyof" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "anyOf": [
+    {"type": ["array", "null"], "contains": false},
+    {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+  ]
+}
+"""#
+    }
+}
+
+cmd "contra-min-gt-max-contains" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "oneOf": [
+    {"type": ["array", "null"], "contains": {"type": "string"}, "minContains": 3, "maxContains": 2},
+    {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+  ]
+}
+"""#
+    }
+}
+
+cmd "contra-min-contains-gt-max-items" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "oneOf": [
+    {"type": ["array", "null"], "contains": {"type": "string"}, "minContains": 3, "maxItems": 2},
+    {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+  ]
+}
+"""#
+    }
+}
+
+cmd "contra-nested-contains" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{
+  "anyOf": [
+    {"type": ["array", "null"], "contains": {"type": "array", "contains": false}},
+    {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+  ]
+}
+"""#
+    }
+}
+
+cmd "plain-integer" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{"type": "integer"}
+"""#
+    }
+}
+
+cmd "uneval-items-int" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{"type": "array", "unevaluatedItems": {"type": "integer"}}
+"""#
+    }
+}
+
+cmd "rec-int-field" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{"type": "object", "required": ["n"], "properties": {"n": {"type": "integer"}}}
+"""#
+    }
+}
+
+cmd "uneval-props-int" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{"type": "object", "unevaluatedProperties": {"type": "integer"}}
+"""#
+    }
+}
+
+cmd "table-int-field" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{"type": "array", "items": {"type": "object", "required": ["id"], "properties": {"id": {"type": "integer"}}}}
+"""#
+    }
+}
+
+cmd "union-int-str" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{"oneOf": [{"type": "integer"}, {"type": "string"}]}
+"""#
+    }
+}
+
+cmd "union-int-list-str" {
+    output "json" framing="json" default=#true {
+        schema #"""
+{"oneOf": [{"type": "array", "items": {"type": "integer"}}, {"type": "string"}]}
+"""#
+    }
+}
 "#####;
 
     let spec_path = dir.path().join("demo.usage.kdl");
@@ -3535,6 +3673,219 @@ cmd "redir-prop-names" {
     assert_eq!(r_redir["kw_null"].as_str().unwrap(), "n");
     assert!(r_redir["kw_true"].as_bool().unwrap());
     assert!(r_redir["opt_out"].is_nothing());
+
+    // Re-review #17 blocker 1: decimal and exponent JSON spellings are validated identically to
+    // pure integer tokens in generated Nu 0.117 (both `nus decoded` and `nus decoded-strict`).
+    // `9007199254740993` is an exact `i64` whose `maximum: 9007199254740992` bound is enforced by
+    // `nus decoded-strict` (`^nus validate`), while every lossy decimal/exponent spelling is
+    // rejected unconditionally by both `nus decoded` and `nus decoded-strict`.
+    let strict_over_max = run_module_cmd_raw(
+        &bin_dir,
+        &module_path,
+        "demo num-strict-err",
+        "9007199254740993",
+    );
+    assert!(
+        !strict_over_max.status.success(),
+        "generated Nu `nus decoded-strict` must reject 9007199254740993, stdout={}",
+        String::from_utf8_lossy(&strict_over_max.stdout)
+    );
+    for bad_num in [
+        "9007199254740993.0",
+        "9007199254740993e0",
+        "9.007199254740993e15",
+        "9007199254740992.5",
+        "-9007199254740993.0",
+        "1e-400",
+        "1e400",
+        "1e23",
+    ] {
+        let out = run_module_cmd_raw(&bin_dir, &module_path, "demo num-max-safe-fs", bad_num);
+        assert!(
+            !out.status.success(),
+            "generated Nu `nus decoded` must reject {bad_num}, stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let out_strict = run_module_cmd_raw(&bin_dir, &module_path, "demo num-strict-err", bad_num);
+        assert!(
+            !out_strict.status.success(),
+            "generated Nu `nus decoded-strict` must reject {bad_num}, stdout={}",
+            String::from_utf8_lossy(&out_strict.stdout)
+        );
+    }
+    for ok_num in ["9007199254740992.0", "9007199254740992e0", "0.1", "1.5"] {
+        let v = run_module_cmd(&bin_dir, &module_path, "demo num-max-safe-fs", ok_num);
+        assert!(v.as_float().is_ok(), "{ok_num}: {v:?}");
+    }
+    for ok_sci in [
+        "1e20",
+        "1.5e20",
+        "-1e20",
+        "9007199254740992.0",
+        "9007199254740992e0",
+        "9223372036854775808.0",
+        "0.1",
+        "3.14",
+        "1e-5",
+        "-0.25",
+        "1.5",
+    ] {
+        let v = run_module_cmd(&bin_dir, &module_path, "demo plain-number-sci", ok_sci);
+        assert!(v.as_float().is_ok(), "{ok_sci}: {v:?}");
+    }
+    for bad_arr in [
+        "[9223372036854775808.0,9223372036854775809.0]",
+        "[9223372036854775809e0]",
+    ] {
+        let out = run_module_cmd_raw(&bin_dir, &module_path, "demo unique-num-fs-bytes", bad_arr);
+        assert!(
+            !out.status.success(),
+            "generated Nu must reject {bad_arr}, stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+    let ok_exact_2_63 = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo unique-num-fs-bytes",
+        "[9223372036854775808.0]",
+    );
+    assert_eq!(
+        ok_exact_2_63.as_list().unwrap()[0].as_float().unwrap(),
+        9_223_372_036_854_775_808.0
+    );
+
+    // Re-review #17 blocker 2: contradictory `contains` nullable array branches in `oneOf`/`anyOf`
+    // prune cleanly in generated Nu 0.117 without `ConvertedInUnion`.
+    for cmd_name in [
+        "demo contra-contains-false-oneof",
+        "demo contra-contains-false-anyof",
+        "demo contra-min-gt-max-contains",
+        "demo contra-min-contains-gt-max-items",
+        "demo contra-nested-contains",
+    ] {
+        assert!(
+            run_module_cmd(&bin_dir, &module_path, cmd_name, "null").is_nothing(),
+            "{cmd_name} null"
+        );
+        assert_eq!(
+            run_module_cmd(&bin_dir, &module_path, cmd_name, "42")
+                .as_duration()
+                .unwrap(),
+            42_000_000,
+            "{cmd_name} 42"
+        );
+    }
+
+    // Re-review #17 blocker 3: integer schemas normalize exact integral floats (`1.0` -> `1`) to
+    // `int`, reject out-of-`i64`-range floats (`9223372036854775808.0`), and pipe cleanly into
+    // strictly typed downstream Nu 0.117 commands.
+    assert!(module.contains(r#"export def "demo plain-integer" []: nothing -> int"#));
+    assert!(module.contains(r#"export def "demo uneval-items-int" []: nothing -> list<int>"#));
+    assert!(module.contains(r#"export def "demo rec-int-field" []: nothing -> record<n: int>"#));
+    assert!(module.contains(r#"export def "demo table-int-field" []: nothing -> table<id: int>"#));
+    assert!(
+        module.contains(r#"export def "demo union-int-str" []: nothing -> oneof<number, string>"#)
+    );
+    assert!(module.contains(
+        r#"export def "demo union-int-list-str" []: nothing -> oneof<list<number>, string>"#
+    ));
+
+    for json_num in ["1", "1.0", "-9223372036854775808.0"] {
+        let invoke = "def accept []: int -> string { $in | describe }; demo plain-integer | accept";
+        let out = run_module_cmd(&bin_dir, &module_path, invoke, json_num);
+        assert_eq!(out.as_str().unwrap(), "int", "plain-integer {json_num}");
+    }
+    let bad_2_63 = run_module_cmd_raw(
+        &bin_dir,
+        &module_path,
+        "demo plain-integer",
+        "9223372036854775808.0",
+    );
+    assert!(
+        !bad_2_63.status.success(),
+        "9223372036854775808.0 under type: integer must reject, stdout={}",
+        String::from_utf8_lossy(&bad_2_63.stdout)
+    );
+
+    for json_arr in ["[1]", "[1.0]", "[1, 2.0]"] {
+        let invoke =
+            "def accept []: list<int> -> string { $in | describe }; demo uneval-items-int | accept";
+        let out = run_module_cmd(&bin_dir, &module_path, invoke, json_arr);
+        assert_eq!(
+            out.as_str().unwrap(),
+            "list<int>",
+            "uneval-items-int {json_arr}"
+        );
+    }
+    assert!(
+        !run_module_cmd_raw(
+            &bin_dir,
+            &module_path,
+            "demo uneval-items-int",
+            "[9223372036854775808.0]",
+        )
+        .status
+        .success()
+    );
+
+    for json_rec in [r#"{"n": 1}"#, r#"{"n": 1.0}"#] {
+        let invoke = "def accept []: record<n: int> -> string { $in | describe }; demo rec-int-field | accept";
+        let out = run_module_cmd(&bin_dir, &module_path, invoke, json_rec);
+        assert_eq!(
+            out.as_str().unwrap(),
+            "record<n: int>",
+            "rec-int-field {json_rec}"
+        );
+    }
+
+    let v_up_int = run_module_cmd(
+        &bin_dir,
+        &module_path,
+        "demo uneval-props-int",
+        r#"{"a": 1.0, "b": 2}"#,
+    );
+    let r_up_int = v_up_int.as_record().unwrap();
+    assert_eq!(r_up_int["a"].as_int().unwrap(), 1);
+    assert_eq!(r_up_int["b"].as_int().unwrap(), 2);
+    assert!(
+        !run_module_cmd_raw(
+            &bin_dir,
+            &module_path,
+            "demo uneval-props-int",
+            r#"{"a": 9223372036854775808.0}"#,
+        )
+        .status
+        .success()
+    );
+
+    let invoke_tbl =
+        "def accept []: table<id: int> -> string { $in | describe }; demo table-int-field | accept";
+    assert_eq!(
+        run_module_cmd(
+            &bin_dir,
+            &module_path,
+            invoke_tbl,
+            r#"[{"id": 1}, {"id": 2.0}]"#
+        )
+        .as_str()
+        .unwrap(),
+        "table<id: int>"
+    );
+
+    for json_u in ["1", "1.0", r#""hi""#] {
+        let invoke = "def accept []: oneof<number, string> -> string { $in | describe }; demo union-int-str | accept";
+        let out = run_module_cmd(&bin_dir, &module_path, invoke, json_u);
+        assert!(!out.as_str().unwrap().is_empty(), "union-int-str {json_u}");
+    }
+    for json_ul in ["[1]", "[1.0]", r#""hi""#] {
+        let invoke = "def accept []: oneof<list<number>, string> -> string { $in | describe }; demo union-int-list-str | accept";
+        let out = run_module_cmd(&bin_dir, &module_path, invoke, json_ul);
+        assert!(
+            !out.as_str().unwrap().is_empty(),
+            "union-int-list-str {json_ul}"
+        );
+    }
 }
 
 fn run_schema_value_from_json(schema: &str, json_input: &str) -> std::process::Output {
@@ -5511,4 +5862,169 @@ fn schema_value_cli_enforces_all_soundness_boundaries() {
         "{}",
         String::from_utf8_lossy(&ok_sci.stderr)
     );
+
+    // Re-review #17 blocker 1: CLI `--from-json` and `nus validate` reject lossy decimal/exponent
+    // JSON spellings while preserving exact `f64` integers and normal finite floats.
+    let max_safe_fs =
+        r#"{"type":"number","maximum":9007199254740992,"x-nu":{"type":"filesize","unit":"b"}}"#;
+    for bad_num in [
+        "9007199254740993",
+        "9007199254740993.0",
+        "9007199254740993e0",
+        "9.007199254740993e15",
+        "9007199254740992.5",
+        "-9007199254740993.0",
+        "1e-400",
+        "1e23",
+    ] {
+        assert_eq!(
+            run_schema_value_from_json(max_safe_fs, bad_num)
+                .status
+                .code(),
+            Some(1),
+            "CLI must reject {bad_num}"
+        );
+    }
+    for ok_num in ["9007199254740992.0", "9007199254740992e0", "0.1", "1.5"] {
+        assert!(
+            run_schema_value_from_json(max_safe_fs, ok_num)
+                .status
+                .success(),
+            "CLI must accept {ok_num}"
+        );
+    }
+    for bad_arr in [
+        "[9223372036854775808.0,9223372036854775809.0]",
+        "[9223372036854775809e0]",
+    ] {
+        assert_eq!(
+            run_schema_value_from_json(unique_fs, bad_arr).status.code(),
+            Some(1),
+            "CLI must reject {bad_arr}"
+        );
+    }
+    for ok_num in [
+        "1e20",
+        "1.5e20",
+        "-1e20",
+        "9007199254740992.0",
+        "9007199254740992e0",
+        "9223372036854775808.0",
+        "0.1",
+        "3.14",
+        "1e-5",
+        "-0.25",
+        "1.5",
+    ] {
+        assert!(
+            run_schema_value_from_json(r#"{"type":"number"}"#, ok_num)
+                .status
+                .success(),
+            "CLI must accept {ok_num}"
+        );
+    }
+
+    // Re-review #17 blocker 2: contradictory `contains` nullable array branches in `oneOf`/`anyOf`
+    // decode and encode cleanly via CLI, while `minContains: 0` and `minContains` without
+    // `contains` remain unpruned (`ConvertedInUnion`, exit 2).
+    for contra_contains in [
+        r#"{"oneOf":[{"type":["array","null"],"contains":false},{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}]}"#,
+        r#"{"anyOf":[{"type":["array","null"],"contains":false},{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}]}"#,
+        r#"{"oneOf":[{"type":["array","null"],"contains":{"type":"string"},"minContains":3,"maxContains":2},{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}]}"#,
+        r#"{"oneOf":[{"type":["array","null"],"contains":{"type":"string"},"minContains":3,"maxItems":2},{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}]}"#,
+        r#"{"anyOf":[{"type":["array","null"],"contains":{"type":"object","required":["a"],"additionalProperties":false}},{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}]}"#,
+        r#"{"oneOf":[{"type":["array","null"],"contains":{"type":"array","contains":false}},{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}]}"#,
+    ] {
+        let dec_null = run_schema_value_from_json(contra_contains, "null");
+        assert!(dec_null.status.success(), "{contra_contains} null");
+        assert_eq!(String::from_utf8_lossy(&dec_null.stdout).trim(), "null");
+        let dec_dur = run_schema_value_from_json(contra_contains, "42");
+        assert!(dec_dur.status.success(), "{contra_contains} 42");
+        assert_eq!(
+            nuon::from_nuon(String::from_utf8_lossy(&dec_dur.stdout).trim(), None)
+                .unwrap()
+                .as_duration()
+                .unwrap(),
+            42_000_000
+        );
+        let enc_dur = run_schema_value(contra_contains, "42ms");
+        assert!(enc_dur.status.success(), "{contra_contains} enc 42ms");
+        assert_eq!(String::from_utf8_lossy(&enc_dur.stdout).trim(), "42");
+        let enc_null = run_schema_value(contra_contains, "null");
+        assert!(enc_null.status.success(), "{contra_contains} enc null");
+        assert_eq!(String::from_utf8_lossy(&enc_null.stdout).trim(), "null");
+        // Integer-only `x-nu` bound enforcement still rejects non-exact multiples (`42500000ns`).
+        assert_eq!(
+            run_schema_value(contra_contains, "42500000ns")
+                .status
+                .code(),
+            Some(1),
+            "{contra_contains} must reject fractional ms"
+        );
+    }
+    for unpruned_contains in [
+        r#"{"oneOf":[{"type":["array","null"],"contains":false,"minContains":0},{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}]}"#,
+        r#"{"oneOf":[{"type":["array","null"],"minContains":3,"maxContains":1,"maxItems":2},{"type":"integer","x-nu":{"type":"duration","unit":"ms"}}]}"#,
+    ] {
+        assert_eq!(
+            run_schema_value(unpruned_contains, "42ms").status.code(),
+            Some(2),
+            "satisfiable array branch must not be pruned: {unpruned_contains}"
+        );
+    }
+
+    // Re-review #17 blocker 3: CLI `--from-json` normalizes exact integral floats to `int` for
+    // `type: "integer"` schemas and rejects `9223372036854775808.0` as out of `i64` range.
+    let int_dec = run_schema_value_from_json(r#"{"type":"integer"}"#, "1.0");
+    assert!(int_dec.status.success());
+    assert_eq!(
+        nuon::from_nuon(String::from_utf8_lossy(&int_dec.stdout).trim(), None)
+            .unwrap()
+            .as_int()
+            .unwrap(),
+        1
+    );
+    let int_min_dec = run_schema_value_from_json(r#"{"type":"integer"}"#, "-9223372036854775808.0");
+    assert!(int_min_dec.status.success());
+    assert_eq!(
+        nuon::from_nuon(String::from_utf8_lossy(&int_min_dec.stdout).trim(), None)
+            .unwrap()
+            .as_int()
+            .unwrap(),
+        i64::MIN
+    );
+    assert_eq!(
+        run_schema_value_from_json(r#"{"type":"integer"}"#, "9223372036854775808.0")
+            .status
+            .code(),
+        Some(1)
+    );
+    let arr_int_dec = run_schema_value_from_json(
+        r#"{"type":"array","unevaluatedItems":{"type":"integer"}}"#,
+        "[1.0, 2]",
+    );
+    assert!(arr_int_dec.status.success());
+    let arr_int_vals = nuon::from_nuon(String::from_utf8_lossy(&arr_int_dec.stdout).trim(), None)
+        .unwrap()
+        .into_list()
+        .unwrap();
+    assert_eq!(arr_int_vals[0].as_int().unwrap(), 1);
+    assert_eq!(arr_int_vals[1].as_int().unwrap(), 2);
+    let obj_int_dec = run_schema_value_from_json(
+        r#"{"type":"object","unevaluatedProperties":{"type":"integer"}}"#,
+        r#"{"a": 1.0}"#,
+    );
+    assert!(obj_int_dec.status.success());
+    assert_eq!(
+        nuon::from_nuon(String::from_utf8_lossy(&obj_int_dec.stdout).trim(), None)
+            .unwrap()
+            .as_record()
+            .unwrap()["a"]
+            .as_int()
+            .unwrap(),
+        1
+    );
+    let union_int_dec =
+        run_schema_value_from_json(r#"{"oneOf":[{"type":"integer"},{"type":"string"}]}"#, "1.0");
+    assert!(union_int_dec.status.success());
 }

@@ -496,6 +496,7 @@ struct Place {
     in_list: bool,
     in_union: bool,
     in_undiscriminated_union: bool,
+    widen_integer: bool,
     in_unfilled_optional: bool,
     in_unique_array: bool,
     in_opaque_ref: bool,
@@ -517,6 +518,7 @@ impl Place {
             in_list: false,
             in_union: false,
             in_undiscriminated_union: false,
+            widen_integer: false,
             in_unfilled_optional: false,
             in_unique_array: false,
             in_opaque_ref: false,
@@ -530,6 +532,11 @@ impl Place {
             branch_subschemas: Vec::new(),
             presence_subschemas: Vec::new(),
         }
+    }
+
+    fn with_widen_integer(mut self) -> Self {
+        self.widen_integer = true;
+        self
     }
 
     fn with_presence_subschemas(mut self, presence_subschemas: Vec<ScopedSchema>) -> Self {
@@ -592,6 +599,7 @@ impl Place {
             in_list: self.in_list,
             in_union: self.in_union,
             in_undiscriminated_union: self.in_undiscriminated_union,
+            widen_integer: self.widen_integer,
             in_unfilled_optional: self.in_unfilled_optional || (optional && !filled),
             in_unique_array: self.in_unique_array,
             in_opaque_ref: self.in_opaque_ref,
@@ -624,6 +632,7 @@ impl Place {
             in_list: self.in_list,
             in_union: self.in_union,
             in_undiscriminated_union: self.in_undiscriminated_union,
+            widen_integer: self.widen_integer,
             in_unfilled_optional: self.in_unfilled_optional,
             in_unique_array: self.in_unique_array,
             in_opaque_ref: self.in_opaque_ref,
@@ -647,6 +656,7 @@ impl Place {
             in_list: true,
             in_union: self.in_union,
             in_undiscriminated_union: self.in_undiscriminated_union,
+            widen_integer: self.widen_integer,
             in_unfilled_optional: self.in_unfilled_optional,
             in_unique_array: self.in_unique_array,
             in_opaque_ref: self.in_opaque_ref,
@@ -670,6 +680,7 @@ impl Place {
             in_list: true,
             in_union: self.in_union,
             in_undiscriminated_union: self.in_undiscriminated_union,
+            widen_integer: self.widen_integer,
             in_unfilled_optional: self.in_unfilled_optional,
             in_unique_array: self.in_unique_array,
             in_opaque_ref: self.in_opaque_ref,
@@ -696,6 +707,7 @@ impl Place {
             in_list: true,
             in_union: self.in_union,
             in_undiscriminated_union: self.in_undiscriminated_union,
+            widen_integer: self.widen_integer,
             in_unfilled_optional: self.in_unfilled_optional,
             in_unique_array: self.in_unique_array,
             in_opaque_ref: self.in_opaque_ref,
@@ -724,6 +736,7 @@ impl Place {
             in_list: self.in_list,
             in_union: self.in_union,
             in_undiscriminated_union: self.in_undiscriminated_union,
+            widen_integer: self.widen_integer,
             in_unfilled_optional: self.in_unfilled_optional,
             in_unique_array: self.in_unique_array,
             in_opaque_ref: self.in_opaque_ref,
@@ -748,6 +761,7 @@ impl Place {
             in_list: self.in_list,
             in_union: true,
             in_undiscriminated_union: self.in_undiscriminated_union,
+            widen_integer: self.widen_integer,
             in_unfilled_optional: self.in_unfilled_optional,
             in_unique_array: self.in_unique_array,
             in_opaque_ref: self.in_opaque_ref,
@@ -770,6 +784,7 @@ impl Place {
             in_list: true,
             in_union: self.in_union,
             in_undiscriminated_union: self.in_undiscriminated_union,
+            widen_integer: self.widen_integer,
             in_unfilled_optional: self.in_unfilled_optional,
             in_unique_array: self.in_unique_array,
             in_opaque_ref: self.in_opaque_ref,
@@ -792,6 +807,7 @@ impl Place {
             in_list: self.in_list,
             in_union: true,
             in_undiscriminated_union: true,
+            widen_integer: true,
             in_unfilled_optional: self.in_unfilled_optional,
             in_unique_array: self.in_unique_array,
             in_opaque_ref: self.in_opaque_ref,
@@ -1218,7 +1234,14 @@ impl Reader<'_> {
             Some("object") => self.object(merged, place),
             Some("array") => self.array(merged, place),
             Some("string") => Ok(self.string_type(merged, place)),
-            Some("integer") => Ok("int".to_string()),
+            Some("integer") => {
+                if place.widen_integer {
+                    Ok("number".to_string())
+                } else {
+                    self.convert(place, "int", None);
+                    Ok("int".to_string())
+                }
+            }
             Some("number") => Ok("number".to_string()),
             Some("boolean") => Ok("bool".to_string()),
             Some("null") => Ok("nothing".to_string()),
@@ -2540,12 +2563,12 @@ impl Reader<'_> {
                         }
                     }
                     "minProperties" => {
-                        if let Some(n) = value.as_u64() {
+                        if let Some(n) = non_negative_int_u64(value) {
                             min_properties = Some(min_properties.map_or(n, |prev| prev.max(n)));
                         }
                     }
                     "maxProperties" => {
-                        if let Some(n) = value.as_u64() {
+                        if let Some(n) = non_negative_int_u64(value) {
                             max_properties = Some(max_properties.map_or(n, |prev| prev.min(n)));
                         }
                     }
@@ -2578,13 +2601,20 @@ impl Reader<'_> {
                         });
                     }
                     "minItems" => {
-                        if let Some(n) = value.as_u64() {
+                        if let Some(n) = non_negative_int_u64(value) {
                             min_items = Some(min_items.map_or(n, |prev| prev.max(n)));
                         }
                     }
                     "maxItems" => {
-                        if let Some(n) = value.as_u64() {
+                        if let Some(n) = non_negative_int_u64(value) {
                             max_items = Some(max_items.map_or(n, |prev| prev.min(n)));
+                        }
+                    }
+                    "not" => {
+                        if value == &Json::Bool(true)
+                            || value.as_object().is_some_and(serde_json::Map::is_empty)
+                        {
+                            return Err(unsatisfiable("not"));
                         }
                     }
                     "enum" => {
@@ -3321,6 +3351,91 @@ impl Reader<'_> {
             let cap = prefix_items.as_ref().map_or(0, Vec::len) as u64;
             if min_items.is_some_and(|min| min > cap) {
                 array_unsatisfiable.get_or_insert("items");
+            }
+        }
+        // Per JSON Schema 2020-12 sections 6.4.4-6.4.5 and 10.3.1.3, `minContains` and
+        // `maxContains` apply only to `contains` within the same schema object (and have no effect
+        // when `contains` is absent). `minContains: 0` remains satisfiable by `[]`.
+        if array_unsatisfiable.is_none() {
+            for b in branches {
+                let Some(contains) = b.object.get("contains") else {
+                    continue;
+                };
+                let eff_min = b
+                    .object
+                    .get("minContains")
+                    .and_then(non_negative_int_u64)
+                    .unwrap_or(1);
+                let max_contains = b.object.get("maxContains").and_then(non_negative_int_u64);
+                if max_contains.is_some_and(|max_c| eff_min > max_c) {
+                    array_unsatisfiable.get_or_insert("minContains");
+                    break;
+                }
+                if eff_min == 0 {
+                    continue;
+                }
+                if max_items.is_some_and(|max_i| eff_min > max_i) {
+                    array_unsatisfiable.get_or_insert("minContains");
+                    break;
+                }
+                if matches!(items, Some(MergedItems::False)) {
+                    let cap = prefix_items.as_ref().map_or(0, Vec::len) as u64;
+                    if eff_min > cap {
+                        array_unsatisfiable.get_or_insert("items");
+                        break;
+                    }
+                }
+                if contains == &Json::Bool(false) {
+                    array_unsatisfiable.get_or_insert("contains");
+                    break;
+                }
+                if contains.is_object() && req_sat_depth < 4 {
+                    let mut constraints = vec![ScopedSchema {
+                        schema: contains.clone(),
+                        pointer: format!("{}/contains", b.pointer),
+                        resource_ptr: b.resource_ptr.clone(),
+                        refs: b.refs.clone(),
+                    }];
+                    if prefix_items.is_none()
+                        && let Some(MergedItems::Schema(tail_expr)) = &items
+                    {
+                        for s in &tail_expr.0 {
+                            push_unique_scoped(
+                                &mut constraints,
+                                s.schema.clone(),
+                                s.pointer.clone(),
+                                &s.resource_ptr,
+                                &s.refs,
+                            );
+                        }
+                    }
+                    let sub_unsat =
+                        match self.collect_expr_branches(&SchemaExpr(constraints), place) {
+                            Ok(None) => true,
+                            Ok(Some(sub_bs)) if !sub_bs.is_empty() => match self
+                                .merge_branches_with_depth(&sub_bs, place, req_sat_depth + 1)
+                            {
+                                Err(Error::Unsatisfiable { .. } | Error::EmptyEnum { .. }) => true,
+                                Ok(sub_merged) if !sub_merged.unions.is_empty() => {
+                                    let mut probe = Reader {
+                                        root: self.root,
+                                        fills: Vec::new(),
+                                        conversions: Vec::new(),
+                                    };
+                                    matches!(
+                                        probe.eval_merged(&sub_merged, place),
+                                        Err(Error::Unsatisfiable { .. } | Error::EmptyEnum { .. })
+                                    )
+                                }
+                                _ => false,
+                            },
+                            _ => false,
+                        };
+                    if sub_unsat {
+                        array_unsatisfiable.get_or_insert("contains");
+                        break;
+                    }
+                }
             }
         }
 
@@ -5843,7 +5958,10 @@ impl Reader<'_> {
         for (pat, pat_expr) in &merged.pattern_checks {
             let fills_len = self.fills.len();
             let convs_len = self.conversions.len();
-            let probe_place = place.list_item(0).with_opaque_ref(has_opaque_ref);
+            let probe_place = place
+                .list_item(0)
+                .with_opaque_ref(has_opaque_ref)
+                .with_widen_integer();
             match self.eval_expr(pat_expr, &probe_place) {
                 Ok(_) => {
                     if self.conversions.len() > convs_len {
@@ -5868,7 +5986,10 @@ impl Reader<'_> {
         for uneval_schema in &merged.dynamic_uneval_props {
             let fills_len = self.fills.len();
             let convs_len = self.conversions.len();
-            let probe_place = place.list_item(0).with_opaque_ref(has_opaque_ref);
+            let probe_place = place
+                .list_item(0)
+                .with_opaque_ref(has_opaque_ref)
+                .with_widen_integer();
             match self.eval_expr(&SchemaExpr(vec![uneval_schema.clone()]), &probe_place) {
                 Ok(_) => {
                     if self.conversions.len() > convs_len {
@@ -6042,7 +6163,8 @@ impl Reader<'_> {
             let probe_place = place
                 .list_item(0)
                 .with_unique_array(has_unique_items)
-                .with_opaque_ref(has_opaque_ref);
+                .with_opaque_ref(has_opaque_ref)
+                .with_widen_integer();
             match self.eval_expr(&SchemaExpr(vec![uneval_schema.clone()]), &probe_place) {
                 Ok(_) => {
                     if self.conversions.len() > convs_len {
@@ -6914,6 +7036,17 @@ fn split_top_level(inner: &str) -> Vec<String> {
     parts
 }
 
+fn non_negative_int_u64(value: &Json) -> Option<u64> {
+    value.as_u64().or_else(|| {
+        let f = value.as_f64()?;
+        if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f < 9_007_199_254_740_992.0 {
+            Some(f as u64)
+        } else {
+            None
+        }
+    })
+}
+
 fn literal_type(value: &Json) -> String {
     match value {
         Json::String(_) => "string",
@@ -7293,10 +7426,12 @@ mod tests {
             "record<id: int, took: duration, note: oneof<string, nothing>>"
         );
         assert_eq!(s.fills, vec![fill(&["note"], &[], &[])]);
-        assert_eq!(s.conversions.len(), 1);
-        assert_eq!(s.conversions[0].path, ["took"]);
-        assert_eq!(s.conversions[0].ty, "duration");
-        assert_eq!(s.conversions[0].unit.as_deref(), Some("ms"));
+        assert_eq!(s.conversions.len(), 2);
+        assert_eq!(s.conversions[0].path, ["id"]);
+        assert_eq!(s.conversions[0].ty, "int");
+        assert_eq!(s.conversions[1].path, ["took"]);
+        assert_eq!(s.conversions[1].ty, "duration");
+        assert_eq!(s.conversions[1].unit.as_deref(), Some("ms"));
 
         // Dialect boundary: `x-nu` without a local numeric `type` alongside `$ref` is rejected by
         // both `shape_of` and `Schema::new`.
@@ -7369,7 +7504,7 @@ mod tests {
         );
         assert_eq!(
             ty(r#"{"anyOf": [{"type": "integer"}, {"type": "string"}, {"type": "integer"}]}"#),
-            "oneof<int, string>"
+            "oneof<number, string>"
         );
         assert_eq!(ty(r#"{"enum": ["a", "b"]}"#), "string");
         assert_eq!(ty(r#"{"const": 3}"#), "number");
@@ -7396,8 +7531,11 @@ mod tests {
             pet.fills,
             vec![fill(&["tag"], &[], &[]), fill(&["born"], &[], &[])]
         );
-        assert_eq!(pet.conversions.len(), 1);
+        assert_eq!(pet.conversions.len(), 2);
         assert_eq!(pet.conversions[0].path, ["born"]);
+        assert_eq!(pet.conversions[0].ty, "datetime");
+        assert_eq!(pet.conversions[1].path, ["id"]);
+        assert_eq!(pet.conversions[1].ty, "int");
         // The rows of a table, and what the keywords beside `allOf` add.
         let rows = r##"{"$defs": {"NewPet": {"type": "object", "required": ["name"],
             "properties": {"name": {"type": "string"}, "tag": {"type": "string"},
@@ -7488,8 +7626,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(tuple.ty.0, "list<oneof<datetime, int>>");
-        assert_eq!(tuple.conversions.len(), 1);
+        assert_eq!(tuple.conversions.len(), 2);
         assert_eq!(tuple.conversions[0].steps, vec![Step::Index { index: 0 }]);
+        assert_eq!(tuple.conversions[0].ty, "datetime");
+        assert_eq!(tuple.conversions[1].steps, vec![Step::Index { index: 1 }]);
+        assert_eq!(tuple.conversions[1].ty, "int");
 
         // prefixItems with typed tail items.
         let tuple_tail = shape(
@@ -7532,7 +7673,7 @@ mod tests {
             disc.ty.0,
             "oneof<record<kind: string, at: datetime>, record<kind: string, n: int>>"
         );
-        assert_eq!(disc.conversions.len(), 1);
+        assert_eq!(disc.conversions.len(), 2);
         assert_eq!(
             disc.conversions[0].steps,
             vec![
@@ -7542,6 +7683,20 @@ mod tests {
                 },
                 Step::Field {
                     name: "at".into(),
+                    optional: false,
+                },
+            ]
+        );
+        assert_eq!(disc.conversions[1].ty, "int");
+        assert_eq!(
+            disc.conversions[1].steps,
+            vec![
+                Step::When {
+                    field: "kind".into(),
+                    values: vec![Json::String("count".into())],
+                },
+                Step::Field {
+                    name: "n".into(),
                     optional: false,
                 },
             ]
@@ -7687,7 +7842,7 @@ mod tests {
             "record<outer: list<oneof<record<at: datetime>, nothing>>>"
         );
         assert!(s.fills.is_empty(), "fills should be empty: {:?}", s.fills);
-        assert_eq!(s.conversions.len(), 1);
+        assert_eq!(s.conversions.len(), 2);
         assert_eq!(
             s.conversions[0].steps,
             vec![
@@ -7703,6 +7858,7 @@ mod tests {
                 },
             ]
         );
+        assert_eq!(s.conversions[1].ty, "int");
     }
 
     #[test]
@@ -7765,10 +7921,12 @@ mod tests {
         }"#;
         let mixed = shape(mixed_schema).unwrap();
         assert_eq!(mixed.ty.0, "record<a: datetime, b: int>");
-        assert_eq!(mixed.conversions.len(), 2);
+        assert_eq!(mixed.conversions.len(), 3);
         assert_eq!(mixed.conversions[0].path, vec!["a"]);
+        assert_eq!(mixed.conversions[1].path, vec!["b"]);
+        assert_eq!(mixed.conversions[1].ty, "int");
         assert_eq!(
-            mixed.conversions[1].steps,
+            mixed.conversions[2].steps,
             vec![Step::Values {
                 exclude: vec!["a".into(), "b".into()],
                 exclude_patterns: vec![],
@@ -7830,7 +7988,7 @@ mod tests {
             s.ty.0,
             "oneof<record<kind: string, at: datetime>, record<kind: string, n: int>>"
         );
-        assert_eq!(s.conversions.len(), 1);
+        assert_eq!(s.conversions.len(), 2);
         assert_eq!(
             s.conversions[0].steps,
             vec![
@@ -7844,6 +8002,7 @@ mod tests {
                 },
             ]
         );
+        assert_eq!(s.conversions[1].ty, "int");
     }
 
     #[test]
@@ -7942,7 +8101,7 @@ mod tests {
             "oneOf": [{"$ref": "#/$defs/A"}, {"$ref": "#/$defs/B"}]
         }"##;
         let s = shape(disjoint).unwrap();
-        assert_eq!(s.conversions.len(), 1);
+        assert_eq!(s.conversions.len(), 3);
         assert_eq!(
             s.conversions[0].steps,
             vec![
@@ -7956,6 +8115,8 @@ mod tests {
                 },
             ]
         );
+        assert_eq!(s.conversions[1].ty, "int");
+        assert_eq!(s.conversions[2].ty, "int");
 
         // Plain-JSON unions with open discriminator strings and NO conversions still succeed.
         let plain = r##"{
@@ -8218,7 +8379,7 @@ mod tests {
             ]
         }"#;
         let s = shape(with_plain_tag).unwrap();
-        assert_eq!(s.conversions.len(), 2);
+        assert_eq!(s.conversions.len(), 3);
         assert!(s.conversions.iter().all(|c| matches!(
             c.steps.first(),
             Some(Step::When { field, .. }) if field == "tag"
@@ -8626,7 +8787,7 @@ mod tests {
             ]
         }"#;
         let s = shape(narrowed).unwrap();
-        assert_eq!(s.conversions.len(), 1);
+        assert_eq!(s.conversions.len(), 2);
         assert_eq!(
             s.conversions[0].steps,
             vec![
@@ -8640,6 +8801,7 @@ mod tests {
                 },
             ]
         );
+        assert_eq!(s.conversions[1].ty, "int");
     }
 
     #[test]
@@ -8719,7 +8881,7 @@ mod tests {
             ]
         }"#;
         let s = shape(int_vs_int).unwrap();
-        assert_eq!(s.conversions.len(), 1);
+        assert_eq!(s.conversions.len(), 2);
         assert_eq!(
             s.conversions[0].steps,
             vec![
@@ -8733,6 +8895,7 @@ mod tests {
                 },
             ]
         );
+        assert_eq!(s.conversions[1].ty, "int");
     }
 
     #[test]
@@ -10662,5 +10825,89 @@ mod tests {
         for safe in ["ok", "dry-run", "a_1", "_tag"] {
             assert_eq!(quote_nu_field(safe), safe);
         }
+    }
+
+    #[test]
+    fn re_review_17_contains_pruning_and_integer_normalization() {
+        // Blocker 2: Contradictory `contains` branches inside nullable array schemas prune
+        // `"array"` cleanly in `oneOf` and `anyOf`, while preserving `minContains: 0` and
+        // `minContains` without `contains`.
+        for union_kw in ["oneOf", "anyOf"] {
+            for dead_nullable_arr in [
+                r#"{"type":["array","null"],"contains":false}"#,
+                r#"{"type":["array","null"],"contains":{"type":"string"},"minContains":3,"maxContains":2}"#,
+                r#"{"type":["array","null"],"contains":{"type":"string"},"minContains":3,"maxItems":2}"#,
+                r#"{"type":["array","null"],"contains":{"type":"string"},"items":false}"#,
+                r#"{"type":["array","null"],"contains":{"type":"object","required":["a"],"additionalProperties":false}}"#,
+                r#"{"type":["array","null"],"contains":{"type":"array","contains":false}}"#,
+                r#"{"type":["array","null"],"contains":{"oneOf":[false]}}"#,
+                r#"{"type":["array","null"],"items":{"type":"integer"},"contains":{"type":"string"}}"#,
+            ] {
+                let s = format!(
+                    r#"{{"{union_kw}":[{dead_nullable_arr},{{"type":"integer","x-nu":{{"type":"duration","unit":"ms"}}}}]}}"#
+                );
+                let derived = shape(&s).unwrap_or_else(|e| panic!("{s}: {e}"));
+                assert_eq!(derived.ty.0, "oneof<nothing, duration>", "{s}");
+                assert_eq!(derived.conversions.len(), 1, "{s}");
+                assert_eq!(derived.conversions[0].ty, "duration", "{s}");
+            }
+            // Non-nullable contradictory `contains` branch is pruned completely.
+            let dead_only = format!(
+                r#"{{"{union_kw}":[{{"type":"array","contains":false}},{{"type":"integer","x-nu":{{"type":"duration","unit":"ms"}}}}]}}"#
+            );
+            let derived = shape(&dead_only).unwrap_or_else(|e| panic!("{dead_only}: {e}"));
+            assert_eq!(derived.ty.0, "duration", "{dead_only}");
+
+            // `minContains: 0` with `contains: false` IS satisfiable by `[]` and must NOT prune.
+            let zero_min = format!(
+                r#"{{"{union_kw}":[{{"type":["array","null"],"contains":false,"minContains":0}},{{"type":"integer","x-nu":{{"type":"duration","unit":"ms"}}}}]}}"#
+            );
+            assert!(
+                matches!(shape(&zero_min), Err(Error::ConvertedInUnion { .. })),
+                "minContains: 0 must not be pruned: {zero_min}"
+            );
+
+            // `minContains` / `maxContains` without `contains` are ignored per JSON Schema 2020-12.
+            let no_contains = format!(
+                r#"{{"{union_kw}":[{{"type":["array","null"],"minContains":3,"maxContains":1,"maxItems":2}},{{"type":"integer","x-nu":{{"type":"duration","unit":"ms"}}}}]}}"#
+            );
+            assert!(
+                matches!(shape(&no_contains), Err(Error::ConvertedInUnion { .. })),
+                "minContains without contains must not be pruned: {no_contains}"
+            );
+        }
+
+        // Blocker 3: Standalone/container `type: "integer"` emits `int` with `"int"` normalization,
+        // while undiscriminated unions widen to `number` without `ConvertedInUnion`.
+        let scalar_int = shape(r#"{"type":"integer"}"#).unwrap();
+        assert_eq!(scalar_int.ty.0, "int");
+        assert_eq!(scalar_int.conversions.len(), 1);
+        assert_eq!(scalar_int.conversions[0].ty, "int");
+
+        let uneval_int =
+            shape(r#"{"type":"array","unevaluatedItems":{"type":"integer"}}"#).unwrap();
+        assert_eq!(uneval_int.ty.0, "list<int>");
+        assert_eq!(uneval_int.conversions.len(), 1);
+        assert_eq!(uneval_int.conversions[0].ty, "int");
+        assert_eq!(
+            uneval_int.conversions[0].steps,
+            vec![Step::Each { from: 0 }]
+        );
+
+        let uneval_props_int =
+            shape(r#"{"type":"object","unevaluatedProperties":{"type":"integer"}}"#).unwrap();
+        assert_eq!(uneval_props_int.ty.0, "record");
+        assert_eq!(uneval_props_int.conversions.len(), 1);
+        assert_eq!(uneval_props_int.conversions[0].ty, "int");
+
+        let union_int_str = shape(r#"{"oneOf":[{"type":"integer"},{"type":"string"}]}"#).unwrap();
+        assert_eq!(union_int_str.ty.0, "oneof<number, string>");
+        assert!(union_int_str.conversions.is_empty());
+
+        let union_list_int_str =
+            shape(r#"{"oneOf":[{"type":"array","items":{"type":"integer"}},{"type":"string"}]}"#)
+                .unwrap();
+        assert_eq!(union_list_int_str.ty.0, "oneof<list<number>, string>");
+        assert!(union_list_int_str.conversions.is_empty());
     }
 }

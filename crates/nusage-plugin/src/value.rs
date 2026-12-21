@@ -19,8 +19,11 @@ pub fn to_json(value: &Value) -> Result<serde_json::Value, LabeledError> {
     serde_json::to_value(json).map_err(|e| LabeledError::new(e.to_string()))
 }
 
-/// Verify that raw JSON text contains no integer literal outside Nushell's exact 64-bit signed integer range (`i64::MIN..=i64::MAX`), which would otherwise silently round to a lossy `f64` and collapse distinct large integers.
-/// Floating-point JSON literals (containing `.` or `e`/`E`, such as `1e20`) are left alone.
+/// Verify that raw JSON text contains no numeric literal that loses precision or overflows when decoded into Nushell (`i64` for pure integers, IEEE-754 `f64` for decimal/exponent spellings):
+///
+/// - Pure integer tokens (no `.` or `e`/`E`) must fit in `i64::MIN..=i64::MAX`.
+/// - Decimal/exponent tokens representing exact mathematical integers (`e >= 0` after normalizing `±d * 10^e` with stripped leading/trailing zeros) must be bit-for-bit representable in finite IEEE-754 `f64` (`odd_part(d) * 5^e < 2^53` and finite).
+/// - Decimal/exponent tokens with a nonzero fractional part (`e < 0`) must parse to a finite `f64` that retains a nonzero fractional part (`f.fract() != 0.0`), rejecting silent rounding onto an integer (e.g., `9007199254740992.5 -> 9007199254740992.0`) or underflow to `0.0` (e.g., `1e-400`).
 pub fn check_raw_json_integers(raw: &str) -> Result<(), String> {
     let bytes = raw.as_bytes();
     let len = bytes.len();
@@ -52,12 +55,22 @@ pub fn check_raw_json_integers(raw: &str) -> Result<(), String> {
                 if i > digits_start {
                     let is_float = i < len && matches!(bytes[i], b'.' | b'e' | b'E');
                     if is_float {
-                        while i < len
-                            && (bytes[i].is_ascii_digit()
-                                || matches!(bytes[i], b'.' | b'e' | b'E' | b'+' | b'-'))
-                        {
+                        if i < len && bytes[i] == b'.' {
                             i += 1;
+                            while i < len && bytes[i].is_ascii_digit() {
+                                i += 1;
+                            }
                         }
+                        if i < len && matches!(bytes[i], b'e' | b'E') {
+                            i += 1;
+                            if i < len && matches!(bytes[i], b'+' | b'-') {
+                                i += 1;
+                            }
+                            while i < len && bytes[i].is_ascii_digit() {
+                                i += 1;
+                            }
+                        }
+                        check_json_float_token(&raw[start..i])?;
                     } else if i - digits_start >= 19 {
                         let tok = &raw[start..i];
                         if tok.parse::<i64>().is_err() {
@@ -70,6 +83,110 @@ pub fn check_raw_json_integers(raw: &str) -> Result<(), String> {
             }
             _ => i += 1,
         }
+    }
+    Ok(())
+}
+
+fn check_json_float_token(tok: &str) -> Result<(), String> {
+    const MAX_EXACT_F64_ODD: u64 = 9_007_199_254_740_991; // 2^53 - 1
+    let f = tok
+        .parse::<f64>()
+        .map_err(|_| format!("JSON number `{tok}` cannot be represented as IEEE-754 float64"))?;
+    if !f.is_finite() {
+        return Err(format!("JSON number `{tok}` overflows IEEE-754 float64"));
+    }
+    let body = tok.strip_prefix('-').unwrap_or(tok);
+    let (mantissa, exp_opt) = match body.find(['e', 'E']) {
+        Some(pos) => (&body[..pos], Some(&body[pos + 1..])),
+        None => (body, None),
+    };
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((int_p, frac_p)) => (int_p, frac_p),
+        None => (mantissa, ""),
+    };
+    let mut digits = Vec::with_capacity(int_part.len() + frac_part.len());
+    digits.extend_from_slice(int_part.as_bytes());
+    digits.extend_from_slice(frac_part.as_bytes());
+    let first_nonzero = digits.iter().position(|&b| b != b'0');
+    let Some(first_nz) = first_nonzero else {
+        // Exact mathematical zero (`0.0`, `-0.0`, `0e400`, ...).
+        return Ok(());
+    };
+    let last_nonzero = digits
+        .iter()
+        .rposition(|&b| b != b'0')
+        .expect("at least one nonzero digit");
+    let trailing_zeros = (digits.len() - 1 - last_nonzero) as i128;
+    let mut significant = digits[first_nz..=last_nonzero].to_vec();
+
+    let raw_exp: i128 = match exp_opt {
+        None => 0,
+        Some(exp_str) => {
+            let neg_exp = exp_str.starts_with('-');
+            let abs_str = exp_str
+                .trim_start_matches(['+', '-'])
+                .trim_start_matches('0');
+            if abs_str.is_empty() {
+                0
+            } else {
+                let mag = abs_str.parse::<i128>().unwrap_or(1_000_000_000_000);
+                if neg_exp { -mag } else { mag }
+            }
+        }
+    };
+    let exp = raw_exp
+        .saturating_sub(frac_part.len() as i128)
+        .saturating_add(trailing_zeros);
+
+    if exp < 0 {
+        if f.fract() == 0.0 {
+            return Err(format!(
+                "JSON number `{tok}` loses fractional precision in IEEE-754 float64"
+            ));
+        }
+        return Ok(());
+    }
+
+    // Exact mathematical integer written with `.` or `e`/`E`: `significant * 10^exp`.
+    // `5^23 = 11_920_928_955_078_125 > 2^53 - 1`, so `exp > 22` is never exact in `f64`.
+    if exp > 22 {
+        return Err(format!(
+            "JSON number `{tok}` loses integer precision in IEEE-754 float64"
+        ));
+    }
+    while let Some(&last) = significant.last()
+        && (last - b'0').is_multiple_of(2)
+    {
+        let mut carry = 0u8;
+        let mut write = 0usize;
+        for read in 0..significant.len() {
+            let v = carry * 10 + (significant[read] - b'0');
+            let q = v / 2;
+            carry = v % 2;
+            if write > 0 || q > 0 {
+                significant[write] = b'0' + q;
+                write += 1;
+            }
+        }
+        significant.truncate(write);
+    }
+    if significant.len() > 16 {
+        return Err(format!(
+            "JSON number `{tok}` loses integer precision in IEEE-754 float64"
+        ));
+    }
+    let mut odd_part = 0u64;
+    for &b in &significant {
+        odd_part = odd_part * 10 + u64::from(b - b'0');
+    }
+    let pow5 = 5u64.pow(exp as u32);
+    if odd_part
+        .checked_mul(pow5)
+        .is_none_or(|prod| prod > MAX_EXACT_F64_ODD)
+    {
+        return Err(format!(
+            "JSON number `{tok}` loses integer precision in IEEE-754 float64"
+        ));
     }
     Ok(())
 }
@@ -254,6 +371,9 @@ pub fn encode_document(
 
     // Phase 1: encode all converted leaves into the provisional wire JSON document.
     for conversion in &shape.conversions {
+        if conversion.ty == "int" {
+            continue;
+        }
         cur_path.clear();
         if conversion.steps.is_empty() {
             encode_conversion(
@@ -7184,6 +7304,9 @@ fn single_viable_union_branch_indexed<'a>(
             format!("{parent_pointer}/{kw}/{idx}"),
             parent_resource_ptr,
         );
+        if schema_node_unsatisfiable(root, &node, 0) {
+            continue;
+        }
         if cur_non_null && is_pure_null_schema(root, &node) {
             continue;
         }
@@ -7211,6 +7334,9 @@ fn single_non_null_branch_indexed<'a>(
             format!("{parent_pointer}/{kw}/{idx}"),
             parent_resource_ptr,
         );
+        if schema_node_unsatisfiable(root, &node, 0) {
+            continue;
+        }
         if is_pure_null_schema(root, &node) {
             saw_null = true;
         } else if non_null.is_none() {
@@ -7220,6 +7346,17 @@ fn single_non_null_branch_indexed<'a>(
         }
     }
     if saw_null { non_null } else { None }
+}
+
+fn non_negative_int_u64(v: &serde_json::Value) -> Option<u64> {
+    v.as_u64().or_else(|| {
+        let f = v.as_f64()?;
+        if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f < 9_007_199_254_740_992.0 {
+            Some(f as u64)
+        } else {
+            None
+        }
+    })
 }
 
 fn objs_object_unsatisfiable(root: &serde_json::Value, objs: &[EffectiveObj<'_>]) -> bool {
@@ -7234,10 +7371,10 @@ fn objs_object_unsatisfiable(root: &serde_json::Value, objs: &[EffectiveObj<'_>]
                 }
             }
         }
-        if let Some(n) = eff.map.get("minProperties").and_then(|v| v.as_u64()) {
+        if let Some(n) = eff.map.get("minProperties").and_then(non_negative_int_u64) {
             min_props = Some(min_props.map_or(n, |p| p.max(n)));
         }
-        if let Some(n) = eff.map.get("maxProperties").and_then(|v| v.as_u64()) {
+        if let Some(n) = eff.map.get("maxProperties").and_then(non_negative_int_u64) {
             max_props = Some(max_props.map_or(n, |p| p.min(n)));
         }
     }
@@ -7315,6 +7452,228 @@ fn objs_object_unsatisfiable(root: &serde_json::Value, objs: &[EffectiveObj<'_>]
     false
 }
 
+fn objs_array_unsatisfiable(
+    root: &serde_json::Value,
+    objs: &[EffectiveObj<'_>],
+    depth: usize,
+) -> bool {
+    let mut min_items: Option<u64> = None;
+    let mut max_items: Option<u64> = None;
+    let mut items_false = false;
+    let mut has_prefix_items = false;
+    let mut max_prefix_len: u64 = 0;
+    for eff in objs {
+        if let Some(n) = eff.map.get("minItems").and_then(non_negative_int_u64) {
+            min_items = Some(min_items.map_or(n, |p| p.max(n)));
+        }
+        if let Some(n) = eff.map.get("maxItems").and_then(non_negative_int_u64) {
+            max_items = Some(max_items.map_or(n, |p| p.min(n)));
+        }
+        if eff.map.get("items") == Some(&serde_json::Value::Bool(false)) {
+            items_false = true;
+        }
+        if let Some(prefix) = eff.map.get("prefixItems").and_then(|v| v.as_array()) {
+            has_prefix_items = true;
+            max_prefix_len = max_prefix_len.max(prefix.len() as u64);
+        }
+    }
+    if let (Some(min), Some(max)) = (min_items, max_items)
+        && min > max
+    {
+        return true;
+    }
+    if items_false && min_items.is_some_and(|min| min > max_prefix_len) {
+        return true;
+    }
+    for eff in objs {
+        let Some(contains) = eff.map.get("contains") else {
+            continue;
+        };
+        let eff_min = eff
+            .map
+            .get("minContains")
+            .and_then(non_negative_int_u64)
+            .unwrap_or(1);
+        let max_contains = eff.map.get("maxContains").and_then(non_negative_int_u64);
+        if max_contains.is_some_and(|max_c| eff_min > max_c) {
+            return true;
+        }
+        if eff_min == 0 {
+            continue;
+        }
+        if max_items.is_some_and(|max_i| eff_min > max_i) {
+            return true;
+        }
+        if items_false && eff_min > max_prefix_len {
+            return true;
+        }
+        if contains == &serde_json::Value::Bool(false) {
+            return true;
+        }
+        if contains.is_object() && depth < 4 {
+            let mut sub_nodes = vec![SchemaNode::child(
+                contains,
+                format!("{}/contains", eff.pointer),
+                &eff.resource_ptr,
+            )];
+            if !has_prefix_items {
+                for other in objs {
+                    if let Some(it) = other.map.get("items")
+                        && it.is_object()
+                    {
+                        sub_nodes.push(SchemaNode::child(
+                            it,
+                            format!("{}/items", other.pointer),
+                            &other.resource_ptr,
+                        ));
+                    }
+                }
+            }
+            if schema_nodes_unsatisfiable(root, &sub_nodes, depth + 1) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn objs_allowed_types<'a>(objs: &[EffectiveObj<'a>]) -> Option<Vec<&'a str>> {
+    let mut allowed: Option<Vec<&'a str>> = None;
+    for eff in objs {
+        let incoming: Vec<&'a str> = match eff.map.get("type") {
+            Some(serde_json::Value::String(s)) => vec![s.as_str()],
+            Some(serde_json::Value::Array(arr)) => arr.iter().filter_map(|v| v.as_str()).collect(),
+            _ => continue,
+        };
+        allowed = match allowed {
+            None => Some(incoming),
+            Some(prev) => {
+                let mut next = Vec::new();
+                for &t in &prev {
+                    let keep =
+                        incoming.contains(&t) || (t == "integer" && incoming.contains(&"number"));
+                    if keep && !next.contains(&t) {
+                        next.push(t);
+                    }
+                }
+                for t in incoming {
+                    if t == "integer" && prev.contains(&"number") && !next.contains(&"integer") {
+                        next.push("integer");
+                    }
+                }
+                Some(next)
+            }
+        };
+    }
+    allowed
+}
+
+fn value_matches_json_type_local(val: &serde_json::Value, ty: &str) -> bool {
+    match ty {
+        "null" => val.is_null(),
+        "boolean" => val.is_boolean(),
+        "string" => val.is_string(),
+        "array" => val.is_array(),
+        "object" => val.is_object(),
+        "number" => val.is_number(),
+        "integer" => {
+            val.is_i64()
+                || val.is_u64()
+                || val
+                    .as_f64()
+                    .is_some_and(|f| f.is_finite() && f.fract() == 0.0)
+        }
+        _ => true,
+    }
+}
+
+fn schema_node_unsatisfiable<'a>(
+    root: &'a serde_json::Value,
+    node: &SchemaNode<'a>,
+    depth: usize,
+) -> bool {
+    schema_nodes_unsatisfiable(root, std::slice::from_ref(node), depth)
+}
+
+fn schema_nodes_unsatisfiable<'a>(
+    root: &'a serde_json::Value,
+    nodes: &[SchemaNode<'a>],
+    depth: usize,
+) -> bool {
+    let Some(objs) = effective_nodes(root, nodes) else {
+        return true;
+    };
+    if objs.is_empty() {
+        return false;
+    }
+    if objs.iter().any(|eff| {
+        eff.map.get("not") == Some(&serde_json::Value::Bool(true))
+            || eff
+                .map
+                .get("not")
+                .and_then(|v| v.as_object())
+                .is_some_and(serde_json::Map::is_empty)
+    }) {
+        return true;
+    }
+    let obj_dead = objs_object_unsatisfiable(root, &objs);
+    let arr_dead = objs_array_unsatisfiable(root, &objs, depth);
+    if let Some(mut allowed) = objs_allowed_types(&objs) {
+        if obj_dead {
+            allowed.retain(|t| *t != "object");
+        }
+        if arr_dead {
+            allowed.retain(|t| *t != "array");
+        }
+        if allowed.is_empty() {
+            return true;
+        }
+        for eff in &objs {
+            if let Some(c) = eff.map.get("const")
+                && !allowed.iter().any(|t| value_matches_json_type_local(c, t))
+            {
+                return true;
+            }
+            if let Some(en) = eff.map.get("enum").and_then(|v| v.as_array())
+                && (en.is_empty()
+                    || !en
+                        .iter()
+                        .any(|v| allowed.iter().any(|t| value_matches_json_type_local(v, t))))
+            {
+                return true;
+            }
+        }
+    } else {
+        for eff in &objs {
+            if let Some(en) = eff.map.get("enum").and_then(|v| v.as_array())
+                && en.is_empty()
+            {
+                return true;
+            }
+        }
+    }
+    if depth < 4 {
+        for eff in &objs {
+            for kw in ["oneOf", "anyOf"] {
+                if let Some(branches) = eff.map.get(kw).and_then(|v| v.as_array())
+                    && !branches.is_empty()
+                    && branches.iter().enumerate().all(|(i, b)| {
+                        let b_node = SchemaNode::child(
+                            b,
+                            format!("{}/{kw}/{i}", eff.pointer),
+                            &eff.resource_ptr,
+                        );
+                        schema_node_unsatisfiable(root, &b_node, depth + 1)
+                    })
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn is_pure_null_schema<'a>(root: &'a serde_json::Value, node: &SchemaNode<'a>) -> bool {
     let Some(objs) = effective_nodes(root, std::slice::from_ref(node)) else {
         return false;
@@ -7333,20 +7692,16 @@ fn is_pure_null_schema<'a>(root: &'a serde_json::Value, node: &SchemaNode<'a>) -
     }) {
         return true;
     }
-    if objs_object_unsatisfiable(root, &objs)
-        && objs.iter().any(|eff| {
-            eff.map
-                .get("type")
-                .and_then(|v| v.as_array())
-                .is_some_and(|arr| {
-                    arr.iter().any(|t| t.as_str() == Some("null"))
-                        && arr
-                            .iter()
-                            .all(|t| matches!(t.as_str(), Some("null" | "object")))
-                })
-        })
-    {
-        return true;
+    if let Some(mut allowed) = objs_allowed_types(&objs) {
+        if objs_object_unsatisfiable(root, &objs) {
+            allowed.retain(|t| *t != "object");
+        }
+        if objs_array_unsatisfiable(root, &objs, 0) {
+            allowed.retain(|t| *t != "array");
+        }
+        if !allowed.is_empty() && allowed.iter().all(|t| *t == "null") {
+            return true;
+        }
     }
     false
 }
@@ -10662,6 +11017,24 @@ fn convert_leaf(value: &mut Value, ty: &str, unit: Option<&str>) -> Result<(), S
     let span = value.span();
     let err = |e: nu_protocol::ShellError| e.to_string();
     *value = match (ty, unit) {
+        ("int", None) => match value {
+            Value::Int { .. } => value.clone(),
+            Value::Float { val, .. } => {
+                const MIN_I64_F64: f64 = i64::MIN as f64;
+                const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+                let f = *val;
+                if !f.is_finite() || f.fract() != 0.0 {
+                    return Err(format!("expected integer, got float {f}"));
+                }
+                if !(MIN_I64_F64..TWO_POW_63).contains(&f) {
+                    return Err(format!(
+                        "JSON integer `{f}` is outside Nushell's exact 64-bit signed integer range"
+                    ));
+                }
+                Value::int(f as i64, span)
+            }
+            other => return Err(format!("expected int, got {}", other.get_type())),
+        },
         ("datetime", None) => {
             let text = value.as_str().map_err(err)?;
             Value::date(
@@ -15988,5 +16361,125 @@ mod tests {
         let dec_ok = decode_document(json!([i64::MAX, i64::MAX - 1]), &s_ufs).unwrap();
         assert_eq!(dec_ok.as_list().unwrap()[0].as_int().unwrap(), i64::MAX);
         assert_eq!(dec_ok.as_list().unwrap()[1].as_int().unwrap(), i64::MAX - 1);
+    }
+
+    #[test]
+    fn re_review_17_decimal_exponent_numbers_contains_pruning_and_int_normalization() {
+        // Blocker 1: Exactness check on decimal & exponent JSON numeric spellings.
+        for ok in [
+            "0",
+            "0.0",
+            "-0.0",
+            "0e0",
+            "0e400",
+            "1e20",
+            "1.5e20",
+            "-1e20",
+            "1e22",
+            "3e22",
+            "4e22",
+            "9007199254740992.0",
+            "9007199254740992e0",
+            "9223372036854775808.0",
+            "0.1",
+            "3.14",
+            "1e-5",
+            "-0.25",
+            "1.5",
+            "1.0000000000000002",
+            "5e-324",
+            r#"{"s": "9007199254740993.0", "esc": "a\\", "ok": 1}"#,
+        ] {
+            assert!(
+                check_raw_json_integers(ok).is_ok(),
+                "expected exact/valid JSON number to pass: {ok}"
+            );
+        }
+        for bad in [
+            "9007199254740993.0",
+            "9007199254740993e0",
+            "9223372036854775809.0",
+            "9223372036854775809e0",
+            "-9007199254740993.0",
+            "9.007199254740993e15",
+            "9007199254740992.5",
+            "1e-400",
+            "1e400",
+            "1e23",
+            "5e22",
+            "[9223372036854775808.0,9223372036854775809.0]",
+            r#"{"esc": "a\\", "bad": 9007199254740993.0}"#,
+        ] {
+            assert!(
+                check_raw_json_integers(bad).is_err(),
+                "expected lossy/overflowing JSON number to reject: {bad}"
+            );
+        }
+
+        // Blocker 2: Contradictory `contains` nullable array branches in `oneOf`/`anyOf` round-trip
+        // cleanly through decode + encode, honoring exact integer `x-nu` checks.
+        for schema in [
+            json!({
+                "oneOf": [
+                    {"type": ["array", "null"], "contains": false},
+                    {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+                ]
+            }),
+            json!({
+                "anyOf": [
+                    {"type": ["array", "null"], "contains": {"type": "string"}, "minContains": 3, "maxContains": 2},
+                    {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+                ]
+            }),
+            json!({
+                "oneOf": [
+                    {"type": ["array", "null"], "contains": {"type": "array", "contains": false}},
+                    {"type": "integer", "x-nu": {"type": "duration", "unit": "ms"}}
+                ]
+            }),
+        ] {
+            let s = nushell_schema::shape_of(&schema).unwrap();
+            assert!(decode_document(json!(null), &s).unwrap().is_nothing());
+            assert_eq!(
+                decode_document(json!(42), &s)
+                    .unwrap()
+                    .as_duration()
+                    .unwrap(),
+                42_000_000
+            );
+            assert_eq!(
+                encode_document(&Value::test_duration(42_000_000), &s, &schema).unwrap(),
+                json!(42)
+            );
+            assert!(encode_document(&Value::test_duration(42_500_000), &s, &schema).is_err());
+            assert_eq!(
+                encode_document(&Value::nothing(Span::test_data()), &s, &schema).unwrap(),
+                json!(null)
+            );
+        }
+
+        // Blocker 3: Integer normalization converts exact integral floats to `int` and rejects
+        // `9223372036854775808.0` (`2^63`).
+        let int_schema = json!({"type": "integer"});
+        let s_int = nushell_schema::shape_of(&int_schema).unwrap();
+        assert_eq!(
+            decode_document(json!(1.0), &s_int)
+                .unwrap()
+                .as_int()
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            decode_document(json!(-9_223_372_036_854_775_808.0_f64), &s_int)
+                .unwrap()
+                .as_int()
+                .unwrap(),
+            i64::MIN
+        );
+        assert!(decode_document(json!(9_223_372_036_854_775_808.0_f64), &s_int).is_err());
+        assert_eq!(
+            encode_document(&Value::test_int(1), &s_int, &int_schema).unwrap(),
+            json!(1)
+        );
     }
 }
