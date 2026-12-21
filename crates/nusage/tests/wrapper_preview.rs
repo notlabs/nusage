@@ -602,3 +602,92 @@ fn wrapper_preview_validates_all_variadic_positional_spellings_on_hidden_and_vis
         }
     }
 }
+
+#[test]
+fn wrapper_preview_validates_value_names_and_sigil_typed_args_on_visible_and_hidden_subcommands() {
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path();
+
+    struct Case {
+        label: &'static str,
+        arg_decl: &'static str,
+        expected_key: &'static str,
+        bad_argv: &'static [&'static str],
+        ok_argv: &'static [&'static str],
+        bad_value: &'static str,
+    }
+    let cases = [
+        Case {
+            label: "single_value_name",
+            arg_decl: r#"arg (int)"<limit>" { value_names "COUNT" }"#,
+            expected_key: "count",
+            bad_argv: &["sentinel", "nope"],
+            ok_argv: &["sentinel", "7"],
+            bad_value: "nope",
+        },
+        Case {
+            label: "multiple_value_names",
+            arg_decl: r#"arg (int)"<pair>" { value_names "FROM" "TO" }"#,
+            expected_key: "from",
+            bad_argv: &["sentinel", "1", "nope"],
+            ok_argv: &["sentinel", "1", "2"],
+            bad_value: "nope",
+        },
+        Case {
+            label: "sigil_prop_and_value_names",
+            arg_decl: r#"arg (int)"[@rev]" sigil="@" { value_names "REV" }"#,
+            expected_key: "rev",
+            bad_argv: &["sentinel", "@nope"],
+            ok_argv: &["sentinel", "@7"],
+            bad_value: "nope",
+        },
+        Case {
+            label: "sigil_child_and_value_names",
+            arg_decl: r#"arg (int)"[@rev]" { sigil "@"; value_names "REV" }"#,
+            expected_key: "rev",
+            bad_argv: &["sentinel", "@nope"],
+            ok_argv: &["sentinel", "@7"],
+            bad_value: "nope",
+        },
+    ];
+
+    for Case {
+        label,
+        arg_decl,
+        expected_key,
+        bad_argv,
+        ok_argv,
+        bad_value,
+    } in cases
+    {
+        for (visibility, hide_attr) in [("visible", ""), ("hidden", " hide=#true")] {
+            let spec_name = format!("vn-{label}-{visibility}.usage.kdl");
+            std::fs::write(
+                dir.join(&spec_name),
+                format!(
+                    "name \"echo\"\nbin \"echo\"\ncmd \"sentinel\"{hide_attr} {{\n    {arg_decl}\n}}\n"
+                ),
+            )
+            .unwrap();
+
+            let bad = preview(dir, &spec_name, &[], bad_argv);
+            assert_eq!(bad["valid"], false, "{label} ({visibility}): {bad}");
+            let issue = bad["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["code"] == "invalid_type")
+                .unwrap_or_else(|| panic!("{label} ({visibility}): missing invalid_type in {bad}"));
+            assert_eq!(
+                issue["path"],
+                json!(["args", expected_key]),
+                "{label} ({visibility}): {issue}"
+            );
+            assert_eq!(issue["expected"], "int", "{label} ({visibility}): {issue}");
+            assert_eq!(issue["value"], bad_value, "{label} ({visibility}): {issue}");
+
+            let ok = preview(dir, &spec_name, &[], ok_argv);
+            assert_eq!(ok["valid"], true, "{label} ({visibility}): {ok}");
+        }
+    }
+}

@@ -129,6 +129,7 @@ struct Trace {
     result: Result<ParseOutput, Vec<TokenBinding>>,
     refused: Option<String>,
     mount: Option<String>,
+    live: bool,
 }
 
 impl Trace {
@@ -136,6 +137,15 @@ impl Trace {
         argv: &[String],
         parser: impl Fn() -> usage::parse::Parser<'a>,
         missing: impl FnOnce(&str) -> Diagnostic,
+    ) -> Self {
+        Self::read_with_mode(argv, parser, missing, false)
+    }
+
+    fn read_with_mode<'a>(
+        argv: &[String],
+        parser: impl Fn() -> usage::parse::Parser<'a>,
+        missing: impl FnOnce(&str) -> Diagnostic,
+        live: bool,
     ) -> Self {
         // A hard refusal may leave just the tokens, or a partial parse before fallbacks.
         // A completed parse can still carry diagnostics, e.g. a group conflict.
@@ -156,6 +166,7 @@ impl Trace {
             result,
             refused,
             mount,
+            live,
         }
     }
 
@@ -180,6 +191,7 @@ impl Trace {
             result,
             refused,
             mount,
+            live,
         } = self;
         let fallbacks_applied = refused.is_none() && mount.is_none();
         pending.extend(mount.map(crate::route::Pending::Mount));
@@ -266,7 +278,7 @@ impl Trace {
             diagnostics.push(diagnostics::issue("binding", "error", &why));
             errors.push(why);
         }
-        if let Some(out) = parsed {
+        if !live && let Some(out) = parsed {
             pending.extend(crate::route::pending_argv(out));
         }
         pending.sort();

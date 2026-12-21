@@ -1509,12 +1509,12 @@ let payload = (1..33 | each { "{_tag: Err" } | str join (char nl))
         assert_eq!(fin_flood["exit_code"], exit_code, "{label}: {fin_flood}");
     }
 
-    // Blocker 2 exact reproducer: 1,000,000 bytes of `"{_tag: Err\n"` + invalid UTF-8 `0x[ff 7d]`
-    // exiting 3 must classify in linear time as ordinary `exited` (never quadratic).
+    // Blocker 2 exact reproducer: 1,000,000 bytes of `"{_tag: Err\n"` + raw invalid UTF-8
+    // `0x[ff 7d]` exiting 3 must classify in linear time as ordinary `exited` (never quadratic).
     let Some((_dir_bad_utf8, mut cmd_bad_utf8)) = project(
         "invalid-utf8-flood-3",
         r#"let prefix = (1..90910 | each { "{_tag: Err" } | str join (char nl) | str substring 0..<1000000 | encode utf8)
-($prefix ++ 0x[ff 7d]) | print -e -n
+($prefix ++ 0x[ff 7d]) | print -e -n --raw
 exit 3"#,
     ) else {
         return;
@@ -1528,16 +1528,22 @@ exit 3"#,
         "invalid-UTF-8 flood delayed completion: {elapsed:?}"
     );
     let evs_bad_utf8 = events(&out_bad_utf8.stdout);
+    let bad_utf8_stderr = stream(&evs_bad_utf8, "stderr");
+    assert_eq!(bad_utf8_stderr.len(), 1_000_002);
+    assert!(
+        bad_utf8_stderr.ends_with(&[0xff, 0x7d]),
+        "expected raw non-UTF-8 suffix [0xff, 0x7d] on stderr"
+    );
     let fin_bad_utf8 = evs_bad_utf8.last().unwrap();
     assert_eq!(fin_bad_utf8["reason"], "exited", "{fin_bad_utf8}");
     assert_eq!(fin_bad_utf8["failure"]["kind"], "exit", "{fin_bad_utf8}");
 
-    // Binary garbage BEFORE a valid trailing NUON typed error must still classify as `typed_error`.
+    // Raw binary garbage BEFORE a valid trailing NUON typed error must still classify as `typed_error`.
     let Some((_dir_bin_before, mut cmd_bin_before)) = project(
         "typed-err-nuon-after-binary",
         r#"#USAGE output (int)"nuon" default=#true
 #NUSAGE nusage-error ("string")"Fail"
-0x[ff fe 80 c3 0a] | print -e -n
+0x[ff fe 80 c3 0a] | print -e -n --raw
 {_tag: "Err", error: {_tag: "Fail", data: "after binary"}}"#,
     ) else {
         return;
@@ -1545,6 +1551,12 @@ exit 3"#,
     let out_bin_before = cmd_bin_before.arg("run.nu").output().unwrap();
     assert_eq!(out_bin_before.status.code(), Some(3), "{out_bin_before:?}");
     let evs_bin_before = events(&out_bin_before.stdout);
+    let bin_before_stderr = stream(&evs_bin_before, "stderr");
+    assert!(
+        bin_before_stderr.starts_with(&[0xff, 0xfe, 0x80, 0xc3, 0x0a]),
+        "expected raw binary prefix [0xff, 0xfe, 0x80, 0xc3, 0x0a] on stderr, got {:?}",
+        &bin_before_stderr[..bin_before_stderr.len().min(32)]
+    );
     let fin_bin_before = evs_bin_before.last().unwrap();
     assert_eq!(fin_bin_before["reason"], "typed_error", "{fin_bin_before}");
     assert_eq!(
@@ -1589,31 +1601,75 @@ print -e "broken diagnostic \" and { and ' before envelope"
     assert_eq!(fin_quotes["reason"], "typed_error", "{fin_quotes}");
     assert_eq!(fin_quotes["failure"]["kind"], "typed_error", "{fin_quotes}");
 
-    // Hand-emitted NUON envelopes using single-quoted and raw-string literals exiting 3.
-    for (label, envelope) in [
+    // Hand-emitted NUON envelopes using single-quoted, raw strings (including embedded
+    // `r##'` openers), Nu `#` comments, and prose/brace noise before the envelope.
+    for (label, body, expected_reason, expected_failure_kind) in [
         (
             "nuon-single-quoted-literal",
-            r#"{_tag: Err, error: {_tag: Fail, data: 'single } quote'}}"#,
+            r#"print -e 'noise " with { unmatched'
+print -e r##'{_tag: Err, error: {_tag: Fail, data: 'single } quote'}}'##
+exit 3"#,
+            "typed_error",
+            "typed_error",
         ),
         (
             "nuon-raw-string-literal",
-            r#"{_tag: Err, error: {_tag: Fail, data: r#'raw " } ' string'#}}"#,
+            r#"print -e 'noise " with { unmatched'
+print -e r##'{_tag: Err, error: {_tag: Fail, data: r#'raw " } ' string'#}}'##
+exit 3"#,
+            "typed_error",
+            "typed_error",
+        ),
+        (
+            "nuon-raw-string-embedded-opener",
+            r#"print -e r####'{_tag: Err, error: {_tag: Fail, data: r##'a } r##' z'##}}'####
+exit 3"#,
+            "typed_error",
+            "typed_error",
+        ),
+        (
+            "nuon-trailing-comment",
+            r#"print -e '{_tag: Err, error: {_tag: Fail, data: "ok"}} # trailing'
+exit 3"#,
+            "typed_error",
+            "typed_error",
+        ),
+        (
+            "nuon-inner-comment-with-brace",
+            "print -e \"{_tag: Err, error: {_tag: Fail, data: ok # } comment\n}}\"\nexit 3",
+            "typed_error",
+            "typed_error",
+        ),
+        (
+            "nuon-prose-apostrophe-before-envelope",
+            "print -e \"warning: can't read\"\nprint -e '{_tag: Err, error: {_tag: Fail, data: \"ok\"}}'\nexit 3",
+            "typed_error",
+            "typed_error",
+        ),
+        (
+            "nuon-open-brace-apostrophe-before-envelope",
+            "print -e \"{ can't\"\nprint -e '{_tag: Err, error: {_tag: Fail, data: \"ok\"}}'\nexit 3",
+            "typed_error",
+            "typed_error",
+        ),
+        (
+            "nuon-garbage-with-commented-envelope",
+            r#"print -e '{_tag: Err, garbage: 123} # {_tag: Err, error: {_tag: Fail, data: "ok"}}'
+exit 3"#,
+            "exited",
+            "exit",
         ),
     ] {
-        let body = format!(
-            "print -e 'noise \" with {{ unmatched'\nprint -e r##'{}'##\nexit 3",
-            envelope
-        );
-        let Some((_dir_lit, mut cmd_lit)) = project(label, &body) else {
+        let Some((_dir_lit, mut cmd_lit)) = project(label, body) else {
             return;
         };
         let out_lit = cmd_lit.arg("run.nu").output().unwrap();
         assert_eq!(out_lit.status.code(), Some(3), "{label}: {out_lit:?}");
         let evs_lit = events(&out_lit.stdout);
         let fin_lit = evs_lit.last().unwrap();
-        assert_eq!(fin_lit["reason"], "typed_error", "{label}: {fin_lit}");
+        assert_eq!(fin_lit["reason"], expected_reason, "{label}: {fin_lit}");
         assert_eq!(
-            fin_lit["failure"]["kind"], "typed_error",
+            fin_lit["failure"]["kind"], expected_failure_kind,
             "{label}: {fin_lit}"
         );
     }
@@ -2626,4 +2682,306 @@ fn observe_binary_wrapper_validates_hidden_variadic_positional_spellings_without
         assert_eq!(stream(&evs, "stdout"), b"ls 1 2\n", "{spelling}");
         assert!(dir.join("invoked").exists(), "{spelling}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn observe_binary_wrapper_validates_value_names_and_sigil_args_without_spawning() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let bin_dir = dir.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let fake = bin_dir.join("vntool");
+    fs::write(
+        &fake,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\"\nprintf 'ran' > invoked\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path = std::env::join_paths(
+        std::iter::once(bin_dir).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+
+    struct Case {
+        label: &'static str,
+        arg_decl: &'static str,
+        bad_argv: &'static [&'static str],
+        ok_argv: &'static [&'static str],
+        expected_stdout: &'static [u8],
+    }
+    let cases = [
+        Case {
+            label: "single_value_name",
+            arg_decl: r#"arg (int)"<limit>" { value_names "COUNT" }"#,
+            bad_argv: &["sentinel", "nope"],
+            ok_argv: &["sentinel", "7"],
+            expected_stdout: b"sentinel 7\n",
+        },
+        Case {
+            label: "multiple_value_names",
+            arg_decl: r#"arg (int)"<pair>" { value_names "FROM" "TO" }"#,
+            bad_argv: &["sentinel", "1", "nope"],
+            ok_argv: &["sentinel", "1", "2"],
+            expected_stdout: b"sentinel 1 2\n",
+        },
+        Case {
+            label: "sigil_prop_and_value_names",
+            arg_decl: r#"arg (int)"[@rev]" sigil="@" { value_names "REV" }"#,
+            bad_argv: &["sentinel", "@nope"],
+            ok_argv: &["sentinel", "@7"],
+            expected_stdout: b"sentinel @7\n",
+        },
+        Case {
+            label: "sigil_child_and_value_names",
+            arg_decl: r#"arg (int)"[@rev]" { sigil "@"; value_names "REV" }"#,
+            bad_argv: &["sentinel", "@nope"],
+            ok_argv: &["sentinel", "@7"],
+            expected_stdout: b"sentinel @7\n",
+        },
+    ];
+
+    for Case {
+        label,
+        arg_decl,
+        bad_argv,
+        ok_argv,
+        expected_stdout,
+    } in cases
+    {
+        for (visibility, hide_attr) in [("visible", ""), ("hidden", " hide=#true")] {
+            let spec_name = format!("vn-{label}-{visibility}.usage.kdl");
+            fs::write(
+                dir.join(&spec_name),
+                format!(
+                    "name \"vntool\"\nbin \"vntool\"\ncmd \"sentinel\"{hide_attr} {{\n    {arg_decl}\n}}\n"
+                ),
+            )
+            .unwrap();
+
+            let _ = fs::remove_file(dir.join("invoked"));
+            let bad = Command::new(env!("CARGO_BIN_EXE_nus"))
+                .current_dir(dir)
+                .env("PATH", &path)
+                .args(["observe", &spec_name, "--"])
+                .args(bad_argv)
+                .output()
+                .unwrap();
+            assert_eq!(
+                bad.status.code(),
+                Some(1),
+                "{label} ({visibility}): {bad:?}"
+            );
+            let lines: Vec<Value> = std::str::from_utf8(&bad.stdout)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(lines.len(), 1, "{label} ({visibility}): {lines:?}");
+            assert_eq!(
+                lines[0]["reason"], "validation",
+                "{label} ({visibility}): {:?}",
+                lines[0]
+            );
+            assert_eq!(
+                lines[0]["failure"]["kind"], "validation",
+                "{label} ({visibility}): {:?}",
+                lines[0]
+            );
+            assert!(
+                !dir.join("invoked").exists(),
+                "{label} ({visibility}): invalid value_names typed arg must never spawn binary"
+            );
+
+            let _ = fs::remove_file(dir.join("invoked"));
+            let ok = Command::new(env!("CARGO_BIN_EXE_nus"))
+                .current_dir(dir)
+                .env("PATH", &path)
+                .args(["observe", &spec_name, "--"])
+                .args(ok_argv)
+                .output()
+                .unwrap();
+            assert!(ok.status.success(), "{label} ({visibility}): {ok:?}");
+            let evs = events(&ok.stdout);
+            assert_eq!(
+                stream(&evs, "stdout"),
+                expected_stdout,
+                "{label} ({visibility})"
+            );
+            assert!(dir.join("invoked").exists(), "{label} ({visibility})");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn observe_binary_wrapper_enforces_live_dynamic_choices_for_direct_and_draft_runs() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let bin_dir = dir.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let fake = bin_dir.join("choicetool");
+    fs::write(
+        &fake,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\"\nprintf 'ran' > invoked\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path = std::env::join_paths(
+        std::iter::once(bin_dir).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+
+    for (visibility, hide_attr) in [("visible", ""), ("hidden", " hide=#true")] {
+        let spec_name = format!("choices-{visibility}.usage.kdl");
+        fs::write(
+            dir.join(&spec_name),
+            format!(
+                "name \"choicetool\"\nbin \"choicetool\"\ncmd \"sentinel\"{hide_attr} {{\n    arg \"<item>\" {{ choices run=\"echo allowed\" }}\n}}\n"
+            ),
+        )
+        .unwrap();
+
+        // 1. Direct `nus observe` rejects invalid dynamic choice without spawning binary.
+        let _ = fs::remove_file(dir.join("invoked"));
+        let bad_direct = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .current_dir(dir)
+            .env("PATH", &path)
+            .args(["observe", &spec_name, "--", "sentinel", "nope"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            bad_direct.status.code(),
+            Some(1),
+            "{visibility} direct bad: {bad_direct:?}"
+        );
+        let lines: Vec<Value> = std::str::from_utf8(&bad_direct.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 1, "{visibility} direct bad: {lines:?}");
+        assert_eq!(lines[0]["reason"], "validation", "{lines:?}");
+        assert_eq!(lines[0]["failure"]["kind"], "validation", "{lines:?}");
+        assert!(
+            !dir.join("invoked").exists(),
+            "{visibility}: invalid dynamic choice must never spawn binary"
+        );
+
+        // 2. Direct `nus observe` accepts valid dynamic choice and spawns binary.
+        let _ = fs::remove_file(dir.join("invoked"));
+        let ok_direct = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .current_dir(dir)
+            .env("PATH", &path)
+            .args(["observe", &spec_name, "--", "sentinel", "allowed"])
+            .output()
+            .unwrap();
+        assert!(
+            ok_direct.status.success(),
+            "{visibility} direct ok: {ok_direct:?}"
+        );
+        let evs = events(&ok_direct.stdout);
+        assert_eq!(stream(&evs, "stdout"), b"sentinel allowed\n");
+        assert!(dir.join("invoked").exists(), "{visibility} direct ok");
+
+        // 3. Draft replay for visible command rejects invalid choice and accepts valid choice.
+        if visibility == "visible" {
+            let explain_bad = Command::new(env!("CARGO_BIN_EXE_nus"))
+                .current_dir(dir)
+                .env("PATH", &path)
+                .args(["explain", &spec_name, "--", "sentinel", "nope"])
+                .output()
+                .unwrap();
+            assert!(explain_bad.status.success(), "{explain_bad:?}");
+            let bad_report: Value = serde_json::from_slice(&explain_bad.stdout).unwrap();
+            assert!(bad_report["valid"].is_null(), "{bad_report}");
+            let bad_draft = bad_report["draft"].to_string();
+            assert!(!bad_report["draft"].is_null(), "{bad_report}");
+
+            let _ = fs::remove_file(dir.join("invoked"));
+            let replay_bad = Command::new(env!("CARGO_BIN_EXE_nus"))
+                .current_dir(dir)
+                .env("PATH", &path)
+                .args(["observe", "--draft-json", &bad_draft, &spec_name])
+                .output()
+                .unwrap();
+            assert_eq!(replay_bad.status.code(), Some(1), "{replay_bad:?}");
+            let lines: Vec<Value> = std::str::from_utf8(&replay_bad.stdout)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert_eq!(lines[0]["reason"], "validation", "{lines:?}");
+            assert_eq!(lines[0]["failure"]["kind"], "validation", "{lines:?}");
+            assert!(
+                !dir.join("invoked").exists(),
+                "draft replay with invalid dynamic choice must never spawn binary"
+            );
+
+            let explain_ok = Command::new(env!("CARGO_BIN_EXE_nus"))
+                .current_dir(dir)
+                .env("PATH", &path)
+                .args(["explain", &spec_name, "--", "sentinel", "allowed"])
+                .output()
+                .unwrap();
+            assert!(explain_ok.status.success(), "{explain_ok:?}");
+            let ok_report: Value = serde_json::from_slice(&explain_ok.stdout).unwrap();
+            assert!(ok_report["valid"].is_null(), "{ok_report}");
+            let ok_draft = ok_report["draft"].to_string();
+
+            let _ = fs::remove_file(dir.join("invoked"));
+            let replay_ok = Command::new(env!("CARGO_BIN_EXE_nus"))
+                .current_dir(dir)
+                .env("PATH", &path)
+                .args(["observe", "--draft-json", &ok_draft, &spec_name])
+                .output()
+                .unwrap();
+            assert!(replay_ok.status.success(), "{replay_ok:?}");
+            let evs = events(&replay_ok.stdout);
+            assert_eq!(stream(&evs, "stdout"), b"sentinel allowed\n");
+            assert!(dir.join("invoked").exists());
+        }
+    }
+
+    // 4. Failing dynamic choice provider refuses to spawn the binary.
+    fs::write(
+        dir.join("failing-choices.usage.kdl"),
+        r#"name "choicetool"
+bin "choicetool"
+cmd "sentinel" {
+    arg "<item>" { choices run="exit 1" }
+}
+"#,
+    )
+    .unwrap();
+    let _ = fs::remove_file(dir.join("invoked"));
+    let failing = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(dir)
+        .env("PATH", &path)
+        .args([
+            "observe",
+            "failing-choices.usage.kdl",
+            "--",
+            "sentinel",
+            "any",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(failing.status.code(), Some(1), "{failing:?}");
+    let lines: Vec<Value> = std::str::from_utf8(&failing.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["reason"], "validation", "{lines:?}");
+    assert!(
+        !dir.join("invoked").exists(),
+        "failing dynamic choice provider must never spawn binary"
+    );
 }

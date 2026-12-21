@@ -65,15 +65,52 @@ pub(crate) fn wrapper(
     args: &[String],
     facts: &SpecContext,
 ) -> Result<Value, Diagnostic> {
+    wrapper_with_mode(source, overlays, mapping, args, facts, false)
+}
+
+/// Evaluate a binary wrapper with Usage's live parser enabled so strict `choices run=` providers are executed before spawning the wrapped binary.
+pub(crate) fn wrapper_live(
+    source: &Path,
+    overlays: &[PathBuf],
+    mapping: Option<&Path>,
+    args: &[String],
+    facts: &SpecContext,
+) -> Result<Value, Diagnostic> {
+    wrapper_with_mode(source, overlays, mapping, args, facts, true)
+}
+
+fn wrapper_with_mode(
+    source: &Path,
+    overlays: &[PathBuf],
+    mapping: Option<&Path>,
+    args: &[String],
+    facts: &SpecContext,
+    live: bool,
+) -> Result<Value, Diagnostic> {
     let mut assembled = declarations(source, overlays, mapping, facts)?;
+    if live {
+        crate::route::prepare_choices(&mut assembled, true);
+    }
     let mut argv = vec![assembled.spec.bin.clone()];
     argv.extend_from_slice(args);
     let original = argv.clone();
     let read = |spec: &usage::Spec, words: &[String]| {
-        Trace::read(
+        Trace::read_with_mode(
             words,
-            || facts.offline_parser(spec),
+            || {
+                if live {
+                    let parser = usage::parse::Parser::new(spec);
+                    if facts.mount_outputs.is_empty() {
+                        parser
+                    } else {
+                        parser.with_mount_outputs(facts.mount_outputs.clone().into_iter().collect())
+                    }
+                } else {
+                    facts.offline_parser(spec)
+                }
+            },
             |run| Diagnostic::new(source, format!("unresolved mount `{run}`")),
+            live,
         )
     };
     let mut trace = read(&assembled.spec, &argv);

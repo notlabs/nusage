@@ -100,6 +100,7 @@ pub(crate) fn prepare_protocol_wrapper(
     let mut assembled =
         crate::explain::wrapper::model_declarations(source, overlays, Some(mapping), &live_facts)
             .map_err(|e| e.to_string())?;
+    crate::route::prepare_choices(&mut assembled, true);
     let parsed = usage::parse::Parser::new(&assembled.spec)
         .parse(argv)
         .map_err(|e| e.to_string())?;
@@ -377,17 +378,14 @@ impl StderrTail {
 
     fn is_typed_error_envelope(&mut self) -> bool {
         let trimmed = self.tail.make_contiguous().trim_ascii_end();
-        if !trimmed.ends_with(b"}") {
-            return false;
-        }
         let utf8_tail = longest_valid_utf8_suffix(trimmed);
-        if !utf8_tail.ends_with('}') {
+        if !utf8_tail.as_bytes().contains(&b'}') {
             return false;
         }
-        let Some(start) = trailing_record_start(utf8_tail) else {
+        let Some((start, end)) = trailing_record_span(utf8_tail) else {
             return false;
         };
-        let candidate = &utf8_tail[start..];
+        let candidate = &utf8_tail[start..end];
         match try_typed_error_json(candidate) {
             Some(matched) => matched,
             None => is_typed_error_nuon(candidate),
@@ -427,112 +425,252 @@ fn longest_valid_utf8_suffix(bytes: &[u8]) -> &str {
     std::str::from_utf8(&bytes[pos..]).unwrap_or("")
 }
 
-fn is_raw_string_opener_boundary(bytes: &[u8], r_idx: usize) -> bool {
-    r_idx == 0
-        || matches!(
-            bytes[r_idx - 1],
-            b' ' | b'\t' | b'\n' | b'\r' | b':' | b',' | b'[' | b'{' | b';'
-        )
+const MAX_ENVELOPE_SCAN_RESTARTS: usize = 4;
+
+fn is_raw_string_opener_boundary(bytes: &[u8], start: usize, r_idx: usize) -> bool {
+    r_idx == start
+        || bytes[r_idx - 1].is_ascii_whitespace()
+        || matches!(bytes[r_idx - 1], b':' | b',' | b'[' | b'{' | b'(' | b';')
 }
 
-/// Locate the opening `{` of the trailing balanced JSON/NUON record in one O(N) backward scan.
-///
-/// Skips double-quoted (`"..."`), single-quoted (`'...'`), backtick-quoted (`` `...` ``), and NUON raw (`r#...'...'#...`) strings while tracking `{` / `}` depth, stopping immediately when depth returns to zero without inspecting earlier stderr lines.
-fn trailing_record_start(text: &str) -> Option<usize> {
-    let bytes = text.as_bytes();
-    if !bytes.ends_with(b"}") {
-        return None;
+fn is_at_line_start(bytes: &[u8], start: usize, pos: usize) -> bool {
+    let mut i = pos;
+    while i > start {
+        i -= 1;
+        match bytes[i] {
+            b'\n' | b'\r' => return true,
+            b' ' | b'\t' => continue,
+            _ => return false,
+        }
     }
-    let mut i = bytes.len();
-    let mut depth = 0usize;
-    while i > 0 {
-        match bytes[i - 1] {
-            b'}' => {
-                depth += 1;
-                i -= 1;
+    true
+}
+
+fn next_line_start(bytes: &[u8], after: usize) -> Option<usize> {
+    let mut i = after;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            return (i + 1 < bytes.len()).then_some(i + 1);
+        }
+        if bytes[i] == b'\r' {
+            let next = if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i + 2
+            } else {
+                i + 1
+            };
+            return (next < bytes.len()).then_some(next);
+        }
+        i += 1;
+    }
+    None
+}
+
+enum ForwardScan {
+    Candidate { start: usize, end: usize },
+    RestartAfter(usize),
+    NoMatch,
+}
+
+/// Forward stack-based NUON/JSON lexer over `bytes[start..]` in one strict O(N) pass.
+///
+/// Tracks `{`/`}` nesting, skips Nu `# ...` line comments (start-of-input or preceded by ASCII whitespace) everywhere outside strings, ignores bare prose quotes while `open_stack` is empty, and lexes `"..."`, `'...'`, `` `...` ``, and `r#*'...'#*` raw strings strictly left-to-right inside `{...}` so embedded raw-string openers, quotes, and `}` characters never disrupt matching.
+fn scan_trailing_record_from(bytes: &[u8], start: usize) -> ForwardScan {
+    let mut open_stack: Vec<usize> = Vec::new();
+    let mut last_closed: Option<(usize, usize)> = None;
+    let mut trailing_non_ws = false;
+    let mut current_group_multiline_string: Option<usize> = None;
+
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Nu/NUON line comment: `#` at start of scan or preceded by ASCII whitespace.
+        if b == b'#' && (i == start || bytes[i - 1].is_ascii_whitespace()) {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
             }
-            b'{' => {
-                depth = depth.checked_sub(1)?;
-                i -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'{' {
+            if open_stack.is_empty() {
+                current_group_multiline_string = None;
             }
+            open_stack.push(i);
+            trailing_non_ws = true;
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            if let Some(open) = open_stack.pop() {
+                last_closed = Some((open, i + 1));
+                trailing_non_ws = false;
+            } else {
+                trailing_non_ws = true;
+            }
+            i += 1;
+            continue;
+        }
+        // Any non-whitespace, non-comment token after a closed record invalidates it as trailing.
+        trailing_non_ws = true;
+        if open_stack.is_empty() {
+            // Outside `{...}`: ignore bare prose quotes such as `warning: can't read`.
+            i += 1;
+            continue;
+        }
+
+        // Inside `{...}` (`!open_stack.is_empty()`): lex NUON/JSON string literals left-to-right.
+        match b {
             b'"' => {
-                let mut j = i - 1;
-                let mut found = None;
-                while j > 0 {
-                    j -= 1;
-                    if bytes[j] == b'"' {
-                        let mut k = j;
-                        while k > 0 && bytes[k - 1] == b'\\' {
-                            k -= 1;
+                let open_pos = i;
+                i += 1;
+                let mut crossed_nl = false;
+                let mut closed = false;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\\' => {
+                            if i + 1 < bytes.len() {
+                                if bytes[i + 1] == b'\n' || bytes[i + 1] == b'\r' {
+                                    crossed_nl = true;
+                                }
+                                i += 2;
+                            } else {
+                                i += 1;
+                                break;
+                            }
                         }
-                        if (j - k).is_multiple_of(2) {
-                            found = Some(j);
+                        b'"' => {
+                            i += 1;
+                            closed = true;
                             break;
                         }
-                        // Skip the scanned backslash run so every byte is visited at most once.
-                        j = k;
+                        b'\n' | b'\r' => {
+                            crossed_nl = true;
+                            i += 1;
+                        }
+                        _ => i += 1,
                     }
                 }
-                i = found?;
+                if crossed_nl && current_group_multiline_string.is_none() {
+                    current_group_multiline_string = Some(open_pos);
+                }
+                if !closed {
+                    return ForwardScan::RestartAfter(
+                        current_group_multiline_string.unwrap_or(open_pos),
+                    );
+                }
             }
-            b'\'' => {
-                let mut j = i - 1;
-                let mut found = None;
-                while j > 0 {
-                    j -= 1;
-                    if bytes[j] == b'\'' {
-                        found = Some(j);
+            b'\'' | b'`' => {
+                let quote = b;
+                let open_pos = i;
+                i += 1;
+                let mut crossed_nl = false;
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes[i] == quote {
+                        i += 1;
+                        closed = true;
                         break;
                     }
-                }
-                i = found?;
-            }
-            b'`' => {
-                let mut j = i - 1;
-                let mut found = None;
-                while j > 0 {
-                    j -= 1;
-                    if bytes[j] == b'`' {
-                        found = Some(j);
-                        break;
+                    if bytes[i] == b'\n' || bytes[i] == b'\r' {
+                        crossed_nl = true;
                     }
+                    i += 1;
                 }
-                i = found?;
+                if crossed_nl && current_group_multiline_string.is_none() {
+                    current_group_multiline_string = Some(open_pos);
+                }
+                if !closed {
+                    return ForwardScan::RestartAfter(
+                        current_group_multiline_string.unwrap_or(open_pos),
+                    );
+                }
             }
-            b'#' => {
-                let hash_end = i;
-                let mut hash_start = i - 1;
-                while hash_start > 0 && bytes[hash_start - 1] == b'#' {
-                    hash_start -= 1;
+            b'r' if is_raw_string_opener_boundary(bytes, start, i) => {
+                let open_pos = i;
+                let mut k = 0usize;
+                while i + 1 + k < bytes.len() && bytes[i + 1 + k] == b'#' {
+                    k += 1;
                 }
-                let hashes = hash_end - hash_start;
-                if hash_start > 0 && bytes[hash_start - 1] == b'\'' {
-                    // Closing delimiter `'<k#>` of a NUON raw string `r<k#>'...'<k#>`.
-                    let mut j = hash_start - 1;
-                    let mut found = None;
-                    while j > 0 {
-                        j -= 1;
-                        if bytes[j] == b'\''
-                            && j > hashes
-                            && bytes[j - hashes..j].iter().rev().all(|&b| b == b'#')
-                            && bytes[j - hashes - 1] == b'r'
-                            && is_raw_string_opener_boundary(bytes, j - hashes - 1)
-                        {
-                            found = Some(j - hashes - 1);
-                            break;
+                if k > 0 && i + 1 + k < bytes.len() && bytes[i + 1 + k] == b'\'' {
+                    let mut j = i + 1 + k + 1;
+                    let mut crossed_nl = false;
+                    let mut closed = None;
+                    while j < bytes.len() {
+                        if bytes[j] == b'\'' {
+                            let mut hashes = 0usize;
+                            let mut p = j + 1;
+                            while p < bytes.len() && bytes[p] == b'#' && hashes < k {
+                                hashes += 1;
+                                p += 1;
+                            }
+                            if hashes == k {
+                                closed = Some(p);
+                                break;
+                            }
+                            // Bytes in `j + 1..p` are all `#` (never `'`), so advancing `j = p`
+                            // visits every byte at most once (strict O(N)).
+                            j = p;
+                        } else {
+                            if bytes[j] == b'\n' || bytes[j] == b'\r' {
+                                crossed_nl = true;
+                            }
+                            j += 1;
                         }
                     }
-                    i = found?;
+                    if crossed_nl && current_group_multiline_string.is_none() {
+                        current_group_multiline_string = Some(open_pos);
+                    }
+                    if let Some(end_pos) = closed {
+                        i = end_pos;
+                    } else {
+                        return ForwardScan::RestartAfter(
+                            current_group_multiline_string.unwrap_or(open_pos),
+                        );
+                    }
                 } else {
-                    i = hash_start;
+                    i += 1 + k;
                 }
             }
             _ => {
-                i -= 1;
+                i += 1;
             }
+        }
+    }
+
+    if let Some((rec_start, rec_end)) = last_closed
+        && !trailing_non_ws
+        && (open_stack.is_empty() || is_at_line_start(bytes, start, rec_start))
+    {
+        return ForwardScan::Candidate {
+            start: rec_start,
+            end: rec_end,
+        };
+    }
+    if let Some(q) = current_group_multiline_string {
+        return ForwardScan::RestartAfter(q);
+    }
+    ForwardScan::NoMatch
+}
+
+/// Locate the trailing balanced JSON/NUON record in `text` (allowing trailing whitespace and Nu `#` line comments) in strict O(N) time with at most [`MAX_ENVELOPE_SCAN_RESTARTS`] restarts.
+fn trailing_record_span(text: &str) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    for _ in 0..=MAX_ENVELOPE_SCAN_RESTARTS {
+        match scan_trailing_record_from(bytes, start) {
+            ForwardScan::Candidate { start: s, end: e } => return Some((s, e)),
+            ForwardScan::RestartAfter(q) => {
+                let next = next_line_start(bytes, q)?;
+                if next <= start {
+                    return None;
+                }
+                start = next;
+            }
+            ForwardScan::NoMatch => return None,
         }
     }
     None
@@ -2035,12 +2173,60 @@ mod tests {
                 r##"{_tag: Err, error: {_tag: Fail, data: r##'raw '# } " ' string'##}}"##,
             ),
             (
+                "raw-string-embedded-same-opener",
+                r###"{_tag: Err, error: {_tag: Fail, data: r##'a } r##' z'##}}"###,
+            ),
+            (
+                "raw-string-trailing-apostrophe",
+                r###"{_tag: Err, error: {_tag: Fail, data: r##'ends with ''##}}"###,
+            ),
+            (
+                "trailing-nuon-comment",
+                r#"{_tag: Err, error: {_tag: Fail, data: "ok"}} # trailing"#,
+            ),
+            (
+                "trailing-multiline-nuon-comments",
+                "{_tag: Err, error: {_tag: Fail, data: \"ok\"}} # trailing\n# second comment\n",
+            ),
+            (
+                "inner-nuon-comment-with-brace",
+                "{_tag: Err, error: {_tag: Fail, data: ok # } comment\n}}",
+            ),
+            (
+                "bareword-hash-not-a-comment",
+                "{_tag: Err, error: {_tag: Fail, data: foo#bar}}",
+            ),
+            (
                 "json-unicode-escape",
                 r#"{"_tag":"Err","error":{"_tag":"Fail","data":"esc \u001b } ok"}}"#,
             ),
             (
                 "unmatched-quote-in-earlier-stderr",
                 "broken diagnostic line with \" and ' and {\n{_tag: Err, error: {_tag: Fail, data: \"ok\"}}\n",
+            ),
+            (
+                "prose-apostrophe-before-envelope",
+                "warning: can't read\n{_tag: Err, error: {_tag: Fail, data: \"ok\"}}\n",
+            ),
+            (
+                "open-brace-and-apostrophe-before-envelope",
+                "{ can't\n{_tag: Err, error: {_tag: Fail, data: \"ok\"}}\n",
+            ),
+            (
+                "open-brace-and-apostrophe-before-single-quoted-envelope",
+                "{ can't\n{_tag: Err, error: {_tag: Fail, data: 'single } quote'}}\n",
+            ),
+            (
+                "open-brace-and-double-quote-before-envelope",
+                "{ broken \"\n{_tag: Err, error: {_tag: Fail, data: \"ok\"}}\n",
+            ),
+            (
+                "open-brace-and-unclosed-raw-string-before-envelope",
+                "{ r#'unclosed raw\n{_tag: Err, error: {_tag: Fail, data: \"ok\"}}\n",
+            ),
+            (
+                "many-balanced-multiline-records-then-open-brace-apostrophe",
+                "{a: \"1\n2\"}\n{a: \"1\n2\"}\n{a: \"1\n2\"}\n{a: \"1\n2\"}\n{a: \"1\n2\"}\n{ can't\n{_tag: Err, error: {_tag: Fail, data: \"ok\"}}\n",
             ),
         ] {
             let mut tail = StderrTail::new();
@@ -2050,6 +2236,76 @@ mod tests {
                 "{label}: expected typed-error envelope match for {raw:?}"
             );
         }
+
+        // Commented-out envelopes, trailing non-comment tokens, and unclosed enclosing records must NEVER match.
+        for (label, raw) in [
+            (
+                "garbage-record-with-commented-envelope",
+                r#"{_tag: Err, garbage: 123} # {_tag: Err, error: {_tag: Fail, data: "ok"}}"#,
+            ),
+            (
+                "commented-out-envelope-only",
+                r#"# {_tag: Err, error: {_tag: Fail, data: "ok"}}"#,
+            ),
+            (
+                "trailing-text-after-comment",
+                "{_tag: Err, error: {_tag: Fail, data: \"ok\"}} # comment\nextra",
+            ),
+            (
+                "hash-without-whitespace-after-close-brace",
+                r#"{_tag: Err, error: {_tag: Fail, data: "ok"}}#trailing"#,
+            ),
+            (
+                "unclosed-brace-after-valid-envelope",
+                r#"{_tag: Err, error: {_tag: Fail, data: "ok"}} { unclosed"#,
+            ),
+            (
+                "unclosed-outer-record-containing-valid-envelope-same-line",
+                r#"{_tag: Err, garbage: {_tag: Err, error: {_tag: Fail, data: "ok"}}"#,
+            ),
+            (
+                "complete-garbage-record-with-envelope-in-multiline-string",
+                "{_tag: Err, garbage: \"foo\n{_tag: Err, error: {_tag: Fail, data: 'ok'}}\"}",
+            ),
+        ] {
+            let mut tail = StderrTail::new();
+            tail.push(raw.as_bytes());
+            assert!(
+                !tail.is_typed_error_envelope(),
+                "{label}: expected non-match for {raw:?}"
+            );
+        }
+
+        // Adversarial large-hash raw string and repeated unclosed-quote lines stay strict O(N).
+        let mut big_raw = StderrTail::new();
+        let mut big_raw_bytes = Vec::with_capacity(200_010);
+        big_raw_bytes.extend_from_slice(b"{ r");
+        big_raw_bytes.resize(big_raw_bytes.len() + 50_000, b'#');
+        big_raw_bytes.push(b'\'');
+        for _ in 0..50_000 {
+            big_raw_bytes.extend_from_slice(b"'#");
+        }
+        big_raw_bytes.push(b'}');
+        big_raw.push(&big_raw_bytes);
+        let started = std::time::Instant::now();
+        assert!(!big_raw.is_typed_error_envelope());
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "large-hash raw-string flood took {:?}",
+            started.elapsed()
+        );
+
+        let mut unclosed_quote_flood = StderrTail::new();
+        let repeated_quote = b"{ '\n".repeat(200_000);
+        unclosed_quote_flood.push(&repeated_quote);
+        unclosed_quote_flood.push(b"}");
+        let started = std::time::Instant::now();
+        assert!(!unclosed_quote_flood.is_typed_error_envelope());
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "unclosed-quote flood took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

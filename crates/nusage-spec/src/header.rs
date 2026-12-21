@@ -39,6 +39,32 @@ impl Header {
     }
 }
 
+/// Canonical Usage identity parsed from a complete `arg` or `flag` KDL node (including child nodes such as `value_names`, `sigil`, and `alias`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NodeIdentity {
+    Arg { name: String },
+    Flag { name: String, long: Vec<String> },
+}
+
+fn parse_node_identity(name: &str, text: &str) -> Option<NodeIdentity> {
+    match name {
+        "arg" => {
+            let spec = text.parse::<usage::Spec>().ok()?;
+            let arg = spec.cmd.args.into_iter().next()?;
+            Some(NodeIdentity::Arg { name: arg.name })
+        }
+        "flag" => {
+            let spec = text.parse::<usage::Spec>().ok()?;
+            let flag = spec.cmd.flags.into_iter().next()?;
+            Some(NodeIdentity::Flag {
+                name: flag.name,
+                long: flag.long,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// One node of a declaration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeaderNode {
@@ -59,6 +85,8 @@ pub struct HeaderNode {
     pub decode: Option<String>,
     /// 1-based line of the file where the node starts.
     pub line: usize,
+    /// Canonical Usage identity parsed from the complete KDL node text.
+    identity: Option<NodeIdentity>,
 }
 
 impl HeaderNode {
@@ -73,6 +101,13 @@ impl HeaderNode {
     pub fn matches_flag(&self, flag: &usage::SpecFlag) -> bool {
         if self.name != "flag" {
             return false;
+        }
+        if let Some(NodeIdentity::Flag { name, long }) = &self.identity {
+            return name == &flag.name
+                || (!long.is_empty()
+                    && long
+                        .iter()
+                        .any(|alias| flag.long.iter().any(|candidate| candidate == alias)));
         }
         let Some(first) = self.first.as_deref() else {
             return false;
@@ -94,6 +129,9 @@ impl HeaderNode {
     pub fn matches_arg(&self, arg: &usage::SpecArg) -> bool {
         if self.name != "arg" {
             return false;
+        }
+        if let Some(NodeIdentity::Arg { name }) = &self.identity {
+            return name == &arg.name;
         }
         let Some(first) = self.first.as_deref() else {
             return false;
@@ -347,8 +385,11 @@ pub(crate) fn header_node(
     let span = node.span();
     let start = span.offset();
     let end = start + span.len();
+    let name = node.name().value().to_string();
+    let text = source[start..end].trim().to_string();
+    let identity = parse_node_identity(&name, &text);
     HeaderNode {
-        members: if node.name().value() == "clause" {
+        members: if name == "clause" {
             let locate: &dyn Fn(usize) -> usize = &line_of;
             node.children()
                 .into_iter()
@@ -359,13 +400,14 @@ pub(crate) fn header_node(
         } else {
             Vec::new()
         },
-        name: node.name().value().to_string(),
-        text: source[start..end].trim().to_string(),
+        name,
+        text,
         first: string_arg(node, 0),
         ty: first_arg_ty(node),
         nested_arg_ty: nested_arg_ty(node),
         decode: decode_of(node),
         line: line_of(start),
+        identity,
     }
 }
 
@@ -1194,6 +1236,12 @@ mod tests {
 
     #[test]
     fn header_node_matches_arg_uses_canonical_usage_spec_arg_identity() {
+        let parse_single = |kdl: &str| {
+            let doc: KdlDocument = kdl.parse().unwrap();
+            let node = doc.nodes().first().unwrap();
+            header_node(node, kdl, |_| 1)
+        };
+
         let arg = usage::SpecArg::builder().name("limit").var(true).build();
         for spelling in [
             "[limit]...",
@@ -1207,34 +1255,61 @@ mod tests {
             "[-- limit...]",
             "-- [limit...]",
         ] {
-            let node = HeaderNode {
-                members: Vec::new(),
-                name: "arg".into(),
-                text: format!("arg (int)\"{spelling}\""),
-                first: Some(spelling.into()),
-                ty: Some("int".into()),
-                nested_arg_ty: None,
-                decode: None,
-                line: 1,
-            };
+            let node = parse_single(&format!("arg (int)\"{spelling}\""));
             assert!(
                 node.matches_arg(&arg),
                 "expected `{spelling}` to match `limit`"
             );
         }
 
-        let mut sigil_arg = usage::SpecArg::builder().name("rev").build();
-        sigil_arg.sigil = Some("@".into());
-        let sigil_node = HeaderNode {
-            members: Vec::new(),
-            name: "arg".into(),
-            text: "arg (int)\"[@rev]\" sigil=\"@\"".into(),
-            first: Some("[@rev]".into()),
-            ty: Some("int".into()),
-            nested_arg_ty: None,
-            decode: None,
-            line: 1,
-        };
-        assert!(sigil_node.matches_arg(&sigil_arg));
+        let sigil_spec: usage::Spec = r#"arg (int)"[@rev]" sigil="@""#.parse().unwrap();
+        let sigil_node = parse_single(r#"arg (int)"[@rev]" sigil="@""#);
+        assert!(sigil_node.matches_arg(&sigil_spec.cmd.args[0]));
+
+        // Single and multiple `value_names` override Usage's canonical `arg.name`.
+        for (label, kdl, expected_name) in [
+            (
+                "single-value-name",
+                r#"arg (int)"<limit>" { value_names "COUNT" }"#,
+                "COUNT",
+            ),
+            (
+                "multiple-value-names",
+                r#"arg (int)"<pair>" { value_names "FROM" "TO" }"#,
+                "FROM",
+            ),
+            (
+                "sigil-prop-and-value-names",
+                r#"arg (int)"[@rev]" sigil="@" { value_names "REV" }"#,
+                "REV",
+            ),
+            (
+                "sigil-child-and-value-names",
+                r#"arg (int)"[@rev]" { sigil "@"; value_names "REV" }"#,
+                "REV",
+            ),
+        ] {
+            let spec: usage::Spec = kdl.parse().unwrap();
+            let parsed_arg = &spec.cmd.args[0];
+            assert_eq!(parsed_arg.name, expected_name, "{label}");
+            let node = parse_single(kdl);
+            assert!(
+                node.matches_arg(parsed_arg),
+                "{label}: expected full KDL node `{kdl}` to match canonical arg `{}`",
+                parsed_arg.name
+            );
+            assert_eq!(node.value_type(), Some("int"), "{label}");
+        }
+
+        // Flag child `alias` nodes are retained in canonical `SpecFlag` identity without
+        // ever cross-matching distinct flags that merely share a `-s` short alias.
+        let alias_kdl = r#"flag (int)"-p --port <n>" { alias "--listen-port" }"#;
+        let alias_spec: usage::Spec = alias_kdl.parse().unwrap();
+        let alias_node = parse_single(alias_kdl);
+        assert!(alias_node.matches_flag(&alias_spec.cmd.flags[0]));
+        let alt_long = usage::SpecFlag::builder().long("listen-port").build();
+        assert!(alias_node.matches_flag(&alt_long));
+        let same_short_other_long = usage::SpecFlag::builder().short('p').long("path").build();
+        assert!(!alias_node.matches_flag(&same_short_other_long));
     }
 }

@@ -719,12 +719,13 @@ impl Observe {
                     options.stdin_null,
                 );
             }
-            // Re-evaluate binary wrapper selector injection and declaration-aware typed checks
-            // without draft-only `usage_env` so validation context facts never leak into live execution.
-            let live_report = if validation_facts.usage_env.is_some() {
+            // Re-evaluate binary wrapper selector injection, declaration-aware typed checks, and
+            // any pending strict dynamic choices (`valid: null`, e.g. `choices run=...`) against
+            // Usage's live parser without draft-only `usage_env` before launching the binary.
+            let live_report = if validation_facts.usage_env.is_some() || report["valid"] != true {
                 let mut live_facts = validation_facts;
                 live_facts.usage_env = None;
-                let live = crate::explain::wrapper::wrapper(
+                let live = crate::explain::wrapper::wrapper_live(
                     &target,
                     &self.overlay,
                     None,
@@ -732,7 +733,7 @@ impl Observe {
                     &live_facts,
                 )
                 .map_err(|e| e.to_string())?;
-                if live["valid"] == false
+                if live["valid"] != true
                     || live["fallbacks_applied"] != true
                     || !live["builtin"].is_null()
                 {
