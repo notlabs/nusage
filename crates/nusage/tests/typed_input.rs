@@ -5,7 +5,6 @@
 //! - Script shim + `nus` interpreter enforcement of `#USAGE nusage-input`
 //! - Explicit distinction between `PipelineInput::Absent` and `PipelineInput::Present { value: null }` and rejection of undeclared `$in` as a pure/closed input.
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -59,8 +58,10 @@ fn run_nu(script: &str, extra_path: &[&Path]) -> std::process::Output {
         .unwrap()
 }
 
+#[cfg(unix)]
 #[test]
 fn binary_nusage_input_via_replaces_schema_jsonl_encode_and_errors_live() {
+    use std::os::unix::fs::PermissionsExt;
     if find_nu().is_none() {
         eprintln!("skipped: nu is not available");
         return;
@@ -1310,6 +1311,127 @@ $payload | ./event.nu | to nuon
         &[],
     );
     assert!(!req_null.status.success(), "{req_null:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn binary_and_scalar_text_stdin_inputs_preserve_types() {
+    let Some(nu_bin) = find_nu() else {
+        eprintln!("skipped: nu is not available");
+        return;
+    };
+    let dir = temp_dir("binary-and-scalars");
+    let nus_exe = PathBuf::from(env!("CARGO_BIN_EXE_nus"));
+    let mut path_entries = vec![nus_bin_dir()];
+    if let Some(nu_dir) = Path::new(&nu_bin)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        path_entries.push(nu_dir.to_path_buf());
+    }
+    if let Some(existing) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&existing));
+    }
+    let path_env = std::env::join_paths(path_entries).unwrap();
+
+    let run_stdin = |script: &Path, payload: &[u8]| -> std::process::Output {
+        use std::io::Write;
+        let mut child = Command::new(&nus_exe)
+            .arg(script)
+            .env("PATH", &path_env)
+            .env("XDG_CACHE_HOME", dir.join(".cache"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(payload).unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    // 1. Required binary stdin preserves arbitrary non-UTF8 bytes and UTF-8 bytes as `binary`.
+    let bin_req = dir.join("bin_req.nu");
+    std::fs::write(
+        &bin_req,
+        r#"#!/usr/bin/env nus
+#NUSAGE nusage-input (binary)"raw" required=#true
+{kind: ($in | describe), len: ($in | length), hex: ($in | encode hex)} | to json --raw
+"#,
+    )
+    .unwrap();
+    for (bytes, expected_hex) in [
+        (b"\x00\xff\xfe\x01".as_slice(), "00FFFE01"),
+        (b"hello".as_slice(), "68656C6C6F"),
+    ] {
+        let out = run_stdin(&bin_req, bytes);
+        assert!(out.status.success(), "{out:?}");
+        let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(val["kind"], "binary");
+        assert_eq!(val["len"], bytes.len());
+        assert_eq!(val["hex"], expected_hex);
+    }
+    let bin_empty = run_stdin(&bin_req, b"");
+    assert_eq!(bin_empty.status.code(), Some(2), "{bin_empty:?}");
+    assert!(
+        String::from_utf8_lossy(&bin_empty.stderr).contains("empty stdin pipe"),
+        "{bin_empty:?}"
+    );
+
+    // 2. Optional binary stdin maps empty pipe to `null` and non-empty bytes to `binary`.
+    let bin_opt = dir.join("bin_opt.nu");
+    std::fs::write(
+        &bin_opt,
+        r#"#!/usr/bin/env nus
+#NUSAGE nusage-input (binary)"raw" required=#false
+if $in == null { "null" } else { $"($in | describe):($in | encode hex)" }
+"#,
+    )
+    .unwrap();
+    let opt_empty = run_stdin(&bin_opt, b"");
+    assert!(opt_empty.status.success(), "{opt_empty:?}");
+    assert_eq!(String::from_utf8_lossy(&opt_empty.stdout).trim(), "null");
+    let opt_bytes = run_stdin(&bin_opt, b"\x00\xff");
+    assert!(opt_bytes.status.success(), "{opt_bytes:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&opt_bytes.stdout).trim(),
+        "binary:00FF"
+    );
+
+    // 3. Text-framed datetime, duration, and filesize inputs decode into native Nu values
+    //    and reject malformed text with exit code 2.
+    for (ty, valid_input, expected_nuon, bad_input) in [
+        (
+            "datetime",
+            "2026-03-22T01:02:03Z\n",
+            "2026-03-22T01:02:03+00:00",
+            "not-a-date\n",
+        ),
+        ("duration", "250ms\n", "250000000ns", "not-a-duration\n"),
+        ("filesize", "8kB\n", "8000b", "not-a-filesize\n"),
+    ] {
+        let script = dir.join(format!("scalar_{ty}.nu"));
+        std::fs::write(
+            &script,
+            format!(
+                "#!/usr/bin/env nus\n#NUSAGE nusage-input ({ty})\"val\" required=#true\n[($in | describe) ($in | to nuon)] | to json --raw\n"
+            ),
+        )
+        .unwrap();
+        let ok = run_stdin(&script, valid_input.as_bytes());
+        assert!(ok.status.success(), "{ty}: {ok:?}");
+        let val: serde_json::Value = serde_json::from_slice(&ok.stdout).unwrap();
+        assert_eq!(val[0], ty, "{ty}: {val}");
+        assert_eq!(val[1], expected_nuon, "{ty}: {val}");
+
+        let bad = run_stdin(&script, bad_input.as_bytes());
+        assert_eq!(bad.status.code(), Some(2), "{ty}: {bad:?}");
+        let stderr = String::from_utf8_lossy(&bad.stderr);
+        assert!(
+            stderr.contains(&format!("malformed {ty}")),
+            "{ty}: expected malformed {ty} diagnostic, got: {stderr}"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

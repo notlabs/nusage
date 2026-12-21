@@ -4399,3 +4399,297 @@ $usage
 
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn help_version_custom_actions_and_rejected_dash_h() {
+    let dir = scripts(&[
+        (
+            "mod.nu",
+            r#"#!/usr/bin/env nus
+#USAGE version "2.3.4"
+#USAGE long_version "2.3.4 (long)"
+#USAGE flag "--ver" action="version"
+#USAGE flag "--usage-help" action="help"
+$usage | to nuon
+"#,
+        ),
+        (
+            "sub.nu",
+            r#"#!/usr/bin/env nus
+#USAGE about "A subcommand"
+$usage | to nuon
+"#,
+        ),
+        (
+            "req.nu",
+            r#"#!/usr/bin/env nus
+#USAGE flag "--required <r>" required=#true
+#USAGE arg "<item>"
+$usage | to nuon
+"#,
+        ),
+        (
+            "nohelp.nu",
+            r#"#!/usr/bin/env nus
+#USAGE disable_help_flag #true
+#USAGE flag "-v --verbose"
+$usage | to nuon
+"#,
+        ),
+    ]);
+    let root = dir.join("mod.nu");
+    let req = dir.join("req.nu");
+    let nohelp = dir.join("nohelp.nu");
+
+    // --version, -V, custom action="version", custom action="help", and help subcommand
+    // all dispatch as Parsed::Help (exit 0 on stdout).
+    for (args, needle) in [
+        (&["--version"][..], "2.3.4 (long)"),
+        (&["-V"], "2.3.4"),
+        (&["--ver"], "2.3.4"),
+        (&["--usage-help"], "Usage:"),
+        (&["help"], "Usage:"),
+        (&["help", "sub"], "A subcommand"),
+    ] {
+        let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let parsed = nusage::parse(&root, &owned).unwrap();
+        let nusage::Parsed::Help(page) = parsed else {
+            panic!("expected Parsed::Help for {args:?}");
+        };
+        assert!(page.contains(needle), "{args:?}: {page}");
+
+        let cli = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .arg(&root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(cli.status.code(), Some(0), "{args:?}: {cli:?}");
+        assert!(
+            String::from_utf8_lossy(&cli.stdout).contains(needle),
+            "{args:?}: {cli:?}"
+        );
+        assert!(cli.stderr.is_empty(), "{args:?}: {cli:?}");
+    }
+
+    // Literal `-h` after `--` on an invalid invocation (`bad -- -h` or missing required flag)
+    // is Rejected (exit 2 on stderr), never misclassified as Help.
+    for (script_path, bad_args) in [(&root, &["bad", "--", "-h"][..]), (&req, &["--", "-h"][..])] {
+        let owned: Vec<String> = bad_args.iter().map(|s| s.to_string()).collect();
+        let bad_parsed = nusage::parse(script_path, &owned).unwrap();
+        assert!(
+            matches!(bad_parsed, nusage::Parsed::Rejected(_)),
+            "expected Parsed::Rejected for {bad_args:?}"
+        );
+        let bad_cli = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .arg(script_path)
+            .args(bad_args)
+            .output()
+            .unwrap();
+        assert_eq!(bad_cli.status.code(), Some(2), "{bad_args:?}: {bad_cli:?}");
+        assert!(bad_cli.stdout.is_empty(), "{bad_args:?}: {bad_cli:?}");
+        assert!(!bad_cli.stderr.is_empty(), "{bad_args:?}: {bad_cli:?}");
+    }
+
+    // `disable_help_flag #true` rejects both `-h` and `--help` (exit 2 on stderr).
+    for flag in ["-h", "--help"] {
+        let parsed = nusage::parse(&nohelp, &[flag.to_string()]).unwrap();
+        assert!(
+            matches!(parsed, nusage::Parsed::Rejected(_)),
+            "expected Parsed::Rejected for `{flag}` with disable_help_flag"
+        );
+        let cli = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .arg(&nohelp)
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert_eq!(cli.status.code(), Some(2), "{flag}: {cli:?}");
+        assert!(cli.stdout.is_empty(), "{flag}: {cli:?}");
+        assert!(!cli.stderr.is_empty(), "{flag}: {cli:?}");
+    }
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ancestor_non_global_params_and_hidden_flags_keep_declared_kdl_types() {
+    let dir = scripts(&[
+        (
+            "mod.nu",
+            r#"#!/usr/bin/env nus
+#USAGE flag (int)"--port <p>"
+#USAGE flag (duration)"--wait <d>"
+#USAGE arg (int)"[target]" sigil="@"
+#USAGE flag (int)"--secret <n>" hide=#true global=#true
+$usage | to nuon
+"#,
+        ),
+        (
+            "sub.nu",
+            r#"#!/usr/bin/env nus
+#USAGE flag (int)"--hidden-count <c>" hide=#true
+#USAGE flag "--hidden-nested" hide=#true { arg (filesize)"<size>" }
+$usage | to nuon
+"#,
+        ),
+    ]);
+    let root = dir.join("mod.nu");
+    let args: Vec<String> = [
+        "--port",
+        "8080",
+        "--wait",
+        "500ms",
+        "@42",
+        "sub",
+        "--secret",
+        "7",
+        "--hidden-count",
+        "9",
+        "--hidden-nested",
+        "8kB",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let parsed = nusage::parse(&root, &args).unwrap();
+    let nusage::Parsed::Record(record) = parsed else {
+        panic!("expected Parsed::Record");
+    };
+    let rec = record.as_record().unwrap();
+    let bound_args = rec["args"].as_record().unwrap();
+    let bound_flags = rec["flags"].as_record().unwrap();
+    assert_eq!(bound_args["target"].as_int().unwrap(), 42);
+    assert_eq!(bound_flags["port"].as_int().unwrap(), 8080);
+    assert_eq!(bound_flags["wait"].as_duration().unwrap(), 500_000_000);
+    assert_eq!(bound_flags["secret"].as_int().unwrap(), 7);
+    assert_eq!(bound_flags["hidden_count"].as_int().unwrap(), 9);
+    assert_eq!(
+        bound_flags["hidden_nested"].as_filesize().unwrap().get(),
+        8000
+    );
+
+    // `explain` must produce the exact same typed `$usage` record as `parse` and runtime.
+    let explained = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(&dir)
+        .args(["explain", "mod.nu", "--"])
+        .args(&args)
+        .output()
+        .unwrap();
+    assert!(explained.status.success(), "{explained:?}");
+    let report: serde_json::Value = serde_json::from_slice(&explained.stdout).unwrap();
+    assert_eq!(report["valid"], true, "{report}");
+    let expected_json = nusage_plugin::value::to_json(&record).unwrap();
+    assert_eq!(report["usage"], expected_json, "{report}");
+    assert_eq!(report["usage"]["flags"]["port"], 8080);
+    assert_eq!(report["usage"]["flags"]["hidden_count"], 9);
+
+    let bad_explained = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .current_dir(&dir)
+        .args(["explain", "mod.nu", "--", "--port", "nope", "sub"])
+        .output()
+        .unwrap();
+    assert!(bad_explained.status.success(), "{bad_explained:?}");
+    let bad_report: serde_json::Value = serde_json::from_slice(&bad_explained.stdout).unwrap();
+    assert_eq!(bad_report["valid"], false, "{bad_report}");
+    assert!(bad_report["usage"].is_null(), "{bad_report}");
+
+    // Invalid types on ancestor non-global or hidden flags are rejected rather than passed as strings.
+    for bad in [
+        &["--port", "nope", "sub"][..],
+        &["@nope", "sub"],
+        &["sub", "--hidden-count", "nope"],
+        &["sub", "--secret", "nope"],
+    ] {
+        let owned: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
+        assert!(
+            nusage::parse(&root, &owned).is_err(),
+            "expected type error for {bad:?}"
+        );
+    }
+
+    if let Some(out) = nus(
+        &dir,
+        "mod.nu",
+        &[
+            "--port",
+            "8080",
+            "--wait",
+            "500ms",
+            "@42",
+            "sub",
+            "--secret",
+            "7",
+            "--hidden-count",
+            "9",
+            "--hidden-nested",
+            "8kB",
+        ],
+        None,
+    ) {
+        assert!(out.status.success(), "{out:?}");
+        let val = nuon::from_nuon(&stdout(&out), None).unwrap();
+        let rec = val.as_record().unwrap();
+        assert_eq!(
+            rec["args"].as_record().unwrap()["target"].as_int().unwrap(),
+            42
+        );
+        let flags = rec["flags"].as_record().unwrap();
+        assert_eq!(flags["port"].as_int().unwrap(), 8080);
+        assert_eq!(flags["secret"].as_int().unwrap(), 7);
+        assert_eq!(flags["hidden_count"].as_int().unwrap(), 9);
+        assert_eq!(flags["hidden_nested"].as_filesize().unwrap().get(), 8000);
+    }
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_socketpair_stdin_is_accepted_as_stream() {
+    use std::net::Shutdown;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    if Command::new("nu").arg("--version").output().is_err() {
+        assert!(
+            std::env::var("CI").as_deref() != Ok("true"),
+            "nu is not on PATH"
+        );
+        return;
+    }
+
+    let dir = scripts(&[
+        (
+            "echo.nu",
+            "#!/usr/bin/env nus\n$in | into string | str trim\n",
+        ),
+        (
+            "typed.nu",
+            "#!/usr/bin/env nus\n#NUSAGE nusage-input (int)\"n\" required=#true\n$in * 3\n",
+        ),
+    ]);
+    let cache = dir.join(".cache");
+
+    for (script, payload, expected) in [
+        ("echo.nu", b"from-socket\n".as_slice(), "from-socket"),
+        ("typed.nu", b"14\n".as_slice(), "42"),
+    ] {
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        writer.write_all(payload).unwrap();
+        writer.shutdown(Shutdown::Write).unwrap();
+        drop(writer);
+        let fd: OwnedFd = reader.into();
+        let out = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .arg(dir.join(script))
+            .current_dir(&dir)
+            .env("XDG_CACHE_HOME", &cache)
+            .stdin(Stdio::from(fd))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{script}: {out:?}");
+        assert_eq!(stdout(&out), expected, "{script}");
+    }
+
+    std::fs::remove_dir_all(dir).unwrap();
+}

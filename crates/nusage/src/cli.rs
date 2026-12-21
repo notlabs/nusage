@@ -575,11 +575,12 @@ impl Run for Explain {
     }
 }
 
-/// Execute a script or Mise task and stream JSON Lines events.
+/// Execute a script, `.kdl` wrapper target, or Mise task and stream JSON Lines events.
 ///
-/// Pass the target's arguments after `--`. The process inherits stdin.
-/// Output chunks are base64 encoded. The exit status follows the child.
-/// Context is used for draft validation only. The child inherits the live environment.
+/// Pass the target's arguments after `--`.
+/// The process inherits stdin unless `--stdin-null` is set. Output chunks are base64 encoded.
+/// The exit status follows the child. Context is used for draft validation only.
+/// The child inherits the live environment.
 ///
 /// On Unix, keyboard Ctrl-C goes to the foreground child group.
 /// For supervised cancellation, signal the observer directly or use `--timeout-ms`.
@@ -590,34 +591,165 @@ pub struct Observe {
     /// Run a task through Mise instead of a script through nus
     #[usage(long)]
     mise: bool,
+    /// Usage KDL overlay to merge before running a spec file
+    #[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("kdl"))]
+    overlay: Vec<PathBuf>,
+    /// HTTP mapping beside a spec file
+    #[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("kdl"))]
+    http: Option<PathBuf>,
+    /// Protocol mapping beside a spec file
+    #[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("kdl"))]
+    protocol: Option<PathBuf>,
     /// Cancel the process group after this many milliseconds
     #[usage(long)]
     timeout_ms: Option<u64>,
-    /// Script file or, with --mise, a public task name
+    /// Milliseconds to wait after a graceful cancellation signal before forcing termination
+    #[usage(long)]
+    grace_ms: Option<u64>,
+    /// Milliseconds to keep draining stdout/stderr pipes after the child exits
+    #[usage(long)]
+    drain_ms: Option<u64>,
+    /// Redirect child standard input from the null device instead of inheriting stdin
+    #[usage(long)]
+    stdin_null: bool,
+    /// Script file, `.kdl` spec file, or, with --mise, a public task name
     target: PathBuf,
     /// Original argument words
     args: Vec<String>,
 }
 
-impl Run for Observe {
-    type Output = Result<(), String>;
-    fn run(self) -> Self::Output {
+impl Observe {
+    fn prepare(self, options: crate::observe::Options) -> Result<crate::observe::Prepared, String> {
         let (draft, context) = self.input.read(&self.args)?;
-        let args = if let Some(draft) = draft {
-            if self.mise {
+        let mapping = self.protocol.as_deref().or(self.http.as_deref());
+        let is_kdl = !self.mise && self.target.extension().is_some_and(|ext| ext == "kdl");
+
+        if self.mise && (!self.overlay.is_empty() || mapping.is_some()) {
+            return Err("overlays and protocol mappings cannot be combined with --mise".into());
+        }
+        if !is_kdl && (!self.overlay.is_empty() || mapping.is_some()) {
+            return Err("overlays and protocol mappings require a spec file".into());
+        }
+        if draft.is_none() && context.is_some() {
+            return Err("observe uses --context only when rechecking a draft".into());
+        }
+
+        if self.mise {
+            crate::task::task_name(&self.target).map_err(|why| why.to_string())?;
+            let args = if let Some(draft) = draft {
                 let task = crate::task_surface::Surface::named(&self.target, context.as_ref())
                     .map_err(|e| e.to_string())?;
                 draft.mise_words(task)?
             } else {
-                draft.words(&self.target, context.as_ref(), None)?
+                self.args
+            };
+            crate::task::single_task(&args)?;
+            return Ok(crate::observe::Prepared::Mise {
+                target: self.target,
+                args,
+            });
+        }
+
+        if is_kdl {
+            if !self.target.is_file() {
+                return Err(format!("expected a spec file: {}", self.target.display()));
             }
+            let facts = context
+                .as_ref()
+                .map(crate::MiseContext::spec_context)
+                .unwrap_or_default();
+            let explain = |words: &[String]| {
+                crate::explain::wrapper::wrapper(
+                    &self.target,
+                    &self.overlay,
+                    mapping,
+                    words,
+                    &facts,
+                )
+            };
+            let report = if let Some(draft) = &draft {
+                let tree = crate::explain::wrapper::model_declarations(
+                    &self.target,
+                    &self.overlay,
+                    mapping,
+                    &facts,
+                )
+                .and_then(|assembled| nusage_model::task_model(&assembled, &facts))
+                .map_err(|e| e.to_string())?;
+                draft
+                    .preview(&tree, &[], explain)
+                    .map_err(|e| e.to_string())?
+            } else {
+                explain(&self.args).map_err(|e| e.to_string())?
+            };
+            if report["valid"] == false
+                || report["fallbacks_applied"] != true
+                || !report["builtin"].is_null()
+            {
+                let label = if draft.is_some() {
+                    "invalid draft"
+                } else {
+                    "invalid wrapper arguments"
+                };
+                return Err(format!("{label}: {}", report["diagnostics"]));
+            }
+            let argv: Vec<String> = serde_json::from_value(report["argv"].clone())
+                .map_err(|why| format!("missing wrapper argv: {why}"))?;
+            let Some((bin, args)) = argv.split_first() else {
+                return Err("wrapper spec resolved no command".into());
+            };
+            if bin.is_empty() {
+                return Err("wrapper spec declares no executable `bin`".into());
+            }
+            if let Some(mapping) = mapping {
+                // Validation context is for draft validation only; live execution
+                // resolves defaults and environment variables against the live environment.
+                let live = crate::SpecContext::default();
+                return crate::observe::prepare_protocol_wrapper(
+                    &self.target,
+                    &self.overlay,
+                    mapping,
+                    &argv,
+                    &live,
+                    options.stdin_null,
+                );
+            }
+            return Ok(crate::observe::Prepared::BinaryWrapper {
+                bin: bin.clone(),
+                args: args.to_vec(),
+            });
+        }
+
+        // A missing file must never be reinterpreted as a nus subcommand.
+        if !self.target.is_file() {
+            return Err(format!("expected a script file: {}", self.target.display()));
+        }
+        let args = if let Some(draft) = draft {
+            draft.words(&self.target, context.as_ref(), None)?
         } else {
-            if context.is_some() {
-                return Err("observe uses --context only when rechecking a draft".into());
-            }
             self.args
         };
-        crate::observe::run(&self.target, self.mise, &args, self.timeout_ms)
+        Ok(crate::observe::Prepared::Script {
+            target: std::path::absolute(&self.target).map_err(|e| e.to_string())?,
+            args,
+        })
+    }
+}
+
+impl Run for Observe {
+    type Output = Result<(), String>;
+    fn run(self) -> Self::Output {
+        let options = crate::observe::Options {
+            timeout_ms: self.timeout_ms,
+            grace_ms: self.grace_ms,
+            drain_ms: self.drain_ms,
+            stdin_null: self.stdin_null,
+        };
+        let prepared = match self.prepare(options) {
+            Ok(prepared) => prepared,
+            Err(message) => return crate::observe::validation_failure(&message),
+        };
+        crate::observe::run(prepared, options)
     }
 }
 

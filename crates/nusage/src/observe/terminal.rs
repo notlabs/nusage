@@ -28,7 +28,10 @@ pub(super) fn give_to(child: &dyn ChildWrapper) -> io::Result<Option<Foreground>
     if tcgetpgrp(stdin()) != Ok(observer) {
         return Ok(None);
     }
-    let group = Pid::from_raw(child.id().expect("newly spawned child") as i32);
+    let Some(id) = child.id() else {
+        return Ok(None);
+    };
+    let group = Pid::from_raw(id as i32);
     if !group_available(tcsetpgrp(stdin(), group).map_err(Into::into))? {
         return Ok(None);
     }
