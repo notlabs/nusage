@@ -546,6 +546,13 @@ pub fn sidecar(script: &Path, texts: &Texts) -> Option<(PathBuf, String)> {
 
 /// Extract `#MISE extends="<template>"` and its 1-based line number from leading comment directives in a script.
 pub fn script_mise_extends(source: &str) -> Option<(String, usize)> {
+    let (task, extends_line) = mise_directives(source)?;
+    let name = task.get("extends")?.as_str()?;
+    Some((name.to_string(), extends_line.unwrap_or(1)))
+}
+
+/// What the `#MISE` directives that lead a script declare of its task, and the line that has `extends`.
+pub(crate) fn mise_directives(source: &str) -> Option<(toml::Value, Option<usize>)> {
     let mut mise_toml = String::new();
     let mut extends_line = None;
     for (idx, line) in source.lines().enumerate() {
@@ -573,13 +580,8 @@ pub fn script_mise_extends(source: &str) -> Option<(String, usize)> {
     if mise_toml.is_empty() {
         return None;
     }
-    toml::from_str::<toml::Value>(&mise_toml)
-        .ok()
-        .and_then(|v| {
-            v.get("extends")
-                .and_then(|e| e.as_str())
-                .map(|name| (name.to_string(), extends_line.unwrap_or(1)))
-        })
+    let task = toml::from_str(&mise_toml).ok()?;
+    Some((task, extends_line))
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
@@ -1232,6 +1234,8 @@ fn read_source(
         );
     }
     apply_nusage_decodes(nusage_decodes, &mut all_headers);
+    let granted = crate::secret::granted(&source);
+    crate::secret::refuse_parameters(&cmd, &root, &granted, &requirements, &all_headers)?;
     let header = all_headers.remove(&root).expect("root header was inserted");
     Ok(ScriptHeader {
         missing_template,

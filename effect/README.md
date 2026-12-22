@@ -97,7 +97,7 @@ Their types and schemas are under `Reports`, generated from the JSON Schemas in 
 
 Input that a script would refuse is a successful `explain` with `valid: false`, not a failure.
 Drafts and contexts, which can hold secrets, reach `nus` in files only their owner can read, never on its command line. Words given as `args` do appear there.
-A script that runs has the values of its parameters on its own command line, where other users of the machine can see them, also one that a flag takes from an environment variable. Have it read a secret from `$env` itself, or from standard input.
+The arguments of a script that runs do too. A script reads its secrets from `$env`, and declares each with `nusage-require`.
 
 ## Limits
 

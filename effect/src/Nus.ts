@@ -13,7 +13,7 @@ export type Target = { readonly script: string | URL } | { readonly task: string
 
 /**
  * Command line words as typed, or a draft's fields. A draft reaches nus in a file only its owner
- * reads. A script that runs has the values on its own command line either way.
+ * reads, but a script that runs has its arguments on its command line.
  */
 export type Input = { readonly args: ReadonlyArray<string> } | { readonly draft: Reports.Draft.Draft }
 

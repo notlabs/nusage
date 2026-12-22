@@ -160,13 +160,13 @@ describe("contexts and drafts", () => {
     )
     return Effect.gen(function*() {
       const nus = yield* Nus
-      const target = { script: join(scripts, "token.nu") }
-      const context = { usage_env: { FLEET_TOKEN: secret } }
+      const target = { script: join(scripts, "note.nu") }
+      const context = { usage_env: { FLEET_REGION: secret } }
       const draft = { fields: [{ path: ["flags", "note"], value: secret }] }
 
       const report = yield* nus.explain(target, { draft }, { context })
       assert.strictEqual(report.valid, true)
-      assert.deepInclude(report.usage?.flags, { token: secret, note: secret })
+      assert.deepInclude(report.usage?.flags, { region: secret, note: secret })
       yield* nus.plan(target, { draft }, { context })
       yield* nus.model(target, { context })
       yield* nus.inspect(target.script, { context })

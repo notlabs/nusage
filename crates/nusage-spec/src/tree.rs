@@ -501,6 +501,8 @@ fn read_directory(
     headers.insert(root.clone(), root_header.header);
     let source = script_source(&mut spec, bodies, texts)?;
     fill_headers(&spec.cmd, &root, &file, &mut headers);
+    // Each file is held to its own secrets when it is read; this is for what a group requires.
+    crate::secret::refuse_parameters(&spec.cmd, &root, &BTreeSet::new(), &requirements, &headers)?;
     Ok(Assembled {
         unresolved,
         spec,

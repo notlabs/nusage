@@ -124,6 +124,10 @@ A script called by another is checked when it is called, and the caller fails wi
 The variable only has to exist. nusage doesn't check that a credential works.
 Other requirements, such as `tool:git`, are not checked when the script runs.
 
+Read a credential from `$env`, as in `$env.CATALOG_TOKEN`.
+A parameter with a secret as its `env=` is an error, because other users of the machine can list the values of parameters while a script runs.
+That holds for a variable that a `credential:` requirement names, a key in `#MISE secrets=[…]`, and one that `#MISE env=` composes from a secret.
+
 `nus plan` lists every requirement, including those of called scripts, without running the script.
 Pass `--capability credential:catalog` to mark one as supplied.
 
