@@ -57,8 +57,8 @@ jobs:
           # `mise run ci` mounts the machine's own store, so under act nothing is restored or saved.
           backend: ${{ env.ACT && 'local' || 'github' }}
           github-cache-mode: objects
-          isolate-objects-cache: true
-          clean-target-before-export: true
+          isolate-objects-cache: ${{ !env.ACT }}
+          clean-target-before-export: ${{ !env.ACT }}
       - name: Install local binaries
         run: mise run --timings //:build
       # rustc's and clippy's findings as annotations, through mise's task prefix.
