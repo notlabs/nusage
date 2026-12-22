@@ -131,6 +131,7 @@ sources = [
   "!.git/**",
   "!.jj/**",
   "!.rumdl_cache/**",
+  "!.ryl_cache/**",
 ]
 outputs = []
 

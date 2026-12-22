@@ -50,12 +50,12 @@ jobs:
       # cache; the mbx mise installed is the one on PATH. The target directory goes before
       # the store is exported: a hosted runner's disk holds the debug build or the export,
       # not both.
+      # Only main saves. A pull request restores that entry; its own would be several gigabytes
+      # that no other branch can read, and would push main's out of the repository's limit.
       - uses: jdx/mr-boxington-action@88acf2bb50552c7c508cbac13e5f8c576b95b1de # v1.7.3
         with:
           github-cache-mode: objects
           isolate-objects-cache: true
-          # Revisions of a same-repository PR can reuse their scoped build cache.
-          save-on-pull-request: true
           clean-target-before-export: true
       - name: Install local binaries
         run: mise run --timings //:build
