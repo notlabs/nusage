@@ -49,6 +49,8 @@ nu-protocol = { version = "0.118.0", default-features = false }
 nu-parser = "0.118.0"
 nu-cmd-lang = "0.118.0"
 nu-command = "0.118.0"
+nu-cmd-extra = "0.118.0"
+nu-std = "0.118.0"
 nu-utils = { version = "0.118.0", default-features = false }
 # The plugins: the protocol, and the harness that runs a plugin in process for its tests.
 nu-plugin = "0.118.0"
