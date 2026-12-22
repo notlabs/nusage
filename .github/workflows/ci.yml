@@ -49,7 +49,7 @@ jobs:
       # Cargo's target directory and registry from the Actions cache; the mbx mise installed is
       # the one on PATH. Its key is the dependencies, so main saves it again only when they
       # change, and only the workspace's incremental state on every push.
-      - uses: jdx/mr-boxington-action@88acf2bb50552c7c508cbac13e5f8c576b95b1de # v1.7.3
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           # Trial only, so this pull request can restore what its previous run saved.
           save-on-pull-request: true
