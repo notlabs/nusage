@@ -123,17 +123,7 @@ impl Param {
         }
         let input = self.script_input();
         let mut item = json_schema(&input.ty)?;
-        if let Some(choices) = self.static_choices() {
-            let mut values: Vec<Json> = Vec::new();
-            for choice in input
-                .choice_values(choices, false)
-                .iter()
-                .filter_map(scalar)
-            {
-                if !values.contains(&choice) {
-                    values.push(choice);
-                }
-            }
+        if let Some((_, values)) = self.choices() {
             item["enum"] = Json::Array(values);
         }
         if matches!(&self.usage, Some(ParamUsage::Flag(flag)) if flag.value_optional || flag.default_missing.is_some())
@@ -151,6 +141,22 @@ impl Param {
             list["maxItems"] = json!(most);
         }
         Ok(list)
+    }
+
+    /// The values of its choices, once each, and the word that spells each: Usage compares choices as text.
+    fn choices(&self) -> Option<(Vec<String>, Vec<Json>)> {
+        let choices = self.static_choices()?;
+        let input = self.script_input();
+        let (mut words, mut values) = (Vec::new(), Vec::new());
+        for (word, value) in input.spelled_choices(choices, false) {
+            if let Some(value) = scalar(&value)
+                && !values.contains(&value)
+            {
+                words.push(word.to_owned());
+                values.push(value);
+            }
+        }
+        Some((words, values))
     }
 
     /// Whether every call has to supply it: Usage requires it, and no default or environment variable stands in.
@@ -297,6 +303,9 @@ impl Command {
                     .map_err(|why| format!("`{}`: {why}", param.usage_name))?;
                 document[section][index]["json_schema"] = schema;
                 document[section][index]["must_supply"] = json!(param.must_supply());
+                if let Some((words, _)) = param.choices() {
+                    document[section][index]["choice_words"] = json!(words);
+                }
             }
         }
         if let Some(clause) = &self.clause {

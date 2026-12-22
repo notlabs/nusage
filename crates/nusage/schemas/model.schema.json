@@ -560,6 +560,11 @@
           "description": "JSON Schema of what a caller supplies: a list for a parameter that repeats, and `null` for a flag given without its optional value.",
           "$ref": "#/$defs/json_schema"
         },
+        "choice_words": {
+          "description": "The word that spells each value of the `enum` in `json_schema`, in its order. Only that word supplies it: `60sec` is not the choice `1min`.",
+          "type": "array",
+          "items": { "type": "string" }
+        },
         "must_supply": {
           "description": "Whether every call has to supply it: it is required and has no default or environment variable.",
           "type": "boolean"

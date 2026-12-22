@@ -7,7 +7,7 @@ import { type Field, type Fields, fieldsOf, toDraft, type Values } from "./Field
 import { Nus, type NusFailure, type ReportOptions, type Target } from "./Nus.ts"
 import type { Draft, ExplainReport, Model } from "./reports/index.ts"
 
-export type { Clause, Field, Fields, Values } from "./Field.ts"
+export type { Clause, Field, Fields, Value, Values } from "./Field.ts"
 
 export interface Form extends Fields<Model.Param> {
   readonly target: Target

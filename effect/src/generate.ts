@@ -28,6 +28,61 @@ const camelCase = (words: string) => pascalCase(words).replace(/^./, (letter) =>
 
 type Json = { readonly [key: string]: Schema.Json }
 
+/** The unit of the numbers that are durations. */
+const durationUnit = (annotations: { readonly [key: string]: unknown } | undefined) => {
+  const nu = annotations?.["x-nu"] as { readonly type: string; readonly unit: string } | undefined
+  return nu?.type === "duration" ? nu.unit : undefined
+}
+
+/** A duration as any number of its unit, or null: nus checks its choices and bounds, which are numbers too. */
+const anyDuration = (schema: JsonSchema.JsonSchema): JsonSchema.JsonSchema => {
+  if (durationUnit(schema) === undefined) return schema
+  const { description, type, "x-nu": nu } = schema
+  const number = { type: "number", "x-nu": nu }
+  return {
+    ...(Array.isArray(type) && type.includes("null") ? { anyOf: [number, { type: "null" }] } : number),
+    ...(description !== undefined && { description })
+  }
+}
+
+/** Has the numbers that are durations decode to them. */
+const withDurations = (node: SchemaRepresentation.Representation): SchemaRepresentation.Representation => {
+  const typed = <A extends { readonly type: SchemaRepresentation.Representation }>(member: A): A => ({
+    ...member,
+    type: withDurations(member.type)
+  })
+  switch (node._tag) {
+    case "Number": {
+      const unit = durationUnit(node.annotations)
+      if (unit === undefined) return node
+      const { "x-nu": _, ...annotations } = node.annotations!
+      const toCode = (): SchemaRepresentation.Generation.DeclarationOutput => ({
+        runtime: `Script.duration(${Codegen.literal(unit)})`,
+        Type: "Duration.Duration",
+        importDeclarations: [
+          `import { Script } from "@notlabs/nusage"`,
+          `import type * as Duration from "effect/Duration"`
+        ]
+      })
+      return { _tag: "Declaration", annotations: { ...annotations, toCode }, typeParameters: [], checks: [] }
+    }
+    case "Arrays":
+      return { ...node, elements: node.elements.map(typed), rest: node.rest.map(withDurations) }
+    case "Objects":
+      return {
+        ...node,
+        propertySignatures: node.propertySignatures.map(typed),
+        indexSignatures: node.indexSignatures.map(typed)
+      }
+    case "Union":
+      return { ...node, types: node.types.map(withDurations) }
+    case "Suspend":
+      return { ...node, thunk: withDurations(node.thunk) }
+    default:
+      return node
+  }
+}
+
 /** Imports a JSON Schema into the module as a type and the schema that decodes it. */
 const addSchema = (module: Codegen.Module, name: string, json: Model.JsonSchema) => {
   const { references, representation } = SchemaRepresentation.toRepresentation(
@@ -35,10 +90,13 @@ const addSchema = (module: Codegen.Module, name: string, json: Model.JsonSchema)
       // A Nushell record type names the columns that matter, so the rest are dropped.
       closeObjects: true,
       includeAnnotationKey: (key) => key === "x-nu",
+      onEnter: anyDuration,
       patterns: "apply"
     }).ast
   )
-  return module.addSchemas({ [name]: representation }, { references }).get(name)!
+  return module.addSchemas({ [name]: withDurations(representation) }, {
+    references: Object.fromEntries(Object.entries(references).map(([ref, node]) => [ref, withDurations(node)]))
+  }).get(name)!
 }
 
 const described = (schema: Model.JsonSchema, description: string | null): Schema.Json =>
@@ -67,7 +125,8 @@ const runtimeField = ({ name, param, section }: Field<Model.Param>) => ({
     ty: param.ty,
     negate: param.negate,
     default: param.default,
-    json_schema: param.json_schema
+    json_schema: param.json_schema,
+    choice_words: param.choice_words
   }
 })
 
@@ -160,7 +219,7 @@ const generate = Effect.fnUntraced(function*(
       clause && Codegen.code`clause: ${JSON.stringify({ ...clause, fields: clause.fields.map(runtimeField) })}`,
       selects.length > 0 && Codegen.code`selects: ${list(selects)}`,
       Codegen.code`output: { framing: ${Codegen.literal(output?.framing ?? "text")}, schema: ${value ?? Codegen.code`${schema}.String`} }`,
-      input && Codegen.code`input: ${Codegen.literal(input.framing)}`,
+      input && Codegen.code`input: { framing: ${Codegen.literal(input.framing)}, schema: ${body!} }`,
       classes.length === 0 ? "errors: {}" : Codegen.code`errors: { ${
         Codegen.join(classes.map(([tag, binding]) => Codegen.code`${Codegen.propertyKey(tag)}: ${binding}`), ", ")
       } }`
@@ -172,7 +231,7 @@ const generate = Effect.fnUntraced(function*(
       }) => ${effect}.Effect<${value ?? "string"}, ${failures}, ${nus}> = ${script}.make({
   ${Codegen.join(properties, ",\n  ")}
 })`
-    ], [...(value ? [value] : []), ...classes.map(([, binding]) => binding)])
+    ], [value, body, ...classes.map(([, binding]) => binding)].filter((binding) => binding !== undefined))
   }
   return `// Generated from ${target} by nusage-effect. Do not edit.\n${module.print()}`
 })

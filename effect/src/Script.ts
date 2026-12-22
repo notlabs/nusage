@@ -1,5 +1,5 @@
 /** Runs a script as the function a generated module declares: `nusage-effect` writes the definitions. */
-import { Data, Effect, Result, Schema, Stream } from "effect"
+import { Data, Effect, Result, Schema, SchemaTransformation, Stream } from "effect"
 import { Base64 } from "effect/encoding"
 import { type Fields, toDraft, type Values } from "./Field.ts"
 import { Nus, NusFailure, OutOfDate, rejected, type Target } from "./Nus.ts"
@@ -10,13 +10,40 @@ export type Framing = "text" | "json" | "jsonl"
 /** The error classes of a script, each under the tag the script declares. */
 export type Errors = { readonly [tag: string]: Schema.Decoder<{ readonly _tag: string }> }
 
-export interface Definition<Output, E extends Errors> extends Fields {
+/** The units of the `x-nu` dialect. */
+const nanosIn = {
+  ns: 1n,
+  us: 1_000n,
+  ms: 1_000_000n,
+  sec: 1_000_000_000n,
+  min: 60_000_000_000n,
+  hr: 3_600_000_000_000n,
+  day: 86_400_000_000_000n,
+  wk: 604_800_000_000_000n
+}
+
+/** A duration, which a script reads and prints as a number of the unit its JSON Schema names. */
+export const duration = (unit: keyof typeof nanosIn) => {
+  const size = nanosIn[unit]
+  return Schema.Finite.pipe(
+    Schema.decodeTo(
+      Schema.DurationFromNanos,
+      SchemaTransformation.transform({
+        decode: (value: number) =>
+          Number.isInteger(value) ? BigInt(value) * size : BigInt(Math.round(value * Number(size))),
+        encode: (nanos: bigint) => nanos % size === 0n ? Number(nanos / size) : Number(nanos) / Number(size)
+      })
+    )
+  )
+}
+
+export interface Definition<Output, Input, E extends Errors> extends Fields {
   readonly target: Target
   /** The flags that ask for the output, for a script that prints another by default. */
   readonly selects?: ReadonlyArray<Draft.Occurrence> | undefined
   readonly output: { readonly framing: Framing; readonly schema: Schema.Decoder<Output> }
-  /** How standard input is written, for a script that declares one. */
-  readonly input?: Framing | undefined
+  /** What standard input holds, for a script that declares one. */
+  readonly input?: { readonly framing: Framing; readonly schema: Schema.Codec<Input, unknown> } | undefined
   readonly errors: E
 }
 
@@ -53,7 +80,7 @@ const text = (chunks: ReadonlyArray<Chunk>) => {
 
 const lines = (text: string) => text.split("\n").filter((line) => line.trim() !== "")
 
-const encode = (framing: Framing, input: Schema.Json) => {
+const print = (framing: Framing, input: unknown) => {
   if (framing === "text") return String(input)
   return framing === "jsonl" && Array.isArray(input)
     ? input.map((line) => JSON.stringify(line)).join("\n")
@@ -78,8 +105,8 @@ const declaredError = (stderr: string): { readonly _tag: string; readonly data?:
   return undefined
 }
 
-export const make = <Output, E extends Errors>(definition: Definition<Output, E>) => {
-  const { errors, input: inputFraming, output, selects = [], target } = definition
+export const make = <Output, Input, E extends Errors>(definition: Definition<Output, Input, E>) => {
+  const { errors, input: declared, output, selects = [], target } = definition
   const script = "task" in target ? target.task : String(target.script).split("/").at(-1)!
   const name = [script, ...definition.command].join(" ")
   const outOfDate = (what: string) =>
@@ -87,14 +114,22 @@ export const make = <Output, E extends Errors>(definition: Definition<Output, E>
       reason: new OutOfDate({ message: `${name} ${what}. Generate its module again with nusage-effect.` })
     })
   const decode = Schema.decodeUnknownEffect(output.schema)
+  // Which values it takes is for nus to check, which says where one is wrong.
+  const encode = declared && ((input: Input) =>
+    Schema.encodeEffect(declared.schema, { disableChecks: true })(input).pipe(
+      Effect.mapBoth({
+        onFailure: ({ message }) => rejected(message),
+        onSuccess: (value) => ({ stdin: print(declared.framing, value) })
+      })
+    ))
 
-  return Effect.fn(name)(function*(args: Values = {}, input?: Schema.Json) {
+  return Effect.fn(name)(function*(args: Values = {}, input?: Input) {
     const nus = yield* Nus
     const draft = toDraft(definition, args)
     const { finished, ...run } = yield* nus.observe(
       target,
       { draft: { ...draft, fields: [...selects, ...draft.fields] } },
-      input === undefined || inputFraming === undefined ? {} : { stdin: encode(inputFraming, input) }
+      input === undefined || encode === undefined ? {} : yield* encode(input)
     ).pipe(Stream.runFold((): Run => ({ stdout: [], stderr: [], finished: undefined }), (run, event) => {
       if (event.event === "finished") run.finished = event
       else if (event.event !== "started") run[event.event].push(event)

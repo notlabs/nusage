@@ -481,6 +481,11 @@ match $usage.args.id {
         command["flags"][1]["json_schema"]["enum"],
         serde_json::json!([5_000_000_000_i64, 60_000_000_000_i64])
     );
+    assert_eq!(
+        command["flags"][1]["choice_words"],
+        serde_json::json!(["5sec", "1min"])
+    );
+    assert!(command["flags"][3].get("choice_words").is_none());
     assert_eq!(command["flags"][3]["json_schema"]["maxItems"], 3);
 }
 

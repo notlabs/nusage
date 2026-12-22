@@ -1,10 +1,11 @@
 import { assert, describe, it } from "@effect/vitest"
-import { Effect, Stream } from "effect"
+import { Duration, Effect, Stream } from "effect"
 import { join } from "node:path"
 import { Form, Nus } from "@notlabs/nusage"
 import { layer, scripts } from "./support.ts"
 
 const lookup = { script: join(scripts, "lookup.nu") }
+const laps = { script: join(scripts, "laps.nu") }
 const mix = { script: join(scripts, "mix.nu") }
 
 const formOf = (target: { readonly script: string }) => Effect.map(Form.forTarget(target), ([form]) => form!)
@@ -66,6 +67,16 @@ describe("a form", () => {
         }), { concurrency: 4 })
       // Both answers have to come up, or the comparison shows nothing.
       assert.includeMembers(verdicts, [true, false])
+    }).pipe(Effect.provide(layer())))
+
+  it.live("writes a choice as the script declares it", () =>
+    Effect.gen(function*() {
+      const form = yield* formOf(laps)
+      for (const limit of [Duration.minutes(1), 60_000_000_000, "1min"]) {
+        const { draft, valid } = yield* Form.check(form, { limit })
+        assert.deepStrictEqual(draft.fields, [{ path: ["flags", "limit"], value: "1min" }])
+        assert.notStrictEqual(valid, false)
+      }
     }).pipe(Effect.provide(layer())))
 
   it.live("puts each issue at its field, in its row", () =>

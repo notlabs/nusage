@@ -89,6 +89,17 @@ impl Param {
     /// All accepted spellings, including hidden aliases.
     /// A saved integer cannot distinguish `01` from `1`, so compare it in the declared type.
     pub fn choice_values(&self, choices: &usage::SpecChoices, raw: bool) -> Vec<Value> {
+        self.spelled_choices(choices, raw)
+            .map(|(_, value)| value)
+            .collect()
+    }
+
+    /// Each accepted spelling, with the value it stands for.
+    pub(crate) fn spelled_choices<'a>(
+        &'a self,
+        choices: &'a usage::SpecChoices,
+        raw: bool,
+    ) -> impl Iterator<Item = (&'a str, Value)> {
         let aliases = choices
             .details
             .iter()
@@ -97,14 +108,14 @@ impl Param {
             .choices
             .iter()
             .chain(aliases)
-            .filter_map(|s| {
-                if !raw && self.task_types.is_empty() {
-                    value_from_text(s, &self.ty).ok()
+            .filter_map(move |word| {
+                let value = if !raw && self.task_types.is_empty() {
+                    value_from_text(word, &self.ty).ok()?
                 } else {
-                    Some(Value::string(s, nu_protocol::Span::unknown()))
-                }
+                    Value::string(word, nu_protocol::Span::unknown())
+                };
+                Some((word.as_str(), value))
             })
-            .collect()
     }
 
     /// An optional list may also be empty.

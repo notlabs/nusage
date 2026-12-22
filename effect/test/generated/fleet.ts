@@ -1,7 +1,8 @@
 // Generated from fleet by nusage-effect. Do not edit.
 import * as Schema from "effect/Schema"
+import { Script, type NusFailure, type Nus } from "@notlabs/nusage"
+import type * as Duration from "effect/Duration"
 import type * as Effect from "effect/Effect"
-import { type NusFailure, type Nus, Script } from "@notlabs/nusage"
 
 export type RestartArgs = { readonly "service": string, readonly "region"?: string }
 
@@ -56,9 +57,9 @@ export type StatusArgs = { readonly "region"?: string }
 
 export const StatusArgs = Schema.Struct({ "region": Schema.optionalKey(Schema.String.annotate({ "description": "Where to act" })) })
 
-export type StatusOutput = globalThis.ReadonlyArray<{ readonly "name": string, readonly "up": number }>
+export type StatusOutput = globalThis.ReadonlyArray<{ readonly "name": string, readonly "up": Duration.Duration }>
 
-export const StatusOutput = Schema.Array(Schema.Struct({ "name": Schema.String, "up": Schema.Number.annotate({ "x-nu": { "type": "duration", "unit": "ns" } }).check(Schema.isInt().annotate({ "expected": "an integer" })) }))
+export const StatusOutput = Schema.Array(Schema.Struct({ "name": Schema.String, "up": Script.duration("ns") }))
 
 /** List the services */
 export const status: (args?: StatusArgs) => Effect.Effect<StatusOutput, NusFailure, Nus> = Script.make({

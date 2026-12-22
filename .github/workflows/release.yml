@@ -254,9 +254,11 @@ jobs:
         with:
           subject-path: effect/notlabs-nusage-*.tgz
 
+  # A client that fails does not hold the binaries back: its job, run again, adds the archive to
+  # the published release.
   publish:
     needs: [plan, assets, client]
-    if: ${{ !cancelled() && needs.assets.result == 'success' && needs.client.result == 'success' }}
+    if: ${{ !cancelled() && needs.assets.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

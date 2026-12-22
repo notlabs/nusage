@@ -21,7 +21,7 @@ usage = 'flag "--check" help="Write nothing, and fail when a module is missing, 
 cache = { enabled = false }
 run = [
   "node scripts/reports.ts {% if usage.check %}--check{% endif %}",
-  "node src/bin.ts generate {% if usage.check %}--check{% endif %} --nus ../target/install/bin/nus --out test/generated test/scripts/lookup.nu test/scripts/mix.nu test/scripts/fleet",
+  "node src/bin.ts generate {% if usage.check %}--check{% endif %} --nus ../target/install/bin/nus --out test/generated test/scripts/laps.nu test/scripts/lookup.nu test/scripts/mix.nu test/scripts/fleet",
 ]
 
 [tasks.typecheck]

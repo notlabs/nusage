@@ -192,7 +192,7 @@ export class Nus extends Context.Service<Nus, {
         /** The version is read before the rest, so another version's report is named as one. */
         const decode = <A>(report: string, schema: Schema.Decoder<A>, expected: number) => {
           const invalid = (cause: unknown) => new NusFailure({ reason: new InvalidReport({ report, cause }) })
-          const read = Schema.decodeUnknownEffect(schema, { onExcessProperty: "error" })
+          const read = Schema.decodeUnknownEffect(schema)
           return Effect.fnUntraced(function*(source: string, versioned: (json: any) => boolean = () => true) {
             const json = yield* Effect.try({ try: () => JSON.parse(source), catch: invalid })
             if (versioned(json) && json?.schema_version !== expected) {

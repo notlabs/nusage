@@ -1,11 +1,12 @@
 // Generated from mix.nu by nusage-effect. Do not edit.
 import * as Schema from "effect/Schema"
+import { Script, type NusFailure, type Nus } from "@notlabs/nusage"
+import type * as Duration from "effect/Duration"
 import type * as Effect from "effect/Effect"
-import { type NusFailure, type Nus, Script } from "@notlabs/nusage"
 
-export type MixArgs = { readonly "title"?: string, readonly "in_puts"?: globalThis.ReadonlyArray<{ readonly "track": string, readonly "gain"?: number, readonly "from"?: number }> }
+export type MixArgs = { readonly "title"?: string, readonly "in_puts"?: globalThis.ReadonlyArray<{ readonly "track": string, readonly "gain"?: number, readonly "from"?: Duration.Duration }> }
 
-export const MixArgs = Schema.Struct({ "title": Schema.optionalKey(Schema.String), "in_puts": Schema.optionalKey(Schema.Array(Schema.Struct({ "track": Schema.String, "gain": Schema.optionalKey(Schema.Finite), "from": Schema.optionalKey(Schema.Number.annotate({ "x-nu": { "type": "duration", "unit": "ns" } }).check(Schema.isInt().annotate({ "expected": "an integer" }))) }))) })
+export const MixArgs = Schema.Struct({ "title": Schema.optionalKey(Schema.String), "in_puts": Schema.optionalKey(Schema.Array(Schema.Struct({ "track": Schema.String, "gain": Schema.optionalKey(Schema.Finite), "from": Schema.optionalKey(Script.duration("ns")) }))) })
 
 export type MixOutput = { readonly "title": Schema.Json, readonly "rows": globalThis.ReadonlyArray<Schema.Json>, readonly "notes": globalThis.ReadonlyArray<Schema.Json> }
 
@@ -24,6 +25,6 @@ export const mix: (args: MixArgs, input: MixInput) => Effect.Effect<MixOutput, N
   ],
   clause: {"name":"in_puts","key":"in_puts","fields":[{"name":"track","section":"args","param":{"key":"track","kind":"required","ty":"string","negate":null,"default":null,"json_schema":{"type":"string"}}},{"name":"gain","section":"flags","param":{"key":"gain","kind":"valued","ty":"float","negate":null,"default":"1.0","json_schema":{"type":"number"}}},{"name":"from","section":"flags","param":{"key":"from","kind":"valued","ty":"duration","negate":null,"default":null,"json_schema":{"type":"integer","x-nu":{"type":"duration","unit":"ns"}}}}]},
   output: { framing: "json", schema: MixOutput },
-  input: "jsonl",
+  input: { framing: "jsonl", schema: MixInput },
   errors: {}
 })

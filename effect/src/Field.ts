@@ -1,9 +1,9 @@
 /** Values as the fields of a draft, the one input every target takes whatever its flags are called. */
-import type { Schema } from "effect"
+import { Duration, Option } from "effect"
 import type { Draft, Model } from "./reports/index.ts"
 
 /** What of a parameter decides how its values are written. */
-export type FieldParam = Pick<Model.Param, "key" | "kind" | "ty" | "negate" | "default" | "json_schema">
+export type FieldParam = Pick<Model.Param, "key" | "kind" | "ty" | "negate" | "default" | "json_schema" | "choice_words">
 
 export interface Field<P extends FieldParam = FieldParam> {
   /** The property that holds its value. */
@@ -25,7 +25,17 @@ export interface Fields<P extends FieldParam = FieldParam> {
   readonly clause?: Clause<P> | undefined
 }
 
-export type Values = { readonly [name: string]: Schema.Json | undefined }
+/** A value as JSON has it, except that a duration is one. */
+export type Value =
+  | null
+  | boolean
+  | number
+  | string
+  | Duration.Duration
+  | ReadonlyArray<Value>
+  | { readonly [key: string]: Value }
+
+export type Values = { readonly [name: string]: Value | undefined }
 
 /** The fields of a command, each named by its key, and by section where an argument and a flag share one. */
 export const fieldsOf = (command: Model.Command): Fields<Model.Param> => {
@@ -53,25 +63,35 @@ export const fieldsOf = (command: Model.Command): Fields<Model.Param> => {
   }
 }
 
-const isRecord = (value: unknown): value is { readonly [key: string]: Schema.Json } =>
-  typeof value === "object" && value !== null && !Array.isArray(value)
+const isRecord = (value: Value | undefined): value is { readonly [key: string]: Value } =>
+  typeof value === "object" && value !== null && !Array.isArray(value) && !Duration.isDuration(value)
+
+const countsTime = ({ "x-nu": nu }: { readonly [key: string]: Value }) => isRecord(nu) && nu.type === "duration"
 
 /** The member of a union the value belongs to, by its JSON type and required properties. */
-const memberFor = (value: Schema.Json, schema: Schema.Json | undefined): { readonly [key: string]: Schema.Json } => {
+const memberFor = (value: Value, schema: Value | undefined): { readonly [key: string]: Value } => {
   if (!isRecord(schema)) return {}
   if (!Array.isArray(schema.anyOf)) return schema
-  const type = value === null ? "null" : Array.isArray(value) ? "array" : typeof value
-  return schema.anyOf.map((member) => memberFor(value, member)).find((member) =>
-    (member.type === type || (member.type === "integer" && Number.isInteger(value))) &&
+  const isDuration = Duration.isDuration(value)
+  const type = value === null ? "null" : Array.isArray(value) ? "array" : isDuration ? "number" : typeof value
+  const members = schema.anyOf.map((member) => memberFor(value, member)).filter((member) =>
+    (member.type === type || (member.type === "integer" && (isDuration || Number.isInteger(value)))) &&
     (!isRecord(value) || !Array.isArray(member.required) || member.required.every((key) => String(key) in value))
-  ) ?? {}
+  )
+  // A number is one of nanoseconds only where it can be no other.
+  return members.find((member) => countsTime(member) === isDuration) ?? members[0] ?? {}
 }
 
-const binary = (bytes: ReadonlyArray<Schema.Json>) =>
+const binary = (bytes: ReadonlyArray<Value>) =>
   `0x[${bytes.map((byte) => Number(byte).toString(16).padStart(2, "0")).join("")}]`
 
-/** A value inside a record or list, as NUON: JSON, with the units and datetimes its schema names. */
-const nuon = (value: Schema.Json, schema: Schema.Json | undefined): string => {
+/** A duration to the nanosecond, however long. An infinite one is written as such, which nus refuses. */
+const duration = (value: Duration.Duration) =>
+  Option.match(Duration.toNanos(value), { onNone: () => Duration.format(value), onSome: (nanos) => `${nanos}ns` })
+
+/** A value as NUON: JSON, with the units and datetimes its schema names. */
+const nuon = (value: Value, schema: Value | undefined): string => {
+  if (Duration.isDuration(value)) return duration(value)
   const { format, items, properties, "x-nu": nu } = memberFor(value, schema)
   if (Array.isArray(value)) return `[${value.map((item) => nuon(item, items)).join(", ")}]`
   if (isRecord(value)) {
@@ -86,13 +106,18 @@ const nuon = (value: Schema.Json, schema: Schema.Json | undefined): string => {
 }
 
 /** One word of the command line. Text is passed on as it is, so a form can hold what the user typed. */
-const word = (value: Schema.Json, { ty }: FieldParam, schema: Schema.Json | undefined): string | null => {
+const word = (value: Value, { choice_words = [], ty }: FieldParam, schema: Value | undefined): string | null => {
   if (value === null || typeof value === "string") return value
-  return ty === "binary" && Array.isArray(value) ? binary(value) : nuon(value, schema)
+  if (ty === "binary" && Array.isArray(value)) return binary(value)
+  const written = nuon(value, schema)
+  // Of the ways to write a choice, Usage takes only the one it is declared with.
+  const { enum: choices = [] } = memberFor(value, schema)
+  const chosen = Array.isArray(choices) ? choices.findIndex((choice) => nuon(choice, schema) === written) : -1
+  return choice_words[chosen] ?? written
 }
 
 /** The words for a value, one an occurrence. */
-const words = (value: Schema.Json, param: FieldParam): ReadonlyArray<string | null> => {
+const words = (value: Value, param: FieldParam): ReadonlyArray<string | null> => {
   switch (param.kind) {
     case "switch":
       // Leaving the switch out says `false`, and is the only way to where nothing negates it.

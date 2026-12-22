@@ -159,6 +159,7 @@ A synthetic forwarding parameter has no declaration.
 
 `nus model --json` also gives JSON Schemas for other languages to take their types from.
 `json_schema` describes the JSON a parameter takes, and `must_supply` says that a call has to give it.
+Choices are compared as text, so `choice_words` has the word to write for each value of its `enum`.
 A command's `json_output` describes what it prints as JSON, with the flags that ask for it, and each declared error and input has its own.
 A duration is an integer of nanoseconds and a file size one of bytes, each marked with `x-nu`. A date is an RFC 3339 string.
 The [Effect client](effect/README.md) is generated from these.

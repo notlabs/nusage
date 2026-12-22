@@ -1,5 +1,5 @@
 import { assert, describe, it } from "@effect/vitest"
-import { Deferred, Effect, Fiber, Layer, Stream } from "effect"
+import { Deferred, Effect, Fiber, Layer, Record, Stream } from "effect"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
 import { NodeServices } from "@effect/platform-node"
 import { existsSync, readFileSync, statSync } from "node:fs"
@@ -79,29 +79,31 @@ describe("failures", () => {
   const everyReport = Effect.gen(function*() {
     const nus = yield* Nus
     const input = { args: ["a1"] }
-    return yield* Effect.all({
-      model: reasonOf(nus.model(lookup)),
-      explain: reasonOf(nus.explain(lookup, input)),
-      plan: reasonOf(nus.plan(lookup, input)),
-      inspect: reasonOf(nus.inspect(lookup.script)),
-      observe: reasonOf(Stream.runDrain(nus.observe(lookup, input)))
-    }, { concurrency: "unbounded" })
+    return {
+      model: nus.model(lookup),
+      explain: nus.explain(lookup, input),
+      plan: nus.plan(lookup, input),
+      inspect: nus.inspect(lookup.script),
+      observe: Stream.runDrain(nus.observe(lookup, input))
+    }
   })
+  const everyReason = Effect.flatMap(everyReport, (reports) =>
+    Effect.all(Record.map(reports, (report) => reasonOf<unknown, never>(report)), { concurrency: "unbounded" }))
 
   const versioned = (edit: (report: object) => object) => ({
     report: (report: object) => "schema_version" in report ? edit(report) : report
   })
   for (
     const [name, alter, found] of [
-      // What a later version adds would not decode either: the version is what is wrong with it.
-      ["writes another schema_version", versioned((report) => ({ ...report, schema_version: 99, added: true })), 99],
+      // What a later version changes would not decode either: the version is what is wrong with it.
+      ["writes another schema_version", versioned(() => ({ schema_version: 99 })), 99],
       ["writes none, as versions before it had one", versioned(({ schema_version: _, ...report }: any) => report), null]
     ] as const
   ) {
     it.live(`name the version of a nus that ${name}`, () =>
       Effect.gen(function*() {
         const printed = yield* version
-        for (const [report, reason] of Object.entries(yield* everyReport)) {
+        for (const [report, reason] of Object.entries(yield* everyReason)) {
           assert.strictEqual(reason._tag, "VersionMismatch", `${report}: ${reason.message}`)
           if (reason._tag !== "VersionMismatch") return
           assert.deepStrictEqual([reason.report, reason.found, reason.version], [report, found, printed])
@@ -123,11 +125,17 @@ describe("failures", () => {
 
   it.live("tell a report that does not match its schema from another version's", () =>
     Effect.gen(function*() {
-      for (const [report, reason] of Object.entries(yield* everyReport)) {
+      for (const [report, reason] of Object.entries(yield* everyReason)) {
         assert.strictEqual(reason._tag, "InvalidReport", `${report}: ${reason.message}`)
-        assert.include(reason.message, "unexpected")
       }
-    }).pipe(Effect.provide(altered(versioned((report) => ({ ...report, unexpected: true }))))))
+    }).pipe(Effect.provide(altered(versioned((report) =>
+      Record.map({ ...report }, (value, key) => key === "schema_version" ? value : { other: true })
+    )))))
+
+  it.live("read a report of the same version that says more", () =>
+    Effect.gen(function*() {
+      yield* Effect.all(yield* everyReport, { concurrency: "unbounded" })
+    }).pipe(Effect.provide(altered({ report: (report) => ({ ...report, added: true }) }))))
 })
 
 describe("contexts and drafts", () => {

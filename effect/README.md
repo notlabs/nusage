@@ -14,7 +14,7 @@ npm install https://github.com/notlabs/nusage/releases/download/v<version>/notla
 npm install effect @effect/platform-node
 ```
 
-The two change together. A `nus` whose reports this client does not read is a `VersionMismatch` that names it.
+A `nus` whose reports only say more than this client knows still works. One whose reports it would misread is a `VersionMismatch` that names it.
 
 ## Call a script
 
@@ -65,6 +65,8 @@ lookup({ id: "a2" }).pipe(
 
 Interrupting the function stops the script and what it started.
 
+A duration is an Effect `Duration`, whichever unit its JSON Schema names. A file size is a number of bytes, and a date a string.
+
 A script that reads declared input has a second parameter for it.
 Give a directory with a `mod.nu` to get one module with a function for each command, and `--task <name>` for a Mise task.
 Run the same command with `--check` in CI: it writes nothing, and fails when a script has changed since.
@@ -96,8 +98,9 @@ Drafts and contexts, which can hold secrets, reach `nus` in files only their own
 
 ## Limits
 
-- Durations are nanoseconds and file sizes are bytes, both as numbers. JavaScript holds those exactly up to 2^53, which is about 104 days, and a larger one fails to decode.
-- A parameter that takes JSON with a duration, file size, date or binary inside has no JSON form in `nus`, and generating a module for it fails.
+- A script prints a duration as a JSON number. One of more than 2^53 nanoseconds, about 104 days, can come back a few nanoseconds off. As an argument it is exact.
+- Where a script prints either a number or a duration, JSON does not tell which it is, so it decodes as the type its annotation names first.
+- Standard input whose annotation has a duration, file size, date or binary has no JSON form in `nus`, and generating a module for it fails. Declare the input with a JSON Schema instead, which names the unit.
 - A flag that is accepted only before a subcommand is not a parameter of that subcommand's function.
 
 ## Develop
