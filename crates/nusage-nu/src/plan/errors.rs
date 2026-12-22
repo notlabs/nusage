@@ -449,6 +449,306 @@ impl Scope {
         self.err_payloads.remove(&vid);
         self.err_tags.remove(&vid);
     }
+
+    /// Record what an `if` on a `Result`'s `_tag` proves in the branch where the condition `holds`, or doesn't.
+    fn narrow(&mut self, check: Option<TagCheck>, holds: bool) {
+        let (vid, ok) = match check {
+            Some(TagCheck::IsOk(vid)) => (vid, holds),
+            Some(TagCheck::IsErr(vid)) => (vid, !holds),
+            Some(TagCheck::Other(_)) | None => return,
+        };
+        if let Some(rv) = self.results.get_mut(&vid) {
+            if ok {
+                rv.narrowed_ok = true;
+            } else {
+                rv.narrowed_err = true;
+            }
+        }
+    }
+
+    /// Give a `match` arm's scope what reaches the arm, in the matched variable and in the variables the pattern binds.
+    fn enter_arm(&mut self, matched: Option<VarId>, scrutinee: &Scrutinee, input: ArmInput) {
+        let ArmInput { reached, bindings } = input;
+        if let Some(vid) = matched {
+            if let Some(rv) = self.results.get_mut(&vid) {
+                rv.narrowed_ok |= reached.errors.is_empty();
+                rv.narrowed_err |= !reached.ok;
+                rv.info.tags = reached.errors;
+            } else if let Some(ep) = self.err_payloads.get_mut(&vid) {
+                ep.tags = reached.errors;
+            } else if let Some(et) = self.err_tags.get_mut(&vid) {
+                et.tags = reached.errors;
+            }
+        }
+        for (vid, (bound, outcomes)) in bindings {
+            let (command, line) = match scrutinee {
+                Scrutinee::Result { info, .. } | Scrutinee::ResultTag { info, .. } => {
+                    (info.command.clone(), info.line)
+                }
+                Scrutinee::ErrRecord(ep) | Scrutinee::ErrTag(ep) => (ep.command.clone(), 0),
+            };
+            let tags = outcomes.errors;
+            match bound {
+                Bound::Error => self.bind_err_payload(vid, ErrPayloadVar { command, tags }, true),
+                // Only `Ok` is left, which has nothing to handle.
+                Bound::Result if tags.is_empty() => self.clear_var(vid, true),
+                Bound::Result => {
+                    let info = ResultInfo {
+                        command,
+                        tags,
+                        line,
+                        source_vars: BTreeSet::new(),
+                    };
+                    self.bind_result(vid, info, true);
+                    if let Some(rv) = self.results.get_mut(&vid) {
+                        // Taking the rest of a match handles it, as `_` does.
+                        rv.consumed = true;
+                        rv.narrowed_err = !outcomes.ok;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What a `Result` can still be: `Ok`, or an error with one of these tags.
+#[derive(Debug, Clone, Default)]
+struct Outcomes {
+    ok: bool,
+    errors: BTreeSet<String>,
+}
+
+/// Which part of a `Result` a pattern variable holds.
+#[derive(Debug, Clone, Copy)]
+enum Bound {
+    Result,
+    Error,
+}
+
+/// What reaches one `match` arm, and the variables its pattern binds to it.
+struct ArmInput {
+    reached: Outcomes,
+    bindings: Bindings,
+}
+
+type Bindings = BTreeMap<VarId, (Bound, Outcomes)>;
+
+impl Outcomes {
+    fn of(scrutinee: &Scrutinee) -> Self {
+        match scrutinee {
+            Scrutinee::Result { info, narrowed_err }
+            | Scrutinee::ResultTag { info, narrowed_err } => Self {
+                ok: !narrowed_err,
+                errors: info.tags.clone(),
+            },
+            Scrutinee::ErrRecord(ep) | Scrutinee::ErrTag(ep) => Self {
+                ok: false,
+                errors: ep.tags.clone(),
+            },
+        }
+    }
+
+    /// What reaches `arm`, leaving in `self` what the arms after it can still see.
+    ///
+    /// The two err in opposite directions.
+    /// An arm receives whatever its pattern might match, and takes away only what it always matches.
+    fn take(&mut self, scrutinee: &Scrutinee, arm: &MatchArm) -> ArmInput {
+        let pattern = &arm.pattern.pattern;
+        let mut bindings = Bindings::new();
+        let reached = match scrutinee {
+            Scrutinee::Result { .. } => self.reaching_result(pattern, &mut bindings),
+            Scrutinee::ResultTag { .. } => self.reaching_tag(pattern),
+            Scrutinee::ErrRecord(_) => self.reaching_error(pattern, &mut bindings),
+            Scrutinee::ErrTag(_) => self.reaching_error_tag(pattern),
+        };
+        if arm.guard.is_none() {
+            self.remove_matched(scrutinee, pattern);
+        }
+        ArmInput { reached, bindings }
+    }
+
+    fn remove_matched(&mut self, scrutinee: &Scrutinee, pattern: &Pattern) {
+        let (wildcard, ok, all_err, tags) = match scrutinee {
+            Scrutinee::Result { .. } => {
+                let mut found = ResultPatAnalysis::default();
+                analyze_result_pattern(pattern, &mut found);
+                (found.wildcard, found.ok, found.all_err, found.err_tags)
+            }
+            Scrutinee::ErrRecord(_) => {
+                let mut found = ErrRecordPatAnalysis::default();
+                analyze_err_record_pattern(pattern, &mut found);
+                (found.wildcard, false, false, found.tags)
+            }
+            Scrutinee::ResultTag { .. } | Scrutinee::ErrTag(_) => {
+                let mut found = TagStringPatAnalysis::default();
+                analyze_tag_string_pattern(pattern, &mut found);
+                if matches!(scrutinee, Scrutinee::ErrTag(_)) {
+                    (found.wildcard, false, false, found.tags)
+                } else {
+                    let (ok, err) = (found.tags.contains("Ok"), found.tags.contains("Err"));
+                    (found.wildcard, ok, err, BTreeSet::new())
+                }
+            }
+        };
+        if wildcard || ok {
+            self.ok = false;
+        }
+        if wildcard || all_err {
+            self.errors.clear();
+        }
+        self.errors.retain(|tag| !tags.contains(tag));
+    }
+
+    fn extend(&mut self, other: Self) {
+        self.ok |= other.ok;
+        self.errors.extend(other.errors);
+    }
+
+    fn bind(&self, vid: VarId, bound: Bound, bindings: &mut Bindings) {
+        // Two alternatives of an or-pattern can bind the same variable.
+        let (_, outcomes) = bindings
+            .entry(vid)
+            .or_insert_with(|| (bound, Self::default()));
+        outcomes.extend(self.clone());
+    }
+
+    fn reaching_result(&self, pattern: &Pattern, bindings: &mut Bindings) -> Self {
+        match pattern {
+            Pattern::Variable(vid) => self.bind(*vid, Bound::Result, bindings),
+            Pattern::Optional { pattern, .. } => {
+                return self.reaching_result(&pattern.pattern, bindings);
+            }
+            Pattern::Or(alternatives) => {
+                let mut reached = Self::default();
+                for alternative in alternatives {
+                    reached.extend(self.reaching_result(&alternative.pattern, bindings));
+                }
+                return reached;
+            }
+            Pattern::Record(fields) => {
+                if let Some(vid) = whole_record_var(fields) {
+                    self.bind(vid, Bound::Result, bindings);
+                }
+                let mut reached = match field_pattern(fields, "_tag") {
+                    Some(tag) => self.reaching_tag(tag),
+                    None => self.clone(),
+                };
+                if let Some(error) = field_pattern(fields, "error") {
+                    reached.errors = reached.reaching_error(error, bindings).errors;
+                }
+                return reached;
+            }
+            _ => {}
+        }
+        self.clone()
+    }
+
+    fn reaching_tag(&self, pattern: &Pattern) -> Self {
+        let Some(tags) = possible_tags(pattern) else {
+            return self.clone();
+        };
+        Self {
+            ok: self.ok && tags.contains("Ok"),
+            errors: if tags.contains("Err") {
+                self.errors.clone()
+            } else {
+                BTreeSet::new()
+            },
+        }
+    }
+
+    fn reaching_error(&self, pattern: &Pattern, bindings: &mut Bindings) -> Self {
+        let any = Self {
+            ok: false,
+            errors: self.errors.clone(),
+        };
+        match pattern {
+            Pattern::Variable(vid) => any.bind(*vid, Bound::Error, bindings),
+            Pattern::Optional { pattern, .. } => {
+                return self.reaching_error(&pattern.pattern, bindings);
+            }
+            Pattern::Or(alternatives) => {
+                let mut reached = Self::default();
+                for alternative in alternatives {
+                    reached.extend(self.reaching_error(&alternative.pattern, bindings));
+                }
+                return reached;
+            }
+            Pattern::Record(fields) => {
+                if let Some(vid) = whole_record_var(fields) {
+                    any.bind(vid, Bound::Error, bindings);
+                }
+                if let Some(tag) = field_pattern(fields, "_tag") {
+                    return self.reaching_error_tag(tag);
+                }
+            }
+            _ => {}
+        }
+        any
+    }
+
+    fn reaching_error_tag(&self, pattern: &Pattern) -> Self {
+        let mut errors = self.errors.clone();
+        if let Some(tags) = possible_tags(pattern) {
+            errors.retain(|tag| tags.contains(tag));
+        }
+        Self { ok: false, errors }
+    }
+}
+
+fn field_pattern<'p>(fields: &'p [(String, MatchPattern)], name: &str) -> Option<&'p Pattern> {
+    fields
+        .iter()
+        .find(|(field, _)| field == name)
+        .map(|(_, pattern)| present_pattern(pattern))
+}
+
+/// The variable of `{..$rest}`, which holds the whole record.
+fn whole_record_var(fields: &[(String, MatchPattern)]) -> Option<VarId> {
+    match fields {
+        [(_, field)] => match field.pattern {
+            Pattern::Rest(vid) => Some(vid),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The strings a tag pattern can match, or `None` when nothing limits them.
+fn possible_tags(pattern: &Pattern) -> Option<BTreeSet<String>> {
+    match pattern {
+        Pattern::Value(Value::String { val, .. }) => Some(BTreeSet::from([val.clone()])),
+        Pattern::Optional { pattern, .. } => possible_tags(&pattern.pattern),
+        Pattern::Or(alternatives) => {
+            let mut tags = BTreeSet::new();
+            for alternative in alternatives {
+                tags.extend(possible_tags(&alternative.pattern)?);
+            }
+            Some(tags)
+        }
+        _ => None,
+    }
+}
+
+/// Every tag `pattern` names, whether or not the arm always matches it.
+fn mentioned_tags(scrutinee: &Scrutinee, pattern: &Pattern) -> BTreeSet<String> {
+    match scrutinee {
+        Scrutinee::Result { .. } => {
+            let mut found = ResultPatAnalysis::default();
+            analyze_result_pattern(pattern, &mut found);
+            found.mentioned_err_tags
+        }
+        Scrutinee::ErrRecord(_) => {
+            let mut found = ErrRecordPatAnalysis::default();
+            analyze_err_record_pattern(pattern, &mut found);
+            found.mentioned_tags
+        }
+        Scrutinee::ResultTag { .. } | Scrutinee::ErrTag(_) => {
+            let mut found = TagStringPatAnalysis::default();
+            analyze_tag_string_pattern(pattern, &mut found);
+            found.tags
+        }
+    }
 }
 
 impl ErrorChecker<'_> {
@@ -591,14 +891,23 @@ impl ErrorChecker<'_> {
                     "if" => {
                         let then_e = call.positional_iter().nth(1);
                         let else_e = call.positional_iter().nth(2);
+                        let tag_check = call
+                            .positional_iter()
+                            .next()
+                            .and_then(|c| self.classify_tag_check(c, scope));
                         let mut then_scope = scope.child();
+                        then_scope.narrow(tag_check, true);
                         let then_ret = then_e
                             .and_then(|e| self.eval_expr_pure(e, &mut then_scope, returned, None));
                         let mut else_scope = scope.child();
+                        else_scope.narrow(tag_check, false);
                         let else_ret = else_e
                             .and_then(|e| self.eval_expr_pure(e, &mut else_scope, returned, None));
                         merge_outer_mut_results_pure(scope, &then_scope);
                         merge_outer_mut_results_pure(scope, &else_scope);
+                        if else_e.is_none() && then_e.is_some_and(|e| self.expr_diverges(e)) {
+                            scope.narrow(tag_check, false);
+                        }
                         return merge_result_info(then_ret, else_ret);
                     }
                     "match" => {
@@ -606,30 +915,17 @@ impl ErrorChecker<'_> {
                         let arms_expr = call.positional_iter().nth(1);
                         let scrutinee = scrut_expr
                             .and_then(|s| self.resolve_scrutinee_pure(s, scope, returned, piped));
+                        let matched = scrut_expr.and_then(|s| self.matched_var(s));
+                        let mut left = scrutinee.as_ref().map(Outcomes::of);
                         let mut merged = None;
                         if let Some(arms) = arms_expr
                             && let Expr::MatchBlock(arm_list) = &arms.expr
                         {
                             for arm in arm_list {
                                 let mut arm_scope = scope.child();
-                                if let Some(Scrutinee::Result { info, .. }) = &scrutinee {
-                                    let mut analysis = ResultPatAnalysis::default();
-                                    analyze_result_pattern(&arm.pattern.pattern, &mut analysis);
-                                    if let Some(err_var) = analysis.err_binding {
-                                        let bound_tags = if analysis.err_tags.is_empty() {
-                                            info.tags.clone()
-                                        } else {
-                                            analysis.err_tags.clone()
-                                        };
-                                        arm_scope.bind_err_payload(
-                                            err_var,
-                                            ErrPayloadVar {
-                                                command: info.command.clone(),
-                                                tags: bound_tags,
-                                            },
-                                            true,
-                                        );
-                                    }
+                                if let (Some(scrutinee), Some(left)) = (&scrutinee, &mut left) {
+                                    let input = left.take(scrutinee, arm);
+                                    arm_scope.enter_arm(matched, scrutinee, input);
                                 }
                                 let arm_ret =
                                     self.eval_expr_pure(&arm.body, &mut arm_scope, returned, None);
@@ -1397,11 +1693,13 @@ impl ErrorChecker<'_> {
             "match" => {
                 let scrut_expr = call.positional_iter().next();
                 let arms_expr = call.positional_iter().nth(1);
+                let matched = scrut_expr.and_then(|s| self.matched_var(s));
                 let scrutinee =
                     scrut_expr.and_then(|s| self.resolve_scrutinee(s, scope, piped, policy));
                 if let Some(arms) = arms_expr {
                     if let (Some(scrut), Expr::MatchBlock(arm_list)) = (scrutinee, &arms.expr) {
-                        return self.check_match_arms(&scrut, arm_list, line, scope, policy);
+                        return self
+                            .check_match_arms(&scrut, matched, arm_list, line, scope, policy);
                     }
                     // Normal non-Result match: walk all arms in cloned scopes and intersect consumption.
                     if let Expr::MatchBlock(arm_list) = &arms.expr {
@@ -2127,18 +2425,28 @@ impl ErrorChecker<'_> {
         }
     }
 
+    /// The variable a `match` inspects, itself or through `_tag` and `error`, so that its arms can narrow it.
+    fn matched_var(&self, expr: &Expression) -> Option<VarId> {
+        match &self.unwrap_single_expr(expr).expr {
+            Expr::Var(vid) => Some(*vid),
+            Expr::FullCellPath(fcp) => match &fcp.head.expr {
+                Expr::Var(vid) => Some(*vid),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn check_match_arms(
         &mut self,
         scrutinee: &Scrutinee,
+        matched: Option<VarId>,
         arms: &[MatchArm],
         match_line: usize,
         scope: &mut Scope,
         policy: ReturnPolicy,
     ) -> Option<ResultInfo> {
-        let mut has_wildcard = false;
-        let mut covers_ok = false;
-        let mut covers_all_err = false;
-        let mut covered_tags: BTreeSet<String> = BTreeSet::new();
+        let mut left = Outcomes::of(scrutinee);
         let mut unknown_tags: Vec<(String, usize)> = Vec::new();
         let mut branch_outcomes: Vec<(Scope, Option<ResultInfo>)> = Vec::new();
 
@@ -2150,110 +2458,17 @@ impl ErrorChecker<'_> {
         };
 
         for arm in arms {
-            let pat = &arm.pattern;
-            let arm_line = self.prog.line_of(pat.span);
+            let arm_line = self.prog.line_of(arm.pattern.span);
             let mut arm_scope = scope.child();
+            arm_scope.enter_arm(matched, scrutinee, left.take(scrutinee, arm));
 
-            // Guarded arms are NOT unconditional and never prove exhaustiveness.
-            let unconditional = arm.guard.is_none();
-
-            match scrutinee {
-                Scrutinee::Result { info, .. } => {
-                    let mut analysis = ResultPatAnalysis::default();
-                    analyze_result_pattern(&pat.pattern, &mut analysis);
-
-                    if unconditional {
-                        if analysis.wildcard {
-                            has_wildcard = true;
-                        }
-                        if analysis.ok {
-                            covers_ok = true;
-                        }
-                        if analysis.all_err {
-                            covers_all_err = true;
-                        }
-                        for tag in &analysis.err_tags {
-                            if declared_tags.contains(tag) {
-                                covered_tags.insert(tag.clone());
-                            } else {
-                                unknown_tags.push((tag.clone(), arm_line));
-                            }
-                        }
-                    }
-                    for tag in &analysis.mentioned_err_tags {
-                        if !declared_tags.contains(tag) {
-                            unknown_tags.push((tag.clone(), arm_line));
-                        }
-                    }
-                    // Bind inner `$e` error payload variable for guards and nested `match $e { ... }`.
-                    if let Some(err_var) = analysis.err_binding {
-                        let bound_tags = if analysis.err_tags.is_empty() {
-                            info.tags.clone()
-                        } else {
-                            analysis.err_tags.clone()
-                        };
-                        arm_scope.bind_err_payload(
-                            err_var,
-                            ErrPayloadVar {
-                                command: info.command.clone(),
-                                tags: bound_tags,
-                            },
-                            true,
-                        );
-                    }
-                }
-                Scrutinee::ResultTag { .. } => {
-                    let mut analysis = TagStringPatAnalysis::default();
-                    analyze_tag_string_pattern(&pat.pattern, &mut analysis);
-                    if unconditional {
-                        if analysis.wildcard {
-                            has_wildcard = true;
-                        }
-                        for tag in &analysis.tags {
-                            match tag.as_str() {
-                                "Ok" => covers_ok = true,
-                                "Err" => covers_all_err = true,
-                                _ => unknown_tags.push((tag.clone(), arm_line)),
-                            }
-                        }
-                    }
-                }
-                Scrutinee::ErrRecord(_) => {
-                    let mut analysis = ErrRecordPatAnalysis::default();
-                    analyze_err_record_pattern(&pat.pattern, &mut analysis);
-                    if unconditional {
-                        if analysis.wildcard {
-                            has_wildcard = true;
-                        }
-                        for tag in &analysis.tags {
-                            if declared_tags.contains(tag) {
-                                covered_tags.insert(tag.clone());
-                            } else {
-                                unknown_tags.push((tag.clone(), arm_line));
-                            }
-                        }
-                    }
-                    for tag in &analysis.mentioned_tags {
-                        if !declared_tags.contains(tag) {
-                            unknown_tags.push((tag.clone(), arm_line));
-                        }
-                    }
-                }
-                Scrutinee::ErrTag(_) => {
-                    let mut analysis = TagStringPatAnalysis::default();
-                    analyze_tag_string_pattern(&pat.pattern, &mut analysis);
-                    if unconditional {
-                        if analysis.wildcard {
-                            has_wildcard = true;
-                        }
-                        for tag in &analysis.tags {
-                            if declared_tags.contains(tag) {
-                                covered_tags.insert(tag.clone());
-                            } else {
-                                unknown_tags.push((tag.clone(), arm_line));
-                            }
-                        }
-                    }
+            for tag in mentioned_tags(scrutinee, &arm.pattern.pattern) {
+                let known = match scrutinee {
+                    Scrutinee::ResultTag { .. } => matches!(tag.as_str(), "Ok" | "Err"),
+                    _ => declared_tags.contains(&tag),
+                };
+                if !known {
+                    unknown_tags.push((tag, arm_line));
                 }
             }
 
@@ -2282,83 +2497,33 @@ impl ErrorChecker<'_> {
             });
         }
 
-        let mut is_exhaustive = has_wildcard;
-        if !has_wildcard {
-            match scrutinee {
-                Scrutinee::Result { narrowed_err, .. } => {
-                    let mut missing_parts = Vec::new();
-                    if !covers_ok && !*narrowed_err {
-                        missing_parts.push("Ok".to_string());
-                    }
-                    if !covers_all_err {
-                        let missing_err: Vec<&str> = declared_tags
-                            .iter()
-                            .filter(|t| !covered_tags.contains(*t))
-                            .map(String::as_str)
-                            .collect();
-                        if !missing_err.is_empty() {
-                            missing_parts
-                                .push(format!("error variants [{}]", missing_err.join(", ")));
-                        }
-                    }
-                    if missing_parts.is_empty() {
-                        is_exhaustive = true;
-                    } else {
-                        self.diagnostics.push(PlanDiagnostic {
-                            level: "error".into(),
-                            code: "non_exhaustive_result_match".into(),
-                            message: format!(
-                                "non-exhaustive match on Result from `{cmd_name}`: missing {} (Nushell silently returns nothing with exit code 0 when no arm matches)",
-                                missing_parts.join(" and ")
-                            ),
-                            line: match_line,
-                        });
-                    }
-                }
-                Scrutinee::ResultTag { narrowed_err, .. } => {
-                    let mut missing_parts = Vec::new();
-                    if !covers_ok && !*narrowed_err {
-                        missing_parts.push("Ok".to_string());
-                    }
-                    if !covers_all_err {
-                        let tags = format_tags(declared_tags);
-                        missing_parts.push(format!("Err (error variants [{tags}])"));
-                    }
-                    if missing_parts.is_empty() {
-                        is_exhaustive = true;
-                    } else {
-                        self.diagnostics.push(PlanDiagnostic {
-                            level: "error".into(),
-                            code: "non_exhaustive_result_match".into(),
-                            message: format!(
-                                "non-exhaustive match on Result `_tag` from `{cmd_name}`: missing {} (Nushell silently returns nothing with exit code 0 when no arm matches)",
-                                missing_parts.join(" and ")
-                            ),
-                            line: match_line,
-                        });
-                    }
-                }
-                Scrutinee::ErrRecord(_) | Scrutinee::ErrTag(_) => {
-                    let missing_err: Vec<&str> = declared_tags
-                        .iter()
-                        .filter(|t| !covered_tags.contains(*t))
-                        .map(String::as_str)
-                        .collect();
-                    if missing_err.is_empty() {
-                        is_exhaustive = true;
-                    } else {
-                        self.diagnostics.push(PlanDiagnostic {
-                            level: "error".into(),
-                            code: "non_exhaustive_result_match".into(),
-                            message: format!(
-                                "non-exhaustive match on error from `{cmd_name}`: missing error variants [{}] (Nushell silently returns nothing with exit code 0 when no arm matches)",
-                                missing_err.join(", ")
-                            ),
-                            line: match_line,
-                        });
-                    }
-                }
+        let is_exhaustive = !left.ok && left.errors.is_empty();
+        if !is_exhaustive {
+            let tags = format_tags(&left.errors);
+            let mut missing = Vec::new();
+            if left.ok {
+                missing.push("Ok".to_string());
             }
+            if !left.errors.is_empty() {
+                missing.push(match scrutinee {
+                    Scrutinee::ResultTag { .. } => format!("Err (error variants [{tags}])"),
+                    _ => format!("error variants [{tags}]"),
+                });
+            }
+            let matched_on = match scrutinee {
+                Scrutinee::Result { .. } => "Result",
+                Scrutinee::ResultTag { .. } => "Result `_tag`",
+                Scrutinee::ErrRecord(_) | Scrutinee::ErrTag(_) => "error",
+            };
+            self.diagnostics.push(PlanDiagnostic {
+                level: "error".into(),
+                code: "non_exhaustive_result_match".into(),
+                message: format!(
+                    "non-exhaustive match on {matched_on} from `{cmd_name}`: missing {} (Nushell silently returns nothing with exit code 0 when no arm matches)",
+                    missing.join(" and ")
+                ),
+                line: match_line,
+            });
         }
 
         self.merge_branches(scope, branch_outcomes, is_exhaustive)
@@ -2682,6 +2847,10 @@ impl ErrorChecker<'_> {
         let ev = err_val?;
         let line = self.prog.line_of(ev.span);
         if let Some(ep) = self.extract_err_payload(ev, scope) {
+            // Every variant was handled before this one, so nothing is passed on.
+            if ep.tags.is_empty() {
+                return None;
+            }
             return Some(ResultInfo {
                 command: ep.command,
                 tags: ep.tags,
@@ -2912,14 +3081,23 @@ fn merge_outer_mut_results_pure(outer: &mut Scope, child: &Scope) {
     }
     for (vid, ep) in &child.err_payloads {
         if !child.declared_in_scope.contains(vid) {
-            outer.err_payloads.insert(*vid, ep.clone());
+            merge_payload(&mut outer.err_payloads, *vid, ep);
         }
     }
     for (vid, et) in &child.err_tags {
         if !child.declared_in_scope.contains(vid) {
-            outer.err_tags.insert(*vid, et.clone());
+            merge_payload(&mut outer.err_tags, *vid, et);
         }
     }
+}
+
+/// Add what a branch knows about an outer variable.
+/// An arm that narrowed the variable adds nothing, so the narrowing ends with the arm.
+fn merge_payload(outer: &mut BTreeMap<VarId, ErrPayloadVar>, vid: VarId, child: &ErrPayloadVar) {
+    outer
+        .entry(vid)
+        .and_modify(|known| known.tags.extend(child.tags.iter().cloned()))
+        .or_insert_with(|| child.clone());
 }
 
 fn redirects_stdout_to_file(redir: &PipelineRedirection) -> bool {
@@ -2975,7 +3153,6 @@ struct ResultPatAnalysis {
     all_err: bool,
     err_tags: BTreeSet<String>,
     mentioned_err_tags: BTreeSet<String>,
-    err_binding: Option<VarId>,
 }
 
 fn analyze_result_pattern(pat: &Pattern, out: &mut ResultPatAnalysis) {
@@ -3022,11 +3199,7 @@ fn analyze_result_pattern(pat: &Pattern, out: &mut ResultPatAnalysis) {
                 match err_pat {
                     None => out.all_err = true,
                     Some(ep) => match present_pattern(ep) {
-                        Pattern::IgnoreValue => out.all_err = true,
-                        Pattern::Variable(vid) => {
-                            out.all_err = true;
-                            out.err_binding = Some(*vid);
-                        }
+                        Pattern::IgnoreValue | Pattern::Variable(_) => out.all_err = true,
                         pattern @ (Pattern::Record(_) | Pattern::Or(_)) => {
                             let mut inner = ErrRecordPatAnalysis::default();
                             analyze_err_record_pattern(pattern, &mut inner);
@@ -3725,5 +3898,359 @@ match $r {
 }
 "#;
         assert!(check_script_errors(mut_branch_rehandled, None, &[], &cat).is_empty());
+    }
+
+    /// The codes and messages reported for `source`, whose `tool check` can fail with `ValidationFailed` and `NotFound`.
+    fn findings(source: &str) -> Vec<(String, String)> {
+        check_script_errors(source, None, &[], &catalog_with_tool())
+            .into_iter()
+            .map(|d| (d.code, d.message))
+            .collect()
+    }
+
+    /// `source` reports one undeclared propagation, naming exactly `escaping`.
+    fn assert_escapes(source: &str, escaping: &str) {
+        let found = findings(source);
+        assert_eq!(found.len(), 1, "{source}\n{found:?}");
+        assert_eq!(found[0].0, "undeclared_propagated_error", "{found:?}");
+        assert!(
+            found[0].1.contains(&format!("variants [{escaping}]")),
+            "{source}\n{found:?}"
+        );
+    }
+
+    /// Each script recovers from `NotFound` and passes on whatever is left, in every form a match can name the rest.
+    const RECOVERS_FROM_NOT_FOUND: &[&str] = &[
+        // The rest as the error record.
+        r#"match (tool check) {
+    { _tag: "Ok", value: $v } => { { _tag: "Ok", value: $v } }
+    { _tag: "Err", error: { _tag: "NotFound" } } => { { _tag: "Ok", value: null } }
+    { _tag: "Err", error: $e } => { { _tag: "Err", error: $e } }
+}"#,
+        // The rest as the whole `Result`.
+        r#"match (tool check) {
+    { _tag: "Err", error: { _tag: "NotFound" } } => { { _tag: "Ok", value: null } }
+    $rest => $rest
+}"#,
+        // The rest through the matched variable.
+        r#"let r = (tool check)
+match $r {
+    { _tag: "Err", error: { _tag: "NotFound" } } => { { _tag: "Ok", value: null } }
+    _ => $r
+}"#,
+        // A match on the error alone, after a guard returned `Ok`.
+        r#"let r = (tool check)
+if $r._tag == "Ok" { return $r }
+match $r.error {
+    { _tag: "NotFound" } => { { _tag: "Ok", value: null } }
+    $e => { { _tag: "Err", error: $e } }
+}"#,
+        // A match on the tag alone.
+        r#"match (tool check) {
+    { _tag: "Ok", value: $v } => { { _tag: "Ok", value: $v } }
+    { _tag: "Err", error: $e } => {
+        match $e._tag {
+            "NotFound" => { { _tag: "Ok", value: null } }
+            _ => { { _tag: "Err", error: $e } }
+        }
+    }
+}"#,
+        // A match nested in the arm that has the rest.
+        r#"match (tool check) {
+    { _tag: "Err", error: { _tag: "NotFound" } } => { { _tag: "Ok", value: null } }
+    $rest => {
+        match $rest {
+            { _tag: "Ok", value: $v } => { { _tag: "Ok", value: $v } }
+            { _tag: "Err", error: { _tag: "ValidationFailed", data: $d } } => {
+                { _tag: "Err", error: { _tag: "ValidationFailed", data: $d } }
+            }
+        }
+    }
+}"#,
+    ];
+
+    #[test]
+    fn an_arm_sees_only_the_variants_left_by_the_arms_before_it() {
+        for body in RECOVERS_FROM_NOT_FOUND {
+            let declared =
+                format!("#!/usr/bin/env nus\n#NUSAGE nusage-error \"ValidationFailed\"\n{body}\n");
+            assert_eq!(findings(&declared), [], "{declared}");
+            assert_escapes(&format!("#!/usr/bin/env nus\n{body}\n"), "ValidationFailed");
+        }
+    }
+
+    #[test]
+    fn a_helper_that_recovers_returns_only_the_variants_left() {
+        for body in RECOVERS_FROM_NOT_FOUND {
+            let helper = format!("def recover [] {{\n{body}\n}}\n");
+            assert_escapes(
+                &format!("#!/usr/bin/env nus\n{helper}recover\n"),
+                "ValidationFailed",
+            );
+            let handled = format!(
+                "#!/usr/bin/env nus\n{helper}match (recover) {{\n    {{ _tag: \"Ok\", value: $v }} => $v\n    {{ _tag: \"Err\", error: {{ _tag: \"ValidationFailed\" }} }} => null\n}}\n"
+            );
+            assert_eq!(findings(&handled), [], "{handled}");
+        }
+    }
+
+    #[test]
+    fn an_ok_arm_returns_the_matched_result_without_errors() {
+        let source = r#"#!/usr/bin/env nus
+let r = (tool check)
+match $r {
+    { _tag: "Ok" } => $r
+    { _tag: "Err" } => null
+}
+"#;
+        assert_eq!(findings(source), []);
+        let by_tag = r#"#!/usr/bin/env nus
+let r = (tool check)
+match $r._tag {
+    "Ok" => $r
+    "Err" => null
+}
+"#;
+        assert_eq!(findings(by_tag), []);
+    }
+
+    #[test]
+    fn an_arm_that_may_not_match_leaves_its_variants_for_the_next() {
+        // A guard, or a pattern on the payload, can fail for a `NotFound`.
+        for arm in [
+            r#"{ _tag: "Err", error: { _tag: "NotFound", data: $d } } if $d == 1 => null"#,
+            r#"{ _tag: "Err", error: { _tag: "NotFound", data: { id: 1 } } } => null"#,
+        ] {
+            for rest in [
+                r#"{ _tag: "Err", error: $e } => { { _tag: "Err", error: $e } }"#,
+                "$rest => $rest",
+            ] {
+                assert_escapes(
+                    &format!(
+                        "#!/usr/bin/env nus\nmatch (tool check) {{\n    {{ _tag: \"Ok\", value: $v }} => $v\n    {arm}\n    {rest}\n}}\n"
+                    ),
+                    "NotFound, ValidationFailed",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_specific_arm_passes_on_only_what_it_matched() {
+        let one = r#"#!/usr/bin/env nus
+let r = (tool check)
+match $r {
+    { _tag: "Err", error: { _tag: "NotFound" } } => $r
+    _ => null
+}
+"#;
+        assert_escapes(one, "NotFound");
+        let either = r#"#!/usr/bin/env nus
+let r = (tool check)
+match $r {
+    { _tag: "Err", error: { _tag: "NotFound" } } | { _tag: "Err", error: { _tag: "ValidationFailed" } } => $r
+    _ => null
+}
+"#;
+        assert_escapes(either, "NotFound, ValidationFailed");
+    }
+
+    #[test]
+    fn narrowing_ends_with_the_match() {
+        let source = r#"#!/usr/bin/env nus
+let r = (tool check)
+match $r {
+    { _tag: "Err", error: { _tag: "NotFound" } } => { print "missing" }
+    _ => { print "other" }
+}
+$r
+"#;
+        assert_escapes(source, "NotFound, ValidationFailed");
+    }
+
+    #[test]
+    fn a_defensive_arm_after_every_variant_is_handled_passes_on_nothing() {
+        let source = r#"#!/usr/bin/env nus
+let value = match (tool check) {
+    { _tag: "Ok", value: $v } => $v
+    { _tag: "Err", error: { _tag: "NotFound" } } => null
+    { _tag: "Err", error: { _tag: "ValidationFailed" } } => null
+    { _tag: "Err", error: $e } => { { _tag: "Err", error: $e } }
+}
+print $value
+"#;
+        assert_eq!(findings(source), []);
+    }
+
+    /// The arms of `match $v { ... }` with these patterns, as Nushell parses them.
+    fn arms(patterns: &[&str]) -> Vec<MatchArm> {
+        let source = format!(
+            "let v = 1\nmatch $v {{\n{}\n}}\n",
+            patterns.join(" => 1\n") + " => 1"
+        );
+        let engine = build_engine(None, &[]);
+        let prog = parse_program_with_header(&engine, &source, &source, None);
+        let last = prog.root_block.pipelines.last().expect("a match");
+        let Expr::Call(call) = &last.elements[0].expr.expr else {
+            panic!("{source}")
+        };
+        match call.positional_iter().nth(1).map(|e| &e.expr) {
+            Some(Expr::MatchBlock(arms)) if arms.len() == patterns.len() => arms.clone(),
+            other => panic!("{source}\n{other:?}"),
+        }
+    }
+
+    /// Nushell's own matcher decides which arm takes each value.
+    /// The arm must have been given that outcome, and a value no arm takes must be among what is left.
+    #[test]
+    fn arms_receive_every_outcome_nushell_can_give_them() {
+        use nu_protocol::engine::Matcher;
+        use nu_protocol::{Span, record};
+
+        let span = Span::unknown();
+        let error = |tag: &str, data: i64| {
+            let fields = record! {
+                "_tag" => Value::string(tag, span),
+                "data" => Value::int(data, span),
+            };
+            Value::record(fields, span)
+        };
+        let failed = |tag: &str, data: i64| {
+            let fields = record! {
+                "_tag" => Value::string("Err", span),
+                "error" => error(tag, data),
+            };
+            Value::record(fields, span)
+        };
+        let ok = |value: i64| {
+            let fields = record! {
+                "_tag" => Value::string("Ok", span),
+                "value" => Value::int(value, span),
+            };
+            Value::record(fields, span)
+        };
+        let info = ResultInfo {
+            command: "tool check".into(),
+            tags: BTreeSet::from(["A".to_string(), "B".to_string()]),
+            line: 1,
+            source_vars: BTreeSet::new(),
+        };
+        let payload = ErrPayloadVar {
+            command: info.command.clone(),
+            tags: info.tags.clone(),
+        };
+
+        let results = Scrutinee::Result {
+            info: info.clone(),
+            narrowed_err: false,
+        };
+        let result_values = vec![
+            ("Ok", ok(1)),
+            ("Ok", ok(2)),
+            ("A", failed("A", 1)),
+            ("A", failed("A", 2)),
+            ("B", failed("B", 1)),
+        ];
+        let result_patterns = [
+            r#"{_tag: "Ok"}"#,
+            r#"{_tag: "Ok", value: 1}"#,
+            r#"{_tag: "Ok", value: $v}"#,
+            r#"{_tag: "Err"}"#,
+            r#"{_tag: "Err", error: $e}"#,
+            r#"{_tag: "Err", error: {_tag: "A"}}"#,
+            r#"{_tag: "Err", error: {_tag: "A", data: 1}}"#,
+            r#"{_tag: "Err", error: {_tag: "A" | "B", data: $d}}"#,
+            r#"{_tag: "Err", error: {data: 1}}"#,
+            r#"{_tag: "Err", error: {_tag: "A"} | {data: 1}}"#,
+            r#"{_tag: "Ok"} | {_tag: "Err", error: {_tag: "B"}}"#,
+            r#"{_tag: "Ok" | "Err"}"#,
+            r#"{error: $e}"#,
+            r#"{$error?}"#,
+            r#"{_tag: $t}"#,
+            r#"{_tag: "Err", ..$rest}"#,
+            "{..$rest}",
+            "$rest",
+            "_",
+        ];
+
+        let tags = Scrutinee::ResultTag {
+            info,
+            narrowed_err: false,
+        };
+        let tag_values = vec![
+            ("Ok", Value::string("Ok", span)),
+            ("A", Value::string("Err", span)),
+            ("B", Value::string("Err", span)),
+        ];
+        let tag_patterns = [r#""Ok""#, r#""Err""#, r#""Ok" | "Err""#, "$t", "_"];
+
+        let errors = Scrutinee::ErrRecord(payload.clone());
+        let error_values = vec![
+            ("A", error("A", 1)),
+            ("A", error("A", 2)),
+            ("B", error("B", 1)),
+        ];
+        let error_patterns = [
+            r#"{_tag: "A"}"#,
+            r#"{_tag: "A", data: 1}"#,
+            r#"{_tag: "A" | "B"}"#,
+            r#"{_tag: "A"} | {data: 1}"#,
+            r#"{data: $d}"#,
+            r#"{_tag: $t}"#,
+            "{..$rest}",
+            "$e",
+            "_",
+        ];
+
+        let error_tags = Scrutinee::ErrTag(payload);
+        let error_tag_values = vec![
+            ("A", Value::string("A", span)),
+            ("B", Value::string("B", span)),
+        ];
+        let error_tag_patterns = [r#""A""#, r#""B""#, r#""A" | "B""#, "$t", "_"];
+
+        let holds = |outcomes: &Outcomes, outcome: &str| match outcome {
+            "Ok" => outcomes.ok,
+            tag => outcomes.errors.contains(tag),
+        };
+        let mut sequences = 0;
+        for (scrutinee, values, patterns) in [
+            (&results, &result_values, &result_patterns[..]),
+            (&tags, &tag_values, &tag_patterns[..]),
+            (&errors, &error_values, &error_patterns[..]),
+            (&error_tags, &error_tag_values, &error_tag_patterns[..]),
+        ] {
+            let parsed = arms(patterns);
+            let count = parsed.len();
+            for sequence in (0..count * count * count)
+                .map(|n| [n / (count * count), n / count % count, n % count])
+            {
+                sequences += 1;
+                let shown = sequence.map(|i| patterns[i]);
+                let mut left = Outcomes::of(scrutinee);
+                let mut waiting: Vec<_> = values.iter().collect();
+                for arm in sequence.map(|i| &parsed[i]) {
+                    let input = left.take(scrutinee, arm);
+                    waiting.retain(|(outcome, value)| {
+                        let mut bound = Vec::new();
+                        if !arm.pattern.match_value(value, &mut bound) {
+                            return true;
+                        }
+                        assert!(holds(&input.reached, outcome), "{shown:?} on {outcome}");
+                        // An optional field is null when it is missing, as `error` is on an `Ok`.
+                        for (vid, _) in bound.into_iter().filter(|(_, held)| !held.is_nothing()) {
+                            if let Some((_, outcomes)) = input.bindings.get(&vid) {
+                                assert!(holds(outcomes, outcome), "{shown:?} binds {outcome}");
+                            }
+                        }
+                        false
+                    });
+                }
+                for (outcome, _) in waiting {
+                    assert!(holds(&left, outcome), "{shown:?} leaves {outcome}");
+                }
+            }
+        }
+        assert_eq!(sequences, 19 * 19 * 19 + 5 * 5 * 5 + 9 * 9 * 9 + 5 * 5 * 5);
     }
 }
