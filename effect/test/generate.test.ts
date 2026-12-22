@@ -122,7 +122,14 @@ describe("a Mise task", () => {
       const path = yield* Path.Path
       const directory = yield* Effect.flatMap(fs.makeTempDirectoryScoped(), fs.realPath)
       yield* fs.makeDirectory(path.join(directory, "mise-tasks"))
-      yield* fs.writeFileString(path.join(directory, "mise.toml"), "")
+      // This project has no tools of its own, and the nu in PATH can be a shim that only this
+      // repository has a version for.
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
+      const nu = yield* spawner.string(ChildProcess.make("nu", ["-n", "-c", "$nu.current-exe"], { cwd: here, stdin: "ignore" }))
+      yield* fs.writeFileString(
+        path.join(directory, "mise.toml"),
+        `[env]\n_.path = [${JSON.stringify(path.dirname(nu.trim()))}]\n`
+      )
       const task = path.join(directory, "mise-tasks/greet")
       yield* fs.writeFileString(
         task,
@@ -145,6 +152,8 @@ if $usage.args.name == "nobody" {
         env: {
           MISE_TRUSTED_CONFIG_PATHS: directory,
           MISE_CEILING_PATHS: path.dirname(directory),
+          MISE_CONFIG_DIR: path.join(directory, "config"),
+          MISE_GLOBAL_CONFIG_FILE: path.join(directory, "config/mise.toml"),
           PATH: `${path.dirname(command)}:${process.env["PATH"]}`
         }
       })
