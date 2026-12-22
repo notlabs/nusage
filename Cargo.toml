@@ -10,7 +10,7 @@ debug = "line-tables-only"
 [workspace.package]
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.97.1"
+rust-version = "1.98.1"
 license = "MIT"
 repository = "https://github.com/notlabs/nusage"
 
@@ -43,16 +43,16 @@ indexmap = "2"
 # version is the Nushell `mise.toml` pins. `nuon` pulls `nu-engine` without its `os` feature,
 # and `nu-engine` only compiles when `nu-protocol` agrees, so the direct dependencies leave
 # `os` off too; `nu-command` turns it on everywhere for the tests that need it.
-nuon = "0.117.0"
-nu-json = "0.117.0"
-nu-protocol = { version = "0.117.0", default-features = false }
-nu-parser = "0.117.0"
-nu-cmd-lang = "0.117.0"
-nu-command = "0.117.0"
-nu-utils = { version = "0.117.0", default-features = false }
+nuon = "0.118.0"
+nu-json = "0.118.0"
+nu-protocol = { version = "0.118.0", default-features = false }
+nu-parser = "0.118.0"
+nu-cmd-lang = "0.118.0"
+nu-command = "0.118.0"
+nu-utils = { version = "0.118.0", default-features = false }
 # The plugins: the protocol, and the harness that runs a plugin in process for its tests.
-nu-plugin = "0.117.0"
-nu-plugin-test-support = "0.117.0"
+nu-plugin = "0.118.0"
+nu-plugin-test-support = "0.118.0"
 # Output schemas, and the corpus test's vectors. A schema's properties keep their order.
 jsonschema = { version = "0.65", default-features = false }
 serde_json = { version = "1", features = ["preserve_order"] }

@@ -1,6 +1,6 @@
 //! Static exhaustiveness and propagation checker for typed `nusage-error` `Result` values over `nu_protocol::ast`.
 //!
-//! Solves the `nu 0.117.0` silent unmatched-`match` hazard (where matching only `Ok` against an `Err` value exits 0 and silently yields `nothing`) by emitting blocking `error` diagnostics whenever:
+//! Solves Nushell's silent unmatched-`match` hazard (where matching only `Ok` against an `Err` value exits 0 and silently yields `nothing`) by emitting blocking `error` diagnostics whenever:
 //!
 //! 1. A `match` on a `Result` (or its `_tag` / `error` payload / `error._tag`) omits `Ok` or any declared `ErrorVariant` tag without an unconditional irrefutable arm or catch-all wildcard (`_`).
 //! 2. An `if` checks `$r._tag` without an exhaustive `else` branch (unless it is an early-return/abort guard clause).
@@ -11,8 +11,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use nu_protocol::ast::{
-    Argument, Block, Call, Comparison, Expr, Expression, ExternalArgument, MatchPattern, Operator,
-    PathMember, Pattern, PipelineRedirection, RecordItem, RedirectionSource, RedirectionTarget,
+    Argument, Block, Call, Comparison, Expr, Expression, ExternalArgument, MatchArm, MatchPattern,
+    Operator, PathMember, Pattern, PipelineRedirection, RecordItem, RedirectionSource,
+    RedirectionTarget,
 };
 use nu_protocol::{DeclId, IN_VARIABLE_ID, Value, VarId};
 use nusage_spec::CommandPath;
@@ -609,11 +610,11 @@ impl ErrorChecker<'_> {
                         if let Some(arms) = arms_expr
                             && let Expr::MatchBlock(arm_list) = &arms.expr
                         {
-                            for (pat, body) in arm_list {
+                            for arm in arm_list {
                                 let mut arm_scope = scope.child();
                                 if let Some(Scrutinee::Result { info, .. }) = &scrutinee {
                                     let mut analysis = ResultPatAnalysis::default();
-                                    analyze_result_pattern(&pat.pattern, &mut analysis);
+                                    analyze_result_pattern(&arm.pattern.pattern, &mut analysis);
                                     if let Some(err_var) = analysis.err_binding {
                                         let bound_tags = if analysis.err_tags.is_empty() {
                                             info.tags.clone()
@@ -631,7 +632,7 @@ impl ErrorChecker<'_> {
                                     }
                                 }
                                 let arm_ret =
-                                    self.eval_expr_pure(body, &mut arm_scope, returned, None);
+                                    self.eval_expr_pure(&arm.body, &mut arm_scope, returned, None);
                                 merge_outer_mut_results_pure(scope, &arm_scope);
                                 merged = merge_result_info(merged, arm_ret);
                             }
@@ -729,6 +730,10 @@ impl ErrorChecker<'_> {
                         } else if let Some(et) = self.extract_err_tag(rhs, scope) {
                             scope.bind_err_tag(vid, et, false);
                         } else {
+                            scope.clear_var(vid, false);
+                        }
+                    } else if let Expr::AssignmentPattern(pat) = &lhs.expr {
+                        for vid in pat.variables() {
                             scope.clear_var(vid, false);
                         }
                     }
@@ -1157,7 +1162,19 @@ impl ErrorChecker<'_> {
                             scope.clear_var(vid, false);
                         }
                     } else {
-                        let _ = self.check_expr(lhs, scope, None, policy);
+                        if let Expr::AssignmentPattern(pat) = &lhs.expr {
+                            for vid in pat.variables() {
+                                if let Some(prev) = scope.results.get(&vid)
+                                    && !prev.consumed
+                                {
+                                    let prev_clone = prev.clone();
+                                    self.push_unconsumed(&prev_clone);
+                                }
+                                scope.clear_var(vid, false);
+                            }
+                        } else {
+                            let _ = self.check_expr(lhs, scope, None, policy);
+                        }
                         if let Some(rv) = rhs_res {
                             self.report_inline_unhandled(&rv);
                         }
@@ -1388,17 +1405,16 @@ impl ErrorChecker<'_> {
                     }
                     // Normal non-Result match: walk all arms in cloned scopes and intersect consumption.
                     if let Expr::MatchBlock(arm_list) = &arms.expr {
-                        let exhaustive =
-                            arm_list.iter().any(|(pat, _)| is_irrefutable_pattern(pat));
+                        let exhaustive = arm_list.iter().any(MatchArm::is_wildcard);
                         let mut branch_outcomes: Vec<(Scope, Option<ResultInfo>)> = Vec::new();
-                        for (pat, body) in arm_list {
+                        for arm in arm_list {
                             let mut arm_scope = scope.child();
-                            if let Some(g) = &pat.guard
+                            if let Some(g) = &arm.guard
                                 && let Some(rv) = self.check_expr(g, &mut arm_scope, None, policy)
                             {
                                 self.report_inline_unhandled(&rv);
                             }
-                            let arm_ret = self.check_expr(body, &mut arm_scope, None, policy);
+                            let arm_ret = self.check_expr(&arm.body, &mut arm_scope, None, policy);
                             branch_outcomes.push((arm_scope, arm_ret));
                         }
                         return self.merge_branches(scope, branch_outcomes, exhaustive);
@@ -2114,7 +2130,7 @@ impl ErrorChecker<'_> {
     fn check_match_arms(
         &mut self,
         scrutinee: &Scrutinee,
-        arms: &[(MatchPattern, Expression)],
+        arms: &[MatchArm],
         match_line: usize,
         scope: &mut Scope,
         policy: ReturnPolicy,
@@ -2133,12 +2149,13 @@ impl ErrorChecker<'_> {
             Scrutinee::ErrRecord(ep) | Scrutinee::ErrTag(ep) => (&ep.command, &ep.tags),
         };
 
-        for (pat, body) in arms {
+        for arm in arms {
+            let pat = &arm.pattern;
             let arm_line = self.prog.line_of(pat.span);
             let mut arm_scope = scope.child();
 
             // Guarded arms are NOT unconditional and never prove exhaustiveness.
-            let unconditional = pat.guard.is_none();
+            let unconditional = arm.guard.is_none();
 
             match scrutinee {
                 Scrutinee::Result { info, .. } => {
@@ -2240,13 +2257,13 @@ impl ErrorChecker<'_> {
                 }
             }
 
-            if let Some(g) = &pat.guard
+            if let Some(g) = &arm.guard
                 && let Some(rv) = self.check_expr(g, &mut arm_scope, None, policy)
             {
                 self.report_inline_unhandled(&rv);
             }
 
-            let arm_ret = self.check_expr(body, &mut arm_scope, None, policy);
+            let arm_ret = self.check_expr(&arm.body, &mut arm_scope, None, policy);
             branch_outcomes.push((arm_scope, arm_ret));
         }
 
@@ -2797,8 +2814,8 @@ impl ErrorChecker<'_> {
                             && let Expr::MatchBlock(arm_list) = &arms.expr
                         {
                             !arm_list.is_empty()
-                                && arm_list.iter().any(|(pat, _)| is_irrefutable_pattern(pat))
-                                && arm_list.iter().all(|(_, body)| self.expr_diverges(body))
+                                && arm_list.iter().any(MatchArm::is_wildcard)
+                                && arm_list.iter().all(|arm| self.expr_diverges(&arm.body))
                         } else {
                             false
                         }
@@ -2934,17 +2951,20 @@ fn extract_assigned_var(expr: &Expression) -> Option<VarId> {
     }
 }
 
-/// Whether `pat` unconditionally matches any value (no guard, no refutable value/structure constraints).
-fn is_irrefutable_pattern(pat: &MatchPattern) -> bool {
-    if pat.guard.is_some() {
-        return false;
-    }
-    match &pat.pattern {
-        Pattern::IgnoreValue | Pattern::Variable(_) | Pattern::IgnoreRest | Pattern::Rest(_) => {
-            true
-        }
-        Pattern::Or(subpats) => subpats.iter().any(is_irrefutable_pattern),
+/// Whether a record pattern's `field` always matches: a `..$rest`, or an optional field that takes any value.
+fn is_unconstrained_field(field: &MatchPattern) -> bool {
+    match &field.pattern {
+        Pattern::Rest(_) | Pattern::IgnoreRest => true,
+        Pattern::Optional { pattern, .. } => pattern.is_wildcard(),
         _ => false,
+    }
+}
+
+/// The pattern a present field is matched against: `$x?` and `$x = default` test only what they wrap.
+fn present_pattern(pat: &MatchPattern) -> &Pattern {
+    match &pat.pattern {
+        Pattern::Optional { pattern, .. } => present_pattern(pattern),
+        pattern => pattern,
     }
 }
 
@@ -2965,31 +2985,26 @@ fn analyze_result_pattern(pat: &Pattern, out: &mut ResultPatAnalysis) {
         }
         Pattern::Or(subpats) => {
             for sub in subpats {
-                if sub.guard.is_none() {
-                    analyze_result_pattern(&sub.pattern, out);
-                }
+                analyze_result_pattern(&sub.pattern, out);
             }
         }
         Pattern::Record(fields) => {
-            if fields.is_empty() {
+            if fields.iter().all(|(_, p)| is_unconstrained_field(p)) {
                 out.wildcard = true;
                 return;
             }
             let tag_pat = fields.iter().find(|(k, _)| k == "_tag").map(|(_, p)| p);
             let value_pat = fields.iter().find(|(k, _)| k == "value").map(|(_, p)| p);
             let err_pat = fields.iter().find(|(k, _)| k == "error").map(|(_, p)| p);
-            let has_unknown_fields = fields
-                .iter()
-                .any(|(k, _)| !matches!(k.as_str(), "_tag" | "value" | "error"));
+            let has_unknown_fields = fields.iter().any(|(k, p)| {
+                !matches!(k.as_str(), "_tag" | "value" | "error") && !is_unconstrained_field(p)
+            });
 
             let Some(tag_pat) = tag_pat else {
                 return;
             };
-            if tag_pat.guard.is_some() {
-                return;
-            }
             let mut tags = TagStringPatAnalysis::default();
-            analyze_tag_string_pattern(&tag_pat.pattern, &mut tags);
+            analyze_tag_string_pattern(present_pattern(tag_pat), &mut tags);
             if tags.wildcard {
                 if value_pat.is_none() && err_pat.is_none() && !has_unknown_fields {
                     out.wildcard = true;
@@ -2999,35 +3014,30 @@ fn analyze_result_pattern(pat: &Pattern, out: &mut ResultPatAnalysis) {
             if tags.tags.contains("Ok")
                 && err_pat.is_none()
                 && !has_unknown_fields
-                && value_pat.is_none_or(is_irrefutable_pattern)
+                && value_pat.is_none_or(MatchPattern::is_wildcard)
             {
                 out.ok = true;
             }
             if tags.tags.contains("Err") && value_pat.is_none() && !has_unknown_fields {
                 match err_pat {
                     None => out.all_err = true,
-                    Some(ep) => {
-                        if ep.guard.is_some() {
-                            return;
+                    Some(ep) => match present_pattern(ep) {
+                        Pattern::IgnoreValue => out.all_err = true,
+                        Pattern::Variable(vid) => {
+                            out.all_err = true;
+                            out.err_binding = Some(*vid);
                         }
-                        match &ep.pattern {
-                            Pattern::IgnoreValue => out.all_err = true,
-                            Pattern::Variable(vid) => {
+                        pattern @ (Pattern::Record(_) | Pattern::Or(_)) => {
+                            let mut inner = ErrRecordPatAnalysis::default();
+                            analyze_err_record_pattern(pattern, &mut inner);
+                            if inner.wildcard {
                                 out.all_err = true;
-                                out.err_binding = Some(*vid);
                             }
-                            Pattern::Record(_) | Pattern::Or(_) => {
-                                let mut inner = ErrRecordPatAnalysis::default();
-                                analyze_err_record_pattern(&ep.pattern, &mut inner);
-                                if inner.wildcard {
-                                    out.all_err = true;
-                                }
-                                out.err_tags.extend(inner.tags);
-                                out.mentioned_err_tags.extend(inner.mentioned_tags);
-                            }
-                            _ => {}
+                            out.err_tags.extend(inner.tags);
+                            out.mentioned_err_tags.extend(inner.mentioned_tags);
                         }
-                    }
+                        _ => {}
+                    },
                 }
             }
         }
@@ -3049,13 +3059,11 @@ fn analyze_err_record_pattern(pat: &Pattern, out: &mut ErrRecordPatAnalysis) {
         }
         Pattern::Or(subpats) => {
             for sub in subpats {
-                if sub.guard.is_none() {
-                    analyze_err_record_pattern(&sub.pattern, out);
-                }
+                analyze_err_record_pattern(&sub.pattern, out);
             }
         }
         Pattern::Record(fields) => {
-            if fields.is_empty() {
+            if fields.iter().all(|(_, p)| is_unconstrained_field(p)) {
                 out.wildcard = true;
                 return;
             }
@@ -3063,9 +3071,9 @@ fn analyze_err_record_pattern(pat: &Pattern, out: &mut ErrRecordPatAnalysis) {
             let data_pat = fields.iter().find(|(k, _)| k == "data").map(|(_, p)| p);
             let has_unknown_fields = fields
                 .iter()
-                .any(|(k, _)| !matches!(k.as_str(), "_tag" | "data"));
+                .any(|(k, p)| !matches!(k.as_str(), "_tag" | "data") && !is_unconstrained_field(p));
             let subfields_irrefutable =
-                !has_unknown_fields && data_pat.is_none_or(is_irrefutable_pattern);
+                !has_unknown_fields && data_pat.is_none_or(MatchPattern::is_wildcard);
 
             match tag_pat {
                 None => {
@@ -3076,11 +3084,8 @@ fn analyze_err_record_pattern(pat: &Pattern, out: &mut ErrRecordPatAnalysis) {
                     }
                 }
                 Some(tp) => {
-                    if tp.guard.is_some() {
-                        return;
-                    }
                     let mut inner = TagStringPatAnalysis::default();
-                    analyze_tag_string_pattern(&tp.pattern, &mut inner);
+                    analyze_tag_string_pattern(present_pattern(tp), &mut inner);
                     out.mentioned_tags.extend(inner.tags.iter().cloned());
                     if subfields_irrefutable {
                         if inner.wildcard {
@@ -3109,16 +3114,9 @@ fn analyze_tag_string_pattern(pat: &Pattern, out: &mut TagStringPatAnalysis) {
         Pattern::Value(Value::String { val, .. }) => {
             out.tags.insert(val.clone());
         }
-        Pattern::Expression(expr) => {
-            if let Some(s) = static_literal_string(expr) {
-                out.tags.insert(s);
-            }
-        }
         Pattern::Or(subpats) => {
             for sub in subpats {
-                if sub.guard.is_none() {
-                    analyze_tag_string_pattern(&sub.pattern, out);
-                }
+                analyze_tag_string_pattern(&sub.pattern, out);
             }
         }
         _ => {}
@@ -3174,7 +3172,7 @@ mod tests {
     }
 
     #[test]
-    fn catches_nu_0117_ok_only_match_hazard() {
+    fn catches_ok_only_match_hazard() {
         let src = r#"
 let r = (tool check)
 match $r {
@@ -3245,6 +3243,31 @@ match (tool check) {
         let propagated = "#!/usr/bin/env nus\n#NUSAGE nusage-error \"ValidationFailed\"\n#NUSAGE nusage-error \"NotFound\"\ntool check\n";
         let diags = check_script_errors(propagated, None, &[], &catalog_with_tool());
         assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn record_rest_optional_and_destructuring_patterns_are_understood() {
+        let cat = catalog_with_tool();
+        for src in [
+            "match (tool check) {\n    {_tag: \"Ok\", ..$rest} => $rest\n    {_tag: \"Err\", ..$rest} => $rest\n}\n",
+            "match (tool check) {\n    {_tag: \"Ok\", $value = 1} => $value\n    {_tag: \"Err\", $error = 1} => $error\n}\n",
+        ] {
+            let diags = check_script_errors(src, None, &[], &cat);
+            assert!(diags.is_empty(), "{src}: {diags:?}");
+        }
+
+        let ok_only = "match (tool check) {\n    {_tag: \"Ok\", ..$rest} => $rest\n}\n";
+        let diags = check_script_errors(ok_only, None, &[], &cat);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].code, "non_exhaustive_result_match");
+
+        // Overwriting an unhandled Result by destructuring discards it, as `$r = 1` does.
+        let overwritten = "mut r = (tool check)\n{$r} = {r: 1}\n$r\n";
+        let diags = check_script_errors(overwritten, None, &[], &cat);
+        assert!(
+            diags.iter().any(|d| d.code == "unhandled_expected_error"),
+            "{diags:?}"
+        );
     }
 
     #[test]

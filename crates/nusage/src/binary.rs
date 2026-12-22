@@ -787,6 +787,8 @@ pub(crate) fn decode_pipeline(
         Decoder::From { format, objects } => {
             let args = if *objects {
                 vec![Expr::Str("--objects".into())]
+            } else if nusage_model::reader_infers(format) {
+                vec![Expr::Str("--infer".into())]
             } else {
                 vec![]
             };

@@ -686,7 +686,12 @@ fn decode_text_as_json(format: &str, text: &str) -> Result<Value, String> {
             nusage_plugin::value::to_json(&nu_val).map_err(|e| e.to_string())
         }
         "yaml" | "toml" | "csv" | "tsv" | "xml" => {
-            let script = format!("from {format} | to json --raw");
+            let infer = if nusage_model::reader_infers(format) {
+                " --infer"
+            } else {
+                ""
+            };
+            let script = format!("from {format}{infer} | to json --raw");
             let mut child = Process::new(crate::nu::real_nu())
                 .args(["-n", "--stdin", "-c", &script])
                 .stdin(Stdio::piped())

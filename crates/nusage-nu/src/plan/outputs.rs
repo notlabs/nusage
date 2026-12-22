@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use nu_protocol::ast::{Block, Expr, Expression, ListItem, MatchPattern, Pattern, RecordItem};
+use nu_protocol::ast::{Block, Expr, Expression, ListItem, MatchArm, RecordItem};
 use nu_protocol::{Record, Span, Type, Unit, Value, VarId};
 
 use super::analyze::static_literal_string;
@@ -319,12 +319,11 @@ impl Collector<'_> {
                         if let Some(arms_expr) = pos.get(1)
                             && let Expr::MatchBlock(arms) = &arms_expr.expr
                         {
-                            let has_catchall =
-                                arms.iter().any(|(pat, _)| is_unconditional_catchall(pat));
+                            let has_catchall = arms.iter().any(MatchArm::is_wildcard);
                             let mut all_term = !arms.is_empty();
-                            for (_, body) in arms {
+                            for arm in arms {
                                 self.consts = saved.clone();
-                                all_term &= self.walk_branch_expr(body, is_tail);
+                                all_term &= self.walk_branch_expr(&arm.body, is_tail);
                             }
                             terminates = has_catchall && all_term;
                         }
@@ -778,17 +777,6 @@ impl Collector<'_> {
             }),
             None => None,
         }
-    }
-}
-
-fn is_unconditional_catchall(pat: &MatchPattern) -> bool {
-    if pat.guard.is_some() {
-        return false;
-    }
-    match &pat.pattern {
-        Pattern::IgnoreValue | Pattern::Variable(_) => true,
-        Pattern::Or(subs) => subs.iter().any(is_unconditional_catchall),
-        _ => false,
     }
 }
 

@@ -3776,7 +3776,7 @@ fn typed_script_outputs_enforced_across_direct_nested_generated_and_static_check
             .success()
     );
 
-    // Multi-record `oneof<record<a: int>, record<b: string>>` defeats Nu 0.117.0 record-union collapse.
+    // Multi-record `oneof<record<a: int>, record<b: string>>` defeats Nu's record-union collapse.
     let multi_mod = dir.join("gen_multi.nu");
     std::fs::write(
         &multi_mod,

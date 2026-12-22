@@ -60,9 +60,9 @@ export def main []: nothing -> string {
 # List things
 @usage 'flag "--csv" help="Print CSV"'
 @usage 'output "text" default=#true'
-@usage 'output ("table<name: string, size: filesize>")"csv" media_type="text/csv" select="--csv" help="One row per thing"'
-export def "sizes ls" []: nothing -> table<name: string, size: filesize> {
-    ^sizes ls --csv ...(nus argv [] {}) | from csv | into filesize size
+@usage 'output ("table<name: string, size: filesize, links: int>")"csv" media_type="text/csv" select="--csv" help="One row per thing"'
+export def "sizes ls" []: nothing -> table<name: string, size: filesize, links: int> {
+    ^sizes ls --csv ...(nus argv [] {}) | from csv --infer | into filesize size
 }
 
 # Describe one thing

@@ -655,9 +655,7 @@ fn encode_leaf(value: &Value, ty: &str, unit: Option<&str>) -> Result<serde_json
         ("datetime", Some(unit)) => match value {
             Value::Date { val, .. } => {
                 let scale = datetime_unit_nanos(unit)?;
-                let nanos = (val.timestamp() as i128) * 1_000_000_000
-                    + (val.timestamp_subsec_nanos() as i128);
-                number_from_scaled(nanos, scale)
+                number_from_scaled(val.unix_nanos(), scale)
             }
             other => Err(format!("expected datetime, got {}", other.get_type())),
         },

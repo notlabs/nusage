@@ -7,10 +7,10 @@ use std::rc::Rc;
 use super::jval_to_nu_value;
 use nu_protocol::ast::{
     Argument, Assignment, Block, Boolean, Call, Expr, Expression, ExternalArgument, ListItem,
-    MatchPattern, Math, Operator, PathMember, Pattern, Pipeline, PipelineRedirection, RecordItem,
-    RedirectionSource, RedirectionTarget,
+    MatchArm, MatchPattern, Math, Operator, PathMember, Pipeline, PipelineRedirection, RecordItem,
+    RedirectionSource, RedirectionTarget, Traverse,
 };
-use nu_protocol::engine::StateWorkingSet;
+use nu_protocol::engine::{Matcher, StateWorkingSet};
 use nu_protocol::{BlockId, DeclId, Record, Signals, Span, Value, VarId};
 use nusage_spec::{EffectKind, InputSpec};
 use serde_json::Value as JVal;
@@ -650,7 +650,7 @@ fn bind_signature_params(
     }
 }
 
-/// Evaluate a custom `def` body block, unwrapping Nu 0.117+'s single-element `Expr::Closure(inner)` wrapper and binding incoming pipeline input (`$in`) into `scope`.
+/// Evaluate a custom `def` body block, unwrapping the `Expr::Collect` around a body that reads `$in` and binding incoming pipeline input (`$in`) into `scope`.
 fn eval_def_body(
     ctx: &mut PevalCtx<'_>,
     bid: BlockId,
@@ -663,26 +663,23 @@ fn eval_def_body(
     if let Some(pin) = pipe_in {
         scope.set(Some(nu_protocol::IN_VARIABLE_ID), pin.clone());
     }
-    let block = ctx.prog.working_set.get_block(bid).clone();
-    if block.pipelines.len() == 1 && block.pipelines[0].elements.len() == 1 {
-        match &block.pipelines[0].elements[0].expr.expr {
-            Expr::Closure(inner) => {
-                return eval_def_body(ctx, *inner, scope, pipe_in, guard, state, emit_stmt);
-            }
-            Expr::Collect(vid, inner) => {
-                if let Expr::Block(inner_bid) | Expr::Subexpression(inner_bid) = inner.expr {
-                    if let Some(pin) = pipe_in {
-                        scope.set(Some(*vid), pin.clone());
-                    }
-                    return eval_def_body(ctx, inner_bid, scope, pipe_in, guard, state, emit_stmt);
-                }
-            }
-            _ => {}
+    let mut block = ctx.prog.working_set.get_block(bid).clone();
+    let mut in_var = None;
+    if let [pipeline] = block.pipelines.as_slice()
+        && let [elem] = pipeline.elements.as_slice()
+        && let Expr::Collect(vid, inner) = &elem.expr.expr
+        && let Expr::Block(inner_bid) | Expr::Subexpression(inner_bid) = inner.expr
+    {
+        if let Some(pin) = pipe_in {
+            scope.set(Some(*vid), pin.clone());
         }
+        in_var = Some(*vid);
+        block = ctx.prog.working_set.get_block(inner_bid).clone();
     }
     let prev_may_exit = state.may_exit_guard.take();
-    let (val, emitted) =
-        eval_block_ref(ctx, &block, scope, pipe_in, guard, state, false, emit_stmt);
+    let (val, emitted) = eval_block_with_input(
+        ctx, &block, scope, pipe_in, in_var, guard, state, false, emit_stmt,
+    );
     state.may_exit_guard = prev_may_exit;
     match std::mem::take(&mut state.flow) {
         ControlFlow::Next => (val, emitted),
@@ -743,6 +740,33 @@ fn eval_block_ref(
     skip_preamble: bool,
     emit_stmt: bool,
 ) -> (AbsVal, bool) {
+    eval_block_with_input(
+        ctx,
+        block,
+        scope,
+        initial_pipe_in,
+        None,
+        guard,
+        state,
+        skip_preamble,
+        emit_stmt,
+    )
+}
+
+/// Evaluate `block`, giving `initial_pipe_in` to its first statement or, when the parser bound the block's `$in` to `in_var`, to the first one that reads it.
+#[allow(clippy::too_many_arguments)]
+fn eval_block_with_input(
+    ctx: &mut PevalCtx<'_>,
+    block: &Block,
+    scope: &mut EnvScope,
+    initial_pipe_in: Option<&AbsVal>,
+    in_var: Option<VarId>,
+    guard: Option<&str>,
+    state: &mut PevalState,
+    skip_preamble: bool,
+    emit_stmt: bool,
+) -> (AbsVal, bool) {
+    let input_at = in_var.map(|vid| input_pipeline(&ctx.prog.working_set, vid, block));
     let preamble_end = ctx.prog.base_offset + ctx.prog.preamble_len;
     let mut last = AbsVal::Known(Value::nothing(Span::unknown()));
     let mut last_emitted = false;
@@ -775,11 +799,12 @@ fn eval_block_ref(
             }
             let inner_blk = ctx.prog.working_set.get_block(bid).clone();
             state.may_exit_guard = saved_may_exit;
-            return eval_block_ref(
+            return eval_block_with_input(
                 ctx,
                 &inner_blk,
                 scope,
                 initial_pipe_in,
+                Some(*vid),
                 guard,
                 state,
                 true,
@@ -796,12 +821,16 @@ fn eval_block_ref(
             continue;
         }
         let stmts_before = state.statements.len();
-        let pipe_seed = if first_real {
-            first_real = false;
-            initial_pipe_in
-        } else {
-            None
-        };
+        let is_first = std::mem::take(&mut first_real);
+        let gets_input = input_at.map_or(is_first, |at| at == index);
+        let pipe_seed = initial_pipe_in.filter(|_| gets_input);
+        // A nested block's own `$in` is empty in a statement the input doesn't go to.
+        let held_input = (!gets_input).then(|| {
+            scope.by_id.insert(
+                nu_protocol::IN_VARIABLE_ID,
+                AbsVal::Known(Value::nothing(Span::unknown())),
+            )
+        });
         let eff_guard = match (guard, state.may_exit_guard.as_deref()) {
             (Some(g), Some(m)) => Some(join_guard(Some(g), m)),
             (Some(g), None) => Some(g.to_string()),
@@ -817,6 +846,13 @@ fn eval_block_ref(
             state,
             emit_stmt || local,
         );
+        match held_input {
+            Some(Some(input)) => scope.set(Some(nu_protocol::IN_VARIABLE_ID), input),
+            Some(None) => {
+                scope.by_id.remove(&nu_protocol::IN_VARIABLE_ID);
+            }
+            None => {}
+        }
         let stmt_added = state.statements.len() > stmts_before;
         last_emitted = stmt_added
             && match &last {
@@ -982,6 +1018,24 @@ fn eval_pipeline(
                 if let (Some(lhs), Some(rhs)) =
                     (call.positional_iter().next(), call.positional_iter().nth(1))
                 {
+                    if let Expr::Pattern(pat) = &lhs.expr {
+                        let calls_before = state.calls.len();
+                        let stmts_before = state.statements.len();
+                        let val = eval_expr(ctx, rhs, initial_pipe_in, scope, guard, state, false);
+                        if state.flow.is_next() {
+                            if val.as_known().is_some()
+                                && state.calls.len() > calls_before
+                                && state.statements.len() == stmts_before
+                            {
+                                state.push_unsupported(format!(
+                                    "binding `{}` depends on effectful computation that could not be reduced into a self-contained residual",
+                                    ctx.prog.span_text(pat.span)
+                                ));
+                            }
+                            eval_destructuring(ctx, name, pat, &val, scope, state);
+                        }
+                        return AbsVal::Known(Value::nothing(Span::unknown()));
+                    }
                     let (vid, vname) = var_decl_info(ctx, lhs);
                     let calls_before = state.calls.len();
                     let stmts_before = state.statements.len();
@@ -1298,6 +1352,21 @@ fn eval_expr(
                 scope.set(Some(*vid), pin.clone());
             } else if let Some(in_val) = scope.get(nu_protocol::IN_VARIABLE_ID).cloned() {
                 scope.set(Some(*vid), in_val);
+            }
+            if let Expr::Subexpression(bid) = inner.expr {
+                let block = ctx.prog.working_set.get_block(bid).clone();
+                return eval_block_with_input(
+                    ctx,
+                    &block,
+                    scope,
+                    pipe_in,
+                    Some(*vid),
+                    guard,
+                    state,
+                    false,
+                    false,
+                )
+                .0;
             }
             eval_expr(ctx, inner, pipe_in, scope, guard, state, emit_stmt)
         }
@@ -1751,7 +1820,24 @@ fn eval_assignment(
         return AbsVal::Unknown(Some(stmt));
     }
 
-    // 3. Cell-path mutation (`$rec.field = ...` / `$list.0 += ...`).
+    // 3. Destructuring assignment (`[$a, $b] = ...`) to existing `mut` variables.
+    if let Expr::AssignmentPattern(pat) = &lhs.expr {
+        let vars = pat.variables();
+        let foldable = vars
+            .iter()
+            .all(|vid| scope.mut_vars.get(vid).is_some_and(|m| !m.materialized));
+        if foldable
+            && let Some(rv) = rhs_val.as_known()
+            && bind_known_pattern(ctx, pat, rv, scope)
+        {
+            return AbsVal::Known(Value::nothing(Span::unknown()));
+        }
+        for vid in vars {
+            materialize_mut_var(vid, scope, state);
+        }
+    }
+
+    // 4. Cell-path mutation (`$rec.field = ...` / `$list.0 += ...`).
     if let Expr::FullCellPath(fcp) = &lhs.expr
         && let Expr::Var(vid) = fcp.head.expr
     {
@@ -1950,13 +2036,14 @@ fn collect_assigned_vars(
             }
         }
         Expr::MatchBlock(arms) => {
-            for (pat, body) in arms {
-                if let Some(g) = &pat.guard {
+            for arm in arms {
+                if let Some(g) = &arm.guard {
                     collect_assigned_vars(working_set, g, out);
                 }
-                collect_assigned_vars(working_set, body, out);
+                collect_assigned_vars(working_set, &arm.body, out);
             }
         }
+        Expr::AssignmentPattern(pat) => out.extend(pat.variables()),
         Expr::Keyword(kw) => collect_assigned_vars(working_set, &kw.expr, out),
         Expr::AttributeBlock(ab) => collect_assigned_vars(working_set, &ab.item, out),
         Expr::UnaryNot(e) | Expr::UnaryMinus(e) | Expr::Collect(_, e) => {
@@ -3061,6 +3148,11 @@ fn eval_do_closure(
     } else {
         guard.map(str::to_string)
     };
+    for (vid, pat) in &blk.parameter_patterns {
+        let arg = closure_scope.get(*vid).cloned();
+        let arg = arg.unwrap_or(AbsVal::Unknown(None));
+        eval_destructuring(ctx, "let", pat, &arg, &mut closure_scope, state);
+    }
     let (val, val_emitted) = eval_block_ref(
         ctx,
         &blk,
@@ -3189,6 +3281,9 @@ fn specialize_closure(
             Some(&p.name),
             AbsVal::Unknown(Some(format!("${}", p.name))),
         );
+    }
+    for (_, pat) in &blk.parameter_patterns {
+        bind_residual_pattern(ctx, pat, &mut closure_scope);
     }
     let (body_txt, _) = eval_block_id_to_text(
         ctx,
@@ -3409,12 +3504,12 @@ fn eval_match(
     let mut remaining_start = 0usize;
     if let Some(k) = scrut_val.as_known() {
         let mut hit_unknown = false;
-        for (idx, (pat, body)) in arms.iter().enumerate() {
+        for (idx, arm) in arms.iter().enumerate() {
             let mut bound = scope.clone();
-            match eval_pattern_match(ctx, pat, k, &mut bound, guard, state) {
+            match eval_match_arm(ctx, arm, k, &mut bound, guard, state) {
                 MatchOutcome::Matched => {
                     state.pruned_branches += arms.len().saturating_sub(1);
-                    let res = eval_expr(ctx, body, None, &mut bound, guard, state, emit_stmt);
+                    let res = eval_expr(ctx, &arm.body, None, &mut bound, guard, state, emit_stmt);
                     // Propagate any mutations to existing outer `mut` vars and `$env` back to `scope`.
                     for (vid, info) in &bound.mut_vars {
                         if scope.mut_vars.contains_key(vid) {
@@ -3448,12 +3543,7 @@ fn eval_match(
     let remaining_arms = &arms[remaining_start..];
     let arm_exprs: Vec<&Expression> = remaining_arms
         .iter()
-        .flat_map(|(pat, body)| {
-            pat.guard
-                .as_deref()
-                .into_iter()
-                .chain(std::iter::once(body))
-        })
+        .flat_map(|arm| arm.guard.as_deref().into_iter().chain([&arm.body]))
         .collect();
     materialize_mutated_vars_in_exprs(&ctx.prog.working_set, &arm_exprs, scope, state);
 
@@ -3463,38 +3553,22 @@ fn eval_match(
     let mut any_exited = false;
     let mut has_unconditional_catchall = false;
     let mut branch_scopes: Vec<EnvScope> = Vec::with_capacity(remaining_arms.len());
-    for (pat, body) in remaining_arms {
-        if pat.is_wildcard() {
+    for arm in remaining_arms {
+        if arm.is_wildcard() {
             has_unconditional_catchall = true;
         }
-        let pat_src = ctx.prog.span_text(pat.span);
+        let pat_src = ctx.prog.span_text(arm.pattern.span);
         let arm_guard = join_guard(guard, &format!("match {pat_src}"));
         let mut arm_scope = scope.clone();
-        for vid in pat.variables() {
-            let var = ctx.prog.working_set.get_variable(vid);
-            let raw = ctx.prog.span_text(var.declaration_span);
-            let name = raw.trim().trim_start_matches('$').to_string();
-            if !name.is_empty() {
-                arm_scope.set_named(
-                    Some(vid),
-                    Some(&name),
-                    AbsVal::Unknown(Some(format!("${name}"))),
-                );
-            }
-        }
-        let pat_header = if let Some(g) = &pat.guard {
+        bind_residual_pattern(ctx, &arm.pattern, &mut arm_scope);
+        let pat_header = if let Some(g) = &arm.guard {
             let g_val = eval_expr(ctx, g, None, &mut arm_scope, Some(&arm_guard), state, false);
-            let pat_only = ctx.prog.span_text(pat.span);
-            let pat_prefix = pat_only
-                .split_once(" if ")
-                .map(|(p, _)| p.trim())
-                .unwrap_or(pat_only.trim());
-            format!("{pat_prefix} if ({})", g_val.to_nu_expr())
+            format!("{pat_src} if ({})", g_val.to_nu_expr())
         } else {
             pat_src
         };
         let (body_txt, arm_flow) =
-            eval_expr_to_block_text(ctx, body, &mut arm_scope, Some(&arm_guard), state);
+            eval_expr_to_block_text(ctx, &arm.body, &mut arm_scope, Some(&arm_guard), state);
         if arm_flow.is_next() {
             all_exited = false;
         } else {
@@ -3527,190 +3601,140 @@ fn eval_match(
     AbsVal::Unknown(Some(residual))
 }
 
-fn eval_pattern_match(
+/// Take `arm` for `val`: bind its pattern's variables in `scope`, then test its guard.
+fn eval_match_arm(
     ctx: &mut PevalCtx<'_>,
-    pat: &MatchPattern,
+    arm: &MatchArm,
     val: &Value,
     scope: &mut EnvScope,
     guard: Option<&str>,
     state: &mut PevalState,
 ) -> MatchOutcome {
     let mut bound = scope.clone();
-    let pat_outcome = match_pattern_inner(ctx, &pat.pattern, val, &mut bound, guard, state);
-    if pat_outcome != MatchOutcome::Matched {
-        return pat_outcome;
+    if !bind_known_pattern(ctx, &arm.pattern, val, &mut bound) {
+        return MatchOutcome::NoMatch;
     }
-    if let Some(guard_expr) = &pat.guard {
+    if let Some(guard_expr) = &arm.guard {
         let calls_before = state.calls.len();
         let g_val = eval_expr(ctx, guard_expr, None, &mut bound, guard, state, false);
         if state.calls.len() > calls_before || !state.flow.is_next() {
             return MatchOutcome::Unknown;
         }
         match g_val.as_bool() {
-            Some(true) => {
-                *scope = bound;
-                MatchOutcome::Matched
-            }
-            Some(false) => MatchOutcome::NoMatch,
-            None => MatchOutcome::Unknown,
+            Some(true) => {}
+            Some(false) => return MatchOutcome::NoMatch,
+            None => return MatchOutcome::Unknown,
         }
-    } else {
-        *scope = bound;
-        MatchOutcome::Matched
+    }
+    *scope = bound;
+    MatchOutcome::Matched
+}
+
+/// The name `vid` is declared by, without its `$`.
+fn declared_name(ctx: &PevalCtx<'_>, vid: VarId) -> String {
+    let span = ctx.prog.working_set.get_variable(vid).declaration_span;
+    ctx.prog
+        .span_text(span)
+        .trim()
+        .trim_start_matches('$')
+        .to_string()
+}
+
+/// Bind the variables of `pat` in `scope` from `val`.
+/// Returns `false`, binding nothing, when `val` doesn't fit.
+fn bind_known_pattern(
+    ctx: &PevalCtx<'_>,
+    pat: &MatchPattern,
+    val: &Value,
+    scope: &mut EnvScope,
+) -> bool {
+    let mut matches = Vec::new();
+    if !pat.match_value(val, &mut matches) {
+        return false;
+    }
+    for (vid, val) in matches {
+        scope.set_named(
+            Some(vid),
+            Some(&declared_name(ctx, vid)),
+            AbsVal::Known(val),
+        );
+    }
+    true
+}
+
+/// Bind the variables of `pat` in `scope` to themselves, for a residual that keeps the pattern.
+fn bind_residual_pattern(ctx: &PevalCtx<'_>, pat: &MatchPattern, scope: &mut EnvScope) {
+    for vid in pat.variables() {
+        let name = declared_name(ctx, vid);
+        if !name.is_empty() {
+            scope.set_named(
+                Some(vid),
+                Some(&name),
+                AbsVal::Unknown(Some(format!("${name}"))),
+            );
+        }
     }
 }
 
-fn match_pattern_inner(
-    ctx: &mut PevalCtx<'_>,
-    pat: &Pattern,
-    val: &Value,
+/// Bind `pat` from `val`, keeping `<keyword> <pattern> = <val>` in the residual unless `val` is known to fit.
+fn eval_destructuring(
+    ctx: &PevalCtx<'_>,
+    keyword: &str,
+    pat: &MatchPattern,
+    val: &AbsVal,
     scope: &mut EnvScope,
-    guard: Option<&str>,
     state: &mut PevalState,
-) -> MatchOutcome {
-    match pat {
-        Pattern::IgnoreValue => MatchOutcome::Matched,
-        Pattern::Variable(vid) => {
-            scope.set(Some(*vid), AbsVal::Known(val.clone()));
-            MatchOutcome::Matched
+) {
+    let folded = val
+        .as_known()
+        .is_some_and(|v| bind_known_pattern(ctx, pat, v, scope));
+    if !folded {
+        let source = ctx.prog.span_text(pat.span);
+        if matches!(val, AbsVal::Unknown(None)) {
+            state.push_unsupported(format!(
+                "binding `{source}` depends on a runtime value that could not be preserved in the residual"
+            ));
         }
-        Pattern::Value(pv) => match pv {
-            Value::Range { val: range, .. } => {
-                if range.contains(val) {
-                    MatchOutcome::Matched
-                } else {
-                    MatchOutcome::NoMatch
-                }
-            }
-            _ => {
-                if pv == val {
-                    MatchOutcome::Matched
-                } else {
-                    MatchOutcome::NoMatch
-                }
-            }
-        },
-        Pattern::Expression(e) => {
-            let calls_before = state.calls.len();
-            let ev = eval_expr(ctx, e, None, scope, guard, state, false);
-            if state.calls.len() > calls_before || !state.flow.is_next() {
-                return MatchOutcome::Unknown;
-            }
-            let Some(pv) = ev.as_known() else {
-                return MatchOutcome::Unknown;
-            };
-            match pv {
-                Value::Range { val: range, .. } => {
-                    if range.contains(val) {
-                        MatchOutcome::Matched
-                    } else {
-                        MatchOutcome::NoMatch
-                    }
-                }
-                _ => {
-                    if pv == val {
-                        MatchOutcome::Matched
-                    } else {
-                        MatchOutcome::NoMatch
-                    }
-                }
-            }
-        }
-        Pattern::Record(fields) => {
-            let Value::Record { val: rec, .. } = val else {
-                return MatchOutcome::NoMatch;
-            };
-            let mut saw_unknown = false;
-            for (field_name, sub_pat) in fields {
-                let Some(field_val) = rec.get(field_name) else {
-                    return MatchOutcome::NoMatch;
-                };
-                match eval_pattern_match(ctx, sub_pat, field_val, scope, guard, state) {
-                    MatchOutcome::Matched => {}
-                    MatchOutcome::NoMatch => return MatchOutcome::NoMatch,
-                    MatchOutcome::Unknown => saw_unknown = true,
-                }
-            }
-            if saw_unknown {
-                MatchOutcome::Unknown
-            } else {
-                MatchOutcome::Matched
-            }
-        }
-        Pattern::List(pats) => {
-            let Value::List { vals, .. } = val else {
-                return MatchOutcome::NoMatch;
-            };
-            let rest_positions: Vec<usize> = pats
-                .iter()
-                .enumerate()
-                .filter_map(|(i, p)| {
-                    matches!(p.pattern, Pattern::Rest(_) | Pattern::IgnoreRest).then_some(i)
-                })
-                .collect();
-            if rest_positions.len() > 1 {
-                return MatchOutcome::Unknown;
-            }
-            let mut saw_unknown = false;
-            if let Some(&rest_idx) = rest_positions.first() {
-                let prefix = &pats[..rest_idx];
-                let suffix = &pats[rest_idx + 1..];
-                if vals.len() < prefix.len() + suffix.len() {
-                    return MatchOutcome::NoMatch;
-                }
-                for (p, v) in prefix.iter().zip(vals.iter()) {
-                    match eval_pattern_match(ctx, p, v, scope, guard, state) {
-                        MatchOutcome::Matched => {}
-                        MatchOutcome::NoMatch => return MatchOutcome::NoMatch,
-                        MatchOutcome::Unknown => saw_unknown = true,
-                    }
-                }
-                let suffix_start = vals.len() - suffix.len();
-                for (p, v) in suffix.iter().zip(&vals[suffix_start..]) {
-                    match eval_pattern_match(ctx, p, v, scope, guard, state) {
-                        MatchOutcome::Matched => {}
-                        MatchOutcome::NoMatch => return MatchOutcome::NoMatch,
-                        MatchOutcome::Unknown => saw_unknown = true,
-                    }
-                }
-                if let Pattern::Rest(vid) = pats[rest_idx].pattern {
-                    let mid = vals[prefix.len()..suffix_start].to_vec();
-                    scope.set(Some(vid), AbsVal::Known(Value::list(mid, Span::unknown())));
-                }
-            } else {
-                if vals.len() != pats.len() {
-                    return MatchOutcome::NoMatch;
-                }
-                for (p, v) in pats.iter().zip(vals.iter()) {
-                    match eval_pattern_match(ctx, p, v, scope, guard, state) {
-                        MatchOutcome::Matched => {}
-                        MatchOutcome::NoMatch => return MatchOutcome::NoMatch,
-                        MatchOutcome::Unknown => saw_unknown = true,
-                    }
-                }
-            }
-            if saw_unknown {
-                MatchOutcome::Unknown
-            } else {
-                MatchOutcome::Matched
-            }
-        }
-        Pattern::Or(alts) => {
-            for alt in alts {
-                let mut alt_scope = scope.clone();
-                match eval_pattern_match(ctx, alt, val, &mut alt_scope, guard, state) {
-                    MatchOutcome::Matched => {
-                        *scope = alt_scope;
-                        return MatchOutcome::Matched;
-                    }
-                    MatchOutcome::Unknown => return MatchOutcome::Unknown,
-                    MatchOutcome::NoMatch => {}
-                }
-            }
-            MatchOutcome::NoMatch
-        }
-        Pattern::Rest(_) | Pattern::IgnoreRest | Pattern::Garbage => MatchOutcome::Unknown,
+        state.statements.push(format!(
+            "{keyword} {source} = {}",
+            format_binding_rhs(&val.to_nu_expr())
+        ));
+        bind_residual_pattern(ctx, pat, scope);
     }
+    if keyword == "mut" {
+        for vid in pat.variables() {
+            let name = declared_name(ctx, vid);
+            scope.mut_vars.insert(
+                vid,
+                MutVarInfo {
+                    name,
+                    materialized: !folded,
+                },
+            );
+        }
+    }
+}
+
+/// The pipeline that gets the input of a block whose `$in` is bound to `in_var`: the first that reads it, as Nushell compiles it since 0.118.
+/// The ones before it get none.
+fn input_pipeline(working_set: &StateWorkingSet<'_>, in_var: VarId, block: &Block) -> usize {
+    let reads = |expr: &Expression| match expr.expr {
+        Expr::Var(vid) if vid == in_var => std::ops::ControlFlow::Break(Some(())),
+        _ => std::ops::ControlFlow::Continue(()),
+    };
+    block
+        .pipelines
+        .iter()
+        .position(|pipeline| {
+            pipeline.elements.iter().any(|elem| {
+                elem.expr.find_map(working_set, &reads).is_some()
+                    || elem
+                        .redirection
+                        .as_ref()
+                        .is_some_and(|r| r.find_map(working_set, &reads).is_some())
+            })
+        })
+        .unwrap_or(0)
 }
 
 fn eval_for(
@@ -3730,7 +3754,14 @@ fn eval_for(
     let Some(body_e) = call.positional_iter().nth(2) else {
         return AbsVal::Known(Value::nothing(Span::unknown()));
     };
-    let (vid, vname) = var_decl_info(ctx, var_e);
+    let pattern = match &var_e.expr {
+        Expr::Pattern(pat) => Some(pat.as_ref()),
+        _ => None,
+    };
+    let (vid, vname) = match pattern {
+        Some(pat) => (None, Some(ctx.prog.span_text(pat.span))),
+        None => var_decl_info(ctx, var_e),
+    };
     let iter_val = eval_expr(ctx, iter_e, None, scope, guard, state, false);
     if !state.flow.is_next() {
         return AbsVal::Known(Value::nothing(Span::unknown()));
@@ -3753,10 +3784,22 @@ fn eval_for(
         let mut unroll_state = state.clone();
         let prev_loop_jump = unroll_state.unresolved_loop_jump;
         unroll_state.unresolved_loop_jump = false;
-        let saved_loop_var = vid.and_then(|id| unroll_scope.by_id.get(&id).cloned());
+        let saved_loop_vars: Vec<(VarId, Option<AbsVal>)> = pattern
+            .map_or_else(|| vid.into_iter().collect(), MatchPattern::variables)
+            .into_iter()
+            .map(|id| (id, unroll_scope.by_id.get(&id).cloned()))
+            .collect();
         let mut bailed = false;
         for item in items {
-            unroll_scope.set_named(vid, vname.as_deref(), AbsVal::Known(item));
+            if let Some(pat) = pattern {
+                // An item that doesn't fit raises, so the loop stays in the residual.
+                if !bind_known_pattern(ctx, pat, &item, &mut unroll_scope) {
+                    bailed = true;
+                    break;
+                }
+            } else {
+                unroll_scope.set_named(vid, vname.as_deref(), AbsVal::Known(item));
+            }
             eval_expr(
                 ctx,
                 body_e,
@@ -3787,8 +3830,8 @@ fn eval_for(
             }
         }
         if !bailed {
-            if let Some(id) = vid {
-                if let Some(prev) = saved_loop_var {
+            for (id, saved) in saved_loop_vars {
+                if let Some(prev) = saved {
                     unroll_scope.by_id.insert(id, prev);
                 } else {
                     unroll_scope.by_id.remove(&id);
@@ -3806,7 +3849,11 @@ fn eval_for(
     let iter_str = iter_val.to_nu_expr();
     let loop_guard = join_guard(guard, &format!("for {iter_str}"));
     let mut loop_scope = scope.clone();
-    loop_scope.set_named(vid, Some(vn), AbsVal::Unknown(Some(format!("${vn}"))));
+    if let Some(pat) = pattern {
+        bind_residual_pattern(ctx, pat, &mut loop_scope);
+    } else {
+        loop_scope.set_named(vid, Some(vn), AbsVal::Unknown(Some(format!("${vn}"))));
+    }
     let prev_loop_jump = state.unresolved_loop_jump;
     let (body_txt, _) =
         eval_expr_to_block_text(ctx, body_e, &mut loop_scope, Some(&loop_guard), state);
@@ -3928,6 +3975,9 @@ fn eval_try(
                     Some(&p.name),
                     AbsVal::Unknown(Some(format!("${}", p.name))),
                 );
+            }
+            for (_, pat) in &blk.parameter_patterns {
+                bind_residual_pattern(ctx, pat, &mut catch_scope);
             }
             let (txt, cf) =
                 eval_block_id_to_text(ctx, bid, &mut catch_scope, None, Some(&catch_guard), state);
@@ -4194,9 +4244,7 @@ fn try_fold_builtin(
     let data = input.map_or_else(PipelineData::empty, |v| {
         PipelineData::value(v.clone(), None)
     });
-    let out = builder.with(&mut stack, |stack, call| {
-        cmd.run(engine, stack, call, data).ok()
-    })?;
+    let out = cmd.run(engine, &mut stack, &builder.finish(), data).ok()?;
     let val = out.into_value(span).ok()?.unwrap_error().ok()?;
     if matches!(
         &val,
@@ -5407,6 +5455,75 @@ match $env.MODE {
             "{}",
             rep_unk.partial_eval.residual_script
         );
+    }
+
+    #[test]
+    fn destructuring_binds_known_values_and_residualizes_unknown_ones() {
+        for (src, expected) in [
+            (
+                "let {name: $n, ..$rest} = {name: 'a', x: 1, y: 2}\n[$n, $rest]",
+                "[a, {x: 1, y: 2}]",
+            ),
+            ("let {$a, $b = 5} = {a: 1}\n[$a, $b]", "[1, 5]"),
+            (
+                "mut [$x, $y] = [1, 2]\n[$x, $y] = [$y, $x]\n[$x, $y]",
+                "[2, 1]",
+            ),
+            ("const {$k} = {k: 3}\n$k", "3"),
+            (
+                "mut sum = 0\nfor {$n} in [{n: 1}, {n: 2}] { $sum += $n }\n$sum",
+                "3",
+            ),
+            ("{a: 1, b: 4} | do {|{$a, $b}| $a + $b } $in", "5"),
+            ("def f [] { {|| 1 } }\ndo (f)", "1"),
+        ] {
+            let report = plan_script(&PlanInput {
+                source: src.into(),
+                ..PlanInput::default()
+            });
+            assert_eq!(
+                report.known_output,
+                Some(nuon::from_nuon(expected, None).unwrap()),
+                "{src}: {}",
+                report.partial_eval.residual_script
+            );
+        }
+
+        for src in [
+            "let {$a, $b = 5} = (open cfg.json)\n[$a, $b]",
+            "mut a = 1\nmut b = 2\n{$a, $b} = (open cfg.json)\n[$a, $b]",
+            "for {$n} in (open cfg.json) { print $n }",
+            "open cfg.json | each {|{$n}| $n }",
+        ] {
+            let report = plan_script(&PlanInput {
+                source: src.into(),
+                ..PlanInput::default()
+            });
+            let script = &report.partial_eval.residual_script;
+            assert!(report.partial_eval.residual_parses, "{src}: {script}");
+            assert!(report.known_output.is_none(), "{src}: {script}");
+            assert!(script.contains("cfg.json"), "{src}: {script}");
+        }
+    }
+
+    #[test]
+    fn block_input_goes_to_the_first_statement_that_reads_it() {
+        for (src, expected) in [
+            ("[1 2 3] | do { let n = ($in | length); $n }", "3"),
+            ("[1 2 3] | do { let seen = 1; $in | length }", "3"),
+            ("def f [] { let n = 1; $in | length }\n[1 2 3] | f", "3"),
+        ] {
+            let report = plan_script(&PlanInput {
+                source: src.into(),
+                ..PlanInput::default()
+            });
+            assert_eq!(
+                report.known_output,
+                Some(nuon::from_nuon(expected, None).unwrap()),
+                "{src}: {}",
+                report.partial_eval.residual_script
+            );
+        }
     }
 
     #[test]
