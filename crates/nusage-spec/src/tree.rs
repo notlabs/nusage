@@ -362,6 +362,18 @@ pub fn declare_in(
     declarations(source, texts, context, None)
 }
 
+/// [`declare_in`] for a script file run on its own, as its own root, whose header counts without a shebang.
+pub fn declare_script(
+    source: &Path,
+    texts: &Texts,
+    context: &SpecContext,
+) -> Result<Assembled, Diagnostic> {
+    let script = declaration_header(source, texts, Some(context), false)?;
+    let mut out = assemble_single_header(source, script, None, texts)?;
+    out.apply_supplied(context, None)?;
+    Ok(out)
+}
+
 /// Read declarations from an inline Nushell script without requiring a shebang or touching disk.
 pub fn declare_inline_script(
     source: &str,
@@ -510,7 +522,7 @@ fn assemble_single(
     texts: &Texts,
     context: Option<&SpecContext>,
 ) -> Result<Assembled, Diagnostic> {
-    let script = declaration_header(path, texts, context)?;
+    let script = declaration_header(path, texts, context, true)?;
     assemble_single_header(path, script, None, texts)
 }
 
@@ -924,7 +936,7 @@ fn group_header(
             "a command directory needs a `mod.nu` with the group's header",
         ));
     }
-    declaration_header(&mod_nu, texts, context)
+    declaration_header(&mod_nu, texts, context, true)
 }
 
 fn note_template(

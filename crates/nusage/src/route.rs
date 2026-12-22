@@ -6,7 +6,8 @@ use std::path::Path;
 use nusage_model::{CommandTree, model_with_context};
 use nusage_spec::{
     Assembled, CommandPath, DependencyKind, Diagnostic, ProviderKind, SpecContext, Texts,
-    declare_in, declare_inline_script, run_mount_command, sanitize_mount_kdl_for_usage,
+    declare_in, declare_inline_script, declare_script, run_mount_command,
+    sanitize_mount_kdl_for_usage,
 };
 use usage::parse::{ParseOutput, ParseValue, Parser, TokenBinding, TokenRole};
 
@@ -354,6 +355,24 @@ pub(crate) fn select_with_host(
     select_with(root, path, args, explicit, live, host, |facts| {
         declare_in(root, texts, facts)
     })
+}
+
+/// [`select_with_host`] for a live script file run on its own, a shebang or none.
+pub(crate) fn select_script(
+    script: &Path,
+    args: &[String],
+    texts: &Texts,
+    host: &mut crate::mise_host::Resolver,
+) -> Result<Route, Diagnostic> {
+    select_with(
+        script,
+        &CommandPath::root(),
+        args,
+        None,
+        true,
+        host,
+        |facts| declare_script(script, texts, facts),
+    )
 }
 
 /// [`select`] for an inline Nushell script anchored at `base_dir`.

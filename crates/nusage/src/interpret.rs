@@ -1,4 +1,4 @@
-//! The interpreter entrypoint: `nus <script> [args...]`, what a `#!/usr/bin/env nus` line runs when anything outside Nushell executes the script.
+//! The interpreter entrypoint: `nus <script> [args...]`, what a `#!/usr/bin/env nus` line runs when anything outside Nushell executes the script, and what `nus nu` runs a command or a script file by ([`crate::nu`]).
 //!
 //! usage's own parser reads the arguments against the script's header, so help, errors, defaults and `negate` are usage's.
 //! The `$usage` record is built from the parse, and the script runs in the `nu` on PATH, as Nushell runs any script: what nusage hands it is the modules its calls name ([`crate::modules`]) and the definitions of the scripts it calls ([`crate::calls`]), from a file of their own, then `let usage = ...; $in | run <script>`.
@@ -266,6 +266,65 @@ impl Target<'_> {
 
 /// Run the script with the arguments; the exit code is the script's, or 0 after printing help, or 2 when usage rejects the arguments.
 pub fn interpret(script: &Path, args: &[String]) -> Result<i32, Diagnostic> {
+    interpret_file(script, args, &bare(), false)
+}
+
+/// [`interpret`] for `nus nu [flags] <script> [args...]`, with those flags of Nushell's, or `None` when the script is for Nushell to run as it is ([`read_by_usage`]).
+/// A shebang is not needed, as Nushell needs none; only a script whose shebang names nusage is the command of the tree it is in.
+pub(crate) fn interpret_as_nu(
+    script: &Path,
+    args: &[String],
+    flags: &[String],
+) -> Result<Option<i32>, Diagnostic> {
+    let path = std::path::absolute(script)
+        .map_err(|err| Diagnostic::new(script, format!("cannot resolve: {err}")))?;
+    let Ok(source) = std::fs::read_to_string(&path) else {
+        return Ok(None);
+    };
+    read_by_usage(&path, &source, args)?
+        .map(|args| interpret_file(script, args, flags, !crate::calls::names_nusage(&source)))
+        .transpose()
+}
+
+/// The arguments usage reads for a script `nus nu` is given, or `None` when it asks nothing of nusage and Nushell runs it as it is: to its own `main` go its arguments, by a signature Nushell reads.
+/// A script asks by what it declares and by `$mise`; short of a `main`, also by a typed `mise run` or a call of what nusage defines, and then its arguments go unread, as Nushell leaves them.
+fn read_by_usage<'a>(
+    path: &Path,
+    source: &str,
+    args: &'a [String],
+) -> Result<Option<&'a [String]>, Diagnostic> {
+    let texts = Texts::new();
+    if crate::calls::names_nusage(source)
+        || nusage_spec::declares_usage(path, source, &texts)
+        || source.contains("$mise")
+    {
+        return Ok(Some(args));
+    }
+    if source.contains("main")
+        && nusage_nu::script_bindings_at(path, source).map_or(true, |found| found.has_main)
+    {
+        return Ok(None);
+    }
+    let mut host = crate::mise_host::Resolver::default();
+    let defined = source.contains("mise run")
+        || !crate::prelude::runtime_with(path, source, &texts, &mut host)?
+            .definitions
+            .is_empty();
+    Ok(defined.then_some(&[]))
+}
+
+/// The flags Nushell runs a script with where its caller names none.
+fn bare() -> [String; 1] {
+    ["-n".to_string()]
+}
+
+/// Run a script file in a Nushell with these flags: as the command of the tree it is in, or, `alone`, as its own root.
+fn interpret_file(
+    script: &Path,
+    args: &[String],
+    flags: &[String],
+    alone: bool,
+) -> Result<i32, Diagnostic> {
     let mut texts = Texts::new();
     if let Ok(abs) = std::path::absolute(script)
         && abs.is_file()
@@ -274,7 +333,14 @@ pub fn interpret(script: &Path, args: &[String]) -> Result<i32, Diagnostic> {
         texts.insert(abs, src);
     }
     let mut host = crate::mise_host::Resolver::default();
-    let (parsed, run, selected) = route_with_host(script, args, true, None, &texts, &mut host)?;
+    let (parsed, run, selected) = if alone {
+        let path = std::path::absolute(script)
+            .map_err(|err| Diagnostic::new(script, format!("cannot resolve: {err}")))?;
+        let mut route = crate::route::select_script(&path, args, &texts, &mut host)?.for_binding();
+        route_parsed(script, &mut route, true)?
+    } else {
+        route_with_host(script, args, true, None, &texts, &mut host)?
+    };
     let path = std::path::absolute(&run)
         .map_err(|err| Diagnostic::new(script, format!("cannot resolve: {err}")))?;
     let source = match texts.get(&path) {
@@ -293,6 +359,7 @@ pub fn interpret(script: &Path, args: &[String]) -> Result<i32, Diagnostic> {
             run: path,
             source: &source,
         },
+        flags,
         parsed,
         selected,
         &texts,
@@ -302,7 +369,27 @@ pub fn interpret(script: &Path, args: &[String]) -> Result<i32, Diagnostic> {
 
 /// Run an inline Nushell script with the arguments; exit codes and contract enforcement match [`interpret`].
 pub fn interpret_inline(script: &str, args: &[String]) -> Result<i32, Diagnostic> {
-    let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    interpret_source(script, args, &bare())
+}
+
+/// [`interpret_inline`] for `nus nu [flags] -c <script> [args...]`, with those flags of Nushell's, or `None` when the script is for Nushell to run as it is ([`read_by_usage`]).
+pub(crate) fn interpret_inline_as_nu(
+    script: &str,
+    args: &[String],
+    flags: &[String],
+) -> Result<Option<i32>, Diagnostic> {
+    read_by_usage(&current_dir().join("<inline>"), script, args)?
+        .map(|args| interpret_source(script, args, flags))
+        .transpose()
+}
+
+fn current_dir() -> PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Run a script that is in no file in a Nushell with these flags.
+fn interpret_source(script: &str, args: &[String], flags: &[String]) -> Result<i32, Diagnostic> {
+    let base_dir = current_dir();
     let texts = Texts::new();
     let mut host = crate::mise_host::Resolver::default();
     let (parsed, anchor, selected) = route_inline(script, &base_dir, args, true, None)?;
@@ -311,6 +398,7 @@ pub fn interpret_inline(script: &str, args: &[String]) -> Result<i32, Diagnostic
             anchor: &anchor,
             source: script,
         },
+        flags,
         parsed,
         selected,
         &texts,
@@ -320,6 +408,7 @@ pub fn interpret_inline(script: &str, args: &[String]) -> Result<i32, Diagnostic
 
 fn execute(
     target: Target<'_>,
+    flags: &[String],
     parsed: Parsed,
     selected: Option<Selected>,
     texts: &Texts,
@@ -341,7 +430,9 @@ fn execute(
         }
         Parsed::Record(record) => record,
     };
-    let has_stdin = stdin_is_stream() || (!cfg!(unix) && !std::io::stdin().is_terminal());
+    let asked_stdin = flags.iter().any(|flag| flag == "--stdin");
+    let has_stdin =
+        asked_stdin || stdin_is_stream() || (!cfg!(unix) && !std::io::stdin().is_terminal());
     if let Some(input) = command.as_ref().and_then(|c| c.input.as_ref())
         && input.required
         && !has_stdin
@@ -352,9 +443,10 @@ fn execute(
         );
         return Ok(2);
     }
-    let mut nu = Process::new(crate::nu::real_nu());
+    let mut nu = crate::nu::nushell();
     let mise = crate::mise_host::task_binding().map_err(|msg| Diagnostic::new(diag, msg))?;
-    let mut code = String::new();
+    // Nushell is reached, so the script may `exec` a `nus nu` of its own.
+    let mut code = format!("hide-env --ignore-errors {}\n", crate::nu::RAN);
     if let Some(binding) = mise {
         // Keep values out of the command line and the content-addressed definitions file.
         // Definitions that close over $mise must be sourced after the binding.
@@ -370,13 +462,14 @@ fn execute(
         output_contract.as_ref(),
         has_stdin,
     )?);
+    nu.args(flags);
     // The script's `$in` is standard input when something is piped in (a pipe, regular file,
     // or Unix socket), read only if the script reads it. A terminal, character device (such
     // as `/dev/null`), or closed descriptor gives the script no input.
-    if has_stdin {
+    if has_stdin && !asked_stdin {
         nu.arg("--stdin");
     }
-    nu.arg("-n").arg("-c").arg(code);
+    nu.arg("-c").arg(code);
     crate::nu::replace_with(&mut nu).map_err(|err| {
         Diagnostic::new(
             diag,

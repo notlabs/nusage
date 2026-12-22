@@ -32,7 +32,7 @@ fn mise_output_schema() -> String {
 /// Typed Nushell commands from usage-annotated scripts
 ///
 /// As an interpreter, `nus <script> [args...]` runs a script whose first line is `#!/usr/bin/env nus`: the arguments are parsed against its `#USAGE` header and the script runs in Nushell with its `$usage` record, as the generated module would run it.
-/// For inline scripts (including Mise's `shell = "nus -c"`), `nus -c <script> [-- <args>...]` and `nus --commands <script> [-- <args>...]` run the same interpreter pipeline directly without a shebang file.
+/// `nus nu` runs scripts the same way from Nushell's own command line, `nus nu [flags] -c <script> [-- <args>...]` and `nus nu [flags] <script.nu> [args...]`, without a shebang; Mise's inline tasks use it as `shell = "nus nu -n -c"`.
 ///
 /// The script runs in the `nu` on PATH.
 /// Such a script calls another by its path, `./x.nu ...`, or as `nus x.nu ...` or `nu x.nu ...`: the call is that script's typed command, which runs it in the same Nushell and returns its value typed, while what it prints passes through.
@@ -1123,11 +1123,15 @@ impl Run for Lsp {
     }
 }
 
-/// Run as `nu`, in Nushell's place
+/// Run as `nu`, with nusage
 ///
-/// For a command wrapper that starts every `nu` as `nus nu`, such as mise's `[wrappers.nu]` with `args = ["nu"]`, so an editor that starts `nu --lsp` gets nusage's language server unasked: kakehashi with nusage's layer when kakehashi is on PATH, which highlights a script's header and bridges the script to `nus lsp`, else `nus lsp` alone.
-/// Anything else is `nu` itself, as it was asked for.
 /// The arguments are Nushell's, flags included, read by Nushell's own command line.
+/// `nus nu [flags] -c <script> [-- <args>...]` and `nus nu [flags] <script.nu> [args...]` run the script as `nus <script>` does, a shebang or none, in a Nushell with those flags: `$usage` from its `#USAGE` header, `$mise` in a Mise task, and its declared input, output and errors.
+/// Mise runs inline tasks so with `shell = "nus nu -n -c"`, or `shell = "nus nu -c"` for a Nushell that loads what `nu -c` loads.
+/// One with no header and no `nus` shebang is `nu`'s, arguments and standard input included, unless it reads `$mise` or, having no `main`, calls a script or Mise task nusage types.
+///
+/// It stands in for `nu` in a command wrapper, such as mise's `[wrappers.nu]` with `args = ["nu"]`, so an editor that starts `nu --lsp` gets nusage's language server unasked: kakehashi with nusage's layer when kakehashi is on PATH, which highlights a script's header and bridges the script to `nus lsp`, else `nus lsp` alone.
+/// Anything else, a prompt, `--help` or `--version`, is `nu` itself, as it was asked for.
 #[derive(Args)]
 pub struct Nu {
     /// Nushell's arguments
