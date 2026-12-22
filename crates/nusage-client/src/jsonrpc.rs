@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -21,6 +22,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use crate::Error;
+use crate::exchange::{BridgePeer, Failure, Reply, exchange};
 
 const MAX_BUFFERED_EVENTS: usize = 2048;
 
@@ -118,6 +120,22 @@ pub struct StreamedCall {
     pub result: Value,
 }
 
+impl StreamedCall {
+    /// Hand the finished call over as the stream it would have been.
+    pub(crate) fn into_channel(self) -> mpsc::Receiver<Result<RpcStreamItem, Error>> {
+        // The channel has room for every item, so nothing has to wait for the reader.
+        let (tx, rx) = mpsc::channel(self.events.len() + 1);
+        let result = RpcStreamItem::Result {
+            result: self.result,
+        };
+        for item in self.events.into_iter().map(RpcStreamItem::Event) {
+            let _ = tx.try_send(Ok(item));
+        }
+        let _ = tx.try_send(Ok(result));
+        rx
+    }
+}
+
 /// One incremental item yielded by a streaming JSON-RPC 2.0 request.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -129,10 +147,17 @@ pub enum RpcStreamItem {
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, Error>>>>>;
 type CloseHook = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
+/// A message on its way to the task that writes to the peer.
+struct Outbound {
+    message: Value,
+    /// Told when the message is written, for a sender that no response will tell.
+    written: Option<oneshot::Sender<()>>,
+}
+
 /// Shared full-duplex persistent JSON-RPC 2.0 / CDP connection (stdio or WebSocket).
 #[derive(Clone)]
 pub struct RpcConnection {
-    outbound: mpsc::UnboundedSender<Value>,
+    outbound: mpsc::UnboundedSender<Outbound>,
     next_id: Arc<AtomicU64>,
     pending: PendingMap,
     events: Arc<Mutex<VecDeque<RpcEvent>>>,
@@ -171,7 +196,7 @@ impl RpcConnection {
             .take()
             .ok_or_else(|| Error::Invalid("failed to capture child stdout".into()))?;
 
-        let (outbound, mut out_rx) = mpsc::unbounded_channel::<Value>();
+        let (outbound, mut out_rx) = mpsc::unbounded_channel::<Outbound>();
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let events = Arc::new(Mutex::new(VecDeque::with_capacity(128)));
         let next_seq = Arc::new(AtomicU64::new(1));
@@ -191,8 +216,8 @@ impl RpcConnection {
         // Writer task
         let alive_w = alive.clone();
         tokio::spawn(async move {
-            while let Some(msg) = out_rx.recv().await {
-                let Ok(body) = serde_json::to_vec(&msg) else {
+            while let Some(Outbound { message, written }) = out_rx.recv().await {
+                let Ok(body) = serde_json::to_vec(&message) else {
                     continue;
                 };
                 let write_res: std::io::Result<()> = async {
@@ -213,6 +238,9 @@ impl RpcConnection {
                 if write_res.is_err() {
                     alive_w.store(false, Ordering::SeqCst);
                     break;
+                }
+                if let Some(written) = written {
+                    let _ = written.send(());
                 }
             }
         });
@@ -288,7 +316,7 @@ impl RpcConnection {
         .map_err(|e| Error::Ws(e.to_string()))?;
         let (mut sink, mut source) = stream.split();
 
-        let (outbound, mut out_rx) = mpsc::unbounded_channel::<Value>();
+        let (outbound, mut out_rx) = mpsc::unbounded_channel::<Outbound>();
         let (pong_tx, mut pong_rx) = mpsc::unbounded_channel::<Message>();
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let events = Arc::new(Mutex::new(VecDeque::with_capacity(128)));
@@ -314,11 +342,14 @@ impl RpcConnection {
                         }
                     }
                     msg = out_rx.recv() => {
-                        let Some(msg) = msg else { break; };
-                        let Ok(text) = serde_json::to_string(&msg) else { continue; };
+                        let Some(Outbound { message, written }) = msg else { break; };
+                        let Ok(text) = serde_json::to_string(&message) else { continue; };
                         if sink.send(Message::Text(text.into())).await.is_err() {
                             alive_w.store(false, Ordering::SeqCst);
                             break;
+                        }
+                        if let Some(written) = written {
+                            let _ = written.send(());
                         }
                     }
                 }
@@ -420,8 +451,11 @@ impl RpcConnection {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
-        let payload = build_request(Some(id), method, params, session_id, self.omit_jsonrpc);
-        if self.outbound.send(payload).is_err() {
+        let outbound = Outbound {
+            message: build_request(Some(id), method, params, session_id, self.omit_jsonrpc),
+            written: None,
+        };
+        if self.outbound.send(outbound).is_err() {
             self.pending.lock().await.remove(&id);
             self.alive.store(false, Ordering::SeqCst);
             return Err(Error::Io(std::io::Error::new(
@@ -586,7 +620,7 @@ impl RpcConnection {
         rx
     }
 
-    /// Send a JSON-RPC notification (no `id`, no response expected).
+    /// Send a JSON-RPC notification (no `id`, no response expected), and return once it is written, so that closing the connection right after does not lose it.
     pub async fn notify(
         &self,
         method: &str,
@@ -599,14 +633,29 @@ impl RpcConnection {
                 "JSON-RPC connection is closed",
             )));
         }
-        let payload = build_request(None, method, params, session_id, self.omit_jsonrpc);
-        self.outbound.send(payload).map_err(|_| {
+        let (tx, written) = oneshot::channel();
+        let outbound = Outbound {
+            message: build_request(None, method, params, session_id, self.omit_jsonrpc),
+            written: Some(tx),
+        };
+        let closed = || {
             self.alive.store(false, Ordering::SeqCst);
             Error::Io(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "JSON-RPC outbound channel closed",
             ))
-        })
+        };
+        self.outbound.send(outbound).map_err(|_| closed())?;
+        let written = match self.request_timeout {
+            Some(timeout) => tokio::time::timeout(timeout, written).await.map_err(|_| {
+                Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("JSON-RPC notification `{method}` was not written after {timeout:?}"),
+                ))
+            })?,
+            None => written.await,
+        };
+        written.map_err(|_| closed())
     }
 
     /// Return buffered notifications after `after_seq`, optionally filtered by method prefix & sessionId.
@@ -828,7 +877,6 @@ type RpcConnKey = (Target, Option<PathBuf>);
 /// Persistent JSON-RPC 2.0 session pool.
 #[derive(Clone)]
 pub struct RpcPool {
-    http: reqwest::Client,
     http_id: Arc<AtomicU64>,
     conns: Arc<Mutex<HashMap<RpcConnKey, RpcConnection>>>,
     cwd: Option<PathBuf>,
@@ -845,7 +893,6 @@ impl Default for RpcPool {
 impl RpcPool {
     pub fn new() -> Self {
         Self {
-            http: crate::bridge_http_client().clone(),
             http_id: Arc::new(AtomicU64::new(1)),
             conns: Arc::new(Mutex::new(HashMap::new())),
             cwd: None,
@@ -896,17 +943,6 @@ impl RpcPool {
             Target::Http { .. } | Target::Ws { .. } => None,
         };
         (target.clone(), cwd)
-    }
-
-    fn apply_http_timeout(
-        &self,
-        req: reqwest::RequestBuilder,
-        timeout: Option<Duration>,
-    ) -> reqwest::RequestBuilder {
-        match timeout {
-            Some(dur) => req.timeout(dur),
-            None => req,
-        }
     }
 
     /// Connect or retrieve a live persistent [`RpcConnection`] for a stdio or WebSocket target.
@@ -1012,21 +1048,8 @@ impl RpcPool {
     ) -> Result<Value, Error> {
         match target {
             Target::Http { url, headers } => {
-                let id = self.http_id.fetch_add(1, Ordering::Relaxed);
-                let payload = build_request(Some(id), method, params, session_id, false);
-                let mut req = self
-                    .apply_http_timeout(self.http.post(url).json(&payload), self.request_timeout);
-                for (k, v) in headers {
-                    req = req.header(k.as_str(), v.as_str());
-                }
-                let resp = req.send().await.map_err(|e| Error::Http(e.to_string()))?;
-                let status = resp.status();
-                let body = resp.text().await.map_err(|e| Error::Http(e.to_string()))?;
-                if !status.is_success() {
-                    return Err(Error::Http(format!("POST {url} answered {status}: {body}")));
-                }
-                let val: Value = serde_json::from_str(&body)?;
-                extract_result(val)
+                let peer = HttpPeer::Named { url, headers };
+                Ok(self.http_call(&peer, method, &params, session_id).await?)
             }
             Target::Stdio { .. } | Target::Ws { .. } => {
                 let conn = self.connect_live_before_dispatch(target).await?;
@@ -1051,46 +1074,19 @@ impl RpcPool {
     ) -> Result<StreamedCall, Error> {
         match target {
             Target::Http { url, headers } => {
-                // If hitting a `nus bridge --kind rpc`, call its `/rpc/stream` endpoint.
-                let stream_url = if let Some(base) = url.trim_end_matches('/').strip_suffix("/rpc")
-                {
-                    format!("{base}/rpc/stream")
+                let peer = HttpPeer::Named { url, headers };
+                // `nus bridge --kind rpc` serves `/rpc/stream` beside its `/rpc`.
+                if url.trim_end_matches('/').ends_with("/rpc") {
+                    Ok(self
+                        .http_call_streaming(&peer, method, &params, session_id)
+                        .await?)
                 } else {
-                    return Ok(StreamedCall {
+                    let result = self.http_call(&peer, method, &params, session_id).await?;
+                    Ok(StreamedCall {
                         events: Vec::new(),
-                        result: self
-                            .call_with_session(target, method, params, session_id)
-                            .await?,
-                    });
-                };
-                let id = self.http_id.fetch_add(1, Ordering::Relaxed);
-                let payload = build_request(Some(id), method, params, session_id, false);
-                let mut req = self.apply_http_timeout(
-                    self.http.post(&stream_url).json(&payload),
-                    self.request_timeout,
-                );
-                for (k, v) in headers {
-                    req = req.header(k.as_str(), v.as_str());
+                        result,
+                    })
                 }
-                let resp = req.send().await.map_err(|e| Error::Http(e.to_string()))?;
-                let status = resp.status();
-                let body = resp.text().await.map_err(|e| Error::Http(e.to_string()))?;
-                if !status.is_success() {
-                    return Err(Error::Http(format!(
-                        "POST {stream_url} answered {status}: {body}"
-                    )));
-                }
-                let val: Value = serde_json::from_str(&body)?;
-                if let Some(err) = val.get("error")
-                    && !err.is_null()
-                {
-                    return Err(extract_result(val).unwrap_err());
-                }
-                let events: Vec<RpcEvent> = serde_json::from_value(
-                    val.get("events").cloned().unwrap_or(Value::Array(vec![])),
-                )?;
-                let result = val.get("result").cloned().unwrap_or(Value::Null);
-                Ok(StreamedCall { events, result })
             }
             Target::Stdio { .. } | Target::Ws { .. } => {
                 let conn = self.connect_live_before_dispatch(target).await?;
@@ -1128,25 +1124,10 @@ impl RpcPool {
                     self.request_timeout,
                 ))
             }
-            Target::Http { .. } => {
-                let streamed = self
-                    .call_streaming(target, method, params, session_id)
-                    .await?;
-                let (tx, rx) = mpsc::channel(64);
-                tokio::spawn(async move {
-                    for ev in streamed.events {
-                        if tx.send(Ok(RpcStreamItem::Event(ev))).await.is_err() {
-                            return;
-                        }
-                    }
-                    let _ = tx
-                        .send(Ok(RpcStreamItem::Result {
-                            result: streamed.result,
-                        }))
-                        .await;
-                });
-                Ok(rx)
-            }
+            Target::Http { .. } => Ok(self
+                .call_streaming(target, method, params, session_id)
+                .await?
+                .into_channel()),
         }
     }
 
@@ -1165,19 +1146,8 @@ impl RpcPool {
     ) -> Result<(), Error> {
         match target {
             Target::Http { url, headers } => {
-                let payload = build_request(None, method, params, session_id, false);
-                let mut req = self
-                    .apply_http_timeout(self.http.post(url).json(&payload), self.request_timeout);
-                for (k, v) in headers {
-                    req = req.header(k.as_str(), v.as_str());
-                }
-                let resp = req.send().await.map_err(|e| Error::Http(e.to_string()))?;
-                if !resp.status().is_success() {
-                    let status = resp.status();
-                    let body = resp.text().await.unwrap_or_default();
-                    return Err(Error::Http(format!("POST {url} answered {status}: {body}")));
-                }
-                Ok(())
+                let peer = HttpPeer::Named { url, headers };
+                Ok(self.http_notify(&peer, method, &params, session_id).await?)
             }
             Target::Stdio { .. } | Target::Ws { .. } => {
                 let conn = self.connect_live_before_dispatch(target).await?;
@@ -1200,37 +1170,15 @@ impl RpcPool {
         limit: usize,
     ) -> Result<Vec<RpcEvent>, Error> {
         match target {
-            Target::Http { url, headers } => {
-                let base = url
-                    .trim_end_matches('/')
-                    .strip_suffix("/rpc")
-                    .unwrap_or(url.trim_end_matches('/'));
-                let mut req = self.apply_http_timeout(
-                    self.http.get(format!("{base}/rpc/events")).query(&[
-                        ("after", after_seq.to_string()),
-                        ("limit", limit.to_string()),
-                    ]),
-                    self.request_timeout,
-                );
-                if let Some(m) = method_prefix {
-                    req = req.query(&[("method", m)]);
-                }
-                if let Some(s) = session_id {
-                    req = req.query(&[("sessionId", s)]);
-                }
-                for (k, v) in headers {
-                    req = req.header(k.as_str(), v.as_str());
-                }
-                let resp = req.send().await.map_err(|e| Error::Http(e.to_string()))?;
-                let status = resp.status();
-                let body = resp.text().await.map_err(|e| Error::Http(e.to_string()))?;
-                if !status.is_success() {
-                    return Err(Error::Http(format!(
-                        "GET {base}/rpc/events answered {status}: {body}"
-                    )));
-                }
-                Ok(serde_json::from_str(&body)?)
-            }
+            Target::Http { url, headers } => Ok(self
+                .http_events_since(
+                    &HttpPeer::Named { url, headers },
+                    after_seq,
+                    method_prefix,
+                    session_id,
+                    limit,
+                )
+                .await?),
             Target::Stdio { .. } | Target::Ws { .. } => {
                 let conn = self.connect(target).await?;
                 Ok(conn
@@ -1250,34 +1198,15 @@ impl RpcPool {
         timeout: Duration,
     ) -> Result<RpcEvent, Error> {
         match target {
-            Target::Http { url, headers } => {
-                let base = url
-                    .trim_end_matches('/')
-                    .strip_suffix("/rpc")
-                    .unwrap_or(url.trim_end_matches('/'));
-                let body = json!({
-                    "method": method,
-                    "after": after_seq,
-                    "sessionId": session_id,
-                    "timeout_ms": timeout.as_millis() as u64,
-                });
-                let mut req = self.apply_http_timeout(
-                    self.http.post(format!("{base}/rpc/wait-event")).json(&body),
-                    Some(timeout.saturating_add(Duration::from_secs(5))),
-                );
-                for (k, v) in headers {
-                    req = req.header(k.as_str(), v.as_str());
-                }
-                let resp = req.send().await.map_err(|e| Error::Http(e.to_string()))?;
-                let status = resp.status();
-                let text = resp.text().await.map_err(|e| Error::Http(e.to_string()))?;
-                if !status.is_success() {
-                    return Err(Error::Http(format!(
-                        "POST {base}/rpc/wait-event answered {status}: {text}"
-                    )));
-                }
-                Ok(serde_json::from_str(&text)?)
-            }
+            Target::Http { url, headers } => Ok(self
+                .http_wait_event(
+                    &HttpPeer::Named { url, headers },
+                    method,
+                    after_seq,
+                    session_id,
+                    timeout,
+                )
+                .await?),
             Target::Stdio { .. } | Target::Ws { .. } => {
                 let conn = self.connect_live_before_dispatch(target).await?;
                 let res = conn
@@ -1336,6 +1265,204 @@ impl RpcPool {
     }
 }
 
+/// What answers JSON-RPC over HTTP: a server the caller named by its `/rpc` URL, or a bridge.
+pub(crate) enum HttpPeer<'a> {
+    Named {
+        url: &'a str,
+        headers: &'a BTreeMap<String, String>,
+    },
+    Bridge(BridgePeer<'a>),
+}
+
+impl HttpPeer<'_> {
+    /// Send to `path` as a bridge names it, and read an answer that reports success.
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        timeout: Option<Duration>,
+        fill: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+    ) -> Result<Reply, Failure> {
+        let (url, kind, request) = match self {
+            Self::Named { url, headers } => {
+                let base = url.trim_end_matches('/');
+                let url = match path {
+                    "/rpc" => (*url).to_owned(),
+                    _ => format!("{}{path}", base.strip_suffix("/rpc").unwrap_or(base)),
+                };
+                let mut request = crate::http_client().request(method.clone(), &url);
+                for (name, value) in *headers {
+                    request = request.header(name.as_str(), value.as_str());
+                }
+                (url, None, request)
+            }
+            Self::Bridge(peer) => (
+                format!("{}{path}", peer.url.trim_end_matches('/')),
+                peer.kind,
+                peer.request(method.clone(), path),
+            ),
+        };
+        let mut request = fill(request);
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
+        let reply = exchange(request, kind, Error::Http).await?;
+        if !reply.status.is_success() {
+            return Err(reply.failure(Error::Http(format!(
+                "{method} {url} answered {}: {}",
+                reply.status,
+                reply.text()
+            ))));
+        }
+        Ok(reply)
+    }
+
+    async fn post(
+        &self,
+        path: &str,
+        message: &RpcMessage<'_>,
+        timeout: Option<Duration>,
+    ) -> Result<Reply, Failure> {
+        self.send(Method::POST, path, timeout, |request| request.json(message))
+            .await
+    }
+}
+
+/// A JSON-RPC message, borrowed from its parts so that a large `params` is not copied to send it.
+#[derive(Serialize)]
+struct RpcMessage<'a> {
+    jsonrpc: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<u64>,
+    method: &'a str,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    params: &'a Value,
+    #[serde(rename = "sessionId", skip_serializing_if = "Option::is_none")]
+    session_id: Option<&'a str>,
+}
+
+impl<'a> RpcMessage<'a> {
+    fn new(
+        id: Option<u64>,
+        method: &'a str,
+        params: &'a Value,
+        session_id: Option<&'a str>,
+    ) -> Self {
+        Self {
+            jsonrpc: "2.0",
+            id,
+            method,
+            params,
+            session_id: session_id.filter(|id| !id.is_empty()),
+        }
+    }
+}
+
+/// The HTTP side of the pool, which bridges and servers named by URL share.
+impl RpcPool {
+    fn next_http_id(&self) -> u64 {
+        self.http_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) async fn http_call(
+        &self,
+        peer: &HttpPeer<'_>,
+        method: &str,
+        params: &Value,
+        session_id: Option<&str>,
+    ) -> Result<Value, Failure> {
+        let message = RpcMessage::new(Some(self.next_http_id()), method, params, session_id);
+        let reply = peer.post("/rpc", &message, self.request_timeout).await?;
+        extract_result(serde_json::from_slice(&reply.body)?).map_err(Failure::received)
+    }
+
+    pub(crate) async fn http_call_streaming(
+        &self,
+        peer: &HttpPeer<'_>,
+        method: &str,
+        params: &Value,
+        session_id: Option<&str>,
+    ) -> Result<StreamedCall, Failure> {
+        let message = RpcMessage::new(Some(self.next_http_id()), method, params, session_id);
+        let reply = peer
+            .post("/rpc/stream", &message, self.request_timeout)
+            .await?;
+        let mut answer: Value = serde_json::from_slice(&reply.body)?;
+        let events = match answer.get_mut("events") {
+            Some(events) => serde_json::from_value(events.take())?,
+            None => Vec::new(),
+        };
+        let result = extract_result(answer).map_err(Failure::received)?;
+        Ok(StreamedCall { events, result })
+    }
+
+    pub(crate) async fn http_notify(
+        &self,
+        peer: &HttpPeer<'_>,
+        method: &str,
+        params: &Value,
+        session_id: Option<&str>,
+    ) -> Result<(), Failure> {
+        let message = RpcMessage::new(None, method, params, session_id);
+        peer.post("/rpc", &message, self.request_timeout).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn http_events_since(
+        &self,
+        peer: &HttpPeer<'_>,
+        after_seq: u64,
+        method_prefix: Option<&str>,
+        session_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RpcEvent>, Failure> {
+        let reply = peer
+            .send(
+                Method::GET,
+                "/rpc/events",
+                self.request_timeout,
+                |mut request| {
+                    request = request.query(&[
+                        ("after", after_seq.to_string()),
+                        ("limit", limit.to_string()),
+                    ]);
+                    if let Some(method) = method_prefix {
+                        request = request.query(&[("method", method)]);
+                    }
+                    if let Some(session_id) = session_id {
+                        request = request.query(&[("sessionId", session_id)]);
+                    }
+                    request
+                },
+            )
+            .await?;
+        Ok(serde_json::from_slice(&reply.body)?)
+    }
+
+    pub(crate) async fn http_wait_event(
+        &self,
+        peer: &HttpPeer<'_>,
+        method: &str,
+        after_seq: Option<u64>,
+        session_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<RpcEvent, Failure> {
+        let body = json!({
+            "method": method,
+            "after": after_seq,
+            "sessionId": session_id,
+            "timeout_ms": timeout.as_millis() as u64,
+        });
+        let http_timeout = Some(timeout.saturating_add(Duration::from_secs(5)));
+        let reply = peer
+            .send(Method::POST, "/rpc/wait-event", http_timeout, |request| {
+                request.json(&body)
+            })
+            .await?;
+        Ok(serde_json::from_slice(&reply.body)?)
+    }
+}
+
 fn build_request(
     id: Option<u64>,
     method: &str,
@@ -1370,7 +1497,7 @@ fn extract_numeric_id(msg: &Value) -> Option<u64> {
     }
 }
 
-fn extract_result(msg: Value) -> Result<Value, Error> {
+fn extract_result(mut msg: Value) -> Result<Value, Error> {
     if let Some(err) = msg.get("error")
         && !err.is_null()
     {
@@ -1387,7 +1514,7 @@ fn extract_result(msg: Value) -> Result<Value, Error> {
             data,
         });
     }
-    Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+    Ok(msg.get_mut("result").map_or(Value::Null, Value::take))
 }
 
 #[cfg(test)]
@@ -1456,7 +1583,7 @@ mod tests {
 
     #[tokio::test]
     async fn request_streaming_channel_propagates_broadcast_lag_as_error() {
-        let (outbound, mut out_rx) = mpsc::unbounded_channel::<Value>();
+        let (outbound, mut out_rx) = mpsc::unbounded_channel::<Outbound>();
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let events = Arc::new(Mutex::new(VecDeque::new()));
         let next_seq = Arc::new(AtomicU64::new(1));
@@ -1480,7 +1607,7 @@ mod tests {
             None,
             Some(Duration::from_secs(5)),
         );
-        let req = out_rx.recv().await.expect("outbound request");
+        let req = out_rx.recv().await.expect("outbound request").message;
         let id = req["id"].as_u64().expect("request id");
 
         // Overflow the 4-slot broadcast channel before the stream task drains it.
@@ -1515,5 +1642,41 @@ mod tests {
             saw_lag_err,
             "stream channel must propagate RecvError::Lagged instead of silently dropping chunks"
         );
+    }
+
+    #[tokio::test]
+    async fn a_notification_is_sent_once_it_is_written() {
+        let (outbound, mut out_rx) = mpsc::unbounded_channel::<Outbound>();
+        let (event_tx, _) = broadcast::channel(4);
+        let conn = RpcConnection {
+            outbound,
+            next_id: Arc::new(AtomicU64::new(1)),
+            pending: Arc::default(),
+            events: Arc::default(),
+            next_seq: Arc::new(AtomicU64::new(1)),
+            event_tx,
+            alive: Arc::new(AtomicBool::new(true)),
+            killer: Arc::new(Mutex::new(None)),
+            omit_jsonrpc: false,
+            request_timeout: Some(Duration::from_secs(5)),
+        };
+        let notify = |method: &str| {
+            let (conn, method) = (conn.clone(), method.to_owned());
+            tokio::spawn(async move { conn.notify(&method, Value::Null, None).await })
+        };
+
+        let sent = notify("first");
+        let first = out_rx.recv().await.unwrap();
+        assert_eq!(first.message["method"], "first");
+        tokio::task::yield_now().await;
+        assert!(!sent.is_finished(), "it is not written yet");
+        first.written.unwrap().send(()).unwrap();
+        sent.await.unwrap().unwrap();
+
+        // The writer gives up on what it cannot write.
+        let lost = notify("second");
+        drop(out_rx.recv().await.unwrap());
+        assert!(lost.await.unwrap().is_err());
+        assert!(!conn.is_alive());
     }
 }

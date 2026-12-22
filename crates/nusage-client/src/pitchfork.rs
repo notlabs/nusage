@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use crate::Error;
 use crate::bridge::{BRIDGE_MARKER_HEADER, BridgeEndpoint, is_loopback_http_origin};
+use crate::exchange::BridgePeer;
 use crate::jsonrpc::{Framing, Target as RpcTarget};
 use crate::mcp::McpTarget;
 use crate::private_fs::{
@@ -388,6 +389,15 @@ impl PitchforkSupervisor {
             return None;
         }
         Some(ep)
+    }
+
+    /// The bridge an endpoint file names, if its process is still there.
+    ///
+    /// This costs a file read, where [`Self::ensure_bridge`] asks the bridge for its health.
+    /// The process id may have gone to another program since, so check that the bridge answers with its marker.
+    pub(crate) fn running_endpoint(&self, daemon_name: &str, kind: &str) -> Option<BridgeEndpoint> {
+        self.read_verified_endpoint(daemon_name, Some(kind))
+            .filter(|endpoint| is_running(endpoint.pid))
     }
 
     /// Ensure a dynamic Pitchfork-supervised bridge daemon is running via `pitchfork run`.
@@ -935,6 +945,24 @@ async fn acquire_lock_before(
     }
 }
 
+/// Whether a process with this id exists.
+#[cfg(unix)]
+pub(crate) fn is_running(pid: u32) -> bool {
+    i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        .is_some_and(|pid| {
+            // Not being allowed to signal a process also means that it exists.
+            rustix::process::test_kill_process(pid) != Err(rustix::io::Errno::SRCH)
+        })
+}
+
+/// Without a check for processes, a bridge has to be asked for its health.
+#[cfg(not(unix))]
+pub(crate) fn is_running(_pid: u32) -> bool {
+    false
+}
+
 async fn probe_health(base_url: &str, token: Option<&str>, expected_kind: Option<&str>) -> bool {
     fetch_health(base_url, token, expected_kind).await.is_some()
 }
@@ -963,14 +991,9 @@ async fn fetch_health(
     if !is_loopback_http_origin(base_url) {
         return None;
     }
-    let mut req = crate::bridge_http_client()
-        .get(format!("{}/health", base_url.trim_end_matches('/')))
+    let req = BridgePeer::confirmed(base_url, token)
+        .request(reqwest::Method::GET, "/health")
         .timeout(Duration::from_millis(800));
-    if let Some(t) = token
-        && !t.is_empty()
-    {
-        req = req.bearer_auth(t);
-    }
     let resp = req.send().await.ok()?;
     if !resp.status().is_success() {
         return None;

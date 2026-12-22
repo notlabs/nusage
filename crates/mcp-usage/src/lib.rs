@@ -119,13 +119,11 @@ pub fn extract_from_args(args: &CliArgs) -> Result<Transformed, String> {
                     .into(),
             );
         };
-        let pool = ClientPool::new().map_err(|e| e.to_string())?;
+        let pool = ClientPool::one_shot().map_err(|e| e.to_string())?;
         let intro = pool
             .block_on(pool.mcp_introspect(&target))
             .map_err(|e| e.to_string())?;
-        if !pool.uses_pitchfork().unwrap_or(false) {
-            let _ = pool.block_on(pool.mcp.close(None));
-        }
+        pool.block_on(pool.close_in_process());
         Catalog {
             tools: intro.tools,
             resources: intro.resources,

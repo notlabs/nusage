@@ -174,3 +174,33 @@ fn proto_encode_and_decode_round_trip_through_plugin() {
     assert_eq!(out.get_data_by_key("count").unwrap().as_int().unwrap(), 42);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_raw_mcp_resource_is_the_json_that_the_server_sent() {
+    let pool =
+        ClientPool::with_supervisor(PitchforkSupervisor::from_env(), SupervisorMode::InProcess)
+            .unwrap();
+    let mut test = harness("nus", NusagePlugin::with_pool(pool).unwrap()).unwrap();
+    let result = r#"{"contents":[{"uri":"book://a","text":"{\"title\":\"Ērgļi\\n\"}"}]}"#;
+    let script = r##"while read -r line; do
+        id=${line#*"\"id\":"}
+        id=${id%%[,\}]*}
+        case "$line" in
+        *\"initialize\"*) result="{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"resources\":{}},\"serverInfo\":{\"name\":\"shelf\",\"version\":\"1\"}}" ;;
+        *\"resources/read\"*) result=$0 ;;
+        *) continue ;;
+        esac
+        printf "%s\n" "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+    done"##;
+    let args_json = serde_json::to_string(&["-c", script, result]).unwrap();
+    let read = format!(
+        "nus mcp read-resource --transport stdio --target sh --args-json r####QUOTE{args_json}QUOTE#### --uri book://a",
+    )
+    .replace("QUOTE", "\u{27}");
+    let raw = value(&mut test, &format!("{read} --raw")).unwrap();
+    assert_eq!(raw.as_str().unwrap(), result);
+    let decoded = value(&mut test, &format!("({read}).contents.0.text")).unwrap();
+    assert_eq!(decoded.as_str().unwrap(), "{\"title\":\"Ērgļi\\n\"}");
+    let _ = value(&mut test, "nus mcp close").unwrap();
+}

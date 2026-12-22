@@ -19,16 +19,17 @@ fn main() -> ExitCode {
     if argv.get(1).map(String::as_str) == Some("nu") {
         return exit(nusage::nu(&argv[2..]));
     }
-    // Let Usage handle every declared name, alias and option before probing the
-    // working directory. A same-named script remains addressable as ./name.
+    // A declared name, alias or option goes to Usage even where the working directory has a
+    // file of that name. A same-named script remains addressable as ./name. Looking for the
+    // file comes first, since it is cheaper than listing the names.
     if let Some(first) = argv.get(1)
         && !first.starts_with('-')
         && first != "help"
+        && std::path::Path::new(first).is_file()
         && !Nusage::command()
             .subcommands
             .iter()
             .any(|cmd| cmd.name == first || cmd.aliases.contains(&first.as_str()))
-        && std::path::Path::new(first).is_file()
     {
         return exit(nusage::interpret(std::path::Path::new(first), &argv[2..]));
     }

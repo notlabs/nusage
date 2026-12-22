@@ -7,46 +7,79 @@
 #![forbid(unsafe_code)]
 
 pub mod bridge;
+mod exchange;
 pub mod grpc;
 pub mod jsonrpc;
 pub mod mcp;
+mod mcp_bridge;
 pub mod pitchfork;
 pub(crate) mod private_fs;
 pub mod proto;
 pub mod ws;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use rmcp::model::{CallToolResult, CompleteResult};
 use serde_json::Value;
-use tokio::runtime::Runtime;
+use serde_json::value::RawValue;
+use tokio::runtime::{Builder, Runtime};
 
 use crate::bridge::{
-    KdlRenderer, bearer_headers, fetch_mcp_catalog, fetch_usage_kdl, ws_bridge_recv,
-    ws_bridge_send_binary, ws_bridge_send_text,
+    BridgeEndpoint, KdlRenderer, WsSendRequest, bearer_headers, fetch_mcp_catalog_through,
+    fetch_usage_kdl_through, ws_recv_through, ws_send_through,
 };
-use crate::jsonrpc::{RpcEvent, RpcStreamItem, StreamedCall, Target as RpcTarget};
-use crate::mcp::{Introspected, McpEvent, McpTarget};
-use crate::pitchfork::{BridgeSpec, PitchforkSupervisor, SupervisedSession, SupervisorMode};
+use crate::exchange::{BridgePeer, Failure, Fate, Replay};
+use crate::jsonrpc::{HttpPeer, RpcEvent, RpcStreamItem, StreamedCall, Target as RpcTarget};
+use crate::mcp::{
+    Introspected, McpEvent, McpTarget, call_tool_params, complete_params, get_prompt_params,
+    tool_result_to_json,
+};
+use crate::pitchfork::{
+    BridgeSpec, PitchforkSupervisor, SupervisedSession, SupervisorMode, is_running,
+};
 use crate::ws::{WsFrame, WsKey};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// This machine accepts or refuses a connection at once.
+/// WSL2 may do neither for a port nobody listens on, so the wait for a bridge that is gone is kept short.
+const LOOPBACK_CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_PITCHFORK_PROBE_TTL: Duration = Duration::from_secs(5);
 
-static BRIDGE_NO_REDIRECT_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-
-/// Shared process-wide no-redirect `reqwest::Client` with connection pooling and connect timeout for local bridge endpoints and authenticated HTTP JSON-RPC requests.
+/// What every HTTP client here has in common: a limit on connecting, and no redirects, so that credentials stay with the server they are for.
 ///
-/// Per-request timeouts should be applied on individual `RequestBuilder`s so tight health probes and long-running streaming/wait-event calls do not interfere with each other.
-pub(crate) fn bridge_http_client() -> &'static reqwest::Client {
-    BRIDGE_NO_REDIRECT_CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .connect_timeout(default_connect_timeout())
-            .redirect(reqwest::redirect::Policy::none())
+/// Limit the time of a whole request on the request itself, since health checks and long streams share a client.
+pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(default_connect_timeout())
+        .redirect(reqwest::redirect::Policy::none())
+}
+
+/// The client for servers that the user names.
+/// Building it takes milliseconds, since it loads the certificates of the system.
+pub(crate) fn http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        http_client_builder()
             .build()
-            .expect("failed to build no-redirect reqwest client")
+            .expect("the HTTP client is valid")
+    })
+}
+
+/// The client for bridges.
+/// They speak plain HTTP on this machine, so it loads no certificates and uses no proxy.
+pub(crate) fn loopback_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        http_client_builder()
+            .connect_timeout(LOOPBACK_CONNECT_TIMEOUT)
+            .no_proxy()
+            .tls_certs_only([])
+            .build()
+            .expect("the bridge HTTP client is valid")
     })
 }
 
@@ -160,6 +193,8 @@ pub struct ClientPool {
     supervisor_mode: SupervisorMode,
     pitchfork_ready: Arc<Mutex<Option<(Instant, bool)>>>,
     pitchfork_probe_ttl: Duration,
+    /// The bridges that last answered, by daemon name.
+    bridges: Arc<Mutex<HashMap<String, Arc<BridgeEndpoint>>>>,
     cwd: Option<PathBuf>,
 }
 
@@ -174,15 +209,34 @@ impl ClientPool {
         supervisor: PitchforkSupervisor,
         supervisor_mode: SupervisorMode,
     ) -> Result<Self, Error> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+        let runtime = Builder::new_multi_thread()
             .enable_all()
             .worker_threads(2)
             .thread_name("nusage-client")
             .build()?;
-        let runtime = Arc::new(runtime);
-        let proto = proto::ProtoCache::new();
-        Ok(Self {
+        Ok(Self::on_runtime(runtime, supervisor, supervisor_mode))
+    }
+
+    /// Construct a pool for a process that makes one call and exits, configured like [`Self::new`].
+    ///
+    /// It starts no threads: everything runs on the calling thread, inside [`Self::block_on`].
+    pub fn one_shot() -> Result<Self, Error> {
+        let runtime = Builder::new_current_thread().enable_all().build()?;
+        Ok(Self::on_runtime(
             runtime,
+            PitchforkSupervisor::from_env(),
+            SupervisorMode::from_env(),
+        ))
+    }
+
+    fn on_runtime(
+        runtime: Runtime,
+        supervisor: PitchforkSupervisor,
+        supervisor_mode: SupervisorMode,
+    ) -> Self {
+        let proto = proto::ProtoCache::new();
+        Self {
+            runtime: Arc::new(runtime),
             rpc: jsonrpc::RpcPool::new(),
             ws: ws::WsPool::new(),
             mcp: mcp::McpPool::new(),
@@ -192,8 +246,16 @@ impl ClientPool {
             supervisor_mode,
             pitchfork_ready: Arc::new(Mutex::new(None)),
             pitchfork_probe_ttl: DEFAULT_PITCHFORK_PROBE_TTL,
+            bridges: Arc::default(),
             cwd: None,
-        })
+        }
+    }
+
+    /// End the sessions this process holds itself, before it exits. Bridges stay up for the next one.
+    pub async fn close_in_process(&self) {
+        self.rpc.close(None).await;
+        self.ws.close(None).await;
+        self.mcp.close(None).await;
     }
 
     /// Override how long Pitchfork supervisor availability probe results are cached before re-checking.
@@ -284,28 +346,94 @@ impl ClientPool {
     }
 
     // ------------------------------------------------------------------------
+    // Requests to bridges
+    // ------------------------------------------------------------------------
+
+    fn bridges(&self) -> MutexGuard<'_, HashMap<String, Arc<BridgeEndpoint>>> {
+        self.bridges.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A bridge that was there last time and whose process still is: one this pool has used, or else one that another process left an endpoint file for.
+    fn known_bridge(&self, name: &str, kind: &str) -> Option<Arc<BridgeEndpoint>> {
+        let used = self.bridges().get(name).cloned();
+        if let Some(endpoint) = used.filter(|endpoint| is_running(endpoint.pid)) {
+            return Some(endpoint);
+        }
+        let endpoint = Arc::new(self.supervisor.running_endpoint(name, kind)?);
+        self.bridges().insert(name.to_owned(), endpoint.clone());
+        Some(endpoint)
+    }
+
+    /// Send to `endpoint`, and forget it if it turns out not to be there.
+    async fn send_to_bridge<T>(
+        &self,
+        name: &str,
+        endpoint: &BridgeEndpoint,
+        kind: Option<&str>,
+        send: &impl AsyncFn(&BridgePeer<'_>) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let peer = BridgePeer {
+            url: &endpoint.url,
+            token: endpoint.token.as_deref(),
+            kind,
+        };
+        let sent = send(&peer).await;
+        if let Err(failure) = &sent
+            && failure.fate != Fate::Received
+        {
+            self.bridges().remove(name);
+        }
+        sent
+    }
+
+    /// Run a request on the bridge for `spec`, starting it if needed.
+    /// `None` means that the caller has to run it in this process.
+    ///
+    /// A bridge that is already known gets the request at once, without a check of Pitchfork or of the bridge, since the answer tells as much.
+    /// If the bridge is gone, the request goes once more to the one that takes its place, as far as `replay` allows.
+    async fn on_bridge<T>(
+        &self,
+        spec: Option<BridgeSpec>,
+        replay: Replay,
+        send: impl AsyncFn(&BridgePeer<'_>) -> Result<T, Failure>,
+    ) -> Result<Option<T>, Error> {
+        let Some(spec) = spec else { return Ok(None) };
+        if self.supervisor_mode == SupervisorMode::InProcess {
+            return Ok(None);
+        }
+        let (name, kind) = (spec.daemon_name(), spec.kind());
+        if let Some(endpoint) = self.known_bridge(&name, kind) {
+            match self
+                .send_to_bridge(&name, &endpoint, Some(kind), &send)
+                .await
+            {
+                Ok(result) => return Ok(Some(result)),
+                Err(failure) if !replay.allows(failure.fate) => return Err(failure.error),
+                Err(_) => {}
+            }
+        }
+        if !self.uses_pitchfork_async().await? {
+            return Ok(None);
+        }
+        let endpoint = Arc::new(self.supervisor.ensure_bridge(&spec).await?);
+        self.bridges().insert(name.clone(), endpoint.clone());
+        Ok(Some(
+            self.send_to_bridge(&name, &endpoint, None, &send).await?,
+        ))
+    }
+
+    // ------------------------------------------------------------------------
     // Supervised JSON-RPC / ACP / CDP operations
     // ------------------------------------------------------------------------
 
-    async fn resolve_rpc_target(&self, target: &RpcTarget) -> Result<RpcTarget, Error> {
+    /// The bridge for `target`, which an HTTP server does not need.
+    fn rpc_bridge(&self, target: &RpcTarget) -> Option<BridgeSpec> {
         match target {
-            RpcTarget::Http { .. } => Ok(target.clone()),
-            RpcTarget::Stdio { .. } | RpcTarget::Ws { .. }
-                if self.uses_pitchfork_async().await? =>
-            {
-                let ep = self
-                    .supervisor
-                    .ensure_bridge(&BridgeSpec::Rpc {
-                        target: target.clone(),
-                        cwd: self.cwd.clone(),
-                    })
-                    .await?;
-                Ok(RpcTarget::Http {
-                    url: format!("{}/rpc", ep.url.trim_end_matches('/')),
-                    headers: bearer_headers(ep.token.as_deref()),
-                })
-            }
-            other => Ok(other.clone()),
+            RpcTarget::Http { .. } => None,
+            RpcTarget::Stdio { .. } | RpcTarget::Ws { .. } => Some(BridgeSpec::Rpc {
+                target: target.clone(),
+                cwd: self.cwd.clone(),
+            }),
         }
     }
 
@@ -328,10 +456,36 @@ impl ClientPool {
         params: Value,
         session_id: Option<&str>,
     ) -> Result<Value, Error> {
-        let effective = self.resolve_rpc_target(target).await?;
-        self.rpc
-            .call_with_session(&effective, method, params, session_id)
-            .await
+        let answer = self
+            .on_bridge(self.rpc_bridge(target), Replay::Never, async |peer| {
+                self.rpc
+                    .http_call(&HttpPeer::Bridge(*peer), method, &params, session_id)
+                    .await
+            })
+            .await?;
+        match answer {
+            Some(result) => Ok(result),
+            None => {
+                self.rpc
+                    .call_with_session(target, method, params, session_id)
+                    .await
+            }
+        }
+    }
+
+    async fn rpc_stream_on_bridge(
+        &self,
+        target: &RpcTarget,
+        method: &str,
+        params: &Value,
+        session_id: Option<&str>,
+    ) -> Result<Option<StreamedCall>, Error> {
+        self.on_bridge(self.rpc_bridge(target), Replay::Never, async |peer| {
+            self.rpc
+                .http_call_streaming(&HttpPeer::Bridge(*peer), method, params, session_id)
+                .await
+        })
+        .await
     }
 
     /// Send a JSON-RPC 2.0 request and return all server-pushed notifications observed while it runs alongside its final result (ACP `session/prompt`, CDP commands).
@@ -342,10 +496,17 @@ impl ClientPool {
         params: Value,
         session_id: Option<&str>,
     ) -> Result<StreamedCall, Error> {
-        let effective = self.resolve_rpc_target(target).await?;
-        self.rpc
-            .call_streaming(&effective, method, params, session_id)
-            .await
+        match self
+            .rpc_stream_on_bridge(target, method, &params, session_id)
+            .await?
+        {
+            Some(streamed) => Ok(streamed),
+            None => {
+                self.rpc
+                    .call_streaming(target, method, params, session_id)
+                    .await
+            }
+        }
     }
 
     /// Send a JSON-RPC 2.0 request and stream server-pushed notifications plus the final result incrementally over a bounded channel.
@@ -356,10 +517,17 @@ impl ClientPool {
         params: Value,
         session_id: Option<&str>,
     ) -> Result<tokio::sync::mpsc::Receiver<Result<RpcStreamItem, Error>>, Error> {
-        let effective = self.resolve_rpc_target(target).await?;
-        self.rpc
-            .call_streaming_channel(&effective, method, params, session_id)
-            .await
+        match self
+            .rpc_stream_on_bridge(target, method, &params, session_id)
+            .await?
+        {
+            Some(streamed) => Ok(streamed.into_channel()),
+            None => {
+                self.rpc
+                    .call_streaming_channel(target, method, params, session_id)
+                    .await
+            }
+        }
     }
 
     /// Send a JSON-RPC 2.0 notification, routing stateful stdio/WS targets through Pitchfork.
@@ -381,10 +549,21 @@ impl ClientPool {
         params: Value,
         session_id: Option<&str>,
     ) -> Result<(), Error> {
-        let effective = self.resolve_rpc_target(target).await?;
-        self.rpc
-            .notify_with_session(&effective, method, params, session_id)
-            .await
+        let sent = self
+            .on_bridge(self.rpc_bridge(target), Replay::Never, async |peer| {
+                self.rpc
+                    .http_notify(&HttpPeer::Bridge(*peer), method, &params, session_id)
+                    .await
+            })
+            .await?;
+        match sent {
+            Some(()) => Ok(()),
+            None => {
+                self.rpc
+                    .notify_with_session(target, method, params, session_id)
+                    .await
+            }
+        }
     }
 
     /// Read buffered server-pushed events from a persistent JSON-RPC/CDP/ACP session.
@@ -396,10 +575,27 @@ impl ClientPool {
         session_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<RpcEvent>, Error> {
-        let effective = self.resolve_rpc_target(target).await?;
-        self.rpc
-            .events_since(&effective, after_seq, method_prefix, session_id, limit)
-            .await
+        let events = self
+            .on_bridge(self.rpc_bridge(target), Replay::Safe, async |peer| {
+                self.rpc
+                    .http_events_since(
+                        &HttpPeer::Bridge(*peer),
+                        after_seq,
+                        method_prefix,
+                        session_id,
+                        limit,
+                    )
+                    .await
+            })
+            .await?;
+        match events {
+            Some(events) => Ok(events),
+            None => {
+                self.rpc
+                    .events_since(target, after_seq, method_prefix, session_id, limit)
+                    .await
+            }
+        }
     }
 
     /// Wait for the next matching server-pushed event from a persistent JSON-RPC/CDP/ACP session.
@@ -411,10 +607,28 @@ impl ClientPool {
         session_id: Option<&str>,
         timeout: Duration,
     ) -> Result<RpcEvent, Error> {
-        let effective = self.resolve_rpc_target(target).await?;
-        self.rpc
-            .wait_event(&effective, method, after_seq, session_id, timeout)
-            .await
+        // A bridge that goes away takes the session along whose event this waits for, so waiting again on a new one would only hide that.
+        let event = self
+            .on_bridge(self.rpc_bridge(target), Replay::Never, async |peer| {
+                self.rpc
+                    .http_wait_event(
+                        &HttpPeer::Bridge(*peer),
+                        method,
+                        after_seq,
+                        session_id,
+                        timeout,
+                    )
+                    .await
+            })
+            .await?;
+        match event {
+            Some(event) => Ok(event),
+            None => {
+                self.rpc
+                    .wait_event(target, method, after_seq, session_id, timeout)
+                    .await
+            }
+        }
     }
 
     /// List active JSON-RPC sessions (Pitchfork-supervised bridges when active, else in-process).
@@ -455,29 +669,37 @@ impl ClientPool {
     // Supervised WebSocket operations
     // ------------------------------------------------------------------------
 
+    async fn ws_send_on_bridge(
+        &self,
+        key: &WsKey,
+        frame: impl Fn() -> WsSendRequest,
+    ) -> Result<Option<()>, Error> {
+        let spec = BridgeSpec::Ws { key: key.clone() };
+        self.on_bridge(Some(spec), Replay::Never, async |peer| {
+            ws_send_through(peer, &frame()).await
+        })
+        .await
+    }
+
     /// Send a text frame on a persistent WebSocket (Pitchfork-supervised bridge when active).
     pub async fn ws_send_text(&self, key: &WsKey, text: String) -> Result<(), Error> {
-        if self.uses_pitchfork_async().await? {
-            let ep = self
-                .supervisor
-                .ensure_bridge(&BridgeSpec::Ws { key: key.clone() })
-                .await?;
-            ws_bridge_send_text(&ep.url, ep.token.as_deref(), text).await
-        } else {
-            self.ws.send_text(key, text).await
+        match self
+            .ws_send_on_bridge(key, || WsSendRequest::text(text.clone()))
+            .await?
+        {
+            Some(()) => Ok(()),
+            None => self.ws.send_text(key, text).await,
         }
     }
 
     /// Send a binary frame on a persistent WebSocket (Pitchfork-supervised bridge when active).
     pub async fn ws_send_binary(&self, key: &WsKey, bytes: Vec<u8>) -> Result<(), Error> {
-        if self.uses_pitchfork_async().await? {
-            let ep = self
-                .supervisor
-                .ensure_bridge(&BridgeSpec::Ws { key: key.clone() })
-                .await?;
-            ws_bridge_send_binary(&ep.url, ep.token.as_deref(), bytes).await
-        } else {
-            self.ws.send_binary(key, bytes).await
+        match self
+            .ws_send_on_bridge(key, || WsSendRequest::binary(&bytes))
+            .await?
+        {
+            Some(()) => Ok(()),
+            None => self.ws.send_binary(key, bytes).await,
         }
     }
 
@@ -488,14 +710,16 @@ impl ClientPool {
         count: usize,
         timeout_ms: Option<u64>,
     ) -> Result<Vec<WsFrame>, Error> {
-        if self.uses_pitchfork_async().await? {
-            let ep = self
-                .supervisor
-                .ensure_bridge(&BridgeSpec::Ws { key: key.clone() })
-                .await?;
-            ws_bridge_recv(&ep.url, ep.token.as_deref(), count, timeout_ms).await
-        } else {
-            self.ws.recv(key, count, timeout_ms).await
+        // Receiving takes the frames out of the bridge, so doing it twice could lose some.
+        let spec = BridgeSpec::Ws { key: key.clone() };
+        let frames = self
+            .on_bridge(Some(spec), Replay::Never, async |peer| {
+                ws_recv_through(peer, count, timeout_ms).await
+            })
+            .await?;
+        match frames {
+            Some(frames) => Ok(frames),
+            None => self.ws.recv(key, count, timeout_ms).await,
         }
     }
 
@@ -537,97 +761,80 @@ impl ClientPool {
     // Supervised MCP operations
     // ------------------------------------------------------------------------
 
-    async fn resolve_mcp_target(&self, target: &McpTarget) -> Result<McpTarget, Error> {
+    /// The bridge for `target`, which an HTTP server does not need.
+    fn mcp_bridge(&self, target: &McpTarget) -> Option<BridgeSpec> {
         match target {
-            McpTarget::Http { .. } => Ok(target.clone()),
-            McpTarget::Stdio { .. } if self.uses_pitchfork_async().await? => {
-                let ep = self
-                    .supervisor
-                    .ensure_bridge(&BridgeSpec::Mcp {
-                        target: target.clone(),
-                        name: None,
-                        cwd: self.cwd.clone(),
-                    })
-                    .await?;
-                Ok(McpTarget::Http {
-                    url: format!("{}/mcp", ep.url.trim_end_matches('/')),
-                    headers: bearer_headers(ep.token.as_deref()),
-                })
-            }
+            McpTarget::Http { .. } => None,
+            McpTarget::Stdio { .. } => Some(BridgeSpec::Mcp {
+                target: target.clone(),
+                name: None,
+                cwd: self.cwd.clone(),
+            }),
             McpTarget::WebMcp {
                 cdp_url,
                 headers,
                 session_id,
-            } if self.uses_pitchfork_async().await? => {
-                let ep = self
-                    .supervisor
-                    .ensure_bridge(&BridgeSpec::WebMcp {
-                        cdp_url: cdp_url.clone(),
-                        headers: headers.clone(),
-                        session_id: session_id.clone(),
-                        name: None,
-                    })
-                    .await?;
-                Ok(McpTarget::Http {
-                    url: format!("{}/mcp", ep.url.trim_end_matches('/')),
-                    headers: bearer_headers(ep.token.as_deref()),
-                })
-            }
-            other => Ok(other.clone()),
+            } => Some(BridgeSpec::WebMcp {
+                cdp_url: cdp_url.clone(),
+                headers: headers.clone(),
+                session_id: session_id.clone(),
+                name: None,
+            }),
         }
     }
 
+    /// Ask the server behind a bridge for its catalog, past what the bridge has cached.
+    async fn introspect_through(&self, peer: &BridgePeer<'_>) -> Result<Introspected, Error> {
+        let mcp = McpTarget::Http {
+            url: format!("{}/mcp", peer.url.trim_end_matches('/')),
+            headers: bearer_headers(peer.token),
+        };
+        self.mcp.introspect(&mcp).await
+    }
+
     pub async fn mcp_introspect(&self, target: &McpTarget) -> Result<Introspected, Error> {
-        let eff = self.resolve_mcp_target(target).await?;
-        self.mcp.introspect(&eff).await
+        if let Some(spec) = self.mcp_bridge(target)
+            && self.uses_pitchfork_async().await?
+        {
+            let endpoint = self.supervisor.ensure_bridge(&spec).await?;
+            let peer = BridgePeer::confirmed(&endpoint.url, endpoint.token.as_deref());
+            return self.introspect_through(&peer).await;
+        }
+        self.mcp.introspect(target).await
+    }
+
+    /// Fetch a document that a bridge has cached, or make it from a new introspection when the bridge does not have it.
+    async fn mcp_document<T>(
+        &self,
+        target: &McpTarget,
+        fetch: impl AsyncFn(&BridgePeer<'_>) -> Result<T, Failure>,
+        make: impl Fn(Introspected) -> T,
+    ) -> Result<T, Error> {
+        let document = self
+            .on_bridge(self.mcp_bridge(target), Replay::Safe, async |peer| {
+                match fetch(peer).await {
+                    // A bridge known only from last time may be gone: `on_bridge` looks into that first.
+                    Err(failure) if failure.fate != Fate::Received && peer.kind.is_some() => {
+                        Err(failure)
+                    }
+                    Err(_) => match self.introspect_through(peer).await {
+                        Ok(catalog) => Ok(make(catalog)),
+                        Err(error) => Err(Failure::received(error)),
+                    },
+                    fetched => fetched,
+                }
+            })
+            .await?;
+        match document {
+            Some(document) => Ok(document),
+            None => Ok(make(self.mcp.introspect(target).await?)),
+        }
     }
 
     /// Fetch the MCP server catalog (`tools`, `resources`, `prompts`), taking the fast cached bridge `GET /catalog` path only for verified Pitchfork-supervised bridges and falling back cleanly to standard MCP introspection (`McpPool::introspect`) otherwise or when `/catalog` is invalid/legacy.
     pub async fn mcp_catalog(&self, target: &McpTarget) -> Result<Introspected, Error> {
-        match target {
-            McpTarget::Stdio { .. } if self.uses_pitchfork_async().await? => {
-                let ep = self
-                    .supervisor
-                    .ensure_bridge(&BridgeSpec::Mcp {
-                        target: target.clone(),
-                        name: None,
-                        cwd: self.cwd.clone(),
-                    })
-                    .await?;
-                if let Ok(cat) = fetch_mcp_catalog(&ep.url, ep.token.as_deref()).await {
-                    return Ok(cat);
-                }
-                let eff = McpTarget::Http {
-                    url: format!("{}/mcp", ep.url.trim_end_matches('/')),
-                    headers: bearer_headers(ep.token.as_deref()),
-                };
-                self.mcp.introspect(&eff).await
-            }
-            McpTarget::WebMcp {
-                cdp_url,
-                headers,
-                session_id,
-            } if self.uses_pitchfork_async().await? => {
-                let ep = self
-                    .supervisor
-                    .ensure_bridge(&BridgeSpec::WebMcp {
-                        cdp_url: cdp_url.clone(),
-                        headers: headers.clone(),
-                        session_id: session_id.clone(),
-                        name: None,
-                    })
-                    .await?;
-                if let Ok(cat) = fetch_mcp_catalog(&ep.url, ep.token.as_deref()).await {
-                    return Ok(cat);
-                }
-                let eff = McpTarget::Http {
-                    url: format!("{}/mcp", ep.url.trim_end_matches('/')),
-                    headers: bearer_headers(ep.token.as_deref()),
-                };
-                self.mcp.introspect(&eff).await
-            }
-            other => self.mcp.introspect(other).await,
-        }
+        self.mcp_document(target, fetch_mcp_catalog_through, |catalog| catalog)
+            .await
     }
 
     pub async fn mcp_call_tool(
@@ -636,34 +843,98 @@ impl ClientPool {
         tool_name: &str,
         arguments: Value,
     ) -> Result<Value, Error> {
-        let eff = self.resolve_mcp_target(target).await?;
-        self.mcp.call_tool(&eff, tool_name, arguments).await
+        let params = call_tool_params(tool_name, arguments);
+        let result: Option<CallToolResult> = self
+            .on_bridge(self.mcp_bridge(target), Replay::Never, async |peer| {
+                let label = format!("tools/call `{tool_name}`");
+                mcp_bridge::request(peer, "tools/call", &label, &params).await
+            })
+            .await?;
+        tool_result_to_json(match result {
+            Some(result) => result,
+            None => self.mcp.call_tool_with(target, params).await?,
+        })
+    }
+
+    async fn mcp_list_on_bridge(
+        &self,
+        target: &McpTarget,
+        method: &str,
+        field: &str,
+    ) -> Result<Option<Value>, Error> {
+        self.on_bridge(self.mcp_bridge(target), Replay::Safe, async |peer| {
+            mcp_bridge::list_all(peer, method, field).await
+        })
+        .await
     }
 
     pub async fn mcp_list_resources(&self, target: &McpTarget) -> Result<Value, Error> {
-        let eff = self.resolve_mcp_target(target).await?;
-        self.mcp.list_resources(&eff).await
+        match self
+            .mcp_list_on_bridge(target, "resources/list", "resources")
+            .await?
+        {
+            Some(resources) => Ok(resources),
+            None => self.mcp.list_resources(target).await,
+        }
     }
 
     pub async fn mcp_list_resource_templates(&self, target: &McpTarget) -> Result<Value, Error> {
-        let eff = self.resolve_mcp_target(target).await?;
-        self.mcp.list_resource_templates(&eff).await
+        match self
+            .mcp_list_on_bridge(target, "resources/templates/list", "resourceTemplates")
+            .await?
+        {
+            Some(templates) => Ok(templates),
+            None => self.mcp.list_resource_templates(target).await,
+        }
     }
 
     /// Read buffered MCP client notifications (`progress`, `log`, `list_changed`, `resource_updated`) observed on an active in-process MCP session.
+    /// A bridge keeps those of its session to itself.
     pub async fn mcp_events(&self, target: &McpTarget) -> Result<Vec<McpEvent>, Error> {
-        let eff = self.resolve_mcp_target(target).await?;
-        Ok(self.mcp.events(&eff).await)
+        if self.mcp_bridge(target).is_some() && self.uses_pitchfork_async().await? {
+            return Ok(Vec::new());
+        }
+        Ok(self.mcp.events(target).await)
     }
 
     pub async fn mcp_read_resource(&self, target: &McpTarget, uri: &str) -> Result<Value, Error> {
-        let eff = self.resolve_mcp_target(target).await?;
-        self.mcp.read_resource(&eff, uri).await
+        let resource = self
+            .on_bridge(self.mcp_bridge(target), Replay::Safe, async |peer| {
+                mcp_bridge::read_resource(peer, uri).await
+            })
+            .await?;
+        match resource {
+            Some(resource) => Ok(resource),
+            None => self.mcp.read_resource(target, uri).await,
+        }
+    }
+
+    /// Read a resource as compact JSON text.
+    /// A bridge's answer is passed on as it came, however large, instead of being taken apart and written out again.
+    pub async fn mcp_read_resource_raw(
+        &self,
+        target: &McpTarget,
+        uri: &str,
+    ) -> Result<String, Error> {
+        let resource: Option<Box<RawValue>> = self
+            .on_bridge(self.mcp_bridge(target), Replay::Safe, async |peer| {
+                mcp_bridge::read_resource(peer, uri).await
+            })
+            .await?;
+        match resource {
+            Some(resource) => Ok(Box::<str>::from(resource).into_string()),
+            None => self.mcp.read_resource_raw(target, uri).await,
+        }
     }
 
     pub async fn mcp_list_prompts(&self, target: &McpTarget) -> Result<Value, Error> {
-        let eff = self.resolve_mcp_target(target).await?;
-        self.mcp.list_prompts(&eff).await
+        match self
+            .mcp_list_on_bridge(target, "prompts/list", "prompts")
+            .await?
+        {
+            Some(prompts) => Ok(prompts),
+            None => self.mcp.list_prompts(target).await,
+        }
     }
 
     pub async fn mcp_get_prompt(
@@ -672,8 +943,17 @@ impl ClientPool {
         name: &str,
         arguments: Value,
     ) -> Result<Value, Error> {
-        let eff = self.resolve_mcp_target(target).await?;
-        self.mcp.get_prompt(&eff, name, arguments).await
+        let params = get_prompt_params(name, arguments);
+        let prompt = self
+            .on_bridge(self.mcp_bridge(target), Replay::Safe, async |peer| {
+                let label = format!("prompts/get `{name}`");
+                mcp_bridge::request(peer, "prompts/get", &label, &params).await
+            })
+            .await?;
+        match prompt {
+            Some(prompt) => Ok(prompt),
+            None => self.mcp.get_prompt_with(target, params).await,
+        }
     }
 
     pub async fn mcp_complete(
@@ -684,10 +964,17 @@ impl ClientPool {
         arg_name: &str,
         prefix: &str,
     ) -> Result<Vec<String>, Error> {
-        let eff = self.resolve_mcp_target(target).await?;
-        self.mcp
-            .complete(&eff, ref_kind, ref_name, arg_name, prefix)
-            .await
+        let params = complete_params(ref_kind, ref_name, arg_name, prefix);
+        let result: Option<CompleteResult> = self
+            .on_bridge(self.mcp_bridge(target), Replay::Safe, async |peer| {
+                let method = "completion/complete";
+                mcp_bridge::request(peer, method, method, &params).await
+            })
+            .await?;
+        match result {
+            Some(result) => Ok(result.completion.values),
+            None => self.mcp.complete_with(target, params).await,
+        }
     }
 
     /// Fetch self-contained Usage KDL for an MCP server — taking the fast cached `/usage.kdl` path only for verified Pitchfork-supervised bridges and falling back cleanly to live MCP introspection otherwise or when `/usage.kdl` is unavailable.
@@ -696,55 +983,10 @@ impl ClientPool {
         target: &McpTarget,
         renderer: KdlRenderer,
     ) -> Result<String, Error> {
-        match target {
-            McpTarget::Stdio { .. } if self.uses_pitchfork_async().await? => {
-                let ep = self
-                    .supervisor
-                    .ensure_bridge(&BridgeSpec::Mcp {
-                        target: target.clone(),
-                        name: None,
-                        cwd: self.cwd.clone(),
-                    })
-                    .await?;
-                if let Ok(kdl) = fetch_usage_kdl(&ep.url, ep.token.as_deref()).await {
-                    return Ok(kdl);
-                }
-                let eff = McpTarget::Http {
-                    url: format!("{}/mcp", ep.url.trim_end_matches('/')),
-                    headers: bearer_headers(ep.token.as_deref()),
-                };
-                let intro = self.mcp.introspect(&eff).await?;
-                Ok(renderer(&intro))
-            }
-            McpTarget::WebMcp {
-                cdp_url,
-                headers,
-                session_id,
-            } if self.uses_pitchfork_async().await? => {
-                let ep = self
-                    .supervisor
-                    .ensure_bridge(&BridgeSpec::WebMcp {
-                        cdp_url: cdp_url.clone(),
-                        headers: headers.clone(),
-                        session_id: session_id.clone(),
-                        name: None,
-                    })
-                    .await?;
-                if let Ok(kdl) = fetch_usage_kdl(&ep.url, ep.token.as_deref()).await {
-                    return Ok(kdl);
-                }
-                let eff = McpTarget::Http {
-                    url: format!("{}/mcp", ep.url.trim_end_matches('/')),
-                    headers: bearer_headers(ep.token.as_deref()),
-                };
-                let intro = self.mcp.introspect(&eff).await?;
-                Ok(renderer(&intro))
-            }
-            other => {
-                let intro = self.mcp.introspect(other).await?;
-                Ok(renderer(&intro))
-            }
-        }
+        self.mcp_document(target, fetch_usage_kdl_through, |catalog| {
+            renderer(&catalog)
+        })
+        .await
     }
 
     /// List active MCP (and WebMCP) sessions.

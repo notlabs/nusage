@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::Duration;
 
 use rmcp::handler::client::ClientHandler;
@@ -11,10 +11,11 @@ use rmcp::handler::client::ClientHandler;
 use rmcp::model::LoggingMessageNotificationParam;
 pub use rmcp::model::Tool;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, ElicitRequestParams,
-    ElicitResult, ElicitationAction, ElicitationCapability, ErrorData as McpErrorData,
-    FormElicitationCapability, GetPromptRequestParams, Implementation, JsonObject,
-    ProgressNotificationParam, Prompt, ReadResourceRequestParams, Resource, ResourceTemplate,
+    ArgumentInfo, CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig,
+    CompleteRequestParams, ElicitRequestParams, ElicitResult, ElicitationAction,
+    ElicitationCapability, ErrorData as McpErrorData, FormElicitationCapability,
+    GetPromptRequestParams, Implementation, JsonObject, ProgressNotificationParam, Prompt,
+    ReadResourceRequestParams, ReadResourceResult, Reference, Resource, ResourceTemplate,
     ResourceUpdatedNotificationParam, UrlElicitationCapability,
 };
 use rmcp::service::{NotificationContext, RequestContext, RoleClient, RunningService, ServiceExt};
@@ -28,7 +29,7 @@ use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, RwLock, broadcast};
 use tokio_util::sync::CancellationToken;
 
-use crate::{Error, bridge_http_client};
+use crate::Error;
 
 const MAX_BUFFERED_MCP_EVENTS: usize = 512;
 
@@ -343,6 +344,24 @@ fn key_matches_filter(key: &McpSessionKey, filter: Option<&str>) -> bool {
     })
 }
 
+/// The HTTP client for the MCP server at `url`, shared by every session with that kind of server.
+///
+/// Connections to a server on this machine stay open between requests.
+/// One to a server elsewhere is not kept, since something on the way may drop it without saying so, and a tool call lost that way must not be sent again.
+fn mcp_http_client(url: &str) -> &'static reqwest::Client {
+    static REMOTE: OnceLock<reqwest::Client> = OnceLock::new();
+    if reqwest::Url::parse(url).is_ok_and(|url| crate::bridge::is_loopback(&url)) {
+        crate::http_client()
+    } else {
+        REMOTE.get_or_init(|| {
+            crate::http_client_builder()
+                .pool_max_idle_per_host(0)
+                .build()
+                .expect("the MCP HTTP client is valid")
+        })
+    }
+}
+
 /// Build a Streamable HTTP MCP transport with redirects disabled so bearer tokens and custom headers are never forwarded outside the configured endpoint path.
 pub(crate) fn build_streamable_http_transport(
     url: &str,
@@ -378,13 +397,10 @@ fn build_streamable_http_transport_with_override(
         cfg.auth_header = Some(fresh.to_string());
     }
     cfg.custom_headers = custom;
-    let client = reqwest::Client::builder()
-        .connect_timeout(crate::default_connect_timeout())
-        .pool_max_idle_per_host(0)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| Error::Http(format!("build MCP HTTP client: {e}")))?;
-    Ok(StreamableHttpClientTransport::with_client(client, cfg))
+    Ok(StreamableHttpClientTransport::with_client(
+        mcp_http_client(url).clone(),
+        cfg,
+    ))
 }
 
 async fn serve_transport(
@@ -523,7 +539,7 @@ impl McpPool {
         if let Some(scope) = &cfg.scope {
             form.push(("scope", scope.clone()));
         }
-        let resp = bridge_http_client()
+        let resp = crate::http_client()
             .post(&cfg.token_url)
             .header(
                 reqwest::header::CONTENT_TYPE,
@@ -927,17 +943,23 @@ impl McpPool {
         tool_name: &str,
         arguments: Value,
     ) -> Result<Value, Error> {
+        tool_result_to_json(
+            self.call_tool_with(target, call_tool_params(tool_name, arguments))
+                .await?,
+        )
+    }
+
+    pub(crate) async fn call_tool_with(
+        &self,
+        target: &McpTarget,
+        params: CallToolRequestParams,
+    ) -> Result<CallToolResult, Error> {
+        let op_name = format!("tools/call `{}`", params.name);
         let key = self.session_key(target);
         let op = self.begin_op(&key);
         let entry = self.connect_live_before_dispatch(target, &op).await?;
-        let mut params = CallToolRequestParams::new(tool_name.to_owned());
-        if let Value::Object(map) = arguments
-            && !map.is_empty()
-        {
-            params.arguments = Some(map);
-        }
-        let result = match entry.service.call_tool(params.clone()).await {
-            Ok(res) => res,
+        match entry.service.call_tool(params.clone()).await {
+            Ok(result) => Ok(result),
             Err(err)
                 if is_structured_service_auth_challenge(&err) && self.oauth_refresh.is_some() =>
             {
@@ -946,27 +968,22 @@ impl McpPool {
                 {
                     self.evict_if_same(&key, &entry);
                     let fresh = self.connect_with_op(target, &op).await?;
-                    fresh.service.call_tool(params).await.map_err(|e| {
-                        map_mcp_service_error(&format!("tools/call `{tool_name}`"), e)
-                    })?
+                    fresh
+                        .service
+                        .call_tool(params)
+                        .await
+                        .map_err(|e| map_mcp_service_error(&op_name, e))
                 } else {
-                    return Err(map_mcp_service_error(
-                        &format!("tools/call `{tool_name}`"),
-                        err,
-                    ));
+                    Err(map_mcp_service_error(&op_name, err))
                 }
             }
             Err(err) => {
                 if is_dead_transport_error(&entry.service, &err) {
                     self.evict_if_same(&key, &entry);
                 }
-                return Err(map_mcp_service_error(
-                    &format!("tools/call `{tool_name}`"),
-                    err,
-                ));
+                Err(map_mcp_service_error(&op_name, err))
             }
-        };
-        tool_result_to_json(result)
+        }
     }
 
     /// List resources from the pooled MCP server.
@@ -991,15 +1008,30 @@ impl McpPool {
 
     /// Read a specific resource URI from the pooled MCP server.
     pub async fn read_resource(&self, target: &McpTarget, uri: &str) -> Result<Value, Error> {
+        Ok(serde_json::to_value(
+            self.read_resource_result(target, uri).await?,
+        )?)
+    }
+
+    /// Read a specific resource URI and return the result as compact JSON text.
+    pub async fn read_resource_raw(&self, target: &McpTarget, uri: &str) -> Result<String, Error> {
+        Ok(serde_json::to_string(
+            &self.read_resource_result(target, uri).await?,
+        )?)
+    }
+
+    async fn read_resource_result(
+        &self,
+        target: &McpTarget,
+        uri: &str,
+    ) -> Result<ReadResourceResult, Error> {
         let uri_owned = uri.to_owned();
         let op_name = format!("resources/read `{uri}`");
-        let res = self
-            .run_idempotent(target, &op_name, move |svc| {
-                let u = uri_owned.clone();
-                async move { svc.read_resource(ReadResourceRequestParams::new(u)).await }
-            })
-            .await?;
-        Ok(serde_json::to_value(res)?)
+        self.run_idempotent(target, &op_name, move |svc| {
+            let u = uri_owned.clone();
+            async move { svc.read_resource(ReadResourceRequestParams::new(u)).await }
+        })
+        .await
     }
 
     /// List prompts from the pooled MCP server.
@@ -1019,21 +1051,16 @@ impl McpPool {
         name: &str,
         arguments: Value,
     ) -> Result<Value, Error> {
-        let mut params = GetPromptRequestParams::new(name.to_owned());
-        if let Value::Object(map) = arguments
-            && !map.is_empty()
-        {
-            let mut str_args: JsonObject = JsonObject::new();
-            for (k, v) in map {
-                let s = match v {
-                    Value::String(s) => s,
-                    other => other.to_string(),
-                };
-                str_args.insert(k, Value::String(s));
-            }
-            params.arguments = Some(str_args);
-        }
-        let op_name = format!("prompts/get `{name}`");
+        self.get_prompt_with(target, get_prompt_params(name, arguments))
+            .await
+    }
+
+    pub(crate) async fn get_prompt_with(
+        &self,
+        target: &McpTarget,
+        params: GetPromptRequestParams,
+    ) -> Result<Value, Error> {
+        let op_name = format!("prompts/get `{}`", params.name);
         let res = self
             .run_idempotent(target, &op_name, move |svc| {
                 let p = params.clone();
@@ -1052,23 +1079,25 @@ impl McpPool {
         arg_name: &str,
         prefix: &str,
     ) -> Result<Vec<String>, Error> {
-        let is_resource = ref_kind == "resource";
-        let ref_name = ref_name.to_owned();
-        let arg_name = arg_name.to_owned();
-        let prefix = prefix.to_owned();
-        self.run_idempotent(target, "completion/complete", move |svc| {
-            let rn = ref_name.clone();
-            let an = arg_name.clone();
-            let px = prefix.clone();
-            async move {
-                if is_resource {
-                    svc.complete_resource_simple(&rn, &an, &px).await
-                } else {
-                    svc.complete_prompt_simple(&rn, &an, &px).await
-                }
-            }
-        })
+        self.complete_with(
+            target,
+            complete_params(ref_kind, ref_name, arg_name, prefix),
+        )
         .await
+    }
+
+    pub(crate) async fn complete_with(
+        &self,
+        target: &McpTarget,
+        params: CompleteRequestParams,
+    ) -> Result<Vec<String>, Error> {
+        let result = self
+            .run_idempotent(target, "completion/complete", move |svc| {
+                let p = params.clone();
+                async move { svc.complete(p).await }
+            })
+            .await?;
+        Ok(result.completion.values)
     }
 
     /// Return buffered notifications (`progress`, `log`, `list_changed`, `resource_updated`) observed on the pooled session for `target`.
@@ -1149,7 +1178,50 @@ impl McpPool {
     }
 }
 
-fn map_mcp_service_error(op: &str, err: rmcp::ServiceError) -> Error {
+pub(crate) fn call_tool_params(tool_name: &str, arguments: Value) -> CallToolRequestParams {
+    let mut params = CallToolRequestParams::new(tool_name.to_owned());
+    if let Value::Object(map) = arguments
+        && !map.is_empty()
+    {
+        params.arguments = Some(map);
+    }
+    params
+}
+
+/// Prompt arguments are strings in MCP, so other values are sent as their JSON text.
+pub(crate) fn get_prompt_params(name: &str, arguments: Value) -> GetPromptRequestParams {
+    let mut params = GetPromptRequestParams::new(name.to_owned());
+    if let Value::Object(map) = arguments
+        && !map.is_empty()
+    {
+        let arguments: JsonObject = map
+            .into_iter()
+            .map(|(key, value)| match value {
+                Value::String(_) => (key, value),
+                other => (key, Value::String(other.to_string())),
+            })
+            .collect();
+        params.arguments = Some(arguments);
+    }
+    params
+}
+
+/// `ref_kind` is `resource` for a resource URI template; anything else names a prompt.
+pub(crate) fn complete_params(
+    ref_kind: &str,
+    ref_name: &str,
+    arg_name: &str,
+    prefix: &str,
+) -> CompleteRequestParams {
+    let reference = if ref_kind == "resource" {
+        Reference::for_resource(ref_name)
+    } else {
+        Reference::for_prompt(ref_name)
+    };
+    CompleteRequestParams::new(reference, ArgumentInfo::new(arg_name, prefix))
+}
+
+pub(crate) fn map_mcp_service_error(op: &str, err: rmcp::ServiceError) -> Error {
     match err {
         rmcp::ServiceError::McpError(data) => Error::Rpc {
             code: i64::from(data.code.0),
@@ -1197,7 +1269,7 @@ fn is_dead_transport_error(
 /// 2. Prefer `structured_content` when the server provides it.
 /// 3. If the tool returned a single text block that is valid JSON, return that parsed JSON.
 /// 4. Otherwise return the full serialized result object.
-fn tool_result_to_json(result: CallToolResult) -> Result<Value, Error> {
+pub(crate) fn tool_result_to_json(result: CallToolResult) -> Result<Value, Error> {
     let raw = serde_json::to_value(&result)?;
     if result.is_error == Some(true) {
         let message = raw

@@ -5055,3 +5055,23 @@ $usage | to nuon
     );
     std::fs::remove_dir_all(dir3).unwrap();
 }
+
+#[test]
+fn a_command_wins_over_a_file_of_its_name() {
+    let script = "#!/usr/bin/env nus\nprint ran\n";
+    let dir = scripts(&[("proto", script), ("greet", script)]);
+    let named = |name: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_nus"));
+        command.args([name, "--help"]).current_dir(&dir);
+        stdout(&command.output().unwrap())
+    };
+    let help = named("proto");
+    assert!(help.contains("encode"), "{help}");
+    // The help of a script is its own, so the file was found by its bare name.
+    let help = named("greet");
+    assert!(!help.contains("encode"), "{help}");
+    let Some(output) = nus(&dir, "greet", &[], None) else {
+        return;
+    };
+    assert_eq!(stdout(&output).trim(), "ran");
+}

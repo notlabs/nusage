@@ -748,10 +748,16 @@ impl Run for Cmd {
             Kind::McpReadResource => {
                 let target = build_mcp_target(args)?;
                 let uri = req_flag_str(args, "uri")?;
+                if raw {
+                    let text = pool
+                        .block_on(pool.mcp_read_resource_raw(&target, &uri))
+                        .map_err(|e| err_at(e.to_string(), span))?;
+                    return Ok(PipelineData::value(Value::string(text, span), None));
+                }
                 let res = pool
                     .block_on(pool.mcp_read_resource(&target, &uri))
                     .map_err(|e| err_at(e.to_string(), span))?;
-                json_output(res, raw, span)
+                json_output(res, false, span)
             }
             Kind::McpPrompts => {
                 let target = build_mcp_target(args)?;
