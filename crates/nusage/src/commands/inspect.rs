@@ -270,6 +270,7 @@ impl Run for Plan {
             cli_args: tail,
             workspace_root,
             context,
+            mise: false,
         };
         let report = crate::plan::plan_with_draft_in(
             &script,

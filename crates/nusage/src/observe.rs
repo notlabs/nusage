@@ -15,9 +15,9 @@ use nusage_model::{Execution, Framing, ParamKind};
 use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, BufWriter, Stdout},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufWriter, Stdout},
     process::Command,
-    time::sleep,
+    time::{sleep, timeout},
 };
 
 #[cfg(unix)]
@@ -299,7 +299,11 @@ pub(crate) fn run(prepared: Prepared, options: Options) -> Result<(), String> {
         }
         Prepared::Mise { target, args } => {
             let mut command = Command::new("mise");
-            command.arg("run").arg(target).args(args);
+            // Mise labels the lines of tasks that run side by side, which leaves no JSON to read.
+            command
+                .args(["run", "--output", "interleave"])
+                .arg(target)
+                .args(args);
             (command, TargetKind::Mise)
         }
         Prepared::BinaryWrapper { bin, args } => {
@@ -344,6 +348,10 @@ enum Cancellation {
 const SIGNAL_GRACE: Duration = Duration::from_millis(250);
 const DRAIN_LIMIT: Duration = Duration::from_millis(250);
 const GROUP_PROBE_INTERVAL: Duration = Duration::from_millis(10);
+/// The most a pipe holds unless a program asks for more, so all that a child can leave in one.
+const PIPE_CAPACITY: usize = 64 * 1024;
+/// Long enough for a read of what is in a pipe already.
+const LEFT_IN_PIPE: Duration = Duration::from_millis(10);
 
 #[cfg(unix)]
 fn group_exists(pgid: Option<u32>) -> bool {
@@ -663,12 +671,46 @@ async fn forward(
     drop(terminal);
     // A drain timeout may leave part of a line in the pipe. Finish that
     // line before the terminal event, after the child has been stopped.
-    let sink = if writing {
+    let mut sink = if writing {
         write.await?
     } else {
         sink_slot.take().expect("sink available")
     };
+    // The limit bounds the wait for a descendant. A slow reader of the events can use it up too,
+    // with output of the child still in the pipes.
+    if out_open {
+        (sink, out_open) = rest(sink, "stdout", &mut stdout, stdout_bytes).await?;
+    }
+    if err_open {
+        (sink, err_open) = rest(sink, "stderr", &mut stderr, stderr_bytes).await?;
+    }
     Ok((sink, status, cancelled, out_open || err_open))
+}
+
+/// Forward what is in a pipe already, and say whether something still holds it open.
+async fn rest(
+    mut sink: EventSink,
+    event: &str,
+    pipe: &mut (impl AsyncRead + Unpin),
+    mut total: u64,
+) -> io::Result<(EventSink, bool)> {
+    let mut bytes = [0; 8192];
+    // One more, to see the end of a pipe that was full.
+    let mut left = PIPE_CAPACITY + 1;
+    while left > 0
+        && let Ok(n) = timeout(LEFT_IN_PIPE, pipe.read(&mut bytes[..left.min(8192)])).await
+    {
+        let n = n?;
+        if n == 0 {
+            return Ok((sink, false));
+        }
+        left -= n;
+        total += n as u64;
+        sink = sink
+            .emit(json!({"event": event, "base64": STANDARD.encode(&bytes[..n]), "bytes": total}))
+            .await?;
+    }
+    Ok((sink, true))
 }
 
 async fn finish(

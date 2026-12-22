@@ -459,6 +459,32 @@ print $env.usage_message
     assert_eq!(fs::read_to_string(dir.join("calls")).unwrap(), "x");
 }
 
+#[test]
+fn observe_mise_leaves_the_lines_of_a_task_as_it_printed_them() {
+    let Some((_dir, mut cmd)) = mise_project(
+        r#"depends = ["left", "right"]
+output = "prefix"
+run = "print done"
+[tasks.left]
+run = "print left"
+[tasks.right]
+run = "print right""#,
+    ) else {
+        return;
+    };
+    let out = cmd
+        .arg("record")
+        .env("MISE_TASK_OUTPUT", "prefix")
+        .output()
+        .unwrap();
+    let events = events(&out.stdout);
+    let printed = String::from_utf8(stream(&events, "stdout")).unwrap();
+    let mut lines: Vec<_> = printed.lines().collect();
+    assert_eq!(lines.pop(), Some("done"), "{printed:?}");
+    lines.sort_unstable();
+    assert_eq!(lines, ["left", "right"]);
+}
+
 fn message_draft(values: &[&str]) -> String {
     let fields = values
         .iter()
@@ -796,6 +822,50 @@ fn normal_exit_with_detached_grandchild_finishes_within_drain_limit() {
     assert_eq!(finished["exit_code"], 0);
     assert_eq!(finished["output_incomplete"], true);
     assert!(finished["failure"].is_null(), "{finished}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_slow_reader_gets_all_that_the_script_printed() {
+    use std::{
+        io::{BufRead, BufReader, Read},
+        thread::sleep,
+        time::Duration,
+    };
+    // More than the pipe of events holds, and little enough for the script to end unread.
+    let Some((_dir, mut cmd)) = project(
+        "slow-reader",
+        r#"print -n ("" | fill --character "x" --width 100000)"#,
+    ) else {
+        return;
+    };
+    let mut child = cmd
+        .args(["--drain-ms", "50", "--timeout-ms", "15000", "run.nu"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut out = Vec::new();
+    reader.read_until(b'\n', &mut out).unwrap();
+    let started: Value = serde_json::from_slice(&out).unwrap();
+    let pid = started["pid"].to_string();
+    let runs = || {
+        let probe = Command::new("kill")
+            .args(["-0", &pid])
+            .stderr(Stdio::null())
+            .status();
+        probe.unwrap().success()
+    };
+    while runs() {
+        sleep(Duration::from_millis(50));
+    }
+    // The limit passes with the rest unread.
+    sleep(Duration::from_millis(500));
+    reader.read_to_end(&mut out).unwrap();
+    assert!(child.wait().unwrap().success());
+    let events = events(&out);
+    assert_eq!(stream(&events, "stdout"), "x".repeat(100_000).into_bytes());
+    assert_eq!(events.last().unwrap()["output_incomplete"], false);
 }
 
 #[cfg(unix)]

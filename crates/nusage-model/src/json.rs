@@ -143,6 +143,18 @@ impl Param {
         Ok(list)
     }
 
+    /// The words its declared default stands for, one an occurrence, as a caller would write them.
+    fn default_words(&self) -> &[String] {
+        match &self.usage {
+            Some(ParamUsage::Arg(arg)) => &arg.default,
+            Some(ParamUsage::Flag(flag)) if flag.default.is_empty() => {
+                flag.arg.as_ref().map_or(&[], |arg| &arg.default)
+            }
+            Some(ParamUsage::Flag(flag)) => &flag.default,
+            None => &[],
+        }
+    }
+
     /// The values of its choices, once each, and the word that spells each: Usage compares choices as text.
     fn choices(&self) -> Option<(Vec<String>, Vec<Json>)> {
         let choices = self.static_choices()?;
@@ -287,10 +299,20 @@ impl Command {
         let schema = declared_or(output.schema.as_deref(), ty)
             .map_err(|why| format!("output `{}`: {why}", output.name))?;
         let lines = output.framing == Framing::Jsonl;
+        let mut excludes: Vec<Json> = Vec::new();
+        for other in contracts.iter().filter(|other| other.name != output.name) {
+            for field in self.selects(other, only).into_iter().flatten() {
+                let path = &field["path"];
+                if !excludes.contains(path) && fields.iter().all(|own| own["path"] != *path) {
+                    excludes.push(path.clone());
+                }
+            }
+        }
         Ok(Some(json!({
             "name": output.name,
             "framing": output.framing,
             "fields": fields,
+            "excludes": excludes,
             "json_schema": if lines && output.schema.is_none() { line_of(schema) } else { schema },
         })))
     }
@@ -303,6 +325,7 @@ impl Command {
                     .map_err(|why| format!("`{}`: {why}", param.usage_name))?;
                 document[section][index]["json_schema"] = schema;
                 document[section][index]["must_supply"] = json!(param.must_supply());
+                document[section][index]["default_words"] = json!(param.default_words());
                 if let Some((words, _)) = param.choices() {
                     document[section][index]["choice_words"] = json!(words);
                 }

@@ -159,8 +159,9 @@ A synthetic forwarding parameter has no declaration.
 
 `nus model --json` also gives JSON Schemas for other languages to take their types from.
 `json_schema` describes the JSON a parameter takes, and `must_supply` says that a call has to give it.
+`default_words` has its default as the words a caller would write, one an occurrence.
 Choices are compared as text, so `choice_words` has the word to write for each value of its `enum`.
-A command's `json_output` describes what it prints as JSON, with the flags that ask for it, and each declared error and input has its own.
+A command's `json_output` describes what it prints as JSON, with the flags that ask for it in `fields` and those that ask for another output in `excludes`, and each declared error and input has its own.
 A duration is an integer of nanoseconds and a file size one of bytes, each marked with `x-nu`. A date is an RFC 3339 string.
 The [Effect client](effect/README.md) is generated from these.
 
@@ -282,6 +283,7 @@ Searching can return a partial page. Only lookup establishes membership.
 `nus model`, `nus explain` and `nus plan` accept public task names and aliases.
 They query Mise for live task metadata. Pass `--context task.json` with saved `mise tasks info -J` output for offline inspection.
 Supply `task_types` and `mount_outputs` in an explicit context alongside `task` when needed.
+A file or directory of the same name comes first, unless the command has `--mise`.
 A dependencies-only task can bind successfully while its execution graph remains outside static analysis.
 
 In a `nus` script or a shell with `nus activate nu`, a single `mise run` can return structured data directly.

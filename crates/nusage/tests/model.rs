@@ -486,6 +486,11 @@ match $usage.args.id {
         serde_json::json!(["5sec", "1min"])
     );
     assert!(command["flags"][3].get("choice_words").is_none());
+    assert_eq!(
+        command["flags"][0]["default_words"],
+        serde_json::json!(["1"])
+    );
+    assert_eq!(command["flags"][1]["default_words"], serde_json::json!([]));
     assert_eq!(command["flags"][3]["json_schema"]["maxItems"], 3);
 }
 
@@ -511,6 +516,36 @@ fn json_lines_and_declared_schemas_are_published_as_one_line_and_as_written() {
     );
     // JSON has no datetime, so no document satisfies this annotation.
     assert!(command["input"].get("json_schema").is_none(), "{command}");
+}
+
+#[test]
+fn defaults_are_published_as_written_and_other_outputs_by_what_asks_for_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("serve.nu");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env nus
+#USAGE arg "[path]" default="a b"
+#USAGE flag "--host <h>" default="localhost"
+#USAGE flag "--tag <t>" var=#true default="x"
+#USAGE flag "--text"
+#USAGE output "json" framing="json" default=#true
+#USAGE output "text" select="--text"
+{a: 1}
+"#,
+    )
+    .unwrap();
+    let (_, model, _) = json(&["model", "--json", script.to_str().unwrap()]);
+    let command = &model["commands"][0];
+    let words = |section: &str, index: usize| command[section][index]["default_words"].clone();
+    assert_eq!(words("positionals", 0), serde_json::json!(["a b"]));
+    assert_eq!(words("flags", 0), serde_json::json!(["localhost"]));
+    assert_eq!(words("flags", 1), serde_json::json!(["x"]));
+    assert_eq!(command["json_output"]["fields"], serde_json::json!([]));
+    assert_eq!(
+        command["json_output"]["excludes"],
+        serde_json::json!([["flags", "text"]])
+    );
 }
 
 #[test]

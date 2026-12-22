@@ -202,6 +202,9 @@ pub struct Model {
     /// Inline equivalent of --context
     #[usage(long)]
     context_json: Option<String>,
+    /// Take the source as a public Mise task name, whatever file or directory shares it
+    #[usage(long)]
+    mise: bool,
     /// A script, directory of scripts, `.kdl` spec file or active Mise task name
     #[usage(value_hint = usage_rs::ValueHint::AnyPath)]
     source: PathBuf,
@@ -223,7 +226,7 @@ impl Run for Model {
         let mapping = self.protocol.as_deref().or(self.http.as_deref());
         let context = read_context(self.context.as_deref(), self.context_json.as_deref())?;
         let model = if let Some(task) =
-            crate::task_surface::Surface::resolve(&self.source, context.as_ref())
+            crate::task_surface::Surface::target(&self.source, self.mise, context.as_ref())
                 .map_err(|e| e.to_string())?
         {
             if !self.overlay.is_empty() || mapping.is_some() {
@@ -592,6 +595,9 @@ pub struct Explain {
     /// Protocol mapping beside the spec
     #[usage(long)]
     protocol: Option<PathBuf>,
+    /// Take the script as a public Mise task name, whatever file or directory shares it
+    #[usage(long)]
+    mise: bool,
     /// Script, public Mise task name or Usage KDL file
     #[usage(value_hint = usage_rs::ValueHint::FilePath)]
     script: PathBuf,
@@ -609,7 +615,7 @@ impl Run for Explain {
             .map(crate::MiseContext::spec_context)
             .unwrap_or_default();
         let mapping = self.protocol.as_deref().or(self.http.as_deref());
-        let mut report = if self.script.extension().is_some_and(|ext| ext == "kdl") {
+        let mut report = if !self.mise && self.script.extension().is_some_and(|ext| ext == "kdl") {
             let explain = |args: &[String]| {
                 crate::explain::wrapper::wrapper(&self.script, &self.overlay, mapping, args, &facts)
             };
@@ -631,8 +637,9 @@ impl Run for Explain {
         } else if mapping.is_some() || !self.overlay.is_empty() {
             return Err("overlays and protocol mappings require a spec file".into());
         } else {
-            let task = crate::task_surface::Surface::resolve(&self.script, context.as_ref())
-                .map_err(|e| e.to_string())?;
+            let task =
+                crate::task_surface::Surface::target(&self.script, self.mise, context.as_ref())
+                    .map_err(|e| e.to_string())?;
             match (&draft, task) {
                 (Some(draft), task) => draft.for_target(&self.script, context.as_ref(), task),
                 (None, Some(task)) => task.explain(&self.args),
@@ -905,6 +912,9 @@ impl Run for Inspect {
 pub struct Plan {
     #[usage(flatten)]
     input: InvocationInput,
+    /// Take the script as a public Mise task name, whatever file shares it
+    #[usage(long)]
+    mise: bool,
     /// The script file path, or an active colon-scoped mise task name (e.g. `nusage:mise:capture`)
     #[usage(value_hint = usage_rs::ValueHint::FilePath)]
     script: PathBuf,
@@ -979,6 +989,7 @@ impl Run for Plan {
             cli_args: self.args,
             workspace_root: self.workspace,
             context,
+            mise: self.mise,
         };
         let report = crate::plan::plan_with_draft(&self.script, &options, draft.as_ref())
             .map_err(|e| e.to_string())?;
