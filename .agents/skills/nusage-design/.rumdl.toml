@@ -1,0 +1,9 @@
+extends = "../../../.rumdl.toml"
+
+[global]
+# Foam generates definitions for [[wikilinks]]. MD053 counts only ordinary Markdown references.
+disable = ["MD053"]
+
+[MD054]
+inline = false
+preferred-style = "collapsed"
