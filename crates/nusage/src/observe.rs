@@ -23,6 +23,10 @@ use tokio::{
 #[cfg(unix)]
 mod terminal;
 
+/// The version of the events `nus observe` prints, `schema_version` in `observe-event.schema.json`: raised whenever a reader of the last one could misread the next.
+/// `started` and `finished` carry it, so the first event always does: one that fails to start has no other.
+pub const OBSERVE_EVENT_SCHEMA_VERSION: u32 = 1;
+
 /// Runtime observation limits and stdio policy.
 #[derive(Clone, Copy)]
 pub(crate) struct Options {
@@ -65,6 +69,7 @@ enum TargetKind {
 pub(crate) fn validation_failure(message: &str) -> Result<(), String> {
     let event = json!({
         "event": "finished",
+        "schema_version": OBSERVE_EVENT_SCHEMA_VERSION,
         "reason": "validation",
         "exit_code": 1,
         "signal": null,
@@ -463,6 +468,7 @@ async fn failed(sink: EventSink, kind: &str, error: io::Error) -> io::Result<i32
     let _ = sink
         .emit(json!({
             "event": "finished",
+        "schema_version": OBSERVE_EVENT_SCHEMA_VERSION,
             "reason": kind,
             "exit_code": 1,
             "signal": null,
@@ -504,7 +510,11 @@ async fn forward(
     // Keep at most one write in flight. Backpressure pauses both reads, but
     // the same write stays pinned while we supervise and reap the group.
     let mut sink_slot: Option<EventSink> = None;
-    let mut write = pin!(sink.emit(json!({"event": "started", "pid": pgid})));
+    let mut write = pin!(sink.emit(json!({
+        "event": "started",
+        "schema_version": OBSERVE_EVENT_SCHEMA_VERSION,
+        "pid": pgid,
+    })));
     let mut writing = true;
     let mut cancel = pin!(cancel);
     let mut cancelled = None;
@@ -701,6 +711,7 @@ async fn finish(
     let _ = sink
         .emit(json!({
             "event": "finished",
+        "schema_version": OBSERVE_EVENT_SCHEMA_VERSION,
             "exit_code": exit_code,
             "signal": signal,
             "reason": reason,

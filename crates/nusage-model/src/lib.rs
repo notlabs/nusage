@@ -7,6 +7,7 @@
 mod binding;
 mod build;
 mod dispatch;
+mod json;
 pub use dispatch::{Declaration, HandlerView, usage_type};
 
 pub use build::{
@@ -14,6 +15,7 @@ pub use build::{
     model_with_context, model_with_handlers, nu_conversion, nu_shape, nu_type, task_model,
     value_from_text,
 };
+pub use json::{MODEL_REPORT_SCHEMA_VERSION, json_schema};
 pub use nu_protocol::Value;
 pub use nusage_spec::http::{Auth, Location};
 pub use nusage_spec::protocol::{

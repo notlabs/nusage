@@ -851,7 +851,10 @@ impl Run for Observe {
     schema_fn = inspection_schema
 ))]
 pub struct Inspect {
-    /// Supply template, task type and mount facts as JSON
+    /// JSON file with authoritative host facts, as for plan
+    #[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("json"))]
+    context: Option<PathBuf>,
+    /// Inline equivalent of --context
     #[usage(long)]
     context_json: Option<String>,
     /// Additional `.usage.kdl` spec files declaring `nusage-error` contracts
@@ -866,9 +869,10 @@ impl Run for Inspect {
     type Output = Result<(), String>;
 
     fn run(self) -> Self::Output {
+        let context = read_context(self.context.as_deref(), self.context_json.as_deref())?;
         let inspection = crate::inspect::with_context(
             &self.script,
-            &facts(self.context_json.as_deref())?,
+            &context.unwrap_or_default().spec_context(),
             &self.spec,
         )
         .map_err(|e| e.to_string())?;

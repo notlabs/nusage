@@ -45,13 +45,15 @@ pub use explain::{
     ExplainOccurrence, ExplainOrigin, ExplainOrigins, ExplainReport, ExplainResult, ExplainToken,
     ExplainTokenRole, FieldResolution, Occurrence, SavedDraft, TaskIdentity, WireBody, WirePreview,
 };
-pub use inspect::inspect;
+pub use inspect::{INSPECTION_SCHEMA_VERSION, inspect};
 pub use interpret::{Parsed, interpret, interpret_inline, parse, parse_with_context, route};
+pub use nusage_model::MODEL_REPORT_SCHEMA_VERSION;
 pub use nusage_nu::plan::{
     AnalysisKind, EffectStatus, MiseContext, MiseContextKind, MiseTaskContext, MiseTool,
     PLAN_REPORT_SCHEMA_VERSION, PipelineInput,
 };
 pub use nusage_spec::{SpecContext, SuppliedTaskType, SuppliedTemplate};
+pub use observe::OBSERVE_EVENT_SCHEMA_VERSION;
 pub use plan::{PlanOptions, parse_context_json, plan};
 pub use validate::validate;
 
@@ -552,9 +554,7 @@ fn model_value_with_context(
     } else {
         declarations(source, overlays, http, context)?
     };
-    let tree = nusage_model::model_with_context(&assembled, Some(context))?;
-    serde_json::to_value(&tree)
-        .map_err(|err| Diagnostic::new(source, format!("the model does not serialize: {err}")))
+    nusage_model::model_with_context(&assembled, Some(context))?.document(source, false)
 }
 
 /// A JSON value as a Nushell one, for printing as NUON.

@@ -154,9 +154,7 @@ impl Surface {
             need.command.words().starts_with(prefix.words())
                 || prefix.words().starts_with(need.command.words())
         });
-        let mut document = serde_json::to_value(tree).map_err(|err| {
-            Diagnostic::new(target, format!("the model does not serialize: {err}"))
-        })?;
+        let mut document = tree.document(target, self.script.is_some())?;
         document["task"] = serde_json::to_value(&self.identity).map_err(|err| {
             Diagnostic::new(target, format!("task identity does not serialize: {err}"))
         })?;

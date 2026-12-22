@@ -4,9 +4,10 @@
   "title": "Nusage Command Model",
   "description": "Structured command tree emitted by `nus model --json` (and in NUON by `nus model`): resolved commands, parameters, Usage declarations, structured outputs/inputs/errors, effects, requirements, and service/protocol mappings.",
   "type": "object",
-  "required": ["bin", "commands", "service"],
+  "required": ["schema_version", "bin", "commands", "service"],
   "additionalProperties": false,
   "properties": {
+    "schema_version": { "const": 1 },
     "unresolved": {
       "type": "array",
       "items": { "$ref": "#/$defs/dependency" }
@@ -313,6 +314,10 @@
       "required": ["name", "framing", "encoder", "ty", "required"],
       "additionalProperties": false,
       "properties": {
+        "json_schema": {
+          "description": "JSON Schema of the document a script reads from stdin, or of each line when `framing` is `jsonl`. Absent when no JSON value satisfies the declared type.",
+          "$ref": "#/$defs/json_schema"
+        },
         "name": { "type": "string" },
         "doc": { "type": "string" },
         "schema": { "type": "string" },
@@ -425,6 +430,10 @@
       "required": ["tag", "payload_type"],
       "additionalProperties": false,
       "properties": {
+        "json_schema": {
+          "description": "JSON Schema of the `data` a script prints with this tag. Present for scripts, and for a Mise task that is one.",
+          "$ref": "#/$defs/json_schema"
+        },
         "tag": { "type": "string" },
         "doc": { "type": "string" },
         "matcher": { "$ref": "#/$defs/error_matcher" },
@@ -510,7 +519,9 @@
         "negate",
         "doc",
         "inherited",
-        "clause"
+        "clause",
+        "json_schema",
+        "must_supply"
       ],
       "additionalProperties": false,
       "properties": {
@@ -544,7 +555,46 @@
         "negate": { "type": ["string", "null"] },
         "doc": { "type": ["string", "null"] },
         "inherited": { "type": "boolean" },
-        "clause": { "type": "boolean" }
+        "clause": { "type": "boolean" },
+        "json_schema": {
+          "description": "JSON Schema of what a caller supplies: a list for a parameter that repeats, and `null` for a flag given without its optional value.",
+          "$ref": "#/$defs/json_schema"
+        },
+        "must_supply": {
+          "description": "Whether every call has to supply it: it is required and has no default or environment variable.",
+          "type": "boolean"
+        }
+      }
+    },
+    "json_schema": {
+      "description": "A JSON Schema, draft 2020-12, of a value as Nushell's `to json` writes it. `x-nu` names what a number counts, such as nanoseconds of a duration.",
+      "type": ["object", "boolean"]
+    },
+    "json_output": {
+      "description": "The JSON a script prints when its flags ask for it, or a Mise task that is a script.",
+      "type": "object",
+      "required": ["name", "framing", "fields", "json_schema"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string" },
+        "framing": { "type": "string", "enum": ["json", "jsonl"] },
+        "fields": {
+          "description": "Draft fields that select this output. Empty when it is the default.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["path", "value"],
+            "additionalProperties": false,
+            "properties": {
+              "path": { "type": "array", "items": { "type": "string" } },
+              "value": { "type": "string" }
+            }
+          }
+        },
+        "json_schema": {
+          "description": "JSON Schema of the document, or of each line when `framing` is `jsonl`.",
+          "$ref": "#/$defs/json_schema"
+        }
       }
     },
     "ancestor_usage": {
@@ -852,6 +902,10 @@
           ]
         },
         "clause": { "type": ["string", "null"] },
+        "clause_key": {
+          "description": "The name the clause goes by in `$usage.clauses` and in the fields of a draft. Present with `clause`.",
+          "type": "string"
+        },
         "attributes": { "type": "array", "items": { "type": "string" } },
         "execution": { "$ref": "#/$defs/execution" },
         "effect": { "$ref": "#/$defs/effect_spec" },
@@ -864,7 +918,8 @@
           "type": "array",
           "items": { "$ref": "#/$defs/error_variant" }
         },
-        "is_provider": { "type": "boolean" }
+        "is_provider": { "type": "boolean" },
+        "json_output": { "$ref": "#/$defs/json_output" }
       }
     }
   }

@@ -5,6 +5,7 @@
   "description": "Resolved command shadows and findings from the script analyzer. This is not a complete call or dependency graph.",
   "type": "object",
   "required": [
+    "schema_version",
     "script",
     "calls",
     "findings",
@@ -13,6 +14,7 @@
   ],
   "additionalProperties": false,
   "properties": {
+    "schema_version": { "const": 1 },
     "script": {
       "type": "string",
       "description": "Absolute path of the caller."
