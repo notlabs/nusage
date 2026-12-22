@@ -1,29 +1,33 @@
 ---
 name: nusage-design
-description: Designing or reviewing how nusage binds, checks, generates, replays and runs commands across Usage, Nushell and Mise.
+description: Use when changing or reviewing how nusage binds arguments, finds handlers, generates commands, checks choices, plans, reports errors, or runs and observes scripts across Usage, Nushell and Mise.
 ---
 
 # nusage design
 
-Imagine opening a valid command in an editor, changing nothing and getting a conflict on Save.
-The editor sent back every value it displayed. One of them was a default.
-Usage can tell whether the caller supplied it, but by the time a handler sees `$usage` that distinction is gone.
+An editor opens the command `pack --zip`, shows the default format `tar` and saves both fields.
+The saved command is rejected, although the user changed nothing.
+Usage knew that `tar` was only a default. The record the editor saved didn't say so.
 
-Much of nusage design comes down to who can still answer a question when we need the answer.
-Usage sees the original arguments. Nu knows what an expression means.
-Mise knows which tasks need to run.
+Most nusage design bugs look like this one.
+Usage parses a command, Nu runs it, Mise schedules it, and nusage explains, plans, replays and edits it.
+Each of them knows something the others can't recover later, and the bug comes from asking the wrong one.
 
-| Design note | Question |
-| --- | --- |
-| [[Binding]] | Which details let an editor save a call without changing its meaning? |
-| [[Dispatch]] | How can a command pass parsing and quietly do nothing? |
-| [[Representations]] | Why would a draft accept a flag that the generated Nu command omits? |
-| [[Providers]] | Can we accept a value that the completer never suggested? |
-| [[partial evaluation]] | How could simplifying an expression turn failure into success? |
-| [[expected failures]] | When does a failed review belong in `Ok`? |
-| [[Mise]] | Do two identical rows mean the task ran twice? |
-| [[Execution]] | How can a slow reader prevent cancellation? |
-| [[metamorphic testing]] | When a handler moves, which parts of its plan should change? |
+Each note below covers one such mistake.
+It starts with what the mistake costs and a rule that avoids it, then works through a case from the tests.
+Read the note for the part you are changing.
+
+| When you change | Read | What goes wrong without it |
+| --- | --- | --- |
+| How arguments become `$usage`, or how calls are saved | [[Binding]] | Saving an unchanged command makes it invalid |
+| How a subcommand finds its code | [[Dispatch]] | A command parses, exits 0 and does nothing |
+| What the CLI, generated commands and editors share | [[Representations]] | An editor rejects a flag the program accepts |
+| Choices, completions and lookups | [[Providers]] | A valid value is refused, or an invalid one is accepted |
+| The planner, or what a plan replays | [[partial evaluation]] | The replay succeeds where the script fails |
+| Errors, requirements and exit codes | [[expected failures]] | A broken program looks like bad user input |
+| Mise tasks and their results | [[Mise]] | A failed task is reported as malformed YAML |
+| `nus observe` and cancellation | [[Execution]] | A stuck reader keeps a cancelled job running |
+| Tests for any of these | [[metamorphic testing]] | A test passes while the plan names the wrong file |
 
 [Binding]: references/binding.md "How can two calls agree on every value and disagree on validity?"
 [Dispatch]: references/dispatch.md "What stays the same when a handler moves?"

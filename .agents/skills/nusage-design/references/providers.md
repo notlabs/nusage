@@ -1,62 +1,67 @@
 # When does an answer require running code?
 
-Tab completion offers `dev`, `staging` and `prod`.
-Should an offline editor block `db migrate outside`?
-Treating suggestions as the only allowed values would prevent a valid migration.
-Treating every dynamic choice as a suggestion would let invalid calls through.
+A list of values can be a suggestion or a limit.
+Treat a suggestion as a limit and a valid migration is refused.
+Treat a limit as a suggestion and a typo reaches production.
+Often nobody can tell which it is without running code, and an editor working offline must not run it.
 
-## What does `choices run` refer to?
+**Rule:** the declaration of that one parameter decides whether its values are a limit.
+When only running code can settle it, say that the check is pending instead of guessing.
 
-In the [migration example][], `choices run="./targets.nu"` resolves to the sibling Nu command `db targets`.
-It supplies completions. A caller can name a target it didn't suggest.
-In the [provider tests][], a different script uses `choices run` to run a shell command that lists the allowed values of `--target`.
-For that script `--target outside` fails validation.
+## Two meanings of `choices run`
 
-Now add a completer to a sibling command. Could `--target outside` suddenly succeed?
-It could if we skipped validation whenever the tree contained a completer.
-The declaring command and parameter together identify which provider applies.
-Even a hidden flag or a parent flag consumed before a subcommand can still need validation.
+| Declaration | What it names | `outside`, which isn't listed |
+| --- | --- | --- |
+| `arg "<target>" { choices run="./targets.nu" }` | A sibling Nu command that suggests values | Accepted |
+| `flag "--target <target>" { choices run="echo dev" }` | A shell command that prints the allowed values | Rejected |
 
-## Who can settle the question?
+The first is the [migration example][]. The second comes from the [provider tests][].
 
-A search can return a useful sample.
-An exact lookup can resolve one ID to a typed record or explain why it can't.
-An offline reader can check the declared interface without having permission to run either operation.
-The [lookup and search example][] gives them separate markers so even a helpful speculative call is visible.
+A command tree can contain both.
+Deciding once for the whole tree would let a completer on one command switch off the check on another. nusage therefore looks at the command that declares the parameter, including hidden flags and flags given before the subcommand.
 
-Where a live check is still needed, `explain` leaves `valid` and `usage` null and identifies the pending check.
-A strict plan can't certify that invocation.
-For an omitted optional input with no default there may be nothing to check.
+## What can be said offline
 
-Suppose `local` is also a declared literal choice.
-Can we accept `--target outside --target=local` offline?
-The final [[binding]] contains a known literal. Usage can still reject the earlier occurrence.
-Even knowing the right validator doesn't help if we wait until the occurrence has disappeared.
+`nus explain` runs neither command.
+For `--target outside` it leaves `valid` and `usage` null and lists the check as pending, and `nus plan --strict` fails.
+If the flag is left out and has no default, there is nothing to check.
 
-## What can two rows share?
+The final value isn't always enough. Suppose `local` is also a fixed choice.
 
-In the [lookup test][] each row names an item and gives it a strength that defaults to `1.0`.
-The caller applies `a` twice, then `b`, and supplies `--also a` through the same provider.
+```sh
+tool.nu --target outside --target=local
+```
+
+The [[binding]] keeps `local`, which is known to be valid.
+Usage checks every value given, so the live command still rejects `outside`.
+An answer based on the final value alone would be wrong, so the check stays pending.
+
+## Looking up one item
+
+A script can also declare that an argument names an item, such as `demo:item`.
+Its module then offers two functions.
+
+- `search` returns suggestions and may leave some out.
+- `lookup` turns one ID into a record or fails. Only `lookup` can say whether an item exists.
+
+The [lookup and search test][] makes each function leave a marker file, so it notices if checking a call offline runs either one.
+
+In the [shared lookup test][] each row names an item and may give it a strength.
+The default is `1.0`.
 
 ```sh
 select.nu --also a a --strength 0.6 a --strength 0.8 b
 ```
 
-Here are the IDs and strengths of the three rows.
-
-```nu
-[{id: a, strength: 1.0}, {id: a, strength: 0.6}, {id: b, strength: 0.8}]
-```
-
-In one call the provider sees two IDs. The handler gets three rows and a flag.
-Sharing the lookup gives all three uses of `a` the same answer.
-Sharing the row would lose a strength. Which row would we blame for a bad edit?
-That's why the [[representations]] used by the editor carry positions as well as values.
+This gives three rows: `a` at `1.0`, `a` at `0.6` and `b` at `0.8`.
+`lookup` runs once for `a` and once for `b`, and every use of `a` gets the same record.
+The rows themselves can't be merged, because the two uses of `a` have different strengths.
+An editor also has to say which `a` is wrong, so the [[representations]] it uses keep positions as well as values.
 
 [binding]: binding.md "How can two calls agree on every value and disagree on validity?"
 [representations]: representations.md "What belongs in the shared representation?"
 
 [migration example]: ../../../../crates/nusage/fixtures/subcommands/mycli/db/migrate.nu
 [provider tests]: ../../../../crates/nusage/tests/providers.rs
-[lookup and search example]: ../../../../crates/nusage/tests/interpret.rs
-[lookup test]: ../../../../crates/nusage/tests/interpret.rs
+[lookup and search test]: ../../../../crates/nusage/tests/interpret.rs "task_lookup_and_search_are_separate_and_offline_checks_do_not_execute_either"
+[shared lookup test]: ../../../../crates/nusage/tests/interpret.rs "task_lookup_shares_results_across_clause_rows_flags_and_generated_calls"

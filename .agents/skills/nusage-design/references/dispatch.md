@@ -1,48 +1,55 @@
 # What stays the same when a handler moves?
 
-Add a subcommand to a Usage declaration and it can appear in help, parse correctly and exit successfully without doing any work.
-If the script branches on the command name, someone has to remember to add the matching branch.
-Can we catch a missing implementation before the first call?
+A subcommand can appear in help, parse its arguments and exit 0 without doing anything.
+That happens when a script branches on the command name and nobody adds the new branch.
+The caller sees success, so the mistake can go unnoticed for a long time.
 
-## Which name identifies the operation?
+**Rule:** give every command that can be called exactly one exported handler, and name the command by what Usage selected, not by what the caller typed or where the code is.
 
-In the [layout test][], `s` is an alias for `show`. A caller types `s 41 --env dev`.
-First the handler is an exported `show` in `mod.nu`.
-Then it moves to `show.nu`, where its name is `main`. Both versions receive the same record.
+## Three names for one command
+
+The [layout test][] declares `show` with the alias `s`.
+
+```kdl
+cmd "show" {
+    alias "s"
+    arg (int)"<id>"
+    flag "--env <env>" required=#true { choices "dev" "prod" }
+}
+```
+
+A caller runs `s 41 --env dev`.
+The handler starts as an exported `show` in `mod.nu`, then moves to its own file, `show.nu`, where Nu calls it `main`.
+The caller typed `s`, Usage selected `show`, and Nu may run `main`.
+Both layouts still receive the same record, and `$usage.cmd` is `[show]` in each.
 
 ```nu
 {cmd: [show], args: {id: 41}, flags: {env: dev}}
 ```
 
-The caller wrote `s`, Usage selected `show`, and Nu may end up calling `main`.
-`$usage.cmd` names the operation, `show`.
-Someone reading the plan to find the code needs the new file and entry point.
+Only the plan changes. It names the new file and `main`, so a reader can find the code.
+The test runs both layouts with only Nu on `PATH`, because neither may depend on [[Mise]].
 
-## What can we check statically?
+## What `nus check` can prove
 
-The useful guarantee is that each invocable command resolves to exactly one implementation.
-Resolving command paths against Nu exports makes a missing or ambiguous handler visible before execution.
-A grouping command needs none.
-A mounted subtree can delegate to one handler while retaining each descendant's canonical path.
-Several ordinary Nu handlers can call the same private helper.
+`nus check` matches each command path to an exported Nu definition, so a missing or ambiguous handler is reported before anyone calls it.
 
-Usage has already selected the operation.
-How much code the handlers share is a separate decision.
+- A group that only holds subcommands needs no handler.
+- A mounted subtree can use one handler for all its commands.
+  Each keeps its own path in `$usage.cmd`.
+- Handlers can share private helpers.
+  How much code they share has nothing to do with which command was selected.
 
-The test gives the process a `PATH` containing only Nu.
-Both layouts have to work for someone who has never installed [[Mise]].
+## Which words did the caller type?
 
-## Where does the caller's input begin?
+In the [direct file test][], `mod.nu db seed ""` and `db/seed.nu ""` select the same command with the same [[binding]].
+In the second call nobody typed `db seed`. nusage took those words from the file's path.
 
-In the [direct file test][], `mod.nu db seed ""` and `db/seed.nu ""` have the same effective argument vector and [[binding]].
-Only the first caller typed `db seed`.
-For the second, nusage inferred those words from the path.
-That makes `prefix_len` one word for the first call and three for the second.
-An editor that offers to change the subcommand needs to know which part of the call came from the filename.
+`prefix_len` records how many leading words don't belong to the caller: one for the first call, the program name, and three for the second.
+An editor needs it so that it doesn't offer to edit `db seed` when those words came from a filename.
 
 [Mise]: mise.md "Who owns the run?"
 [binding]: binding.md "How can two calls agree on every value and disagree on validity?"
 
-[layout test]: ../../../../crates/nusage/tests/layouts.rs
-
-[direct file test]: ../../../../crates/nusage/tests/draft_conformance.rs
+[layout test]: ../../../../crates/nusage/tests/layouts.rs "moving_an_aliased_handler_preserves_its_binding_without_mise"
+[direct file test]: ../../../../crates/nusage/tests/draft_conformance.rs "direct_files_keep_their_injected_prefix_and_distinguish_omission_from_empty"

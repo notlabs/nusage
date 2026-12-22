@@ -1,20 +1,26 @@
 # What should change between two runs?
 
-After moving a handler from `mod.nu` to `show.nu`, a test of the command's output can pass while the plan still points to the old file.
-Comparing entire plans for equality would actually reward that mistake.
+A test that checks only a command's output can pass while the plan points to a file that no longer has the code.
+A test that expects the whole plan to stay the same passes too, and fails once the bug is fixed.
 
-## Which differences do we expect?
+**Rule:** change one thing, then say which results must stay the same and which must change.
+Check both.
 
-The [layout test][] calls `s 41 --env dev` in both layouts. The alias `s` still selects `show`.
-Only the location of the implementation has changed.
+Testing the relationship between two runs is called metamorphic testing.
+It helps when you can't easily write down the one correct result, but you do know how it should respond to a change.
 
-| What the plan reports | Before | After |
-| --- | --- | --- |
-| Bound arguments | `{cmd: [show], args: {id: 41}, flags: {env: dev}}` | Same record |
-| Script | `mod.nu` | `show.nu` |
-| Nu entry point | `show` | `main` |
+## Moving a handler
 
-That gives the test one `expected` record and a different `(file, entrypoint)` pair for each layout.
+The [layout test][] moves the code for `show` from `mod.nu` to `show.nu`, then calls `s 41 --env dev` in both versions.
+[[Dispatch]] explains the names.
+
+| What the plan reports | Before | After | Expected |
+| --- | --- | --- | --- |
+| Bound arguments | `{cmd: [show], args: {id: 41}, flags: {env: dev}}` | The same | Stays |
+| Script | `mod.nu` | `show.nu` | Changes |
+| Nu entry point | `show` | `main` | Changes |
+
+The test keeps one `expected` record for both layouts and a separate file and entry point for each.
 
 ```rust
 assert_eq!(&report.call.bound_arguments, expected.as_object().unwrap());
@@ -22,19 +28,24 @@ assert_eq!(Path::new(&report.script), root.join(file));
 assert_eq!(report.entrypoint, entrypoint);
 ```
 
-Invariance is a property of the binding under this particular transformation.
-Metamorphic testing uses a relationship like this between executions to expose a mistake.
+## Other changes worth making
 
-## What else can we vary?
+| Change | Must stay the same | Must change |
+| --- | --- | --- |
+| Add a completer to a sibling command, in the [provider tests][] | Which values this command accepts | Nothing here |
+| Keep the helper and ask for another [[Mise]] task | The code that would run | The task the plan belongs to |
+| Replace a script with its plan, in the [replay tests][] | Output, exit status, errors and files written | Nothing |
 
-Sometimes changing something apparently irrelevant makes for a particularly revealing test.
-The [provider tests][] add a completer to a sibling command.
-Why would that let the original command accept a previously invalid target?
+The first looks irrelevant, which makes it a good test.
+It fails if one command's completer can switch off another's check.
 
-The [[Mise]] case runs the experiment in reverse. Keep the helper and change the public task.
-Which identity belongs in the plan now?
+When something else already knows the right answer, compare with that instead of writing expected results by hand.
+The [static checker][] tests run thousands of `match` arms through Nushell's own matcher.
 
+[Dispatch]: dispatch.md "What stays the same when a handler moves?"
 [Mise]: mise.md "Who owns the run?"
 
-[layout test]: ../../../../crates/nusage/tests/layouts.rs
-[provider tests]: ../../../../crates/nusage/tests/providers.rs
+[layout test]: ../../../../crates/nusage/tests/layouts.rs "moving_an_aliased_handler_preserves_its_binding_without_mise"
+[provider tests]: ../../../../crates/nusage/tests/providers.rs "a_sibling_completer_leaves_other_commands_validation_intact"
+[replay tests]: ../../../../crates/nusage/tests/interpret.rs
+[static checker]: ../../../../crates/nusage-nu/src/plan/errors.rs "arms_receive_every_outcome_nushell_can_give_them"

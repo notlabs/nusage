@@ -1,93 +1,95 @@
 # What belongs in the shared representation?
 
-An editor can reject a perfectly valid command by checking it against the Nu signature we generated for that very command.
-The difference comes down to who gets to choose the output format.
+nusage describes one command several times: as a Usage declaration, a Nu signature, a saved draft and a typed value.
+They look interchangeable, and using one where another belongs loses data without an error.
+A valid flag is rejected, an argument disappears or a date becomes text.
 
-## Does this command have a JSON flag?
+**Rule:** share the names and structure, which are the same everywhere.
+Keep separate what each reader can't recover from the others: who supplied a word, where it was, and what type it has.
 
-The binary accepts `tool ls -J a`. The flag `-J` is short for `--json`.
-The [generated Nu signature][] leaves that flag out because the wrapper already selects JSON for decoding.
-What would flipping that switch do?
+## A flag the generated command leaves out
 
-Now reopen a [draft][] of the original binary call.
-A reader using only the generated signature would reject `-J` or forget who supplied it.
-The same declaration answers two questions. What can I ask the wrapper to do?
-What did the caller ask the binary to do?
+`tool ls` accepts `-J`, short for `--json`. The [generated Nu command][] has no such flag.
+It always passes `--json` itself, because it decodes the result.
+An editor that used the generated signature to check `tool ls -J a` would reject a command that works.
+The editor asks what the program accepts.
+The generated command says what a Nu caller may choose.
 
-Suppose the caller wants to list an item named `--json`.
-In the [wrapper round trip][], the caller writes `tool ls -- --json` and the binary sees `tool ls --json -- --json`.
-The wrapper supplied the first `--json` to select an output format. The second is the name.
-An editor that strips every `--json` to undo the wrapper's work would lose the only argument the caller supplied.
+The [draft test][] shows why it also matters who supplied a word.
+The caller lists an item named `--json`.
 
-## Where does sharing work?
+| Step | Command |
+| --- | --- |
+| The caller writes | `tool ls -- --json` |
+| nusage runs | `tool ls --json -- --json` |
 
-The interpreter has a Nu value in hand.
-The generator has an expression that will produce one later.
-Both know the command path, the field names and where each field belongs in `$usage`.
-That's the part [`Usage<T>`][] expresses once.
-Choosing `Value` or `Expr` leaves each side free to do the work that actually differs.
+nusage added the first `--json`. The second is the item's name.
+Removing every `--json` to get back to the caller's command would delete the only argument they gave.
+`nus explain` marks the words nusage added, and the draft leaves out exactly those.
 
-## Why can `from nuon` fail on a script that declares NUON?
+## A value inside Nu, text outside
 
-The [callee][] returns a record with a datetime. Here are two ways to ask for that timestamp.
+[callee.nu][] declares NUON output and returns a record with a datetime in `at`.
+What a caller gets depends on where it is and on that declaration.
 
-```nu
-# Inside a nusage script
-./callee.nu ana | get at | describe  # datetime
+| Call | What the caller gets |
+| --- | --- |
+| `./callee.nu ana` in [another nusage script][] | The record, with `at` as a datetime |
+| `^nus callee.nu ana` from any program | NUON text, which `from nuon` turns back into the same record |
+| The same, if `callee.nu` declared no output | A table for people to read, where `at` may be “2 years ago” |
 
-# At the Nu prompt in the same directory
-^nus callee.nu ana | from nuon | get at  # fails on the rendered table
+The exact time can't be recovered from the table.
+So a script returns the plain value and declares its format, and nusage encodes the value once, when it leaves Nu.
+The [JSON output test][] also covers a script that returns JSON text itself. nusage doesn't encode it a second time, and a script that calls it still gets a record.
+
+A [[Mise]] task that isn't a nusage script has no such step.
+If it declares JSON, it has to print JSON.
+
+## The declaration supplies the type
+
+JSON has no dates, so a saved call holds a date as a string.
+The [typed replay test][] passes the same timestamp as a label and as a datetime.
+After a round trip the label must still be a string and the datetime a datetime.
+Recognising strings that look like dates would get the label wrong.
+Only the declaration says which is which.
+
+A schema can say the same about a number.
+With `"x-nu": {"type":"datetime","unit":"sec"}` from the [Nushell dialect][], `0` is the start of 1970.
+Without it, `0` is a count.
+
+## What is shared
+
+A script being run has a Nu value for each field.
+A generated command has an expression that will produce it later.
+Both use the same command path, field names and places in `$usage`.
+[`Usage<T>`][] describes that part once, with `T` as `Value` or `Expr`.
+
+## Errors before there is a value
+
+A call can be wrong in several places before it has any typed value.
+In the [duplicate row test][] each `--strength` belongs to the item after it, and `--pet-id` is required but missing.
+
+```sh
+mix.nu --strength 0.6 a --strength oops a
 ```
 
-The [calling script][] receives a Nu value. The external caller receives stdout.
-Once Nu displays a relative time like “2 years ago” in a table, no decoder can recover the original instant.
-Adding `to nuon` to the callee would fix the pipe and break its promise to return a record inside Nu.
+“Invalid strength for `a`” doesn't say which `a`. `nus explain` returns these instead.
 
-Even a successful schema check leaves this question open.
-In the [JSON output test][], a record and its JSON encoding both pass.
-The [interpreter][] serializes the record for validation and returns the original value.
-When a [[Mise]] task promises JSON, can a caller actually parse its stdout?
+| Error | Field path | Position |
+| --- | --- | --- |
+| `oops` is not a float | `clauses.loras.1.flags.strength` | The word `oops` |
+| `--pet-id` is missing | `flags.pet_id` | None |
 
-## The same text can have different types
-
-The [typed replay test][] passes the very same timestamp as a label and as a datetime.
-After a trip through JSON the label still has to be a string.
-No improvement in date recognition could make that decision. The declaration can.
-
-For [[Mise]] task results, the [Nushell dialect][] lets the schema carry the same kind of information.
-An integer with `"x-nu": {"type":"datetime","unit":"sec"}` can represent seconds since the epoch.
-A count of zero and the start of 1970 can travel as exactly the same JSON number.
-
-## A draft can exist before a value does
-
-The [duplicate row example][] lets the caller use the same item twice with different strengths.
-Each `--strength` belongs to the item that follows it.
-
-```text
---strength 0.6 a --strength oops a
-```
-
-“Invalid strength for `a`” leaves the editor guessing which row to highlight.
-The path `clauses.loras.1.flags.strength` identifies the second row.
-The token position lets a terminal underline `oops`.
-The literal lets the caller reopen the draft and correct it.
-
-The command also requires `--pet-id`.
-The missing flag has a field path, `flags.pet_id`, and no token at all.
-Both errors are useful before a typed record can exist.
+A form can highlight the field, a terminal can underline the word, and the caller can reopen the draft and correct it.
 
 [Mise]: mise.md "Who owns the run?"
 
-[generated Nu signature]: ../../../../crates/nusage/tests/model.rs
-[draft]: ../../../../crates/nusage/tests/wrapper_preview.rs
-[`Usage<T>`]: ../../../../crates/nusage/src/binding.rs
-[typed replay test]: ../../../../crates/nusage/tests/typed_replay.rs
+[generated Nu command]: ../../../../crates/nusage/tests/model.rs
+[draft test]: ../../../../crates/nusage/tests/draft_conformance.rs "a_wrapper_reinjects_its_selector_and_keeps_a_literal_lookalike"
+[callee.nu]: ../../../../crates/nusage/fixtures/script-calls/callee.nu
+[another nusage script]: ../../../../crates/nusage/fixtures/script-calls/script.nu
+[JSON output test]: ../../../../crates/nusage/tests/interpret.rs "schema_output_enforced_and_serialized_without_double_encoding_or_double_execution"
+[typed replay test]: ../../../../crates/nusage/tests/typed_replay.rs "handlers_restore_declared_types_without_guessing_from_string_contents"
 [Nushell dialect]: ../../../../crates/nushell-schema/src/lib.rs
-[duplicate row example]: ../../../../crates/nusage/tests/explain.rs
-
-[wrapper round trip]: ../../../../crates/nusage/tests/draft_conformance.rs
-
-[callee]: ../../../../crates/nusage/fixtures/script-calls/callee.nu
-[calling script]: ../../../../crates/nusage/fixtures/script-calls/script.nu
-[JSON output test]: ../../../../crates/nusage/tests/interpret.rs
-[interpreter]: ../../../../crates/nusage/src/interpret.rs
+[`Usage<T>`]: ../../../../crates/nusage/src/binding.rs
+[duplicate row test]: ../../../../crates/nusage/tests/explain.rs "diagnose_missing_and_invalid_fields_without_losing_duplicate_rows"

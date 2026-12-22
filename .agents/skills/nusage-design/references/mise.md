@@ -1,50 +1,66 @@
 # Who owns the run?
 
-This pipeline returns `[7, 7]`.
-Did the task run twice, or would removing a duplicate destroy data?
+Mise decides which tasks run, in what order and whether they need to run at all. nusage only reads the results.
+When nusage guesses at Mise's part, a task runs twice, real rows are dropped as duplicates, or a failed task is reported as malformed YAML.
+
+**Rule:** let Mise run the graph once, and decode only what the public task declares about its output.
+
+## Two equal rows, one run
+
+In the [catalog test][], `catalog` has no script of its own.
+It passes the format on to a task that prints the rows.
+
+```toml
+[tasks.catalog]
+usage = '''
+flag "--format <format>" default="text"
+output "text" default=#true
+output "yaml" media_type="application/yaml"
+select "--format"
+'''
+depends = [{ task = "rows", args = ["--format={{ usage.format }}"] }]
+```
+
+`rows` prints two settings with ID `7` and one style, so this returns `[7, 7]`.
 
 ```nu
 mise run catalog | where kind == setting | get id
 ```
 
-In the [catalog task][], one run of the dependency emits three rows.
-Two are settings with ID `7`. The third is a style, which `where` filters out.
-The dependency also appends one byte to a file each time it runs.
-Counting bytes answers the execution question independently of the data.
-We expect one byte and both copies of `7`.
+That could mean the task ran twice, or that two rows have the same ID.
+The data can't settle it, so `rows` also appends one byte to a file each time it runs.
+The test expects both `7`s and a single byte.
 
-## How can a task without a script return records?
+## What the declaration is for
 
-`catalog` has no script body. It forwards a format to the dependency that produces the rows.
-The public task declares how to select YAML. Nu already knows how to read it.
-Mise knows how to run the graph and whether anything needs rebuilding.
-Requiring a static plan here would exclude a perfectly usable command.
+`catalog` declares that `--format` can select YAML, so nusage asks for YAML and returns records.
+A caller that asks for `--format text` gets text. nusage doesn't need a script it can analyse, and requiring one would rule out tasks like this.
+A task that declares no output still runs and returns its text.
+`^mise run` skips nusage entirely.
 
-Mise task metadata has two places called `outputs`.
-The task's build outputs help Mise decide whether work is fresh.
-The selected command's `usage_spec.outputs` and `select` tell the adapter what the caller can ask for on stdout.
-That's enough to offer structured data by default while honoring an explicit request for text.
-An untyped task still works, and `^mise` gives us the raw invocation.
+Mise has another field called `outputs`, which lists the files a task builds so that Mise can skip work that is up to date.
+It says nothing about what the task prints.
 
-## Can the helper tell us which task ran?
+## Which task was asked for?
 
-The [[dispatch]] example moves the code while keeping the public command the same.
-Here we can do the reverse. Two public tasks can share a Nu helper.
-If we give them different defaults, we might catch a mix-up by checking the output.
-What if even their defaults agree?
+[[Dispatch]] moves the code and keeps the command. Here two public tasks share one Nu helper.
+Comparing their output can't catch a mix-up if their defaults happen to agree.
+The [planner test][] therefore gives the planner one task's name with the other task's saved context, and expects a `context task mismatch` error.
+Without that check, a default added to one task would later take effect in the other.
 
-The [planner test][] changes only the task identity in a copy of the supplied context.
-The planner still has to reject the mismatch.
-Otherwise a default added to one task could quietly take effect in the other.
+## Report the failure that came first
 
-## When is malformed YAML the wrong error?
+Two more tasks declare YAML and print `[`, which isn't valid YAML.
 
-Two other tasks both print `[`.
-One succeeds and owes us valid YAML, so a decoding error is exactly right. The other fails.
-Reporting a YAML error there would hide the task failure.
-The fixture compares the exit status and stderr with raw Mise because even the script's own exit code can differ from what a Mise caller sees.
+| Task | What happened | What the caller sees |
+| --- | --- | --- |
+| `malformed` | It succeeded and printed bad YAML | A YAML error |
+| `failed` | It exited with 23 | The task's own error and Mise's exit status |
 
-[dispatch]: dispatch.md "What stays the same when a handler moves?"
+Decoding the output of `failed` would replace the useful error with a misleading one.
+The test compares the status with `^mise run`, because Mise may not pass on the script's own exit code.
 
-[catalog task]: ../../../../crates/nusage/tests/mise_results.rs
-[planner test]: ../../../../crates/nusage/tests/plan.rs
+[Dispatch]: dispatch.md "What stays the same when a handler moves?"
+
+[catalog test]: ../../../../crates/nusage/tests/mise_results.rs "mise_owns_execution_and_only_declared_results_are_decoded"
+[planner test]: ../../../../crates/nusage/tests/plan.rs "external_mise_context_preserves_public_task_and_template_binding_separately_from_helper"
