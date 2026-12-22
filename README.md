@@ -4,6 +4,7 @@ Typed Nushell commands from usage-annotated scripts, and typed wrappers from the
 The command is `nus`, and so is the shebang, `#!/usr/bin/env nus`. Early development.
 
 - `crates/`: `nus` and its crates; `nus --help` for the CLI, and each crate's documentation, `cargo doc --workspace --no-deps`, for what it is.
+- `effect/`: [`@notlabs/nusage`](effect/README.md), the typed Effect client: scripts as TypeScript functions, and forms for tasks.
 - `mergiraf/`: Mergiraf, the structural merge tool `jj resolve` runs here, built with patches that teach it Nushell.
 
 ## Scripts
@@ -156,6 +157,14 @@ Read `usage.arg.choices.strict` to distinguish a closed set from suggestions.
 Positionals carry `choices` directly under `usage`.
 A synthetic forwarding parameter has no declaration.
 
+`nus model --json` also gives JSON Schemas for other languages to take their types from.
+`json_schema` describes the JSON a parameter takes, and `must_supply` says that a call has to give it.
+A command's `json_output` describes what it prints as JSON, with the flags that ask for it, and each declared error and input has its own.
+A duration is an integer of nanoseconds and a file size one of bytes, each marked with `x-nu`. A date is an RFC 3339 string.
+The [Effect client](effect/README.md) is generated from these.
+
+The `model`, `explain`, `plan`, `inspect` and `observe` reports carry a `schema_version`, which changes when a reader of the last version could misread the next.
+
 A command's `usage.groups` includes inherited groups.
 Hidden flags remain in `usage.hidden_flags`.
 Look in `usage.ancestors` for parameters accepted before the subcommand, grouped by declaring path.
@@ -172,6 +181,7 @@ A script's spec is its `#USAGE` header, or the hidden `.<filename>.usage.kdl` be
 Type annotations such as `arg (int)"<n>"` are kept from the header and the sidecar, not from included or mounted specs, where the value stays a string.
 
 `nus inspect script.nu | from json` gives the calls the analyzer resolves and its findings without running the script, as `crates/nusage/schemas/inspection.schema.json` describes.
+It takes a `--context` file, or `--context-json`, as `nus model` does.
 
 ### Edit and resume a draft
 
