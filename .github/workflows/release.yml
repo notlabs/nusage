@@ -141,6 +141,9 @@ jobs:
         include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    env:
+      # Loads `mise.release.toml`: only the locked build toolchain, and no build of nusage first.
+      MISE_ENV: release
     permissions:
       contents: write
       id-token: write
