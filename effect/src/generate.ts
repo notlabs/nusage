@@ -45,57 +45,105 @@ const anyDuration = (schema: JsonSchema.JsonSchema): JsonSchema.JsonSchema => {
   }
 }
 
-/** Has the numbers that are durations decode to them. */
-const withDurations = (node: SchemaRepresentation.Representation): SchemaRepresentation.Representation => {
-  const typed = <A extends { readonly type: SchemaRepresentation.Representation }>(member: A): A => ({
-    ...member,
-    type: withDurations(member.type)
-  })
-  switch (node._tag) {
-    case "Number": {
-      const unit = durationUnit(node.annotations)
-      if (unit === undefined) return node
-      const { "x-nu": _, ...annotations } = node.annotations!
-      const toCode = (): SchemaRepresentation.Generation.DeclarationOutput => ({
-        runtime: `Script.duration(${Codegen.literal(unit)})`,
-        Type: "Duration.Duration",
-        importDeclarations: [
-          `import { Script } from "@notlabs/nusage"`,
-          `import type * as Duration from "effect/Duration"`
-        ]
+/**
+ * Has the member of a union that names the most columns come first: a value is read as the first
+ * that takes it, which drops the columns that one does not name.
+ */
+const mostColumnsFirst = (schema: JsonSchema.JsonSchema): JsonSchema.JsonSchema => {
+  const columns = (member: JsonSchema.JsonSchema) => [member.required, Object.keys(member.properties ?? {})]
+    .map((names) => Array.isArray(names) ? names.length : 0)
+  const sorted = (members: unknown) =>
+    Array.isArray(members)
+      ? members.toSorted((a, b) => {
+        const [[required = 0, all = 0], [otherRequired = 0, otherAll = 0]] = [columns(a), columns(b)]
+        return otherRequired - required || otherAll - all
       })
-      return { _tag: "Declaration", annotations: { ...annotations, toCode }, typeParameters: [], checks: [] }
-    }
-    case "Arrays":
-      return { ...node, elements: node.elements.map(typed), rest: node.rest.map(withDurations) }
-    case "Objects":
-      return {
-        ...node,
-        propertySignatures: node.propertySignatures.map(typed),
-        indexSignatures: node.indexSignatures.map(typed)
-      }
-    case "Union":
-      return { ...node, types: node.types.map(withDurations) }
-    case "Suspend":
-      return { ...node, thunk: withDurations(node.thunk) }
-    default:
-      return node
+      : undefined
+  const { anyOf, oneOf } = schema
+  return {
+    ...schema,
+    ...(anyOf !== undefined && { anyOf: sorted(anyOf) }),
+    ...(oneOf !== undefined && { oneOf: sorted(oneOf) })
   }
 }
 
+const isInteger = ({ checks }: { readonly checks: ReadonlyArray<SchemaRepresentation.Check> }): boolean =>
+  checks.some((check) =>
+    check.representation?.id === "effect/schema/isInt" || (check._tag === "FilterGroup" && isInteger(check))
+  )
+
+/** Has the numbers that are durations decode to them, and what the script reads as a float encode to one. */
+const withNumbers = (direction: "read" | "written") => {
+  const declaration = (
+    annotations: Schema.Annotations.Annotations | undefined,
+    runtime: string,
+    Type: string,
+    imports: ReadonlyArray<string> = []
+  ): SchemaRepresentation.Representation => {
+    const { "x-nu": _, ...kept } = annotations ?? {}
+    const toCode = (): SchemaRepresentation.Generation.DeclarationOutput => ({
+      runtime,
+      Type,
+      importDeclarations: [`import { Script } from "@notlabs/nusage"`, ...imports]
+    })
+    return { _tag: "Declaration", annotations: { ...kept, toCode }, typeParameters: [], checks: [] }
+  }
+  const convert = (node: SchemaRepresentation.Representation): SchemaRepresentation.Representation => {
+    const typed = <A extends { readonly type: SchemaRepresentation.Representation }>(member: A): A => ({
+      ...member,
+      type: convert(member.type)
+    })
+    switch (node._tag) {
+      case "Number": {
+        const unit = durationUnit(node.annotations)
+        if (unit !== undefined) {
+          return declaration(node.annotations, `Script.duration(${Codegen.literal(unit)})`, "Duration.Duration", [
+            `import type * as Duration from "effect/Duration"`
+          ])
+        }
+        // A number of another unit is one that nus reads whole or not.
+        return direction === "read" || isInteger(node) || node.annotations?.["x-nu"] !== undefined
+          ? node
+          : declaration(node.annotations, "Script.float", "number")
+      }
+      case "Arrays":
+        return { ...node, elements: node.elements.map(typed), rest: node.rest.map(convert) }
+      case "Objects":
+        return {
+          ...node,
+          propertySignatures: node.propertySignatures.map(typed),
+          indexSignatures: node.indexSignatures.map(typed)
+        }
+      case "Union":
+        return { ...node, types: node.types.map(convert) }
+      case "Suspend":
+        return { ...node, thunk: convert(node.thunk) }
+      default:
+        return node
+    }
+  }
+  return convert
+}
+
 /** Imports a JSON Schema into the module as a type and the schema that decodes it. */
-const addSchema = (module: Codegen.Module, name: string, json: Model.JsonSchema) => {
+const addSchema = (
+  module: Codegen.Module,
+  name: string,
+  json: Model.JsonSchema,
+  direction: "read" | "written" = "read"
+) => {
+  const convert = withNumbers(direction)
   const { references, representation } = SchemaRepresentation.toRepresentation(
     SchemaRepresentation.fromJsonSchemaDocument(JsonSchema.fromSchemaDraft2020_12(json as Json), {
       // A Nushell record type names the columns that matter, so the rest are dropped.
       closeObjects: true,
       includeAnnotationKey: (key) => key === "x-nu",
-      onEnter: anyDuration,
+      onEnter: (schema) => mostColumnsFirst(anyDuration(schema)),
       patterns: "apply"
     }).ast
   )
-  return module.addSchemas({ [name]: withDurations(representation) }, {
-    references: Object.fromEntries(Object.entries(references).map(([ref, node]) => [ref, withDurations(node)]))
+  return module.addSchemas({ [name]: convert(representation) }, {
+    references: Object.fromEntries(Object.entries(references).map(([ref, node]) => [ref, convert(node)]))
   }).get(name)!
 }
 
@@ -188,12 +236,11 @@ const generate = Effect.fnUntraced(function*(
     }
     const type = pascalCase(command.path.length === 0 ? model.bin : command.path.join(" "))
 
-    // The flags that select the output are the function's to pass.
+    // Which output there is is not for the caller to pick, as the function decodes the one.
     const selects = output?.fields ?? []
+    const picks = [...selects.map(({ path }) => path), ...(output?.excludes ?? [])]
     const { clause, fields: all } = fieldsOf(command)
-    const fields = all.filter(({ param, section }) =>
-      !selects.some(({ path }) => path[0] === section && path[1] === param.key)
-    )
+    const fields = all.filter(({ param, section }) => !picks.some(([at, key]) => at === section && key === param.key))
     const rows = clause && { type: "array", items: argsSchema(clause.fields) }
     const args = addSchema(module, `${type}Args`, argsSchema(fields, clause && [clause.name, rows!]))
     // Input that has to be given comes after the arguments, so they have to be given too.
@@ -204,7 +251,8 @@ const generate = Effect.fnUntraced(function*(
     const body = input && addSchema(
       module,
       `${type}Input`,
-      input.framing === "text" ? { type: "string" } : listOf(input.framing, input.json_schema!)
+      input.framing === "text" ? { type: "string" } : listOf(input.framing, input.json_schema!),
+      "written"
     )
     const classes = errors.map((error) => [error.tag, errorClass(error)] as const)
 

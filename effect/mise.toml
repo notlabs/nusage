@@ -17,11 +17,11 @@ cache = { enabled = true }
 # The root's `deps` keep the nus that every task here runs built from this checkout.
 [tasks.generate]
 description = "Write the report types from the JSON Schemas nus publishes, and the modules the tests call"
-usage = 'flag "--check" help="Write nothing, and fail when a module is missing, out of date or left over"'
+usage = 'flag "--check" help="Write nothing, and fail when a module is missing or out of date, or a report type is left over"'
 cache = { enabled = false }
 run = [
   "node scripts/reports.ts {% if usage.check %}--check{% endif %}",
-  "node src/bin.ts generate {% if usage.check %}--check{% endif %} --nus ../target/install/bin/nus --out test/generated test/scripts/laps.nu test/scripts/lookup.nu test/scripts/mix.nu test/scripts/fleet",
+  "node src/bin.ts generate {% if usage.check %}--check{% endif %} --nus ../target/install/bin/nus --out test/generated test/scripts/laps.nu test/scripts/lookup.nu test/scripts/mix.nu test/scripts/shapes.nu test/scripts/fleet",
 ]
 
 [tasks.typecheck]

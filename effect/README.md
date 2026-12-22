@@ -61,6 +61,7 @@ lookup({ id: "a2" }).pipe(
 | Exits with 0 | Succeeds with the decoded output |
 | Fails with an error it declares | Fails with that error's class, by its tag |
 | Does not take the arguments, or `nus` cannot run it | Fails with `NusFailure`, whose `reason` says why |
+| Exits with 2, as `nus` does for arguments it refuses | The same |
 | Crashes, or is killed | Dies with `ScriptCrash` |
 
 Interrupting the function stops the script and what it started.
@@ -87,6 +88,7 @@ const program = Effect.gen(function*() {
 ```
 
 `nus explain` does the checking, so a form takes exactly what the command line does. `checked.draft` is what `Nus.plan` previews and `Nus.observe` runs.
+`Form.initial` gives the default to fill a field in with. Text in a form is read as if typed on the command line, so `2024` can be a number. In a call to a generated function a string stays one.
 
 ## Read the reports
 
@@ -95,10 +97,14 @@ Their types and schemas are under `Reports`, generated from the JSON Schemas in 
 
 Input that a script would refuse is a successful `explain` with `valid: false`, not a failure.
 Drafts and contexts, which can hold secrets, reach `nus` in files only their owner can read, never on its command line. Words given as `args` do appear there.
+A script that runs has the values of its parameters on its own command line, where other users of the machine can see them, also one that a flag takes from an environment variable. Have it read a secret from `$env` itself, or from standard input.
 
 ## Limits
 
 - A script prints a duration as a JSON number. One of more than 2^53 nanoseconds, about 104 days, can come back a few nanoseconds off. As an argument it is exact.
+- An integer beyond 2^53 is more than a JavaScript number holds exactly. A script that prints one fails with `OutOfDate`.
+- A Mise task's dependencies print to the same output before it does. JSON is read from the last line then, but text and JSON lines come with what they printed, unless they have `silent = "stdout"`.
+- TypeScript finds a flag the script no longer has only in arguments written out in the call. `nus` refuses it in any other.
 - Where a script prints either a number or a duration, JSON does not tell which it is, so it decodes as the type its annotation names first.
 - Standard input whose annotation has a duration, file size, date or binary has no JSON form in `nus`, and generating a module for it fails. Declare the input with a JSON Schema instead, which names the unit.
 - A flag that is accepted only before a subcommand is not a parameter of that subcommand's function.

@@ -1,7 +1,7 @@
 /** Runs a script as the function a generated module declares: `nusage-effect` writes the definitions. */
 import { Data, Effect, Result, Schema, SchemaTransformation, Stream } from "effect"
 import { Base64 } from "effect/encoding"
-import { type Fields, toDraft, type Values } from "./Field.ts"
+import { type Fields, float as floatText, toDraft, type Values } from "./Field.ts"
 import { Nus, NusFailure, OutOfDate, rejected, type Target } from "./Nus.ts"
 import type { Draft, ObserveEvent } from "./reports/index.ts"
 
@@ -36,6 +36,20 @@ export const duration = (unit: keyof typeof nanosIn) => {
     )
   )
 }
+
+// The way JSON has to write a number as it is given, which TypeScript does not declare yet.
+const { rawJSON } = JSON as unknown as { readonly rawJSON: (text: string) => unknown }
+
+/** A float on standard input, written `1.0`: Nushell reads `1` as an integer, and does not take one for a float. */
+export const float = Schema.Unknown.pipe(
+  Schema.decodeTo(
+    Schema.Finite,
+    SchemaTransformation.transform({
+      decode: Number,
+      encode: (value: number): unknown => Number.isFinite(value) ? rawJSON(floatText(value)) : value
+    })
+  )
+)
 
 export interface Definition<Output, Input, E extends Errors> extends Fields {
   readonly target: Target
@@ -92,18 +106,24 @@ const parse = (framing: Framing, output: string): unknown => {
   return framing === "jsonl" ? lines(output).map((line) => JSON.parse(line)) : JSON.parse(output)
 }
 
-/** The declared error a script ended with, which nus prints after whatever the script wrote. */
+/**
+ * The declared error a script ended with, which nus prints last. It is on the line the script was
+ * writing, if that had no end.
+ */
 const declaredError = (stderr: string): { readonly _tag: string; readonly data?: unknown } | undefined => {
   for (const line of lines(stderr).reverse()) {
-    try {
-      const value = JSON.parse(line)
-      if (value?._tag === "Err" && typeof value.error?._tag === "string") return value.error
-    } catch {
-      // Not every line on stderr is nus's.
+    for (let at = line.indexOf(envelope); at >= 0; at = line.indexOf(envelope, at + 1)) {
+      try {
+        const { error } = JSON.parse(line.slice(at))
+        if (typeof error?._tag === "string") return error
+      } catch {
+        // The script wrote the same.
+      }
     }
   }
   return undefined
 }
+const envelope = `{"_tag":"Err","error":`
 
 export const make = <Output, Input, E extends Errors>(definition: Definition<Output, Input, E>) => {
   const { errors, input: declared, output, selects = [], target } = definition
@@ -111,7 +131,9 @@ export const make = <Output, Input, E extends Errors>(definition: Definition<Out
   const name = [script, ...definition.command].join(" ")
   const outOfDate = (what: string) =>
     new NusFailure({
-      reason: new OutOfDate({ message: `${name} ${what}. Generate its module again with nusage-effect.` })
+      reason: new OutOfDate({
+        message: `${name} ${what}. If the script has changed, generate its module again with nusage-effect.`
+      })
     })
   const decode = Schema.decodeUnknownEffect(output.schema)
   // Which values it takes is for nus to check, which says where one is wrong.
@@ -125,7 +147,7 @@ export const make = <Output, Input, E extends Errors>(definition: Definition<Out
 
   return Effect.fn(name)(function*(args: Values = {}, input?: Input) {
     const nus = yield* Nus
-    const draft = toDraft(definition, args)
+    const draft = toDraft(definition, args, "string")
     const { finished, ...run } = yield* nus.observe(
       target,
       { draft: { ...draft, fields: [...selects, ...draft.fields] } },
@@ -156,12 +178,23 @@ export const make = <Output, Input, E extends Errors>(definition: Definition<Out
         Effect.flatMap((error) => Effect.fail(error as E[keyof E]["Type"]))
       )
     }
-    if (finished?.reason === "exited" && finished.exit_code === 2) return yield* rejected(stderr)
+    if (finished?.reason === "exited" && finished.exit_code === 2) {
+      return yield* rejected(stderr.trim() || `${name} exited with 2`)
+    }
     if (finished?.reason !== "exited" || finished.exit_code !== 0) return yield* crash
 
     const printed = text(run.stdout)
     const value = yield* Effect.try({
-      try: () => parse(output.framing, printed),
+      try: () => {
+        try {
+          return parse(output.framing, printed)
+        } catch (error) {
+          // Mise puts what the tasks it depends on print before what the task does.
+          const last = lines(printed).at(-1)
+          if (!("task" in target) || output.framing !== "json" || last === undefined) throw error
+          return parse(output.framing, last)
+        }
+      },
       catch: () => outOfDate(`did not print ${output.framing}`)
     })
     return yield* Effect.mapError(

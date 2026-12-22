@@ -5,6 +5,9 @@ import type { Draft, Model } from "./reports/index.ts"
 /** What of a parameter decides how its values are written. */
 export type FieldParam = Pick<Model.Param, "key" | "kind" | "ty" | "negate" | "default" | "json_schema" | "choice_words">
 
+/** Whether text is what someone typed, which nus reads as the type, or a string a program passes. */
+export type Text = "typed" | "string"
+
 export interface Field<P extends FieldParam = FieldParam> {
   /** The property that holds its value. */
   readonly name: string
@@ -89,67 +92,97 @@ const binary = (bytes: ReadonlyArray<Value>) =>
 const duration = (value: Duration.Duration) =>
   Option.match(Duration.toNanos(value), { onNone: () => Duration.format(value), onSome: (nanos) => `${nanos}ns` })
 
+/** A number that Nushell reads as a float, which it does not take an integer for inside a record or list. */
+export const float = (value: number) => String(value).replace(/^-?\d+$/, "$&.0")
+
+/** Nushell writes the control characters as `\u{1b}` where JSON has `\u001b`. */
+const string = (value: string) =>
+  JSON.stringify(value).replace(/\\(?:u([0-9a-f]{4})|.)/g, (escape, code) => code === undefined ? escape : `\\u{${code}}`)
+
 /** A value as NUON: JSON, with the units and datetimes its schema names. */
 const nuon = (value: Value, schema: Value | undefined): string => {
   if (Duration.isDuration(value)) return duration(value)
-  const { format, items, properties, "x-nu": nu } = memberFor(value, schema)
+  const { format, items, properties, type, "x-nu": nu } = memberFor(value, schema)
   if (Array.isArray(value)) return `[${value.map((item) => nuon(item, items)).join(", ")}]`
   if (isRecord(value)) {
     return `{${
       Object.entries(value).map(([key, item]) =>
-        `${JSON.stringify(key)}: ${nuon(item, isRecord(properties) ? properties[key] : undefined)}`
+        `${string(key)}: ${nuon(item, isRecord(properties) ? properties[key] : undefined)}`
       ).join(", ")
     }}`
   }
-  if (typeof value === "number" && isRecord(nu)) return `${value}${String(nu.unit)}`
-  return typeof value === "string" && format !== "date-time" ? JSON.stringify(value) : String(value)
+  if (typeof value === "number") {
+    if (isRecord(nu)) return `${value}${String(nu.unit)}`
+    return type === "number" ? float(value) : String(value)
+  }
+  return typeof value === "string" && format !== "date-time" ? string(value) : String(value)
 }
 
-/** One word of the command line. Text is passed on as it is, so a form can hold what the user typed. */
-const word = (value: Value, { choice_words = [], ty }: FieldParam, schema: Value | undefined): string | null => {
-  if (value === null || typeof value === "string") return value
+/** One word of the command line. */
+const word = (
+  value: Value,
+  { choice_words = [], ty }: FieldParam,
+  schema: Value | undefined,
+  text: Text
+): string | null => {
+  if (value === null) return value
+  // Of a parameter that takes other types too, nus would read `2024` as a number.
+  const mayBeOther = ty === "any" || ty.startsWith("oneof<")
+  if (typeof value === "string" && (text === "typed" || !mayBeOther)) return value
   if (ty === "binary" && Array.isArray(value)) return binary(value)
-  const written = nuon(value, schema)
+  // Of a `number`, an integer is one too, and stays what it is.
+  const write = (value: Value) => ty === "number" && typeof value === "number" ? String(value) : nuon(value, schema)
+  const written = write(value)
   // Of the ways to write a choice, Usage takes only the one it is declared with.
   const { enum: choices = [] } = memberFor(value, schema)
-  const chosen = Array.isArray(choices) ? choices.findIndex((choice) => nuon(choice, schema) === written) : -1
+  const chosen = Array.isArray(choices) ? choices.findIndex((choice) => write(choice) === written) : -1
   return choice_words[chosen] ?? written
 }
 
 /** The words for a value, one an occurrence. */
-const words = (value: Value, param: FieldParam): ReadonlyArray<string | null> => {
+const words = (value: Value, param: FieldParam, text: Text): ReadonlyArray<string | null> => {
   switch (param.kind) {
     case "switch":
       // Leaving the switch out says `false`, and is the only way to where nothing negates it.
       return value === false && param.negate === null && param.default !== "true" ? [] : [String(value)]
     case "count":
-      return typeof value === "number" ? Array.from({ length: value }, () => "1") : [word(value, param, undefined)]
+      return Number.isInteger(value) && Number(value) >= 0
+        ? Array.from({ length: Number(value) }, () => "1")
+        : [word(value, param, undefined, text)]
     case "rest":
     case "repeated": {
       const { items } = memberFor([], param.json_schema)
       return Array.isArray(value)
-        ? value.map((item) => word(item, param, items))
-        : [word(value, param, items)]
+        ? value.map((item) => word(item, param, items, text))
+        : [word(value, param, items, text)]
     }
     default:
-      return [word(value, param, param.json_schema)]
+      return [word(value, param, param.json_schema, text)]
   }
 }
 
-/** The draft that supplies the values. What is `undefined` or names no field is left out. */
-export const toDraft = ({ clause, command, fields }: Fields, values: Values): Draft.Draft => {
-  const occurrences = (fields: ReadonlyArray<Field>, values: Values, prefix: ReadonlyArray<string | number>) =>
-    fields.flatMap(({ name, param, section }) => {
+/** The draft that supplies the values. What is `undefined` is left out. */
+export const toDraft = ({ clause, command, fields }: Fields, values: Values, text: Text): Draft.Draft => {
+  const occurrences = (fields: ReadonlyArray<Field>, values: Values, prefix: ReadonlyArray<string | number>) => [
+    ...fields.flatMap(({ name, param, section }) => {
       const value = values[name]
       return value === undefined
         ? []
-        : words(value, param).map((value) => ({ path: [...prefix, section, param.key], value }))
-    })
+        : words(value, param, text).map((value) => ({ path: [...prefix, section, param.key], value }))
+    }),
+    // Of no field: supplied for nus to refuse, as it may be a flag the script no longer has.
+    ...Object.entries(values).flatMap(([name, value]) =>
+      value === undefined || fields.some((field) => field.name === name)
+        ? []
+        : [{ path: [...prefix, "flags", name], value: nuon(value, undefined) }]
+    )
+  ]
   const rows = clause && values[clause.name]
+  const own = Object.fromEntries(Object.entries(values).filter(([name]) => name !== clause?.name))
   return {
     command,
     fields: [
-      ...occurrences(fields, values, []),
+      ...occurrences(fields, own, []),
       ...(clause && Array.isArray(rows)
         ? rows.flatMap((row, index) => isRecord(row) ? occurrences(clause.fields, row, ["clauses", clause.key, index]) : [])
         : [])

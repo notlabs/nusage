@@ -11,7 +11,10 @@ import * as Reports from "./reports/index.ts"
 /** A script file, a directory of scripts or a Usage KDL file; or a public Mise task by name. */
 export type Target = { readonly script: string | URL } | { readonly task: string }
 
-/** Command line words as typed, or a draft's fields, which stay out of process listings. */
+/**
+ * Command line words as typed, or a draft's fields. A draft reaches nus in a file only its owner
+ * reads. A script that runs has the values on its own command line either way.
+ */
 export type Input = { readonly args: ReadonlyArray<string> } | { readonly draft: Reports.Draft.Draft }
 
 export interface ReportOptions {
@@ -105,7 +108,12 @@ export const rejected = (message: string): NusFailure => {
   const diagnostics = json === undefined ? undefined : readDiagnostics(json)
   return new NusFailure({
     reason: diagnostics?._tag === "Some"
-      ? new Rejected({ message: diagnostics.value.map((d) => d.message).join("\n"), diagnostics: diagnostics.value })
+      ? new Rejected({
+        message: diagnostics.value.map(({ code, message, path }) =>
+          code === "unknown_field" && path ? `${message}: ${path.at(-1)}` : message
+        ).join("\n"),
+        diagnostics: diagnostics.value
+      })
       : new Rejected({ message: message.trim().replace(/^nus: /, ""), diagnostics: [] })
   })
 }
@@ -225,6 +233,8 @@ export class Nus extends Context.Service<Nus, {
 
         const file = (script: string | URL) =>
           typeof script === "string" ? Effect.succeed(script) : Effect.mapError(path.fromFileUrl(script), unavailable)
+        // Otherwise a file or directory in the way has the name.
+        const mise = (target: Target) => "task" in target ? ["--mise"] : []
         const nameOf = (target: Target) => "task" in target ? Effect.succeed(target.task) : file(target.script)
 
         /** Files only this user reads, gone when the scope closes. */
@@ -243,12 +253,19 @@ export class Nus extends Context.Service<Nus, {
             context: options.context,
             draft: "draft" in input ? input.draft : undefined
           })
-          return [...files, yield* nameOf(target), ...("args" in input ? ["--", ...input.args] : [])]
+          return [...files, ...mise(target), yield* nameOf(target), ...("args" in input ? ["--", ...input.args] : [])]
         })
+
+        /** In whole milliseconds, which is what nus takes. An infinite one is none. */
+        const timeout = (after: Duration.Input = Duration.infinity) => {
+          const millis = Math.max(0, Math.ceil(Duration.toMillis(after)))
+          return Number.isSafeInteger(millis) ? [`--timeout-ms=${millis}`] : []
+        }
 
         return Nus.of({
           model: Effect.fn("Nus.model")(function*(target, options = {}) {
-            return yield* model(["--json", ...yield* flags({ context: options.context }), yield* nameOf(target)])
+            const files = yield* flags({ context: options.context })
+            return yield* model(["--json", ...files, ...mise(target), yield* nameOf(target)])
           }, Effect.scoped),
           explain: Effect.fn("Nus.explain")(function*(target, input, options = {}) {
             return yield* explain(yield* invocation(target, input, options))
@@ -264,8 +281,7 @@ export class Nus extends Context.Service<Nus, {
               const process = yield* start([
                 "observe",
                 ...(options.stdin === undefined ? ["--stdin-null"] : []),
-                ...(options.timeout === undefined ? [] : [`--timeout-ms=${Duration.toMillis(options.timeout)}`]),
-                ...("task" in target ? ["--mise"] : []),
+                ...timeout(options.timeout),
                 ...yield* invocation(target, input, options)
               ], options.stdin)
               const stderr = yield* Effect.forkScoped(text(process.stderr))

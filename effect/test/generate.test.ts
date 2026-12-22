@@ -116,7 +116,7 @@ $in.since
 })
 
 describe("a Mise task", () => {
-  it.live("is called as a script is", () =>
+  it.live("is called as a script is, whatever its dependencies print and else has its name", () =>
     Effect.gen(function*() {
       const fs = yield* FileSystem.FileSystem
       const path = yield* Path.Path
@@ -128,13 +128,20 @@ describe("a Mise task", () => {
       const nu = yield* spawner.string(ChildProcess.make("nu", ["-n", "-c", "$nu.current-exe"], { cwd: here, stdin: "ignore" }))
       yield* fs.writeFileString(
         path.join(directory, "mise.toml"),
-        `[env]\n_.path = [${JSON.stringify(path.dirname(nu.trim()))}]\n`
+        `[env]
+_.path = [${JSON.stringify(path.dirname(nu.trim()))}]
+[tasks."warm:up"]
+run = "echo up"
+[tasks."warm:down"]
+run = "echo down"
+`
       )
       const task = path.join(directory, "mise-tasks/greet")
       yield* fs.writeFileString(
         task,
         `#!/usr/bin/env nus
 #MISE description="Greet someone"
+#MISE depends=["warm:up", "warm:down"]
 #USAGE arg "<name>"
 #USAGE output ("record<greeting: string>")"json" framing="json" default=#true
 #NUSAGE nusage-error ("record<name: string>")"Unknown"
@@ -146,6 +153,8 @@ if $usage.args.name == "nobody" {
 `
       )
       yield* fs.chmod(task, 0o755)
+      yield* fs.makeDirectory(path.join(directory, "greet"))
+      yield* fs.writeFileString(path.join(directory, "greet/mod.nu"), "#!/usr/bin/env nus\n#USAGE about \"Not the task\"\n")
 
       const inProject = layer({
         cwd: directory,

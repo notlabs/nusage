@@ -7,6 +7,7 @@ import { layer, scripts } from "./support.ts"
 const lookup = { script: join(scripts, "lookup.nu") }
 const laps = { script: join(scripts, "laps.nu") }
 const mix = { script: join(scripts, "mix.nu") }
+const shapes = { script: join(scripts, "shapes.nu") }
 
 const formOf = (target: { readonly script: string }) => Effect.map(Form.forTarget(target), ([form]) => form!)
 
@@ -26,6 +27,26 @@ describe("a form", () => {
 
       const names = (yield* Form.forTarget({ script: join(scripts, "fleet") })).map(({ command }) => command.join(" "))
       assert.sameMembers(names, ["restart", "status", "db migrate"])
+    }).pipe(Effect.provide(layer())))
+
+  it.live("takes the defaults it is filled in with, untouched", () =>
+    Effect.gen(function*() {
+      const form = yield* formOf(shapes)
+      const initial = Object.fromEntries(form.fields.map((field) => [field.name, Form.initial(field)]))
+      assert.deepInclude(initial, { host: "localhost", pack: "zip", tag: ["a"], verbose: 0, extra: undefined })
+      const { report, valid } = yield* Form.check(form, initial)
+      assert.strictEqual(valid, true)
+      assert.deepInclude(report.usage?.flags, { host: "localhost", pack: "zip", tag: ["a"] })
+    }).pipe(Effect.provide(layer())))
+
+  it.live("reads text as someone types it, and refuses a value it has no field for", () =>
+    Effect.gen(function*() {
+      const form = yield* formOf(shapes)
+      const { report } = yield* Form.check(form, { extra: "2024", either: "7" })
+      assert.deepInclude(report.usage?.flags, { extra: 2024, either: 7 })
+      const { issues, valid } = yield* Form.check(form, { retries: "2" })
+      assert.strictEqual(valid, false)
+      assert.deepStrictEqual(issues.map(({ field }) => field), [undefined])
     }).pipe(Effect.provide(layer())))
 
   // The same input typed on a command line, which is what `nus explain` is for.

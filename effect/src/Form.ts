@@ -46,14 +46,22 @@ export const forTarget = Effect.fn("Form.forTarget")(function*(
     .map((model) => ({ ...fieldsOf(model), target, model }))
 })
 
-/** The values as a draft, the input `Nus.plan` and `Nus.observe` take. */
-export const draft: (form: Form, values: Values) => Draft.Draft = toDraft
+/** The values as a draft, the input `Nus.plan` and `Nus.observe` take. Text in it is as someone types it. */
+export const draft = (form: Form, values: Values): Draft.Draft => toDraft(form, values, "typed")
 
-/** What a field holds before anyone types: the default its parameter declares, as text. */
+/** What a field holds before anyone types: the default its parameter declares, as it would be typed. */
 export const initial = ({ param }: Field<Model.Param>): Schema.Json | undefined => {
-  if (param.default === null) return undefined
-  if (param.kind === "switch") return param.default === "true"
-  return param.kind === "count" ? Number(param.default) : param.default
+  switch (param.kind) {
+    case "switch":
+      return param.default === null ? undefined : param.default === "true"
+    case "count":
+      return param.default === null ? undefined : Number(param.default)
+    case "rest":
+    case "repeated":
+      return param.default_words.length === 0 ? undefined : param.default_words
+    default:
+      return param.default_words[0]
+  }
 }
 
 /** Has nus check the values, without running the command. */
@@ -63,7 +71,7 @@ export const check = Effect.fn("Form.check")(function*(
   options?: ReportOptions
 ): Effect.fn.Return<Checked, NusFailure, Nus> {
   const nus = yield* Nus
-  const draft = toDraft(form, values)
+  const draft = toDraft(form, values, "typed")
   const report = yield* nus.explain(form.target, { draft }, options)
   const issues = report.diagnostics.map(({ message, path = [], severity }): Issue => {
     const [section, key] = path.slice(-2)

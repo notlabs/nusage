@@ -5,6 +5,7 @@ import * as Fleet from "./generated/fleet.ts"
 import { laps } from "./generated/laps.ts"
 import { Forbidden, lookup, NotFound } from "./generated/lookup.ts"
 import { mix } from "./generated/mix.ts"
+import { shapes, type ShapesArgs, Unfinished } from "./generated/shapes.ts"
 import { altered, layer } from "./support.ts"
 
 describe("a generated function", () => {
@@ -99,6 +100,56 @@ describe("a generated function", () => {
         notes: [{ note: "loud" }, { note: "soft" }]
       })
     }).pipe(Effect.provide(layer())))
+
+  it.live("passes each value as the type it has", () =>
+    Effect.gen(function*() {
+      const sum = { scale: 2, terms: [1, 2.5] }
+      const label = "\u001b[1m\\u0041 \"me\"\n\u0008"
+      const flags = { point: { x: 1, label }, gains: [1, 2.5], extra: "2024", either: "007", verbose: 2 }
+      const given = yield* shapes(flags, sum)
+      assert.deepInclude(given.flags, flags)
+      assert.isTrue("sum" in given)
+      if (!("sum" in given)) return
+      assert.strictEqual(given.sum, 7)
+      assert.deepInclude(given.types, { extra: "string", either: "string", gains: "list<float>" })
+
+      for (const extra of ["true", "[1]", "a b", ""]) {
+        assert.deepInclude((yield* shapes({ extra })).flags, { extra })
+      }
+      assert.deepInclude((yield* shapes({ either: 7, extra: { a: "1" } })).flags, { either: 7, extra: { a: "1" } })
+    }).pipe(Effect.provide(layer())))
+
+  it.live("has nus refuse a flag the script does not have, and a count that is none", () =>
+    Effect.gen(function*() {
+      const removed = { host: "a", retries: 2 }
+      const refused = { "flags,retries": shapes(removed), "flags,verbose": shapes({ verbose: -1 }) }
+      for (const [path, call] of Object.entries(refused)) {
+        const failure = yield* Effect.flip(call)
+        assert.instanceOf(failure, NusFailure)
+        assert.strictEqual(failure.reason._tag, "Rejected", failure.message)
+        if (failure.reason._tag !== "Rejected") return
+        assert.deepStrictEqual(failure.reason.diagnostics.map(({ path }) => String(path)), [path])
+        if (path === "flags,retries") assert.include(failure.message, "retries")
+      }
+    }).pipe(Effect.provide(layer())))
+
+  it.live("finds the declared error on a line the script had begun", () =>
+    Effect.gen(function*() {
+      assert.instanceOf(yield* Effect.flip(shapes({ fail: true })), Unfinished)
+    }).pipe(Effect.provide(layer())))
+
+  it.live("says how the script ended when it says nothing", () =>
+    Effect.gen(function*() {
+      const failure = yield* Effect.flip(shapes({ exit: "2" }))
+      assert.strictEqual(failure.message, "shapes.nu exited with 2")
+    }).pipe(Effect.provide(layer())))
+
+  it.live("does not offer the flag that asks for another output", () =>
+    Effect.sync(() => {
+      // @ts-expect-error: with it the script prints text, which the function does not return.
+      const args: ShapesArgs = { text: true }
+      assert.isDefined(args)
+    }))
 
   it.live("has durations in the unit each schema names", () =>
     Effect.gen(function*() {

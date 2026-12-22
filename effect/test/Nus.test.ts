@@ -1,5 +1,5 @@
 import { assert, describe, it } from "@effect/vitest"
-import { Deferred, Effect, Fiber, Layer, Record, Stream } from "effect"
+import { Deferred, Duration, Effect, Fiber, Layer, Record, Stream } from "effect"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
 import { NodeServices } from "@effect/platform-node"
 import { existsSync, readFileSync, statSync } from "node:fs"
@@ -221,5 +221,10 @@ describe("observe", () => {
       const nus = yield* Nus
       const events = yield* Stream.runCollect(nus.observe(watch, { args: [] }, { timeout: "300 millis" }))
       assert.deepInclude(events.at(-1), { event: "finished", reason: "timeout" })
+      // One of less than the millisecond that nus counts in, and one that is none.
+      const early = yield* Stream.runCollect(nus.observe(watch, { args: [] }, { timeout: "1500 micros" }))
+      assert.deepInclude(early.at(-1), { event: "finished", reason: "timeout" })
+      const whole = yield* Stream.runCollect(nus.observe(lookup, { args: ["a1"] }, { timeout: Duration.infinity }))
+      assert.deepInclude(whole.at(-1), { event: "finished", reason: "exited", exit_code: 0 })
     }).pipe(Effect.provide(layer())))
 })
