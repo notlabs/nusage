@@ -3,14 +3,14 @@
 //! The bridge holds the initialized session with the server, serves Streamable HTTP without sessions, and answers in JSON, so its clients have no handshake to make and nothing to keep between calls.
 
 use reqwest::Method;
-use rmcp::model::{ErrorData, ProtocolVersion};
+use rmcp::model::{ErrorData, ProtocolVersion, ServerCapabilities};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::Error;
-use crate::exchange::{BridgePeer, Failure, exchange};
-use crate::mcp::map_mcp_service_error;
+use crate::exchange::{BridgePeer, Failure, Fate, exchange};
+use crate::mcp::{Introspected, map_mcp_service_error};
 
 #[derive(Serialize)]
 struct Message<'a, P> {
@@ -94,6 +94,49 @@ pub(crate) async fn list_all(
             _ => return Ok(Value::Array(items)),
         }
     }
+}
+
+async fn list_typed<T: DeserializeOwned>(
+    peer: &BridgePeer<'_>,
+    method: &str,
+    field: &str,
+) -> Result<Vec<T>, Failure> {
+    let items = list_all(peer, method, field).await?;
+    serde_json::from_value(items)
+        .map_err(|error| Failure::received(Error::Mcp(format!("{method} failed: {error}"))))
+}
+
+/// Put the catalog together from the lists of the server, for a bridge that does not have it ready.
+pub(crate) async fn introspect(peer: &BridgePeer<'_>) -> Result<Introspected, Failure> {
+    #[derive(Deserialize)]
+    struct Server {
+        capabilities: ServerCapabilities,
+    }
+    let client = json!({
+        "protocolVersion": ProtocolVersion::LATEST_WITH_INITIALIZE.as_str(),
+        "capabilities": {},
+        "clientInfo": { "name": env!("CARGO_PKG_NAME"), "version": env!("CARGO_PKG_VERSION") },
+    });
+    let has = request::<Server>(peer, "initialize", "initialize", &client)
+        .await?
+        .capabilities;
+    let mut catalog = Introspected::default();
+    if has.tools.is_some() {
+        catalog.tools = list_typed(peer, "tools/list", "tools").await?;
+    }
+    if has.resources.is_some() {
+        catalog.resources = list_typed(peer, "resources/list", "resources").await?;
+        let templates = list_typed(peer, "resources/templates/list", "resourceTemplates").await;
+        catalog.resource_templates = match templates {
+            // Servers with resources need not have templates.
+            Err(failure) if failure.fate == Fate::Received => Vec::new(),
+            templates => templates?,
+        };
+    }
+    if has.prompts.is_some() {
+        catalog.prompts = list_typed(peer, "prompts/list", "prompts").await?;
+    }
+    Ok(catalog)
 }
 
 /// Read a resource, as a [`Value`] or as the JSON text the bridge sent.

@@ -90,6 +90,8 @@ impl Stage {
         nus.current_dir(&self.dir)
             .env("PATH", "")
             .env("NUSAGE_SUPERVISOR", supervisor)
+            // Nothing listens there, so a request to a bridge that went by the proxy would fail.
+            .env("HTTP_PROXY", "http://127.0.0.1:9")
             .env("NUSAGE_BRIDGE_DIR", self.dir.join("state"));
         nus
     }
@@ -117,10 +119,25 @@ impl Stage {
         }
     }
 
+    /// Stop the bridge without ending it, so that it accepts requests and never gets to them.
+    fn suspend_bridge(&self) {
+        let pid = self.bridge.as_ref().unwrap().id();
+        let stop = Command::new("/bin/sh")
+            .args(["-c", &format!("kill -STOP {pid}")])
+            .status();
+        assert!(stop.unwrap().success());
+    }
+
     /// Run a client command against the upstream of this stage.
     fn call(&self, supervisor: &str, words: &[&str], flags: &[&str]) -> Output {
+        self.call_within("30", supervisor, words, flags)
+    }
+
+    /// Run a client command that gives each JSON-RPC request up to `limit`.
+    fn call_within(&self, limit: &str, supervisor: &str, words: &[&str], flags: &[&str]) -> Output {
         let mut child = self
             .nus(supervisor)
+            .env("NUSAGE_REQUEST_TIMEOUT", limit)
             .args(words)
             .args(["--transport", "stdio", "--target", "/bin/sh"])
             .args(["--args-json", &self.args])
@@ -184,6 +201,70 @@ fn the_endpoint_of_a_killed_bridge_is_passed_over() {
         stderr.contains("`pitchfork supervisor status` is not running"),
         "{stderr}"
     );
+}
+
+#[test]
+fn a_bridge_that_hangs_is_given_up() {
+    let mut stage = Stage::new("mcp", SHELF);
+    stage.start_bridge();
+    stage.suspend_bridge();
+    let output = stage.call("auto", &["mcp", "read-resource"], &["--uri", "book://a"]);
+    assert!(printed(&output).contains("book://a"));
+
+    // A call that ran out of time may have run, so it fails, but the next one passes the bridge over.
+    let mut stage = Stage::new("rpc", COUNTER);
+    stage.start_bridge();
+    stage.suspend_bridge();
+    let count = ["--method", "count"];
+    let output = stage.call_within("500ms", "auto", &["rpc", "call"], &count);
+    assert!(!output.status.success(), "{output:?}");
+    let output = stage.call("auto", &["rpc", "call"], &count);
+    assert_eq!(printed(&output), "1\n");
+}
+
+#[test]
+fn a_bridge_that_runs_without_pitchfork_is_listed_and_closed() {
+    let mut stage = Stage::new("rpc", COUNTER);
+    stage.start_bridge();
+    let count = ["--method", "count"];
+    for expected in ["1\n", "2\n"] {
+        let output = stage.call("auto", &["rpc", "call"], &count);
+        assert_eq!(printed(&output), expected);
+    }
+    let sessions = |stage: &Stage| -> Value {
+        let output = stage
+            .nus("auto")
+            .args(["rpc", "sessions"])
+            .output()
+            .unwrap();
+        serde_json::from_str(printed(&output)).unwrap()
+    };
+    let listed = sessions(&stage);
+    let pid = stage.bridge.as_ref().unwrap().id();
+    assert_eq!(listed[0]["pid"], json!(pid), "{listed}");
+    assert_eq!(listed[0]["status"], "unsupervised", "{listed}");
+
+    let close = |filter: &str| {
+        let mut nus = stage.nus("auto");
+        nus.args(["rpc", "close"]).args(["--filter", filter]);
+        printed(&nus.output().unwrap()).to_owned()
+    };
+    assert_eq!(close("no such session"), "0\n");
+    assert_eq!(close("/bin/sh"), "1\n");
+    let ended = stage.bridge.take().unwrap().wait().unwrap();
+    assert!(ended.success(), "{ended}");
+    assert_eq!(sessions(&stage), json!([]));
+    assert!(!stage.endpoint_file().exists());
+}
+
+#[test]
+fn a_server_that_runs_for_one_notification_gets_to_act_on_it() {
+    let slow = "/bin/sleep 0.3; read -r line; printf %s \"$line\" >got";
+    let stage = Stage::new("rpc", slow);
+    let output = stage.call("inprocess", &["rpc", "notify"], &["--method", "remember"]);
+    assert_eq!(printed(&output), "");
+    let got = std::fs::read_to_string(stage.dir.join("got")).unwrap();
+    assert!(got.contains(r#""method":"remember""#), "{got}");
 }
 
 #[test]

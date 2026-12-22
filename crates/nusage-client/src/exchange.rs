@@ -3,6 +3,8 @@
 //! A request goes to a bridge that was there a moment ago, without asking first whether it still is.
 //! Sending it again after a failure is safe only when the bridge cannot have run it, or when running it twice changes nothing, so every bridge request goes through [`exchange`], which settles that in one place.
 
+use std::time::Duration;
+
 use bytes::Bytes;
 use reqwest::header::HeaderMap;
 use reqwest::{Method, StatusCode};
@@ -13,11 +15,13 @@ use crate::bridge::{BRIDGE_MARKER_HEADER, BRIDGE_REFUSED_HEADER};
 /// What is known about the request of a failed exchange.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fate {
-    /// The bridge never ran it: nothing accepted the connection, the bridge turned it away, or something else answered on its port.
+    /// The bridge never ran it: nothing accepted the connection, or a bridge turned it away.
     NotRun,
-    /// The bridge may have run it and went away before saying so.
+    /// It may have run: the bridge went away or stopped responding, or something else answered on its port.
     Unknown,
-    /// The bridge is there and has the request: it answered, or was still working on it when the time ran out.
+    /// No answer came in the time that the request had, so the bridge is working on it, or hangs.
+    Unanswered,
+    /// The bridge is there and answered.
     Received,
 }
 
@@ -64,7 +68,7 @@ impl Replay {
         match fate {
             Fate::NotRun => true,
             Fate::Unknown => self == Self::Safe,
-            Fate::Received => false,
+            Fate::Unanswered | Fate::Received => false,
         }
     }
 }
@@ -130,7 +134,9 @@ pub(crate) fn bears_marker(headers: &HeaderMap, kind: &str) -> bool {
 fn fate_of_error(error: &reqwest::Error) -> Fate {
     if error.is_connect() {
         Fate::NotRun
-    } else if error.is_timeout() || error.is_builder() {
+    } else if error.is_timeout() {
+        Fate::Unanswered
+    } else if error.is_builder() {
         Fate::Received
     } else {
         Fate::Unknown
@@ -149,9 +155,47 @@ fn fate_of_answer(status: StatusCode, headers: &HeaderMap) -> Fate {
     }
 }
 
+/// How long a bridge may take over a request before it has to show that it responds at all.
+const PATIENCE: Duration = Duration::from_secs(1);
+/// How long it has to show that.
+/// It is generous, so that a busy machine does not pass for a bridge that hangs.
+const SIGN_OF_LIFE: Duration = Duration::from_secs(3);
+
+/// Wait for the outcome of a request to `peer`, however long that takes, unless the bridge hangs.
+///
+/// Nobody asked for its health before sending, so a bridge that accepts requests and never gets to them would otherwise keep the caller waiting for good.
+pub(crate) async fn while_responsive<T>(
+    peer: &BridgePeer<'_>,
+    outcome: impl Future<Output = Result<T, Failure>>,
+) -> Result<T, Failure> {
+    let mut outcome = std::pin::pin!(outcome);
+    if let Ok(outcome) = tokio::time::timeout(PATIENCE, &mut outcome).await {
+        return outcome;
+    }
+    // Whatever it says about its health, a bridge that answers has not hung.
+    let sign_of_life = peer
+        .request(Method::GET, "/health")
+        .timeout(SIGN_OF_LIFE)
+        .send();
+    let sign_of_life = tokio::select! {
+        biased;
+        outcome = &mut outcome => return outcome,
+        answer = sign_of_life => answer,
+    };
+    match sign_of_life {
+        Ok(_) => outcome.await,
+        Err(_) => Err(Failure {
+            fate: Fate::Unknown,
+            error: Error::Http(
+                "the bridge stopped responding, so it is unknown whether the request ran".into(),
+            ),
+        }),
+    }
+}
+
 /// Send `request` and read the whole answer.
 ///
-/// `kind` is the bridge expected on the port when nothing has confirmed that it is still there: an answer without its marker comes from whatever took the port over, so the bridge never saw the request.
+/// `kind` is the bridge expected on the port when nothing has confirmed that it is still there: an answer without its marker comes from whatever took the port over.
 pub(crate) async fn exchange(
     request: reqwest::RequestBuilder,
     kind: Option<&str>,
@@ -167,8 +211,13 @@ pub(crate) async fn exchange(
     if let Some(kind) = kind
         && !bears_marker(&headers, kind)
     {
+        // Another bridge would have turned the token away, but any other program may have acted on the request.
+        let fate = match fate_of_answer(status, &headers) {
+            Fate::NotRun => Fate::NotRun,
+            _ => Fate::Unknown,
+        };
         return Err(Failure {
-            fate: Fate::NotRun,
+            fate,
             error: describe(format!(
                 "HTTP {status} from something other than a `{kind}` bridge"
             )),
@@ -221,20 +270,21 @@ mod tests {
         for replay in [Replay::Safe, Replay::Never] {
             assert!(replay.allows(Fate::NotRun));
             assert!(!replay.allows(Fate::Received));
+            assert!(!replay.allows(Fate::Unanswered));
         }
         assert!(Replay::Safe.allows(Fate::Unknown));
         assert!(!Replay::Never.allows(Fate::Unknown));
     }
 
     #[tokio::test]
-    async fn a_time_limit_means_that_the_bridge_is_still_there() {
+    async fn a_request_that_ran_out_of_time_is_not_sent_again() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         // The connection waits to be accepted, so the request gets no answer.
         let request = BridgePeer::confirmed(&url, None)
             .request(Method::GET, "/")
-            .timeout(std::time::Duration::from_millis(50));
+            .timeout(Duration::from_millis(50));
         let failure = exchange(request, None, Error::Http).await.err().unwrap();
-        assert_eq!(failure.fate, Fate::Received);
+        assert_eq!(failure.fate, Fate::Unanswered);
     }
 }

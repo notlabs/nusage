@@ -121,7 +121,7 @@ pub fn extract_from_args(args: &CliArgs) -> Result<Transformed, String> {
         };
         let pool = ClientPool::one_shot().map_err(|e| e.to_string())?;
         let intro = pool
-            .block_on(pool.mcp_introspect(&target))
+            .block_on(pool.mcp_catalog(&target))
             .map_err(|e| e.to_string())?;
         pool.block_on(pool.close_in_process());
         Catalog {

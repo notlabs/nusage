@@ -1,6 +1,7 @@
 //! Protocol-client runtime shared by `nus` CLI commands, `nu_plugin_nus`, `nus bridge`, and live schema extractors (`mcp-usage`, `proto-usage`).
 //!
-//! Stateful stdio/WebSocket targets (MCP stdio, WebMCP over CDP, JSON-RPC/ACP/CDP stdio/WS, WebSocket) are routed through self-expiring [`bridge`] daemons supervised by Pitchfork ([`pitchfork`]) whenever Pitchfork's supervisor is running — so shells, subshells, `usage complete-word` / `mount`, `mise` tasks, and agents all share one supervised session with `pitchfork list`/`logs`/`stop` and clean idle expiration.
+//! Stateful stdio/WebSocket targets (MCP stdio, WebMCP over CDP, JSON-RPC/ACP/CDP stdio/WS, WebSocket) are routed through self-expiring [`bridge`] daemons.
+//! A bridge that is already running gets requests directly, and Pitchfork ([`pitchfork`]) starts the others whenever its supervisor is running — so shells, subshells, `usage complete-word` / `mount`, `mise` tasks, and agents all share one supervised session with `pitchfork list`/`logs`/`stop` and clean idle expiration.
 //!
 //! Stateless CPU codecs (`proto` descriptor caches) and pooled HTTP/2 `tonic` gRPC channels stay fast in-process inside `nu_plugin_nus`, and `NUSAGE_SUPERVISOR=inprocess` (or environments without Pitchfork) falls back cleanly to the in-process pools.
 
@@ -28,17 +29,17 @@ use serde_json::value::RawValue;
 use tokio::runtime::{Builder, Runtime};
 
 use crate::bridge::{
-    BridgeEndpoint, KdlRenderer, WsSendRequest, bearer_headers, fetch_mcp_catalog_through,
-    fetch_usage_kdl_through, ws_recv_through, ws_send_through,
+    BridgeEndpoint, KdlRenderer, WsSendRequest, fetch_mcp_catalog_through, fetch_usage_kdl_through,
+    ws_recv_through, ws_send_through,
 };
-use crate::exchange::{BridgePeer, Failure, Fate, Replay};
+use crate::exchange::{BridgePeer, Failure, Fate, Replay, while_responsive};
 use crate::jsonrpc::{HttpPeer, RpcEvent, RpcStreamItem, StreamedCall, Target as RpcTarget};
 use crate::mcp::{
     Introspected, McpEvent, McpTarget, call_tool_params, complete_params, get_prompt_params,
     tool_result_to_json,
 };
 use crate::pitchfork::{
-    BridgeSpec, PitchforkSupervisor, SupervisedSession, SupervisorMode, is_running,
+    BridgeSpec, PitchforkSupervisor, SupervisedSession, SupervisorMode, takes_requests_directly,
 };
 use crate::ws::{WsFrame, WsKey};
 
@@ -364,7 +365,7 @@ impl ClientPool {
     /// The request itself would tell that the process has ended, but only after waiting for a connection where the port does not refuse one.
     fn known_bridge(&self, name: &str, kind: &str) -> Option<Arc<BridgeEndpoint>> {
         let used = self.bridges().get(name).cloned();
-        if let Some(endpoint) = used.filter(|endpoint| is_running(endpoint.pid)) {
+        if let Some(endpoint) = used.filter(|endpoint| takes_requests_directly(endpoint)) {
             return Some(endpoint);
         }
         let endpoint = Arc::new(self.supervisor.running_endpoint(name, kind)?);
@@ -385,7 +386,10 @@ impl ClientPool {
             token: endpoint.token.as_deref(),
             kind,
         };
-        let sent = send(&peer).await;
+        let sent = match kind {
+            Some(_) => while_responsive(&peer, send(&peer)).await,
+            None => send(&peer).await,
+        };
         if let Err(failure) = &sent
             && failure.fate != Fate::Received
         {
@@ -416,7 +420,14 @@ impl ClientPool {
                 .await
             {
                 Ok(result) => return Ok(Some(result)),
-                Err(failure) if !replay.allows(failure.fate) => return Err(failure.error),
+                Err(failure) if !replay.allows(failure.fate) => {
+                    if failure.fate != Fate::Received {
+                        self.supervisor
+                            .retire_unless_healthy(&name, &endpoint)
+                            .await;
+                    }
+                    return Err(failure.error);
+                }
                 Err(_) => {}
             }
         }
@@ -428,6 +439,31 @@ impl ClientPool {
         Ok(Some(
             self.send_to_bridge(&name, &endpoint, None, &send).await?,
         ))
+    }
+
+    /// List `own` sessions along with the bridges that requests go to while Pitchfork does not run.
+    async fn with_unsupervised(
+        &self,
+        mut own: Vec<SupervisedSession>,
+        kinds: &[&str],
+    ) -> Vec<SupervisedSession> {
+        if self.supervisor_mode != SupervisorMode::InProcess {
+            for kind in kinds {
+                own.extend(self.supervisor.unsupervised(kind).await);
+            }
+        }
+        own
+    }
+
+    /// Close the bridges that [`Self::with_unsupervised`] lists.
+    async fn close_unsupervised(&self, kinds: &[&str], filter: Option<&str>) -> usize {
+        let mut closed = 0;
+        if self.supervisor_mode != SupervisorMode::InProcess {
+            for kind in kinds {
+                closed += self.supervisor.close_unsupervised(kind, filter).await;
+            }
+        }
+        closed
     }
 
     // ------------------------------------------------------------------------
@@ -644,7 +680,7 @@ impl ClientPool {
         if self.uses_pitchfork_async().await? {
             self.supervisor.sessions(Some("rpc")).await
         } else {
-            Ok(self
+            let own = self
                 .rpc
                 .sessions()
                 .await
@@ -659,7 +695,8 @@ impl ClientPool {
                     idle_ms: None,
                     idle_timeout_ms: None,
                 })
-                .collect())
+                .collect();
+            Ok(self.with_unsupervised(own, &["rpc"]).await)
         }
     }
 
@@ -669,7 +706,7 @@ impl ClientPool {
         if self.uses_pitchfork_async().await? {
             Ok(self.supervisor.close(Some("rpc"), filter).await? + local)
         } else {
-            Ok(local)
+            Ok(self.close_unsupervised(&["rpc"], filter).await + local)
         }
     }
 
@@ -736,7 +773,7 @@ impl ClientPool {
         if self.uses_pitchfork_async().await? {
             self.supervisor.sessions(Some("ws")).await
         } else {
-            Ok(self
+            let own = self
                 .ws
                 .sessions()
                 .await
@@ -751,7 +788,8 @@ impl ClientPool {
                     idle_ms: None,
                     idle_timeout_ms: None,
                 })
-                .collect())
+                .collect();
+            Ok(self.with_unsupervised(own, &["ws"]).await)
         }
     }
 
@@ -761,7 +799,7 @@ impl ClientPool {
         if self.uses_pitchfork_async().await? {
             Ok(self.supervisor.close(Some("ws"), filter).await? + local)
         } else {
-            Ok(local)
+            Ok(self.close_unsupervised(&["ws"], filter).await + local)
         }
     }
 
@@ -791,29 +829,6 @@ impl ClientPool {
         }
     }
 
-    /// Ask the server behind a bridge for its catalog, past what the bridge has cached.
-    async fn introspect_through(&self, peer: &BridgePeer<'_>) -> Result<Introspected, Error> {
-        let mcp = McpTarget::Http {
-            url: format!("{}/mcp", peer.url.trim_end_matches('/')),
-            headers: bearer_headers(peer.token),
-        };
-        self.mcp.introspect(&mcp).await
-    }
-
-    /// Ask the MCP server for its tools, resources and prompts, past what its bridge has cached.
-    ///
-    /// This is a session of several requests, so it starts from a bridge whose health is confirmed, which [`SupervisorMode::Pitchfork`] needs the supervisor for.
-    pub async fn mcp_introspect(&self, target: &McpTarget) -> Result<Introspected, Error> {
-        if let Some(spec) = self.mcp_bridge(target)
-            && self.uses_pitchfork_async().await?
-        {
-            let endpoint = self.supervisor.ensure_bridge(&spec).await?;
-            let peer = BridgePeer::confirmed(&endpoint.url, endpoint.token.as_deref());
-            return self.introspect_through(&peer).await;
-        }
-        self.mcp.introspect(target).await
-    }
-
     /// Fetch a document that a bridge has cached, or make it from a new introspection when the bridge does not have it.
     async fn mcp_document<T>(
         &self,
@@ -828,10 +843,7 @@ impl ClientPool {
                     Err(failure) if failure.fate != Fate::Received && peer.kind.is_some() => {
                         Err(failure)
                     }
-                    Err(_) => match self.introspect_through(peer).await {
-                        Ok(catalog) => Ok(make(catalog)),
-                        Err(error) => Err(Failure::received(error)),
-                    },
+                    Err(_) => mcp_bridge::introspect(peer).await.map(&make),
                     fetched => fetched,
                 }
             })
@@ -1008,7 +1020,7 @@ impl ClientPool {
             list.sort_by(|a, b| a.id.cmp(&b.id));
             Ok(list)
         } else {
-            Ok(self
+            let own = self
                 .mcp
                 .sessions()
                 .await
@@ -1023,7 +1035,8 @@ impl ClientPool {
                     idle_ms: None,
                     idle_timeout_ms: None,
                 })
-                .collect())
+                .collect();
+            Ok(self.with_unsupervised(own, &["mcp", "webmcp"]).await)
         }
     }
 
@@ -1035,7 +1048,8 @@ impl ClientPool {
             let _ = self.mcp.close(filter).await;
             Ok(count)
         } else {
-            Ok(self.mcp.close(filter).await)
+            let local = self.mcp.close(filter).await;
+            Ok(self.close_unsupervised(&["mcp", "webmcp"], filter).await + local)
         }
     }
 }

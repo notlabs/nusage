@@ -20,6 +20,7 @@ use tokio::process::{ChildStdout, Command};
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_util::sync::CancellationToken;
 
 use crate::Error;
 use crate::exchange::{BridgePeer, Failure, Reply, exchange};
@@ -145,6 +146,15 @@ pub enum RpcStreamItem {
 }
 
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, Error>>>>>;
+/// The pipes to and from a server that this process runs.
+#[derive(Clone, Default)]
+struct Pipes {
+    /// Cancelled to end the input of the server, once every message sent so far is written.
+    input: CancellationToken,
+    /// Cancelled when the server has ended its output.
+    output: CancellationToken,
+}
+
 type CloseHook = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
 /// A message on its way to the task that writes to the peer.
@@ -165,6 +175,7 @@ pub struct RpcConnection {
     event_tx: broadcast::Sender<RpcEvent>,
     alive: Arc<AtomicBool>,
     killer: CloseHook,
+    pipes: Option<Pipes>,
     omit_jsonrpc: bool,
     request_timeout: Option<Duration>,
 }
@@ -215,8 +226,18 @@ impl RpcConnection {
 
         // Writer task
         let alive_w = alive.clone();
+        let pipes = Pipes::default();
+        let input = pipes.input.clone();
         tokio::spawn(async move {
-            while let Some(Outbound { message, written }) = out_rx.recv().await {
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    next = out_rx.recv() => next,
+                    () = input.cancelled() => None,
+                };
+                let Some(Outbound { message, written }) = next else {
+                    break;
+                };
                 let Ok(body) = serde_json::to_vec(&message) else {
                     continue;
                 };
@@ -251,7 +272,9 @@ impl RpcConnection {
         let next_seq_r = next_seq.clone();
         let event_tx_r = event_tx.clone();
         let alive_r = alive.clone();
+        let output = pipes.output.clone();
         tokio::spawn(async move {
+            let _ended = output.drop_guard();
             let mut reader = BufReader::new(stdout);
             let close_reason = loop {
                 match read_stdio_frame(&mut reader, framing).await {
@@ -278,6 +301,7 @@ impl RpcConnection {
             event_tx,
             alive,
             killer: Arc::new(Mutex::new(Some(killer))),
+            pipes: Some(pipes),
             omit_jsonrpc: false,
             request_timeout,
         })
@@ -405,6 +429,7 @@ impl RpcConnection {
             event_tx,
             alive,
             killer: Arc::new(Mutex::new(Some(killer))),
+            pipes: None,
             omit_jsonrpc: omit_jsonrpc || is_cdp_ws_url(url),
             request_timeout,
         })
@@ -1233,6 +1258,25 @@ impl RpcPool {
         out
     }
 
+    /// Close every session, after giving each server that this process runs up to `limit` to act on what it was sent.
+    ///
+    /// A server that is killed right after a notification may not even have read it.
+    pub async fn finish(&self, limit: Duration) {
+        let pipes: Vec<Pipes> = {
+            let conns = self.conns.lock().await;
+            conns
+                .values()
+                .filter_map(|conn| conn.pipes.clone())
+                .collect()
+        };
+        for pipes in &pipes {
+            pipes.input.cancel();
+        }
+        let ended = pipes.iter().map(|pipes| pipes.output.cancelled());
+        let _ = tokio::time::timeout(limit, futures_util::future::join_all(ended)).await;
+        self.close(None).await;
+    }
+
     /// Close all pooled sessions (or those matching a substring filter).
     pub async fn close(&self, filter: Option<&str>) -> usize {
         let removed: Vec<RpcConnection> = {
@@ -1597,6 +1641,7 @@ mod tests {
             event_tx: event_tx.clone(),
             alive: Arc::new(AtomicBool::new(true)),
             killer: Arc::new(Mutex::new(None)),
+            pipes: None,
             omit_jsonrpc: false,
             request_timeout: Some(Duration::from_secs(5)),
         };
@@ -1657,6 +1702,7 @@ mod tests {
             event_tx,
             alive: Arc::new(AtomicBool::new(true)),
             killer: Arc::new(Mutex::new(None)),
+            pipes: None,
             omit_jsonrpc: false,
             request_timeout: Some(Duration::from_secs(5)),
         };

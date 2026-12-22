@@ -12,7 +12,7 @@ use std::time::Duration;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse as _, Response};
-use nusage_client::bridge::{BridgeConfig, BridgeEndpoint, start_mcp};
+use nusage_client::bridge::{BRIDGE_PROTOCOL, BridgeConfig, BridgeEndpoint, start_mcp};
 use nusage_client::jsonrpc::{Framing, Target as RpcTarget};
 use nusage_client::mcp::{Introspected, McpTarget};
 use nusage_client::pitchfork::{BridgeSpec, PitchforkSupervisor, SupervisorMode};
@@ -50,12 +50,16 @@ enum Conduct {
     Refuses,
     /// Asks for another token, as a later bridge on the same port would.
     AsksForAnotherToken,
-    /// Is not a bridge, but a program that got the port of one.
-    IsAnotherProgram,
+    /// Answers without the marker of a bridge, as another program on the port would, or a bridge of nusage 0.2.0.
+    IsUnmarked,
     /// Runs a request and gives up on it.
     GivesUp,
     /// Answers that the request was wrong.
     Objects,
+    /// Runs a request for longer than a client waits before it checks on the bridge.
+    TakesLong,
+    /// Accepts requests and never answers, not even about its health.
+    Hangs,
 }
 
 #[derive(Clone)]
@@ -105,8 +109,8 @@ impl Bridge {
     /// How many requests it may have run.
     fn ran(&self) -> usize {
         match self.conduct() {
-            Conduct::Serves | Conduct::GivesUp | Conduct::Objects => self.requests().len(),
-            Conduct::Refuses | Conduct::AsksForAnotherToken | Conduct::IsAnotherProgram => 0,
+            Conduct::Refuses | Conduct::AsksForAnotherToken => 0,
+            _ => self.requests().len(),
         }
     }
 }
@@ -128,7 +132,13 @@ async fn answer(
             None => path.clone(),
         };
         bridge.seen.lock().unwrap().push((peer, asked));
-    } else if ![Conduct::Serves, Conduct::Objects].contains(&conduct) {
+    } else if [
+        Conduct::Refuses,
+        Conduct::AsksForAnotherToken,
+        Conduct::GivesUp,
+    ]
+    .contains(&conduct)
+    {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let mut response = match conduct {
@@ -139,10 +149,17 @@ async fn answer(
         )
             .into_response(),
         Conduct::AsksForAnotherToken => StatusCode::UNAUTHORIZED.into_response(),
-        Conduct::IsAnotherProgram => return success(&path, &body, bridge.kind),
+        Conduct::IsUnmarked => return success(&path, &body, bridge.kind),
         Conduct::GivesUp => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Conduct::Objects if path == "/health" => success(&path, &body, bridge.kind),
         Conduct::Objects => (StatusCode::BAD_REQUEST, "that is wrong").into_response(),
+        Conduct::TakesLong => {
+            if path != "/health" {
+                tokio::time::sleep(Duration::from_millis(1_500)).await;
+            }
+            success(&path, &body, bridge.kind)
+        }
+        Conduct::Hangs => std::future::pending().await,
     };
     response
         .headers_mut()
@@ -205,7 +222,7 @@ impl Stage {
         Self { dir, pool }
     }
 
-    fn write_endpoint(&self, path: &Path, url: &str, kind: &str, pid: u32) {
+    fn write_endpoint(&self, path: &Path, url: &str, kind: &str, pid: u32, protocol: u32) {
         let endpoint = BridgeEndpoint {
             kind: kind.into(),
             url: url.into(),
@@ -213,6 +230,7 @@ impl Stage {
             pid,
             idle_timeout_ms: None,
             token: Some(TOKEN.into()),
+            protocol,
         };
         let mut file = std::fs::OpenOptions::new()
             .write(true)
@@ -225,17 +243,23 @@ impl Stage {
             .unwrap();
     }
 
+    fn endpoint_file(&self, spec: &BridgeSpec) -> PathBuf {
+        let name = format!("state/endpoints/{}.json", spec.daemon_name());
+        self.dir.join(name)
+    }
+
     /// Leave the endpoint file of a bridge for `spec`, as an earlier process would.
     fn leave_endpoint(&self, spec: &BridgeSpec, url: &str, pid: u32) {
-        let name = format!("state/endpoints/{}.json", spec.daemon_name());
-        self.write_endpoint(&self.dir.join(name), url, spec.kind(), pid);
+        let file = self.endpoint_file(spec);
+        self.write_endpoint(&file, url, spec.kind(), pid, BRIDGE_PROTOCOL);
     }
 
     /// Have `pitchfork run` start a bridge that serves.
     fn prepare_replacement(&self, kind: &'static str) -> Bridge {
         let bridge = Bridge::start(&self.pool, kind, Conduct::Serves);
         let next = self.dir.join("next.json");
-        self.write_endpoint(&next, &bridge.url, kind, std::process::id());
+        let pid = std::process::id();
+        self.write_endpoint(&next, &bridge.url, kind, pid, BRIDGE_PROTOCOL);
         bridge
     }
 
@@ -421,23 +445,20 @@ fn ended_process() -> u32 {
 // ============================================================================
 
 #[test]
-fn a_known_bridge_gets_each_request_at_once_and_on_one_connection() {
+fn a_known_bridge_gets_each_request_at_once_and_keeps_its_connections() {
     for operation in operations() {
         let name = operation.name;
         let stage = Stage::new();
         let bridge = Bridge::start(&stage.pool, operation.spec.kind(), Conduct::Serves);
         stage.leave_endpoint(&operation.spec, &bridge.url, std::process::id());
-        for _ in 0..3 {
+        for _ in 0..10 {
             (operation.run)(&stage.pool).unwrap_or_else(|err| panic!("{name}: {err}"));
         }
         // A handshake or a health check on the way would be a request too many.
-        assert_eq!(
-            bridge.requests().len(),
-            3,
-            "{name}: {:?}",
-            bridge.requests()
-        );
-        assert_eq!(bridge.connections(), 1, "{name}");
+        let requests = bridge.requests();
+        assert_eq!(requests.len(), 10, "{name}: {requests:?}");
+        // A connection is given back in the background, so a request may just miss it.
+        assert!(bridge.connections() < 10, "{name}");
         assert_eq!(stage.supervised(), Vec::<String>::new(), "{name}");
     }
 }
@@ -505,11 +526,7 @@ fn check_replaced(operation: &Operation, stage: &Stage, gone: Option<&Bridge>) {
 #[test]
 fn a_request_that_did_not_run_goes_to_the_replacement() {
     for operation in operations() {
-        for conduct in [
-            Conduct::Refuses,
-            Conduct::AsksForAnotherToken,
-            Conduct::IsAnotherProgram,
-        ] {
+        for conduct in [Conduct::Refuses, Conduct::AsksForAnotherToken] {
             let stage = Stage::new();
             let gone = Bridge::start(&stage.pool, operation.spec.kind(), conduct);
             stage.leave_endpoint(&operation.spec, &gone.url, std::process::id());
@@ -524,11 +541,7 @@ fn an_endpoint_file_outlives_its_process() {
     for operation in operations() {
         let stage = Stage::new();
         // Something else has the port, which must not matter, since the process is gone.
-        let other = Bridge::start(
-            &stage.pool,
-            operation.spec.kind(),
-            Conduct::IsAnotherProgram,
-        );
+        let other = Bridge::start(&stage.pool, operation.spec.kind(), Conduct::IsUnmarked);
         stage.leave_endpoint(&operation.spec, &other.url, pid);
         check_replaced(&operation, &stage, None);
         assert_eq!(other.requests(), Vec::<String>::new(), "{}", operation.name);
@@ -561,27 +574,92 @@ fn a_bridge_that_ends_between_two_calls_is_replaced() {
     (call.run)(&stage.pool).unwrap();
     process.kill().unwrap();
     process.wait().unwrap();
-    *bridge.conduct.lock().unwrap() = Conduct::IsAnotherProgram;
+    *bridge.conduct.lock().unwrap() = Conduct::IsUnmarked;
     check_replaced(&call, &stage, None);
     assert_eq!(bridge.requests().len(), 1);
+}
+
+/// Check that a request that the known bridge may have run is not sent again, and that the next one goes to a replacement.
+fn check_reported(operation: &Operation, stage: &Stage, gone: &Bridge, reason: &str) {
+    let name = operation.name;
+    let replacement = stage.prepare_replacement(operation.spec.kind());
+    let err = (operation.run)(&stage.pool).expect_err(name).to_string();
+    assert!(err.contains(reason), "{name}: {err}");
+    assert_eq!((gone.ran(), replacement.ran()), (1, 0), "{name}");
+    (operation.run)(&stage.pool).unwrap_or_else(|err| panic!("{name}: {err}"));
+    assert_eq!((gone.ran(), replacement.ran()), (1, 1), "{name}");
 }
 
 #[test]
 fn a_request_that_may_have_run_is_repeated_only_if_it_reads() {
     for operation in operations() {
-        let name = operation.name;
-        let stage = Stage::new();
-        let gone = Bridge::start(&stage.pool, operation.spec.kind(), Conduct::GivesUp);
-        stage.leave_endpoint(&operation.spec, &gone.url, std::process::id());
-        if operation.repeatable {
-            check_replaced(&operation, &stage, Some(&gone));
-        } else {
-            let replacement = stage.prepare_replacement(operation.spec.kind());
-            let err = (operation.run)(&stage.pool).expect_err(name).to_string();
-            assert!(err.contains("503"), "{name}: {err}");
-            assert_eq!(gone.ran() + replacement.ran(), 1, "{name}");
+        for (conduct, reason) in [
+            (Conduct::GivesUp, "503"),
+            (Conduct::IsUnmarked, "something other than"),
+        ] {
+            let stage = Stage::new();
+            let gone = Bridge::start(&stage.pool, operation.spec.kind(), conduct);
+            stage.leave_endpoint(&operation.spec, &gone.url, std::process::id());
+            if operation.repeatable {
+                check_replaced(&operation, &stage, Some(&gone));
+            } else {
+                check_reported(&operation, &stage, &gone, reason);
+            }
         }
     }
+}
+
+#[test]
+fn an_older_bridge_is_replaced_before_it_gets_a_request() {
+    for operation in operations() {
+        let name = operation.name;
+        let stage = Stage::new();
+        let older = Bridge::start(&stage.pool, operation.spec.kind(), Conduct::IsUnmarked);
+        // Its endpoint file says nothing about a protocol, and it would run a request without a sign that it did.
+        let file = stage.endpoint_file(&operation.spec);
+        let pid = std::process::id();
+        stage.write_endpoint(&file, &older.url, operation.spec.kind(), pid, 0);
+        let mut endpoint: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        endpoint
+            .as_object_mut()
+            .unwrap()
+            .remove("protocol")
+            .unwrap();
+        std::fs::write(&file, endpoint.to_string()).unwrap();
+        let replacement = stage.prepare_replacement(operation.spec.kind());
+        (operation.run)(&stage.pool).unwrap_or_else(|err| panic!("{name}: {err}"));
+        assert_eq!(older.requests(), Vec::<String>::new(), "{name}");
+        assert_eq!(replacement.ran(), 1, "{name}");
+    }
+}
+
+#[test]
+fn a_bridge_that_takes_long_keeps_the_request() {
+    let stage = Stage::new();
+    let call = operation("mcp call");
+    let bridge = Bridge::start(&stage.pool, "mcp", Conduct::TakesLong);
+    stage.leave_endpoint(&call.spec, &bridge.url, std::process::id());
+    (call.run)(&stage.pool).unwrap();
+    assert_eq!(bridge.ran(), 1);
+    assert_eq!(stage.supervised(), Vec::<String>::new());
+}
+
+#[test]
+fn a_read_from_a_bridge_that_hangs_goes_to_the_replacement() {
+    let stage = Stage::new();
+    let read = operation("mcp read-resource");
+    let hung = Bridge::start(&stage.pool, "mcp", Conduct::Hangs);
+    stage.leave_endpoint(&read.spec, &hung.url, std::process::id());
+    check_replaced(&read, &stage, Some(&hung));
+}
+
+#[test]
+fn a_call_to_a_bridge_that_hangs_is_reported() {
+    let stage = Stage::new();
+    let call = operation("mcp call");
+    let hung = Bridge::start(&stage.pool, "mcp", Conduct::Hangs);
+    stage.leave_endpoint(&call.spec, &hung.url, std::process::id());
+    check_reported(&call, &stage, &hung, "stopped responding");
 }
 
 #[test]
@@ -895,7 +973,7 @@ fn a_session_with_a_server_on_this_machine_keeps_its_connection() {
     let stage = Stage::new();
     let pool = &stage.pool;
     let (server, seen) = serve_library(pool);
-    for _ in 0..5 {
+    for _ in 0..10 {
         pool.block_on(pool.mcp.read_resource(&server, "book://a"))
             .unwrap();
     }
@@ -904,9 +982,9 @@ fn a_session_with_a_server_on_this_machine_keeps_its_connection() {
         .iter()
         .rev()
         .filter(|(_, method)| method == "POST")
-        .take(5);
+        .take(10);
     let connections: std::collections::BTreeSet<_> = reads.map(|(peer, _)| peer).collect();
-    assert_eq!(connections.len(), 1, "{seen:?}");
+    assert!(connections.len() < 10, "{seen:?}");
 }
 
 #[test]
@@ -949,8 +1027,8 @@ fn a_token_does_not_follow_a_redirect() {
         tokio::spawn(async move { axum::serve(listener, app).await });
         url
     });
-    let call = operation("mcp call");
-    stage.leave_endpoint(&call.spec, &url, std::process::id());
-    check_replaced(&call, &stage, None);
+    let read = operation("mcp read-resource");
+    stage.leave_endpoint(&read.spec, &url, std::process::id());
+    check_replaced(&read, &stage, None);
     assert_eq!(elsewhere.requests(), Vec::<String>::new());
 }

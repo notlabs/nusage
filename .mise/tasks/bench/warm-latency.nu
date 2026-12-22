@@ -79,7 +79,11 @@ let builds = [
     {name: baseline, dir: ($usage.args.baseline | path expand)}
     {name: candidate, dir: $candidate}
 ] | each {|build|
-    let build = $build | insert state ($work | path join $build.name) | insert namespace $"nusage-bench-($build.name)-($nu.pid)"
+    $build | insert state ($work | path join $build.name) | insert namespace $"nusage-bench-($build.name)-($nu.pid)"
+}
+
+def start-mcp-bridge [upstream: path]: record -> record {
+    let build = $in
     with-env (bridge-env $build) {
         ^($build.dir | path join nus) mcp read-resource --transport stdio --target $upstream --args-json '["mcp"]' --uri echo://small | ignore
     }
@@ -110,7 +114,11 @@ def measure [builds: table, shared: record, rounds: int, calls: int]: nothing ->
     } | flatten
 }
 
+# Pitchfork starts a bridge in the caller's directory and through mise, which in this project would
+# first bring its dependencies up to date.
+cd $work
 let measured = try {
+    let builds = $builds | each { start-mcp-bridge $upstream }
     {samples: (measure $builds $shared ($usage.flags.rounds | into int) ($usage.flags.calls | into int))}
 } catch {|err|
     {error: $err.rendered}
@@ -123,6 +131,7 @@ for build in $builds {
     }
 }
 job kill $ws_server
+cd $root
 rm --recursive $work
 if $measured.error? != null { error make --unspanned {msg: $measured.error} }
 

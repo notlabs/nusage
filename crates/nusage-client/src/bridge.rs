@@ -62,6 +62,12 @@ use crate::ws::{WsFrame, WsKey, WsPool};
 /// Callback projecting an introspected MCP catalog into self-contained Usage KDL for `/usage.kdl`.
 pub type KdlRenderer = Arc<dyn Fn(&Introspected) -> String + Send + Sync>;
 
+/// The version of what a bridge promises to clients that send it requests without asking for its health first.
+///
+/// A bridge of version 1 marks every answer as its own, and says so when it did not run a request.
+/// Raise it when clients come to rely on something that bridges which are already running do not do.
+pub const BRIDGE_PROTOCOL: u32 = 1;
+
 /// Metadata written to `--endpoint-file` and stdout once a bridge is bound and ready.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BridgeEndpoint {
@@ -73,6 +79,9 @@ pub struct BridgeEndpoint {
     pub idle_timeout_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    /// The [`BRIDGE_PROTOCOL`] of the bridge, or 0 for one that is too old to say.
+    #[serde(default)]
+    pub protocol: u32,
 }
 
 /// Configuration common to every bridge mode.
@@ -897,6 +906,7 @@ pub async fn start_mcp(
         pid: std::process::id(),
         idle_timeout_ms: config.idle_timeout.map(|d| d.as_millis() as u64),
         token: token.clone(),
+        protocol: BRIDGE_PROTOCOL,
     };
     if let Some(ref path) = config.endpoint_file {
         write_endpoint_file(path, &endpoint)?;
@@ -1563,6 +1573,7 @@ pub async fn start_webmcp(
         pid: std::process::id(),
         idle_timeout_ms: config.idle_timeout.map(|d| d.as_millis() as u64),
         token: token.clone(),
+        protocol: BRIDGE_PROTOCOL,
     };
     if let Some(ref path) = config.endpoint_file {
         write_endpoint_file(path, &endpoint)?;
@@ -1961,6 +1972,7 @@ pub async fn start_rpc(target: RpcTarget, config: BridgeConfig) -> Result<Runnin
         pid: std::process::id(),
         idle_timeout_ms: config.idle_timeout.map(|d| d.as_millis() as u64),
         token: token.clone(),
+        protocol: BRIDGE_PROTOCOL,
     };
     if let Some(ref path) = config.endpoint_file {
         write_endpoint_file(path, &endpoint)?;
@@ -2247,6 +2259,7 @@ pub async fn start_ws(key: WsKey, config: BridgeConfig) -> Result<RunningBridge,
         pid: std::process::id(),
         idle_timeout_ms: config.idle_timeout.map(|d| d.as_millis() as u64),
         token: token.clone(),
+        protocol: BRIDGE_PROTOCOL,
     };
     if let Some(ref path) = config.endpoint_file {
         write_endpoint_file(path, &endpoint)?;

@@ -6,6 +6,7 @@
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use nusage_client::ClientPool;
 use nusage_client::bridge::{
@@ -403,6 +404,8 @@ impl Run for RpcNotify {
             self.session_id.as_deref(),
         ))
         .map_err(|e| e.to_string())?;
+        // Without a bridge, the server runs for this message only, and has yet to act on it.
+        pool.block_on(pool.rpc.finish(Duration::from_secs(2)));
         pool.block_on(pool.close_in_process());
         Ok(())
     }

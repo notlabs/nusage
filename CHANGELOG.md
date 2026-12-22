@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Built-in `nus` commands and aliases take precedence over local filenames. Use an explicit path to run a script with the same name.
 - `nus mcp`, `nus rpc` and `nus ws` send a request straight to a bridge that is already running, instead of checking Pitchfork and the bridge first. If the bridge is gone, a new one starts and gets the request. A tool call, message or other request that may already have run is reported as failed and is never sent twice.
 - Requests to bridges no longer go through `HTTP_PROXY`.
+- While Pitchfork is not running, `sessions` and `close` of `nus mcp`, `nus rpc` and `nus ws` also cover the bridges that still run.
+- `nus rpc notify` without a bridge waits up to two seconds for the server to act on the message, instead of killing it at once.
 
 ## [0.2.0](https://github.com/notlabs/nusage/compare/v0.1.1...v0.2.0) - 2026-12-17
 
