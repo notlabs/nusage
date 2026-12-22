@@ -152,3 +152,15 @@ def "root mise changes select every project" [] {
         assert equal (selected $result) ($graph | get id | sort)
     }
 }
+
+@test
+def "toolchain and shared Cargo task changes select the checks of every crate" [] {
+    for file in [.mise/conf.d/rust.toml graph/cargo/tasks.toml] {
+        isolated $file {|_| append-file $file "\n# acceptance\n" } {|result, graph|
+            let crates = $graph | where id =~ '^cargo:' | get root
+            assert ($crates | is-not-empty)
+            let tasks = $result.tasks | get name
+            assert equal ($crates | where {|root| $"//($root):check" not-in $tasks }) []
+        }
+    }
+}

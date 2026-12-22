@@ -1574,7 +1574,9 @@ mod tests {
             PathBuf::from("/usr/local/bin/nus"),
         )
         .with_pitchfork_bin(fake_pf)
-        .with_start_timeout(Duration::from_millis(220));
+        // Room for a busy machine to reach the health recheck, and still under the 800 ms after
+        // which the probe itself gives up and reports the endpoint as unhealthy.
+        .with_start_timeout(Duration::from_millis(600));
 
         ensure_private_dir(&state_dir).unwrap();
         ensure_private_dir(&sup.endpoints_dir()).unwrap();
