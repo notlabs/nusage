@@ -1,6 +1,6 @@
 #!/usr/bin/env nus
 #MISE description="Build the workspace and copy its binaries into target/install/bin"
-#MISE sources=["Cargo.toml", "Cargo.lock", ".cargo/**", "rust-toolchain.toml", "crates/**"]
+#MISE sources=["Cargo.toml", "Cargo.lock", ".cargo/**", ".mise/conf.d/rust.toml", "crates/**"]
 #MISE outputs=["target/install/bin/*"]
 #MISE cache={enabled=false}
 # MBX makes target a symlink; mise cannot archive outputs through it.
