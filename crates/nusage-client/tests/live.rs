@@ -381,7 +381,8 @@ fn rpc_bridge_preserves_state_over_http_and_expires_on_idle() {
             target,
             BridgeConfig {
                 listen: "127.0.0.1:0".into(),
-                idle_timeout: Some(Duration::from_millis(350)),
+                // Longer than a busy machine can take between two calls.
+                idle_timeout: Some(Duration::from_secs(2)),
                 endpoint_file: Some(ep_file.clone()),
                 handle_signals: false,
                 require_auth: true,
@@ -6723,21 +6724,29 @@ fn mcp_client_handler_receives_progress_list_changed_resource_templates_and_oaut
         .unwrap();
     assert_eq!(res["bumped"], json!(true));
 
-    let events = pool.block_on(pool.mcp.events(&target));
+    // The client handles notifications beside the call, so its result can arrive before either
+    // of them, and they can be recorded in any order.
+    let progress =
+        |e: &McpEvent| matches!(e, McpEvent::Progress { message: Some(m), .. } if m == "halfway");
+    let list_changed =
+        |e: &McpEvent| matches!(e, McpEvent::ListChanged { list } if list == "tools");
+    let events = pool.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let events = pool.mcp.events(&target).await;
+            let both = events.iter().any(progress) && events.iter().any(list_changed);
+            if both || tokio::time::Instant::now() >= deadline {
+                break events;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
     assert!(
-        events.iter().any(|e| matches!(
-            e,
-            McpEvent::Progress {
-                message: Some(m),
-                ..
-            } if m == "halfway"
-        )),
+        events.iter().any(progress),
         "expected progress event, got: {events:?}"
     );
     assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, McpEvent::ListChanged { list } if list == "tools")),
+        events.iter().any(list_changed),
         "expected tools list_changed event, got: {events:?}"
     );
 

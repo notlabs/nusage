@@ -1,0 +1,11 @@
+# Loaded by `MISE_ENV=release`, which release.yml sets for the job that builds the binaries.
+# That job installs only the locked Rust toolchain and builds nusage from the checkout.
+
+# The `nus` step builds this checkout with a released nusage, which not every platform has.
+# On Windows each shim runs through `mise exec`, so a plain `cargo` would start it.
+[deps]
+disable = ["nus"]
+
+# For the same reason, `cargo` there must not install the rest of the development tools.
+[settings]
+exec_auto_install = false

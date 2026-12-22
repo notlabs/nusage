@@ -21,7 +21,11 @@ runs:
       run: mise --cd "$GITHUB_WORKSPACE" run --force --no-deps --raw //graph:assemble "$GITHUB_WORKSPACE"
     - shell: bash
       run: mise tasks ls --all
+    # Installing loads the environment once per project, and the hook would assemble the graph
+    # each time. The steps above already assembled and loaded it.
     - uses: jdx/mise-action@6be3c7ed4c21d4f76b208d351d95aac273ebb76d # v5.2.4
+      env:
+        NUSAGE_GRAPH_ACTIVE: "1"
       with:
         auto_update: true
         minimum_release_age: 0s
