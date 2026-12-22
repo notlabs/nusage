@@ -2,6 +2,7 @@
 #![cfg(unix)]
 
 use std::io::Write as _;
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -40,6 +41,7 @@ struct Stage {
     _temp: tempfile::TempDir,
     kind: &'static str,
     args: String,
+    connect_timeout: Option<&'static str>,
     bridge: Option<Child>,
 }
 
@@ -58,6 +60,7 @@ impl Stage {
             _temp: temp,
             kind,
             args,
+            connect_timeout: None,
             bridge: None,
         }
     }
@@ -92,7 +95,12 @@ impl Stage {
             .env("NUSAGE_SUPERVISOR", supervisor)
             // Nothing listens there, so a request to a bridge that went by the proxy would fail.
             .env("HTTP_PROXY", "http://127.0.0.1:9")
-            .env("NUSAGE_BRIDGE_DIR", self.dir.join("state"));
+            .env("NUSAGE_BRIDGE_DIR", self.dir.join("state"))
+            .env_remove("NUSAGE_CONNECT_TIMEOUT")
+            .envs(
+                self.connect_timeout
+                    .map(|limit| ("NUSAGE_CONNECT_TIMEOUT", limit)),
+            );
         nus
     }
 
@@ -220,6 +228,72 @@ fn a_bridge_that_hangs_is_given_up() {
     assert!(!output.status.success(), "{output:?}");
     let output = stage.call("auto", &["rpc", "call"], &count);
     assert_eq!(printed(&output), "1\n");
+}
+
+/// A port that lets nobody in: its queue is full, and nothing takes connections out of it.
+fn crowded_port() -> (TcpListener, Vec<TcpStream>) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .unwrap();
+    let port = runtime.block_on(async {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        socket.listen(1).unwrap().into_std().unwrap()
+    });
+    port.set_nonblocking(false).unwrap();
+    let address = port.local_addr().unwrap();
+    let mut queue = Vec::new();
+    while let Ok(queued) = TcpStream::connect_timeout(&address, Duration::from_millis(200)) {
+        queue.push(queued);
+        assert!(queue.len() < 100, "the queue has no end");
+    }
+    (port, queue)
+}
+
+/// Pass whatever comes to `port` on to `address`, and back.
+fn relay(port: TcpListener, address: String) {
+    for client in port.incoming().map_while(Result::ok) {
+        let Ok(server) = TcpStream::connect(&address) else {
+            continue;
+        };
+        let back = (server.try_clone().unwrap(), client.try_clone().unwrap());
+        for (mut from, mut to) in [(client, server), back] {
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut from, &mut to);
+                let _ = to.shutdown(Shutdown::Write);
+            });
+        }
+    }
+}
+
+#[test]
+fn a_bridge_that_is_slow_to_accept_gets_the_time_that_is_set() {
+    let mut stage = Stage::new("rpc", COUNTER);
+    stage.start_bridge();
+    let file = stage.endpoint_file();
+    let mut endpoint: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let url = endpoint["url"].as_str().unwrap();
+    let bridge = url.strip_prefix("http://").unwrap().to_owned();
+    let (port, queue) = crowded_port();
+    endpoint["url"] = json!(format!("http://{}", port.local_addr().unwrap()));
+    let count = |stage: &Stage| {
+        // In place, so that the file stays private.
+        std::fs::write(&file, endpoint.to_string()).unwrap();
+        stage.call("pitchfork", &["rpc", "call"], &["--method", "count"])
+    };
+
+    let output = count(&stage);
+    assert!(!output.status.success(), "{output:?}");
+
+    std::thread::spawn(move || {
+        // Longer than a bridge has by default.
+        std::thread::sleep(Duration::from_millis(1200));
+        drop(queue);
+        relay(port, bridge);
+    });
+    stage.connect_timeout = Some("20s");
+    assert_eq!(printed(&count(&stage)), "1\n");
 }
 
 #[test]

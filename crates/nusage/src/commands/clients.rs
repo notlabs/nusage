@@ -221,12 +221,14 @@ impl ClientCommands {
                 tree,
                 &["rpc", "events"],
                 vec![(Type::Nothing, Some(Type::Any))],
-            )?,
+            )?
+            .with_int_flags(&["after", "limit"])?,
             rpc_wait_event: Declared::new(
                 tree,
                 &["rpc", "wait-event"],
                 vec![(Type::Nothing, Some(Type::Any))],
-            )?,
+            )?
+            .with_int_flags(&["after", "timeout-ms"])?,
             rpc_sessions: Declared::new(
                 tree,
                 &["rpc", "sessions"],
@@ -249,7 +251,8 @@ impl ClientCommands {
                 tree,
                 &["ws", "recv"],
                 vec![(Type::Nothing, Some(Type::List(Box::new(Type::Any))))],
-            )?,
+            )?
+            .with_int_flags(&["count", "timeout-ms"])?,
             ws_sessions: Declared::new(
                 tree,
                 &["ws", "sessions"],

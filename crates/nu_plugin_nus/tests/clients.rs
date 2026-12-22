@@ -3,6 +3,7 @@
 use nu_plugin_nus::NusagePlugin;
 use nusage_client::ClientPool;
 use nusage_client::pitchfork::{PitchforkSupervisor, SupervisorMode};
+use nusage_plugin::nu_protocol::SyntaxShape;
 use nusage_plugin::test::{harness, value};
 use prost::Message;
 use prost_types::{
@@ -115,7 +116,35 @@ fn plugin_rpc_stream_and_events_capture_server_notifications() {
     );
     let buffered = value(&mut test, &events_expr).unwrap().into_list().unwrap();
     assert_eq!(buffered.len(), 1);
+    // The flags that take a number take it as one, from a literal and from a variable.
+    for (numbers, found) in [("--after 0 --limit 1", 1), ("--after 1000", 0)] {
+        let numbered = value(&mut test, &format!("{events_expr} {numbers}")).unwrap();
+        assert_eq!(numbered.into_list().unwrap().len(), found, "{numbers}");
+    }
+    let wait_expr = format!("{}*", events_expr.replace("rpc events", "rpc wait-event"));
+    let waited = format!("let limit = 5000; {wait_expr} --after 0 --timeout-ms $limit");
+    let event = value(&mut test, &waited).unwrap();
+    let method = event.get_data_by_key("method").unwrap();
+    assert_eq!(method.coerce_string().unwrap(), "session/update");
     let _ = value(&mut test, "nus rpc close").unwrap();
+}
+
+#[test]
+fn flags_that_take_a_number_are_declared_as_integers() {
+    let test = harness("nus", NusagePlugin::new().unwrap()).unwrap();
+    let state = test.engine_state();
+    for (command, flags) in [
+        ("nus rpc events", ["after", "limit"]),
+        ("nus rpc wait-event", ["after", "timeout-ms"]),
+        ("nus ws recv", ["count", "timeout-ms"]),
+    ] {
+        let id = state.find_decl(command.as_bytes(), &[]).unwrap();
+        let signature = state.get_decl(id).signature();
+        for flag in flags {
+            let declared = signature.get_long_flag(flag).unwrap();
+            assert_eq!(declared.arg, Some(SyntaxShape::Int), "{command} --{flag}");
+        }
+    }
 }
 
 #[test]

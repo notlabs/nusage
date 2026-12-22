@@ -195,6 +195,21 @@ impl Declared {
         let output = output_type(command)?;
         Self::new(tree, words, vec![(input, Some(output))])
     }
+
+    /// The same command, with integers for the values of `flags`.
+    /// A spec written by usage-rs types no values, and Nushell reads an untyped one as a string.
+    pub fn with_int_flags(mut self, flags: &[&str]) -> Result<Self, String> {
+        for name in flags {
+            let flag = self
+                .signature
+                .named
+                .iter_mut()
+                .find(|flag| flag.long == *name && flag.arg.is_some())
+                .ok_or_else(|| format!("`{}` has no value flag `--{name}`", self.name))?;
+            flag.arg = Some(SyntaxShape::Int);
+        }
+        Ok(self)
+    }
 }
 
 fn shape(param: &Param) -> Result<SyntaxShape, String> {
