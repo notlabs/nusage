@@ -21,8 +21,8 @@ use super::catalog::{
 };
 use super::{
     CalleeSource, ConcreteCall, ParsedProgram, PartialEval, PipelineInput, PlanDiagnostic,
-    RequirementEntry, build_engine, lookup_callee_source, parse_program_with_header,
-    push_requirement, resolve_run_script,
+    RequirementEntry, build_engine, called_script_requirements, lookup_callee_source,
+    parse_program_with_header, push_requirement, resolve_run_script,
 };
 
 #[derive(Debug, Clone)]
@@ -2571,6 +2571,10 @@ fn eval_call(
                 emit_stmt,
             );
         }
+    }
+
+    for req in called_script_requirements(ctx.prog, ctx.catalog, call.decl_id, line) {
+        push_requirement(&mut state.missing_requirements, req);
     }
 
     // 2. Check custom user `def` (either statically pure/@const -> fold! or effectful -> specialize inline!).

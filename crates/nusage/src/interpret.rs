@@ -413,6 +413,19 @@ fn execute(
         }
         Parsed::Record(record) => record,
     };
+    let unmet: Vec<String> = command
+        .iter()
+        .flat_map(|command| &command.requirements)
+        .filter(|req| {
+            req.variable()
+                .is_some_and(|name| std::env::var_os(name).is_none())
+        })
+        .filter_map(|req| req.unmet())
+        .collect();
+    if !unmet.is_empty() {
+        eprintln!("{}", unmet.join("\n"));
+        return Ok(2);
+    }
     let asked_stdin = flags.iter().any(|flag| flag == "--stdin");
     let has_stdin =
         asked_stdin || stdin_is_stream() || (!cfg!(unix) && !std::io::stdin().is_terminal());

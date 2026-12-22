@@ -846,6 +846,7 @@ pub fn definitions_with_options(
         &mut needs_mise_output,
         nu_lib_dirs,
         cache,
+        Purpose::Run,
     )
 }
 
@@ -861,8 +862,10 @@ pub(crate) fn definitions_with_host(
     needs_mise_output: &mut bool,
     nu_lib_dirs: Option<&[PathBuf]>,
     cache: Option<&mut CallsCache>,
+    purpose: Purpose,
 ) -> Result<Vec<Def>, Diagnostic> {
     let mut writer = Writer::new(paths, texts, Some(modules), facts, host, nu_lib_dirs, cache);
+    writer.purpose = purpose;
     writer.chain.push(script.to_path_buf());
     writer.scope.push(names(&calls.shadows));
     let mut defs = Vec::new();
@@ -897,6 +900,14 @@ pub fn script_body(command: &Command, paths: Paths, texts: &Texts) -> Result<Vec
     Writer::new(paths, texts, None, None, &mut host, None, None).body(command)
 }
 
+/// Whether definitions are written to run, or for a plan to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    Run,
+    /// A plan lists what a called script requires. It has no use for the check that the script has it.
+    Plan,
+}
+
 /// What the definitions are written with: the scripts the definition being written sits inside, outermost first, and the names each of them defines around it.
 struct Writer<'a> {
     paths: Paths<'a>,
@@ -911,6 +922,7 @@ struct Writer<'a> {
     dependencies: BTreeSet<PathBuf>,
     captures_mise: bool,
     needs_mise_output: bool,
+    purpose: Purpose,
 }
 
 impl<'a> Writer<'a> {
@@ -936,6 +948,7 @@ impl<'a> Writer<'a> {
             dependencies: BTreeSet::new(),
             captures_mise: false,
             needs_mise_output: false,
+            purpose: Purpose::Run,
         }
     }
 
@@ -1086,6 +1099,9 @@ impl<'a> Writer<'a> {
             Paths::Absolute => crate::script_contract::SchemaRunner::runtime(),
             Paths::From(_) => crate::script_contract::SchemaRunner::Portable,
         };
+        if self.purpose == Purpose::Run {
+            body.splice(0..0, crate::script_contract::requirement_stmts(command));
+        }
         let (input_capture, input_check, input_var) =
             crate::script_contract::input_stmts(command, &runner)?;
         if !input_capture.is_empty() {

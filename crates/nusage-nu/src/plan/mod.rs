@@ -1777,6 +1777,32 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
     report
 }
 
+/// What the script behind a generated definition requires, for the script that calls it at `line`.
+pub(crate) fn called_script_requirements(
+    prog: &ParsedProgram<'_>,
+    catalog: &EffectCatalog,
+    decl_id: DeclId,
+    line: usize,
+) -> Vec<RequirementEntry> {
+    if !prog.is_prelude_decl(decl_id) {
+        return Vec::new();
+    }
+    let name = prog.working_set.get_decl(decl_id).name();
+    let mut words = name.split(' ').map(str::to_string);
+    let script = words.next().unwrap_or_default();
+    catalog
+        .resolve_requirements(&script, &words.collect::<Vec<_>>())
+        .into_iter()
+        .map(|req| RequirementEntry {
+            capability: req.capability,
+            env: req.env,
+            source: Some(format!("script:{name}")),
+            detail: req.help,
+            line,
+        })
+        .collect()
+}
+
 pub(crate) fn push_requirement(list: &mut Vec<RequirementEntry>, entry: RequirementEntry) {
     if !list
         .iter()

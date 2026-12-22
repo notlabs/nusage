@@ -169,6 +169,7 @@ fn prepare_with_host(
         &mut needs_mise_output,
         nu_lib_dirs,
         cache,
+        calls::Purpose::Run,
     )?;
     Ok(Prepared {
         modules,
