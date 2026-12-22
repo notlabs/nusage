@@ -6,7 +6,7 @@
 //! [`assemble`] and its variants read a script, a tree or a spec file; [`read_header`] reads one script.
 //! What usage's grammar cannot hold inside an `output`, nusage's own nodes, is taken out before usage reads the spec.
 
-// Cache trial 1: remove before merging.
+// Cache trial 2: remove before merging.
 mod args;
 pub mod effect;
 pub mod emit;
