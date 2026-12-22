@@ -2,11 +2,14 @@
 use ../common.nu *
 const here = path self | path dirname
 
+# What every crate's checks read outside the crates. mise also selects a crate's checks for
+# `--affected` when one of these changes.
 const inputs = [
     "../../Cargo.toml"
     "../../Cargo.lock"
     "../../.cargo/**"
-    "../../rust-toolchain.toml"
+    "../../.mise/conf.d/rust.toml"
+    "../../graph/cargo/tasks.toml"
 ]
 export def tasks-from [metadata: record, templates: record] {
     let packages = $metadata.packages | where {|p| $p.id in $metadata.workspace_members }
