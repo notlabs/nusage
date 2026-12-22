@@ -56,6 +56,28 @@ impl RequirementSpec {
         }
         out
     }
+
+    /// The environment variable that supplies this capability, from `env=` or a capability written `env:NAME`.
+    pub fn variable(&self) -> Option<&str> {
+        self.env
+            .as_deref()
+            .or_else(|| self.capability.strip_prefix("env:"))
+    }
+
+    /// What a script that cannot start reports.
+    /// `None` when no variable shows whether the host supplies the capability.
+    pub fn unmet(&self) -> Option<String> {
+        let variable = self.variable()?;
+        let help = self
+            .help
+            .as_deref()
+            .map(|help| format!(" ({help})"))
+            .unwrap_or_default();
+        Some(format!(
+            "missing requirement `{}`: set `{variable}`{help}",
+            self.capability
+        ))
+    }
 }
 
 /// Declared `nusage-require` nodes keyed by command path (empty path = spec root).

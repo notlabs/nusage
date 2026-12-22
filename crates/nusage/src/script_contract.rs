@@ -197,6 +197,22 @@ fn check_nu_type_expr(val_var: &str, ty: &NuType, label: &str) -> String {
     )
 }
 
+/// Statements that stop a nested call or a generated command before its script starts when a declared `nusage-require` variable is not set.
+pub(crate) fn requirement_stmts(command: &Command) -> Vec<Stmt> {
+    command
+        .requirements
+        .iter()
+        .filter_map(|req| Some((req.variable()?, req.unmet()?)))
+        .map(|(variable, message)| {
+            Stmt::Pipeline(vec![Expr::Raw(format!(
+                "if ({} not-in $env) {{ error make --unspanned {{msg: {}}} }}",
+                nu_string_literal(variable),
+                nu_string_literal(&message)
+            ))])
+        })
+        .collect()
+}
+
 /// Statements enforcing a script's declared `nusage-input` contract for in-process Nu callers (`calls.rs` nested calls and `shim.rs` generated modules).
 ///
 /// Returns `(capture_stmts, check_stmts, input_var_name)` where `capture_stmts` must be placed at the very start of the `def` body (before any other statement consumes the incoming pipeline) so absent pipeline input is distinguished from an explicitly piped `null`, and `input_var_name` is `"__nusage_in"` when input enforcement ran, or `"in"` when Nu's own `def` signature already suffices.
