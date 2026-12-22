@@ -5,7 +5,7 @@
 //! - Negative domain verdicts (`verdict: "fail"`) on exit 0 remain `Ok` (never coerced to `Err`/`Defect`)
 //! - OpenAPI (`typed_errors: true`) -> `.errors.overlay.kdl` -> HTTP wrapper live execution
 //! - OpenRPC (`method.errors`) -> `.errors.overlay.kdl` -> JSON-RPC wrapper live execution
-//! - Nu 0.117.0 silent unmatched-`match` hazard blocked statically by `nus check` and `nus plan` via self-describing `@usage 'nusage-error ...'` attributes on imported generated modules.
+//! - Nushell's silent unmatched-`match` hazard blocked statically by `nus check` and `nus plan` via self-describing `@usage 'nusage-error ...'` attributes on imported generated modules.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -257,7 +257,7 @@ cmd "review" {
     .unwrap();
     std::fs::write(&mod_path, &generated).unwrap();
 
-    // Live Nu 0.117.0 execution covering all outcome invariants.
+    // Live Nu execution covering all outcome invariants.
     let live_script = format!(
         r#"use {mod_lit:?} *
 let ok_pass = (checker review --mode ok_pass)
@@ -316,7 +316,7 @@ let defect_raised = (try {{ checker review --mode defect_undeclared; false }} ca
     assert_eq!(parsed["err_bad_raised"], json!(true));
     assert_eq!(parsed["defect_raised"], json!(true));
 
-    // Demonstrate the Nu 0.117.0 silent unmatched-match hazard AND verify nusage blocks it statically
+    // Demonstrate Nu's silent unmatched-match hazard AND verify nusage blocks it statically
     // directly from the imported `checker.nu` module (no `--spec` flag required!).
     let hazard_script = dir.join("hazard.nu");
     std::fs::write(
@@ -328,7 +328,7 @@ let defect_raised = (try {{ checker review --mode defect_undeclared; false }} ca
     )
     .unwrap();
 
-    // 1. Confirm Nu 0.117.0 itself silently exits 0 with empty stdout on the hazard script.
+    // 1. Confirm Nu itself silently exits 0 with empty stdout on the hazard script.
     let nu_hazard = run_nu(
         &std::fs::read_to_string(&hazard_script).unwrap(),
         &[&bin_dir],

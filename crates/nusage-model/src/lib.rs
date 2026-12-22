@@ -646,6 +646,12 @@ pub fn reader_for(media_type: &str) -> Option<&'static str> {
     })
 }
 
+/// Whether Nushell's reader for `format` keeps every value as text unless it is asked to `--infer` types.
+/// A decoder asks: the types an output declares include numbers and booleans, which the text cannot mark.
+pub fn reader_infers(format: &str) -> bool {
+    matches!(format, "csv" | "tsv")
+}
+
 /// Whether an IANA media type denotes line-delimited JSON objects.
 pub fn is_jsonl_media_type(media_type: &str) -> bool {
     let essence = media_type

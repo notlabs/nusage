@@ -667,7 +667,7 @@ fn check_fields(record: &str, fields: Vec<Value>) -> Stmt {
     )
 }
 
-/// Nu 0.117 can skip list elements when checking a parameter with a default.
+/// Nu (as of 0.118) can skip list elements when checking a parameter with a default.
 /// Check each completed row before effects.
 /// Binary wrappers forward the original rows to preserve omission.
 pub(crate) fn clause_checks(command: &Command) -> Result<Vec<Stmt>, SyntaxError> {

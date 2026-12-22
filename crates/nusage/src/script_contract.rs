@@ -156,7 +156,7 @@ fn split_type_args(inner: &str) -> Vec<&str> {
     parts
 }
 
-/// Nu 0.117.0 collapses `oneof<record<...>, record<...>>` (and multi-table `oneof`) down to their common columns during both parsing and runtime `let x: T = ...` checks.
+/// Nu (as of 0.118) collapses `oneof<record<...>, record<...>>` (and multi-table `oneof`) down to their common columns during both parsing and runtime `let x: T = ...` checks.
 /// Inspect the raw type syntax before Nu collapses it, returning the individual arm spellings whenever >=2 record/table arms are present.
 pub(crate) fn multi_record_oneof_arms(ty: &NuType) -> Option<Vec<String>> {
     let raw = ty.as_str().trim();
@@ -1338,7 +1338,7 @@ fn type_is_nullable(ty: &Type) -> bool {
     }
 }
 
-/// Accurate value-to-Nu-type check that handles multi-record `oneof` unions without Nu 0.117.0's collapse.
+/// Accurate value-to-Nu-type check that handles multi-record `oneof` unions without Nu's collapse.
 pub(crate) fn value_matches_nu_type(
     value: &Value,
     expected: &NuType,

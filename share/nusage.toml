@@ -8,7 +8,7 @@ nusage_usage_version = "7.6.0"
 # (x86_64); run `nus plugin register` after installation to add the plugin to Nushell.
 [tools]
 "github:notlabs/nusage" = { version = "latest", version_prefix = "v" }
-nu = "0.117.0"
+nu = "0.118.0"
 usage = "{{ vars.nusage_usage_version }}"
 
 [wrappers.nu]

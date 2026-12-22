@@ -663,7 +663,7 @@ pub(crate) fn task_resolutions(command: &Command) -> Vec<String> {
             }
             None => update,
         };
-        statements.push(format!("let usage = ({value})"));
+        statements.push(format!("let usage: record = ({value})"));
     }
     statements
 }
@@ -694,7 +694,12 @@ fn program(
             nusage_nu::word(&file.to_string_lossy())
         ));
     }
-    code.push_str(&format!("let usage = {}\n", nusage_nu::nuon(record)));
+    // Bound as a bare `record`: from the literal Nushell types an omitted optional parameter as
+    // `nothing`, and rejects a script that passes it on after checking it.
+    code.push_str(&format!(
+        "let usage: record = {}\n",
+        nusage_nu::nuon(record)
+    ));
     if let Some(cmd) = command {
         for statement in task_resolutions(cmd) {
             code.push_str(&statement);
@@ -1514,7 +1519,7 @@ mod tests {
             true,
         )
         .unwrap();
-        assert!(code.contains("let usage = "), "{code}");
+        assert!(code.contains("let usage: record = "), "{code}");
         assert!(code.contains("let __nusage_in ="), "{code}");
         assert!(code.contains("do {"), "{code}");
         assert!(code.contains("BadName"), "{code}");
