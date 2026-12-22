@@ -817,7 +817,7 @@ fn nu_lsp_strips_only_the_parsed_flag_token_not_flag_values() {
         .env("PATH", &path)
         .env("XDG_CACHE_HOME", dir.path().join(".cache"))
         .env_remove("NUS_LSP")
-        .args(["nu", "-c", "--lsp", "--lsp"])
+        .args(["nu", "--lsp", "-c", "--lsp"])
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");

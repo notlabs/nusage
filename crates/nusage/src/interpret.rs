@@ -269,7 +269,7 @@ pub fn interpret(script: &Path, args: &[String]) -> Result<i32, Diagnostic> {
     interpret_file(script, args, &bare(), false)
 }
 
-/// [`interpret`] for `nus nu [flags] <script> [args...]`, with those flags of Nushell's, or `None` when the script is for Nushell to run as it is ([`read_by_usage`]).
+/// [`interpret`] for `nus nu [flags] <script> [args...]`, with those flags of Nushell's, or `None` when the script is for Nushell to run as it is ([`asks_for_nusage`]).
 /// A shebang is not needed, as Nushell needs none; only a script whose shebang names nusage is the command of the tree it is in.
 pub(crate) fn interpret_as_nu(
     script: &Path,
@@ -281,36 +281,19 @@ pub(crate) fn interpret_as_nu(
     let Ok(source) = std::fs::read_to_string(&path) else {
         return Ok(None);
     };
-    read_by_usage(&path, &source, args)?
-        .map(|args| interpret_file(script, args, flags, !crate::calls::names_nusage(&source)))
+    asks_for_nusage(&path, &source)
+        .then(|| interpret_file(script, args, flags, !crate::calls::names_nusage(&source)))
         .transpose()
 }
 
-/// The arguments usage reads for a script `nus nu` is given, or `None` when it asks nothing of nusage and Nushell runs it as it is: to its own `main` go its arguments, by a signature Nushell reads.
-/// A script asks by what it declares and by `$mise`; short of a `main`, also by a typed `mise run` or a call of what nusage defines, and then its arguments go unread, as Nushell leaves them.
-fn read_by_usage<'a>(
-    path: &Path,
-    source: &str,
-    args: &'a [String],
-) -> Result<Option<&'a [String]>, Diagnostic> {
-    let texts = Texts::new();
-    if crate::calls::names_nusage(source)
-        || nusage_spec::declares_usage(path, source, &texts)
-        || source.contains("$mise")
-    {
-        return Ok(Some(args));
-    }
-    if source.contains("main")
-        && nusage_nu::script_bindings_at(path, source).map_or(true, |found| found.has_main)
-    {
-        return Ok(None);
-    }
-    let mut host = crate::mise_host::Resolver::default();
-    let defined = source.contains("mise run")
-        || !crate::prelude::runtime_with(path, source, &texts, &mut host)?
-            .definitions
-            .is_empty();
-    Ok(defined.then_some(&[]))
+/// Whether a script `nus nu` is given asks for nusage; any other is Nushell's to run as it is.
+/// It asks by a shebang that names nusage, by what it declares, or, in a Mise task, by reading the `$mise` nusage binds there.
+fn asks_for_nusage(path: &Path, source: &str) -> bool {
+    crate::calls::names_nusage(source)
+        || nusage_spec::declares_usage(path, source, &Texts::new())
+        || (source.contains("$mise")
+            && crate::mise_host::has_task_context()
+            && nusage_nu::script_bindings_at(path, source).is_ok_and(|found| found.captures_mise))
 }
 
 /// The flags Nushell runs a script with where its caller names none.
@@ -372,14 +355,14 @@ pub fn interpret_inline(script: &str, args: &[String]) -> Result<i32, Diagnostic
     interpret_source(script, args, &bare())
 }
 
-/// [`interpret_inline`] for `nus nu [flags] -c <script> [args...]`, with those flags of Nushell's, or `None` when the script is for Nushell to run as it is ([`read_by_usage`]).
+/// [`interpret_inline`] for `nus nu [flags] -c <script> [args...]`, with those flags of Nushell's, or `None` when the script is for Nushell to run as it is ([`asks_for_nusage`]).
 pub(crate) fn interpret_inline_as_nu(
     script: &str,
     args: &[String],
     flags: &[String],
 ) -> Result<Option<i32>, Diagnostic> {
-    read_by_usage(&current_dir().join("<inline>"), script, args)?
-        .map(|args| interpret_source(script, args, flags))
+    asks_for_nusage(&current_dir().join("<inline>"), script)
+        .then(|| interpret_source(script, args, flags))
         .transpose()
 }
 

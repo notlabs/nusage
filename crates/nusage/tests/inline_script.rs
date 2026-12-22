@@ -65,6 +65,9 @@ const CLEAN_MISE_VARS: &[&str] = &[
     "MISE_ENV_FILE",
 ];
 
+/// What a Mise task named `t` runs with.
+const TASK: &[(&str, &str)] = &[("MISE_TASK_NAME", "t")];
+
 fn run_nus(dir: &Path, args: &[&str], input: Option<&str>, vars: &[(&str, &str)]) -> Output {
     let cache = dir.join(".cache");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_nus"));
@@ -355,16 +358,19 @@ export def greet [usage] { $"hi ($usage.args.name)" }
     assert!(main_out.status.success(), "{main_out:?}");
     assert_eq!(stdout(&main_out), "main:bob");
 
-    // Inline script can invoke sibling nusage scripts with typed values.
+    // An inline script that asks for nusage can invoke sibling nusage scripts with typed values.
     let callee = dir.join("double.nu");
     std::fs::write(
         &callee,
         "#!/usr/bin/env nus\n#USAGE arg (int)\"<n>\"\n#USAGE output (int)\"nuon\" default=#true\n$usage.args.n * 2\n",
     )
     .unwrap();
-    let caller_out = run_nus(dir, &["nu", "-n", "-c", "(./double.nu 21) + 1"], None, &[]);
-    assert!(caller_out.status.success(), "{caller_out:?}");
-    assert_eq!(stdout(&caller_out), "43");
+    for marker in ["#!/usr/bin/env nus", "#USAGE about \"Double\""] {
+        let caller = format!("{marker}\n(./double.nu 21) + 1");
+        let out = run_nus(dir, &["nu", "-n", "-c", &caller], None, &[]);
+        assert!(out.status.success(), "{marker}: {out:?}");
+        assert_eq!(stdout(&out), "43", "{marker}");
+    }
 }
 
 #[test]
@@ -507,6 +513,14 @@ fn a_command_that_asks_nothing_of_nusage_is_nushells() {
             "--loud",
         ],
         &["'mine'", "a", "--help"],
+        // `--lsp` after the script is the script's.
+        &["def main [--lsp] { $'lsp ($lsp)' }", "--lsp"],
+        // Text that reads like a use of nusage is not one: usage would refuse the argument.
+        &["# $mise\n42", "a"],
+        &["let mise = 1; $mise", "a"],
+        &["def main [mise] { $mise }", "x"],
+        &["print '$mise'", "a"],
+        &["print 'mise run x'", "a"],
     ] {
         let argv = [&["-n", "-c"], args].concat();
         let native = Command::new(real_nu_dir().join("nu"))
@@ -516,17 +530,28 @@ fn a_command_that_asks_nothing_of_nusage_is_nushells() {
             .output()
             .unwrap();
         assert!(native.status.success(), "{argv:?}: {native:?}");
-        let out = run_nus(dir, &[&["nu"], &argv[..]].concat(), None, &[]);
-        assert!(out.status.success(), "{argv:?}: {out:?}");
-        assert_eq!(stdout(&out), stdout(&native), "{argv:?}");
+        for vars in [&[][..], TASK] {
+            let out = run_nus(dir, &[&["nu"], &argv[..]].concat(), None, vars);
+            assert!(out.status.success(), "{argv:?} {vars:?}: {out:?}");
+            assert_eq!(stdout(&out), stdout(&native), "{argv:?} {vars:?}");
+        }
     }
 
-    // `$mise` is nusage's to give, in a `main` as well.
+    // `$mise` is nusage's to give in a Mise task, in a `main` as well, and Nushell's to refuse elsewhere.
     for script in ["$mise.task.name", "def main [] { $mise.task.name }"] {
-        let task = [("MISE_TASK_NAME", "t")];
-        let out = run_nus(dir, &["nu", "-n", "-c", script], None, &task);
+        let argv = ["nu", "-n", "-c", script];
+        let out = run_nus(dir, &argv, None, TASK);
         assert!(out.status.success(), "{script}: {out:?}");
         assert_eq!(stdout(&out), "t", "{script}");
+        let native = Command::new(real_nu_dir().join("nu"))
+            .args(&argv[1..])
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let out = run_nus(dir, &argv, None, &[]);
+        assert!(!out.status.success(), "{script}: {out:?}");
+        assert_eq!(stderr(&out), stderr(&native), "{script}");
     }
 }
 
