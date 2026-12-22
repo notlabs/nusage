@@ -53,6 +53,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nus rpc notify` without a bridge waits up to two seconds for the server to act on the message, instead of killing it at once.
 - A request of a generated HTTP client may take 30 seconds, including the download of the answer. Set `<SERVICE>_TIMEOUT` to change that, for example `PETSTORE_TIMEOUT=10min`, or to `0sec` for no limit. Generate the client again to get this and the fixes of HTTP clients below.
 - The URL in the errors of a generated HTTP client names the query parameters that were sent and hides their values, as in `GET https://api.example.com/pets?owner=***&limit=*** answered 400`. Generate the client again to get this.
+- `nus --help` lists commands in sections by what they are for. It leaves out `parse`, `schema-value`, `prelude`, `modules`, `mise-context`, `mise-output` and `bridge`, which other programs call and which work as before.
 
 ### Fixed
 
