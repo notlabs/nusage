@@ -1,4 +1,4 @@
-//! End-to-end integration tests for inline script execution (`nus -c` / `nus --commands`), native `$mise` binding without `NUS_MISE`/`NUS_MISE_VARS` (including `MISE_TASK_MATRIX` and `MISE_TASK_LOCKS`), and live `mise run` tasks using `shell = "nus -c"`.
+//! End-to-end integration tests for `nus nu` as Nushell with nusage in it: inline scripts (`-c` / `--commands`) and script files under Nushell's flags, native `$mise` binding without `NUS_MISE`/`NUS_MISE_VARS` (including `MISE_TASK_MATRIX` and `MISE_TASK_LOCKS`), and live `mise run` tasks using `shell = "nus nu -n -c"`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -106,9 +106,11 @@ fn inline_plain_nu_and_usage_args_via_c_and_commands() {
 
     // Plain Nu one-liner with no #USAGE header via `-c`, `--commands`, and `--commands=...`.
     for argv in [
-        &["-c", "1 + 2"][..],
-        &["--commands", "1 + 2"][..],
-        &["--commands=1 + 2"][..],
+        &["nu", "-c", "1 + 2"][..],
+        &["nu", "-n", "-c", "1 + 2"][..],
+        &["nu", "-nc", "1 + 2"][..],
+        &["nu", "--commands", "1 + 2"][..],
+        &["nu", "--commands=1 + 2"][..],
     ] {
         let out = run_nus(dir, argv, None, &[]);
         assert!(out.status.success(), "{argv:?}: {out:?}");
@@ -117,7 +119,7 @@ fn inline_plain_nu_and_usage_args_via_c_and_commands() {
 
     // Plain inline Nu script with `#USAGE` inside a multiline string literal after code.
     let embedded = "let s = \"\n#USAGE arg \\\"<ignored>\\\"\n\"\n($s | str trim)";
-    let out = run_nus(dir, &["-c", embedded], None, &[]);
+    let out = run_nus(dir, &["nu", "-n", "-c", embedded], None, &[]);
     assert!(out.status.success(), "{out:?}");
     assert_eq!(stdout(&out), "#USAGE arg \"<ignored>\"");
 
@@ -129,9 +131,21 @@ fn inline_plain_nu_and_usage_args_via_c_and_commands() {
 {who: $usage.args.who, times: $usage.flags.times, loud: $usage.flags.loud} | to json --raw
 "#;
     for argv in [
-        &["-c", script, "ada", "--times", "4", "--loud"][..],
-        &["-c", script, "--", "ada", "--times", "4", "--loud"][..],
-        &["--commands", script, "--", "ada", "--times", "4", "--loud"][..],
+        &["nu", "-n", "-c", script, "ada", "--times", "4", "--loud"][..],
+        &[
+            "nu", "-n", "-c", script, "--", "ada", "--times", "4", "--loud",
+        ][..],
+        &[
+            "nu",
+            "-n",
+            "--commands",
+            script,
+            "--",
+            "ada",
+            "--times",
+            "4",
+            "--loud",
+        ][..],
     ] {
         let out = run_nus(dir, argv, None, &[]);
         assert!(out.status.success(), "{argv:?}: {out:?}");
@@ -144,12 +158,17 @@ fn inline_plain_nu_and_usage_args_via_c_and_commands() {
 
     // Double `--` lets a literal dash-prefixed positional pass through to Usage.
     let literal = "#USAGE arg \"<word>\"\n$usage.args.word";
-    let out = run_nus(dir, &["-c", literal, "--", "--", "--not-a-flag"], None, &[]);
+    let out = run_nus(
+        dir,
+        &["nu", "-n", "-c", literal, "--", "--", "--not-a-flag"],
+        None,
+        &[],
+    );
     assert!(out.status.success(), "{out:?}");
     assert_eq!(stdout(&out), "--not-a-flag");
 
     // Missing required arg exits with Usage error code 2.
-    let missing = run_nus(dir, &["-c", script], None, &[]);
+    let missing = run_nus(dir, &["nu", "-n", "-c", script], None, &[]);
     assert_eq!(missing.status.code(), Some(2), "{missing:?}");
 }
 
@@ -170,7 +189,7 @@ fn inline_enforces_typed_input_output_decode_and_errors() {
 "#;
     let ok = run_nus(
         dir,
-        &["-c", io_script, "--", "--add", "5"],
+        &["nu", "-n", "-c", io_script, "--", "--add", "5"],
         Some(r#"{"x":37}"#),
         &[],
     );
@@ -179,7 +198,7 @@ fn inline_enforces_typed_input_output_decode_and_errors() {
     assert_eq!(val, serde_json::json!({"sum": 42}));
 
     // Missing required stdin exits 2.
-    let no_stdin = run_nus(dir, &["-c", io_script], None, &[]);
+    let no_stdin = run_nus(dir, &["nu", "-n", "-c", io_script], None, &[]);
     assert_eq!(no_stdin.status.code(), Some(2), "{no_stdin:?}");
     assert!(
         stderr(&no_stdin).contains("missing required stdin input"),
@@ -191,7 +210,7 @@ fn inline_enforces_typed_input_output_decode_and_errors() {
 #USAGE output ("record<sum: int>")"json" default=#true
 {sum: "not-an-int"}
 "#;
-    let bad_out = run_nus(dir, &["-c", bad_out_script], None, &[]);
+    let bad_out = run_nus(dir, &["nu", "-n", "-c", bad_out_script], None, &[]);
     assert!(!bad_out.status.success(), "{bad_out:?}");
 
     // `output` with `nusage-decode` parses cleanly and enforces the declared type.
@@ -201,7 +220,7 @@ fn inline_enforces_typed_input_output_decode_and_errors() {
 #USAGE }
 [{name: "a", n: 1}, {name: "b", n: 2}]
 "#;
-    let dec_ok = run_nus(dir, &["-c", decode_script], None, &[]);
+    let dec_ok = run_nus(dir, &["nu", "-n", "-c", decode_script], None, &[]);
     assert!(dec_ok.status.success(), "{dec_ok:?}");
 
     // Typed `#NUSAGE nusage-error`: Ok -> exit 0, declared Err -> exit 3 + JSON stderr,
@@ -218,14 +237,14 @@ if $usage.args.mode == "ok" {
     {_tag: "Err", error: {_tag: "Undeclared", data: "oops"}}
 }
 "#;
-    let ok_res = run_nus(dir, &["-c", err_script, "--", "ok"], None, &[]);
+    let ok_res = run_nus(dir, &["nu", "-n", "-c", err_script, "--", "ok"], None, &[]);
     assert!(ok_res.status.success(), "{ok_res:?}");
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&ok_res.stdout).unwrap(),
         serde_json::json!({"ok": true})
     );
 
-    let err_res = run_nus(dir, &["-c", err_script, "--", "err"], None, &[]);
+    let err_res = run_nus(dir, &["nu", "-n", "-c", err_script, "--", "err"], None, &[]);
     assert_eq!(err_res.status.code(), Some(3), "{err_res:?}");
     assert!(stdout(&err_res).is_empty(), "{err_res:?}");
     let err_json: serde_json::Value = serde_json::from_slice(&err_res.stderr).unwrap();
@@ -234,7 +253,12 @@ if $usage.args.mode == "ok" {
         serde_json::json!({"_tag": "Err", "error": {"_tag": "NotFound", "data": "missing item"}})
     );
 
-    let defect_res = run_nus(dir, &["-c", err_script, "--", "defect"], None, &[]);
+    let defect_res = run_nus(
+        dir,
+        &["nu", "-n", "-c", err_script, "--", "defect"],
+        None,
+        &[],
+    );
     assert_eq!(defect_res.status.code(), Some(1), "{defect_res:?}");
     assert!(
         stderr(&defect_res).contains("undeclared error tag"),
@@ -250,13 +274,25 @@ fn inline_edge_cases_help_version_missing_script_and_non_leading_c() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
 
-    // Missing script argument after `-c` or `--commands`.
+    // A missing script is Nushell's to refuse.
     for flag in ["-c", "--commands"] {
-        let out = run_nus(dir, &[flag], None, &[]);
+        let out = run_nus(dir, &["nu", flag], None, &[]);
         assert!(!out.status.success(), "{flag}: {out:?}");
+        assert!(stderr(&out).contains("expects a value"), "{flag}: {out:?}");
+    }
+
+    // `nus` itself has no `-c`.
+    for argv in [
+        &["-c", "1 + 2"][..],
+        &["--commands", "1 + 2"][..],
+        &["--commands=1 + 2"][..],
+    ] {
+        let out = run_nus(dir, argv, None, &[]);
+        assert_eq!(out.status.code(), Some(2), "{argv:?}: {out:?}");
+        assert!(stdout(&out).is_empty(), "{argv:?}: {out:?}");
         assert!(
-            stderr(&out).contains("missing script argument"),
-            "{flag}: {out:?}"
+            stderr(&out).contains(argv[0].split('=').next().unwrap()),
+            "{argv:?}: {out:?}"
         );
     }
 
@@ -266,8 +302,8 @@ fn inline_edge_cases_help_version_missing_script_and_non_leading_c() {
     std::fs::write(&file_script, format!("#!/usr/bin/env nus\n{inline}")).unwrap();
 
     for flag in ["--help", "-h", "--version"] {
-        let inline_out = run_nus(dir, &["-c", inline, flag], None, &[]);
-        let inline_sep = run_nus(dir, &["-c", inline, "--", flag], None, &[]);
+        let inline_out = run_nus(dir, &["nu", "-n", "-c", inline, flag], None, &[]);
+        let inline_sep = run_nus(dir, &["nu", "-n", "-c", inline, "--", flag], None, &[]);
         let file_out = run_nus(dir, &[file_script.to_str().unwrap(), flag], None, &[]);
         assert!(inline_out.status.success(), "{flag}: {inline_out:?}");
         assert!(inline_sep.status.success(), "{flag}: {inline_sep:?}");
@@ -305,19 +341,19 @@ fn inline_edge_cases_help_version_missing_script_and_non_leading_c() {
 #USAGE cmd "greet" { arg "<name>" }
 export def greet [usage] { $"hi ($usage.args.name)" }
 "#;
-    let sub_out = run_nus(dir, &["-c", sub_script, "--", "greet", "ada"], None, &[]);
+    let sub_out = run_nus(
+        dir,
+        &["nu", "-n", "-c", sub_script, "--", "greet", "ada"],
+        None,
+        &[],
+    );
     assert!(sub_out.status.success(), "{sub_out:?}");
     assert_eq!(stdout(&sub_out), "hi ada");
 
     let main_script = "#USAGE arg \"<name>\"\ndef main [usage] { $\"main:($usage.args.name)\" }";
-    let main_out = run_nus(dir, &["-c", main_script, "bob"], None, &[]);
+    let main_out = run_nus(dir, &["nu", "-n", "-c", main_script, "bob"], None, &[]);
     assert!(main_out.status.success(), "{main_out:?}");
     assert_eq!(stdout(&main_out), "main:bob");
-
-    // `-c` after a subcommand (`nus nu -c ...`) passes through to that subcommand.
-    let nu_sub = run_nus(dir, &["nu", "-n", "-c", "2 + 3"], None, &[]);
-    assert!(nu_sub.status.success(), "{nu_sub:?}");
-    assert_eq!(stdout(&nu_sub), "5");
 
     // Inline script can invoke sibling nusage scripts with typed values.
     let callee = dir.join("double.nu");
@@ -326,9 +362,257 @@ export def greet [usage] { $"hi ($usage.args.name)" }
         "#!/usr/bin/env nus\n#USAGE arg (int)\"<n>\"\n#USAGE output (int)\"nuon\" default=#true\n$usage.args.n * 2\n",
     )
     .unwrap();
-    let caller_out = run_nus(dir, &["-c", "(./double.nu 21) + 1"], None, &[]);
+    let caller_out = run_nus(dir, &["nu", "-n", "-c", "(./double.nu 21) + 1"], None, &[]);
     assert!(caller_out.status.success(), "{caller_out:?}");
     assert_eq!(stdout(&caller_out), "43");
+}
+
+#[test]
+fn nushells_own_flags_reach_the_nushell_that_runs_the_script() {
+    if !require_tool("nu") {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let write = |name: &str, text: &str| {
+        std::fs::create_dir_all(dir.join(name).parent().unwrap()).unwrap();
+        std::fs::write(dir.join(name), text).unwrap();
+    };
+    write("lib/greet.nu", "export def hi [] { 'from lib' }\n");
+    write("config.nu", "$env.FROM_CONFIG = 'configured'\n");
+    write(
+        "uses.nu",
+        "#USAGE arg \"<who>\"\nuse greet.nu\n$\"(greet hi) ($usage.args.who)\"\n",
+    );
+    write("stdin.nu", "$'got ($in | str trim)'\n");
+    write("config-read.nu", "$env.FROM_CONFIG\n");
+
+    for (argv, input, expected) in [
+        (
+            &["nu", "-n", "-I", "lib", "-c", "use greet.nu; greet hi"][..],
+            None,
+            "from lib",
+        ),
+        (
+            &["nu", "-I", "lib", "-n", "uses.nu", "ada"][..],
+            None,
+            "from lib ada",
+        ),
+        (
+            &["nu", "--stdin", "-n", "-c", "$'got ($in | str trim)'"][..],
+            Some("in\n"),
+            "got in",
+        ),
+        (
+            &[
+                "nu",
+                "-n",
+                "-c",
+                "#USAGE flag \"-x\"\n$'got ($in | str trim)'",
+            ][..],
+            Some("in\n"),
+            "got in",
+        ),
+        (
+            &["nu", "-n", "--stdin", "stdin.nu"][..],
+            Some("in\n"),
+            "got in",
+        ),
+        (
+            &["nu", "--config", "config.nu", "-c", "$env.FROM_CONFIG"][..],
+            None,
+            "configured",
+        ),
+        (
+            &["nu", "--config=config.nu", "config-read.nu"][..],
+            None,
+            "configured",
+        ),
+        (
+            &[
+                "nu",
+                "-n",
+                "--no-std-lib",
+                "--log-level",
+                "error",
+                "-c",
+                "1 + 2",
+            ][..],
+            None,
+            "3",
+        ),
+        // A mark left by the `nus nu` that ran this one is not the script's.
+        (
+            &["nu", "-n", "-c", "#USAGE flag \"-x\"\n'NUS_NU_PID' in $env"][..],
+            None,
+            "false",
+        ),
+    ] {
+        let out = run_nus(dir, argv, input, &[]);
+        assert!(out.status.success(), "{argv:?}: {out:?}");
+        assert_eq!(stdout(&out), expected, "{argv:?}");
+    }
+
+    // A script may become another `nus nu`, in the same process.
+    #[cfg(unix)]
+    {
+        let again = format!(
+            "#USAGE flag \"-x\"\nexec '{}' nu -n -c '40 + 2'",
+            env!("CARGO_BIN_EXE_nus")
+        );
+        let out = run_nus(dir, &["nu", "-n", "-c", &again], None, &[]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(stdout(&out), "42");
+    }
+
+    // `--no-newline` shapes what is printed.
+    let out = run_nus(dir, &["nu", "-n", "--no-newline", "-c", "'x'"], None, &[]);
+    assert_eq!(out.stdout, b"x", "{out:?}");
+
+    // A flag Nushell does not have is Nushell's to refuse, and its own modes are its own.
+    let refused = run_nus(dir, &["nu", "--no-such-flag", "-c", "1"], None, &[]);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(stderr(&refused).contains("no-such-flag"), "{refused:?}");
+    let native = Command::new("nu").arg("--version").output().unwrap();
+    for argv in [&["nu", "--version"][..], &["nu", "-v", "stdin.nu"][..]] {
+        let version = run_nus(dir, argv, None, &[]);
+        assert_eq!(stdout(&version), stdout(&native), "{argv:?}");
+    }
+    let help = run_nus(dir, &["nu", "--help"], None, &[]);
+    assert!(help.status.success(), "{help:?}");
+    assert!(stdout(&help).contains("--no-config-file"), "{help:?}");
+}
+
+/// `nu` may be `nus nu` by a command wrapper, so a command that asks nothing of nusage has to run as Nushell runs it.
+#[test]
+fn a_command_that_asks_nothing_of_nusage_is_nushells() {
+    if !require_tool("nu") {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::write(
+        dir.join("lib.nu"),
+        "def names [] { [alpha beta] }\nexport def pick [name: string@names] { $name }\nexport def main [] { 'main ran' }\n",
+    )
+    .unwrap();
+    for args in [
+        // What it imports is in scope for completion, and a `main` it sources is not called.
+        &["use lib.nu pick; 'pick ' | commandline complete | to json -r"][..],
+        &["source lib.nu\n'mine'"],
+        // Its own `main` reads the arguments, and without one they go unread.
+        &[
+            "def main [n: int, --loud] { $'($n + 1) ($loud)' }",
+            "4",
+            "--loud",
+        ],
+        &["'mine'", "a", "--help"],
+    ] {
+        let argv = [&["-n", "-c"], args].concat();
+        let native = Command::new(real_nu_dir().join("nu"))
+            .args(&argv)
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(native.status.success(), "{argv:?}: {native:?}");
+        let out = run_nus(dir, &[&["nu"], &argv[..]].concat(), None, &[]);
+        assert!(out.status.success(), "{argv:?}: {out:?}");
+        assert_eq!(stdout(&out), stdout(&native), "{argv:?}");
+    }
+
+    // `$mise` is nusage's to give, in a `main` as well.
+    for script in ["$mise.task.name", "def main [] { $mise.task.name }"] {
+        let task = [("MISE_TASK_NAME", "t")];
+        let out = run_nus(dir, &["nu", "-n", "-c", script], None, &task);
+        assert!(out.status.success(), "{script}: {out:?}");
+        assert_eq!(stdout(&out), "t", "{script}");
+    }
+}
+
+#[test]
+fn a_script_file_runs_with_or_without_a_shebang_or_a_header() {
+    if !require_tool("nu") {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+    let header = "#USAGE arg \"<who>\"\n#USAGE flag (int)\"--times <n>\" default=\"2\"\n";
+    let body = "$\"($usage.args.who) ($usage.flags.times)\"\n";
+    write("shebang.nu", &format!("#!/usr/bin/env nus\n{header}{body}"));
+    write("header.nu", &format!("{header}{body}"));
+    write("sidecar.nu", body);
+    write(
+        ".sidecar.nu.usage.kdl",
+        "arg \"<who>\"\nflag (int)\"--times <n>\" default=\"2\"\n",
+    );
+    for script in ["shebang.nu", "header.nu", "sidecar.nu"] {
+        for argv in [
+            &["nu", script, "ada", "--times", "4"][..],
+            &["nu", "-n", script, "ada", "--times", "4"][..],
+            &["nu", "-n", "--", script, "--times", "4", "--", "ada"][..],
+        ] {
+            let out = run_nus(dir, argv, None, &[]);
+            assert!(out.status.success(), "{argv:?}: {out:?}");
+            assert_eq!(stdout(&out), "ada 4", "{argv:?}");
+        }
+        let missing = run_nus(dir, &["nu", "-n", script], None, &[]);
+        assert_eq!(missing.status.code(), Some(2), "{script}: {missing:?}");
+        let help = run_nus(dir, &["nu", "-n", script, "--help"], None, &[]);
+        assert!(stdout(&help).contains("--times"), "{script}: {help:?}");
+    }
+
+    // Typed output, `$mise` and a typed call of a sibling.
+    write(
+        "typed.nu",
+        "#USAGE output (\"record<who: string, task: string>\")\"json\" default=#true\n{who: (./shebang.nu ada --times 3), task: $mise.task.name}\n",
+    );
+    let typed = run_nus(
+        dir,
+        &["nu", "-n", "typed.nu"],
+        None,
+        &[("MISE_TASK_NAME", "t")],
+    );
+    assert!(typed.status.success(), "{typed:?}");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&typed.stdout).unwrap(),
+        serde_json::json!({"who": "ada 3", "task": "t"})
+    );
+
+    // A script that declares nothing runs as Nushell runs it, beside a plain `mod.nu` too:
+    // its `main` reads the arguments, and without one they go unread.
+    write("mod.nu", "export def helper [] { 1 }\n");
+    write("plain.nu", "print 'hi'\n$env.FILE_PWD | path basename\n");
+    write(
+        "main.nu",
+        "def main [n: int, --loud] { $\"($n + 1) ($loud)\" }\ndef 'main sub' [] { 'sub' }\n",
+    );
+    write("task.nu", "$mise.task.name\n");
+    write(
+        "nu-shebang.nu",
+        "#!/usr/bin/env nu\ndef main [n: int] { $n * 2 }\n",
+    );
+    let here = dir.file_name().unwrap().to_str().unwrap();
+    let hi = format!("hi\n{here}");
+    for (argv, expected) in [
+        (&["nu", "plain.nu"][..], hi.as_str()),
+        (&["nu", "-n", "plain.nu", "a", "--b"][..], hi.as_str()),
+        (&["nu", "-n", "main.nu", "5", "--loud"][..], "6 true"),
+        (&["nu", "-n", "main.nu", "sub"][..], "sub"),
+        (&["nu", "-n", "nu-shebang.nu", "4"][..], "8"),
+        (&["nu", "-n", "task.nu"][..], "t"),
+    ] {
+        let out = run_nus(dir, argv, None, &[("MISE_TASK_NAME", "t")]);
+        assert!(out.status.success(), "{argv:?}: {out:?}");
+        assert_eq!(stdout(&out), expected, "{argv:?}");
+    }
+    let absent = run_nus(dir, &["nu", "-n", "absent.nu"], None, &[]);
+    assert!(stderr(&absent).contains("File not found"), "{absent:?}");
+
+    // `nus <file>` still asks for the shebang that names it.
+    let bare = run_nus(dir, &["header.nu", "ada"], None, &[]);
+    assert!(stderr(&bare).contains("shebang"), "{bare:?}");
 }
 
 #[test]
@@ -342,7 +626,7 @@ fn native_mise_binding_works_without_nus_mise_and_preserves_isolation() {
     // Native `MISE_*` task env binds `$mise` with NO `NUS_MISE` or `NUS_MISE_VARS`.
     let out = run_nus(
         dir,
-        &["-c", "$mise | to json --raw"],
+        &["nu", "-n", "-c", "$mise | to json --raw"],
         None,
         &[
             ("MISE_ORIGINAL_CWD", "/orig"),
@@ -387,7 +671,7 @@ fn native_mise_binding_works_without_nus_mise_and_preserves_isolation() {
     // bound.
     let ambient = run_nus(
         dir,
-        &["-c", "$mise.task.name"],
+        &["nu", "-n", "-c", "$mise.task.name"],
         None,
         &[("MISE_ENV", "dev"), ("MISE_PROJECT_ROOT", "/proj")],
     );
@@ -397,7 +681,7 @@ fn native_mise_binding_works_without_nus_mise_and_preserves_isolation() {
     // Merging `NUS_MISE` + `NUS_MISE_VARS` + `MISE_TASK_MATRIX` + `MISE_TASK_LOCKS`.
     let merged = run_nus(
         dir,
-        &["-c", "$mise | to json --raw"],
+        &["nu", "-n", "-c", "$mise | to json --raw"],
         None,
         &[
             ("NUS_MISE", r#"{"env":{},"mise_env":["work"]}"#),
@@ -450,7 +734,7 @@ fn live_mise_run_with_nus_inline_shell_and_native_mise_binding() {
     let sub = project.join("sub");
     std::fs::create_dir_all(&sub).unwrap();
 
-    // Root `mise.toml` uses `[task_config] shell = "nus -c"`, explicit task `shell = "nus -c"`,
+    // Root `mise.toml` uses `[task_config] shell = "nus nu -n -c"`, explicit task `shell = "nus nu -c"`,
     // `[monorepo.task_defaults]`, locks, matrix, `#USAGE`, typed output, and NO `NUS_MISE` exports.
     std::fs::write(
         project.join("mise.toml"),
@@ -461,16 +745,16 @@ monorepo_root = true
 config_roots = ["sub"]
 
 [task_config]
-shell = "nus -c"
+shell = "nus nu -n -c"
 
 [monorepo.task_defaults.subcheck]
-shell = "nus -c"
+shell = "nus nu -n -c"
 
 [tasks.plain_mise]
 run = '{task: $mise.task.name, project: $mise.project.root, config_root: $mise.config_root, file: $mise.task.file, dir: $mise.task.dir} | to json --raw'
 
 [tasks.typed_usage]
-shell = "nus -c"
+shell = "nus nu -c"
 run = """
 #USAGE flag "--target <name>" default="world"
 #USAGE flag (int)"--count <n>" default="3"
@@ -539,7 +823,7 @@ run = '{task: $mise.task.name, monorepo: $mise.monorepo.root, project: $mise.pro
         cmd.args(["run", "-q"]).args(args).output().unwrap()
     };
 
-    // 1. Plain inline Nu task using `[task_config] shell = "nus -c"` reads native `$mise`.
+    // 1. Plain inline Nu task using `[task_config] shell = "nus nu -n -c"` reads native `$mise`.
     let plain = run_mise(&["//:plain_mise"]);
     assert!(plain.status.success(), "{plain:?}");
     let plain_val: serde_json::Value = serde_json::from_slice(&plain.stdout).unwrap();
@@ -552,7 +836,7 @@ run = '{task: $mise.task.name, monorepo: $mise.monorepo.root, project: $mise.pro
     );
     assert_eq!(plain_val["dir"], project.to_string_lossy().as_ref());
 
-    // 2. Explicit task `shell = "nus -c"` with `#USAGE` flags/defaults + typed JSON output + `$mise`.
+    // 2. Explicit task `shell = "nus nu -c"` with `#USAGE` flags/defaults + typed JSON output + `$mise`.
     let typed = run_mise(&["//:typed_usage"]);
     assert!(typed.status.success(), "{typed:?}");
     let typed_val: serde_json::Value = serde_json::from_slice(&typed.stdout).unwrap();
@@ -579,7 +863,7 @@ run = '{task: $mise.task.name, monorepo: $mise.monorepo.root, project: $mise.pro
     assert_eq!(matrix_val["task"], "//:matrixed");
     assert_eq!(matrix_val["matrix"], "env@dev");
 
-    // 5. `[monorepo.task_defaults]` inheriting `shell = "nus -c"` in a subproject.
+    // 5. `[monorepo.task_defaults]` inheriting `shell = "nus nu -n -c"` in a subproject.
     let sub_out = run_mise(&["//sub:subcheck"]);
     assert!(sub_out.status.success(), "{sub_out:?}");
     let sub_val: serde_json::Value = serde_json::from_slice(&sub_out.stdout).unwrap();

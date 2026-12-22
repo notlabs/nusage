@@ -26,8 +26,9 @@ pub use effect::{CommandEffects, EffectKind, EffectSpec, NODE as EFFECT_NODE};
 pub use error::Diagnostic;
 pub use errors::{CommandErrors, ErrorChannel, ErrorMatcher, ErrorSpec, NODE as ERROR_NODE};
 pub use header::{
-    Header, HeaderNode, ScriptHeader, Texts, own_output_type, own_output_type_in, read_header,
-    read_header_in, read_header_with_context, read_subcommand_header, script_mise_extends,
+    Header, HeaderNode, ScriptHeader, Texts, declares_usage, own_output_type, own_output_type_in,
+    read_header, read_header_in, read_header_with_context, read_subcommand_header,
+    script_mise_extends,
 };
 pub use input::{
     CommandInputs, ENCODE as INPUT_ENCODE_NODE, InputSpec, NODE as INPUT_NODE,
@@ -40,6 +41,6 @@ pub use tree::{
     Assembled, CommandPath, Dependency, DependencyKind, Provider, ProviderKind, Source, assemble,
     assemble_directory, assemble_http, assemble_in, assemble_in_with_context, assemble_protocol,
     assemble_text, assemble_with, assemble_with_context, command_at, declare_for_record,
-    declare_in, declare_inline_script, is_task_type_name, run_mount_command,
+    declare_in, declare_inline_script, declare_script, is_task_type_name, run_mount_command,
     sanitize_mount_kdl_for_usage, task_type_refs,
 };

@@ -500,7 +500,7 @@ pub fn lsp_with_specs(args: &[String], specs: &[PathBuf]) -> std::io::Result<i32
     lsp::serve_with_specs(args, specs)
 }
 
-/// Run as `nu`, as a command wrapper standing in Nushell's place starts it: `nu --lsp` is nusage's language server, through kakehashi when it is on PATH, and anything else is `nu` itself.
+/// Run as `nu` with nusage: a command (`-c`) or a script file with a header, `$mise` or a typed call runs as [`interpret_inline`] and [`interpret`] run it, under Nushell's own flags, `--lsp` is nusage's language server, through kakehashi when it is on PATH, and anything else is `nu` itself.
 /// The exit code is what ran's.
 pub fn nu(args: &[String]) -> std::io::Result<i32> {
     nu::run(args)

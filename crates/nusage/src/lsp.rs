@@ -2067,7 +2067,7 @@ mod tests {
         );
 
         let kdl_q = include_str!("kakehashi/queries/kdl/injections.scm");
-        assert!(kdl_q.contains("(nus|nu)"), "{kdl_q}");
+        assert!(kdl_q.contains("(nus( +nu)?|nu)( +-n)?"), "{kdl_q}");
         assert!(!kdl_q.contains("(nusage|nu)"), "{kdl_q}");
     }
 

@@ -24,6 +24,27 @@ Nu represents a repeated flag as a list and a counted flag as an integer.
 For a presence-only switch, Usage 7.6 treats `--flag=false` as present. Native Nu treats it like omission.
 Omit a switch to leave it unset. Use its declared negation to turn off a default, or pass an explicit boolean when the declaration has `bool_value=#true`.
 
+### Nushell's own command line
+
+`nus nu` takes the arguments of `nu`, and runs what they name with nusage: a command, `nus nu -c '...'`, or a script file, `nus nu script.nu ...`.
+Either may have a `#USAGE` header, without a shebang, and then has `$usage`, `$mise` and its declared input, output and errors.
+Nushell's flags go before the command or the script and apply as they do to `nu`, such as `-n`, `-I`, `--stdin` or `--config`. The words after it are its own arguments, with an optional `--` between.
+Without a header or a `nus` shebang, `$mise` and typed calls of other scripts still work, and anything else runs in Nushell exactly as `nu` runs it: a `main` reads its arguments by its own signature, and `$in` needs `--stdin`.
+A prompt, `--help`, `--version` and the rest are Nushell's too, except [`--lsp`](#editors).
+
+An inline Mise task is such a command:
+
+```toml
+[tasks.greet]
+shell = "nus nu -n -c"
+run = '''
+#USAGE flag "--target <name>" default="world"
+$"hello ($usage.flags.target) from ($mise.task.name)"
+'''
+```
+
+Without `-n`, `shell = "nus nu -c"` has Nushell load what `nu -c` loads, its registered plugins among them.
+
 ### Repeated clauses
 
 ```nu

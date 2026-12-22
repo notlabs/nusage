@@ -460,6 +460,15 @@ pub(crate) fn read_subcommand_header_in(
     .map(Some)
 }
 
+/// Whether a script declares anything of its own: `#USAGE` or `#NUSAGE` header lines, `#MISE extends`, or the sidecar beside it, a shebang or none.
+/// Misplaced header lines count, for reading the header to refuse.
+pub fn declares_usage(path: &Path, source: &str, texts: &Texts) -> bool {
+    sidecar(path, texts).is_some()
+        || script_mise_extends(source).is_some()
+        || extract_nusage_lines(path, source).map_or(true, |lines| !lines.is_empty())
+        || extract(path, source, false).is_ok_and(|lines| !lines.is_empty())
+}
+
 /// Read the script's own declared `output (<type>)` annotation directly without resolving `#MISE extends`.
 /// Prefers the output marked `default=#true` when multiple outputs are declared.
 pub fn own_output_type(path: &Path) -> Option<String> {
@@ -907,6 +916,7 @@ pub(crate) fn declaration_header(
     path: &Path,
     texts: &Texts,
     context: Option<&SpecContext>,
+    require_shebang: bool,
 ) -> Result<ScriptHeader, Diagnostic> {
     read_source(
         path,
@@ -915,7 +925,7 @@ pub(crate) fn declaration_header(
         context,
         script_text(path, texts)?,
         ReadOptions {
-            require_shebang: true,
+            require_shebang,
             allow_sidecar: true,
             base_dir: None,
             allow_missing: true,
@@ -1565,6 +1575,31 @@ mod tests {
             crate::declare_inline_script(plain, &dir, &SpecContext::default()).unwrap();
         assert!(assembled_plain.spec.cmd.flags.is_empty());
 
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_script_run_on_its_own_declares_without_a_shebang() {
+        let dir = dir_of("declare-script");
+        let path = dir.join("greet.nu");
+        let declares = |source: &str| declares_usage(&path, source, &Texts::new());
+        let source = "#USAGE arg \"<name>\"\n$usage.args.name\n";
+        fs::write(&path, source).unwrap();
+        let context = SpecContext::default();
+        let assembled = crate::declare_script(&path, &Texts::new(), &context).unwrap();
+        assert_eq!(assembled.spec.bin, "greet");
+        assert_eq!(assembled.spec.cmd.args[0].name, "name");
+        assert!(crate::declare_in(&path, &Texts::new(), &context).is_err());
+
+        assert!(declares(source));
+        assert!(declares("#NUSAGE nusage-error \"Oops\"\n1\n"));
+        assert!(declares("#MISE extends=\"base\"\n1\n"));
+        // A header line in the body is no header.
+        assert!(!declares(
+            "#!/usr/bin/env nu\nlet s = '\n#USAGE arg \"<x>\"\n'\n"
+        ));
+        fs::write(dir.join(".greet.nu.usage.kdl"), "arg \"<n>\"\n").unwrap();
+        assert!(declares("1\n"));
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -563,7 +563,7 @@ fn the_nu_a_server_of_nusages_starts_is_nushells_own() {
 }
 
 #[test]
-fn anything_else_is_nu_itself() {
+fn a_command_runs_in_nu() {
     if Command::new("nu").arg("--version").output().is_err() {
         assert!(
             std::env::var("CI").as_deref() != Ok("true"),
@@ -589,29 +589,32 @@ fn a_nu_that_leads_back_here_stops() {
     let nu = dir.join("nu");
     std::fs::write(&nu, "#!/bin/sh\nexec \"$NUS_UNDER_TEST\" nu \"$@\"\n").unwrap();
     std::fs::set_permissions(&nu, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_nus"))
-        .args(["nu", "-c", "print hi"])
-        .env("PATH", &dir)
-        .env("NUS_UNDER_TEST", env!("CARGO_BIN_EXE_nus"))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while child.try_wait().unwrap().is_none() {
-        if std::time::Instant::now() > deadline {
-            child.kill().unwrap();
-            panic!("`nus nu` is still going round");
+    // Nushell's own command, and one nusage runs.
+    for script in ["print hi", "#USAGE flag \"-x\"\nprint hi"] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args(["nu", "-c", script])
+            .env("PATH", &dir)
+            .env("NUS_UNDER_TEST", env!("CARGO_BIN_EXE_nus"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while child.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() > deadline {
+                child.kill().unwrap();
+                panic!("`nus nu` is still going round");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        let output = child.wait_with_output().unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("leads back to `nus nu`"),
+            "{output:?}"
+        );
     }
-    let output = child.wait_with_output().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-    assert!(!output.status.success(), "{output:?}");
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("leads back to `nus nu`"),
-        "{output:?}"
-    );
 }
 
 #[test]
