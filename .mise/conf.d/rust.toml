@@ -1,11 +1,13 @@
 # Rust for the Cargo workspace at the root, the tasks and CI, and Mr Boxington, which `rust`
-# runs Cargo through to cache what it compiles and share it between checkouts.
+# runs Cargo through to cache what it compiles and share it between checkouts. cargo-nextest runs
+# the tests.
 [tools]
 rust = { version = "1.100.1", profile = "minimal", components = [
   "rustfmt",
   "clippy",
 ], mr_boxington = true }
 mr-boxington = "2.0.1"
+cargo-nextest = "0.9.154"
 
 [doctor.checks.mbx]
 description = "Mr Boxington finds nothing wrong with its installation and cache"

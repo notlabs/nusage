@@ -1,5 +1,10 @@
+# nextest runs the tests of every file at once, where `cargo test` runs one file at a time.
+# It has no doc tests, which stay with Cargo.
 [test]
-run = "cargo test --locked"
+run = [
+  "cargo nextest run --locked --no-tests=pass",
+  "cargo test --locked --doc",
+]
 outputs = []
 [clippy]
 run = "cargo clippy --quiet --all-targets --locked -- -D warnings"
