@@ -272,13 +272,6 @@ fn walk_entrypoint_block(
     state: &mut AuditState,
 ) {
     let block = ctx.prog.working_set.get_block(bid).clone();
-    if block.pipelines.len() == 1
-        && block.pipelines[0].elements.len() == 1
-        && let Expr::Closure(inner) = block.pipelines[0].elements[0].expr.expr
-    {
-        walk_entrypoint_block(ctx, inner, guard, state);
-        return;
-    }
     walk_block_ref(ctx, &block, guard, state, false, true);
 }
 
@@ -577,13 +570,13 @@ fn walk_expr(
             walk_call(ctx, expr, call, guard, state);
         }
         Expr::MatchBlock(arms) => {
-            for (pat, body) in arms {
-                let pat_src = ctx.prog.span_text(pat.span);
+            for arm in arms {
+                let pat_src = ctx.prog.span_text(arm.pattern.span);
                 let arm_guard = join_guard(guard, &format!("match {pat_src}"));
-                if let Some(g) = &pat.guard {
+                if let Some(g) = &arm.guard {
                     walk_expr(ctx, g, Some(&arm_guard), state);
                 }
-                walk_expr(ctx, body, Some(&arm_guard), state);
+                walk_expr(ctx, &arm.body, Some(&arm_guard), state);
             }
         }
         _ => {}

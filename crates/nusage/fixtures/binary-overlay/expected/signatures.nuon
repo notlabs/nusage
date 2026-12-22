@@ -6,9 +6,7 @@
         [null,           input,          nothing,      false,       null,       null,        null,       null],
         [null,           output,         string,       false,       null,       null,        null,       null]
       ]
-    },                                                                                                                                                                                                                                                                         [
-
-    ]],
+    },                                                                                                                                                                                                                                                                         []],
   ["tool ls", {
       nothing: [
         [parameter_name, parameter_type, syntax_shape,                          is_optional, short_flag, description,              completion, parameter_default];

@@ -27,8 +27,8 @@ def __nus_decode_mise_output [output: record, data: string] {
         } else {
             let parsed = (match $output.format {
                 yaml => { $data | from yaml }
-                csv => { $data | from csv }
-                tsv => { $data | from tsv }
+                csv => { $data | from csv --infer }
+                tsv => { $data | from tsv --infer }
                 xml => { $data | from xml }
                 toml => { $data | from toml }
                 _ => { error make {msg: $"Unsupported result reader ($output.format)"} }
@@ -45,8 +45,8 @@ def __nus_decode_mise_output [output: record, data: string] {
             json if ($output.objects? | default false) => { $data | from json --objects --strict }
             json => { $data | from json --strict }
             yaml => { $data | from yaml }
-            csv => { $data | from csv }
-            tsv => { $data | from tsv }
+            csv => { $data | from csv --infer }
+            tsv => { $data | from tsv --infer }
             xml => { $data | from xml }
             toml => { $data | from toml }
             nuon => { $data | from nuon }

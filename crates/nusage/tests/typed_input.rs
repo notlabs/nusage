@@ -282,7 +282,7 @@ $in * 2
     );
     std::fs::write(&shim_path, &shim_src).unwrap();
 
-    // Run via generated shim in Nu 0.117.0 (`export def main` is called by the module stem).
+    // Run via generated shim in Nu (`export def main` is called by the module stem).
     let out = run_nu(
         &format!("use {}; 21 | double-shim", shim_path.display()),
         &[],
@@ -401,7 +401,7 @@ $in | to nuon
                 nuon::from_nuon(String::from_utf8_lossy(&result.stdout).trim(), None).unwrap();
             let row = value.as_record().unwrap();
             assert_eq!(row["at"].as_date().unwrap().to_rfc3339(), event["at"]);
-            assert_eq!(row["epoch"].as_date().unwrap().timestamp(), 5);
+            assert_eq!(row["epoch"].as_date().unwrap().timestamp().as_second(), 5);
             assert_eq!(row["elapsed"].as_duration().unwrap(), 12_000_000);
             assert!(row["extra"].is_nothing());
             assert_eq!(row["size"].as_filesize().unwrap().get(), 8000);

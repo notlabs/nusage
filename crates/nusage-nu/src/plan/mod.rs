@@ -442,9 +442,8 @@ fn sha256_hex(bytes: &[u8]) -> Option<String> {
     let cmd = ENGINE.get_decl(decl_id);
     let mut stack = Stack::new();
     let input = PipelineData::value(Value::binary(bytes.to_vec(), span), None);
-    let out = ir::Call::build(decl_id, span).with(&mut stack, |stack, call| {
-        cmd.run(&ENGINE, stack, call, input).ok()
-    })?;
+    let call = ir::Call::build(decl_id, span).finish();
+    let out = cmd.run(&ENGINE, &mut stack, &call, input).ok()?;
     out.into_value(span).ok()?.as_str().ok().map(str::to_string)
 }
 

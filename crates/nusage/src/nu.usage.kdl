@@ -5,7 +5,7 @@
 // flags to the `nu` on PATH when that is the same version.
 name "nu"
 bin "nu"
-version "0.117.0"
+version "0.118.0"
 about "The nushell language and shell"
 unknown_flags "error"
 flag "-h --help" help="show this help message"
@@ -21,7 +21,7 @@ flag "--stdin" help="redirect standard input to a command (with `-c`) or a scrip
 flag "--mcp" help="start nu's model context protocol server"
 flag "--mcp-transport <string>" help="transport to use for MCP server (stdio or http)"
 flag "--mcp-port <int>" help="port for MCP HTTP transport (default 8080)"
-flag "--mcp-host <string>" help="host for MCP HTTP transhost (default 127.0.0.1)"
+flag "--mcp-host <string>" help="address the MCP HTTP transport binds to (default 127.0.0.1)"
 flag "--mcp-allowed-hosts <string>" var=#true help="Allowed Host header values"
 flag "--mcp-allowed-origins <string>" var=#true help="Allowed CORS origins"
 flag "-I --include-path <string>" help="set the NU_LIB_DIRS for the given script"
