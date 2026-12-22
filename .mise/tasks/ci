@@ -14,7 +14,25 @@ def main [--job: string = "check", --event: string = "push"] {
         --artifact-server-addr 0.0.0.0
         --artifact-server-port 34567
     ]
-    mkdir .cache/act/cache .cache/act/artifacts
-    ^act --trust-project-actrc $event --workflows .github/workflows/ci.yml --job $job ...$servers
+    # The job builds into this machine's mbx store, wherever its settings keep it. mbx keys
+    # what it links on the libc, so the container's programs never reach the host. It runs as
+    # the store's owner, and keeps its own compiler shims, which name the container's paths.
+    # Collection stays with the host: every other checkout looks deleted from in here, and mbx
+    # removes the build directories of deleted checkouts.
+    # RUNNER_TEMP is one GitHub sets and act does not; actions then try a directory only root can make.
+    let store = ^mbx cache dir --json | from json | get store | path dirname
+    # --init reaps what a test orphans; unreaped, it still counts as running to the tests that wait for it.
+    let container = [
+        --init
+        --add-host=host.docker.internal:host-gateway
+        $"--user=(^id -u):(^id -g)"
+        $"--volume=($store):($store)"
+        $"--env=MBX_CACHE_DIR=($store)"
+        --env=MBX_SHIMS_DIR=/tmp/mbx-shims
+        --env=MBX_GC_AUTO=0
+        --env=RUNNER_TEMP=/tmp
+    ]
+    mkdir .cache/act/cache .cache/act/artifacts $store
+    ^act --trust-project-actrc $event --workflows .github/workflows/ci.yml --job $job --container-options ($container | str join " ") ...$servers
     exit $env.LAST_EXIT_CODE
 }
