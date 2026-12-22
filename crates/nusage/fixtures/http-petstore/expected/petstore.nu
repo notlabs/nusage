@@ -66,10 +66,10 @@ def "nus base" [service: string, base]: nothing -> string {
 }
 
 # A record's fields that have a value, each as a query or header carries it: a list as a
-# list of words, anything else as one word. A null is no value, and so is `false`, a switch
-# the call left off.
+# list of words, anything else as one word. Only `null` is omitted, preserving explicit
+# boolean `false` values while unset switches pass `null`.
 def "nus given" []: record -> record {
-    $in | transpose name value | where value != null and value != false | reduce --fold {} {|field, given|
+    $in | transpose name value | where value != null | reduce --fold {} {|field, given|
         let value = if ($field.value | describe --detailed | get type) == list {
             $field.value | each { nus word }
         } else {
@@ -79,19 +79,13 @@ def "nus given" []: record -> record {
     }
 }
 
-# The request a wrapper makes, and the response's text. The URL is the service's base, as
-# `nus base` finds it, the path with each `{param}` filled in, and the query after it, a
-# null dropped and a list repeated. The credentials are the environment's: `$env.<SERVICE>_TOKEN`
-# is the bearer token, or the key the service asks for in a header or the query, and
-# `$env.<SERVICE>_USER` with `$env.<SERVICE>_PASSWORD` is basic authentication; a credential
-# the environment lacks is not sent. A body goes as `http post` sends a value of its media
-# type: a record as JSON for `application/json`. A response that is not a success is an
-# error naming the status, with the response's text.
-def "nus request" [request: record]: nothing -> string {
+# Execute an HTTP request and return `{status, body, url, method}` without raising on non-2xx
+# status codes. Shared by `nus request` and `nus request-raw`.
+def "nus http-send" [request: record]: nothing -> record<status: int, body: any, url: string, method: string> {
     let prefix = $request.service | str uppercase | str replace --all "-" "_"
     let base = nus base $request.service $request.base
     let path = $request.params | transpose name value | reduce --fold $request.path {|param, path|
-        $path | str replace --all $"{($param.name)}" ($param.value | nus word | url encode)
+        $path | str replace --all $"{($param.name)}" ($param.value | nus word | url encode --all)
     }
     let token = $env | get --optional $"($prefix)_TOKEN"
     let user = $env | get --optional $"($prefix)_USER"
@@ -114,7 +108,22 @@ def "nus request" [request: record]: nothing -> string {
             _ => $carried
         }
     }
-    let headers = ($request.headers | nus given) | merge $credentials.headers
+    let cookies = ($request.cookies? | default {} | nus given) | transpose name value | each {|c|
+        if ($c.value | describe --detailed | get type) == list {
+            $c.value | each {|v| $"($c.name)=($v)" }
+        } else {
+            [$"($c.name)=($c.value)"]
+        }
+    } | flatten | str join "; "
+    let base_headers = ($request.headers | nus given)
+    let base_headers = if ($cookies | is-empty) {
+        $base_headers
+    } else if "Cookie" in $base_headers {
+        $base_headers | update Cookie { $"($in); ($cookies)" }
+    } else {
+        $base_headers | insert Cookie $cookies
+    }
+    let headers = $base_headers | merge $credentials.headers
     let query = ($request.query | nus given) | merge $credentials.query
     let url = if ($query | is-empty) {
         $"($base)($path)"
@@ -129,6 +138,24 @@ def "nus request" [request: record]: nothing -> string {
             "post" => (http post --full --allow-errors --raw --headers $headers $url "")
             "put" => (http put --full --allow-errors --raw --headers $headers $url "")
             "patch" => (http patch --full --allow-errors --raw --headers $headers $url "")
+            "head" => (http head --full --allow-errors --headers $headers $url)
+            "options" => (http options --full --allow-errors --headers $headers $url)
+            "trace" => (
+                if (which curl | is-not-empty) {
+                    let hdr_args = $headers | transpose k v | each {|h| ["-H" $"($h.k): ($h.v)"] } | flatten
+                    let marker = "__NUS_HTTP_STATUS__:"
+                    let res = (^curl -sS -X TRACE ...$hdr_args -w $"\n($marker)%{http_code}" $url | complete)
+                    if $res.exit_code != 0 {
+                        error make --unspanned { msg: $"TRACE ($url) failed: ($res.stderr)" }
+                    }
+                    let parts = $res.stdout | split row $"\n($marker)"
+                    let status = $parts | last | str trim | into int
+                    let body_text = $parts | slice 0..-2 | str join $"\n($marker)"
+                    {status: $status, body: $body_text}
+                } else {
+                    nus unsent $request.method
+                }
+            )
             _ => (nus unsent $request.method)
         }
     } else {
@@ -150,9 +177,27 @@ def "nus request" [request: record]: nothing -> string {
             _ => (nus unsent $request.method)
         }
     }
+    {
+        status: $response.status
+        body: ($response.body? | default "")
+        url: $url
+        method: $request.method
+    }
+}
+
+# The request a wrapper makes, and the response's body (text or binary). The URL is the
+# service's base, as `nus base` finds it, the path with each `{param}` filled in, and the
+# query after it, a null dropped and a list repeated. The credentials are the environment's:
+# `$env.<SERVICE>_TOKEN` is the bearer token, or the key the service asks for in a header or
+# the query, and `$env.<SERVICE>_USER` with `$env.<SERVICE>_PASSWORD` is basic authentication;
+# a credential the environment lacks is not sent. A body goes as `http post` sends a value of
+# its media type: a record as JSON for `application/json`. A response that is not a success is
+# an error naming the status, with the response's text.
+def "nus request" [request: record]: nothing -> any {
+    let response = nus http-send $request
     if $response.status >= 400 {
         error make --unspanned {
-            msg: $"($request.method | str uppercase) ($url) answered ($response.status)\n($response.body)"
+            msg: $"($response.method | str uppercase) ($response.url) answered ($response.status)\n($response.body)"
         }
     }
     $response.body
@@ -162,10 +207,10 @@ def "nus unsent" [method: string]: nothing -> error {
     error make --unspanned {msg: $"the wrapper sends no ($method | str uppercase) request"}
 }
 
-# A binary's output decoded as the module's closure decodes it. When that fails and a `nus` is
-# on PATH, the output is held to the schema the spec declares, line by line with `--lines`, so
-# the error names what does not match it rather than what failed to convert; what failed to
-# convert follows, as the inner error.
+# A binary's output decoded as the module's closure decodes it. When that fails and
+# `nu_plugin_nus` is loaded or `nus` is on PATH, the output is held to the schema the spec
+# declares, line by line with `--lines`, so the error names what does not match it rather
+# than what failed to convert; what failed to convert follows, as the inner error.
 # The error is the decoding's own when the output matches or there is no `nus` to ask,
 # and the inner one under why the output could not be held to its schema when the check
 # did not run.
@@ -178,14 +223,39 @@ def "nus decoded" [
     try {
         $text | do $decode
     } catch {|err|
-        if (which nus | is-empty) {
+        if (which "nus validate" | where type == plugin | is-not-empty) {
+            let findings = try {
+                if $lines {
+                    $text | nus validate --schema-json $schema --lines -
+                } else {
+                    $text | nus validate --schema-json $schema -
+                }
+            } catch {|val_err|
+                $err | error make --unspanned {
+                    msg: $"the output could not be held to its schema: ($val_err.msg)"
+                }
+            }
+            if ($findings | is-empty) {
+                error make $err
+            }
+            let report = $findings
+            | each {|f|
+                if $f.line != null {
+                    $"($f.document):($f.line):($f.path): ($f.what)"
+                } else {
+                    $"($f.document):($f.path): ($f.what)"
+                }
+            }
+            | str join (char nl)
+            $err | error make --unspanned {
+                msg: $"the output does not match its schema\n($report)"
+            }
+        }
+        if (which --all nus | where type == external | is-empty) {
             error make $err
         }
-        let file = mktemp --tmpdir nusage-XXXXXX.schema.json
-        $schema | save --force $file
         let flags = if $lines { [--lines] } else { [] }
-        let checked = $text | ^nus validate $file - ...$flags | complete
-        rm $file
+        let checked = $text | ^nus validate --schema-json $schema - ...$flags | complete
         match $checked.exit_code {
             0 => { error make $err }
             1 => {
@@ -245,6 +315,7 @@ export def "petstore list-pets" [
         params: {}
         query: {limit: $limit, status: $status, tags: $tags}
         headers: {X-Request-Id: $x_request_id}
+        cookies: {}
     }
     nus decoded $text "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$defs\":{\"Pet\":{\"allOf\":[{\"$ref\":\"#/$defs/NewPet\"},{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"integer\",\"format\":\"int64\"}}}]},\"NewPet\":{\"type\":\"object\",\"required\":[\"name\"],\"properties\":{\"name\":{\"type\":\"string\"},\"tag\":{\"type\":[\"string\",\"null\"]},\"owner\":{\"anyOf\":[{\"$ref\":\"#/$defs/Owner\"},{\"type\":\"null\"}]},\"born\":{\"type\":\"string\",\"format\":\"date-time\"}}},\"Owner\":{\"type\":\"object\",\"required\":[\"name\"],\"properties\":{\"name\":{\"type\":\"string\"},\"pets\":{\"type\":\"integer\",\"exclusiveMinimum\":0}}}},\"type\":\"array\",\"items\":{\"$ref\":\"#/$defs/Pet\"}}" { from json | default null tag | default null owner | update owner {|row| if $row.owner == null { null } else { $row.owner | default null pets } } | default null born | update born {|row| if $row.born == null { null } else { $row.born | into datetime } } }
 }
@@ -264,6 +335,7 @@ export def "petstore create-pets" []: record<name: string> -> record<name: strin
         params: {}
         query: {}
         headers: {}
+        cookies: {}
         body: $body
         media: application/json
     }
@@ -287,6 +359,7 @@ export def "petstore show-pet-by-id" [
         params: {petId: $pet_id}
         query: {}
         headers: {}
+        cookies: {}
     }
     nus decoded $text "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$defs\":{\"Pet\":{\"allOf\":[{\"$ref\":\"#/$defs/NewPet\"},{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"integer\",\"format\":\"int64\"}}}]},\"NewPet\":{\"type\":\"object\",\"required\":[\"name\"],\"properties\":{\"name\":{\"type\":\"string\"},\"tag\":{\"type\":[\"string\",\"null\"]},\"owner\":{\"anyOf\":[{\"$ref\":\"#/$defs/Owner\"},{\"type\":\"null\"}]},\"born\":{\"type\":\"string\",\"format\":\"date-time\"}}},\"Owner\":{\"type\":\"object\",\"required\":[\"name\"],\"properties\":{\"name\":{\"type\":\"string\"},\"pets\":{\"type\":\"integer\",\"exclusiveMinimum\":0}}}},\"$ref\":\"#/$defs/Pet\"}" { from json | default null tag | default null owner | update owner {|row| if $row.owner == null { null } else { $row.owner | default null pets } } | default null born | update born {|row| if $row.born == null { null } else { $row.born | into datetime } } }
 }
@@ -305,7 +378,8 @@ export def "petstore delete-pets-pet-id" [
         method: delete
         path: "/pets/{petId}"
         params: {petId: $pet_id}
-        query: {force: $force}
+        query: {force: (if $force { true } else { null })}
         headers: {}
+        cookies: {}
     }
 }

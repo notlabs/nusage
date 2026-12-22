@@ -12,9 +12,9 @@ use usage::{SpecArg, SpecCommand, SpecComplete, SpecFlag, SpecOutput};
 use crate::{
     AncestorUsage, Body, Command, CommandTree, CommandUsage, Completer, Conversion, Decoder,
     Encoder, ErrorVariant, Execution, Framing, GraphqlCall, GrpcCall, InputReplacement, McpCall,
-    NuType, OutputHints, Param, ParamKind, ParamUsage, ProtocolService, Request, ResolvedBody,
-    ResolvedParam, RpcCall, Service, Structured, StructuredError, StructuredInput, TaskType, Value,
-    Wire,
+    NuType, OutputContract, OutputHints, Param, ParamKind, ParamUsage, ProtocolService, Request,
+    ResolvedBody, ResolvedParam, RpcCall, Service, Structured, StructuredError, StructuredInput,
+    TaskType, Value, Wire,
 };
 
 /// Header nodes that have a native place in the module and so do not become attributes.
@@ -86,6 +86,7 @@ fn build(
         providers,
         completers,
         spec_context,
+        texts,
     };
     let mut commands = Vec::new();
     ctx.visit(&assembled.spec.cmd, CommandPath::root(), &[], &mut commands)?;
@@ -110,6 +111,7 @@ fn build(
             endpoint: m.endpoint.clone(),
             command: m.command.clone(),
             args: m.args.clone(),
+            session_id: m.session_id.clone(),
             auths: m.auths.clone(),
         },
         nusage_spec::protocol::Protocol::Grpc(g) => ProtocolService::Grpc {
@@ -137,6 +139,7 @@ struct Context<'a> {
     providers: BTreeSet<&'a CommandPath>,
     completers: BTreeMap<(&'a CommandPath, ProviderKind, &'a str), &'a CommandPath>,
     spec_context: Option<&'a SpecContext>,
+    texts: &'a nusage_spec::Texts,
 }
 
 /// A command with its path and declaration; a chain of them runs from the root down.
@@ -359,11 +362,15 @@ impl Context<'_> {
                     }
                     // A local redeclaration can add aliases to a global while
                     // Usage keeps the inherited argument and its provider.
-                    let owner = chain
-                        .iter()
-                        .rev()
-                        .find(|level| declares(level, &flag))
-                        .unwrap_or(level);
+                    let owner = if clause {
+                        level
+                    } else {
+                        chain
+                            .iter()
+                            .rev()
+                            .find(|level| declares(level, &flag))
+                            .unwrap_or(level)
+                    };
                     if owner.path != &path && owner.cmd.subcommand_negates_reqs {
                         waive_requirements(Arc::make_mut(&mut flag));
                     }
@@ -371,9 +378,8 @@ impl Context<'_> {
                         usage.hidden_flags.push(Arc::unwrap_or_clone(flag));
                         continue;
                     }
-                    let mut param = self.flag_param(&flag, *owner)?;
+                    let mut param = self.flag_param(&flag, *owner, clause)?;
                     param.inherited = owner.path != &path;
-                    param.clause = clause;
                     flags.push(param);
                 }
             }
@@ -382,7 +388,7 @@ impl Context<'_> {
                 if flag.hide && !flag.builtin {
                     usage.hidden_flags.push(Arc::unwrap_or_clone(flag));
                 } else if !flag.builtin {
-                    flags.push(self.flag_param(&flag, here)?);
+                    flags.push(self.flag_param(&flag, here, false)?);
                 }
             }
             flags
@@ -471,7 +477,16 @@ impl Context<'_> {
                     .collect();
                 let output = match &structured {
                     Some(structured) => structured.ty.clone(),
-                    None => Some(NuType("string".into())),
+                    None => default_output(&outputs)
+                        .and_then(|out| {
+                            output_annotation(&chain, &out.name).or_else(|| {
+                                out.media_type
+                                    .as_deref()
+                                    .filter(|mt| is_binary_media_type(mt))
+                                    .map(|_| NuType("binary".into()))
+                            })
+                        })
+                        .or_else(|| Some(NuType("string".into()))),
                 };
                 (output, structured, flags)
             }
@@ -625,7 +640,7 @@ impl Context<'_> {
         level: Level<'_>,
         clause: bool,
     ) -> Result<Param, Diagnostic> {
-        let node = arg_node(level.header, arg);
+        let node = arg_node(level.header, arg, clause);
         let found = self.completer_for(arg, level, ProviderKind::Arg, &arg.name)?;
         let (ty, task_types) = resolve_param_type(
             self.declared_type(level, node),
@@ -634,6 +649,7 @@ impl Context<'_> {
             level.header,
             node,
             self.spec_context,
+            self.texts,
         )?;
         let kind = if arg.var {
             ParamKind::Rest
@@ -642,11 +658,10 @@ impl Context<'_> {
         } else {
             ParamKind::Optional
         };
-        let script = matches!(self.assembled.source, Source::Scripts { .. });
         let default = match kind {
             // Usage only fills positional defaults outside clause instances.
-            _ if script && clause => None,
-            ParamKind::Rest if script && !arg.default.is_empty() => Some(list_default(
+            _ if clause => None,
+            ParamKind::Rest if !arg.default.is_empty() => Some(list_default(
                 &arg.default,
                 arg.delimiter,
                 &ty,
@@ -696,7 +711,7 @@ impl Context<'_> {
         for wire in &mapped.params {
             let among = match wire.location {
                 crate::Location::Path => positionals,
-                crate::Location::Query | crate::Location::Header => flags,
+                crate::Location::Query | crate::Location::Header | crate::Location::Cookie => flags,
             };
             let param = among
                 .iter()
@@ -786,6 +801,7 @@ impl Context<'_> {
                     Ok(ResolvedParam {
                         wire: b.wire.clone(),
                         var: lookup(&b.param, b.is_arg)?,
+                        json: b.json,
                     })
                 })
                 .collect()
@@ -815,6 +831,7 @@ impl Context<'_> {
                 wire: body.wire.clone(),
                 ty,
                 required: body.required,
+                index: body.index,
             }))
         };
 
@@ -823,6 +840,7 @@ impl Context<'_> {
             nusage_spec::protocol::Protocol::Graphql(gql) => match gql.commands.get(path) {
                 Some(op) => Ok(Execution::Graphql(GraphqlCall {
                     operation: op.operation.clone(),
+                    operation_name: op.operation_name.clone(),
                     field: op.field.clone(),
                     document: op.document.clone(),
                     default_selection: op.default_selection.clone(),
@@ -862,6 +880,8 @@ impl Context<'_> {
                     method: op.method.clone(),
                     param_structure: op.param_structure,
                     notification: op.notification,
+                    streaming: op.streaming,
+                    event: op.event,
                     params: resolve_bindings(&op.params)?,
                     body: resolve_body(&op.body)?,
                 })),
@@ -909,11 +929,15 @@ impl Context<'_> {
     }
 
     /// A flag as declared at `level`, the command that declares it.
-    fn flag_param(&self, flag: &Arc<SpecFlag>, level: Level<'_>) -> Result<Param, Diagnostic> {
-        let node = flag_node(level.header, flag);
+    fn flag_param(
+        &self,
+        flag: &Arc<SpecFlag>,
+        level: Level<'_>,
+        clause: bool,
+    ) -> Result<Param, Diagnostic> {
+        let node = flag_node(level.header, flag, clause);
         let long = flag.long.first().cloned();
         let short = flag.short.first().copied();
-        let script = matches!(self.assembled.source, Source::Scripts { .. });
         // Usage parses a valueless flag's fallback as a boolean, including for counts.
         let switch = flag
             .default
@@ -921,9 +945,7 @@ impl Context<'_> {
             .map(|s| Param::TRUE_FALLBACKS.contains(&s.as_str()));
         let (kind, ty, task_types, default, completer) = match (&flag.arg, flag.count, flag.var) {
             (None, true, _) => {
-                let count = if !script {
-                    0
-                } else if flag.var {
+                let count = if flag.var {
                     flag.default.len() as i64
                 } else {
                     i64::from(switch.unwrap_or_default())
@@ -938,14 +960,7 @@ impl Context<'_> {
             }
             (None, false, _) => {
                 let ty = NuType("bool".into());
-                let default = if script {
-                    switch.map(|on| Value::bool(on, Span::unknown()))
-                } else {
-                    flag.default
-                        .first()
-                        .map(|text| typed_default(text, &ty, level.header, node))
-                        .transpose()?
-                };
+                let default = switch.map(|on| Value::bool(on, Span::unknown()));
                 (ParamKind::Switch, ty, Vec::new(), default, None)
             }
             (Some(arg), _, repeated) => {
@@ -957,9 +972,10 @@ impl Context<'_> {
                     level.header,
                     node,
                     self.spec_context,
+                    self.texts,
                 )?;
                 let completer = found.map(|(completer, _)| completer);
-                let defaults = if script && flag.default.is_empty() {
+                let defaults = if flag.default.is_empty() {
                     &arg.default
                 } else {
                     &flag.default
@@ -974,7 +990,7 @@ impl Context<'_> {
                     };
                     let default = list_default(
                         defaults,
-                        if script { arg.delimiter } else { None },
+                        arg.delimiter,
                         &ty,
                         !task_types.is_empty(),
                         level.header,
@@ -1020,7 +1036,7 @@ impl Context<'_> {
                 .map(|negate| negate.trim_start_matches('-').to_string()),
             doc: flag.help.clone(),
             inherited: false,
-            clause: false,
+            clause,
         })
     }
 
@@ -1218,12 +1234,13 @@ fn resolve_param_type(
     header: &Header,
     node: Option<&HeaderNode>,
     spec_context: Option<&SpecContext>,
+    texts: &nusage_spec::Texts,
 ) -> Result<(NuType, Vec<TaskType>), Diagnostic> {
     let Some(raw) = raw_ty.map(str::trim) else {
         return Ok((NuType(conventional_type(arg, found)), Vec::new()));
     };
     if nusage_spec::is_task_type_name(raw) {
-        let (tt, nu_ty) = resolve_task_type(raw, header, node, spec_context)?;
+        let (tt, nu_ty) = resolve_task_type(raw, header, node, spec_context, texts)?;
         return Ok((NuType(nu_ty), vec![tt]));
     }
     if let Some(inner) = raw.strip_prefix("oneof<").and_then(|s| s.strip_suffix('>')) {
@@ -1233,7 +1250,7 @@ fn resolve_param_type(
             let mut nu_members = Vec::new();
             for m in members {
                 if nusage_spec::is_task_type_name(m) {
-                    let (tt, nu_ty) = resolve_task_type(m, header, node, spec_context)?;
+                    let (tt, nu_ty) = resolve_task_type(m, header, node, spec_context, texts)?;
                     task_types.push(tt);
                     if !nu_members.contains(&nu_ty) {
                         nu_members.push(nu_ty);
@@ -1261,6 +1278,7 @@ fn resolve_task_type(
     header: &Header,
     node: Option<&HeaderNode>,
     spec_context: Option<&SpecContext>,
+    texts: &nusage_spec::Texts,
 ) -> Result<(TaskType, String), Diagnostic> {
     let at = |msg: String| {
         let d = Diagnostic::new(&header.path, msg);
@@ -1279,7 +1297,7 @@ fn resolve_task_type(
             "task type `{task_name}` was not found in the supplied Mise task context"
         ))
     })?;
-    let provider = TaskType::from_module(task_name, supplied).map_err(at)?;
+    let provider = TaskType::from_module_in(task_name, supplied, texts).map_err(at)?;
     let ty = provider.output.clone();
     Ok((provider, ty))
 }
@@ -1291,13 +1309,25 @@ impl TaskType {
         task: &str,
         supplied: &nusage_spec::SuppliedTaskType,
     ) -> Result<Self, String> {
+        Self::from_module_in(task, supplied, &nusage_spec::Texts::new())
+    }
+
+    /// [`Self::from_module`], honoring editor `texts` (and sidecars/includes via [`nusage_spec::own_output_type_in`]).
+    pub fn from_module_in(
+        task: &str,
+        supplied: &nusage_spec::SuppliedTaskType,
+        texts: &nusage_spec::Texts,
+    ) -> Result<Self, String> {
         let module = std::path::absolute(&supplied.module).map_err(|why| why.to_string())?;
-        let source = std::fs::read_to_string(&module).map_err(|why| {
-            format!(
-                "task type {task} module {} cannot be read: {why}",
-                module.display()
-            )
-        })?;
+        let source = match texts.get(&module).or_else(|| texts.get(&supplied.module)) {
+            Some(text) => text.clone(),
+            None => std::fs::read_to_string(&module).map_err(|why| {
+                format!(
+                    "task type {task} module {} cannot be read: {why}",
+                    module.display()
+                )
+            })?,
+        };
         let exports = nusage_nu::task_exports(&module, &source)
             .map_err(|why| format!("task type {task} module {}: {why}", module.display()))?;
         if supplied.kind_arg.is_some() && !exports.shared {
@@ -1313,7 +1343,7 @@ impl TaskType {
         // legacy parse converters, but never override a contradictory signature.
         let declared = supplied.return_type.clone().or_else(|| {
             (exports.lookup == "parse")
-                .then(|| nusage_spec::own_output_type(&module))
+                .then(|| nusage_spec::own_output_type_in(&module, texts))
                 .flatten()
         });
         if let Some(ty) = declared {
@@ -1369,14 +1399,20 @@ fn list_default(
     Ok(Value::list(items, Span::unknown()))
 }
 
-fn arg_node<'a>(header: &'a Header, arg: &SpecArg) -> Option<&'a HeaderNode> {
-    header.all_nodes().find(|node| {
+fn arg_node<'a>(header: &'a Header, arg: &SpecArg, clause: bool) -> Option<&'a HeaderNode> {
+    let mut nodes: Box<dyn DoubleEndedIterator<Item = &'a HeaderNode> + 'a> = if clause {
+        Box::new(header.clause_nodes())
+    } else {
+        Box::new(header.command_nodes())
+    };
+    nodes.rfind(|node| {
         node.name == "arg"
-            && node
-                .first
-                .as_deref()
-                .map(|first| placeholder_name(first) == arg.name)
-                .unwrap_or(false)
+            && node.first.as_deref().is_some_and(|first| {
+                first
+                    .parse::<SpecArg>()
+                    .map(|parsed| parsed.name == arg.name)
+                    .unwrap_or_else(|_| placeholder_name(first) == arg.name)
+            })
     })
 }
 
@@ -1391,14 +1427,25 @@ fn placeholder_name(first: &str) -> String {
         .to_string()
 }
 
-fn flag_node<'a>(header: &'a Header, flag: &SpecFlag) -> Option<&'a HeaderNode> {
-    header.all_nodes().find(|node| {
+fn flag_node<'a>(header: &'a Header, flag: &SpecFlag, clause: bool) -> Option<&'a HeaderNode> {
+    let mut nodes: Box<dyn DoubleEndedIterator<Item = &'a HeaderNode> + 'a> = if clause {
+        Box::new(header.clause_nodes())
+    } else {
+        Box::new(header.command_nodes())
+    };
+    nodes.rfind(|node| {
         node.name == "flag"
             && node.first.as_deref().is_some_and(|first| {
-                first.split_whitespace().any(|word| {
-                    flag.long.iter().any(|long| word == format!("--{long}"))
-                        || flag.short.iter().any(|short| word == format!("-{short}"))
-                })
+                if let Ok(parsed) = first.parse::<SpecFlag>() {
+                    parsed.name == flag.name
+                        || parsed.long.iter().any(|l| flag.long.contains(l))
+                        || parsed.short.iter().any(|s| flag.short.contains(s))
+                } else {
+                    first.split_whitespace().any(|word| {
+                        flag.long.iter().any(|long| word == format!("--{long}"))
+                            || flag.short.iter().any(|short| word == format!("-{short}"))
+                    })
+                }
             })
     })
 }
@@ -1420,8 +1467,8 @@ fn output_node<'a>(chain: &[Level<'a>], name: &str) -> Option<&'a HeaderNode> {
         .or_else(|| chain.first())?;
     declaring
         .header
-        .all_nodes()
-        .find(|node| node.name == "output" && node.first.as_deref() == Some(name))
+        .command_nodes()
+        .rfind(|node| node.name == "output" && node.first.as_deref() == Some(name))
 }
 
 /// The annotation on the declaration of the named output in effect, which is nusage's own and usage ignores.
@@ -1431,28 +1478,87 @@ fn output_annotation(chain: &[Level<'_>], name: &str) -> Option<NuType> {
         .map(|ty| NuType(ty.to_string()))
 }
 
-/// How the output is decoded, when it is: the `nusage-decode` pipeline its declaration states, else Nushell's reader for its media type, else `from json` for the JSON framings.
+/// Whether an HTTP/binary `media_type` carries raw bytes rather than UTF-8 text.
+fn is_binary_media_type(media: &str) -> bool {
+    let base = media
+        .split(';')
+        .next()
+        .unwrap_or(media)
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "application/octet-stream"
+            | "application/pdf"
+            | "application/zip"
+            | "application/gzip"
+            | "application/wasm"
+    ) || base.starts_with("image/")
+        || base.starts_with("audio/")
+        || base.starts_with("video/")
+        || base.starts_with("font/")
+}
+
+/// How the output is decoded, when it is: the `nusage-decode` pipeline its declaration states, else Nushell's reader for its explicit `media_type`, else `from json` for explicit JSON framings, else Nushell's reader for a well-known bare format name (`nuon`, `json`, `jsonl`, `yaml`, `toml`, `csv`, `tsv`, `xml`).
+/// An explicit undecodable `media_type` (such as `text/plain` or `application/octet-stream`) suppresses bare-name fallback.
 fn decoder_of(output: &SpecOutput, chain: &[Level<'_>]) -> Option<Decoder> {
     if let Some(pipeline) = output_node(chain, &output.name).and_then(|node| node.decode.clone()) {
         return Some(Decoder::Pipeline(pipeline));
     }
-    let objects = output.framing == usage::Framing::Jsonl;
-    let reader = match output.media_type.as_deref().and_then(crate::reader_for) {
-        Some(reader) => reader,
-        None if objects || output.framing == usage::Framing::Json => "json",
-        None => return None,
-    };
-    Some(Decoder::From {
-        format: reader.to_string(),
-        objects,
-    })
+    if let Some(mt) = output.media_type.as_deref() {
+        if let Some(reader) = crate::reader_for(mt) {
+            let objects = output.framing == usage::Framing::Jsonl || crate::is_jsonl_media_type(mt);
+            return Some(Decoder::From {
+                format: reader.to_string(),
+                objects,
+            });
+        }
+        if matches!(output.framing, usage::Framing::Json | usage::Framing::Jsonl) {
+            return Some(Decoder::From {
+                format: "json".to_string(),
+                objects: output.framing == usage::Framing::Jsonl,
+            });
+        }
+        return None;
+    }
+    match output.framing {
+        usage::Framing::Json => Some(Decoder::From {
+            format: "json".to_string(),
+            objects: false,
+        }),
+        usage::Framing::Jsonl => Some(Decoder::From {
+            format: "json".to_string(),
+            objects: true,
+        }),
+        usage::Framing::Text => {
+            crate::reader_for_name(&output.name).map(|(format, objects)| Decoder::From {
+                format: format.to_string(),
+                objects,
+            })
+        }
+    }
 }
 
-/// Whether a selector word, `--json` or `-j`, names the flag.
+fn effective_framing(output: &SpecOutput, decoder: Option<&Decoder>) -> Framing {
+    match output.framing {
+        usage::Framing::Json => Framing::Json,
+        usage::Framing::Jsonl => Framing::Jsonl,
+        usage::Framing::Text => match decoder {
+            Some(Decoder::From { format, objects }) if format == "json" => {
+                if *objects {
+                    Framing::Jsonl
+                } else {
+                    Framing::Json
+                }
+            }
+            _ => Framing::Text,
+        },
+    }
+}
+
+/// Whether a selector word, `--json`, `-j`, or any alias on the flag, names the flag.
 fn flag_named(flag: &Param, selector: &str) -> bool {
-    let name = selector.trim_start_matches('-');
-    flag.long.as_deref() == Some(name)
-        || (name.chars().count() == 1 && flag.short == name.chars().next())
+    flag.matches_flag_name(selector)
 }
 
 /// The output contract of a script: either derived from its default `output` schema/annotation, or carrying a secondary selectable schema-backed output (e.g. `select="--json"`) without altering the script's default return type or stripping its selector flags.
@@ -1481,7 +1587,7 @@ fn script_output(
         let secondary = outputs
             .iter()
             .filter(|o| o.name != out.name && o.schema.is_some())
-            .find(|o| o.framing == usage::Framing::Json)
+            .find(|o| effective_framing(o, decoder_of(o, chain).as_ref()) == Framing::Json)
             .or_else(|| {
                 outputs
                     .iter()
@@ -1496,7 +1602,7 @@ fn script_output(
     let chosen = outputs
         .iter()
         .filter(|o| o.schema.is_some())
-        .find(|o| o.framing == usage::Framing::Json)
+        .find(|o| effective_framing(o, decoder_of(o, chain).as_ref()) == Framing::Json)
         .or_else(|| outputs.iter().find(|o| o.schema.is_some()));
     match chosen {
         Some(out) => Ok((None, Some(schema_structured(out, select_args(out), chain)?))),
@@ -1519,24 +1625,14 @@ fn schema_structured(
         .schema
         .as_deref()
         .expect("schema_structured requires output.schema");
-    let framing = match output.framing {
-        usage::Framing::Json => Framing::Json,
-        usage::Framing::Jsonl => Framing::Jsonl,
-        usage::Framing::Text => Framing::Text,
-    };
     let decoder = match decoder_of(output, chain) {
-        Some(decoder) if !decoder.is_json() => {
-            return Err(format!(
-                "output `{}` has a schema, which describes JSON, but is not decoded by `from json`; annotate its Nushell type instead",
-                output.name
-            ));
-        }
         Some(decoder) => decoder,
         None => Decoder::From {
             format: "json".to_string(),
-            objects: framing == Framing::Jsonl,
+            objects: output.framing == usage::Framing::Jsonl,
         },
     };
+    let framing = effective_framing(output, Some(&decoder));
     let shape = nushell_schema::shape(schema)
         .map_err(|why| format!("the schema of output `{}`: {why}", output.name))?;
     let ty = match framing {
@@ -1804,6 +1900,323 @@ impl Command {
         }
         hints
     }
+
+    /// Resolve one declared `output` alternative into its unified [`OutputContract`].
+    pub fn output_contract(&self, output: &SpecOutput) -> Result<OutputContract, String> {
+        let hints = self.usage.output_hints.get(&output.name);
+        let decoder = hints
+            .and_then(|h| h.decoder.clone())
+            .or_else(|| decoder_of(output, &[]));
+        let framing = effective_framing(output, decoder.as_ref());
+        let annotation = hints.and_then(|h| h.ty.clone());
+        let (ty, fills, conversions) = match (&output.schema, annotation) {
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "output `{}` has both a schema and a type annotation; declare one",
+                    output.name
+                ));
+            }
+            (Some(schema), None) => {
+                let shape = nushell_schema::shape(schema)
+                    .map_err(|why| format!("the schema of output `{}`: {why}", output.name))?;
+                let ty = match framing {
+                    Framing::Jsonl => match shape.ty.0.strip_prefix("record<") {
+                        Some(rest) => NuType(format!("table<{rest}")),
+                        None => NuType(format!("list<{}>", shape.ty.0)),
+                    },
+                    _ => shape.ty,
+                };
+                (Some(ty), shape.fills, shape.conversions)
+            }
+            (None, Some(ty)) => {
+                let conversions = match &decoder {
+                    None => Vec::new(),
+                    Some(Decoder::From { format, .. }) if format == "nuon" => {
+                        parse_type(&ty).map_err(|err| {
+                            format!("`{}` is not a Nushell type: {err}", ty.as_str())
+                        })?;
+                        Vec::new()
+                    }
+                    Some(_) if self.execution.script().is_some() => {
+                        conversions_for(&ty).unwrap_or_default()
+                    }
+                    Some(_) => conversions_for(&ty)?,
+                };
+                (Some(ty), Vec::new(), conversions)
+            }
+            (None, None) => (None, Vec::new(), Vec::new()),
+        };
+        let decoder = if output.schema.is_some() && decoder.is_none() {
+            Some(Decoder::From {
+                format: "json".to_string(),
+                objects: framing == Framing::Jsonl,
+            })
+        } else {
+            decoder
+        };
+        let selector = hints
+            .map(|h| {
+                h.selector
+                    .iter()
+                    .map(|(flag, pv)| self.selector_condition(flag, pv))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(OutputContract {
+            name: output.name.clone(),
+            ty,
+            schema: output.schema.clone(),
+            framing,
+            decoder,
+            default: output.default,
+            select: output.select.clone(),
+            selector,
+            fills,
+            conversions,
+        })
+    }
+
+    /// Lower one `(SpecFlag, ParseValue)` pair from `OutputHints.selector` (`nusage-args`) into a [`SelectorCondition`].
+    fn selector_condition(
+        &self,
+        flag: &SpecFlag,
+        value: &usage::parse::ParseValue,
+    ) -> crate::SelectorCondition {
+        use usage::parse::ParseValue;
+        let span = Span::unknown();
+        let param = self.flags.iter().find(|p| {
+            p.usage_name == flag.name
+                || flag
+                    .long
+                    .iter()
+                    .chain(&flag.hidden_aliases)
+                    .any(|l| p.matches_flag_name(l))
+                || flag
+                    .short
+                    .iter()
+                    .chain(&flag.hidden_short_aliases)
+                    .any(|s| p.matches_flag_name(&s.to_string()))
+        });
+        let flag_key = param
+            .map(|p| p.key.clone())
+            .unwrap_or_else(|| identifier(&flag.name).key);
+        let expected = match value {
+            ParseValue::Bool(b) => {
+                if param.is_some_and(|p| p.kind == ParamKind::Count) {
+                    Value::int(if *b { 1 } else { 0 }, span)
+                } else {
+                    Value::bool(*b, span)
+                }
+            }
+            ParseValue::MultiBool(bs) => {
+                if param.is_some_and(|p| p.kind == ParamKind::Count) {
+                    Value::int(bs.iter().filter(|b| **b).count() as i64, span)
+                } else {
+                    Value::list(bs.iter().map(|b| Value::bool(*b, span)).collect(), span)
+                }
+            }
+            ParseValue::String(s) => param
+                .and_then(|p| value_from_text(s, &p.ty).ok())
+                .unwrap_or_else(|| Value::string(s.clone(), span)),
+            ParseValue::MultiString(ss) => Value::list(
+                ss.iter()
+                    .map(|s| {
+                        param
+                            .and_then(|p| value_from_text(s, &p.ty).ok())
+                            .unwrap_or_else(|| Value::string(s.clone(), span))
+                    })
+                    .collect(),
+                span,
+            ),
+        };
+        let default_val = match param {
+            Some(p) => match &p.default {
+                Some(v) => v.clone(),
+                None => match p.kind {
+                    ParamKind::Switch => Value::bool(false, span),
+                    ParamKind::Count => Value::int(0, span),
+                    ParamKind::Repeated | ParamKind::Rest => Value::list(Vec::new(), span),
+                    _ => Value::nothing(span),
+                },
+            },
+            None => Value::nothing(span),
+        };
+        let non_default = expected != default_val;
+        crate::SelectorCondition {
+            flag_key,
+            expected,
+            non_default,
+        }
+    }
+
+    /// Resolve a CLI flag selector word (such as `--json` or `-f`) to its `$usage.flags` key and bound default value.
+    pub fn selector_flag_info(&self, selector: &str) -> Option<(String, Value)> {
+        let span = Span::unknown();
+        let param = self.flags.iter().find(|f| f.matches_flag_name(selector))?;
+        let default_val = match &param.default {
+            Some(v) => v.clone(),
+            None => match param.kind {
+                ParamKind::Switch => Value::bool(false, span),
+                ParamKind::Count => Value::int(0, span),
+                ParamKind::Repeated | ParamKind::Rest => Value::list(Vec::new(), span),
+                _ => Value::nothing(span),
+            },
+        };
+        Some((param.key.clone(), default_val))
+    }
+
+    /// Resolve the active [`OutputContract`] from a bound JSON `$usage.flags` map using the same selector semantics and precedence as [`Self::selected_output`] (`output.select`, `nusage-args`, command-wide `select`, and default fallback).
+    pub fn select_contract_from_flags(
+        &self,
+        flags: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) -> Result<Option<OutputContract>, String> {
+        let contracts = self.all_output_contracts()?;
+        if contracts.is_empty() {
+            return Ok(None);
+        }
+        let Some(flags) = flags else {
+            return Ok(contracts
+                .iter()
+                .find(|c| c.default)
+                .or_else(|| (contracts.len() == 1).then(|| &contracts[0]))
+                .cloned());
+        };
+
+        let json_eq_nu = |actual: &serde_json::Value, expected: &Value| -> bool {
+            match (actual, expected) {
+                (serde_json::Value::Null, Value::Nothing { .. }) => true,
+                (serde_json::Value::Bool(a), Value::Bool { val: b, .. }) => a == b,
+                (serde_json::Value::Number(a), Value::Int { val: b, .. }) => a.as_i64() == Some(*b),
+                (serde_json::Value::Number(a), Value::Float { val: b, .. }) => {
+                    a.as_f64() == Some(*b)
+                }
+                (serde_json::Value::String(a), Value::String { val: b, .. }) => a == b,
+                (serde_json::Value::Array(a), Value::List { vals: b, .. }) => {
+                    a.len() == b.len()
+                        && a.iter().zip(b.iter()).all(|(x, y)| match (x, y) {
+                            (serde_json::Value::Bool(xb), Value::Bool { val: yb, .. }) => xb == yb,
+                            (serde_json::Value::Number(xn), Value::Int { val: yn, .. }) => {
+                                xn.as_i64() == Some(*yn)
+                            }
+                            (serde_json::Value::String(xs), Value::String { val: ys, .. }) => {
+                                xs == ys
+                            }
+                            _ => false,
+                        })
+                }
+                _ => false,
+            }
+        };
+
+        let cmd_select = self
+            .usage
+            .select
+            .as_deref()
+            .and_then(|s| self.selector_flag_info(s));
+
+        // Mirror `selection(..., include_defaults: false)` then `selection(..., include_defaults: true)`.
+        for include_defaults in [false, true] {
+            let mut selected: Option<&str> = None;
+            let mut unresolved = false;
+
+            if let Some((select_key, default_val)) = &cmd_select
+                && let Some(actual) = flags.get(select_key)
+                && !actual.is_null()
+                && (include_defaults || !json_eq_nu(actual, default_val))
+            {
+                match actual.as_str() {
+                    Some(name) => {
+                        if contracts.iter().any(|c| c.name == name) {
+                            selected = Some(name);
+                        } else {
+                            unresolved = true;
+                        }
+                    }
+                    None => unresolved = true,
+                }
+            }
+
+            if !unresolved {
+                for contract in &contracts {
+                    if let Some(switch) = contract.select.as_deref()
+                        && let Some((key, default_val)) = self.selector_flag_info(switch)
+                        && let Some(actual) = flags.get(&key)
+                        && (include_defaults || !json_eq_nu(actual, &default_val))
+                    {
+                        match actual.as_bool() {
+                            Some(true) => {
+                                if selected.is_some_and(|name| name != contract.name) {
+                                    unresolved = true;
+                                    break;
+                                }
+                                selected = Some(&contract.name);
+                            }
+                            Some(false) if include_defaults => {}
+                            _ => {
+                                unresolved = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !contract.selector.is_empty() {
+                        let any_explicit = contract.selector.iter().any(|cond| cond.non_default);
+                        let all_match = contract.selector.iter().all(|cond| {
+                            flags
+                                .get(&cond.flag_key)
+                                .is_some_and(|actual| json_eq_nu(actual, &cond.expected))
+                        });
+                        if all_match && (include_defaults || any_explicit) {
+                            if selected.is_some_and(|name| name != contract.name) {
+                                unresolved = true;
+                                break;
+                            }
+                            selected = Some(&contract.name);
+                        }
+                    }
+                }
+            }
+
+            if unresolved {
+                return Ok(None);
+            }
+            if let Some(name) = selected {
+                let chosen = name.to_string();
+                return Ok(contracts.into_iter().find(|c| c.name == chosen));
+            }
+        }
+
+        Ok(contracts
+            .iter()
+            .find(|c| c.default)
+            .or_else(|| (contracts.len() == 1).then(|| &contracts[0]))
+            .cloned())
+    }
+
+    /// Resolve the [`OutputContract`] selected by a parsed CLI invocation, if any.
+    pub fn selected_output_contract(
+        &self,
+        parsed: &usage::parse::ParseOutput,
+    ) -> Result<Option<OutputContract>, String> {
+        self.selected_output(parsed)
+            .map(|output| self.output_contract(output))
+            .transpose()
+    }
+
+    /// Resolve the default [`OutputContract`] declared on this command, if any.
+    pub fn default_output_contract(&self) -> Result<Option<OutputContract>, String> {
+        default_output(&self.usage.outputs)
+            .map(|output| self.output_contract(output))
+            .transpose()
+    }
+
+    /// Resolve all declared [`OutputContract`] alternatives on this command, in declaration order.
+    pub fn all_output_contracts(&self) -> Result<Vec<OutputContract>, String> {
+        self.usage
+            .outputs
+            .iter()
+            .map(|output| self.output_contract(output))
+            .collect()
+    }
 }
 
 /// The structured output a wrapper asks for, chosen as [`crate::Structured`] says; `None` for a text command.
@@ -1814,11 +2227,6 @@ fn structured_output(
     hints: &BTreeMap<String, OutputHints>,
     already_selected: bool,
 ) -> Result<Option<Structured>, String> {
-    let framing_of = |output: &SpecOutput| match output.framing {
-        usage::Framing::Json => Framing::Json,
-        usage::Framing::Jsonl => Framing::Jsonl,
-        usage::Framing::Text => Framing::Text,
-    };
     let args_of = |output: &SpecOutput| -> Option<Vec<String>> {
         if already_selected {
             Some(Vec::new())
@@ -1843,11 +2251,16 @@ fn structured_output(
     };
     let chosen = candidates()
         .find(|(output, _, _)| output.default)
-        .or_else(|| candidates().find(|(output, _, _)| output.framing == usage::Framing::Json))
+        .or_else(|| {
+            candidates().find(|(output, _, decoder)| {
+                effective_framing(output, Some(decoder)) == Framing::Json
+            })
+        })
         .or_else(|| candidates().next());
     let Some((output, args, decoder)) = chosen else {
         return Ok(None);
     };
+    let framing = effective_framing(output, Some(&decoder));
     // The type: the output's schema, which usage carries, else the annotation on its
     // declaration, which is nusage's own and says the same thing in Nushell's words.
     let annotation = hints.get(&output.name).and_then(|h| h.ty.clone());
@@ -1858,18 +2271,12 @@ fn structured_output(
                 output.name
             ));
         }
-        (Some(_), None) if !decoder.is_json() => {
-            return Err(format!(
-                "output `{}` has a schema, which describes JSON, but is not decoded by `from json`; annotate its Nushell type instead",
-                output.name
-            ));
-        }
         (Some(schema), None) => {
             let shape = nushell_schema::shape(schema)
                 .map_err(|why| format!("the schema of output `{}`: {why}", output.name))?;
             // A schema describes one document; JSON lines are a list of them, a table when
             // they are objects, and the fills and conversions apply to every row.
-            let ty = match framing_of(output) {
+            let ty = match framing {
                 Framing::Jsonl => match shape.ty.0.strip_prefix("record<") {
                     Some(rest) => NuType(format!("table<{rest}")),
                     None => NuType(format!("list<{}>", shape.ty.0)),
@@ -1879,7 +2286,14 @@ fn structured_output(
             (Some(ty), shape.fills, shape.conversions)
         }
         (None, Some(ty)) => {
-            let conversions = conversions_for(&ty)?;
+            let conversions = match &decoder {
+                Decoder::From { format, .. } if format == "nuon" => {
+                    parse_type(&ty)
+                        .map_err(|err| format!("`{}` is not a Nushell type: {err}", ty.as_str()))?;
+                    Vec::new()
+                }
+                _ => conversions_for(&ty)?,
+            };
             (Some(ty), Vec::new(), conversions)
         }
         (None, None) => (None, Vec::new(), Vec::new()),
@@ -1888,7 +2302,7 @@ fn structured_output(
         name: output.name.clone(),
         schema: output.schema.clone(),
         args,
-        framing: framing_of(output),
+        framing,
         decoder,
         ty,
         fills,
@@ -1922,11 +2336,19 @@ fn lower_input(
         }
     };
 
+    let mt_jsonl = spec
+        .media_type
+        .as_deref()
+        .is_some_and(crate::is_jsonl_media_type);
     let framing = match spec.framing.as_deref() {
         Some("json") => Framing::Json,
         Some("jsonl") => Framing::Jsonl,
         Some("text") => Framing::Text,
+        None if mt_jsonl => Framing::Jsonl,
         None if spec.schema.is_some() => Framing::Json,
+        None if spec.media_type.as_deref().and_then(crate::reader_for) == Some("json") => {
+            Framing::Json
+        }
         None => Framing::Text,
         Some(other) => return Err(at(format!("unknown framing `{other}`"))),
     };
@@ -1998,11 +2420,10 @@ fn lower_input(
             } else if let Some(name) = raw.strip_prefix("flag:") {
                 let clean = name.trim_start_matches('-');
                 flags.iter().find(|f| {
-                    f.long.as_deref() == Some(clean)
+                    f.matches_flag_name(name)
                         || f.usage_name == clean
                         || f.key == clean
                         || f.var == clean
-                        || (clean.chars().count() == 1 && f.short == clean.chars().next())
                 })
             } else {
                 None
@@ -2061,9 +2482,21 @@ fn lower_errors(
     for spec in specs {
         match (execution, &spec.matcher) {
             (Execution::External, Some(ErrorMatcher::ExitCode { .. }))
-            | (Execution::Request(_), Some(ErrorMatcher::HttpStatus { .. }))
+            | (
+                Execution::Request(_),
+                Some(
+                    ErrorMatcher::HttpStatus { .. }
+                    | ErrorMatcher::HttpStatusClass { .. }
+                    | ErrorMatcher::HttpDefault,
+                ),
+            )
             | (Execution::Rpc(_), Some(ErrorMatcher::RpcCode { .. }))
             | (Execution::Grpc(_), Some(ErrorMatcher::GrpcStatus { .. }))
+            | (Execution::Graphql(_), Some(ErrorMatcher::GraphqlCode { .. }))
+            | (
+                Execution::Mcp(_),
+                Some(ErrorMatcher::McpToolError | ErrorMatcher::RpcCode { .. }),
+            )
             | (Execution::Script(_) | Execution::Handler { .. }, None) => {}
             (Execution::External, None) => {
                 return Err(at(
@@ -2074,14 +2507,15 @@ fn lower_errors(
             (Execution::External, Some(_)) => {
                 return Err(at(
                     spec,
-                    "a binary command error must match an exit `code`, not an HTTP/RPC/gRPC status"
+                    "a binary command error must match an exit `code`, not an HTTP/RPC/gRPC/GraphQL/MCP status"
                         .to_string(),
                 ));
             }
             (Execution::Request(_), _) => {
                 return Err(at(
                     spec,
-                    "an HTTP command error must declare a non-2xx `status=<code>`".to_string(),
+                    "an HTTP command error must declare a non-2xx `status=<code>`, `status=\"4XX\"`/`\"5XX\"`, or `status=\"default\"`"
+                        .to_string(),
                 ));
             }
             (Execution::Rpc(_), _) => {
@@ -2096,17 +2530,23 @@ fn lower_errors(
                     "a gRPC command error must declare `grpc_status=\"<STATUS>\"`".to_string(),
                 ));
             }
+            (Execution::Graphql(_), _) => {
+                return Err(at(
+                    spec,
+                    "a GraphQL command error must declare `graphql_code=\"<CODE>\"`".to_string(),
+                ));
+            }
+            (Execution::Mcp(_), _) => {
+                return Err(at(
+                    spec,
+                    "an MCP command error must declare `mcp_error=#true` or `rpc_code=<code>`"
+                        .to_string(),
+                ));
+            }
             (Execution::Script(_) | Execution::Handler { .. }, Some(_)) => {
                 return Err(at(
                     spec,
                     "a script `#NUSAGE nusage-error` declares a propagated/returned tag without a wire matcher"
-                        .to_string(),
-                ));
-            }
-            (Execution::Graphql(_) | Execution::Mcp(_), _) => {
-                return Err(at(
-                    spec,
-                    "wire error matchers are supported on binary, HTTP, JSON-RPC, gRPC, and script commands"
                         .to_string(),
                 ));
             }
@@ -2131,11 +2571,19 @@ fn lower_errors(
             continue;
         }
 
+        let mt_jsonl = spec
+            .media_type
+            .as_deref()
+            .is_some_and(crate::is_jsonl_media_type);
         let framing = match spec.framing.as_deref() {
             Some("json") => Framing::Json,
             Some("jsonl") => Framing::Jsonl,
             Some("text") => Framing::Text,
+            None if mt_jsonl => Framing::Jsonl,
             None if spec.schema.is_some() => Framing::Json,
+            None if spec.media_type.as_deref().and_then(crate::reader_for) == Some("json") => {
+                Framing::Json
+            }
             None => Framing::Text,
             Some(other) => {
                 return Err(at(spec, format!("unknown framing `{other}`")));
@@ -2145,7 +2593,7 @@ fn lower_errors(
         let decoder = if let Some(pipeline) = &spec.decode {
             Some(Decoder::Pipeline(pipeline.clone()))
         } else {
-            let objects = framing == Framing::Jsonl;
+            let objects = framing == Framing::Jsonl || mt_jsonl;
             match spec.media_type.as_deref().and_then(crate::reader_for) {
                 Some(reader) => Some(Decoder::From {
                     format: reader.to_string(),
@@ -2203,7 +2651,15 @@ fn lower_errors(
             let (ty, conversions) = match &spec.ty {
                 Some(raw_ty) => {
                     let nu_ty = NuType(raw_ty.clone());
-                    let conv = conversions_for(&nu_ty).map_err(|why| at(spec, why))?;
+                    let conv = match &dec {
+                        Decoder::From { format, .. } if format == "nuon" => {
+                            parse_type(&nu_ty).map_err(|err| {
+                                at(spec, format!("`{raw_ty}` is not a Nushell type: {err}"))
+                            })?;
+                            Vec::new()
+                        }
+                        _ => conversions_for(&nu_ty).map_err(|why| at(spec, why))?,
+                    };
                     (nu_ty, conv)
                 }
                 None => (NuType("any".into()), Vec::new()),
@@ -2234,6 +2690,15 @@ fn lower_errors(
                 None if matches!(execution, Execution::Grpc(_)) => {
                     NuType("record<status: string, message: string>".into())
                 }
+                None if matches!(execution, Execution::Graphql(_)) => {
+                    NuType("record<code: string, message: string, extensions: any>".into())
+                }
+                None if matches!(execution, Execution::Mcp(_)) => match &spec.matcher {
+                    Some(ErrorMatcher::RpcCode { .. }) => {
+                        NuType("record<code: int, message: string, data: any>".into())
+                    }
+                    _ => NuType("record<message: string, content: any>".into()),
+                },
                 None => NuType("string".into()),
             };
             (None, ty)
@@ -2256,7 +2721,7 @@ fn conversions_for(ty: &NuType) -> Result<Vec<Conversion>, String> {
     let parsed =
         parse_type(ty).map_err(|err| format!("`{}` is not a Nushell type: {err}", ty.as_str()))?;
     let mut out = Vec::new();
-    collect_conversions(&parsed, Vec::new(), Vec::new(), &mut out, ty)?;
+    collect_conversions(&parsed, Vec::new(), Vec::new(), Vec::new(), &mut out, ty)?;
     Ok(out)
 }
 
@@ -2271,10 +2736,11 @@ pub fn nu_conversion(ty: &Type) -> Option<&'static str> {
     }
 }
 
-/// `tables` is where the path so far crosses a table below the top, by prefix length.
+/// `nullable` and `tables` record prefix lengths along `path` where a nullable union or nested table is crossed.
 fn collect_conversions(
     ty: &Type,
     path: Vec<String>,
+    nullable: Vec<usize>,
     tables: Vec<usize>,
     out: &mut Vec<Conversion>,
     declared: &NuType,
@@ -2284,8 +2750,9 @@ fn collect_conversions(
             path,
             ty: into.to_string(),
             unit: None,
-            nullable: Vec::new(),
+            nullable,
             tables,
+            steps: Vec::new(),
         });
         return Ok(());
     }
@@ -2298,7 +2765,31 @@ fn collect_conversions(
             for (column, column_ty) in columns.iter() {
                 let mut path = path.clone();
                 path.push(column.clone());
-                collect_conversions(column_ty, path, tables.clone(), out, declared)?;
+                collect_conversions(
+                    column_ty,
+                    path,
+                    nullable.clone(),
+                    tables.clone(),
+                    out,
+                    declared,
+                )?;
+            }
+        }
+        Type::OneOf(members) => {
+            let has_nothing = members.iter().any(|m| *m == Type::Nothing);
+            let non_null: Vec<&Type> = members.iter().filter(|m| **m != Type::Nothing).collect();
+            if non_null.len() == 1 {
+                let mut nullable = nullable;
+                if has_nothing && !nullable.contains(&path.len()) {
+                    nullable.push(path.len());
+                }
+                collect_conversions(non_null[0], path, nullable, tables, out, declared)?;
+            } else if non_null.iter().any(|m| needs_conversion(m)) {
+                return Err(format!(
+                    "`{}` declares a union `{ty}` containing a type that cannot be converted \
+                     unambiguously after JSON decoding",
+                    declared.as_str()
+                ));
             }
         }
         Type::List(inner) if needs_conversion(inner) => {
@@ -2319,6 +2810,7 @@ fn needs_conversion(ty: &Type) -> bool {
         Type::Record(columns) | Type::Table(columns) => {
             columns.iter().any(|(_, ty)| needs_conversion(ty))
         }
+        Type::OneOf(members) => members.iter().any(needs_conversion),
         Type::List(inner) => needs_conversion(inner),
         _ => false,
     }
@@ -2378,26 +2870,43 @@ pub fn value_from_text(text: &str, ty: &NuType) -> Result<Value, String> {
     Ok(value)
 }
 
-/// The type with the optional columns of its record, or of its table's rows, left out: what a schema requires of an input.
+/// The type with the optional columns of its record, or of its table's rows (recursively across nested records, tables, lists, and unions), left out: what a schema requires of an input.
 /// Nushell holds a record to every field its type names and lets it carry more, so a caller passes the optional properties it has and none it does not; the fields a schema does not require are `oneof<T, nothing>` in the shape.
 fn required_columns(ty: &NuType) -> Result<NuType, String> {
+    fn is_optional(column: &Type) -> bool {
+        matches!(
+            column,
+            Type::OneOf(members) if members.iter().any(|member| *member == Type::Nothing)
+        )
+    }
+
+    fn narrow(ty: &Type) -> Type {
+        match ty {
+            Type::Record(columns) => Type::Record(
+                columns
+                    .iter()
+                    .filter(|(_, column)| !is_optional(column))
+                    .map(|(name, column)| (name.clone(), narrow(column)))
+                    .collect(),
+            ),
+            Type::Table(columns) => Type::Table(
+                columns
+                    .iter()
+                    .filter(|(_, column)| !is_optional(column))
+                    .map(|(name, column)| (name.clone(), narrow(column)))
+                    .collect(),
+            ),
+            Type::List(inner) => Type::List(Box::new(narrow(inner))),
+            Type::OneOf(members) => Type::OneOf(members.iter().map(narrow).collect()),
+            other => other.clone(),
+        }
+    }
+
     let parsed = parse_type(ty)?;
-    let optional = |column: &Type| match column {
-        Type::OneOf(members) => members.iter().any(|member| *member == Type::Nothing),
-        _ => false,
-    };
-    let kept = |columns: &nu_protocol::CollectionColumns<Type>| {
-        columns
-            .iter()
-            .filter(|(_, column)| !optional(column))
-            .cloned()
-            .collect::<nu_protocol::CollectionColumns<Type>>()
-    };
-    let narrowed = match &parsed {
-        Type::Record(columns) => Type::Record(kept(columns)),
-        Type::Table(columns) => Type::Table(kept(columns)),
-        _ => return Ok(ty.clone()),
-    };
+    let narrowed = narrow(&parsed);
+    if narrowed == parsed {
+        return Ok(ty.clone());
+    }
     Ok(NuType(narrowed.to_string()))
 }
 
@@ -3122,5 +3631,305 @@ cmd "get" {
         assert_eq!(plain_tree.commands[0].flags[0].ty.as_str(), "path");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flag_node_uses_spec_flag_and_isolates_clause_scope() {
+        let spec = concat!(
+            "name \"demo\"\n",
+            "bin \"demo\"\n",
+            "flag (int)\"--limit=<n>\"\n",
+            "flag (int)\"--opt[=<n>]\"\n",
+            "flag (int)\"--tags...=<t>\"\n",
+            "clause \"step\" separator=\":::\" {\n",
+            "    arg (int)\"<target>\"\n",
+            "    flag (float)\"--scale <n>\" env=\"STEP_SCALE\"\n",
+            "}\n",
+        );
+        let tree = model(&nusage_spec::assemble_text("demo", spec).unwrap()).unwrap();
+        let cmd = &tree.commands[0];
+        let cmd_limit = cmd
+            .flags
+            .iter()
+            .find(|f| !f.clause && f.usage_name == "limit")
+            .unwrap();
+        assert_eq!(cmd_limit.ty.as_str(), "int");
+        assert!(cmd_limit.require_equals);
+
+        let cmd_opt = cmd
+            .flags
+            .iter()
+            .find(|f| !f.clause && f.usage_name == "opt")
+            .unwrap();
+        assert_eq!(cmd_opt.ty.as_str(), "int");
+
+        let cmd_tags = cmd
+            .flags
+            .iter()
+            .find(|f| !f.clause && f.usage_name == "tags")
+            .unwrap();
+        assert_eq!(cmd_tags.ty.as_str(), "int");
+
+        let clause_scale = cmd
+            .flags
+            .iter()
+            .find(|f| f.clause && f.usage_name == "scale")
+            .unwrap();
+        assert_eq!(clause_scale.ty.as_str(), "float");
+        assert_eq!(clause_scale.env_names(), vec!["STEP_SCALE"]);
+
+        // Scope isolation: clause_nodes() and command_nodes() never conflate identically named nodes.
+        let mut hdr = header();
+        hdr.nodes.push(HeaderNode {
+            members: vec![HeaderNode {
+                members: Vec::new(),
+                name: "flag".into(),
+                text: "flag (float)\"--limit <n>\"".into(),
+                first: Some("--limit <n>".into()),
+                ty: Some("float".into()),
+                nested_arg_ty: None,
+                decode: None,
+                line: 2,
+            }],
+            name: "clause".into(),
+            text: "clause \"step\"".into(),
+            first: Some("step".into()),
+            ty: None,
+            nested_arg_ty: None,
+            decode: None,
+            line: 1,
+        });
+        hdr.nodes.push(HeaderNode {
+            members: Vec::new(),
+            name: "flag".into(),
+            text: "flag (int)\"--limit=<n>\"".into(),
+            first: Some("--limit=<n>".into()),
+            ty: Some("int".into()),
+            nested_arg_ty: None,
+            decode: None,
+            line: 4,
+        });
+        let parsed_flag: SpecFlag = "--limit=<n>".parse().unwrap();
+        assert_eq!(
+            flag_node(&hdr, &parsed_flag, false).and_then(|n| n.value_type()),
+            Some("int")
+        );
+        assert_eq!(
+            flag_node(&hdr, &parsed_flag, true).and_then(|n| n.value_type()),
+            Some("float")
+        );
+    }
+
+    #[test]
+    fn required_columns_narrows_nested_records_tables_lists_and_unions() {
+        let input = NuType(
+            "record<id: int, opt: oneof<string, nothing>, meta: record<req: string, skip: oneof<int, nothing>>, items: list<record<k: string, v: oneof<bool, nothing>>>, rows: table<a: int, b: oneof<string, nothing>>, choice: oneof<record<x: int, y: oneof<int, nothing>>, string>>".into(),
+        );
+        let narrowed = required_columns(&input).unwrap();
+        assert_eq!(
+            narrowed.as_str(),
+            "record<id: int, meta: record<req: string>, items: list<record<k: string>>, rows: table<a: int>, choice: oneof<record<x: int>, string>>"
+        );
+    }
+
+    #[test]
+    fn conversions_handle_nullable_oneof_and_skip_binary_nuon() {
+        let direct = conversions_for(&NuType("oneof<datetime, nothing>".into())).unwrap();
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].ty, "datetime");
+        assert_eq!(direct[0].nullable, vec![0]);
+
+        let nested = conversions_for(&NuType(
+            "record<meta: oneof<record<at: oneof<datetime, nothing>>, nothing>>".into(),
+        ))
+        .unwrap();
+        assert_eq!(nested.len(), 1);
+        assert_eq!(nested[0].path, vec!["meta", "at"]);
+        assert_eq!(nested[0].nullable, vec![1, 2]);
+
+        assert!(conversions_for(&NuType("oneof<datetime, int>".into())).is_err());
+        assert!(conversions_for(&NuType("list<oneof<datetime, nothing>>".into())).is_err());
+        assert!(
+            conversions_for(&NuType("oneof<string, int>".into()))
+                .unwrap()
+                .is_empty()
+        );
+
+        // Binary nuon outputs and nuon errors skip JSON conversions cleanly.
+        let spec = concat!(
+            "name \"demo\"\n",
+            "bin \"demo\"\n",
+            "output (\"list<datetime>\")\"nuon\" default=#true\n",
+            "nusage-error \"Failed\" code=2 media_type=\"application/x-nuon\" {\n",
+            "}\n",
+        );
+        let tree = model(&nusage_spec::assemble_text("demo", spec).unwrap()).unwrap();
+        let cmd = &tree.commands[0];
+        assert!(cmd.structured.as_ref().unwrap().conversions.is_empty());
+        let contract = cmd.default_output_contract().unwrap().unwrap();
+        assert!(contract.conversions.is_empty());
+    }
+
+    #[test]
+    fn binary_defaults_aliases_list_bounds_and_jsonl_media_type() {
+        let spec = concat!(
+            "name \"demo\"\n",
+            "bin \"demo\"\n",
+            "arg (int)\"[ids]...\" default=\"1,2\" delimiter=\",\"\n",
+            "flag \"--size\" { arg (int)\"<n>\" default=\"3\" }\n",
+            "flag \"--tags\" var=#true delimiter=\",\" { arg \"<tag>\" default=\"a,b\" }\n",
+            "flag \"--enabled\" default=\"TRUE\"\n",
+            "flag \"--verbose\" count=#true default=#true\n",
+            "flag \"--pair <k> <v>\" var=#true\n",
+            "flag \"-j -J --json --machine\"\n",
+            "output \"json\" framing=\"json\" select=\"--machine\"\n",
+            "nusage-input \"events\" media_type=\"application/x-ndjson\"\n",
+            "nusage-error \"StreamErr\" code=3 media_type=\"application/jsonl\"\n",
+        );
+        let tree = model(&nusage_spec::assemble_text("demo", spec).unwrap()).unwrap();
+        let cmd = &tree.commands[0];
+        assert_eq!(
+            cmd.positionals[0].default,
+            Some(Value::test_list(vec![
+                Value::test_int(1),
+                Value::test_int(2)
+            ]))
+        );
+        let flag = |name: &str| cmd.flags.iter().find(|f| f.usage_name == name).unwrap();
+        assert_eq!(flag("size").default, Some(Value::test_int(3)));
+        assert_eq!(
+            flag("tags").default,
+            Some(Value::test_list(vec![
+                Value::test_string("a"),
+                Value::test_string("b"),
+            ]))
+        );
+        assert_eq!(flag("enabled").default, Some(Value::test_bool(true)));
+        assert_eq!(flag("verbose").default, Some(Value::test_int(1)));
+        assert_eq!(flag("pair").list_bounds(), (Some(2), None));
+        // Secondary alias `--machine` is recognized as an output selector and stripped from binary wrapper flags.
+        assert!(
+            !cmd.flags.iter().any(|f| f.usage_name == "json"),
+            "secondary alias selector should be stripped: {:?}",
+            cmd.flags.iter().map(|f| &f.usage_name).collect::<Vec<_>>()
+        );
+        // JSONL media type inferred in both lower_input and lower_errors when framing is omitted.
+        let input = cmd.input.as_ref().unwrap();
+        assert_eq!(input.framing, Framing::Jsonl);
+        assert_eq!(
+            input.encoder,
+            Encoder::To {
+                format: "json".into(),
+                lines: true
+            }
+        );
+        let err = &cmd.errors[0];
+        let err_struct = err.structured.as_ref().unwrap();
+        assert_eq!(err_struct.framing, Framing::Jsonl);
+        assert_eq!(
+            err_struct.decoder,
+            Decoder::From {
+                format: "json".into(),
+                objects: true
+            }
+        );
+    }
+
+    #[test]
+    fn shadowed_mounts_and_includes_use_later_declaration_precedence() {
+        let dir =
+            std::env::temp_dir().join(format!("nusage-model-precedence-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Two mounts redeclaring `cmd "build"`: later mount wins for flag type & output decode.
+        let mounted_script = dir.join("mounted.nu");
+        std::fs::write(
+            &mounted_script,
+            "#!/usr/bin/env nus\n#USAGE mount run=\"first\"\n#USAGE mount run=\"second\"\n$usage\n",
+        )
+        .unwrap();
+        let mut ctx = nusage_spec::SpecContext::default();
+        ctx.mount_outputs.insert(
+            "first".into(),
+            concat!(
+                "cmd \"build\" {\n",
+                "    flag (int)\"--jobs <n>\"\n",
+                "    output (int)\"text\" default=#true { nusage-decode \"into int\" }\n",
+                "}\n",
+            )
+            .into(),
+        );
+        ctx.mount_outputs.insert(
+            "second".into(),
+            concat!(
+                "cmd \"build\" {\n",
+                "    flag (string)\"--jobs <n>\"\n",
+                "    output (string)\"text\" default=#true { nusage-decode \"str trim\" }\n",
+                "}\n",
+            )
+            .into(),
+        );
+        let assembled =
+            nusage_spec::declare_in(&mounted_script, &nusage_spec::Texts::new(), &ctx).unwrap();
+        let tree = model_with_context(&assembled, Some(&ctx)).unwrap();
+        let build = tree
+            .commands
+            .iter()
+            .find(|c| c.path.words() == ["build"])
+            .expect("build command");
+        let jobs = build
+            .flags
+            .iter()
+            .find(|f| f.usage_name == "jobs")
+            .expect("jobs flag");
+        assert_eq!(jobs.ty.as_str(), "string");
+        assert_eq!(build.output.as_ref().map(|t| t.as_str()), Some("string"));
+        let out_node = assembled.headers[&nusage_spec::CommandPath(vec!["build".into()])]
+            .command_nodes()
+            .rfind(|n| n.name == "output" && n.first.as_deref() == Some("text"))
+            .expect("output node");
+        assert_eq!(out_node.decode.as_deref(), Some("str trim"));
+
+        // 2. Two includes redeclaring `cmd "build"`: later include wins.
+        let a = dir.join("a.kdl");
+        let b = dir.join("b.kdl");
+        let spec_file = dir.join("tool.usage.kdl");
+        std::fs::write(
+            &a,
+            "cmd \"build\" {\n    flag (int)\"--jobs <n>\"\n    output (int)\"text\" default=#true { nusage-decode \"into int\" }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &b,
+            "cmd \"build\" {\n    flag (float)\"--jobs <n>\"\n    output (float)\"text\" default=#true { nusage-decode \"into float\" }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &spec_file,
+            "name \"tool\"\nbin \"tool\"\ninclude file=\"a.kdl\"\ninclude file=\"b.kdl\"\n",
+        )
+        .unwrap();
+        let inc_tree = model(&nusage_spec::assemble(&spec_file).unwrap()).unwrap();
+        let inc_build = inc_tree
+            .commands
+            .iter()
+            .find(|c| c.path.words() == ["build"])
+            .expect("included build command");
+        assert_eq!(
+            inc_build
+                .flags
+                .iter()
+                .find(|f| f.usage_name == "jobs")
+                .unwrap()
+                .ty
+                .as_str(),
+            "float"
+        );
+        assert_eq!(
+            inc_build.structured.as_ref().unwrap().decoder,
+            Decoder::Pipeline("into float".into())
+        );
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

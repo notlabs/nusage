@@ -1,4 +1,4 @@
-//! The interpreter entrypoint: `nus <script> [args...]`, what a `#!/usr/bin/env nus` line runs when anything outside Nushell executes the script.
+//! The interpreter entrypoint: `nus <script> [args...]`, what a `#!/usr/bin/env nus` line runs when anything outside Nushell executes the script, and what `nus nu` runs a command or a script file by ([`crate::nu`]).
 //!
 //! usage's own parser reads the arguments against the script's header, so help, errors, defaults and `negate` are usage's.
 //! The `$usage` record is built from the parse, and the script runs in the `nu` on PATH, as Nushell runs any script: what nusage hands it is the modules its calls name ([`crate::modules`]) and the definitions of the scripts it calls ([`crate::calls`]), from a file of their own, then `let usage = ...; $in | run <script>`.
@@ -11,7 +11,7 @@ use std::process::Command as Process;
 
 use nu_protocol::{Span, Value};
 use nusage_model::{
-    Command, Encoder, Framing, Param, ParamKind, Structured, StructuredInput, TaskType,
+    Command, Encoder, Framing, OutputContract, Param, ParamKind, StructuredInput, TaskType,
     value_from_text,
 };
 use nusage_spec::{Diagnostic, SpecContext, Texts};
@@ -47,6 +47,8 @@ pub fn parse_with_context(
 pub(crate) struct Selected {
     pub command: Command,
     pub input: Option<nusage_spec::InputSpec>,
+    /// Resolved output contract for the parsed invocation, when declared.
+    pub output: Option<OutputContract>,
     /// Only an offline argv parse can say which occurrences still need a provider.
     pub argv_checks: Option<Vec<crate::route::Pending>>,
 }
@@ -72,29 +74,83 @@ fn route_with(
     run_choices: bool,
     context: Option<&SpecContext>,
 ) -> Result<(Parsed, PathBuf, Option<Selected>), Diagnostic> {
+    let texts = Texts::new();
+    let mut host = crate::mise_host::Resolver::default();
+    route_with_host(script, args, run_choices, context, &texts, &mut host)
+}
+
+fn route_with_host(
+    script: &Path,
+    args: &[String],
+    run_choices: bool,
+    context: Option<&SpecContext>,
+    texts: &Texts,
+    host: &mut crate::mise_host::Resolver,
+) -> Result<(Parsed, PathBuf, Option<Selected>), Diagnostic> {
     let (root, path) = crate::calls::place_in_tree(script)?;
-    let mut route = crate::route::select(&root, &path, args, &Texts::new(), context, run_choices)?
-        .for_binding();
+    let mut route =
+        crate::route::select_with_host(&root, &path, args, texts, context, run_choices, host)?
+            .for_binding();
     nusage_spec::command_at(&route.assembled.spec.cmd, &path).ok_or_else(|| {
         Diagnostic::new(
             script,
             format!("the tree at {} has no command `{path}`", root.display()),
         )
     })?;
-    let parsed = match route.parser().parse(&route.argv) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            if let Some(usage::error::UsageErr::MissingMountOutput(run)) = err.downcast_ref() {
-                return Err(route.missing_mount(run));
-            }
-            if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+    route_parsed(script, &mut route, run_choices)
+}
+
+fn route_inline(
+    source: &str,
+    base_dir: &Path,
+    args: &[String],
+    run_choices: bool,
+    context: Option<&SpecContext>,
+) -> Result<(Parsed, PathBuf, Option<Selected>), Diagnostic> {
+    let mut route =
+        crate::route::select_inline(source, base_dir, args, context, run_choices)?.for_binding();
+    let anchor = route
+        .assembled
+        .body(&nusage_spec::CommandPath::root())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| base_dir.join("<inline>"));
+    route_parsed(&anchor, &mut route, run_choices)
+}
+
+fn route_parsed(
+    script: &Path,
+    route: &mut crate::route::Route,
+    run_choices: bool,
+) -> Result<(Parsed, PathBuf, Option<Selected>), Diagnostic> {
+    let parsed = match route.explain()? {
+        crate::route::RouteExplain::Parsed(parsed) => {
+            if let Some(err) = parsed.errors.iter().find(|err| {
+                matches!(
+                    err,
+                    usage::error::UsageErr::Help(_) | usage::error::UsageErr::Version(_)
+                )
+            }) {
                 return Ok((Parsed::Help(err.to_string()), script.to_path_buf(), None));
             }
-            return Ok((
-                Parsed::Rejected(err.to_string()),
-                script.to_path_buf(),
-                None,
-            ));
+            if !parsed.errors.is_empty() {
+                let message = parsed
+                    .errors
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return Ok((Parsed::Rejected(message), script.to_path_buf(), None));
+            }
+            *parsed
+        }
+        crate::route::RouteExplain::MissingMount(run) => {
+            return Err(route.missing_mount(&run));
+        }
+        crate::route::RouteExplain::Help(help) => {
+            return Ok((Parsed::Help(help), script.to_path_buf(), None));
+        }
+        crate::route::RouteExplain::Rejected(message) => {
+            return Ok((Parsed::Rejected(message), script.to_path_buf(), None));
         }
     };
     // The command usage selected, which the script's own when nothing routed deeper.
@@ -105,25 +161,247 @@ fn route_with(
         .iter()
         .find(|candidate| candidate.path == selected)
         .ok_or_else(|| Diagnostic::new(script, format!("no command for `{selected}`")))?;
-    let record =
-        usage_record(command, &parsed).map_err(|message| Diagnostic::new(script, message))?;
+    let record = usage_record_in(
+        command,
+        &parsed,
+        Some(&tree),
+        Some(&route.assembled.headers),
+    )
+    .map_err(|message| Diagnostic::new(script, message))?;
     let run = command
         .execution
         .script()
         .ok_or_else(|| Diagnostic::new(script, format!("`{}` needs a subcommand", command.path)))?
         .to_path_buf();
+    let output = command
+        .selected_output_contract(&parsed)
+        .map_err(|message| Diagnostic::new(script, message))?;
     let selected = Selected {
         command: command.clone(),
         input: route.assembled.input(&command.path),
+        output,
         argv_checks: (!run_choices).then(|| crate::route::pending_argv(&parsed)),
     };
     Ok((Parsed::Record(record), run, Some(selected)))
 }
 
+enum Target<'a> {
+    File {
+        diagnostic: &'a Path,
+        run: PathBuf,
+        source: &'a str,
+    },
+    Inline {
+        anchor: &'a Path,
+        source: &'a str,
+    },
+}
+
+impl Target<'_> {
+    fn diagnostic_path(&self) -> &Path {
+        match self {
+            Self::File { diagnostic, .. } => diagnostic,
+            Self::Inline { anchor, .. } => anchor,
+        }
+    }
+
+    fn definitions(
+        &self,
+        texts: &Texts,
+        host: &mut crate::mise_host::Resolver,
+    ) -> Result<crate::prelude::RuntimePrepared, Diagnostic> {
+        match self {
+            Self::File { run, source, .. } => {
+                crate::prelude::runtime_with(run, source, texts, host)
+            }
+            Self::Inline { anchor, source } => {
+                crate::prelude::runtime_with(anchor, source, texts, host)
+            }
+        }
+    }
+
+    fn invocation_parts(
+        &self,
+        handler: Option<&str>,
+        stdin_var: Option<&str>,
+    ) -> Result<(Vec<nusage_nu::Stmt>, nusage_nu::Expr), Diagnostic> {
+        let diag = self.diagnostic_path();
+        match self {
+            Self::File { run, source, .. } => {
+                let takes_arg = if handler.is_some()
+                    || (!source.contains("main")
+                        && !source.contains("source")
+                        && !source.contains("use")
+                        && !source.contains("run")
+                        && !source.contains("overlay"))
+                {
+                    false
+                } else {
+                    nusage_nu::script_bindings_at(run, source)
+                        .map_err(|err| Diagnostic::new(diag, err.to_string()))?
+                        .main_takes_arg
+                };
+                crate::calls::invocation_parts(
+                    run.to_string_lossy().into_owned(),
+                    handler,
+                    takes_arg,
+                    stdin_var,
+                )
+                .map_err(|why| Diagnostic::new(diag, why.to_string()))
+            }
+            Self::Inline { source, .. } => {
+                let bindings = nusage_nu::script_bindings(source);
+                inline_invocation_parts(
+                    source,
+                    handler,
+                    bindings.has_main,
+                    bindings.main_takes_arg,
+                    stdin_var,
+                )
+                .map_err(|why| Diagnostic::new(diag, why.to_string()))
+            }
+        }
+    }
+}
+
 /// Run the script with the arguments; the exit code is the script's, or 0 after printing help, or 2 when usage rejects the arguments.
 pub fn interpret(script: &Path, args: &[String]) -> Result<i32, Diagnostic> {
-    let (parsed, run, command) = route_with(script, args, true, None)?;
-    let command = command.map(|selected| selected.command);
+    interpret_file(script, args, &bare(), false)
+}
+
+/// [`interpret`] for `nus nu [flags] <script> [args...]`, with those flags of Nushell's, or `None` when the script is for Nushell to run as it is ([`asks_for_nusage`]).
+/// A shebang is not needed, as Nushell needs none; only a script whose shebang names nusage is the command of the tree it is in.
+pub(crate) fn interpret_as_nu(
+    script: &Path,
+    args: &[String],
+    flags: &[String],
+) -> Result<Option<i32>, Diagnostic> {
+    let path = std::path::absolute(script)
+        .map_err(|err| Diagnostic::new(script, format!("cannot resolve: {err}")))?;
+    let Ok(source) = std::fs::read_to_string(&path) else {
+        return Ok(None);
+    };
+    asks_for_nusage(&path, &source)
+        .then(|| interpret_file(script, args, flags, !crate::calls::names_nusage(&source)))
+        .transpose()
+}
+
+/// Whether a script `nus nu` is given asks for nusage; any other is Nushell's to run as it is.
+/// It asks by a shebang that names nusage, by what it declares, or, in a Mise task, by reading the `$mise` nusage binds there.
+fn asks_for_nusage(path: &Path, source: &str) -> bool {
+    crate::calls::names_nusage(source)
+        || nusage_spec::declares_usage(path, source, &Texts::new())
+        || (source.contains("$mise")
+            && crate::mise_host::has_task_context()
+            && nusage_nu::script_bindings_at(path, source).is_ok_and(|found| found.captures_mise))
+}
+
+/// The flags Nushell runs a script with where its caller names none.
+fn bare() -> [String; 1] {
+    ["-n".to_string()]
+}
+
+/// Run a script file in a Nushell with these flags: as the command of the tree it is in, or, `alone`, as its own root.
+fn interpret_file(
+    script: &Path,
+    args: &[String],
+    flags: &[String],
+    alone: bool,
+) -> Result<i32, Diagnostic> {
+    let mut texts = Texts::new();
+    if let Ok(abs) = std::path::absolute(script)
+        && abs.is_file()
+        && let Ok(src) = std::fs::read_to_string(&abs)
+    {
+        texts.insert(abs, src);
+    }
+    let mut host = crate::mise_host::Resolver::default();
+    let (parsed, run, selected) = if alone {
+        let path = std::path::absolute(script)
+            .map_err(|err| Diagnostic::new(script, format!("cannot resolve: {err}")))?;
+        let mut route = crate::route::select_script(&path, args, &texts, &mut host)?.for_binding();
+        route_parsed(script, &mut route, true)?
+    } else {
+        route_with_host(script, args, true, None, &texts, &mut host)?
+    };
+    let path = std::path::absolute(&run)
+        .map_err(|err| Diagnostic::new(script, format!("cannot resolve: {err}")))?;
+    let source = match texts.get(&path) {
+        Some(src) => src.clone(),
+        None if path.is_file() => {
+            let src = std::fs::read_to_string(&path)
+                .map_err(|err| Diagnostic::new(&path, err.to_string()))?;
+            texts.insert(path.clone(), src.clone());
+            src
+        }
+        None => String::new(),
+    };
+    execute(
+        Target::File {
+            diagnostic: script,
+            run: path,
+            source: &source,
+        },
+        flags,
+        parsed,
+        selected,
+        &texts,
+        &mut host,
+    )
+}
+
+/// Run an inline Nushell script with the arguments; exit codes and contract enforcement match [`interpret`].
+pub fn interpret_inline(script: &str, args: &[String]) -> Result<i32, Diagnostic> {
+    interpret_source(script, args, &bare())
+}
+
+/// [`interpret_inline`] for `nus nu [flags] -c <script> [args...]`, with those flags of Nushell's, or `None` when the script is for Nushell to run as it is ([`asks_for_nusage`]).
+pub(crate) fn interpret_inline_as_nu(
+    script: &str,
+    args: &[String],
+    flags: &[String],
+) -> Result<Option<i32>, Diagnostic> {
+    asks_for_nusage(&current_dir().join("<inline>"), script)
+        .then(|| interpret_source(script, args, flags))
+        .transpose()
+}
+
+fn current_dir() -> PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Run a script that is in no file in a Nushell with these flags.
+fn interpret_source(script: &str, args: &[String], flags: &[String]) -> Result<i32, Diagnostic> {
+    let base_dir = current_dir();
+    let texts = Texts::new();
+    let mut host = crate::mise_host::Resolver::default();
+    let (parsed, anchor, selected) = route_inline(script, &base_dir, args, true, None)?;
+    execute(
+        Target::Inline {
+            anchor: &anchor,
+            source: script,
+        },
+        flags,
+        parsed,
+        selected,
+        &texts,
+        &mut host,
+    )
+}
+
+fn execute(
+    target: Target<'_>,
+    flags: &[String],
+    parsed: Parsed,
+    selected: Option<Selected>,
+    texts: &Texts,
+    host: &mut crate::mise_host::Resolver,
+) -> Result<i32, Diagnostic> {
+    let diag = target.diagnostic_path();
+    let (command, output_contract) = match selected {
+        Some(sel) => (Some(sel.command), sel.output),
+        None => (None, None),
+    };
     let record = match parsed {
         Parsed::Help(page) => {
             println!("{page}");
@@ -135,7 +413,9 @@ pub fn interpret(script: &Path, args: &[String]) -> Result<i32, Diagnostic> {
         }
         Parsed::Record(record) => record,
     };
-    let has_stdin = stdin_is_stream() || (!cfg!(unix) && !std::io::stdin().is_terminal());
+    let asked_stdin = flags.iter().any(|flag| flag == "--stdin");
+    let has_stdin =
+        asked_stdin || stdin_is_stream() || (!cfg!(unix) && !std::io::stdin().is_terminal());
     if let Some(input) = command.as_ref().and_then(|c| c.input.as_ref())
         && input.required
         && !has_stdin
@@ -146,30 +426,77 @@ pub fn interpret(script: &Path, args: &[String]) -> Result<i32, Diagnostic> {
         );
         return Ok(2);
     }
-    let path = std::path::absolute(&run)
-        .map_err(|err| Diagnostic::new(script, format!("cannot resolve: {err}")))?;
-    let mut nu = Process::new(crate::nu::real_nu());
-    let mise = crate::mise_host::task_binding().map_err(|msg| Diagnostic::new(script, msg))?;
-    let mut code = String::new();
+    let mut nu = crate::nu::nushell();
+    let mise = crate::mise_host::task_binding().map_err(|msg| Diagnostic::new(diag, msg))?;
+    // Nushell is reached, so the script may `exec` a `nus nu` of its own.
+    let mut code = format!("hide-env --ignore-errors {}\n", crate::nu::RAN);
     if let Some(binding) = mise {
         // Keep values out of the command line and the content-addressed definitions file.
         // Definitions that close over $mise must be sourced after the binding.
         nu.env("__NUS_MISE", serde_json::Value::Object(binding).to_string());
         code.push_str("let __nus_mise = ($env.__NUS_MISE | from json --strict)\nhide-env __NUS_MISE\nlet mise = $__nus_mise\n");
     }
-    code.push_str(&program(&path, &record, command.as_ref(), has_stdin)?);
-    // The script's `$in` is standard input when something is piped in, read only if the
-    // script reads it. A terminal, a socket or a closed descriptor gives the script no input.
-    if has_stdin {
+    code.push_str(&program(
+        &target,
+        texts,
+        host,
+        &record,
+        command.as_ref(),
+        output_contract.as_ref(),
+        has_stdin,
+    )?);
+    nu.args(flags);
+    // The script's `$in` is standard input when something is piped in (a pipe, regular file,
+    // or Unix socket), read only if the script reads it. A terminal, character device (such
+    // as `/dev/null`), or closed descriptor gives the script no input.
+    if has_stdin && !asked_stdin {
         nu.arg("--stdin");
     }
     nu.arg("-c").arg(code);
     crate::nu::replace_with(&mut nu).map_err(|err| {
         Diagnostic::new(
-            script,
+            diag,
             format!("cannot run the `nu` on PATH, which nusage runs scripts in: {err}"),
         )
     })
+}
+
+fn inline_invocation_parts(
+    source: &str,
+    handler: Option<&str>,
+    has_main: bool,
+    main_takes_arg: bool,
+    input: Option<&str>,
+) -> Result<(Vec<nusage_nu::Stmt>, nusage_nu::Expr), nusage_nu::SyntaxError> {
+    let mut body = source.to_string();
+    if !body.is_empty() && !body.ends_with('\n') {
+        body.push('\n');
+    }
+    let call_target = match handler {
+        Some(name) => Some((name, true)),
+        None if has_main => Some(("main", main_takes_arg)),
+        None => None,
+    };
+    if let Some((name, pass_usage)) = call_target {
+        let cmd_name = nusage_nu::CommandName::new(name)?;
+        if input.is_some() {
+            body.push_str("$in | ");
+        }
+        body.push_str(cmd_name.as_str());
+        if pass_usage {
+            body.push_str(" $usage");
+        }
+        body.push('\n');
+    }
+    let do_expr = nusage_nu::Expr::Raw(format!("do {{\n{body}}}"));
+    let expr = match input {
+        Some(var) => nusage_nu::Expr::Pipeline(vec![
+            nusage_nu::Expr::Var(nusage_nu::Ident::new(var)?),
+            do_expr,
+        ]),
+        None => do_expr,
+    };
+    Ok((Vec::new(), expr))
 }
 
 fn task_call(tt: &TaskType, export: &str, value: &str) -> String {
@@ -185,6 +512,23 @@ fn task_call(tt: &TaskType, export: &str, value: &str) -> String {
 /// Search may return a partial page of suggestions.
 /// The exact resolver determines membership for every ID.
 pub(crate) fn search(tt: &TaskType, prefix: &str) -> Result<(), String> {
+    let value = search_value(tt, prefix)?;
+    println!("{}", nusage_nu::nuon(&value));
+    Ok(())
+}
+
+/// [`search`], returning the parsed native Nushell value directly (used by `nu_plugin_nus`).
+pub(crate) fn search_value(tt: &TaskType, prefix: &str) -> Result<Value, String> {
+    search_value_in(tt, prefix, None, None)
+}
+
+/// [`search_value`], running the provider script in caller `cwd` and environment when supplied.
+pub(crate) fn search_value_in(
+    tt: &TaskType,
+    prefix: &str,
+    cwd: Option<&Path>,
+    env: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<Value, String> {
     let output = tt
         .search
         .as_ref()
@@ -198,16 +542,38 @@ if ($rows | each {{|row| $row.id }} | uniq | length) != ($rows | length) {{
 }}
 $rows | to nuon"#
     );
-    let status = Process::new(crate::nu::real_nu())
-        .args(["-n", "-c", &code])
-        .env("NUS_SEARCH_PREFIX", prefix)
-        .status()
-        .map_err(|why| why.to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("search failed for {} ({status})", tt.task))
+    let nu_bin = match env.and_then(|vars| {
+        vars.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .map(|(_, v)| v.as_str())
+    }) {
+        Some(path) => crate::nu::real_nu_from_path(Some(path)),
+        None => crate::nu::real_nu(),
+    };
+    let mut cmd = Process::new(nu_bin);
+    cmd.args(["-n", "-c", &code]);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
     }
+    if let Some(vars) = env {
+        cmd.env_clear().envs(vars);
+    }
+    let out = cmd
+        .env("NUS_SEARCH_PREFIX", prefix)
+        .output()
+        .map_err(|why| why.to_string())?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("search failed for {} ({})", tt.task, out.status)
+        } else {
+            format!("search failed for {}: {stderr}", tt.task)
+        });
+    }
+    let stdout = String::from_utf8(out.stdout)
+        .map_err(|err| format!("search output for {} was not UTF-8: {err}", tt.task))?;
+    nuon::from_nuon(stdout.trim(), None)
+        .map_err(|err| format!("search output for {} was not valid NUON: {err}", tt.task))
 }
 
 /// Resolve each ID once per provider across ordinary fields and clause rows.
@@ -302,21 +668,27 @@ pub(crate) fn task_resolutions(command: &Command) -> Vec<String> {
     statements
 }
 
-/// What the interpreter hands `nu` for the script at `script` with `record` as its `$usage`: the modules its calls get ([`crate::modules`]), the definitions of the scripts it calls, `source`d from a file named by its contents, then the record (with task-backed KDL types resolved in-process) and the script `run` with the input.
+/// What the interpreter hands `nu` for `target` with `record` as its `$usage`: the modules its calls get ([`crate::modules`]), the definitions of the scripts it calls, `source`d from a file named by its contents, then the record (with task-backed KDL types resolved in-process) and the script executed with the input.
+#[allow(clippy::too_many_arguments)]
 fn program(
-    script: &Path,
+    target: &Target<'_>,
+    texts: &Texts,
+    host: &mut crate::mise_host::Resolver,
     record: &Value,
     command: Option<&Command>,
+    output_contract: Option<&OutputContract>,
     has_stdin: bool,
 ) -> Result<String, Diagnostic> {
+    let diag = target.diagnostic_path();
     let mut code = String::new();
-    let exe = std::env::current_exe().map_err(|why| Diagnostic::new(script, why.to_string()))?;
-    code.push_str(&crate::mise_output::module(&exe));
-    let definitions = crate::prelude::runtime(script)?;
-    if !definitions.is_empty() {
-        let file = written(&definitions).map_err(|err| {
-            Diagnostic::new(script, format!("cannot keep its definitions: {err}"))
-        })?;
+    let prepared = target.definitions(texts, host)?;
+    if prepared.needs_mise_output {
+        let exe = std::env::current_exe().map_err(|why| Diagnostic::new(diag, why.to_string()))?;
+        code.push_str(&crate::mise_output::module(&exe));
+    }
+    if !prepared.definitions.is_empty() {
+        let file = written(&prepared.definitions)
+            .map_err(|err| Diagnostic::new(diag, format!("cannot keep its definitions: {err}")))?;
         code.push_str(&format!(
             "source {}\n",
             nusage_nu::word(&file.to_string_lossy())
@@ -329,64 +701,36 @@ fn program(
             code.push('\n');
         }
     }
-    let mut stdin_var = "in";
+    let mut stdin_var = has_stdin.then_some("in");
     if has_stdin
         && let Some(cmd) = command
         && let Some(input) = cmd.input.as_ref()
     {
-        emit_input_boundary(&mut code, script, cmd, input)?;
-        stdin_var = "__nusage_in";
+        emit_input_boundary(&mut code, diag, cmd, input)?;
+        stdin_var = Some("__nusage_in");
     }
-    let source =
-        std::fs::read_to_string(script).map_err(|err| Diagnostic::new(script, err.to_string()))?;
-    let takes_arg = nusage_nu::script_bindings_at(script, &source)
-        .map_err(|err| Diagnostic::new(script, err.to_string()))?
-        .main_takes_arg;
-    let invocation = crate::calls::invocation(
-        script.to_string_lossy().into_owned(),
-        command.and_then(|cmd| cmd.execution.handler()),
-        takes_arg,
-        stdin_var,
-    )
-    .map_err(|why| Diagnostic::new(script, why.to_string()))?;
-    let run_expr = nusage_nu::print(&nusage_nu::Module {
-        preamble: invocation,
+    let (mut stmts, run_expr) =
+        target.invocation_parts(command.and_then(|cmd| cmd.execution.handler()), stdin_var)?;
+    if let Some(cmd) = command {
+        let runner = crate::script_contract::SchemaRunner::runtime();
+        let enforced = crate::script_contract::output_stmts(
+            cmd,
+            run_expr,
+            crate::script_contract::BoundaryMode::Process,
+            output_contract,
+            &runner,
+        )
+        .map_err(|why| Diagnostic::new(diag, why.to_string()))?;
+        stmts.extend(enforced);
+    } else {
+        stmts.push(nusage_nu::Stmt::Pipeline(vec![run_expr]));
+    }
+    let rendered = nusage_nu::print(&nusage_nu::Module {
+        preamble: stmts,
         items: Vec::new(),
     });
-    let run_expr = run_expr.trim();
-    if let Some(structured) = command.and_then(|cmd| active_schema(cmd, record))
-        && let Some(schema) = structured.schema.as_deref()
-    {
-        let schema_file = written_schema(schema).map_err(|err| {
-            Diagnostic::new(script, format!("cannot keep its output schema: {err}"))
-        })?;
-        let nus_exe = std::env::current_exe()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| "nus".to_string());
-        let is_jsonl = structured.framing == Framing::Jsonl;
-        let doc_expr = if is_jsonl {
-            "if ($__nusage_out | describe) == \"string\" { $__nusage_out } else { $__nusage_out | each { to json --raw } | str join (char nl) }"
-        } else {
-            "if ($__nusage_out | describe) == \"string\" { $__nusage_out } else { $__nusage_out | to json --raw }"
-        };
-        let lines_flag = if is_jsonl { " --lines" } else { "" };
-        code.push_str(&format!(
-            "let __nusage_out = ({run_expr})\n\
-             if $__nusage_out != null {{\n\
-               let __nusage_doc = ({doc_expr})\n\
-               let __nusage_chk = ($__nusage_doc | ^{nus} validate{lines_flag} {schema} - | complete)\n\
-               if $__nusage_chk.exit_code != 0 {{\n\
-                 error make --unspanned {{msg: $\"output does not match declared schema:\\n($__nusage_chk.stderr | str trim)\"}}\n\
-               }}\n\
-             }}\n\
-             $__nusage_out\n",
-            nus = nusage_nu::word(&nus_exe),
-            schema = nusage_nu::word(&schema_file.to_string_lossy()),
-        ));
-    } else {
-        code.push_str(run_expr);
-        code.push('\n');
-    }
+    code.push_str(rendered.trim());
+    code.push('\n');
     Ok(code)
 }
 
@@ -410,7 +754,12 @@ fn emit_input_boundary(
 
     let name_lit = serde_json::to_string(&input.name).unwrap_or_else(|_| "\"stdin\"".into());
     let ty_lit = serde_json::to_string(ty_str).unwrap_or_else(|_| "\"any\"".into());
-    code.push_str("let __nusage_in_raw = ($in | into string)\n");
+    let raw_binary = is_binary_text_input(input);
+    if raw_binary {
+        code.push_str("let __nusage_in_raw = ($in | into binary)\n");
+    } else {
+        code.push_str("let __nusage_in_raw = ($in | into string)\n");
+    }
 
     let (empty_expr, format_label, decode_expr, validate_lines, validate_from_decoded) = match (
         input.framing,
@@ -451,29 +800,22 @@ fn emit_input_boundary(
         ),
         (Framing::Text, _) => {
             let (empty, label, decode, from_decoded) = match input.ty.as_str() {
-                "int" => (
-                    "($__nusage_in_raw | str trim | is-empty)",
-                    "int".to_string(),
-                    format!(
-                        "try {{ $__nusage_in_raw | str trim | into int }} catch {{|__e| print --stderr (\"malformed int on stdin for input \" + {name_lit} + \": \" + $__e.msg); exit 2 }}"
-                    ),
-                    true,
-                ),
-                "float" => (
-                    "($__nusage_in_raw | str trim | is-empty)",
-                    "float".to_string(),
-                    format!(
-                        "try {{ $__nusage_in_raw | str trim | into float }} catch {{|__e| print --stderr (\"malformed float on stdin for input \" + {name_lit} + \": \" + $__e.msg); exit 2 }}"
-                    ),
-                    true,
-                ),
-                "bool" => (
-                    "($__nusage_in_raw | str trim | is-empty)",
-                    "bool".to_string(),
-                    format!(
-                        "try {{ $__nusage_in_raw | str trim | into bool }} catch {{|__e| print --stderr (\"malformed bool on stdin for input \" + {name_lit} + \": \" + $__e.msg); exit 2 }}"
-                    ),
-                    true,
+                "int" | "float" | "bool" | "datetime" | "duration" | "filesize" => {
+                    let ty = input.ty.as_str();
+                    (
+                        "($__nusage_in_raw | str trim | is-empty)",
+                        ty.to_string(),
+                        format!(
+                            "try {{ $__nusage_in_raw | str trim | into {ty} }} catch {{|__e| print --stderr (\"malformed {ty} on stdin for input \" + {name_lit} + \": \" + $__e.msg); exit 2 }}"
+                        ),
+                        true,
+                    )
+                }
+                _ if raw_binary => (
+                    "($__nusage_in_raw | is-empty)",
+                    "binary".to_string(),
+                    "$__nusage_in_raw".to_string(),
+                    false,
                 ),
                 _ => (
                     "($__nusage_in_raw | is-empty)",
@@ -534,9 +876,13 @@ fn emit_input_boundary(
         ));
     }
 
-    // Validate the wire document before applying the same conversions as a
+    // Validate the wire document before applying the same conversions and optional-field fills as a
     // schema-backed output. JSONL has one document (and one shape) per row.
-    if let Some(shape) = input.shape.as_ref().filter(|s| !s.conversions.is_empty()) {
+    if let Some(shape) = input
+        .shape
+        .as_ref()
+        .filter(|s| !s.conversions.is_empty() || !s.fills.is_empty())
+    {
         let value = if validate_lines {
             "$__row"
         } else {
@@ -544,6 +890,7 @@ fn emit_input_boundary(
         };
         let stages = crate::binary::decode_pipeline(
             &nusage_model::Decoder::Pipeline(value.into()),
+            nusage_model::Framing::Json,
             &shape.fills,
             &shape.conversions,
         )
@@ -577,70 +924,168 @@ fn emit_input_boundary(
     Ok(())
 }
 
-/// Whether `command`'s schema-backed structured output is active for the parsed `$usage` record.
-fn active_schema<'a>(command: &'a Command, record: &Value) -> Option<&'a Structured> {
-    let structured = command.structured.as_ref()?;
-    structured.schema.as_ref()?;
-    if structured.args.is_empty() {
-        return Some(structured);
-    }
-    let flags_val = record.get_data_by_key("flags")?;
-    let selector = structured.args[0].trim_start_matches('-');
-    let flag = command.flags.iter().find(|f| {
-        f.long.as_deref() == Some(selector)
-            || (selector.chars().count() == 1 && f.short == selector.chars().next())
-    })?;
-    let val = flags_val.get_data_by_key(&flag.key)?;
-    match structured.args.as_slice() {
-        [_] => matches!(val, Value::Bool { val: true, .. }).then_some(structured),
-        [_, expected] => (val.as_str().ok() == Some(expected.as_str())).then_some(structured),
-        _ => None,
-    }
-}
+/// Maximum number of content-addressed entries retained per cache subdirectory.
+const MAX_CACHE_ENTRIES: usize = 256;
+/// Maximum age of cached entries before pruning on a cache miss (30 days).
+const MAX_CACHE_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 60 * 60);
+/// Minimum age before a cache entry becomes eligible for LRU eviction, protecting active and current-invocation files.
+const ACTIVE_CACHE_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+/// Stale orphan temporary files older than this are pruned on a cache miss.
+const ORPHAN_TMP_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// Write a script's output JSON Schema into the content-addressed cache for runtime validation.
-fn written_schema(text: &str) -> std::io::Result<PathBuf> {
+pub(crate) fn written_schema(text: &str) -> std::io::Result<PathBuf> {
     let dir = crate::common::cache_dir().join("nusage").join("schemas");
-    let name = crate::common::fnv1a(text.bytes());
-    let file = dir.join(format!("{name}.schema.json"));
-    if std::fs::read_to_string(&file).ok().as_deref() == Some(text) {
-        return Ok(file);
-    }
-    std::fs::create_dir_all(&dir)?;
-    let partial = dir.join(format!(".{name}.{}", std::process::id()));
-    std::fs::write(&partial, text)?;
-    std::fs::rename(&partial, &file)?;
-    Ok(file)
+    written_cached(
+        &dir,
+        ".schema.json",
+        text,
+        MAX_CACHE_ENTRIES,
+        MAX_CACHE_AGE,
+        ACTIVE_CACHE_GRACE,
+    )
 }
 
-/// `text` in the user's cache, in a file named by what it holds: written when no file holds it yet, beside it first and then moved, so a run reading it never sees half of it.
+/// `text` in the user's cache, in a file named by its BLAKE3 digest: written atomically when no matching file exists yet, without re-reading the file on cache hits, with bounded retention pruned on misses.
 fn written(text: &str) -> std::io::Result<PathBuf> {
     let dir = crate::common::cache_dir()
         .join("nusage")
         .join("definitions");
-    let name = crate::common::fnv1a(text.bytes());
-    let file = dir.join(format!("{name}.nu"));
-    if std::fs::read_to_string(&file).ok().as_deref() == Some(text) {
+    written_cached(
+        &dir,
+        ".nu",
+        text,
+        MAX_CACHE_ENTRIES,
+        MAX_CACHE_AGE,
+        ACTIVE_CACHE_GRACE,
+    )
+}
+
+fn written_cached(
+    dir: &Path,
+    suffix: &str,
+    text: &str,
+    max_entries: usize,
+    max_age: std::time::Duration,
+    min_prune_age: std::time::Duration,
+) -> std::io::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let hash = blake3::hash(text.as_bytes()).to_hex();
+    let file = dir.join(format!("{hash}{suffix}"));
+    // With 256-bit BLAKE3 addressing, checking file existence and exact byte length avoids
+    // reading back the entire cached file on every cache hit. Refresh mtime so hot entries stay
+    // active and survive LRU eviction.
+    if let Ok(meta) = std::fs::metadata(&file)
+        && meta.is_file()
+        && meta.len() == text.len() as u64
+    {
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .and_then(|f| f.set_modified(std::time::SystemTime::now()));
         return Ok(file);
     }
-    std::fs::create_dir_all(&dir)?;
-    let partial = dir.join(format!(".{name}.{}", std::process::id()));
+    std::fs::create_dir_all(dir)?;
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let partial = dir.join(format!(".{hash}.{}.{seq}", std::process::id()));
     std::fs::write(&partial, text)?;
     std::fs::rename(&partial, &file)?;
+    prune_cache_dir(dir, suffix, &file, max_entries, max_age, min_prune_age);
     Ok(file)
 }
 
-/// Whether standard input is a pipe or a regular file: what `/dev/stdin` opens as a stream.
+/// Prune expired and excess entries (plus old orphan temp files) from a cache directory, never removing `keep` or entries within `min_prune_age`.
+fn prune_cache_dir(
+    dir: &Path,
+    suffix: &str,
+    keep: &Path,
+    max_entries: usize,
+    max_age: std::time::Duration,
+    min_prune_age: std::time::Duration,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    let mut active_count: usize = 1; // `keep` itself
+    let mut evictable: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == keep {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let age = now.duration_since(modified).unwrap_or_default();
+        if name_str.starts_with('.') {
+            if age > ORPHAN_TMP_AGE {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
+        if !name_str.ends_with(suffix) {
+            continue;
+        }
+        if age > max_age {
+            let _ = std::fs::remove_file(&path);
+        } else if age < min_prune_age {
+            active_count += 1;
+        } else {
+            evictable.push((path, modified));
+        }
+    }
+    let allowed_evictable = max_entries.saturating_sub(active_count);
+    if evictable.len() > allowed_evictable {
+        evictable.sort_by_key(|(_, modified)| *modified);
+        let remove_count = evictable.len() - allowed_evictable;
+        for (path, _) in evictable.into_iter().take(remove_count) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Whether a `Framing::Text` input expects raw binary bytes rather than UTF-8 text.
+fn is_binary_text_input(input: &StructuredInput) -> bool {
+    if input.framing != Framing::Text || matches!(input.encoder, Encoder::To { lines: false, .. }) {
+        return false;
+    }
+    match nusage_model::nu_type(&input.ty) {
+        Ok(nu_protocol::Type::Binary) => true,
+        Ok(nu_protocol::Type::OneOf(arms)) => {
+            arms.iter().any(|t| matches!(t, nu_protocol::Type::Binary))
+                && !arms
+                    .iter()
+                    .any(|t| matches!(t, nu_protocol::Type::String | nu_protocol::Type::Any))
+        }
+        _ => input.ty.as_str().trim() == "binary",
+    }
+}
+
+/// Whether standard input is a pipe, regular file, or Unix socket: what `/dev/stdin` exposes as a readable stream.
 #[cfg(unix)]
-fn stdin_is_stream() -> bool {
+pub(crate) fn stdin_is_stream() -> bool {
     use std::os::unix::fs::FileTypeExt;
     std::fs::metadata("/dev/stdin")
-        .map(|meta| meta.file_type().is_fifo() || meta.file_type().is_file())
+        .map(|meta| {
+            let ft = meta.file_type();
+            ft.is_fifo() || ft.is_file() || ft.is_socket()
+        })
         .unwrap_or(false)
 }
 
 #[cfg(not(unix))]
-fn stdin_is_stream() -> bool {
+pub(crate) fn stdin_is_stream() -> bool {
     false
 }
 
@@ -648,6 +1093,15 @@ fn stdin_is_stream() -> bool {
 pub(crate) fn usage_record(
     command: &nusage_model::Command,
     parsed: &ParseOutput,
+) -> Result<Value, String> {
+    usage_record_in(command, parsed, None, None)
+}
+
+pub(crate) fn usage_record_in(
+    command: &nusage_model::Command,
+    parsed: &ParseOutput,
+    tree: Option<&nusage_model::CommandTree>,
+    headers: Option<&std::collections::BTreeMap<nusage_spec::CommandPath, nusage_spec::Header>>,
 ) -> Result<Value, String> {
     use crate::binding::Usage;
     let mut record = Usage::bind(
@@ -680,23 +1134,219 @@ pub(crate) fn usage_record(
         }
         record.clause = Some((key, Value::list(rows, Span::unknown())));
     }
-    // Whatever else the call bound on the way to the command, as usage reports it: an
-    // ancestor's own flag before a default subcommand's word, a sigil argument. A declared
-    // parameter is typed and defaulted above; these are as bound.
+    // Whatever else the call bound on the way to the command: non-global ancestor
+    // parameters, hidden flags, or sigil arguments. Apply any declared KDL type
+    // annotation from the declaring command before falling back to untyped values.
+    let chain = path_chain(&command.path);
     for (arg, value) in &parsed.args {
         let name = nusage_model::identifier(&arg.name).key;
         if !record.args.iter().any(|(key, _)| *key == name) {
-            record.args.push((name, as_bound(value)));
+            let bound = bind_extra_arg(command, arg, value, &chain, tree, headers)?;
+            record.args.push((name, bound));
         }
     }
     for (flag, value) in &parsed.flags {
         let name = nusage_model::identifier(&flag.name).key;
         if !record.flags.iter().any(|(key, _)| *key == name) {
-            record.flags.push((name, as_bound(value)));
+            let bound = bind_extra_flag(command, flag, value, &chain, tree, headers)?;
+            record.flags.push((name, bound));
         }
     }
-    record.external.clone_from(&parsed.external);
+    record.external = parsed
+        .external
+        .clone()
+        .or_else(|| command.usage.external_subcommand.then(Vec::new));
     Ok(record.value())
+}
+
+/// Command paths from `selected` up to the root, innermost first.
+fn path_chain(selected: &nusage_spec::CommandPath) -> Vec<nusage_spec::CommandPath> {
+    let words = selected.words();
+    (0..=words.len())
+        .rev()
+        .map(|len| nusage_spec::CommandPath(words[..len].to_vec()))
+        .collect()
+}
+
+fn bind_extra_arg(
+    selected: &nusage_model::Command,
+    arg: &usage::SpecArg,
+    value: &ParseValue,
+    chain: &[nusage_spec::CommandPath],
+    tree: Option<&nusage_model::CommandTree>,
+    headers: Option<&std::collections::BTreeMap<nusage_spec::CommandPath, nusage_spec::Header>>,
+) -> Result<Value, String> {
+    for path in chain {
+        if *path != selected.path
+            && let Some(param) = tree
+                .and_then(|t| t.commands.iter().find(|c| &c.path == path))
+                .and_then(|c| c.positionals.iter().find(|p| p.usage_name == arg.name))
+        {
+            return positional_value(param, Some(value));
+        }
+        if let Some(node) = headers
+            .and_then(|h| h.get(path))
+            .and_then(|header| arg_header_node(header, arg))
+        {
+            let ty = declared_nu_type(node);
+            return as_bound_arg(arg, value, ty.as_ref());
+        }
+    }
+    as_bound_arg(arg, value, None)
+}
+
+fn bind_extra_flag(
+    selected: &nusage_model::Command,
+    flag: &usage::SpecFlag,
+    value: &ParseValue,
+    chain: &[nusage_spec::CommandPath],
+    tree: Option<&nusage_model::CommandTree>,
+    headers: Option<&std::collections::BTreeMap<nusage_spec::CommandPath, nusage_spec::Header>>,
+) -> Result<Value, String> {
+    for path in chain {
+        if *path != selected.path
+            && let Some(param) = tree
+                .and_then(|t| t.commands.iter().find(|c| &c.path == path))
+                .and_then(|c| c.flags.iter().find(|p| p.usage_name == flag.name))
+        {
+            return flag_value(param, Some(value));
+        }
+        if let Some(node) = headers
+            .and_then(|h| h.get(path))
+            .and_then(|header| flag_header_node(header, flag))
+        {
+            let ty = declared_nu_type(node);
+            return as_bound_flag(flag, value, ty.as_ref());
+        }
+    }
+    as_bound_flag(flag, value, None)
+}
+
+fn declared_nu_type(node: &nusage_spec::HeaderNode) -> Option<nusage_model::NuType> {
+    let raw = node.value_type()?.trim();
+    if raw.is_empty() || is_task_type_annotation(raw) {
+        return None;
+    }
+    Some(nusage_model::NuType(raw.to_string()))
+}
+
+fn is_task_type_annotation(raw: &str) -> bool {
+    if nusage_spec::is_task_type_name(raw) {
+        return true;
+    }
+    let Some(inner) = raw.strip_prefix("oneof<").and_then(|s| s.strip_suffix('>')) else {
+        return false;
+    };
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                if nusage_spec::is_task_type_name(inner[start..i].trim()) {
+                    return true;
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    nusage_spec::is_task_type_name(inner[start..].trim())
+}
+
+fn arg_header_node<'a>(
+    header: &'a nusage_spec::Header,
+    arg: &usage::SpecArg,
+) -> Option<&'a nusage_spec::HeaderNode> {
+    header.all_nodes().rfind(|node| {
+        node.name == "arg"
+            && node.first.as_deref().is_some_and(|first| {
+                first
+                    .trim()
+                    .trim_end_matches("...")
+                    .trim_matches(|c| matches!(c, '<' | '>' | '[' | ']'))
+                    .trim_start_matches("-- ")
+                    .trim()
+                    == arg.name
+            })
+    })
+}
+
+fn flag_header_node<'a>(
+    header: &'a nusage_spec::Header,
+    flag: &usage::SpecFlag,
+) -> Option<&'a nusage_spec::HeaderNode> {
+    header.all_nodes().rfind(|node| {
+        node.name == "flag"
+            && node.first.as_deref().is_some_and(|first| {
+                first.split_whitespace().any(|word| {
+                    let word = word.split('=').next().unwrap_or(word);
+                    flag.long.iter().any(|long| word == format!("--{long}"))
+                        || flag.short.iter().any(|short| word == format!("-{short}"))
+                })
+            })
+    })
+}
+
+fn as_bound_arg(
+    arg: &usage::SpecArg,
+    value: &ParseValue,
+    ty: Option<&nusage_model::NuType>,
+) -> Result<Value, String> {
+    let span = Span::unknown();
+    let convert = |text: &str| match ty {
+        Some(ty) => value_from_text(text, ty),
+        None => Ok(Value::string(text, span)),
+    };
+    Ok(match value {
+        ParseValue::String(text) if arg.var => Value::list(vec![convert(text)?], span),
+        ParseValue::String(text) => convert(text)?,
+        ParseValue::MultiString(items) => Value::list(
+            items
+                .iter()
+                .map(|item| convert(item))
+                .collect::<Result<_, _>>()?,
+            span,
+        ),
+        ParseValue::Bool(flag) => Value::bool(*flag, span),
+        ParseValue::MultiBool(flags) => {
+            Value::int(flags.iter().filter(|on| **on).count() as i64, span)
+        }
+    })
+}
+
+fn as_bound_flag(
+    flag: &usage::SpecFlag,
+    value: &ParseValue,
+    ty: Option<&nusage_model::NuType>,
+) -> Result<Value, String> {
+    let span = Span::unknown();
+    let convert = |text: &str| match ty {
+        Some(ty) => value_from_text(text, ty),
+        None => Ok(Value::string(text, span)),
+    };
+    let repeated = flag.var || flag.arg.as_ref().is_some_and(|a| a.var);
+    Ok(match value {
+        ParseValue::String(text) if repeated => Value::list(vec![convert(text)?], span),
+        ParseValue::String(text) => convert(text)?,
+        ParseValue::MultiString(items) if !repeated && flag.value_optional && items.is_empty() => {
+            Value::nothing(span)
+        }
+        ParseValue::MultiString(items) => Value::list(
+            items
+                .iter()
+                .map(|item| convert(item))
+                .collect::<Result<_, _>>()?,
+            span,
+        ),
+        ParseValue::Bool(on) if flag.count => Value::int(i64::from(*on), span),
+        ParseValue::Bool(on) => Value::bool(*on, span),
+        ParseValue::MultiBool(flags) if flag.count => Value::int(flags.len() as i64, span),
+        ParseValue::MultiBool(flags) => {
+            Value::int(flags.iter().filter(|on| **on).count() as i64, span)
+        }
+    })
 }
 
 fn positional_value(param: &Param, found: Option<&ParseValue>) -> Result<Value, String> {
@@ -733,22 +1383,6 @@ fn positional_value(param: &Param, found: Option<&ParseValue>) -> Result<Value, 
     })
 }
 
-/// A value as usage bound it, untyped: text, a list of text, a switch, a count.
-fn as_bound(value: &ParseValue) -> Value {
-    let span = Span::unknown();
-    match value {
-        ParseValue::String(text) => Value::string(text, span),
-        ParseValue::MultiString(items) => Value::list(
-            items.iter().map(|item| Value::string(item, span)).collect(),
-            span,
-        ),
-        ParseValue::Bool(flag) => Value::bool(*flag, span),
-        ParseValue::MultiBool(flags) => {
-            Value::int(flags.iter().filter(|on| **on).count() as i64, span)
-        }
-    }
-}
-
 fn flag_value(param: &Param, found: Option<&ParseValue>) -> Result<Value, String> {
     let span = Span::unknown();
     let typed = |text: &str| {
@@ -779,6 +1413,15 @@ fn flag_value(param: &Param, found: Option<&ParseValue>) -> Result<Value, String
         }
         (ParamKind::Valued, None) => Value::nothing(span),
         (ParamKind::Valued, Some(ParseValue::String(text))) => typed(text)?,
+        (ParamKind::Valued, Some(ParseValue::MultiString(items)))
+            if items.is_empty()
+                && matches!(
+                    &param.usage,
+                    Some(nusage_model::ParamUsage::Flag(flag)) if flag.value_optional
+                ) =>
+        {
+            Value::nothing(span)
+        }
         (_, Some(other)) => {
             return Err(format!(
                 "usage parsed `--{}` as {other:?}, which its kind does not take",
@@ -787,4 +1430,312 @@ fn flag_value(param: &Param, found: Option<&ParseValue>) -> Result<Value, String
         }
         (kind, _) => return Err(format!("`{}` is a {kind:?}, not a flag", param.usage_name)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn route_inline_handles_plain_scripts_and_ignores_usage_inside_code() {
+        let dir = std::env::temp_dir();
+        let plain = "1 + 2";
+        let (parsed, _, selected) = route_inline(plain, &dir, &[], false, None).unwrap();
+        assert!(matches!(parsed, Parsed::Record(_)));
+        assert!(selected.is_some());
+
+        let with_embedded_string = "let text = \"\n#USAGE arg \\\"<not-a-header>\\\"\n\"\n$text";
+        let (parsed, _, selected) =
+            route_inline(with_embedded_string, &dir, &[], false, None).unwrap();
+        let Parsed::Record(record) = parsed else {
+            panic!("expected Record for plain script with #USAGE inside string literal");
+        };
+        assert_eq!(
+            record
+                .get_data_by_key("args")
+                .unwrap()
+                .as_record()
+                .unwrap()
+                .len(),
+            0
+        );
+        assert!(selected.unwrap().command.positionals.is_empty());
+    }
+
+    #[test]
+    fn route_inline_parses_headers_without_shebang_including_help_and_version() {
+        let dir = std::env::temp_dir();
+        let script = r#"
+#USAGE about "Inline greeter"
+#USAGE version "2.3.4"
+#USAGE arg "<name>"
+#USAGE flag (int)"--count <n>" default="3"
+#USAGE output ("record<name: string, count: int>")"json" default=#true
+#NUSAGE nusage-input ("record<x: int>")"payload" framing="json" required=#true
+#NUSAGE nusage-error "BadName"
+{_tag: "Ok", value: {name: $usage.args.name, count: $usage.flags.count}}
+"#;
+
+        let (parsed, anchor, selected) =
+            route_inline(script, &dir, &words(&["ada", "--count", "5"]), false, None).unwrap();
+        let Parsed::Record(record) = parsed else {
+            panic!("expected parsed Record");
+        };
+        let args = record.get_data_by_key("args").unwrap();
+        let flags = record.get_data_by_key("flags").unwrap();
+        assert_eq!(
+            args.get_data_by_key("name").unwrap().as_str().unwrap(),
+            "ada"
+        );
+        assert_eq!(flags.get_data_by_key("count").unwrap().as_int().unwrap(), 5);
+
+        let sel = selected.unwrap();
+        assert!(sel.input.as_ref().is_some_and(|i| i.required));
+        assert!(sel.output.is_some());
+        assert_eq!(sel.command.errors.len(), 1);
+        assert_eq!(sel.command.errors[0].tag, "BadName");
+
+        let texts = Texts::new();
+        let mut host = crate::mise_host::Resolver::default();
+        let code = program(
+            &Target::Inline {
+                anchor: &anchor,
+                source: script,
+            },
+            &texts,
+            &mut host,
+            &record,
+            Some(&sel.command),
+            sel.output.as_ref(),
+            true,
+        )
+        .unwrap();
+        assert!(code.contains("let usage = "), "{code}");
+        assert!(code.contains("let __nusage_in ="), "{code}");
+        assert!(code.contains("do {"), "{code}");
+        assert!(code.contains("BadName"), "{code}");
+
+        let (help, _, _) = route_inline(script, &dir, &words(&["--help"]), false, None).unwrap();
+        match help {
+            Parsed::Help(page) => {
+                assert!(page.contains("Inline greeter"), "{page}");
+                assert!(page.contains("--count"), "{page}");
+            }
+            _ => panic!("expected Parsed::Help for --help"),
+        }
+
+        let (version, _, _) =
+            route_inline(script, &dir, &words(&["--version"]), false, None).unwrap();
+        match version {
+            Parsed::Help(text) => assert!(text.contains("2.3.4"), "{text}"),
+            _ => panic!("expected Parsed::Help for --version"),
+        }
+
+        let (rejected, _, _) = route_inline(script, &dir, &[], false, None).unwrap();
+        assert!(matches!(rejected, Parsed::Rejected(_)));
+    }
+
+    #[test]
+    fn inline_program_dispatches_main_and_subcommand_handlers() {
+        let dir = std::env::temp_dir();
+        let texts = Texts::new();
+        let mut host = crate::mise_host::Resolver::default();
+
+        let with_main = "#USAGE arg \"<who>\"\ndef main [usage] { $usage.args.who }";
+        let (Parsed::Record(record), anchor, selected) =
+            route_inline(with_main, &dir, &words(&["world"]), false, None).unwrap()
+        else {
+            panic!("expected Record");
+        };
+        let sel = selected.unwrap();
+        let code = program(
+            &Target::Inline {
+                anchor: &anchor,
+                source: with_main,
+            },
+            &texts,
+            &mut host,
+            &record,
+            Some(&sel.command),
+            sel.output.as_ref(),
+            false,
+        )
+        .unwrap();
+        assert!(code.contains("main $usage"), "{code}");
+
+        let with_sub = "#USAGE subcommand_required #true\n#USAGE cmd \"hi\" { arg \"<who>\" }\nexport def hi [usage] { $usage.args.who }";
+        let (Parsed::Record(record), anchor, selected) =
+            route_inline(with_sub, &dir, &words(&["hi", "ada"]), false, None).unwrap()
+        else {
+            panic!("expected Record");
+        };
+        let sel = selected.unwrap();
+        let code = program(
+            &Target::Inline {
+                anchor: &anchor,
+                source: with_sub,
+            },
+            &texts,
+            &mut host,
+            &record,
+            Some(&sel.command),
+            sel.output.as_ref(),
+            false,
+        )
+        .unwrap();
+        assert!(code.contains("hi $usage"), "{code}");
+    }
+
+    #[test]
+    fn blake3_cache_hits_and_prunes_to_bounded_retention() {
+        let dir = std::env::temp_dir().join(format!("nusage-cache-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let first = written_cached(
+            &dir,
+            ".schema.json",
+            r#"{"type":"string"}"#,
+            3,
+            MAX_CACHE_AGE,
+            std::time::Duration::ZERO,
+        )
+        .unwrap();
+        let stem = first
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .strip_suffix(".schema.json")
+            .unwrap();
+        assert_eq!(stem.len(), 64, "expected 64-hex-char BLAKE3 digest: {stem}");
+        assert_eq!(
+            stem,
+            blake3::hash(br#"{"type":"string"}"#).to_hex().as_str()
+        );
+
+        // Cache hit returns the exact same path without error.
+        let hit = written_cached(
+            &dir,
+            ".schema.json",
+            r#"{"type":"string"}"#,
+            3,
+            MAX_CACHE_AGE,
+            std::time::Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(hit, first);
+
+        // Write 5 distinct entries with `max_entries = 3`: oldest entries are pruned cleanly.
+        let mut last = hit;
+        for i in 0..5 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let doc = format!(r#"{{"const":{i}}}"#);
+            last = written_cached(
+                &dir,
+                ".schema.json",
+                &doc,
+                3,
+                MAX_CACHE_AGE,
+                std::time::Duration::ZERO,
+            )
+            .unwrap();
+        }
+        assert!(last.is_file());
+        let remaining: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".schema.json"))
+            .collect();
+        assert!(
+            remaining.len() <= 3,
+            "expected bounded cache <= 3 entries, found {}",
+            remaining.len()
+        );
+
+        // Touching on cache hit refreshes mtime so a hot older entry survives LRU eviction, and
+        // active entries within `min_prune_age` are never pruned even when exceeding `max_entries`.
+        let active_dir =
+            std::env::temp_dir().join(format!("nusage-cache-active-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&active_dir);
+        std::fs::create_dir_all(&active_dir).unwrap();
+
+        let hot = written_cached(
+            &active_dir,
+            ".schema.json",
+            r#"{"const":"hot"}"#,
+            2,
+            MAX_CACHE_AGE,
+            std::time::Duration::ZERO,
+        )
+        .unwrap();
+        let cold = written_cached(
+            &active_dir,
+            ".schema.json",
+            r#"{"const":"cold"}"#,
+            2,
+            MAX_CACHE_AGE,
+            std::time::Duration::ZERO,
+        )
+        .unwrap();
+        // Age both back well past the active grace window, with `hot` older than `cold`.
+        let old_hot = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        let old_cold = std::time::SystemTime::now() - std::time::Duration::from_secs(300);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&hot)
+            .unwrap()
+            .set_modified(old_hot)
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&cold)
+            .unwrap()
+            .set_modified(old_cold)
+            .unwrap();
+        // Hitting `hot` refreshes its mtime to now, so inserting a 3rd entry evicts `cold`, not `hot`.
+        let _ = written_cached(
+            &active_dir,
+            ".schema.json",
+            r#"{"const":"hot"}"#,
+            2,
+            MAX_CACHE_AGE,
+            ACTIVE_CACHE_GRACE,
+        )
+        .unwrap();
+        let third = written_cached(
+            &active_dir,
+            ".schema.json",
+            r#"{"const":"third"}"#,
+            2,
+            MAX_CACHE_AGE,
+            ACTIVE_CACHE_GRACE,
+        )
+        .unwrap();
+        assert!(
+            hot.is_file(),
+            "cache hit should protect hot entry from eviction"
+        );
+        assert!(third.is_file());
+        assert!(!cold.exists(), "cold older entry should be evicted");
+
+        // Writing a 4th entry while `hot` and `third` are within `ACTIVE_CACHE_GRACE` keeps all active files.
+        let fourth = written_cached(
+            &active_dir,
+            ".schema.json",
+            r#"{"const":"fourth"}"#,
+            2,
+            MAX_CACHE_AGE,
+            ACTIVE_CACHE_GRACE,
+        )
+        .unwrap();
+        assert!(hot.is_file() && third.is_file() && fourth.is_file());
+
+        std::fs::remove_dir_all(&active_dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

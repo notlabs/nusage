@@ -382,3 +382,356 @@ fn the_packages_module_exports_each_package_its_tool_allows() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn modules_omits_stale_missing_directories_with_warning() {
+    let dir = scratch("stale-modules");
+    let present = dir.join("ok/ok");
+    std::fs::create_dir_all(&present).unwrap();
+    std::fs::write(present.join("mod.nu"), "export def main [] { 'ok' }\n").unwrap();
+    let missing = dir.join("gone/ghost");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .arg("modules")
+        .env(
+            "NUS_MODULES",
+            format!(
+                "{{ok: '{}', ghost: '{}'}}",
+                present.display(),
+                missing.display()
+            ),
+        )
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert!(stdout.contains("ok"), "{stdout}");
+    assert!(!stdout.contains("ghost"), "{stdout}");
+    assert!(stderr.contains("does not exist"), "{stderr}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn activate_fast_path_prompt_upgrade_module_retry_path_preservation_and_mise_shell_exit() {
+    let Some(nushell) = nushell() else {
+        return;
+    };
+    let dir = scratch("hardening");
+    let module = dir.join("greet");
+    std::fs::create_dir_all(&module).unwrap();
+    std::fs::write(
+        module.join("mod.nu"),
+        "export def \"greet hi\" [] { 'hi from retry' }\n",
+    )
+    .unwrap();
+    let proj = dir.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(proj.join("mise.toml"), "[env]\nFOO = 'v1'\n").unwrap();
+    let proj_tools = dir.join("proj-tools");
+    std::fs::create_dir_all(&proj_tools).unwrap();
+    let custom_bin = dir.join("custom-bin");
+    std::fs::create_dir_all(&custom_bin).unwrap();
+    let env_calls_log = dir.join("mise-env-calls.log");
+    let mod_fail_once = dir.join("nus-mod-failed.flag");
+
+    // Project-local `nus` wrapper: fails once on `modules` to verify retry without saving `$key`,
+    // then delegates to the real `nus` binary on subsequent calls. Notice `nus` is ONLY inside
+    // `proj-tools`, NOT on initial global PATH!
+    executable(
+        &proj_tools.join("nus"),
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = "modules" ] && [ ! -f "{flag}" ]; then
+  touch "{flag}"
+  echo "transient modules error" >&2
+  exit 1
+fi
+exec "{real_nus}" "$@"
+"#,
+            flag = mod_fail_once.display(),
+            real_nus = env!("CARGO_BIN_EXE_nus"),
+        ),
+    );
+
+    // Fake `mise`: logs every `env --json` invocation, adds `proj-tools` in `proj/`,
+    // and fails with exit 42 on `mise shell fail@1`.
+    executable(
+        &dir.join("bin/mise"),
+        &format!(
+            r#"#!/bin/sh
+dir=$PWD
+if [ "$1" = "-C" ]; then dir=$2; shift 2; fi
+case "$1 $2" in
+"env --json")
+  echo "x" >> "{log}"
+  case "$dir" in
+  */proj) printf '{{"FOO": "proj", "NUS_MODULES": "{{greet: %s}}", "PATH": "%s:%s"}}\n' "'{module}'" "{tools}" "$PATH" ;;
+  *) printf '{{"PATH": "%s"}}\n' "$PATH" ;;
+  esac ;;
+"hook-env -s") printf 'set,__MISE_DIFF,hooked\n' ;;
+"run hello") echo "hello-from-external-mise" ;;
+"shell fail@1")
+  echo "no such tool fail@1" >&2
+  exit 42 ;;
+esac
+"#,
+            log = env_calls_log.display(),
+            module = module.display(),
+            tools = proj_tools.display(),
+        ),
+    );
+
+    let script = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args(["activate", "nu"])
+        .output()
+        .unwrap();
+    assert!(script.status.success(), "{script:?}");
+    let script_text = String::from_utf8_lossy(&script.stdout);
+    // Session cache dir must not rely solely on `$nu.pid`.
+    assert!(
+        script_text.contains("random uuid"),
+        "expected collision-safe UUID in session cache dir"
+    );
+    std::fs::write(dir.join("activate.nu"), &script.stdout).unwrap();
+
+    // Start WITHOUT `nus` on initial PATH (only fake `bin/mise` + system PATH without target/debug).
+    let base_sys_path = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .filter(|p| !p.join("nus").is_file())
+        .collect::<Vec<_>>();
+    let path = std::env::join_paths(std::iter::once(dir.join("bin")).chain(base_sys_path)).unwrap();
+    let mut nu = Session::start(&nushell, &dir, &path.to_string_lossy());
+    let word = |p: &Path| serde_json::to_string(&p.to_string_lossy()).unwrap();
+    let cache = word(&dir.join("cache/session"));
+
+    nu.eval(&format!("source {}", word(&dir.join("activate.nu"))));
+    nu.eval("$env.PATH = ($env.PATH | split row (char esep))");
+    nu.eval("nus-revert");
+    let _ = std::fs::remove_file(&env_calls_log);
+
+    let prompt = |nu: &mut Session| -> bool {
+        let changed = nu.eval(&format!("nus-overlays {cache}"));
+        if changed == json!(true) {
+            let code = nu.eval(&format!("nus-overlays-code {cache}"));
+            nu.eval(code.as_str().unwrap());
+        }
+        changed == json!(true)
+    };
+    let env_calls = || -> usize {
+        std::fs::read_to_string(&env_calls_log)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+
+    // 1. Prompt outside `proj` where global `nus` is absent: prompt.nu has no `mise run` wrapper yet.
+    assert!(prompt(&mut nu));
+    assert_eq!(env_calls(), 1);
+    assert_eq!(
+        nu.eval(r#"which "mise run" | length"#),
+        json!(0),
+        "no global nus yet, so mise run wrapper is not installed yet"
+    );
+    // Repeated prompt in same unchanged directory MUST hit fast-path (zero extra `^mise env --json`!).
+    assert!(!prompt(&mut nu));
+    assert!(!prompt(&mut nu));
+    assert_eq!(
+        env_calls(),
+        1,
+        "fast-path must skip spawning `mise env --json` on unchanged prompts"
+    );
+
+    // Keep a prompt var + user prompt-level PATH edit before entering `proj`.
+    nu.eval(&format!(
+        r#"$env.MINE = "kept"; $env.PATH = ($env.PATH | prepend {})"#,
+        word(&custom_bin)
+    ));
+
+    // 2. Enter `proj`:
+    //    - `proj-tools/nus` is now on resolved PATH -> `prompt.nu` MUST regenerate with `mise run` wrapper!
+    //    - First `nus modules` fails transiently -> `$key` MUST NOT be saved!
+    //    - Prompt var `$env.MINE` and custom PATH entry MUST be preserved!
+    nu.eval("cd proj");
+    assert!(prompt(&mut nu));
+    assert_eq!(env_calls(), 2);
+    assert_eq!(nu.eval("$env.MINE"), json!("kept"));
+    assert_eq!(
+        nu.eval(r#"which "mise run" | get type.0"#),
+        json!("custom"),
+        "prompt.nu must regenerate using environment-resolved `$nus`"
+    );
+    assert_eq!(
+        nu.eval(r#"scope commands | where name == "greet hi" | length"#),
+        json!(0),
+        "transient modules failure skips nus overlay on first attempt"
+    );
+    assert_eq!(
+        nu.eval(&format!("{} in $env.PATH", word(&custom_bin))),
+        json!(true),
+        "prompt-level PATH edit must survive entering proj"
+    );
+    assert_eq!(
+        nu.eval(&format!("{} in $env.PATH", word(&proj_tools))),
+        json!(true),
+        "proj tools must be present on PATH alongside prompt edit"
+    );
+
+    // 3. Next prompt in `proj` retries `nus modules` automatically because `$key` was NOT saved!
+    assert!(prompt(&mut nu));
+    assert_eq!(env_calls(), 3);
+    assert_eq!(nu.eval("greet hi"), json!("hi from retry"));
+
+    // 4. Subsequent unchanged prompts in `proj` hit fast-path (zero extra `^mise env --json` calls!).
+    assert!(!prompt(&mut nu));
+    assert!(!prompt(&mut nu));
+    assert_eq!(env_calls(), 3);
+
+    // 5. Editing `mise.toml` invalidates the fast-path fingerprint!
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(proj.join("mise.toml"), "[env]\nFOO = 'v2'\n").unwrap();
+    let _ = prompt(&mut nu);
+    assert_eq!(
+        env_calls(),
+        4,
+        "editing mise.toml must invalidate the fast-path and re-query mise"
+    );
+
+    // 6. Leaving `proj` removes `proj-tools` from PATH while preserving `$custom_bin`, and
+    //    `mise run` continues to work cleanly without invoking a missing `^nus`.
+    nu.eval("cd ..");
+    assert!(prompt(&mut nu));
+    assert_eq!(
+        nu.eval(&format!("{} in $env.PATH", word(&custom_bin))),
+        json!(true),
+        "prompt-level PATH edit must survive leaving proj"
+    );
+    assert_eq!(
+        nu.eval(&format!("{} in $env.PATH", word(&proj_tools))),
+        json!(false),
+        "leaving proj must still remove old mise tools from PATH"
+    );
+    assert_eq!(
+        nu.eval("mise run hello | str trim"),
+        json!("hello-from-external-mise"),
+        "leaving a project that provided nus must not break mise run"
+    );
+
+    // 7. `mise shell` preserves the exact numeric external exit code instead of replacing it with 1.
+    let shell_code = nu.eval("try { mise shell fail@1; 0 } catch { $env.LAST_EXIT_CODE }");
+    assert_eq!(
+        shell_code,
+        json!(42),
+        "expected mise shell to preserve exit code 42"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn activate_fingerprint_tracks_symlink_targets_and_mise_dotenv() {
+    let Some(nushell) = nushell() else {
+        return;
+    };
+    let dir = scratch("symlink-dotenv");
+    let shared = dir.join("shared");
+    let proj = dir.join("proj");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+
+    let real_cfg = shared.join("mise.toml");
+    let dotenv_file = shared.join(".env.custom");
+    std::fs::write(&dotenv_file, "SECRET=one\n").unwrap();
+    std::fs::write(&real_cfg, "[env]\n_.file = \".env.custom\"\n").unwrap();
+    std::os::unix::fs::symlink(&real_cfg, proj.join("mise.toml")).unwrap();
+
+    let env_calls_log = dir.join("mise-env-calls.log");
+    executable(
+        &dir.join("bin/mise"),
+        &format!(
+            r#"#!/bin/sh
+case "$1 $2" in
+"env --json")
+  echo "x" >> "{log}"
+  printf '{{"PATH": "%s", "STAMP": "%s"}}\n' "$PATH" "$(wc -l < "{log}" | tr -d ' ')"
+  ;;
+esac
+"#,
+            log = env_calls_log.display(),
+        ),
+    );
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_nus"), dir.join("bin/nus")).unwrap();
+    let script = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args(["activate", "nu"])
+        .output()
+        .unwrap();
+    assert!(script.status.success(), "{script:?}");
+    std::fs::write(dir.join("activate.nu"), &script.stdout).unwrap();
+
+    let path = format!(
+        "{}:{}",
+        dir.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut nu = Session::start(&nushell, &proj, &path);
+    let word = |p: &Path| serde_json::to_string(&p.to_string_lossy()).unwrap();
+    let cache = word(&dir.join("cache/session"));
+
+    nu.eval(&format!("source {}", word(&dir.join("activate.nu"))));
+    nu.eval("$env.PATH = ($env.PATH | split row (char esep))");
+    nu.eval("nus-revert");
+    let _ = std::fs::remove_file(&env_calls_log);
+
+    let prompt = |nu: &mut Session| -> bool {
+        let changed = nu.eval(&format!("nus-overlays {cache}"));
+        if changed == json!(true) {
+            let code = nu.eval(&format!("nus-overlays-code {cache}"));
+            nu.eval(code.as_str().unwrap());
+        }
+        changed == json!(true)
+    };
+    let env_calls = || -> usize {
+        std::fs::read_to_string(&env_calls_log)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+
+    // Initial prompt queries mise; unchanged prompt hits fast-path.
+    assert!(prompt(&mut nu));
+    assert_eq!(env_calls(), 1);
+    assert!(!prompt(&mut nu));
+    assert_eq!(env_calls(), 1);
+
+    // 1. Editing symlink target invalidates fingerprint even though symlink's own mtime is unchanged.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&real_cfg, "[env]\n_.file = \".env.custom\"\n# edited\n").unwrap();
+    assert!(prompt(&mut nu));
+    assert_eq!(
+        env_calls(),
+        2,
+        "symlink target edit must invalidate fast-path"
+    );
+
+    // 2. Editing the Mise dotenv file referenced by `_.file` invalidates fingerprint.
+    assert!(!prompt(&mut nu));
+    assert_eq!(env_calls(), 2);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&dotenv_file, "SECRET=two\n").unwrap();
+    assert!(prompt(&mut nu));
+    assert_eq!(env_calls(), 3, "dotenv edit must invalidate fast-path");
+
+    // 3. Dynamic Tera `_.file` refreshes conservatively instead of caching a stale fast-path stamp.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&real_cfg, "[env]\n_.file = \"{{ env.DYNAMIC_ENV }}\"\n").unwrap();
+    assert!(prompt(&mut nu));
+    assert_eq!(env_calls(), 4);
+    assert!(prompt(&mut nu));
+    assert_eq!(
+        env_calls(),
+        5,
+        "unknown/dynamic dotenv reference must refresh conservatively"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

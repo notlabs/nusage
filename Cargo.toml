@@ -17,7 +17,11 @@ repository = "https://github.com/notlabs/nusage"
 [workspace.dependencies]
 nusage = { path = "crates/nusage" }
 nusage-client = { path = "crates/nusage-client" }
+openapi-usage = { path = "crates/openapi-usage" }
+graphql-usage = { path = "crates/graphql-usage" }
+openrpc-usage = { path = "crates/openrpc-usage" }
 mcp-usage = { path = "crates/mcp-usage" }
+proto-usage = { path = "crates/proto-usage" }
 nusage-spec = { path = "crates/nusage-spec" }
 nusage-plugin = { path = "crates/nusage-plugin" }
 nusage-model = { path = "crates/nusage-model" }
@@ -25,9 +29,10 @@ nusage-nu = { path = "crates/nusage-nu" }
 nushell-schema = { path = "crates/nushell-schema" }
 # Both workspaces lock the release in share/nusage.toml via `mise run usage:sync`.
 # `cli-help` renders the help page usage's parser returns for `--help`, which the
-# interpreter prints.
+# interpreter prints, and `validation` evaluates `#USAGE` `validate=` expressions.
 usage = { package = "usage-lib", version = "7", default-features = false, features = [
   "cli-help",
+  "validation",
 ] }
 usage-rs = "7"
 thiserror = "2"

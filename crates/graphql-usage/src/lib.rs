@@ -1,20 +1,140 @@
-//! A GraphQL schema (introspection JSON or SDL) as a canonical Usage spec, with the `.graphql.kdl` wire mapping and bundled output/input JSON Schemas beside it.
+//! A GraphQL schema (introspection JSON or SDL) as a canonical Usage spec, with the `.graphql.kdl` wire mapping, capability/effect overlay, and bundled JSON Schemas beside it.
 //!
 //! Root `Query` and `Mutation` fields are auto-generated directly from the schema—no hand-written `.graphql` operation files are required.
-//! Pagination/connection envelopes (`items`, `nodes`, `edges`, `pageInfo`) are safely unwrapped to scalar fields while skipping heavy or cyclic nested collections by default, and every skipped nested field is exposed through a typed `--select` flag with schema-derived choices (plus `--fields` for custom selection sets and a raw `query` command).
-//! Optional custom `.graphql` operation documents can also be layered in.
+//! Pagination/connection envelopes (`items`, `nodes`, `edges`, `pageInfo`) and polymorphic union/interface types emit inline fragments (`... on Type { ... }`) while skipping heavy or cyclic nested collections by default, exposing skipped nested fields via `--select` (plus `--fields` and raw `query`).
+//! Optional custom `.graphql` operation documents can also be layered in with derived output schemas and `operationName` bindings.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use graphql_parser::query as gql_query;
 use graphql_parser::schema as gql_schema;
+use nusage_spec::emit::{
+    Node, OutputBundle, kebab_case, one_line, parse_header, render_nodes,
+    unique_name as unique_flag_name,
+};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use usage_rs::{Args, Run};
 
-/// Options controlling the generated spec and mapping.
+/// CLI arguments shared by `graphql-usage` and `nus extract graphql`.
+///
+/// Convert a GraphQL schema (introspection JSON, SDL, or live `--introspect` / `--url` endpoint) into a canonical Usage spec (`<name>.usage.kdl`), `.graphql.kdl` wire mapping, overlay, and schemas.
+#[derive(Debug, Clone, Default, Args)]
+pub struct CliArgs {
+    /// Path to GraphQL introspection JSON or SDL file (omit when using `--introspect` / `--url`)
+    #[usage(value_hint = usage_rs::ValueHint::FilePath)]
+    pub schema: Option<PathBuf>,
+    /// Live GraphQL endpoint URL to introspect directly via POST
+    #[usage(long, visible_alias = "url")]
+    pub introspect: Option<String>,
+    /// Directory to write `<name>.usage.kdl`, `<name>.graphql.kdl`, overlay, and `schemas/` into
+    #[usage(long, short = 'o', value_hint = usage_rs::ValueHint::DirPath)]
+    pub out: Option<PathBuf>,
+    /// The spec's `name`
+    #[usage(long)]
+    pub name: Option<String>,
+    /// The spec's `bin` (defaults to `name`)
+    #[usage(long)]
+    pub bin: Option<String>,
+    /// GraphQL HTTP endpoint URL recorded in `.graphql.kdl` (defaults to `--introspect` URL)
+    #[usage(long)]
+    pub endpoint: Option<String>,
+    /// Authentication scheme(s) recorded in `.graphql.kdl` (`bearer`, `basic`, `header:<Name>`)
+    #[usage(long)]
+    pub auth: Vec<String>,
+    /// Bearer token used only during `--introspect`
+    #[usage(long)]
+    pub token: Option<String>,
+    /// Extra HTTP headers (`Key: Value`, repeatable) sent during `--introspect`
+    #[usage(long)]
+    pub header: Vec<String>,
+    /// Optional custom `.graphql` operation files to include as additional commands
+    #[usage(long, value_hint = usage_rs::ValueHint::FilePath)]
+    pub operation: Vec<PathBuf>,
+    /// Emit only commands from `--operation` (plus raw `query`), skipping auto-generated roots
+    #[usage(long)]
+    pub only_operations: bool,
+}
+
+impl CliArgs {
+    /// Load or introspect the GraphQL schema, transform it, and write `--out` or print the spec.
+    pub fn execute(&self) -> Result<(), String> {
+        let transformed = extract_from_args(self)?;
+        match &self.out {
+            Some(out) => transformed.write_to(out),
+            None => {
+                print!("{}", transformed.spec);
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Run for CliArgs {
+    type Output = Result<(), String>;
+
+    fn run(self) -> Self::Output {
+        self.execute()
+    }
+}
+
+/// Load a GraphQL schema from file or live endpoint and transform it according to `args`.
+pub fn extract_from_args(args: &CliArgs) -> Result<Transformed, String> {
+    let mut operations = Vec::new();
+    for path in &args.operation {
+        let text =
+            std::fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
+        operations.push(text);
+    }
+
+    let endpoint = args.endpoint.clone().or_else(|| args.introspect.clone());
+    let options = Options {
+        name: args.name.clone(),
+        bin: args.bin.clone(),
+        endpoint,
+        auths: args.auth.clone(),
+        operations,
+        only_operations: args.only_operations,
+    };
+
+    if let Some(url) = &args.introspect {
+        let client = reqwest::blocking::Client::new();
+        let mut req = client
+            .post(url)
+            .json(&json!({ "query": INTROSPECTION_QUERY }));
+        if let Some(token) = &args.token {
+            req = req.bearer_auth(token);
+        }
+        for raw in &args.header {
+            let (k, v) = parse_header(raw)?;
+            req = req.header(k, v);
+        }
+        let resp = req
+            .send()
+            .map_err(|err| format!("introspect {url}: {err}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().unwrap_or_default();
+            return Err(format!("introspect {url}: HTTP {status}\n{body}"));
+        }
+        let json_doc: Value = resp
+            .json()
+            .map_err(|err| format!("introspect {url}: invalid JSON: {err}"))?;
+        transform_introspection(&json_doc, &options).map_err(|e| e.to_string())
+    } else if let Some(path) = &args.schema {
+        let text =
+            std::fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
+        transform_text(&text, &options).map_err(|e| e.to_string())
+    } else {
+        Err("provide a schema file path or `--introspect <url>` / `--url <url>`".into())
+    }
+}
+
+/// Options controlling the generated spec, `.graphql.kdl` mapping, and overlay.
 #[derive(Debug, Clone, Default)]
 pub struct Options {
     /// Spec `name` (defaults to `"graphql"`).
@@ -27,19 +147,45 @@ pub struct Options {
     pub auths: Vec<String>,
     /// Optional custom `.graphql` operation documents layered in as additional commands.
     pub operations: Vec<String>,
-    /// When `true`, emit only commands from `operations` (plus raw `query`), skipping auto-generated root fields.
+    /// When `true`, emit only commands from `operations` (plus raw `query`).
     pub only_operations: bool,
 }
 
-/// Generated spec, `.graphql.kdl` wire mapping, and bundled JSON Schemas.
+/// Generated spec, `.graphql.kdl` wire mapping, overlay, and bundled JSON Schemas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transformed {
+    /// Resolved spec `name` used as filename stem when writing to disk.
+    pub name: String,
     /// Canonical `.usage.kdl` spec.
     pub spec: String,
     /// Companion `.graphql.kdl` mapping.
     pub graphql: String,
+    /// Optional capability/effect overlay (`nusage-require` and `nusage-effect`).
+    pub overlay: Option<String>,
     /// Bundled Draft 2020-12 JSON Schemas keyed by relative path (`schemas/...`).
     pub schemas: BTreeMap<String, Value>,
+}
+
+impl Transformed {
+    /// Write the spec, `.graphql.kdl` mapping, optional overlay, and JSON Schemas into `out_dir`.
+    pub fn write_to(&self, out_dir: &Path) -> Result<(), String> {
+        let stem = if self.name.is_empty() {
+            "graphql"
+        } else {
+            self.name.as_str()
+        };
+        OutputBundle {
+            name: stem,
+            spec: &self.spec,
+            sidecar_ext: "graphql",
+            sidecar: &self.graphql,
+            overlay: self.overlay.as_deref(),
+            errors_overlay: None,
+            schemas: &self.schemas,
+            extra_files: Vec::new(),
+        }
+        .write_to(out_dir)
+    }
 }
 
 /// Errors produced while reading a GraphQL schema or operation document.
@@ -128,7 +274,7 @@ fragment TypeRef on __Type {
   }
 }"#;
 
-/// Transform a GraphQL introspection JSON value (`{"data":{"__schema":...}}` or `{"__schema":...}`) into a canonical Usage spec, `.graphql.kdl` mapping, and JSON Schemas.
+/// Transform a GraphQL introspection JSON value into a canonical Usage spec and mapping.
 pub fn transform_introspection(value: &Value, options: &Options) -> Result<Transformed, Error> {
     let schema_val = value
         .get("data")
@@ -141,7 +287,7 @@ pub fn transform_introspection(value: &Value, options: &Options) -> Result<Trans
     transform_schema(&schema, options)
 }
 
-/// Transform a GraphQL SDL text document into a canonical Usage spec, `.graphql.kdl` mapping, and JSON Schemas.
+/// Transform a GraphQL SDL text document into a canonical Usage spec and mapping.
 pub fn transform_sdl(sdl: &str, options: &Options) -> Result<Transformed, Error> {
     let doc = gql_schema::parse_schema::<String>(sdl).map_err(|e| Error::Sdl(e.to_string()))?;
     let schema = Schema::from_sdl(&doc);
@@ -187,6 +333,21 @@ struct GqlType {
     fields: Vec<GqlField>,
     input_fields: Vec<GqlInputValue>,
     enum_values: Vec<String>,
+    interfaces: Vec<String>,
+    possible_types: Vec<String>,
+}
+
+impl GqlType {
+    fn empty(kind: TypeKind) -> Self {
+        Self {
+            kind,
+            fields: Vec::new(),
+            input_fields: Vec::new(),
+            enum_values: Vec::new(),
+            interfaces: Vec::new(),
+            possible_types: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -247,7 +408,7 @@ impl TypeRef {
 
 impl Schema {
     fn from_introspection(raw: RawIntrospectionSchema) -> Self {
-        let mut types = BTreeMap::new();
+        let mut types: BTreeMap<String, GqlType> = BTreeMap::new();
         for t in raw.types {
             if t.name.starts_with("__") {
                 continue;
@@ -285,6 +446,18 @@ impl Schema {
                 .into_iter()
                 .map(|e| e.name)
                 .collect();
+            let interfaces = t
+                .interfaces
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|r| r.name)
+                .collect();
+            let possible_types = t
+                .possible_types
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|r| r.name)
+                .collect();
             types.insert(
                 t.name,
                 GqlType {
@@ -292,9 +465,12 @@ impl Schema {
                     fields,
                     input_fields,
                     enum_values,
+                    interfaces,
+                    possible_types,
                 },
             );
         }
+        backfill_interface_possible_types(&mut types);
         Schema {
             query_type: raw.query_type.map(|r| r.name),
             mutation_type: raw.mutation_type.map(|r| r.name),
@@ -307,16 +483,10 @@ impl Schema {
         let mut mutation_type = None;
         let mut types = BTreeMap::new();
         for builtin in ["String", "Int", "Float", "Boolean", "ID"] {
-            types.insert(
-                builtin.to_string(),
-                GqlType {
-                    kind: TypeKind::Scalar,
-                    fields: Vec::new(),
-                    input_fields: Vec::new(),
-                    enum_values: Vec::new(),
-                },
-            );
+            types.insert(builtin.to_string(), GqlType::empty(TypeKind::Scalar));
         }
+
+        // Pass 1: base schema & type definitions.
         for def in &doc.definitions {
             match def {
                 gql_schema::Definition::SchemaDefinition(sd) => {
@@ -329,15 +499,7 @@ impl Schema {
                 }
                 gql_schema::Definition::TypeDefinition(td) => match td {
                     gql_schema::TypeDefinition::Scalar(s) => {
-                        types.insert(
-                            s.name.clone(),
-                            GqlType {
-                                kind: TypeKind::Scalar,
-                                fields: Vec::new(),
-                                input_fields: Vec::new(),
-                                enum_values: Vec::new(),
-                            },
-                        );
+                        types.insert(s.name.clone(), GqlType::empty(TypeKind::Scalar));
                     }
                     gql_schema::TypeDefinition::Object(o) => {
                         types.insert(
@@ -347,6 +509,8 @@ impl Schema {
                                 fields: o.fields.iter().map(sdl_field).collect(),
                                 input_fields: Vec::new(),
                                 enum_values: Vec::new(),
+                                interfaces: o.implements_interfaces.clone(),
+                                possible_types: Vec::new(),
                             },
                         );
                     }
@@ -358,6 +522,8 @@ impl Schema {
                                 fields: i.fields.iter().map(sdl_field).collect(),
                                 input_fields: Vec::new(),
                                 enum_values: Vec::new(),
+                                interfaces: i.implements_interfaces.clone(),
+                                possible_types: Vec::new(),
                             },
                         );
                     }
@@ -369,6 +535,8 @@ impl Schema {
                                 fields: Vec::new(),
                                 input_fields: Vec::new(),
                                 enum_values: Vec::new(),
+                                interfaces: Vec::new(),
+                                possible_types: u.types.clone(),
                             },
                         );
                     }
@@ -380,6 +548,8 @@ impl Schema {
                                 fields: Vec::new(),
                                 input_fields: Vec::new(),
                                 enum_values: e.values.iter().map(|v| v.name.clone()).collect(),
+                                interfaces: Vec::new(),
+                                possible_types: Vec::new(),
                             },
                         );
                     }
@@ -391,6 +561,8 @@ impl Schema {
                                 fields: Vec::new(),
                                 input_fields: io.fields.iter().map(sdl_input_val).collect(),
                                 enum_values: Vec::new(),
+                                interfaces: Vec::new(),
+                                possible_types: Vec::new(),
                             },
                         );
                     }
@@ -398,6 +570,83 @@ impl Schema {
                 _ => {}
             }
         }
+
+        // Pass 2: apply SDL `extend type` / `extend interface` / `extend union` / `extend enum`
+        // / `extend input` / `extend scalar` extensions (creating stub entries when only extensions
+        // exist, as in Apollo Federation / modular schemas).
+        for def in &doc.definitions {
+            if let gql_schema::Definition::TypeExtension(ext) = def {
+                match ext {
+                    gql_schema::TypeExtension::Scalar(s) => {
+                        types
+                            .entry(s.name.clone())
+                            .or_insert_with(|| GqlType::empty(TypeKind::Scalar));
+                    }
+                    gql_schema::TypeExtension::Object(o) => {
+                        let entry = types
+                            .entry(o.name.clone())
+                            .or_insert_with(|| GqlType::empty(TypeKind::Object));
+                        for iface in &o.implements_interfaces {
+                            push_unique(&mut entry.interfaces, iface.clone());
+                        }
+                        for f in &o.fields {
+                            let converted = sdl_field(f);
+                            entry
+                                .fields
+                                .retain(|existing| existing.name != converted.name);
+                            entry.fields.push(converted);
+                        }
+                    }
+                    gql_schema::TypeExtension::Interface(i) => {
+                        let entry = types
+                            .entry(i.name.clone())
+                            .or_insert_with(|| GqlType::empty(TypeKind::Interface));
+                        for iface in &i.implements_interfaces {
+                            push_unique(&mut entry.interfaces, iface.clone());
+                        }
+                        for f in &i.fields {
+                            let converted = sdl_field(f);
+                            entry
+                                .fields
+                                .retain(|existing| existing.name != converted.name);
+                            entry.fields.push(converted);
+                        }
+                    }
+                    gql_schema::TypeExtension::Union(u) => {
+                        let entry = types
+                            .entry(u.name.clone())
+                            .or_insert_with(|| GqlType::empty(TypeKind::Union));
+                        for member in &u.types {
+                            push_unique(&mut entry.possible_types, member.clone());
+                        }
+                    }
+                    gql_schema::TypeExtension::Enum(e) => {
+                        let entry = types
+                            .entry(e.name.clone())
+                            .or_insert_with(|| GqlType::empty(TypeKind::Enum));
+                        for v in &e.values {
+                            push_unique(&mut entry.enum_values, v.name.clone());
+                        }
+                    }
+                    gql_schema::TypeExtension::InputObject(io) => {
+                        let entry = types
+                            .entry(io.name.clone())
+                            .or_insert_with(|| GqlType::empty(TypeKind::InputObject));
+                        for f in &io.fields {
+                            let converted = sdl_input_val(f);
+                            entry
+                                .input_fields
+                                .retain(|existing| existing.name != converted.name);
+                            entry.input_fields.push(converted);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 3: populate `possible_types` on every Interface from implementing Object types.
+        backfill_interface_possible_types(&mut types);
+
         if query_type.is_none() && types.contains_key("Query") {
             query_type = Some("Query".to_string());
         }
@@ -415,6 +664,44 @@ impl Schema {
         match self.types.get(name) {
             Some(t) => matches!(t.kind, TypeKind::Scalar | TypeKind::Enum),
             None => true,
+        }
+    }
+}
+
+fn push_unique(list: &mut Vec<String>, item: String) {
+    if !list.contains(&item) {
+        list.push(item);
+    }
+}
+
+fn backfill_interface_possible_types(types: &mut BTreeMap<String, GqlType>) {
+    let mut impls: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (type_name, gql_ty) in types.iter() {
+        if gql_ty.kind != TypeKind::Object {
+            continue;
+        }
+        let mut stack = gql_ty.interfaces.clone();
+        let mut seen = BTreeSet::new();
+        while let Some(iface) = stack.pop() {
+            if !seen.insert(iface.clone()) {
+                continue;
+            }
+            impls
+                .entry(iface.clone())
+                .or_default()
+                .push(type_name.clone());
+            if let Some(iface_ty) = types.get(&iface) {
+                stack.extend(iface_ty.interfaces.iter().cloned());
+            }
+        }
+    }
+    for (iface, objects) in impls {
+        if let Some(iface_ty) = types.get_mut(&iface)
+            && iface_ty.kind == TypeKind::Interface
+        {
+            for obj in objects {
+                push_unique(&mut iface_ty.possible_types, obj);
+            }
         }
     }
 }
@@ -467,6 +754,11 @@ struct RawNamed {
 }
 
 #[derive(Deserialize)]
+struct RawOptionalNamed {
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct RawType {
     kind: String,
     name: String,
@@ -475,6 +767,9 @@ struct RawType {
     input_fields: Option<Vec<RawInputValue>>,
     #[serde(rename = "enumValues")]
     enum_values: Option<Vec<RawEnumValue>>,
+    interfaces: Option<Vec<RawOptionalNamed>>,
+    #[serde(rename = "possibleTypes")]
+    possible_types: Option<Vec<RawOptionalNamed>>,
 }
 
 #[derive(Deserialize)]
@@ -571,6 +866,7 @@ fn transform_schema(schema: &Schema, options: &Options) -> Result<Transformed, E
         }
     }
 
+    let mut overlay_nodes = build_auth_requirements(&bin, &options.auths);
     let mut schemas = BTreeMap::new();
     let mut used_names = BTreeSet::new();
 
@@ -587,6 +883,7 @@ fn transform_schema(schema: &Schema, options: &Options) -> Result<Transformed, E
                     build_root_field_cmd(schema, "query", field, &cmd_name, &mut schemas);
                 spec_nodes.push(s_node);
                 gql_nodes.push(g_node);
+                overlay_nodes.push(effect_overlay_cmd(&cmd_name, "observe"));
             }
         }
         if let Some(m_name) = &schema.mutation_type
@@ -601,6 +898,7 @@ fn transform_schema(schema: &Schema, options: &Options) -> Result<Transformed, E
                     build_root_field_cmd(schema, "mutation", field, &cmd_name, &mut schemas);
                 spec_nodes.push(s_node);
                 gql_nodes.push(g_node);
+                overlay_nodes.push(effect_overlay_cmd(&cmd_name, "mutate"));
             }
         }
     }
@@ -609,16 +907,36 @@ fn transform_schema(schema: &Schema, options: &Options) -> Result<Transformed, E
     for op_doc_text in &options.operations {
         let doc = gql_query::parse_query::<String>(op_doc_text)
             .map_err(|e| Error::Operation(e.to_string()))?;
+        let fragments: BTreeMap<&str, &gql_query::FragmentDefinition<'_, String>> = doc
+            .definitions
+            .iter()
+            .filter_map(|def| match def {
+                gql_query::Definition::Fragment(frag) => Some((frag.name.as_str(), frag)),
+                _ => None,
+            })
+            .collect();
         for def in &doc.definitions {
             if let gql_query::Definition::Operation(op_def) = def {
-                let (op_kind, op_name, var_defs) = match op_def {
-                    gql_query::OperationDefinition::Query(q) => {
-                        ("query", q.name.as_deref(), &q.variable_definitions)
-                    }
-                    gql_query::OperationDefinition::Mutation(m) => {
-                        ("mutation", m.name.as_deref(), &m.variable_definitions)
-                    }
-                    _ => continue,
+                let (op_kind, op_name, var_defs, selection_set): (
+                    &str,
+                    Option<&str>,
+                    &[gql_query::VariableDefinition<'_, String>],
+                    &gql_query::SelectionSet<'_, String>,
+                ) = match op_def {
+                    gql_query::OperationDefinition::Query(q) => (
+                        "query",
+                        q.name.as_deref(),
+                        &q.variable_definitions,
+                        &q.selection_set,
+                    ),
+                    gql_query::OperationDefinition::Mutation(m) => (
+                        "mutation",
+                        m.name.as_deref(),
+                        &m.variable_definitions,
+                        &m.selection_set,
+                    ),
+                    gql_query::OperationDefinition::SelectionSet(ss) => ("query", None, &[], ss),
+                    gql_query::OperationDefinition::Subscription(_) => continue,
                 };
                 let base_name = op_name
                     .map(kebab_case)
@@ -627,13 +945,24 @@ fn transform_schema(schema: &Schema, options: &Options) -> Result<Transformed, E
                 let (s_node, g_node) = build_custom_op_cmd(
                     schema,
                     op_kind,
+                    op_name,
                     &cmd_name,
                     op_doc_text.trim(),
                     var_defs,
+                    selection_set,
+                    &fragments,
                     &mut schemas,
                 );
                 spec_nodes.push(s_node);
                 gql_nodes.push(g_node);
+                overlay_nodes.push(effect_overlay_cmd(
+                    &cmd_name,
+                    if op_kind == "mutation" {
+                        "mutate"
+                    } else {
+                        "observe"
+                    },
+                ));
             }
         }
     }
@@ -665,6 +994,7 @@ fn transform_schema(schema: &Schema, options: &Options) -> Result<Transformed, E
             .prop_bool("default", true),
     );
     spec_nodes.push(raw_spec);
+    overlay_nodes.push(effect_overlay_cmd(raw_cmd_name, "observe"));
 
     let mut raw_gql = Node::new("cmd").arg(raw_cmd_name).prop_bool("raw", true);
     raw_gql.push(Node::new("query_arg").arg("query"));
@@ -672,10 +1002,65 @@ fn transform_schema(schema: &Schema, options: &Options) -> Result<Transformed, E
     gql_nodes.push(raw_gql);
 
     Ok(Transformed {
+        name,
         spec: render_nodes(&spec_nodes),
         graphql: render_nodes(&gql_nodes),
+        overlay: (!overlay_nodes.is_empty()).then(|| render_nodes(&overlay_nodes)),
         schemas,
     })
+}
+
+fn build_auth_requirements(bin: &str, auths: &[String]) -> Vec<Node> {
+    let prefix = bin.to_ascii_uppercase().replace('-', "_");
+    let mut needs_token = false;
+    let mut needs_basic = false;
+    for auth in auths {
+        let kind = auth
+            .split_once(':')
+            .map(|(k, _)| k)
+            .unwrap_or(auth.as_str());
+        match kind {
+            "bearer" | "header" | "query" => needs_token = true,
+            "basic" => needs_basic = true,
+            _ => {}
+        }
+    }
+    let mut nodes = Vec::new();
+    if needs_token {
+        nodes.push(
+            Node::new("nusage-require")
+                .arg(format!("credential:{bin}"))
+                .prop("env", format!("{prefix}_TOKEN"))
+                .prop("help", format!("{bin} GraphQL authentication token")),
+        );
+    }
+    if needs_basic {
+        let cap = if needs_token {
+            format!("credential:{bin}:basic")
+        } else {
+            format!("credential:{bin}")
+        };
+        nodes.push(
+            Node::new("nusage-require")
+                .arg(cap)
+                .prop("env", format!("{prefix}_USER"))
+                .prop(
+                    "help",
+                    format!("{bin} GraphQL basic authentication username"),
+                ),
+        );
+    }
+    nodes
+}
+
+fn effect_overlay_cmd(cmd_name: &str, effect: &str) -> Node {
+    let mut cmd = Node::new("cmd").arg(cmd_name);
+    cmd.push(
+        Node::new("nusage-effect")
+            .arg(effect)
+            .prop("authority", "network"),
+    );
+    cmd
 }
 
 fn unique_name(base: String, suffix: &str, used: &mut BTreeSet<String>) -> String {
@@ -698,11 +1083,8 @@ fn unique_name(base: String, suffix: &str, used: &mut BTreeSet<String>) -> Strin
 
 /// Planned selection set for an auto-generated GraphQL root field.
 struct SelectionPlan {
-    /// Default selection string (may include `__EXTRA__` insertion marker).
     default_selection: String,
-    /// Optional child object fields selectable via `--select <field>`.
     selectable: BTreeMap<String, String>,
-    /// Derived output JSON Schema for the return value under the default selection.
     output_schema: Value,
 }
 
@@ -739,7 +1121,6 @@ fn build_root_field_cmd(
         .prop("operation", op_kind)
         .prop("field", &field.name);
 
-    // Map arguments -> Usage flags or `$in` body variable for InputObject.
     let mut var_decls = Vec::new();
     let mut field_args = Vec::new();
     let mut body_assigned = false;
@@ -771,12 +1152,21 @@ fn build_root_field_cmd(
         }
 
         let flag_name = unique_flag_name(kebab_case(&arg.name), &mut used_flags);
-        let flag_node = input_arg_flag(schema, arg, &flag_name);
-        s_cmd.push(flag_node);
-        g_cmd.push(Node::new("var").arg(&arg.name).prop("flag", &flag_name));
+        if is_input_obj {
+            s_cmd.push(json_input_arg_flag(arg, &flag_name));
+            g_cmd.push(
+                Node::new("var")
+                    .arg(&arg.name)
+                    .prop("flag", &flag_name)
+                    .prop_bool("json", true),
+            );
+        } else {
+            let flag_node = input_arg_flag(schema, arg, &flag_name);
+            s_cmd.push(flag_node);
+            g_cmd.push(Node::new("var").arg(&arg.name).prop("flag", &flag_name));
+        }
     }
 
-    // Build GraphQL operation template and selection plan.
     let plan = plan_selection(schema, &field.ty);
     let op_title = pascal_case(&field.name);
     let decl_part = if var_decls.is_empty() {
@@ -790,7 +1180,7 @@ fn build_root_field_cmd(
         format!("{}({})", field.name, field_args.join(", "))
     };
 
-    let (document, output_schema) = match plan {
+    let output_schema = match plan {
         Some(plan) => {
             let doc =
                 format!("{op_kind} {op_title}{decl_part} {{ {call_part} {{ __SELECTION__ }} }}");
@@ -820,15 +1210,21 @@ fn build_root_field_cmd(
                     .prop("help", "Custom GraphQL selection set replacing the default"),
             );
             g_cmd.push(Node::new("fields_flag").arg(&ff));
-            (doc, plan.output_schema)
+            plan.output_schema
         }
         None => {
             let doc = format!("{op_kind} {op_title}{decl_part} {{ {call_part} }}");
             g_cmd.push(Node::new("document").arg(&doc));
-            (doc, scalar_or_list_schema(schema, &field.ty))
+            let mut s = scalar_or_list_schema(schema, &field.ty);
+            if let Some(m) = s.as_object_mut() {
+                m.insert(
+                    "$schema".into(),
+                    Value::String("https://json-schema.org/draft/2020-12/schema".into()),
+                );
+            }
+            s
         }
     };
-    let _ = document;
 
     let out_schema_path = format!("schemas/{cmd_name}.schema.json");
     schemas.insert(out_schema_path.clone(), output_schema);
@@ -842,12 +1238,16 @@ fn build_root_field_cmd(
     (s_cmd, g_cmd)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_custom_op_cmd(
     schema: &Schema,
     op_kind: &str,
+    op_name: Option<&str>,
     cmd_name: &str,
     doc_text: &str,
     var_defs: &[gql_query::VariableDefinition<'_, String>],
+    selection_set: &gql_query::SelectionSet<'_, String>,
+    fragments: &BTreeMap<&str, &gql_query::FragmentDefinition<'_, String>>,
     schemas: &mut BTreeMap<String, Value>,
 ) -> (Node, Node) {
     let mut s_cmd = Node::new("cmd")
@@ -862,6 +1262,9 @@ fn build_custom_op_cmd(
             },
         );
     let mut g_cmd = Node::new("cmd").arg(cmd_name).prop("operation", op_kind);
+    if let Some(name) = op_name {
+        g_cmd = g_cmd.prop("operation_name", name);
+    }
     g_cmd.push(Node::new("document").arg(doc_text));
 
     let mut used_flags = BTreeSet::new();
@@ -895,17 +1298,167 @@ fn build_custom_op_cmd(
             continue;
         }
         let flag_name = unique_flag_name(kebab_case(&vd.name), &mut used_flags);
-        s_cmd.push(input_arg_flag(schema, &iv, &flag_name));
-        g_cmd.push(Node::new("var").arg(&vd.name).prop("flag", &flag_name));
+        if is_input_obj {
+            s_cmd.push(json_input_arg_flag(&iv, &flag_name));
+            g_cmd.push(
+                Node::new("var")
+                    .arg(&vd.name)
+                    .prop("flag", &flag_name)
+                    .prop_bool("json", true),
+            );
+        } else {
+            s_cmd.push(input_arg_flag(schema, &iv, &flag_name));
+            g_cmd.push(Node::new("var").arg(&vd.name).prop("flag", &flag_name));
+        }
     }
 
-    s_cmd.push(
-        Node::new("output")
-            .arg("json")
-            .prop("framing", "json")
-            .prop_bool("default", true),
-    );
+    let root_type_name = if op_kind == "mutation" {
+        schema.mutation_type.as_deref()
+    } else {
+        schema.query_type.as_deref()
+    };
+    let mut out_node = Node::new("output")
+        .arg("json")
+        .prop("framing", "json")
+        .prop_bool("default", true);
+    if let Some(root_name) = root_type_name
+        && let Some(mut op_schema) =
+            derive_selection_set_schema(schema, root_name, selection_set, fragments, 0)
+    {
+        if let Some(m) = op_schema.as_object_mut() {
+            m.insert(
+                "$schema".into(),
+                Value::String("https://json-schema.org/draft/2020-12/schema".into()),
+            );
+        }
+        let out_schema_path = format!("schemas/{cmd_name}.schema.json");
+        schemas.insert(out_schema_path.clone(), op_schema);
+        out_node.push(Node::new("schema").prop("file", &out_schema_path));
+    }
+    s_cmd.push(out_node);
     (s_cmd, g_cmd)
+}
+
+fn derive_selection_set_schema(
+    schema: &Schema,
+    parent_type_name: &str,
+    selection_set: &gql_query::SelectionSet<'_, String>,
+    fragments: &BTreeMap<&str, &gql_query::FragmentDefinition<'_, String>>,
+    depth: usize,
+) -> Option<Value> {
+    if depth >= 16 {
+        return Some(json!({ "type": "object", "additionalProperties": true }));
+    }
+    let mut props = Map::new();
+    let mut required = BTreeSet::new();
+    collect_selection_set_props(
+        schema,
+        parent_type_name,
+        selection_set,
+        fragments,
+        true,
+        depth,
+        &mut props,
+        &mut required,
+    );
+    let mut obj = Map::new();
+    obj.insert("type".into(), Value::String("object".into()));
+    obj.insert("properties".into(), Value::Object(props));
+    if !required.is_empty() {
+        obj.insert(
+            "required".into(),
+            Value::Array(required.into_iter().map(Value::String).collect()),
+        );
+    }
+    obj.insert("additionalProperties".into(), Value::Bool(true));
+    Some(Value::Object(obj))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_selection_set_props(
+    schema: &Schema,
+    parent_type_name: &str,
+    selection_set: &gql_query::SelectionSet<'_, String>,
+    fragments: &BTreeMap<&str, &gql_query::FragmentDefinition<'_, String>>,
+    unconditional: bool,
+    depth: usize,
+    props: &mut Map<String, Value>,
+    required: &mut BTreeSet<String>,
+) {
+    if depth >= 16 {
+        return;
+    }
+    let parent_ty = schema.types.get(parent_type_name);
+    for sel in &selection_set.items {
+        match sel {
+            gql_query::Selection::Field(f) => {
+                let out_key = f.alias.as_deref().unwrap_or(f.name.as_str()).to_string();
+                if f.name == "__typename" {
+                    props.insert(out_key.clone(), json!({ "type": "string" }));
+                    if unconditional {
+                        required.insert(out_key);
+                    }
+                    continue;
+                }
+                let Some(field_def) =
+                    parent_ty.and_then(|t| t.fields.iter().find(|cand| cand.name == f.name))
+                else {
+                    props.entry(out_key).or_insert_with(|| json!({}));
+                    continue;
+                };
+                let field_schema = if !f.selection_set.items.is_empty() {
+                    let sub = derive_selection_set_schema(
+                        schema,
+                        field_def.ty.named(),
+                        &f.selection_set,
+                        fragments,
+                        depth + 1,
+                    )
+                    .unwrap_or_else(|| json!({ "type": "object", "additionalProperties": true }));
+                    wrap_schema_for_ref(&field_def.ty, sub)
+                } else {
+                    scalar_or_list_schema(schema, &field_def.ty)
+                };
+                props.insert(out_key.clone(), field_schema);
+                if unconditional && field_def.ty.is_non_null() {
+                    required.insert(out_key);
+                }
+            }
+            gql_query::Selection::InlineFragment(inf) => {
+                let target_type = match &inf.type_condition {
+                    Some(gql_query::TypeCondition::On(t)) => t.as_str(),
+                    None => parent_type_name,
+                };
+                let same_type = target_type == parent_type_name;
+                collect_selection_set_props(
+                    schema,
+                    target_type,
+                    &inf.selection_set,
+                    fragments,
+                    unconditional && same_type,
+                    depth + 1,
+                    props,
+                    required,
+                );
+            }
+            gql_query::Selection::FragmentSpread(fs) => {
+                if let Some(frag) = fragments.get(fs.fragment_name.as_str()) {
+                    let gql_query::TypeCondition::On(target_type) = &frag.type_condition;
+                    let same_type = target_type == parent_type_name;
+                    collect_selection_set_props(
+                        schema,
+                        target_type,
+                        &frag.selection_set,
+                        fragments,
+                        unconditional && same_type,
+                        depth + 1,
+                        props,
+                        required,
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn query_type_to_ref(ty: &gql_query::Type<'_, String>) -> TypeRef {
@@ -916,18 +1469,29 @@ fn query_type_to_ref(ty: &gql_query::Type<'_, String>) -> TypeRef {
     }
 }
 
-fn unique_flag_name(base: String, used: &mut BTreeSet<String>) -> String {
-    if used.insert(base.clone()) {
-        return base;
+fn json_input_arg_flag(arg: &GqlInputValue, flag_name: &str) -> Node {
+    let required = arg.ty.is_non_null() && arg.default_value.is_none();
+    let kind = if arg.ty.is_list() {
+        "JSON array"
+    } else {
+        "JSON object"
+    };
+    let help = match arg
+        .description
+        .as_deref()
+        .map(one_line)
+        .filter(|s| !s.is_empty())
+    {
+        Some(desc) => format!("{desc} ({kind})"),
+        None => format!("GraphQL input `{}` ({kind})", arg.ty.named()),
+    };
+    let mut f = Node::new("flag")
+        .arg(format!("--{flag_name} <json>"))
+        .prop("help", help);
+    if required {
+        f = f.prop_bool("required", true);
     }
-    let mut idx = 2usize;
-    loop {
-        let candidate = format!("{base}-{idx}");
-        if used.insert(candidate.clone()) {
-            return candidate;
-        }
-        idx += 1;
-    }
+    f
 }
 
 fn input_arg_flag(schema: &Schema, arg: &GqlInputValue, flag_name: &str) -> Node {
@@ -1000,19 +1564,21 @@ fn plan_selection(schema: &Schema, ty: &TypeRef) -> Option<SelectionPlan> {
         return None;
     }
     if gql_ty.kind == TypeKind::Union {
+        let (sel, obj_schema) = polymorphic_selection(schema, gql_ty, &BTreeSet::new(), true);
+        let mut root_schema = wrap_schema_for_ref(ty, obj_schema);
+        if let Some(m) = root_schema.as_object_mut() {
+            m.insert(
+                "$schema".into(),
+                Value::String("https://json-schema.org/draft/2020-12/schema".into()),
+            );
+        }
         return Some(SelectionPlan {
-            default_selection: "__typename".to_string(),
+            default_selection: sel,
             selectable: BTreeMap::new(),
-            output_schema: wrap_schema_for_ref(
-                ty,
-                json!({ "type": "object", "additionalProperties": true }),
-            ),
+            output_schema: root_schema,
         });
     }
 
-    // Detect pagination / connection envelope structurally:
-    // Has a pagination sibling (hasNextPage, endCursor, pageInfo, totalCount, nextCursor)
-    // AND an items/nodes/edges collection field.
     let field_names: BTreeSet<&str> = gql_ty.fields.iter().map(|f| f.name.as_str()).collect();
     let has_pagination = [
         "hasNextPage",
@@ -1029,6 +1595,7 @@ fn plan_selection(schema: &Schema, ty: &TypeRef) -> Option<SelectionPlan> {
     let mut props = Map::new();
     let mut required = Vec::new();
     let mut extra_placed_inside_item = false;
+    let mut shared_field_names = BTreeSet::new();
 
     for f in &gql_ty.fields {
         if has_required_args(f) {
@@ -1037,6 +1604,7 @@ fn plan_selection(schema: &Schema, ty: &TypeRef) -> Option<SelectionPlan> {
         let target_name = f.ty.named();
         if schema.is_leaf_type(target_name) {
             parts.push(f.name.clone());
+            shared_field_names.insert(f.name.clone());
             props.insert(f.name.clone(), scalar_or_list_schema(schema, &f.ty));
             if f.ty.is_non_null() {
                 required.push(Value::String(f.name.clone()));
@@ -1061,7 +1629,6 @@ fn plan_selection(schema: &Schema, ty: &TypeRef) -> Option<SelectionPlan> {
         } else if is_envelope_items {
             extra_placed_inside_item = true;
             let (mut item_sel, mut item_obj_schema) = leaf_selection(schema, child_ty, true);
-            // Collect non-leaf child fields of the item type as `--select` choices!
             for sub in &child_ty.fields {
                 if has_required_args(sub) || schema.is_leaf_type(sub.ty.named()) {
                     continue;
@@ -1083,7 +1650,6 @@ fn plan_selection(schema: &Schema, ty: &TypeRef) -> Option<SelectionPlan> {
                 required.push(Value::String(f.name.clone()));
             }
         } else if is_relay_edges {
-            // Relay `edges { cursor node { <scalars> __EXTRA__ } }`
             let mut edge_parts = Vec::new();
             let mut edge_props = Map::new();
             for ef in &child_ty.fields {
@@ -1135,11 +1701,25 @@ fn plan_selection(schema: &Schema, ty: &TypeRef) -> Option<SelectionPlan> {
                 );
             }
         } else {
-            // Non-envelope nested object/list field: keep out of default selection (safe & bounded),
-            // expose via `--select <fieldName>`.
             let (frag_inner, _) = leaf_selection(schema, child_ty, false);
             selectable.insert(f.name.clone(), format!("{} {{ {frag_inner} }}", f.name));
         }
+    }
+
+    // For Interface types with known implementors, also include `__typename` and inline
+    // fragments `... on Concrete { <extra scalar fields> }` so concrete fields are fetched.
+    if gql_ty.kind == TypeKind::Interface && !gql_ty.possible_types.is_empty() {
+        if !parts.iter().any(|p| p == "__typename") {
+            parts.insert(0, "__typename".to_string());
+        }
+        props.insert(
+            "__typename".into(),
+            json!({ "type": "string", "enum": gql_ty.possible_types }),
+        );
+        if !required.iter().any(|v| v.as_str() == Some("__typename")) {
+            required.push(Value::String("__typename".into()));
+        }
+        append_inline_fragments(schema, gql_ty, &shared_field_names, &mut parts, &mut props);
     }
 
     if parts.is_empty() {
@@ -1155,7 +1735,6 @@ fn plan_selection(schema: &Schema, ty: &TypeRef) -> Option<SelectionPlan> {
     if !required.is_empty() {
         obj.insert("required".into(), Value::Array(required));
     }
-    // Allow extra fields when `--select` or `--fields` is used.
     obj.insert("additionalProperties".into(), Value::Bool(true));
 
     let mut root_schema = wrap_schema_for_ref(ty, Value::Object(obj));
@@ -1173,22 +1752,96 @@ fn plan_selection(schema: &Schema, ty: &TypeRef) -> Option<SelectionPlan> {
     })
 }
 
-/// Select all scalar/enum fields on `ty` (falling back to `__typename` when none exist).
+fn polymorphic_selection(
+    schema: &Schema,
+    ty: &GqlType,
+    already_selected: &BTreeSet<String>,
+    allow_extra: bool,
+) -> (String, Value) {
+    let mut parts = vec!["__typename".to_string()];
+    let mut props = Map::new();
+    if ty.possible_types.is_empty() {
+        props.insert("__typename".into(), json!({ "type": "string" }));
+    } else {
+        props.insert(
+            "__typename".into(),
+            json!({ "type": "string", "enum": ty.possible_types }),
+        );
+    }
+    append_inline_fragments(schema, ty, already_selected, &mut parts, &mut props);
+    let mut obj = Map::new();
+    obj.insert("type".into(), Value::String("object".into()));
+    obj.insert("properties".into(), Value::Object(props));
+    obj.insert("required".into(), json!(["__typename"]));
+    if allow_extra || !ty.possible_types.is_empty() {
+        obj.insert("additionalProperties".into(), Value::Bool(true));
+    }
+    (parts.join(" "), Value::Object(obj))
+}
+
+fn append_inline_fragments(
+    schema: &Schema,
+    poly_ty: &GqlType,
+    already_selected: &BTreeSet<String>,
+    parts: &mut Vec<String>,
+    props: &mut Map<String, Value>,
+) {
+    for member_name in &poly_ty.possible_types {
+        let Some(member_ty) = schema.types.get(member_name) else {
+            continue;
+        };
+        let mut member_fields = Vec::new();
+        for f in &member_ty.fields {
+            if has_required_args(f)
+                || already_selected.contains(&f.name)
+                || !schema.is_leaf_type(f.ty.named())
+            {
+                continue;
+            }
+            member_fields.push(f.name.clone());
+            props
+                .entry(f.name.clone())
+                .or_insert_with(|| make_nullable(scalar_or_list_schema(schema, &f.ty)));
+        }
+        if !member_fields.is_empty() {
+            parts.push(format!(
+                "... on {member_name} {{ {} }}",
+                member_fields.join(" ")
+            ));
+        }
+    }
+}
+
+/// Select all scalar/enum fields on `ty` (plus inline fragments for Union/Interface types).
 fn leaf_selection(schema: &Schema, ty: &GqlType, allow_extra: bool) -> (String, Value) {
+    if ty.kind == TypeKind::Union {
+        return polymorphic_selection(schema, ty, &BTreeSet::new(), allow_extra);
+    }
     let mut parts = Vec::new();
     let mut props = Map::new();
     let mut required = Vec::new();
+    let mut shared = BTreeSet::new();
     for f in &ty.fields {
         if has_required_args(f) {
             continue;
         }
         if schema.is_leaf_type(f.ty.named()) {
             parts.push(f.name.clone());
+            shared.insert(f.name.clone());
             props.insert(f.name.clone(), scalar_or_list_schema(schema, &f.ty));
             if f.ty.is_non_null() {
                 required.push(Value::String(f.name.clone()));
             }
         }
+    }
+    if ty.kind == TypeKind::Interface && !ty.possible_types.is_empty() {
+        parts.insert(0, "__typename".to_string());
+        props.insert(
+            "__typename".into(),
+            json!({ "type": "string", "enum": ty.possible_types }),
+        );
+        required.push(Value::String("__typename".into()));
+        append_inline_fragments(schema, ty, &shared, &mut parts, &mut props);
     }
     if parts.is_empty() {
         parts.push("__typename".to_string());
@@ -1199,7 +1852,7 @@ fn leaf_selection(schema: &Schema, ty: &GqlType, allow_extra: bool) -> (String, 
     if !required.is_empty() {
         obj.insert("required".into(), Value::Array(required));
     }
-    if allow_extra {
+    if allow_extra || ty.kind == TypeKind::Interface {
         obj.insert("additionalProperties".into(), Value::Bool(true));
     }
     (parts.join(" "), Value::Object(obj))
@@ -1235,12 +1888,18 @@ fn wrap_schema_for_ref(ty: &TypeRef, inner_named_schema: Value) -> Value {
 }
 
 fn make_nullable(schema: Value) -> Value {
-    if let Some(obj) = schema.as_object()
-        && let Some(Value::String(ty)) = obj.get("type")
-    {
-        let mut copy = obj.clone();
-        copy.insert("type".into(), json!([ty, "null"]));
-        return Value::Object(copy);
+    if let Some(obj) = schema.as_object() {
+        match obj.get("type") {
+            Some(Value::String(ty)) if ty != "null" => {
+                let mut copy = obj.clone();
+                copy.insert("type".into(), json!([ty, "null"]));
+                return Value::Object(copy);
+            }
+            Some(Value::Array(arr)) if arr.iter().any(|v| v.as_str() == Some("null")) => {
+                return schema;
+            }
+            _ => {}
+        }
     }
     json!({ "anyOf": [schema, { "type": "null" }] })
 }
@@ -1306,33 +1965,6 @@ fn input_type_json_schema(schema: &Schema, ty: &TypeRef, visiting: &mut BTreeSet
     wrapped
 }
 
-// ============================================================================
-// Formatting & Minimal KDL Emitter (mirrors openapi-usage)
-// ============================================================================
-
-fn kebab_case(s: &str) -> String {
-    let mut out = String::new();
-    let mut prev_lower = false;
-    for ch in s.chars() {
-        if ch == '_' || ch == ' ' || ch == '/' || ch == '.' {
-            if !out.ends_with('-') && !out.is_empty() {
-                out.push('-');
-            }
-            prev_lower = false;
-        } else if ch.is_ascii_uppercase() {
-            if prev_lower && !out.ends_with('-') {
-                out.push('-');
-            }
-            out.push(ch.to_ascii_lowercase());
-            prev_lower = false;
-        } else {
-            out.push(ch);
-            prev_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
-        }
-    }
-    out.trim_matches('-').to_string()
-}
-
 fn pascal_case(s: &str) -> String {
     let mut out = String::new();
     let mut cap = true;
@@ -1346,129 +1978,6 @@ fn pascal_case(s: &str) -> String {
             out.push(ch);
         }
     }
-    out
-}
-
-fn one_line(s: &str) -> String {
-    s.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-#[derive(Clone)]
-struct Node {
-    name: String,
-    ty: Option<String>,
-    args: Vec<String>,
-    props: Vec<(String, PropVal)>,
-    children: Vec<Node>,
-}
-
-#[derive(Clone)]
-enum PropVal {
-    Str(String),
-    Bool(bool),
-}
-
-impl Node {
-    fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            ty: None,
-            args: Vec::new(),
-            props: Vec::new(),
-            children: Vec::new(),
-        }
-    }
-
-    fn ty(mut self, ty: impl Into<String>) -> Self {
-        self.ty = Some(ty.into());
-        self
-    }
-
-    fn arg(mut self, v: impl Into<String>) -> Self {
-        self.args.push(v.into());
-        self
-    }
-
-    fn prop(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
-        self.props.push((k.into(), PropVal::Str(v.into())));
-        self
-    }
-
-    fn prop_bool(mut self, k: impl Into<String>, v: bool) -> Self {
-        self.props.push((k.into(), PropVal::Bool(v)));
-        self
-    }
-
-    fn push(&mut self, child: Node) {
-        self.children.push(child);
-    }
-
-    fn write(&self, indent: usize, out: &mut String) {
-        for _ in 0..indent {
-            out.push_str("    ");
-        }
-        out.push_str(&self.name);
-        if let Some(ty) = &self.ty {
-            out.push(' ');
-            out.push('(');
-            out.push_str(ty);
-            out.push(')');
-        }
-        for (i, arg) in self.args.iter().enumerate() {
-            if !(i == 0 && self.ty.is_some()) {
-                out.push(' ');
-            }
-            out.push_str(&kdl_str(arg));
-        }
-        for (k, v) in &self.props {
-            out.push(' ');
-            out.push_str(k);
-            out.push('=');
-            match v {
-                PropVal::Str(s) => out.push_str(&kdl_str(s)),
-                PropVal::Bool(b) => out.push_str(if *b { "#true" } else { "#false" }),
-            }
-        }
-        if !self.children.is_empty() {
-            out.push_str(" {\n");
-            for child in &self.children {
-                child.write(indent + 1, out);
-            }
-            for _ in 0..indent {
-                out.push_str("    ");
-            }
-            out.push('}');
-        }
-        out.push('\n');
-    }
-}
-
-fn render_nodes(nodes: &[Node]) -> String {
-    let mut out = String::new();
-    for node in nodes {
-        node.write(0, &mut out);
-    }
-    out
-}
-
-fn kdl_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
     out
 }
 
@@ -1539,12 +2048,176 @@ mod tests {
         assert!(parsed.cmd.subcommands.contains_key("clear-signals"));
         assert!(parsed.cmd.subcommands.contains_key("query"));
 
-        // `traces` safely unwraps `items { traceId serviceName hasError __EXTRA__ }` and exposes `--select spans`.
-        assert!(out.graphql.contains("default_selection \"items { traceId serviceName hasError __EXTRA__ } hasNextPage endCursor\""));
+        assert!(out.graphql.contains(
+            "default_selection \"items { traceId serviceName hasError __EXTRA__ } hasNextPage endCursor\""
+        ));
         assert!(
             out.graphql
                 .contains("select \"spans\" \"spans { spanId name durationMs }\"")
         );
         assert!(out.schemas.contains_key("schemas/traces.schema.json"));
+    }
+
+    #[test]
+    fn handles_unions_interfaces_sdl_extensions_multi_input_objects_custom_ops_and_overlays() {
+        let sdl = r#"
+            interface Node {
+                id: ID!
+            }
+
+            type Book implements Node {
+                id: ID!
+                title: String!
+            }
+
+            type Author implements Node {
+                id: ID!
+                name: String!
+            }
+
+            union SearchHit = Book | Author
+
+            input FilterInput {
+                text: String!
+            }
+
+            input PageInput {
+                limit: Int
+            }
+
+            type Query {
+                node(id: ID!): Node
+            }
+
+            extend type Query {
+                search(filter: FilterInput!, page: PageInput): [SearchHit!]!
+            }
+
+            extend type Mutation {
+                reindex: Boolean!
+            }
+        "#;
+
+        let op_doc = r#"
+            fragment BookFields on Book {
+                title
+            }
+            query FindNode($id: ID!) {
+                found: node(id: $id) {
+                    id
+                    ...BookFields
+                    ... on Author {
+                        name
+                    }
+                }
+            }
+            mutation RunReindex {
+                reindex
+            }
+        "#;
+
+        let out = transform_sdl(
+            sdl,
+            &Options {
+                name: Some("library".into()),
+                endpoint: Some("https://api.example.com/graphql".into()),
+                auths: vec!["bearer".into()],
+                operations: vec![op_doc.into()],
+                only_operations: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Union emits inline fragments `... on Book { ... } ... on Author { ... }`.
+        assert!(
+            out.graphql.contains("... on Book { id title }"),
+            "{}",
+            out.graphql
+        );
+        assert!(
+            out.graphql.contains("... on Author { id name }"),
+            "{}",
+            out.graphql
+        );
+        // Interface emits shared fields + concrete-only inline fragments.
+        assert!(
+            out.graphql.contains("... on Book { title }"),
+            "{}",
+            out.graphql
+        );
+        assert!(
+            out.graphql.contains("... on Author { name }"),
+            "{}",
+            out.graphql
+        );
+        // `extend type Query` and `extend type Mutation` both generated commands.
+        assert!(out.spec.contains(r#"cmd "search""#), "{}", out.spec);
+        assert!(out.spec.contains(r#"cmd "reindex""#), "{}", out.spec);
+        // Second InputObject (`page: PageInput`) becomes JSON-parsed flag (`json=#true`).
+        assert!(
+            out.graphql
+                .contains(r#"body_var "filter" schema="schemas/search.input.schema.json""#),
+            "{}",
+            out.graphql
+        );
+        assert!(
+            out.graphql.contains(r#"var "page" flag="page" json=#true"#),
+            "{}",
+            out.graphql
+        );
+        assert!(out.spec.contains("--page <json>"), "{}", out.spec);
+        // Multi-operation document emits `operation_name` AND output schemas.
+        assert!(
+            out.graphql.contains(r#"operation_name="FindNode""#),
+            "{}",
+            out.graphql
+        );
+        assert!(
+            out.graphql.contains(r#"operation_name="RunReindex""#),
+            "{}",
+            out.graphql
+        );
+        let find_schema = &out.schemas["schemas/find-node.schema.json"];
+        assert!(
+            find_schema["properties"]["found"].is_object(),
+            "{find_schema}"
+        );
+        assert!(
+            find_schema["properties"]["found"]["properties"]["title"].is_object()
+                || find_schema["properties"]["found"]["anyOf"][0]["properties"]["title"]
+                    .is_object(),
+            "{find_schema}"
+        );
+        assert!(out.schemas.contains_key("schemas/run-reindex.schema.json"));
+        // Overlay emits `nusage-require` from `--auth` and `nusage-effect` per command.
+        let overlay = out.overlay.as_deref().unwrap();
+        assert!(
+            overlay.contains(r#"nusage-require "credential:library" env="LIBRARY_TOKEN""#),
+            "{overlay}"
+        );
+        assert!(
+            overlay.contains(r#"nusage-effect "observe" authority="network""#),
+            "{overlay}"
+        );
+        assert!(
+            overlay.contains(r#"nusage-effect "mutate" authority="network""#),
+            "{overlay}"
+        );
+
+        // Spec parses cleanly as canonical Usage KDL.
+        let dir =
+            std::env::temp_dir().join(format!("graphql-usage-ext-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("schemas")).unwrap();
+        let spec_path = dir.join("library.usage.kdl");
+        std::fs::write(&spec_path, &out.spec).unwrap();
+        for (rel, schema) in &out.schemas {
+            std::fs::write(dir.join(rel), serde_json::to_string_pretty(schema).unwrap()).unwrap();
+        }
+        let parsed = usage::Spec::parse_file(&spec_path).expect("valid usage KDL");
+        assert!(parsed.cmd.subcommands.contains_key("search"));
+        assert!(parsed.cmd.subcommands.contains_key("find-node"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

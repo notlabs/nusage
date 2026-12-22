@@ -20,7 +20,11 @@ tokio = { version = "1", features = ["rt", "macros", "signal", "process", "io-ut
 usage.workspace = true
 nu-protocol.workspace = true
 nusage-client.workspace = true
+openapi-usage.workspace = true
+graphql-usage.workspace = true
+openrpc-usage.workspace = true
 mcp-usage.workspace = true
+proto-usage.workspace = true
 nusage-spec.workspace = true
 nusage-model.workspace = true
 nusage-nu.workspace = true
@@ -35,7 +39,10 @@ nuon.workspace = true
 nix = { version = "0.32", features = ["process", "signal", "term"] }
 
 [dev-dependencies]
+openapi-usage = { path = "../openapi-usage" }
 tempfile = "3"
+prost = "0.14"
+prost-types = "0.14"
 nu-parser.workspace = true
 nu-protocol.workspace = true
 nu-cmd-lang.workspace = true

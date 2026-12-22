@@ -133,6 +133,8 @@ pub struct Graphql {
 pub struct GraphqlOp {
     /// `"query"` or `"mutation"`.
     pub operation: String,
+    /// Optional explicit GraphQL `operationName` sent in multi-operation documents.
+    pub operation_name: Option<String>,
     /// Root field name extracted from `.data.<field>` (absent for multi-root or raw queries).
     pub field: Option<String>,
     /// GraphQL operation template; may contain `__SELECTION__` replaced at runtime.
@@ -166,6 +168,8 @@ pub struct ParamBinding {
     pub param: String,
     /// Whether this binding targets a positional (`arg=`) rather than a flag (`flag=`).
     pub is_arg: bool,
+    /// Whether string flag values should be parsed as JSON objects/arrays on the wire (`json=#true`).
+    pub json: bool,
 }
 
 /// Optional `$in` pipeline body binding with JSON Schema validation.
@@ -177,6 +181,8 @@ pub struct BodyBinding {
     pub schema: Option<String>,
     /// Whether `$in` is required.
     pub required: bool,
+    /// Optional 0-based parameter index for positional (`by-position`) RPC calls.
+    pub index: Option<usize>,
 }
 
 fn parse_graphql(doc: &KdlDocument, text: &str, file: &Path) -> Result<Graphql, Diagnostic> {
@@ -220,9 +226,11 @@ fn parse_graphql_cmd(
     let path = cmd_path(parent, &name);
     let raw = bool_prop(node, "raw");
     let operation = prop(node, "operation").unwrap_or_else(|| "query".to_string());
+    let operation_name = prop(node, "operation_name");
     let field = prop(node, "field");
     let mut op = GraphqlOp {
         operation,
+        operation_name,
         field,
         document: None,
         default_selection: None,
@@ -293,6 +301,7 @@ fn parse_graphql_cmd(
                     wire,
                     schema,
                     required,
+                    index: None,
                 });
             }
             "cmd" => {
@@ -348,6 +357,7 @@ pub enum RpcFraming {
 pub enum ParamStructure {
     ByName,
     ByPosition,
+    Either,
 }
 
 /// A JSON-RPC 2.0 / OpenRPC / ACP / CDP service mapping.
@@ -369,6 +379,8 @@ pub struct RpcOp {
     pub method: String,
     pub param_structure: ParamStructure,
     pub notification: bool,
+    pub streaming: bool,
+    pub event: bool,
     pub params: Vec<ParamBinding>,
     pub body: Option<BodyBinding>,
 }
@@ -462,9 +474,12 @@ fn parse_rpc_cmd(
     let method = prop(node, "method");
     let param_structure = match prop(node, "param_structure").as_deref() {
         Some("by-position") => ParamStructure::ByPosition,
+        Some("either") => ParamStructure::Either,
         _ => ParamStructure::ByName,
     };
     let notification = bool_prop(node, "notification");
+    let streaming = bool_prop(node, "streaming");
+    let event = bool_prop(node, "event");
     let mut params = Vec::new();
     let mut body = None;
     let mut has_children_cmds = false;
@@ -474,10 +489,12 @@ fn parse_rpc_cmd(
             "body" => {
                 let schema = read_schema_file(child, file, &path, line_of)?;
                 let required = bool_prop(child, "required");
+                let index = int_prop(child, "index");
                 body = Some(BodyBinding {
                     wire: None,
                     schema,
                     required,
+                    index,
                 });
             }
             "body_param" => {
@@ -486,10 +503,12 @@ fn parse_rpc_cmd(
                 })?;
                 let schema = read_schema_file(child, file, &path, line_of)?;
                 let required = bool_prop(child, "required");
+                let index = int_prop(child, "index");
                 body = Some(BodyBinding {
                     wire: Some(wire),
                     schema,
                     required,
+                    index,
                 });
             }
             "cmd" => {
@@ -512,6 +531,8 @@ fn parse_rpc_cmd(
                     method,
                     param_structure,
                     notification,
+                    streaming,
+                    event,
                     params,
                     body,
                 },
@@ -536,6 +557,8 @@ fn parse_rpc_cmd(
 pub enum McpTransport {
     Stdio,
     Http,
+    #[serde(rename = "webmcp")]
+    WebMcp,
 }
 
 /// Kind of MCP operation bound to a command.
@@ -544,6 +567,7 @@ pub enum McpTransport {
 pub enum McpOpKind {
     Tool,
     ResourcesList,
+    ResourceTemplatesList,
     ResourceRead,
     PromptsList,
     Prompt,
@@ -556,6 +580,7 @@ pub struct Mcp {
     pub endpoint: Option<String>,
     pub command: Option<String>,
     pub args: Vec<String>,
+    pub session_id: Option<String>,
     pub auths: Vec<Auth>,
     pub commands: BTreeMap<CommandPath, McpOp>,
 }
@@ -579,6 +604,7 @@ fn parse_mcp(doc: &KdlDocument, text: &str, file: &Path) -> Result<Mcp, Diagnost
         endpoint: None,
         command: None,
         args: Vec::new(),
+        session_id: None,
         auths: Vec::new(),
         commands: BTreeMap::new(),
     };
@@ -591,9 +617,10 @@ fn parse_mcp(doc: &KdlDocument, text: &str, file: &Path) -> Result<Mcp, Diagnost
                 mcp.transport = match val.as_str() {
                     "stdio" => McpTransport::Stdio,
                     "http" | "streamable-http" => McpTransport::Http,
+                    "webmcp" | "cdp" => McpTransport::WebMcp,
                     other => {
                         return Err(at(format!(
-                            "unsupported MCP transport `{other}` (expected stdio or http)"
+                            "unsupported MCP transport `{other}` (expected stdio, http, or webmcp)"
                         )));
                     }
                 };
@@ -610,6 +637,10 @@ fn parse_mcp(doc: &KdlDocument, text: &str, file: &Path) -> Result<Mcp, Diagnost
             "arg" => {
                 mcp.args
                     .push(first_arg(node).ok_or_else(|| at("`arg` names no value".into()))?);
+            }
+            "session_id" => {
+                mcp.session_id =
+                    Some(first_arg(node).ok_or_else(|| at("`session_id` names no value".into()))?);
             }
             "auth" => mcp.auths.push(parse_auth(node, file, &line_of)?),
             "cmd" => parse_mcp_cmd(
@@ -651,6 +682,7 @@ fn parse_mcp_cmd(
                     wire: None,
                     schema,
                     required,
+                    index: None,
                 });
             }
             "cmd" => {
@@ -669,6 +701,7 @@ fn parse_mcp_cmd(
         let kind = match kind_str.as_str() {
             "tool" => McpOpKind::Tool,
             "resources_list" => McpOpKind::ResourcesList,
+            "resource_templates_list" => McpOpKind::ResourceTemplatesList,
             "resource_read" => McpOpKind::ResourceRead,
             "prompts_list" => McpOpKind::PromptsList,
             "prompt" => McpOpKind::Prompt,
@@ -815,6 +848,7 @@ fn parse_grpc_cmd(
                     wire: None,
                     schema,
                     required,
+                    index: None,
                 });
             }
             "cmd" => {
@@ -871,22 +905,52 @@ fn parse_param_binding(
             child.name().value()
         ))
     })?;
+    let json = bool_prop(child, "json");
     if let Some(flag) = prop(child, "flag") {
         Ok(ParamBinding {
             wire,
             param: flag,
             is_arg: false,
+            json,
         })
     } else if let Some(arg) = prop(child, "arg") {
         Ok(ParamBinding {
             wire,
             param: arg,
             is_arg: true,
+            json,
         })
     } else {
         Err(at(format!(
             "`{path}`: `{} \"{wire}\"` requires `flag=` or `arg=`",
             child.name().value()
         )))
+    }
+}
+
+fn int_prop(node: &KdlNode, name: &str) -> Option<usize> {
+    node.get(name)
+        .and_then(|value| value.as_integer())
+        .and_then(|n| usize::try_from(n).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_webmcp_transport() {
+        for transport in ["webmcp", "cdp"] {
+            let kdl = format!(
+                "transport \"{transport}\"\nendpoint \"ws://127.0.0.1:9222/devtools/browser\"\ncmd \"click\" kind=\"tool\" target=\"click\"\n"
+            );
+            let doc: KdlDocument = kdl.parse().unwrap();
+            let mcp = parse_mcp(&doc, &kdl, Path::new("browser.mcp.kdl")).unwrap();
+            assert_eq!(mcp.transport, McpTransport::WebMcp);
+            assert_eq!(
+                toml::Value::try_from(mcp.transport).unwrap(),
+                toml::Value::String("webmcp".into())
+            );
+        }
     }
 }

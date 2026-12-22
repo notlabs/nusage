@@ -1,95 +1,106 @@
-# Resolve the JSON-RPC endpoint or stdio command for `$service`.
-def "nus rpc-endpoint" [service: string, endpoint]: nothing -> string {
-    let prefix = $service | str uppercase | str replace --all "-" "_"
-    let resolved = $env | get --optional $"($prefix)_URL" | default $endpoint
-    if $resolved == null {
-        error make --unspanned {
-            msg: $"the RPC mapping names no endpoint for ($service); set $env.($prefix)_URL"
-        }
-    }
-    $resolved
-}
-
-def "nus rpc-auth" [service: string, auth: list]: nothing -> record {
-    let prefix = $service | str uppercase | str replace --all "-" "_"
-    let token = $env | get --optional $"($prefix)_TOKEN"
-    let user = $env | get --optional $"($prefix)_USER"
-    $auth | reduce --fold {headers: {}, query: {}} {|entry, carried|
-        match $entry.kind {
-            "bearer" if $token != null => {
-                $carried | update headers { insert Authorization $"Bearer ($token)" }
-            }
-            "header" if $token != null => {
-                $carried | update headers { insert $entry.name $token }
-            }
-            "query" if $token != null => {
-                $carried | update query { insert $entry.name $token }
-            }
-            "basic" if $user != null => {
-                let password = $env | get --optional $"($prefix)_PASSWORD" | default ""
-                let encoded = $"($user):($password)" | encode base64
-                $carried | update headers { insert Authorization $"Basic ($encoded)" }
-            }
-            _ => $carried
-        }
-    }
-}
-
-def "nus rpc-value" []: any -> any {
-    let value = $in
-    match ($value | describe --detailed | get type) {
-        "datetime" => ($value | format date "%+")
-        "list" => ($value | each { nus rpc-value })
-        "record" => (
-            $value | transpose k v | where v != null | reduce --fold {} {|row, acc|
-                $acc | insert $row.k ($row.v | nus rpc-value)
-            }
-        )
-        _ => $value
-    }
-}
-
-# Execute a JSON-RPC 2.0 call over HTTP (pure Nu) or stdio/WebSocket (persistent `nus rpc call`).
-def "nus rpc-invoke" [req: record]: nothing -> string {
-    let params = if ($req.param_structure? | default "by-name") == "by-position" {
-        let base_list = ($req.param_list? | default []) | each { nus rpc-value }
+# Pack JSON-RPC params according to `param_structure` (`by-name`, `either`, or `by-position`).
+def "nus rpc-prepare" [req: record]: nothing -> record {
+    let structure = $req.param_structure? | default "by-name"
+    let params = if $structure == "by-position" {
+        let base_list = ($req.param_list? | default []) | each --keep-empty { nus protocol-value }
         let body = $req.body? | default null
-        if $body != null { $base_list | append ($body | nus rpc-value) } else { $base_list }
+        let raw_idx = $req.body_index? | default null
+        if $body != null {
+            let idx = if $raw_idx != null {
+                [$raw_idx ($base_list | length)] | math min
+            } else {
+                $base_list | length
+            }
+            $base_list | insert $idx ($body | nus protocol-value)
+        } else if $raw_idx != null and ($base_list | length) > $raw_idx {
+            $base_list | insert $raw_idx null
+        } else {
+            $base_list
+        }
     } else {
         let base_map = ($req.params? | default {}) | transpose k v | where v != null | reduce --fold {} {|row, acc|
-            $acc | insert $row.k ($row.v | nus rpc-value)
+            $acc | insert $row.k ($row.v | nus protocol-value)
         }
         let body = $req.body? | default null
         if $body == null {
             $base_map
         } else if ($req.body_param? | default null) != null {
-            $base_map | insert $req.body_param ($body | nus rpc-value)
+            $base_map | insert $req.body_param ($body | nus protocol-value)
         } else {
-            $base_map | merge ($body | nus rpc-value)
+            $base_map | merge ($body | nus protocol-value)
         }
     }
     let prefix = $req.service | str uppercase | str replace --all "-" "_"
     let session_id = $req.session_id? | default ($env | get --optional $"($prefix)_SESSION_ID")
     let transport = $req.transport? | default "http"
-    if $transport == "http" {
-        let base_url = nus rpc-endpoint $req.service $req.endpoint
-        let creds = nus rpc-auth $req.service ($req.auth? | default [])
-        let url = if ($creds.query | is-empty) {
-            $base_url
+    let creds = nus protocol-auth $req.service ($req.auth? | default [])
+    let target = if $transport == "stdio" {
+        $env | get --optional $"($prefix)_CMD" | default ($req.command? | default "")
+    } else {
+        nus protocol-endpoint $req.service $req.endpoint "RPC"
+    }
+    {
+        params: $params
+        session_id: $session_id
+        transport: $transport
+        creds: $creds
+        target: $target
+        args_json: (($req.args? | default []) | to json -r)
+        headers_json: ($creds.headers | to json -r)
+        framing: ($req.framing? | default "ndjson")
+        omit_jsonrpc: ($req.omit_jsonrpc? | default false)
+    }
+}
+
+# Execute a JSON-RPC 2.0 call over HTTP (pure Nu) or stdio/WebSocket (persistent `nus rpc`).
+def "nus rpc-invoke" [req: record]: nothing -> string {
+    let ctx = nus rpc-prepare $req
+    if ($req.event? | default false) {
+        let timeout_ms = $req.params? | default {} | get --optional timeout_ms | default ($req.params? | default {} | get --optional "timeout-ms") | default 30000
+        let after = $req.params? | default {} | get --optional after
+        let raw_ev = if $after != null {
+            if $ctx.session_id != null {
+                if $ctx.omit_jsonrpc {
+                    nus rpc wait-event --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --framing $ctx.framing --headers-json $ctx.headers_json --session-id $ctx.session_id --no-jsonrpc --method $req.method --after $after --timeout-ms $timeout_ms --raw
+                } else {
+                    nus rpc wait-event --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --framing $ctx.framing --headers-json $ctx.headers_json --session-id $ctx.session_id --method $req.method --after $after --timeout-ms $timeout_ms --raw
+                }
+            } else if $ctx.omit_jsonrpc {
+                nus rpc wait-event --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --framing $ctx.framing --headers-json $ctx.headers_json --no-jsonrpc --method $req.method --after $after --timeout-ms $timeout_ms --raw
+            } else {
+                nus rpc wait-event --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --framing $ctx.framing --headers-json $ctx.headers_json --method $req.method --after $after --timeout-ms $timeout_ms --raw
+            }
+        } else if $ctx.session_id != null {
+            if $ctx.omit_jsonrpc {
+                nus rpc wait-event --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --framing $ctx.framing --headers-json $ctx.headers_json --session-id $ctx.session_id --no-jsonrpc --method $req.method --timeout-ms $timeout_ms --raw
+            } else {
+                nus rpc wait-event --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --framing $ctx.framing --headers-json $ctx.headers_json --session-id $ctx.session_id --method $req.method --timeout-ms $timeout_ms --raw
+            }
+        } else if $ctx.omit_jsonrpc {
+            nus rpc wait-event --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --framing $ctx.framing --headers-json $ctx.headers_json --no-jsonrpc --method $req.method --timeout-ms $timeout_ms --raw
         } else {
-            $"($base_url)?($creds.query | url build-query)"
+            nus rpc wait-event --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --framing $ctx.framing --headers-json $ctx.headers_json --method $req.method --timeout-ms $timeout_ms --raw
+        }
+        let ev = $raw_ev | from json
+        return (($ev | get --optional params | default {}) | to json -r)
+    }
+    if $ctx.transport == "http" {
+        let url = if ($ctx.creds.query | is-empty) {
+            $ctx.target
+        } else {
+            $"($ctx.target)?($ctx.creds.query | url build-query)"
         }
         let base_envelope = if ($req.notification? | default false) {
-            {jsonrpc: "2.0", method: $req.method, params: $params}
+            {jsonrpc: "2.0", method: $req.method, params: $ctx.params}
         } else {
-            {jsonrpc: "2.0", id: 1, method: $req.method, params: $params}
+            {jsonrpc: "2.0", id: 1, method: $req.method, params: $ctx.params}
         }
-        let envelope = if $session_id != null {
-            $base_envelope | insert sessionId $session_id
+        let envelope = if $ctx.session_id != null {
+            $base_envelope | insert sessionId $ctx.session_id
         } else {
             $base_envelope
         }
-        let response = http post --full --allow-errors --raw --content-type "application/json" --headers $creds.headers $url ($envelope | to json -r)
+        let response = http post --full --allow-errors --raw --content-type "application/json" --headers $ctx.creds.headers $url ($envelope | to json -r)
         if $response.status >= 400 {
             error make --unspanned {
                 msg: $"JSON-RPC POST ($url) answered ($response.status)\n($response.body)"
@@ -107,41 +118,62 @@ def "nus rpc-invoke" [req: record]: nothing -> string {
                 msg: $"JSON-RPC error ($code) in ($req.method): ($message)"
             }
         }
-        return (($parsed | get --optional result) | to json -r)
-    }
-    let creds = nus rpc-auth $req.service ($req.auth? | default [])
-    let params_json = $params | to json -r
-    let headers_json = $creds.headers | to json -r
-    let target = if $transport == "stdio" {
-        $env | get --optional $"($prefix)_CMD" | default ($req.command? | default "")
-    } else {
-        nus rpc-endpoint $req.service $req.endpoint
-    }
-    let args_json = ($req.args? | default []) | to json -r
-    let framing = $req.framing? | default "ndjson"
-    let omit_jsonrpc = $req.omit_jsonrpc? | default false
-    if ($req.notification? | default false) {
-        if $session_id != null {
-            if $omit_jsonrpc {
-                $params_json | nus rpc notify --transport $transport --target $target --args-json $args_json --framing $framing --headers-json $headers_json --session-id $session_id --no-jsonrpc --method $req.method
-            } else {
-                $params_json | nus rpc notify --transport $transport --target $target --args-json $args_json --framing $framing --headers-json $headers_json --session-id $session_id --method $req.method
+        let result = $parsed | get --optional result
+        if ($req.streaming? | default false) {
+            if ($req.jsonl? | default false) {
+                return ({type: "result", result: $result} | to json -r)
             }
-        } else if $omit_jsonrpc {
-            $params_json | nus rpc notify --transport $transport --target $target --args-json $args_json --framing $framing --headers-json $headers_json --no-jsonrpc --method $req.method
+            return ({events: [], result: $result} | to json -r)
+        }
+        return ($result | to json -r)
+    }
+    let params_json = $ctx.params | to json -r
+    if ($req.notification? | default false) {
+        if $ctx.session_id != null {
+            if $ctx.omit_jsonrpc {
+                $params_json | nus rpc notify --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --framing $ctx.framing --headers-json $ctx.headers_json --session-id $ctx.session_id --no-jsonrpc --method $req.method
+            } else {
+                $params_json | nus rpc notify --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --framing $ctx.framing --headers-json $ctx.headers_json --session-id $ctx.session_id --method $req.method
+            }
+        } else if $ctx.omit_jsonrpc {
+            $params_json | nus rpc notify --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --framing $ctx.framing --headers-json $ctx.headers_json --no-jsonrpc --method $req.method
         } else {
-            $params_json | nus rpc notify --transport $transport --target $target --args-json $args_json --framing $framing --headers-json $headers_json --method $req.method
+            $params_json | nus rpc notify --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --framing $ctx.framing --headers-json $ctx.headers_json --method $req.method
         }
         "null"
-    } else if $session_id != null {
-        if $omit_jsonrpc {
-            $params_json | nus rpc call --transport $transport --target $target --args-json $args_json --framing $framing --headers-json $headers_json --session-id $session_id --no-jsonrpc --method $req.method --raw
+    } else if ($req.streaming? | default false) {
+        if ($req.jsonl? | default false) {
+            if $ctx.session_id != null {
+                if $ctx.omit_jsonrpc {
+                    $params_json | nus rpc stream --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --framing $ctx.framing --headers-json $ctx.headers_json --session-id $ctx.session_id --no-jsonrpc --method $req.method --jsonl --raw
+                } else {
+                    $params_json | nus rpc stream --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --framing $ctx.framing --headers-json $ctx.headers_json --session-id $ctx.session_id --method $req.method --jsonl --raw
+                }
+            } else if $ctx.omit_jsonrpc {
+                $params_json | nus rpc stream --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --framing $ctx.framing --headers-json $ctx.headers_json --no-jsonrpc --method $req.method --jsonl --raw
+            } else {
+                $params_json | nus rpc stream --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --framing $ctx.framing --headers-json $ctx.headers_json --method $req.method --jsonl --raw
+            }
+        } else if $ctx.session_id != null {
+            if $ctx.omit_jsonrpc {
+                $params_json | nus rpc stream --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --framing $ctx.framing --headers-json $ctx.headers_json --session-id $ctx.session_id --no-jsonrpc --method $req.method --raw
+            } else {
+                $params_json | nus rpc stream --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --framing $ctx.framing --headers-json $ctx.headers_json --session-id $ctx.session_id --method $req.method --raw
+            }
+        } else if $ctx.omit_jsonrpc {
+            $params_json | nus rpc stream --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --framing $ctx.framing --headers-json $ctx.headers_json --no-jsonrpc --method $req.method --raw
         } else {
-            $params_json | nus rpc call --transport $transport --target $target --args-json $args_json --framing $framing --headers-json $headers_json --session-id $session_id --method $req.method --raw
+            $params_json | nus rpc stream --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --framing $ctx.framing --headers-json $ctx.headers_json --method $req.method --raw
         }
-    } else if $omit_jsonrpc {
-        $params_json | nus rpc call --transport $transport --target $target --args-json $args_json --framing $framing --headers-json $headers_json --no-jsonrpc --method $req.method --raw
+    } else if $ctx.session_id != null {
+        if $ctx.omit_jsonrpc {
+            $params_json | nus rpc call --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --framing $ctx.framing --headers-json $ctx.headers_json --session-id $ctx.session_id --no-jsonrpc --method $req.method --raw
+        } else {
+            $params_json | nus rpc call --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --framing $ctx.framing --headers-json $ctx.headers_json --session-id $ctx.session_id --method $req.method --raw
+        }
+    } else if $ctx.omit_jsonrpc {
+        $params_json | nus rpc call --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --framing $ctx.framing --headers-json $ctx.headers_json --no-jsonrpc --method $req.method --raw
     } else {
-        $params_json | nus rpc call --transport $transport --target $target --args-json $args_json --framing $framing --headers-json $headers_json --method $req.method --raw
+        $params_json | nus rpc call --transport $ctx.transport --target $ctx.target --args-json $ctx.args_json --framing $ctx.framing --headers-json $ctx.headers_json --method $req.method --raw
     }
 }

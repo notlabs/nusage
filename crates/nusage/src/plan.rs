@@ -11,10 +11,11 @@ use crate::binding::usage_json;
 use nu_protocol::Value;
 use nusage_model::Framing as ModelFraming;
 use nusage_nu::plan::{
-    EffectCatalog, InputTypeCheck, MiseContext, MiseContextKind, MiseTaskContext, MiseTool,
-    PipelineInput, PlanInput, PlanReport, RequirementEntry, check_decoded_input_type, plan_script,
+    EffectCatalog, EffectStatus, InputTypeCheck, MiseContext, MiseContextKind, MiseTaskContext,
+    MiseTool, PipelineInput, PlanDiagnostic, PlanInput, PlanReport, RequirementEntry,
+    check_decoded_input_type, plan_script,
 };
-use nusage_spec::{Diagnostic, Texts};
+use nusage_spec::{CommandPath, Diagnostic, EffectKind, EffectSpec, Texts};
 use serde_json::Value as JVal;
 
 /// Options controlling [`plan`].
@@ -402,8 +403,27 @@ pub(crate) fn plan_with_draft(
     options: &PlanOptions,
     draft: Option<&crate::explain::Draft>,
 ) -> Result<PlanReport, Diagnostic> {
-    let cwd = std::env::current_dir()
-        .map_err(|err| Diagnostic::new(target, format!("cannot read cwd: {err}")))?;
+    plan_with_draft_in(target, options, draft, None, None)
+}
+
+pub(crate) fn plan_with_draft_in(
+    target: &Path,
+    options: &PlanOptions,
+    draft: Option<&crate::explain::Draft>,
+    caller_cwd: Option<&Path>,
+    caller_env: Option<&BTreeMap<String, String>>,
+) -> Result<PlanReport, Diagnostic> {
+    let cwd = match caller_cwd {
+        Some(dir) => dir.to_path_buf(),
+        None => std::env::current_dir()
+            .map_err(|err| Diagnostic::new(target, format!("cannot read cwd: {err}")))?,
+    };
+    let env_var = |name: &str| -> Option<String> {
+        match caller_env {
+            Some(env) => env.get(name).cloned(),
+            None => std::env::var(name).ok(),
+        }
+    };
 
     let explicit_context = options.context.clone();
     let has_explicit_context = explicit_context.is_some();
@@ -414,7 +434,7 @@ pub(crate) fn plan_with_draft(
     }
     if context.active_profiles.is_empty()
         && !has_explicit_context
-        && let Ok(env_str) = std::env::var("MISE_ENV")
+        && let Some(env_str) = env_var("MISE_ENV")
     {
         context.active_profiles = env_str
             .split(',')
@@ -437,8 +457,7 @@ pub(crate) fn plan_with_draft(
     //    Mise TOML rediscovery.
     let mut surface = None;
     if target_is_file {
-        let target_abs =
-            std::path::absolute(target).map_err(|err| Diagnostic::new(target, err.to_string()))?;
+        let target_abs = absolute_in(target, &cwd);
         if let Some(ref task) = context.task {
             let Some(task_abs) = crate::task::backing(task, &cwd) else {
                 return Err(Diagnostic::new(
@@ -466,15 +485,16 @@ pub(crate) fn plan_with_draft(
     } else {
         crate::task::single_task(&options.cli_args).map_err(|why| Diagnostic::new(target, why))?;
         let root = initial_ws_root.as_deref().unwrap_or(&cwd);
-        let task = crate::task::resolve(target, options.context.as_ref(), root)?;
+        let task = crate::task::resolve_in_env(target, options.context.as_ref(), root, caller_env)?;
         // Share the resolved task without promoting live discovery to an
         // authoritative context, which would disable ambient plan inputs.
         if draft.is_some() {
-            surface = Some(crate::task_surface::Surface::from_task(
+            surface = Some(crate::task_surface::Surface::from_task_in_env(
                 target,
                 task.clone(),
                 options.context.as_ref(),
                 root,
+                caller_env,
             )?);
         }
         if !has_explicit_context {
@@ -485,7 +505,7 @@ pub(crate) fn plan_with_draft(
     let words;
     let cli_args = if let Some(draft) = draft {
         words = draft
-            .words(target, options.context.as_ref(), surface)
+            .words_in_env(target, options.context.as_ref(), surface, caller_env)
             .map_err(|why| Diagnostic::new(target, why))?;
         &words
     } else {
@@ -496,7 +516,8 @@ pub(crate) fn plan_with_draft(
     // context was supplied. Describing a task alone does not bind its execution fields.
     if !has_explicit_context
         && let Some(binding) =
-            crate::mise_host::task_binding().map_err(|why| Diagnostic::new(target, why))?
+            crate::mise_host::task_binding_from(|name| env_var(name).map(std::ffi::OsString::from))
+                .map_err(|why| Diagnostic::new(target, why))?
         && context.task.as_ref().is_none_or(|task| {
             binding
                 .get("task")
@@ -512,9 +533,9 @@ pub(crate) fn plan_with_draft(
         .or_else(|| context.task.as_ref().and_then(|t| t.dir.clone()))
         .or_else(|| {
             target_is_file.then(|| {
-                std::path::absolute(target)
-                    .ok()
-                    .and_then(|p| p.parent().map(Path::to_path_buf))
+                absolute_in(target, &cwd)
+                    .parent()
+                    .map(Path::to_path_buf)
                     .unwrap_or_else(|| cwd.clone())
             })
         });
@@ -529,7 +550,12 @@ pub(crate) fn plan_with_draft(
             None
         } else if task.usage_spec.is_some() {
             let invocation = crate::task::TaskUsage::new(task, cli_args)?;
-            let facts = context.spec_context();
+            let mut facts = context.spec_context();
+            if facts.usage_env.is_none()
+                && let Some(env) = caller_env
+            {
+                facts.usage_env = Some(env.clone());
+            }
             let parsed = invocation
                 .parser(&facts)
                 .parse(&invocation.argv)
@@ -601,9 +627,7 @@ pub(crate) fn plan_with_draft(
             (None, bound_from_usage)
         }
     } else if target_is_file {
-        let abs =
-            std::path::absolute(target).map_err(|err| Diagnostic::new(target, err.to_string()))?;
-        (Some(abs), None)
+        (Some(absolute_in(target, &cwd)), None)
     } else {
         return Err(Diagnostic::new(
             target,
@@ -627,7 +651,9 @@ pub(crate) fn plan_with_draft(
             nu_lib_dirs.push(dir.clone());
         }
     }
-    if !has_explicit_context && let Some(raw_dirs) = std::env::var_os("NU_LIB_DIRS") {
+    if !has_explicit_context
+        && let Some(raw_dirs) = env_var("NU_LIB_DIRS").map(std::ffi::OsString::from)
+    {
         for dir in std::env::split_paths(&raw_dirs) {
             if !dir.as_os_str().is_empty() && !nu_lib_dirs.contains(&dir) {
                 nu_lib_dirs.push(dir);
@@ -656,7 +682,7 @@ pub(crate) fn plan_with_draft(
     // Overlay exact installed versions from `NUS_TOOLS` (NUON record `{tool: "ver"}`) when no
     // isolated explicit context was passed.
     if !has_explicit_context
-        && let Ok(raw_tools) = std::env::var(crate::modules::TOOLS)
+        && let Some(raw_tools) = env_var(crate::modules::TOOLS)
         && let Ok(val) = nuon::from_nuon(&raw_tools, None)
         && let Ok(rec) = val.as_record()
     {
@@ -709,6 +735,20 @@ pub(crate) fn plan_with_draft(
         None
     };
 
+    let route_spec_ctx = match (&explicit_spec_ctx, caller_env) {
+        (Some(ctx), Some(env)) if ctx.usage_env.is_none() => {
+            let mut cloned = ctx.clone();
+            cloned.usage_env = Some(env.clone());
+            Some(cloned)
+        }
+        (Some(ctx), _) => Some(ctx.clone()),
+        (None, Some(env)) => Some(nusage_spec::SpecContext {
+            usage_env: Some(env.clone()),
+            ..Default::default()
+        }),
+        (None, None) => None,
+    };
+
     // A file task runs the actual nusage script with the original argv. Its
     // Usage annotations supply types absent from Mise's public task JSON.
     // A run-backed task instead owns its binding and may call a different CLI.
@@ -753,7 +793,7 @@ pub(crate) fn plan_with_draft(
         && is_script
     {
         let (parsed, command) =
-            crate::interpret::route_offline(script, cli_args, explicit_spec_ctx.as_ref())?;
+            crate::interpret::route_offline(script, cli_args, route_spec_ctx.as_ref())?;
         match parsed {
             crate::Parsed::Record(val) => {
                 selected = command;
@@ -804,7 +844,7 @@ pub(crate) fn plan_with_draft(
             path
         };
         let (assembled, tree) =
-            crate::route::bound(&root, &target, &Texts::new(), explicit_spec_ctx.as_ref())?;
+            crate::route::bound(&root, &target, &Texts::new(), route_spec_ctx.as_ref())?;
         let command = tree
             .commands
             .into_iter()
@@ -813,32 +853,43 @@ pub(crate) fn plan_with_draft(
         selected = Some(crate::interpret::Selected {
             command,
             input: assembled.input(&target),
+            output: None,
             argv_checks: None,
         });
     }
 
     // Analyze the body that owns the selected input contract for both binding paths.
-    if let Some(selection) = &selected {
-        let run = selection.command.execution.script().ok_or_else(|| {
-            Diagnostic::new(
-                script_opt.as_deref().unwrap_or(Path::new("<inline>")),
-                "bound $usage.cmd must select an invocable command; a subcommand is required",
-            )
-        })?;
+    if let Some(selection) = &mut selected {
+        let run = selection
+            .command
+            .execution
+            .script()
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    script_opt.as_deref().unwrap_or(Path::new("<inline>")),
+                    "bound $usage.cmd must select an invocable command; a subcommand is required",
+                )
+            })?
+            .to_path_buf();
         if options.args_json.is_some() {
             let record = crate::binding::from_json(&selection.command, args)
-                .map_err(|why| Diagnostic::new(run, format!("invalid arguments: {why}")))?;
-            args = usage_json(run, &record)?;
+                .map_err(|why| Diagnostic::new(&run, format!("invalid arguments: {why}")))?;
+            args = usage_json(&run, &record)?;
             usage = Some(record);
+        }
+        if selection.output.is_none() {
+            selection.output =
+                crate::script_contract::select_contract_from_args(&selection.command, &args)
+                    .map_err(|why| Diagnostic::new(&run, why))?;
         }
         external_unsupported.extend(
             crate::route::pending(&selection.command, &args, selection.argv_checks.as_deref())
                 .iter()
                 .map(crate::route::Pending::message),
         );
-        if script_opt.as_deref() != Some(run) {
-            source = read_source(run)?;
-            script_opt = Some(run.to_path_buf());
+        if script_opt.as_deref() != Some(run.as_path()) {
+            source = read_source(&run)?;
+            script_opt = Some(run);
         }
     }
 
@@ -902,10 +953,44 @@ pub(crate) fn plan_with_draft(
         || context.workspace_root.is_some()
         || context.cwd.is_some();
 
+    let mut callee_sources = BTreeMap::new();
+    let parse_source = if let Some(ref script) = script_opt
+        && crate::calls::names_nusage(&source)
+    {
+        let mod_ctx = if has_explicit_context {
+            crate::modules::Context::default()
+        } else {
+            crate::modules::Context::from_env().unwrap_or_default()
+        };
+        let mut visited = std::collections::HashSet::new();
+        let root_key = std::path::absolute(script).unwrap_or_else(|_| script.clone());
+        visited.insert(root_key);
+        collect_script_preludes(
+            script,
+            &source,
+            &mod_ctx,
+            explicit_spec_ctx.as_ref(),
+            &nu_lib_dirs,
+            &mut catalog,
+            &mut callee_sources,
+            &mut visited,
+        )
+    } else {
+        source.clone()
+    };
+
     let input_validated = pipeline.is_some();
-    Ok(plan_script(&PlanInput {
+    let contract_check = selected
+        .as_ref()
+        .map(|s| (s.command.clone(), s.output.clone()));
+    let script_for_check = script_opt.clone();
+    let source_for_check = source.clone();
+    let parse_source_for_check = parse_source.clone();
+    let nu_lib_dirs_for_check = nu_lib_dirs.clone();
+    let mut report = plan_script(&PlanInput {
         file: script_opt,
-        source,
+        source: parse_source,
+        header_source: Some(source),
         invocation: selected.map(|s| nusage_nu::plan::Invocation {
             usage,
             pipeline,
@@ -926,13 +1011,195 @@ pub(crate) fn plan_with_draft(
         catalog,
         external_requirements,
         external_unsupported,
-    }))
+        callee_sources,
+    });
+    let declared_effect = contract_check
+        .as_ref()
+        .and_then(|(cmd, _)| cmd.effect.clone())
+        .or_else(|| extract_script_declared_effect(&source_for_check, script_for_check.as_deref()));
+    if let Some((cmd, output_contract)) = contract_check {
+        let output_diags = if let Some(ref folded) = report.known_output {
+            crate::script_contract::check_known_output(&cmd, output_contract.as_ref(), folded, 0)
+        } else {
+            let exits = nusage_nu::plan::collect_exit_returns(
+                &parse_source_for_check,
+                &source_for_check,
+                script_for_check.as_deref(),
+                cmd.execution.handler(),
+                &nu_lib_dirs_for_check,
+            );
+            crate::script_contract::check_static_outputs(&cmd, output_contract.as_ref(), &exits)
+        };
+        for diag in output_diags {
+            let duplicate = report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == diag.code && d.message == diag.message);
+            if !duplicate {
+                report.diagnostics.push(diag);
+            }
+        }
+    }
+    if let Some(ref declared) = declared_effect {
+        for diag in verify_declared_effect(declared, &report) {
+            let duplicate = report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == diag.code && d.message == diag.message && d.line == diag.line);
+            if !duplicate {
+                report.diagnostics.push(diag);
+            }
+        }
+    }
+    report.refresh_content_digest();
+    Ok(report)
+}
+
+fn extract_script_declared_effect(source: &str, script: Option<&Path>) -> Option<EffectSpec> {
+    let path = script.unwrap_or_else(|| Path::new("<script>"));
+    let mut texts = Texts::new();
+    texts.insert(path.to_path_buf(), source.to_string());
+    if let Ok(sh) = nusage_spec::read_header_in(path, &texts) {
+        return sh.effects.get(&CommandPath::root()).cloned();
+    }
+    None
+}
+
+fn effect_violates_declared(
+    inferred_kind: EffectKind,
+    inferred_authority: &str,
+    declared: &EffectSpec,
+) -> Option<String> {
+    if declared.kind == EffectKind::Unknown || inferred_kind == EffectKind::Pure {
+        return None;
+    }
+    let declared_rank = declared.rank();
+    let inferred_rank = inferred_kind.rank(inferred_authority);
+    if inferred_rank > declared_rank {
+        return Some(format!(
+            "inferred `{}` (authority `{}`, rank {inferred_rank}) exceeds declared `#NUSAGE nusage-effect \"{}\"` (authority `{}`, rank {declared_rank})",
+            inferred_kind.as_str(),
+            inferred_authority,
+            declared.kind.as_str(),
+            declared.authority,
+        ));
+    }
+    if inferred_rank >= 3 && inferred_authority != declared.authority {
+        return Some(format!(
+            "inferred `{}` on external authority `{}` does not match declared `#NUSAGE nusage-effect \"{}\"` authority `{}`",
+            inferred_kind.as_str(),
+            inferred_authority,
+            declared.kind.as_str(),
+            declared.authority,
+        ));
+    }
+    None
+}
+
+fn floor_unspecialized_static_effect(
+    command: &str,
+    kind: EffectKind,
+    authority: &str,
+    args_summary: Option<&str>,
+) -> (EffectKind, String) {
+    if authority == "external-fs" && args_summary.is_some_and(|s| s.contains("<unknown>")) {
+        if matches!(
+            command,
+            "open"
+                | "glob"
+                | "ls"
+                | "path exists"
+                | "path type"
+                | "path expand"
+                | "du"
+                | "polars open"
+        ) {
+            return (EffectKind::Read, "workspace".into());
+        }
+        if matches!(
+            command,
+            "save" | "mkdir" | "rm" | "mv" | "cp" | "touch" | "polars save"
+        ) {
+            return (EffectKind::Write, "workspace".into());
+        }
+    }
+    (kind, authority.to_string())
+}
+
+fn verify_declared_effect(declared: &EffectSpec, report: &PlanReport) -> Vec<PlanDiagnostic> {
+    if declared.kind == EffectKind::Unknown {
+        return Vec::new();
+    }
+    let mut diags = Vec::new();
+    let mut specialized_sites = std::collections::HashSet::new();
+
+    for call in &report.partial_eval.concrete_calls {
+        specialized_sites.insert((call.command.clone(), call.line));
+        if let Some(reason) = effect_violates_declared(call.kind, &call.authority, declared) {
+            diags.push(PlanDiagnostic {
+                level: "error".into(),
+                code: "declared_effect_violation".into(),
+                message: format!(
+                    "`{}` violates script effect contract: {reason}",
+                    call.command
+                ),
+                line: call.line,
+            });
+        }
+    }
+
+    if report.analysis.effect_status == EffectStatus::Unknown && diags.is_empty() {
+        diags.push(PlanDiagnostic {
+            level: "error".into(),
+            code: "declared_effect_violation".into(),
+            message: format!(
+                "cannot prove declared `#NUSAGE nusage-effect \"{}\"` (authority `{}`): analysis has unknown or unsupported effects",
+                declared.kind.as_str(),
+                declared.authority,
+            ),
+            line: 0,
+        });
+    }
+
+    for eff in report
+        .static_audit
+        .must_effects
+        .iter()
+        .chain(&report.static_audit.may_effects)
+    {
+        if specialized_sites.contains(&(eff.command.clone(), eff.line)) {
+            continue;
+        }
+        let (eff_kind, eff_auth) = floor_unspecialized_static_effect(
+            &eff.command,
+            eff.kind,
+            &eff.authority,
+            eff.args_summary.as_deref(),
+        );
+        if let Some(reason) = effect_violates_declared(eff_kind, &eff_auth, declared) {
+            diags.push(PlanDiagnostic {
+                level: "error".into(),
+                code: "declared_effect_violation".into(),
+                message: format!(
+                    "`{}` violates script effect contract: {reason}",
+                    eff.command
+                ),
+                line: eff.line,
+            });
+        }
+    }
+
+    diags
 }
 
 /// The report retains the original JSON. The handler sees the converted value.
 fn decode_input(input: &nusage_model::StructuredInput, value: &JVal) -> Result<Value, String> {
     let span = nu_protocol::Span::unknown();
-    let Some(shape) = input.shape.as_ref().filter(|s| !s.conversions.is_empty()) else {
+    let Some(shape) = input
+        .shape
+        .as_ref()
+        .filter(|s| !s.conversions.is_empty() || !s.fills.is_empty())
+    else {
         return Ok(nusage_plugin::value::from_json(value.clone(), span));
     };
     let decode = |doc: &JVal| nusage_plugin::value::decode_document(doc.clone(), shape);
@@ -1026,12 +1293,124 @@ fn validate_pipeline_input_schema(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn collect_script_preludes(
+    script: &Path,
+    source: &str,
+    mod_ctx: &crate::modules::Context,
+    explicit_spec_ctx: Option<&nusage_spec::SpecContext>,
+    nu_lib_dirs: &[PathBuf],
+    catalog: &mut EffectCatalog,
+    callee_sources: &mut BTreeMap<PathBuf, nusage_nu::plan::CalleeSource>,
+    visited: &mut std::collections::HashSet<PathBuf>,
+) -> String {
+    let parsed_calls = nusage_nu::script_calls_with_lib_dirs(source, script, nu_lib_dirs);
+    let implicit_mods = mod_ctx
+        .implicit_from_calls(&parsed_calls)
+        .unwrap_or_default();
+    let mut host = crate::mise_host::Resolver::default();
+    let mut scanned = crate::calls::scan_from_calls(
+        script,
+        source,
+        &parsed_calls,
+        &Texts::new(),
+        explicit_spec_ctx,
+        &mut host,
+        None,
+    );
+    let mut shadow_targets: Vec<PathBuf> = Vec::new();
+    for shadow in &scanned.shadows {
+        let words: Vec<&str> = shadow.words.iter().map(String::as_str).collect();
+        let tags: Vec<&str> = shadow
+            .command
+            .errors
+            .iter()
+            .map(|e| e.tag.as_str())
+            .collect();
+        if !words.is_empty() {
+            catalog.set_errors(&words, &tags);
+        }
+        shadow_targets.push(shadow.target.clone());
+    }
+    let mut needs_mise_output = false;
+    let shadow_defs = crate::calls::definitions_with_host(
+        script,
+        &mut scanned,
+        crate::calls::Paths::Absolute,
+        &Texts::new(),
+        mod_ctx,
+        explicit_spec_ctx,
+        &mut host,
+        &mut needs_mise_output,
+        Some(nu_lib_dirs),
+        None,
+    )
+    .unwrap_or_default();
+    let parse_source = if !implicit_mods.is_empty() || !shadow_defs.is_empty() {
+        let mut parts: Vec<String> = crate::modules::uses(&implicit_mods);
+        let printed_defs: Vec<String> = shadow_defs.iter().map(nusage_nu::print_line).collect();
+        if printed_defs.iter().any(|d| d.contains("__nus_mise")) {
+            parts.push("let __nus_mise = $mise".into());
+        }
+        parts.extend(printed_defs);
+        let prelude_line = parts.join("; ");
+        match source.split_once('\n') {
+            Some((_, rest)) => format!("{prelude_line}\n{rest}"),
+            None => prelude_line,
+        }
+    } else {
+        source.to_string()
+    };
+
+    for target in shadow_targets {
+        let key = std::path::absolute(&target).unwrap_or_else(|_| target.clone());
+        if !visited.insert(key.clone()) {
+            continue;
+        }
+        let Ok(child_raw) = std::fs::read_to_string(&key) else {
+            continue;
+        };
+        let child_parse = if crate::calls::names_nusage(&child_raw) {
+            collect_script_preludes(
+                &key,
+                &child_raw,
+                mod_ctx,
+                explicit_spec_ctx,
+                nu_lib_dirs,
+                catalog,
+                callee_sources,
+                visited,
+            )
+        } else {
+            child_raw.clone()
+        };
+        callee_sources.insert(
+            key,
+            nusage_nu::plan::CalleeSource {
+                source: child_parse,
+                header_source: child_raw,
+            },
+        );
+    }
+
+    parse_source
+}
+
 fn empty_usage_bindings() -> serde_json::Map<String, JVal> {
     let mut m = serde_json::Map::new();
     m.insert("cmd".into(), JVal::Array(Vec::new()));
     m.insert("args".into(), JVal::Object(serde_json::Map::new()));
     m.insert("flags".into(), JVal::Object(serde_json::Map::new()));
     m
+}
+
+fn absolute_in(path: &Path, cwd: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    std::path::absolute(&joined).unwrap_or(joined)
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -1051,4 +1430,72 @@ pub fn parse_kv(raw: &str) -> Result<(String, JVal), String> {
     };
     let val = serde_json::from_str::<JVal>(v).unwrap_or_else(|_| JVal::String(v.to_string()));
     Ok((k.to_string(), val))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_respects_explicit_nu_lib_dirs_and_spaced_shadow_errors() {
+        let dir = std::env::temp_dir().join(format!("nusage-plan-libdirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        // Module in `lib` defines a local command named `./shadowed.nu` so when `lib` is in `nu_lib_dirs`,
+        // `./shadowed.nu` is NOT treated as an external script call.
+        std::fs::write(
+            lib.join("override.nu"),
+            "export def \"./shadowed.nu\" [] { 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("shadowed.nu"),
+            "#!/usr/bin/env nus\n#NUSAGE nusage-error \"RealScriptFail\"\n{_tag: \"Ok\", value: 1}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("my helper.nu"),
+            "#!/usr/bin/env nus\n#NUSAGE nusage-error \"SpacedHelperFail\"\n{_tag: \"Ok\", value: 2}\n",
+        )
+        .unwrap();
+        let caller = dir.join("caller.nu");
+        std::fs::write(
+            &caller,
+            "#!/usr/bin/env nus\nuse override.nu *\n./shadowed.nu\nmatch (nu \"./my helper.nu\") {\n    { _tag: \"Ok\", value: $v } => $v\n}\n",
+        )
+        .unwrap();
+
+        let ctx = MiseContext {
+            nu_lib_dirs: vec![lib],
+            ..MiseContext::default()
+        };
+        let report = plan(
+            &caller,
+            &PlanOptions {
+                context: Some(ctx),
+                ..PlanOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "non_exhaustive_result_match"
+                    && d.message.contains("SpacedHelperFail")),
+            "expected SpacedHelperFail via shadow.words: {:?}",
+            report.diagnostics
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .all(|d| !d.message.contains("RealScriptFail")),
+            "explicit nu_lib_dirs must resolve `use override.nu *` and prevent shadowing `./shadowed.nu`: {:?}",
+            report.diagnostics
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

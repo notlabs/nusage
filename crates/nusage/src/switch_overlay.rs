@@ -7,11 +7,12 @@ use usage::{Spec, SpecCommand};
 /// A command already declaring an output the switch selects is left alone; the root's output goes at the top level, a subcommand's inside its `cmd`.
 pub fn switch_overlay(spec: &Spec, switch: &str, framing: &str) -> String {
     let mut doc = KdlDocument::new();
-    if wants_output(&spec.cmd, &spec.outputs, switch) {
+    let root_chain = [&spec.cmd];
+    if wants_output(spec, &root_chain, switch) {
         doc.nodes_mut().push(output_node(switch, framing));
     }
     for (name, sub) in &spec.cmd.subcommands {
-        if let Some(node) = command_node(name, sub, switch, framing) {
+        if let Some(node) = command_node(spec, &root_chain, name, sub, switch, framing) {
             doc.nodes_mut().push(node);
         }
     }
@@ -20,13 +21,22 @@ pub fn switch_overlay(spec: &Spec, switch: &str, framing: &str) -> String {
 }
 
 /// `cmd "name" { ... }` with the output and any subcommands that want one; `None` when nothing below wants one.
-fn command_node(name: &str, cmd: &SpecCommand, switch: &str, framing: &str) -> Option<KdlNode> {
+fn command_node(
+    spec: &Spec,
+    ancestors: &[&SpecCommand],
+    name: &str,
+    cmd: &SpecCommand,
+    switch: &str,
+    framing: &str,
+) -> Option<KdlNode> {
+    let mut chain = ancestors.to_vec();
+    chain.push(cmd);
     let mut children = Vec::new();
-    if wants_output(cmd, &cmd.outputs, switch) {
+    if wants_output(spec, &chain, switch) {
         children.push(output_node(switch, framing));
     }
-    for (name, sub) in &cmd.subcommands {
-        children.extend(command_node(name, sub, switch, framing));
+    for (sub_name, sub) in &cmd.subcommands {
+        children.extend(command_node(spec, &chain, sub_name, sub, switch, framing));
     }
     if children.is_empty() {
         return None;
@@ -37,16 +47,40 @@ fn command_node(name: &str, cmd: &SpecCommand, switch: &str, framing: &str) -> O
     Some(node)
 }
 
-fn wants_output(cmd: &SpecCommand, outputs: &[usage::SpecOutput], switch: &str) -> bool {
-    let long = switch.trim_start_matches('-');
-    let has_switch = cmd
-        .flags
+fn flag_matches_switch(flag: &usage::SpecFlag, switch: &str) -> bool {
+    if flag.arg.is_some() {
+        return false;
+    }
+    let bare = switch.trim_start_matches('-');
+    let single = (bare.chars().count() == 1).then(|| bare.chars().next().unwrap());
+    flag.long
         .iter()
-        .any(|flag| flag.arg.is_none() && flag.long.iter().any(|l| l == long));
-    let declared = outputs
+        .chain(&flag.hidden_aliases)
+        .any(|long| long == bare)
+        || single.is_some_and(|c| {
+            flag.short
+                .iter()
+                .chain(&flag.hidden_short_aliases)
+                .any(|&short| short == c)
+        })
+}
+
+fn wants_output(spec: &Spec, chain: &[&SpecCommand], switch: &str) -> bool {
+    let available = usage::available_flags(chain);
+    let matching: Vec<_> = available
         .iter()
-        .any(|output| output.select.as_deref() == Some(switch));
-    has_switch && !declared
+        .filter(|flag| flag_matches_switch(flag, switch))
+        .collect();
+    if matching.is_empty() {
+        return false;
+    }
+    let effective_outputs = usage::effective_outputs_ref(spec, chain.iter().copied());
+    let declared = effective_outputs.iter().any(|output| {
+        output.select.as_deref().is_some_and(|sel| {
+            sel == switch || matching.iter().any(|flag| flag_matches_switch(flag, sel))
+        })
+    });
+    !declared
 }
 
 fn output_node(switch: &str, framing: &str) -> KdlNode {
@@ -83,6 +117,26 @@ cmd tasks {
     cmd ls {
         output json framing=json select=--json
     }
+}
+"#;
+        assert_eq!(overlay, expected);
+    }
+
+    #[test]
+    fn handles_short_only_switches_and_inherited_global_flags() {
+        let spec: Spec = r#"
+name "tool"
+bin "tool"
+flag "-J" global=#true
+cmd "ls"
+cmd "done" { output "json" framing="json" select="-J" }
+"#
+        .parse()
+        .unwrap();
+        let overlay = switch_overlay(&spec, "-J", "json");
+        let expected = r#"output json framing=json select=-J
+cmd ls {
+    output json framing=json select=-J
 }
 "#;
         assert_eq!(overlay, expected);

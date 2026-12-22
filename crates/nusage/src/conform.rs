@@ -118,12 +118,22 @@ impl Checker<'_> {
             .map(|select| select.trim_start_matches('-').to_string())
             .collect();
         let selects = |flag: &SpecFlag| {
-            selectors.contains(&flag.name)
-                || named.iter().any(|name| {
-                    flag.long.contains(name)
-                        || (name.chars().count() == 1
-                            && flag.short.contains(&name.chars().next().unwrap()))
-                })
+            let matches_name = |name: &str| {
+                flag.name == name
+                    || flag
+                        .long
+                        .iter()
+                        .chain(&flag.hidden_aliases)
+                        .any(|long| long == name)
+                    || (name.chars().count() == 1
+                        && flag
+                            .short
+                            .iter()
+                            .chain(&flag.hidden_short_aliases)
+                            .any(|&short| short == name.chars().next().unwrap()))
+            };
+            selectors.iter().any(|name| matches_name(name))
+                || named.iter().any(|name| matches_name(name))
         };
         let mut expected_flags: Vec<(String, Option<char>, bool, bool)> = Vec::new();
         let mut taken_vars: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -132,10 +142,10 @@ impl Checker<'_> {
         } else {
             usage::available_flags(chain)
         };
-        for flag in available {
+        for flag in &available {
             if flag.hide
                 || flag.builtin
-                || (self.binary && selects(&flag))
+                || (self.binary && selects(flag))
                 || cmd
                     .clause
                     .as_ref()
@@ -147,7 +157,7 @@ impl Checker<'_> {
                 flag.long.first().map(String::as_str),
                 &flag.name,
             ));
-            let long = crate::common::nu_flag_name(&flag);
+            let long = crate::common::nu_flag_name(flag);
             let completer = flag
                 .arg
                 .as_ref()
@@ -155,7 +165,9 @@ impl Checker<'_> {
             expected_flags.push((
                 long,
                 flag.short.first().copied(),
-                flag.arg.is_some() || flag.count,
+                flag.arg.is_some()
+                    || flag.count
+                    || (!self.binary && nusage_model::Param::flag_needs_tristate_bool_value(flag)),
                 completer,
             ));
             if let Some(negate) = &flag.negate {
@@ -178,6 +190,16 @@ impl Checker<'_> {
                 completer: false,
             });
         }
+        let has_exclusive = !self.binary
+            && available.iter().any(|flag| {
+                !flag.hide
+                    && !flag.builtin
+                    && flag.exclusive
+                    && !cmd
+                        .clause
+                        .as_ref()
+                        .is_some_and(|c| c.flags.iter().any(|f| f.name == flag.name))
+            });
         for arg in &cmd.args {
             let expected = Expected {
                 name: nusage_model::disambiguate_var(&identifier(&arg.name).var, &mut taken_vars),
@@ -188,7 +210,13 @@ impl Checker<'_> {
                 if rest.is_none() {
                     rest = Some(expected);
                 }
-            } else if arg.required {
+            } else if arg.required
+                && (self.binary
+                    || (!has_exclusive
+                        && arg.env_names().next().is_none()
+                        && arg.required_unless.is_empty()
+                        && arg.required_unless_all.is_empty()))
+            {
                 required.push(expected);
             } else {
                 optional.push(expected);

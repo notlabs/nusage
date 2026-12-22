@@ -6,7 +6,7 @@
 use nu_protocol::{Span, Value};
 use nusage_model::{
     Command, CommandTree, Completer, Conversion, Decoder, Encoder, ErrorChannel, ErrorMatcher,
-    ErrorVariant, Execution, Fill, Framing, Param, ParamKind, ParamUsage, Structured,
+    ErrorVariant, Execution, Fill, Framing, Param, ParamKind, ParamUsage, Step, Structured,
     StructuredInput,
 };
 use nusage_nu::{
@@ -173,7 +173,7 @@ fn wrapper(tree: &CommandTree, command: &Command) -> Result<Def, SyntaxError> {
         .collect();
 
     let (prelude_stmts, run_expr, run_with_complete) = if let Some(input) = &command.input {
-        build_input_invocation(&tree.bin, &prefix_args, argv, input)?
+        build_input_invocation(&tree.bin, command, &prefix_args, argv, input)?
     } else {
         let mut args = prefix_args;
         args.push(Expr::Spread(Box::new(argv)));
@@ -298,6 +298,7 @@ fn wrapper(tree: &CommandTree, command: &Command) -> Result<Def, SyntaxError> {
 /// Build prelude statements and execution expressions (`run_expr`, `run_with_complete`) for a binary command declaring `nusage-input`: captures `$in`, enforces `replaces` mutual exclusion, appends `via` words when stdin is supplied, encodes/validates stdin, and pipes it to `^bin`.
 fn build_input_invocation(
     bin: &str,
+    command: &Command,
     prefix_args: &[Expr],
     argv_expr: Expr,
     input: &StructuredInput,
@@ -319,14 +320,34 @@ fn build_input_invocation(
 
     if let Some(rep) = &input.replaces {
         let rep_var = Ident::new(&rep.var)?;
-        let both_present = Expr::Group(Box::new(Expr::Infix {
-            lhs: Box::new(has_in.clone()),
-            op: Infix::And,
-            rhs: Box::new(Expr::Infix {
+        let replaced = command
+            .positionals
+            .iter()
+            .chain(&command.flags)
+            .find(|p| !p.clause && p.var == rep.var);
+        let rep_present = match replaced.map(|p| p.kind) {
+            Some(ParamKind::Rest) => Expr::Group(Box::new(Expr::Pipeline(vec![
+                Expr::Var(rep_var),
+                call("is-not-empty", vec![])?,
+            ]))),
+            Some(ParamKind::Switch) => match replaced.and_then(|p| p.negate.as_deref()) {
+                Some(negate) => Expr::Group(Box::new(Expr::Infix {
+                    lhs: Box::new(Expr::Var(rep_var)),
+                    op: Infix::Or,
+                    rhs: Box::new(Expr::Var(Ident::new(negate.replace('-', "_"))?)),
+                })),
+                None => Expr::Var(rep_var),
+            },
+            _ => Expr::Infix {
                 lhs: Box::new(Expr::Var(rep_var)),
                 op: Infix::Ne,
                 rhs: Box::new(nothing()),
-            }),
+            },
+        };
+        let both_present = Expr::Group(Box::new(Expr::Infix {
+            lhs: Box::new(has_in.clone()),
+            op: Infix::And,
+            rhs: Box::new(rep_present),
         }));
         let msg = serde_json::to_string(&format!(
             "cannot supply both pipeline input and `{}`",
@@ -714,6 +735,7 @@ pub(crate) fn err_value_expr(raw: Expr, variant: &ErrorVariant) -> Result<Expr, 
         structured.framing,
         decode_pipeline(
             &structured.decoder,
+            structured.framing,
             &structured.fills,
             &structured.conversions,
         )?,
@@ -749,6 +771,7 @@ fn decode_with_optional_schema(
 pub(crate) fn decode_stages(structured: &Structured) -> Result<Vec<Expr>, SyntaxError> {
     decode_pipeline(
         &structured.decoder,
+        structured.framing,
         &structured.fills,
         &structured.conversions,
     )
@@ -756,6 +779,7 @@ pub(crate) fn decode_stages(structured: &Structured) -> Result<Vec<Expr>, Syntax
 
 pub(crate) fn decode_pipeline(
     decoder: &Decoder,
+    framing: Framing,
     fills: &[Fill],
     conversions: &[Conversion],
 ) -> Result<Vec<Expr>, SyntaxError> {
@@ -774,9 +798,13 @@ pub(crate) fn decode_pipeline(
     // once, and everything under it runs on anything else.
     let under_null = |nullable: &[usize]| nullable.first() == Some(&0);
     let nullable_value = fills.iter().any(|f| under_null(&f.nullable))
-        || conversions
-            .iter()
-            .any(|c| under_null(&c.nullable) && !c.path.is_empty());
+        || conversions.iter().any(|c| {
+            if c.steps.is_empty() {
+                under_null(&c.nullable) && !c.path.is_empty()
+            } else {
+                c.steps.first() == Some(&Step::IfNotNull)
+            }
+        });
     let within = |nullable: &[usize]| -> Vec<usize> {
         if nullable_value {
             nullable.iter().copied().filter(|&n| n != 0).collect()
@@ -789,31 +817,81 @@ pub(crate) fn decode_pipeline(
         under.push(fill_stage(&Fill {
             path: fill.path.clone(),
             nullable: within(&fill.nullable),
+            tables: fill.tables.clone(),
         })?);
     }
     for conversion in conversions {
-        under.push(conversion_stage(&Conversion {
-            nullable: within(&conversion.nullable),
-            ..conversion.clone()
-        })?);
+        if !conversion.steps.is_empty() {
+            let mut steps = conversion.steps.clone();
+            if nullable_value && steps.first() == Some(&Step::IfNotNull) {
+                steps.remove(0);
+            }
+            under.push(step_stage(&steps, conversion)?);
+        } else {
+            under.push(conversion_stage(&Conversion {
+                nullable: within(&conversion.nullable),
+                ..conversion.clone()
+            })?);
+        }
     }
-    if nullable_value {
-        stages.push(unless_null(&[], under)?);
+    let per_item = if nullable_value {
+        vec![unless_null(&[], under)?]
     } else {
-        stages.extend(under);
+        under
+    };
+    if !per_item.is_empty() {
+        if framing == Framing::Jsonl {
+            stages.push(call(
+                "each",
+                vec![
+                    Expr::Str("--keep-empty".into()),
+                    Expr::Closure(Box::new(Expr::Pipeline(per_item))),
+                ],
+            )?);
+        } else {
+            stages.extend(per_item);
+        }
     }
     Ok(stages)
 }
 
-/// `default null <field>` on the fill's record: the whole value, or `update <record> { default null <field> }` below it; held off where a record on the way may be null.
+/// `default null <field>` on the fill's record: the whole value, or `update <record> { default null <field> }` below it; held off where a record on the way may be null, and routed per row across any table below the top.
 fn fill_stage(fill: &Fill) -> Result<Expr, SyntaxError> {
-    if let Some(&at) = fill.nullable.first() {
-        let (outer, rest) = fill.path.split_at(at);
-        let inner = Fill {
-            path: rest.to_vec(),
-            nullable: fill.nullable[1..].iter().map(|n| n - at).collect(),
-        };
-        return unless_null(outer, vec![fill_stage(&inner)?]);
+    let nullable_at = fill
+        .nullable
+        .first()
+        .copied()
+        .filter(|&at| at < fill.path.len());
+    let table_at = fill
+        .tables
+        .first()
+        .copied()
+        .filter(|&at| 0 < at && at < fill.path.len() - 1);
+    let below = |at: usize| Fill {
+        path: fill.path[at..].to_vec(),
+        nullable: fill
+            .nullable
+            .iter()
+            .filter(|&&n| n > at)
+            .map(|n| n - at)
+            .collect(),
+        tables: fill
+            .tables
+            .iter()
+            .filter(|&&n| n > at)
+            .map(|n| n - at)
+            .collect(),
+    };
+    match (nullable_at, table_at) {
+        (Some(at), table) if table.is_none_or(|t| at <= t) => {
+            let outer = &fill.path[..at];
+            return unless_null(outer, vec![fill_stage(&below(at))?]);
+        }
+        (_, Some(at)) => {
+            let outer = &fill.path[..at];
+            return each_row(outer, vec![fill_stage(&below(at))?]);
+        }
+        _ => {}
     }
     let (parent, field) = fill.path.split_at(fill.path.len() - 1);
     let default = call(
@@ -937,7 +1015,11 @@ fn conversion_stage(conversion: &Conversion) -> Result<Expr, SyntaxError> {
     }
     let nullable = conversion.nullable.last() == Some(&conversion.path.len());
     let path = cell_path(&conversion.path);
-    let plain = conversion.unit.is_none() && conversion.ty != "base64";
+    let plain = conversion.unit.is_none()
+        && !matches!(
+            conversion.ty.as_str(),
+            "base64" | "base64url" | "iso-duration"
+        );
     if plain && !nullable {
         let args = if conversion.path.is_empty() {
             vec![]
@@ -956,42 +1038,11 @@ fn conversion_stage(conversion: &Conversion) -> Result<Expr, SyntaxError> {
             path: conversion.path.clone(),
         }
     };
-    let converted = match (conversion.ty.as_str(), &conversion.unit) {
-        ("base64", _) => Expr::Pipeline(vec![value.clone(), call("decode base64", vec![])?]),
-        ("duration", Some(unit)) => Expr::Pipeline(vec![
-            value.clone(),
-            call(
-                "into duration",
-                vec![Expr::Str("--unit".into()), Expr::Str(unit.clone())],
-            )?,
-        ]),
-        // The epoch plus the count, as a duration. Nushell reads a datetime literal at the
-        // head of an expression only in parentheses.
-        ("datetime", Some(unit)) => Expr::Infix {
-            lhs: Box::new(Expr::Group(Box::new(Expr::Raw(
-                "1970-01-01T00:00:00Z".into(),
-            )))),
-            op: Infix::Add,
-            rhs: Box::new(Expr::Group(Box::new(Expr::Pipeline(vec![
-                value.clone(),
-                call(
-                    "into duration",
-                    vec![Expr::Str("--unit".into()), Expr::Str(unit.clone())],
-                )?,
-            ])))),
-        },
-        ("filesize", Some(unit)) => Expr::Infix {
-            lhs: Box::new(value.clone()),
-            op: Infix::Mul,
-            rhs: Box::new(Expr::Raw(format!("1{unit}"))),
-        },
-        (ty, None) => Expr::Pipeline(vec![value.clone(), call(&format!("into {ty}"), vec![])?]),
-        (ty, Some(unit)) => {
-            return Err(SyntaxError(format!(
-                "a {ty} counts no `{unit}`; the model should not have declared one"
-            )));
-        }
-    };
+    let converted = leaf_conversion_expr(
+        value.clone(),
+        conversion.ty.as_str(),
+        conversion.unit.as_deref(),
+    )?;
     let body = if nullable {
         Expr::If {
             cond: Box::new(Expr::Infix {
@@ -1018,6 +1069,149 @@ fn conversion_stage(conversion: &Conversion) -> Result<Expr, SyntaxError> {
                 },
             ],
         )
+    }
+}
+
+/// Inline Nushell expression converting an ISO 8601 duration string on `$in` into a Nu `duration`.
+const ISO_DURATION_CONVERT: &str = r#"do { let __s = $in; let __m = ($__s | parse --regex '^(?<sign>[+-])?P(?:(?<wk>\d+)W|(?:(?<y>\d+)Y)?(?:(?<mo>\d+)M)?(?:(?<day>\d+)D)?(?:T(?:(?<hr>\d+)H)?(?:(?<min>\d+)M)?(?:(?<sec>\d+)(?:\.(?<frac>\d+))?S)?)?)$'); if ($__m | is-empty) or ($__s in [P PT +P +PT -P -PT]) or ($__s | str ends-with "T") { error make --unspanned {msg: $"invalid ISO 8601 duration: ($__s)"} }; let __g = $__m.0; if (($__g.y | is-not-empty) and ($__g.y | into int) != 0) or (($__g.mo | is-not-empty) and ($__g.mo | into int) != 0) { error make --unspanned {msg: $"ISO 8601 duration with years or months has no fixed Nushell duration: ($__s)"} }; let __ns = ((if ($__g.wk | is-not-empty) { ($__g.wk | into int) * 604800000000000 } else { 0 }) + (if ($__g.day | is-not-empty) { ($__g.day | into int) * 86400000000000 } else { 0 }) + (if ($__g.hr | is-not-empty) { ($__g.hr | into int) * 3600000000000 } else { 0 }) + (if ($__g.min | is-not-empty) { ($__g.min | into int) * 60000000000 } else { 0 }) + (if ($__g.sec | is-not-empty) { ($__g.sec | into int) * 1000000000 } else { 0 }) + (if ($__g.frac | is-not-empty) { ($__g.frac | fill --alignment left --character 0 --width 9 | str substring 0..<9 | into int) } else { 0 })); (if $__g.sign == "-" { -$__ns } else { $__ns }) | into duration }"#;
+
+fn leaf_conversion_expr(value: Expr, ty: &str, unit: Option<&str>) -> Result<Expr, SyntaxError> {
+    match (ty, unit) {
+        ("base64", _) => Ok(Expr::Pipeline(vec![value, call("decode base64", vec![])?])),
+        ("base64url", _) => Ok(Expr::Pipeline(vec![
+            value,
+            Expr::Raw(
+                r#"do { let __s = $in; if ($__s | str contains "=") { $__s | decode base64 --url } else { $__s | decode base64 --url --nopad } }"#
+                    .to_string(),
+            ),
+        ])),
+        ("iso-duration", None) => Ok(Expr::Pipeline(vec![
+            value,
+            Expr::Raw(ISO_DURATION_CONVERT.to_string()),
+        ])),
+        ("duration", Some(unit)) => Ok(Expr::Pipeline(vec![
+            value,
+            call(
+                "into duration",
+                vec![Expr::Str("--unit".into()), Expr::Str(unit.to_string())],
+            )?,
+        ])),
+        // The epoch plus the count, as a duration. Nushell reads a datetime literal at the
+        // head of an expression only in parentheses.
+        ("datetime", Some(unit)) => Ok(Expr::Infix {
+            lhs: Box::new(Expr::Group(Box::new(Expr::Raw(
+                "1970-01-01T00:00:00Z".into(),
+            )))),
+            op: Infix::Add,
+            rhs: Box::new(Expr::Group(Box::new(Expr::Pipeline(vec![
+                value,
+                call(
+                    "into duration",
+                    vec![Expr::Str("--unit".into()), Expr::Str(unit.to_string())],
+                )?,
+            ])))),
+        }),
+        ("filesize", Some(unit)) => Ok(Expr::Infix {
+            lhs: Box::new(value),
+            op: Infix::Mul,
+            rhs: Box::new(Expr::Raw(format!("1{unit}"))),
+        }),
+        (ty, None) => Ok(Expr::Pipeline(vec![
+            value,
+            call(&format!("into {ty}"), vec![])?,
+        ])),
+        (ty, Some(unit)) => Err(SyntaxError(format!(
+            "a {ty} counts no `{unit}`; the model should not have declared one"
+        ))),
+    }
+}
+
+fn expr_on_one_line(expr: &Expr) -> String {
+    nusage_nu::print(&Module {
+        preamble: vec![Stmt::Pipeline(vec![expr.clone()])],
+        items: Vec::new(),
+    })
+    .lines()
+    .map(str::trim)
+    .filter(|line| !line.is_empty())
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
+fn nuon_str(text: &str) -> String {
+    nusage_nu::nuon(&Value::string(text, Span::unknown()))
+}
+
+fn json_literal_to_nu(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Null => "null".to_string(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(s) => nuon_str(s),
+        other => nuon_str(&other.to_string()),
+    }
+}
+
+/// Build a single-line pipeline stage navigating explicit [`Step`]s (lists, tuples, dynamic maps, discriminated unions) down to the leaf conversion.
+fn step_stage(steps: &[Step], conversion: &Conversion) -> Result<Expr, SyntaxError> {
+    let Some((step, rest)) = steps.split_first() else {
+        return leaf_conversion_expr(
+            Expr::Var(Ident::new("in")?),
+            conversion.ty.as_str(),
+            conversion.unit.as_deref(),
+        );
+    };
+    let inner = step_stage(rest, conversion)?;
+    let inner_line = expr_on_one_line(&inner);
+    match step {
+        Step::IfNotNull => Ok(Expr::Raw(format!(
+            "do {{ let __v = $in; if $__v == null {{ null }} else {{ $__v | {inner_line} }} }}"
+        ))),
+        Step::Field { name, optional } => {
+            let field_word = word(name);
+            let upd = format!("update {field_word} {{ {inner_line} }}");
+            if *optional {
+                let key_lit = nuon_str(name);
+                Ok(Expr::Raw(format!(
+                    "do {{ let __v = $in; if ({key_lit} in $__v) {{ $__v | {upd} }} else {{ $__v }} }}"
+                )))
+            } else {
+                Ok(Expr::Raw(upd))
+            }
+        }
+        Step::Each { from: 0 } => Ok(Expr::Raw(format!("each --keep-empty {{ {inner_line} }}"))),
+        Step::Each { from } => Ok(Expr::Raw(format!(
+            "enumerate | each --keep-empty {{|__e| if $__e.index >= {from} {{ $__e.item | {inner_line} }} else {{ $__e.item }} }}"
+        ))),
+        Step::Index { index } => Ok(Expr::Raw(format!(
+            "do {{ let __v = $in; if ($__v | length) > {index} {{ $__v | update {index} {{ {inner_line} }} }} else {{ $__v }} }}"
+        ))),
+        Step::Values { exclude } => {
+            let val_expr = if exclude.is_empty() {
+                format!("($__v | {inner_line})")
+            } else {
+                let excl = exclude
+                    .iter()
+                    .map(|k| nuon_str(k))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("(if $__k in [{excl}] {{ $__v }} else {{ $__v | {inner_line} }})")
+            };
+            Ok(Expr::Raw(format!(
+                "items {{|__k, __v| [$__k {val_expr}] }} | into record"
+            )))
+        }
+        Step::When { field, values } => {
+            let field_word = word(field);
+            let cond = values
+                .iter()
+                .map(|v| format!("($__tag == {})", json_literal_to_nu(v)))
+                .collect::<Vec<_>>()
+                .join(" or ");
+            Ok(Expr::Raw(format!(
+                "do {{ let __v = $in; let __tag = ($__v | get --optional {field_word}); if {cond} {{ $__v | {inner_line} }} else {{ $__v }} }}"
+            )))
+        }
     }
 }
 

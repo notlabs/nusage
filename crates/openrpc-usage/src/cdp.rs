@@ -136,6 +136,11 @@ pub fn to_openrpc(cdp: &Value, domains: &[String]) -> Result<Value, Error> {
                     if let Some(desc) = ev.get("description").and_then(Value::as_str) {
                         entry.insert("description".into(), Value::String(desc.to_string()));
                     }
+                    let ev_schema = cdp_returns_to_schema(
+                        domain_name,
+                        ev.get("parameters").and_then(Value::as_array),
+                    );
+                    entry.insert("schema".into(), ev_schema);
                     events.push(Value::Object(entry));
                 }
             }

@@ -1,0 +1,860 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://notlabs.dev/domains/nusage/explain-report.schema.json",
+  "title": "Nusage Explain Report",
+  "description": "Versioned structured JSON report emitted by `nus explain`: Usage parse trace, token roles, value origins, explicit occurrences, diagnostics, declared dependencies, output/input/error contracts, wrapper protocol previews, and resumable drafts.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "argv",
+    "prefix_len",
+    "command",
+    "contract",
+    "editable",
+    "result",
+    "input",
+    "tokens",
+    "origins",
+    "occurrences",
+    "diagnostics",
+    "dependencies",
+    "overridden",
+    "fallbacks_applied",
+    "valid",
+    "pending",
+    "errors",
+    "warnings",
+    "refused",
+    "builtin",
+    "usage",
+    "draft"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "const": 1 },
+    "argv": {
+      "type": ["array", "null"],
+      "items": { "type": "string" }
+    },
+    "prefix_len": { "type": ["integer", "null"], "minimum": 0 },
+    "command": {
+      "type": ["array", "null"],
+      "items": { "type": "string" }
+    },
+    "contract": { "type": ["string", "null"] },
+    "editable": { "type": "boolean" },
+    "result": {
+      "oneOf": [
+        { "type": "null" },
+        { "$ref": "#/$defs/explain_result" }
+      ]
+    },
+    "input": {
+      "oneOf": [
+        { "type": "null" },
+        { "$ref": "#/$defs/explain_input" }
+      ]
+    },
+    "tokens": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/explain_token" }
+    },
+    "origins": { "$ref": "#/$defs/explain_origins" },
+    "occurrences": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/explain_occurrence" }
+    },
+    "diagnostics": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/explain_diagnostic" }
+    },
+    "dependencies": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/explain_dependency" }
+    },
+    "overridden": {
+      "oneOf": [
+        { "type": "null" },
+        { "type": "object", "additionalProperties": { "type": "string" } }
+      ]
+    },
+    "fallbacks_applied": { "type": "boolean" },
+    "valid": { "type": ["boolean", "null"] },
+    "pending": { "type": "array", "items": { "type": "string" } },
+    "errors": { "type": "array", "items": { "type": "string" } },
+    "warnings": { "type": "array", "items": { "type": "string" } },
+    "refused": { "type": ["string", "null"] },
+    "builtin": { "type": ["string", "null"] },
+    "usage": { "type": ["object", "null"] },
+    "draft": {
+      "oneOf": [
+        { "type": "null" },
+        { "$ref": "#/$defs/saved_draft" }
+      ]
+    },
+    "task": { "$ref": "#/$defs/task_identity" },
+    "mode": { "type": "string", "enum": ["wrapper"] },
+    "original_argv": { "type": "array", "items": { "type": "string" } },
+    "injected": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+    "wire": { "$ref": "#/$defs/wire_preview" },
+    "effect": { "$ref": "#/$defs/explain_effect" },
+    "requirements": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/requirement_spec" }
+    }
+  },
+  "$defs": {
+    "path_segment": {
+      "oneOf": [
+        { "type": "string" },
+        { "type": "integer", "minimum": 0 }
+      ]
+    },
+    "framing": {
+      "type": "string",
+      "enum": ["text", "json", "jsonl"]
+    },
+    "decoder": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["from"],
+          "additionalProperties": false,
+          "properties": {
+            "from": {
+              "type": "object",
+              "required": ["format", "objects"],
+              "additionalProperties": false,
+              "properties": {
+                "format": { "type": "string" },
+                "objects": { "type": "boolean" }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["pipeline"],
+          "additionalProperties": false,
+          "properties": {
+            "pipeline": { "type": "string" }
+          }
+        }
+      ]
+    },
+    "encoder": {
+      "oneOf": [
+        { "const": "raw" },
+        {
+          "type": "object",
+          "required": ["to"],
+          "additionalProperties": false,
+          "properties": {
+            "to": {
+              "type": "object",
+              "required": ["format", "lines"],
+              "additionalProperties": false,
+              "properties": {
+                "format": { "type": "string" },
+                "lines": { "type": "boolean" }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["pipeline"],
+          "additionalProperties": false,
+          "properties": {
+            "pipeline": { "type": "string" }
+          }
+        }
+      ]
+    },
+    "fill": {
+      "type": "object",
+      "required": ["path", "nullable"],
+      "additionalProperties": false,
+      "properties": {
+        "path": { "type": "array", "items": { "type": "string" } },
+        "nullable": { "type": "array", "items": { "type": "integer", "minimum": 0 } }
+      }
+    },
+    "conversion": {
+      "type": "object",
+      "required": ["path", "ty", "unit", "nullable", "tables"],
+      "additionalProperties": false,
+      "properties": {
+        "path": { "type": "array", "items": { "type": "string" } },
+        "ty": { "type": "string" },
+        "unit": { "type": ["string", "null"] },
+        "nullable": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+        "tables": { "type": "array", "items": { "type": "integer", "minimum": 0 } }
+      }
+    },
+    "error_matcher": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind", "code", "channel"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "exit_code" },
+            "code": { "type": "integer", "minimum": 0, "maximum": 255 },
+            "channel": { "type": "string", "enum": ["stdout", "stderr", "none"] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "status"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "http_status" },
+            "status": { "type": "integer", "minimum": 100, "maximum": 599 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "code"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "rpc_code" },
+            "code": { "type": "integer" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "status"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "grpc_status" },
+            "status": { "type": "string" }
+          }
+        }
+      ]
+    },
+    "structured_error": {
+      "type": "object",
+      "required": ["framing", "decoder", "fills", "conversions"],
+      "additionalProperties": false,
+      "properties": {
+        "schema": { "type": "string" },
+        "framing": { "$ref": "#/$defs/framing" },
+        "decoder": { "$ref": "#/$defs/decoder" },
+        "fills": { "type": "array", "items": { "$ref": "#/$defs/fill" } },
+        "conversions": { "type": "array", "items": { "$ref": "#/$defs/conversion" } }
+      }
+    },
+    "error_variant": {
+      "type": "object",
+      "required": ["tag", "payload_type"],
+      "additionalProperties": false,
+      "properties": {
+        "tag": { "type": "string" },
+        "doc": { "type": "string" },
+        "matcher": { "$ref": "#/$defs/error_matcher" },
+        "structured": { "$ref": "#/$defs/structured_error" },
+        "payload_type": { "type": "string" }
+      }
+    },
+    "explain_result": {
+      "type": "object",
+      "required": ["selected", "automatic", "alternatives", "errors"],
+      "additionalProperties": false,
+      "properties": {
+        "selected": { "type": ["string", "null"] },
+        "select": { "type": "string" },
+        "automatic": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "required": ["name", "args"],
+              "additionalProperties": false,
+              "properties": {
+                "name": { "type": "string" },
+                "args": { "type": "array", "items": { "type": "string" } }
+              }
+            }
+          ]
+        },
+        "automatic_error": { "type": "string" },
+        "alternatives": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "default",
+              "hide",
+              "select",
+              "help",
+              "media_type",
+              "framing",
+              "schema",
+              "ty",
+              "decoder",
+              "args"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "name": { "type": "string" },
+              "default": { "type": "boolean" },
+              "hide": { "type": "boolean" },
+              "select": { "type": ["string", "null"] },
+              "help": { "type": ["string", "null"] },
+              "media_type": { "type": ["string", "null"] },
+              "framing": { "$ref": "#/$defs/framing" },
+              "schema": { "type": ["string", "null"] },
+              "ty": { "type": ["string", "null"] },
+              "decoder": {
+                "oneOf": [
+                  { "type": "null" },
+                  { "$ref": "#/$defs/decoder" }
+                ]
+              },
+              "args": {
+                "type": ["array", "null"],
+                "items": { "type": "string" }
+              }
+            }
+          }
+        },
+        "errors": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/error_variant" }
+        }
+      }
+    },
+    "explain_input": {
+      "type": "object",
+      "required": ["name", "framing", "ty", "effective_ty", "required", "encoder"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string" },
+        "doc": { "type": "string" },
+        "media_type": { "type": "string" },
+        "framing": { "$ref": "#/$defs/framing" },
+        "schema": { "type": "string" },
+        "ty": { "type": "string" },
+        "effective_ty": { "type": "string" },
+        "required": { "type": "boolean" },
+        "encoder": { "$ref": "#/$defs/encoder" },
+        "via": { "type": "array", "items": { "type": "string" } },
+        "replaces": {
+          "type": "object",
+          "required": ["spec_ref", "var"],
+          "additionalProperties": false,
+          "properties": {
+            "spec_ref": { "type": "string" },
+            "var": { "type": "string" }
+          }
+        }
+      }
+    },
+    "explain_token_role": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": ["program", "separator", "restart", "external", "unread", "unknown"]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "name"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "type": "string", "enum": ["subcommand", "clause_separator"] },
+            "name": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "name", "spelling", "negated"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "flag" },
+            "name": { "type": "string" },
+            "spelling": { "type": "string" },
+            "negated": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "name", "values", "attached"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "value" },
+            "name": { "type": "string" },
+            "values": { "type": "array", "items": { "type": "string" } },
+            "attached": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "name", "values"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "arg" },
+            "name": { "type": "string" },
+            "values": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "name", "sigil", "values"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "sigil" },
+            "name": { "type": "string" },
+            "sigil": { "type": "string" },
+            "values": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "spelling"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "builtin" },
+            "spelling": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "ends"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "value_terminator" },
+            "ends": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "bound_as"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "unknown_flag" },
+            "bound_as": { "type": ["string", "null"] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "reason"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "refused" },
+            "reason": { "type": "string" }
+          }
+        }
+      ]
+    },
+    "explain_token": {
+      "type": "object",
+      "required": ["index", "text", "synthesized", "roles"],
+      "additionalProperties": false,
+      "properties": {
+        "index": { "type": "integer", "minimum": 0 },
+        "text": { "type": "string" },
+        "synthesized": { "type": "boolean" },
+        "roles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/explain_token_role" }
+        }
+      }
+    },
+    "explain_origin": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind", "tokens"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "type": "string", "enum": ["argv", "wrapper"] },
+            "tokens": { "type": "array", "items": { "type": "integer", "minimum": 0 } }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "type": "string", "enum": ["default", "default_missing", "unknown"] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "name"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "env" },
+            "name": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "selector", "when"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "default_if" },
+            "selector": { "type": "string" },
+            "when": { "type": ["string", "null"] }
+          }
+        }
+      ]
+    },
+    "origin_map": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": { "$ref": "#/$defs/explain_origin" }
+      }
+    },
+    "explain_origins": {
+      "type": "object",
+      "required": ["args", "flags"],
+      "additionalProperties": false,
+      "properties": {
+        "args": { "$ref": "#/$defs/origin_map" },
+        "flags": { "$ref": "#/$defs/origin_map" },
+        "clauses": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["args", "flags"],
+              "additionalProperties": false,
+              "properties": {
+                "args": { "$ref": "#/$defs/origin_map" },
+                "flags": { "$ref": "#/$defs/origin_map" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "explain_occurrence": {
+      "type": "object",
+      "required": ["path", "value", "occurrence", "tokens"],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "array",
+          "minItems": 2,
+          "items": { "$ref": "#/$defs/path_segment" }
+        },
+        "value": { "type": ["string", "null"] },
+        "owner": { "type": "array", "items": { "type": "string" } },
+        "occurrence": { "type": "integer", "minimum": 0 },
+        "tokens": { "type": "array", "items": { "type": "integer", "minimum": 0 } }
+      }
+    },
+    "diagnostic_provider": {
+      "type": "object",
+      "required": ["task", "lookup", "search"],
+      "additionalProperties": false,
+      "properties": {
+        "task": { "type": "string" },
+        "lookup": { "type": "string" },
+        "search": { "type": "boolean" }
+      }
+    },
+    "field_resolution": {
+      "type": "object",
+      "required": ["path", "value", "occurrence", "status"],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "array",
+          "minItems": 2,
+          "items": { "$ref": "#/$defs/path_segment" }
+        },
+        "owner": { "type": "array", "items": { "type": "string" } },
+        "value": { "type": ["string", "null"] },
+        "occurrence": { "type": "integer", "minimum": 0 },
+        "status": {
+          "type": "string",
+          "enum": [
+            "resolved",
+            "unknown_field",
+            "ambiguous_field",
+            "invalid_path",
+            "invalid_row",
+            "invalid_word",
+            "repeated_scalar",
+            "invalid_flag",
+            "invalid_type"
+          ]
+        },
+        "message": { "type": "string" }
+      }
+    },
+    "explain_diagnostic": {
+      "type": "object",
+      "required": ["code", "severity", "message", "tokens", "command"],
+      "additionalProperties": false,
+      "properties": {
+        "code": { "type": "string" },
+        "severity": { "type": "string", "enum": ["error", "warning", "pending", "info"] },
+        "message": { "type": "string" },
+        "tokens": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+        "command": { "type": ["array", "null"], "items": { "type": "string" } },
+        "path": {
+          "type": "array",
+          "minItems": 2,
+          "items": { "$ref": "#/$defs/path_segment" }
+        },
+        "occurrence": { "type": "integer", "minimum": 0 },
+        "owner": { "type": "array", "items": { "type": "string" } },
+        "value": { "type": "string" },
+        "expected": { "type": "string" },
+        "group": { "type": "string" },
+        "members": { "type": "array", "items": { "type": "string" } },
+        "prefix": { "type": "string" },
+        "names": { "type": "array", "items": { "type": "string" } },
+        "providers": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/diagnostic_provider" }
+        },
+        "fields": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/field_resolution" }
+        }
+      }
+    },
+    "explain_dependency": {
+      "type": "object",
+      "required": ["kind"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "type": "string" },
+        "path": {
+          "type": "array",
+          "minItems": 2,
+          "items": { "$ref": "#/$defs/path_segment" }
+        },
+        "owner": { "type": "array", "items": { "type": "string" } },
+        "source": { "type": "string" },
+        "group": { "type": "string" },
+        "members": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "saved_draft": {
+      "type": "object",
+      "required": ["version", "command", "fields", "contract", "parent", "id"],
+      "additionalProperties": false,
+      "properties": {
+        "version": { "const": 1 },
+        "command": { "type": "array", "items": { "type": "string" } },
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["path", "value"],
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "array",
+                "minItems": 2,
+                "items": { "$ref": "#/$defs/path_segment" }
+              },
+              "value": { "type": ["string", "null"] },
+              "owner": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        },
+        "contract": { "type": ["string", "null"] },
+        "parent": { "type": ["string", "null"] },
+        "id": { "type": "string" }
+      }
+    },
+    "task_identity": {
+      "type": "object",
+      "required": ["requested", "name", "aliases", "file"],
+      "additionalProperties": false,
+      "properties": {
+        "requested": { "type": "string" },
+        "name": { "type": "string" },
+        "aliases": { "type": "array", "items": { "type": "string" } },
+        "file": { "type": ["string", "null"] }
+      }
+    },
+    "auth": {
+      "oneOf": [
+        { "type": "string", "enum": ["bearer", "basic"] },
+        {
+          "type": "object",
+          "required": ["header"],
+          "additionalProperties": false,
+          "properties": { "header": { "type": "string" } }
+        },
+        {
+          "type": "object",
+          "required": ["query"],
+          "additionalProperties": false,
+          "properties": { "query": { "type": "string" } }
+        },
+        {
+          "type": "object",
+          "required": ["other"],
+          "additionalProperties": false,
+          "properties": { "other": { "type": "string" } }
+        }
+      ]
+    },
+    "wire_body": {
+      "type": "object",
+      "required": ["required"],
+      "additionalProperties": false,
+      "properties": {
+        "media": { "type": "string" },
+        "wire": { "type": "string" },
+        "ty": { "type": "string" },
+        "required": { "type": "boolean" }
+      }
+    },
+    "wire_preview": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["protocol", "method", "path", "resolved_path"],
+          "additionalProperties": false,
+          "properties": {
+            "protocol": { "const": "http" },
+            "method": { "type": "string" },
+            "base": { "type": "string" },
+            "path": { "type": "string" },
+            "resolved_path": { "type": "string" },
+            "query": { "type": "object" },
+            "headers": { "type": "object" },
+            "cookies": { "type": "object" },
+            "body": { "$ref": "#/$defs/wire_body" },
+            "auths": { "type": "array", "items": { "$ref": "#/$defs/auth" } }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["protocol", "operation"],
+          "additionalProperties": false,
+          "properties": {
+            "protocol": { "const": "graphql" },
+            "endpoint": { "type": "string" },
+            "operation": { "type": "string" },
+            "field": { "type": "string" },
+            "document": { "type": "string" },
+            "variables": { "type": "object" },
+            "body": { "$ref": "#/$defs/wire_body" },
+            "auths": { "type": "array", "items": { "$ref": "#/$defs/auth" } }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["protocol", "transport", "framing", "method", "param_structure", "notification"],
+          "additionalProperties": false,
+          "properties": {
+            "protocol": { "const": "rpc" },
+            "transport": { "type": "string", "enum": ["http", "stdio", "ws"] },
+            "endpoint": { "type": "string" },
+            "command": { "type": "string" },
+            "args": { "type": "array", "items": { "type": "string" } },
+            "framing": { "type": "string", "enum": ["ndjson", "content-length"] },
+            "method": { "type": "string" },
+            "param_structure": { "type": "string", "enum": ["by-name", "by-position"] },
+            "notification": { "type": "boolean" },
+            "params": { "type": "object" },
+            "body": { "$ref": "#/$defs/wire_body" },
+            "auths": { "type": "array", "items": { "$ref": "#/$defs/auth" } }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["protocol", "transport", "op"],
+          "additionalProperties": false,
+          "properties": {
+            "protocol": { "const": "mcp" },
+            "transport": { "type": "string", "enum": ["stdio", "http", "webmcp"] },
+            "endpoint": { "type": "string" },
+            "command": { "type": "string" },
+            "args": { "type": "array", "items": { "type": "string" } },
+            "op": {
+              "type": "string",
+              "enum": [
+                "tool",
+                "resources_list",
+                "resource_templates_list",
+                "resource_read",
+                "prompts_list",
+                "prompt"
+              ]
+            },
+            "target": { "type": "string" },
+            "uri": {},
+            "arguments": { "type": "object" },
+            "body": { "$ref": "#/$defs/wire_body" },
+            "auths": { "type": "array", "items": { "$ref": "#/$defs/auth" } }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "protocol",
+            "reflection",
+            "service",
+            "method",
+            "request",
+            "response",
+            "streaming"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "protocol": { "const": "grpc" },
+            "endpoint": { "type": "string" },
+            "descriptor": { "type": "string" },
+            "reflection": { "type": "boolean" },
+            "service": { "type": "string" },
+            "method": { "type": "string" },
+            "request": { "type": "string" },
+            "response": { "type": "string" },
+            "streaming": { "type": "string", "enum": ["unary", "server", "client", "bidi"] },
+            "fields": { "type": "object" },
+            "body": { "$ref": "#/$defs/wire_body" },
+            "auths": { "type": "array", "items": { "$ref": "#/$defs/auth" } }
+          }
+        }
+      ]
+    },
+    "explain_effect": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["pure", "read", "write", "delegate", "observe", "mutate", "unknown"]
+        },
+        "authority": { "type": "string" },
+        "reads": { "type": "array", "items": { "type": "string" } },
+        "writes": { "type": "array", "items": { "type": "string" } },
+        "usage_effect": { "type": "string" }
+      }
+    },
+    "requirement_spec": {
+      "type": "object",
+      "required": ["capability", "line"],
+      "additionalProperties": false,
+      "properties": {
+        "capability": { "type": "string" },
+        "env": { "type": "string" },
+        "help": { "type": "string" },
+        "hide": { "type": "boolean" },
+        "line": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

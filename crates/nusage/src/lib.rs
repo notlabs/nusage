@@ -10,10 +10,12 @@ mod binding;
 mod calls;
 pub mod cli;
 pub mod cli_clients;
+mod client_common;
 pub mod commands;
 mod common;
 mod conform;
 mod explain;
+pub mod extract;
 mod http;
 mod inspect;
 mod interpret;
@@ -24,9 +26,11 @@ mod modules;
 mod nu;
 mod observe;
 mod plan;
+pub mod plugin_cmd;
 mod prelude;
 mod protocol;
 mod route;
+mod script_contract;
 mod shim;
 mod switch_overlay;
 mod task;
@@ -35,8 +39,14 @@ mod validate;
 
 use std::path::{Path, PathBuf};
 
+pub use explain::{
+    DiagnosticProvider, Draft, EXPLAIN_REPORT_SCHEMA_VERSION, ExplainAlternative, ExplainAutomatic,
+    ExplainClauseOrigins, ExplainDependency, ExplainDiagnostic, ExplainEffect, ExplainInput,
+    ExplainOccurrence, ExplainOrigin, ExplainOrigins, ExplainReport, ExplainResult, ExplainToken,
+    ExplainTokenRole, FieldResolution, Occurrence, SavedDraft, TaskIdentity, WireBody, WirePreview,
+};
 pub use inspect::inspect;
-pub use interpret::{Parsed, interpret, parse, parse_with_context, route};
+pub use interpret::{Parsed, interpret, interpret_inline, parse, parse_with_context, route};
 pub use nusage_nu::plan::{
     AnalysisKind, EffectStatus, MiseContext, MiseContextKind, MiseTaskContext, MiseTool,
     PLAN_REPORT_SCHEMA_VERSION, PipelineInput,
@@ -108,7 +118,9 @@ fn render(
     let module = match &assembled.source {
         Source::Scripts { .. } => shim::module(&tree, &base),
         Source::Binary if tree.service.is_some() => http::module(&tree, completion_spec),
-        Source::Binary if tree.protocol.is_some() => protocol::module(&tree, completion_spec),
+        Source::Binary if tree.protocol.is_some() => {
+            protocol::module(&tree, completion_spec, &base)
+        }
         Source::Binary => binary::module(&tree, completion_spec),
     }
     .map_err(|err| Diagnostic::new(source, err.to_string()))?;
@@ -196,13 +208,6 @@ pub fn check_script_with_context(
 ) -> Result<(), Diagnostic> {
     let abs = std::path::absolute(script)
         .map_err(|err| Diagnostic::new(script, format!("cannot resolve path: {err}")))?;
-    let abs = if abs.is_dir() {
-        abs.join("mod.nu")
-    } else {
-        abs
-    };
-    let source = std::fs::read_to_string(&abs)
-        .map_err(|err| Diagnostic::new(&abs, format!("cannot read: {err}")))?;
 
     let mut nu_lib_dirs: Vec<PathBuf> = Vec::new();
     match explicit_nu_lib_dirs {
@@ -218,17 +223,82 @@ pub fn check_script_with_context(
         }
     }
 
+    let targets = if abs.is_dir() {
+        let root_mod = abs.join("mod.nu");
+        if !root_mod.is_file() {
+            vec![root_mod]
+        } else {
+            let mut scripts = Vec::new();
+            collect_tree_scripts(&abs, &mut scripts)?;
+            scripts
+        }
+    } else {
+        vec![abs.clone()]
+    };
+
+    let mut failures: Vec<Diagnostic> = Vec::new();
+    for target in &targets {
+        if let Err(diag) = check_script_file(target, specs, &nu_lib_dirs, spec_context) {
+            failures.push(diag);
+        }
+    }
+
+    match failures.len() {
+        0 => Ok(()),
+        1 => Err(failures.into_iter().next().unwrap()),
+        _ => {
+            let mut msg = String::from("script check failed:");
+            for diag in failures {
+                msg.push_str("\n  ");
+                msg.push_str(&diag.to_string().replace('\n', "\n  "));
+            }
+            Err(Diagnostic::new(&abs, msg))
+        }
+    }
+}
+
+fn collect_tree_scripts(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Diagnostic> {
+    out.push(dir.join("mod.nu"));
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|err| Diagnostic::new(dir, format!("cannot list: {err}")))?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .collect();
+    entries.sort();
+    for entry in entries {
+        if entry.is_file() {
+            let is_nu = entry.extension().and_then(|e| e.to_str()) == Some("nu");
+            let is_mod = entry.file_name().and_then(|n| n.to_str()) == Some("mod.nu");
+            if is_nu && !is_mod {
+                out.push(entry);
+            }
+        } else if entry.is_dir() && entry.join("mod.nu").is_file() {
+            collect_tree_scripts(&entry, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_script_file(
+    abs: &Path,
+    specs: &[PathBuf],
+    nu_lib_dirs: &[PathBuf],
+    spec_context: Option<&nusage_spec::SpecContext>,
+) -> Result<(), Diagnostic> {
+    let source = std::fs::read_to_string(abs)
+        .map_err(|err| Diagnostic::new(abs, format!("cannot read: {err}")))?;
+
     let mut findings: Vec<String> = Vec::new();
-    let mut check_src = source.clone();
-    if calls::names_nusage(&source) {
+    let error_diags = if calls::names_nusage(&source) {
         let analysis = prelude::analyze_with_context(
-            &abs,
+            abs,
             &source,
             &nusage_spec::Texts::new(),
             specs,
-            Some(&nu_lib_dirs),
+            Some(nu_lib_dirs),
             spec_context,
         )?;
+        let header_failed = analysis.header.is_some();
+        let modules_failed = analysis.modules.is_some();
         if let Some(header) = analysis.header {
             findings.push(format!("header: {header}"));
         }
@@ -242,39 +312,67 @@ pub fn check_script_with_context(
                 + 1;
             findings.push(format!("line {line}: {}", call_finding.message));
         }
-        check_src = match source.split_once('\n') {
-            Some((_, rest)) => format!("{}\n{rest}", analysis.line),
-            None => analysis.line,
-        };
-    } else if calls::has_script_parent(&abs) {
-        let (root, path) = calls::place_in_tree(&abs)?;
-        declared(
-            &root,
-            &path,
-            &nusage_spec::Texts::new(),
-            spec_context.unwrap_or(&SpecContext::default()),
-            &mut Vec::new(),
-        )?;
-    }
-
-    let mut catalog = nusage_nu::plan::EffectCatalog::with_defaults();
-    for spec_path in specs {
-        catalog.load_spec_file(spec_path);
-    }
-
-    let error_diags = nusage_nu::plan::check_script_errors_with_header(
-        &check_src,
-        &source,
-        Some(&abs),
-        &nu_lib_dirs,
-        &catalog,
-    );
+        for syntax_err in analysis.syntax_errors {
+            if syntax_err.line == 1 && (header_failed || modules_failed) {
+                continue;
+            }
+            findings.push(format!(
+                "line {} [{}]: {}",
+                syntax_err.line, syntax_err.code, syntax_err.message
+            ));
+        }
+        analysis.error_diagnostics
+    } else {
+        if calls::has_script_parent(abs) {
+            let (root, path) = calls::place_in_tree(abs)?;
+            declared(
+                &root,
+                &path,
+                &nusage_spec::Texts::new(),
+                spec_context.unwrap_or(&SpecContext::default()),
+                &mut Vec::new(),
+            )?;
+        }
+        let no_extra = nusage_nu::UsageCheckFields::default();
+        let mut catalog = nusage_nu::plan::EffectCatalog::with_defaults();
+        for spec_path in specs {
+            catalog.load_spec_file(spec_path);
+        }
+        let static_analysis =
+            nusage_nu::plan::analyze_script_static(&nusage_nu::plan::StaticScriptCheck {
+                parse_source: &source,
+                header_source: &source,
+                file: Some(abs),
+                nu_lib_dirs,
+                catalog: &catalog,
+                has_synthetic_prelude: false,
+                check_closed_usage: false,
+                extra_usage: &no_extra,
+                output_handlers: Vec::new(),
+                collect_calls: false,
+            });
+        for syntax_err in static_analysis.syntax_errors {
+            findings.push(format!(
+                "line {} [{}]: {}",
+                syntax_err.line, syntax_err.code, syntax_err.message
+            ));
+        }
+        static_analysis.error_diagnostics
+    };
     for diag in error_diags {
         if diag.level == "error" {
             findings.push(format!(
                 "line {} [{}]: {}",
                 diag.line, diag.code, diag.message
             ));
+        } else if diag.level == "warn" {
+            eprintln!(
+                "warning: {}: line {} [{}]: {}",
+                abs.display(),
+                diag.line,
+                diag.code,
+                diag.message
+            );
         }
     }
 
@@ -282,7 +380,7 @@ pub fn check_script_with_context(
         Ok(())
     } else {
         Err(Diagnostic::new(
-            &abs,
+            abs,
             format!("script check failed:\n  {}", findings.join("\n  ")),
         ))
     }
@@ -394,10 +492,15 @@ fn prelude_with_context(
 /// Serve Nushell's language server for the scripts nusage runs, on standard input and output: `nu --lsp`, with `args` after it, sees a script whose shebang names `nus` with the line [`prelude`] writes in place of its first.
 /// The exit code is Nushell's.
 pub fn lsp(args: &[String]) -> std::io::Result<i32> {
-    lsp::serve(args)
+    lsp::serve_with_specs(args, &[])
 }
 
-/// Run as `nu`, as a command wrapper standing in Nushell's place starts it: `nu --lsp` is nusage's language server, through kakehashi when it is on PATH, and anything else is `nu` itself.
+/// [`lsp`], pre-loading additional `.usage.kdl` error-catalog spec files into the language server's static analysis.
+pub fn lsp_with_specs(args: &[String], specs: &[PathBuf]) -> std::io::Result<i32> {
+    lsp::serve_with_specs(args, specs)
+}
+
+/// Run as `nu` with nusage: a command (`-c`) or a script file with a header, `$mise` or a typed call runs as [`interpret_inline`] and [`interpret`] run it, under Nushell's own flags, `--lsp` is nusage's language server, through kakehashi when it is on PATH, and anything else is `nu` itself.
 /// The exit code is what ran's.
 pub fn nu(args: &[String]) -> std::io::Result<i32> {
     nu::run(args)
@@ -423,15 +526,35 @@ fn model_with_context(
     http: Option<&Path>,
     context: &SpecContext,
 ) -> Result<String, Diagnostic> {
+    let json = model_value_with_context(source, overlays, http, context)?;
+    Ok(nusage_nu::nuon(&nu_value(json)))
+}
+
+fn model_json_with_context(
+    source: &Path,
+    overlays: &[PathBuf],
+    http: Option<&Path>,
+    context: &SpecContext,
+) -> Result<String, Diagnostic> {
+    let json = model_value_with_context(source, overlays, http, context)?;
+    serde_json::to_string_pretty(&json)
+        .map_err(|err| Diagnostic::new(source, format!("the model does not serialize: {err}")))
+}
+
+fn model_value_with_context(
+    source: &Path,
+    overlays: &[PathBuf],
+    http: Option<&Path>,
+    context: &SpecContext,
+) -> Result<serde_json::Value, Diagnostic> {
     let assembled = if source.extension().is_some_and(|ext| ext == "kdl") && source.is_file() {
         explain::wrapper::model_declarations(source, overlays, http, context)?
     } else {
         declarations(source, overlays, http, context)?
     };
     let tree = nusage_model::model_with_context(&assembled, Some(context))?;
-    let json = serde_json::to_value(&tree)
-        .map_err(|err| Diagnostic::new(source, format!("the model does not serialize: {err}")))?;
-    Ok(nusage_nu::nuon(&nu_value(json)))
+    serde_json::to_value(&tree)
+        .map_err(|err| Diagnostic::new(source, format!("the model does not serialize: {err}")))
 }
 
 /// A JSON value as a Nushell one, for printing as NUON.

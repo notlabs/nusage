@@ -3,7 +3,7 @@
 //! A merge can involve fragments, and reading a spec as an executable command tree could expand includes or run mounts.
 
 use indexmap::IndexMap;
-use usage::kdl::{KdlDocument, KdlNode};
+use usage::kdl::{KdlDocument, KdlEntry, KdlNode, KdlNodeFormat};
 
 /// Merge two edits of the same KDL document, preserving the spelling of untouched nodes.
 /// Reject conflicts and ambiguous identities without producing partial KDL.
@@ -45,6 +45,25 @@ fn pick<T: PartialEq>(base: T, left: T, right: T) -> Option<T> {
 // In singleton directives like version, the value isn't part of the identity.
 fn key(node: &KdlNode) -> Result<String, String> {
     let kind = node.name().value();
+    match kind {
+        "include" => {
+            if let Some(file) = node
+                .get("file")
+                .or_else(|| node.get(0))
+                .and_then(|v| v.as_string())
+            {
+                return Ok(format!("include {file}"));
+            }
+            return Ok(kind.to_owned());
+        }
+        "mount" => {
+            if let Some(run) = node.get("run").and_then(|v| v.as_string()) {
+                return Ok(format!("mount {run}"));
+            }
+            return Ok(kind.to_owned());
+        }
+        _ => {}
+    }
     let Some(value) = node.get(0).and_then(|v| v.as_string()) else {
         return Ok(kind.to_owned());
     };
@@ -60,9 +79,18 @@ fn key(node: &KdlNode) -> Result<String, String> {
             Ok(format!("arg {}", arg.name))
         }
         "complete" => Ok(format!("complete {}", value.to_lowercase())),
-        "cmd" | "output" | "choice" | "example" | "alias" | "clause" => {
-            Ok(format!("{kind} {value}"))
-        }
+        "cmd"
+        | "output"
+        | "choice"
+        | "example"
+        | "alias"
+        | "clause"
+        | "group"
+        | "flagset"
+        | "use"
+        | "env"
+        | crate::errors::NODE
+        | crate::require::NODE => Ok(format!("{kind} {value}")),
         _ => Ok(kind.to_owned()),
     }
 }
@@ -136,10 +164,8 @@ fn document(
     Ok(result)
 }
 
-fn node(base: &KdlNode, left: &KdlNode, right: &KdlNode) -> Result<KdlNode, String> {
-    // Whitespace before the opening brace belongs to the block. Adding a
-    // completer to a leaf can coincide with an upstream help text change.
-    let header = |node: &KdlNode| {
+fn merge_header(base: &KdlNode, left: &KdlNode, right: &KdlNode) -> Result<KdlNode, String> {
+    let strip = |node: &KdlNode| {
         let mut header = node.clone();
         header.clear_children();
         if let Some(fmt) = header.format_mut() {
@@ -147,8 +173,147 @@ fn node(base: &KdlNode, left: &KdlNode, right: &KdlNode) -> Result<KdlNode, Stri
         }
         header
     };
-    let mut merged =
-        pick(header(base), header(left), header(right)).ok_or("conflicting headers")?;
+    let (b_hdr, l_hdr, r_hdr) = (strip(base), strip(left), strip(right));
+    if let Some(selected) = pick(b_hdr, l_hdr, r_hdr) {
+        return Ok(selected);
+    }
+
+    let name = pick(base.name(), left.name(), right.name())
+        .ok_or("conflicting node names")?
+        .clone();
+    let ty = pick(base.ty(), left.ty(), right.ty())
+        .ok_or("conflicting node type annotations")?
+        .cloned();
+
+    fn pos(node: &KdlNode) -> Vec<&KdlEntry> {
+        node.entries()
+            .iter()
+            .filter(|e| e.name().is_none())
+            .collect()
+    }
+    let (b_pos, l_pos, r_pos) = (pos(base), pos(left), pos(right));
+    let merged_pos: Vec<KdlEntry> = if let Some(selected) = pick(&b_pos, &l_pos, &r_pos) {
+        selected.iter().map(|e| (*e).clone()).collect()
+    } else if b_pos.len() == l_pos.len() && l_pos.len() == r_pos.len() {
+        let mut out = Vec::with_capacity(b_pos.len());
+        for ((be, le), re) in b_pos.iter().zip(&l_pos).zip(&r_pos) {
+            if let Some(selected) = pick(*be, *le, *re) {
+                out.push(selected.clone());
+                continue;
+            }
+            let merged_ty = pick(be.ty(), le.ty(), re.ty())
+                .ok_or("conflicting argument type annotations")?
+                .cloned();
+            let merged_val = pick(be.value(), le.value(), re.value())
+                .ok_or("conflicting positional arguments")?;
+            let mut entry = if merged_val == le.value() {
+                (*le).clone()
+            } else {
+                (*re).clone()
+            };
+            match merged_ty {
+                Some(ty) => entry.set_ty(ty),
+                None => {
+                    let fmt = entry.format().cloned();
+                    entry = KdlEntry::new(merged_val.clone());
+                    if let Some(fmt) = fmt {
+                        entry.set_format(fmt);
+                    }
+                }
+            }
+            out.push(entry);
+        }
+        out
+    } else {
+        return Err("conflicting positional arguments".into());
+    };
+
+    fn props_of(node: &KdlNode) -> Result<IndexMap<&str, &KdlEntry>, String> {
+        let mut map = IndexMap::new();
+        for entry in node.entries() {
+            if let Some(prop) = entry.name() {
+                let k = prop.value();
+                if map.insert(k, entry).is_some() {
+                    return Err(format!("ambiguous duplicate property `{k}`"));
+                }
+            }
+        }
+        Ok(map)
+    }
+    let (b_props, l_props, r_props) = (props_of(base)?, props_of(left)?, props_of(right)?);
+    let mut prop_order = Vec::new();
+    let mut remaining = r_props.keys();
+    for k in l_props.keys() {
+        if r_props.contains_key(k) {
+            for earlier in remaining.by_ref().take_while(|other| *other != k) {
+                if l_props.contains_key(earlier) {
+                    return Err(format!(
+                        "conflicting property order of `{earlier}` and `{k}`"
+                    ));
+                }
+                prop_order.push(*earlier);
+            }
+        }
+        prop_order.push(*k);
+    }
+    prop_order.extend(remaining.copied());
+
+    let mut merged_props = Vec::new();
+    for k in prop_order {
+        let selected = pick(
+            b_props.get(k).copied(),
+            l_props.get(k).copied(),
+            r_props.get(k).copied(),
+        )
+        .ok_or_else(|| format!("conflicting property `{k}`"))?;
+        if let Some(entry) = selected {
+            merged_props.push(entry.clone());
+        }
+    }
+
+    let mut merged = KdlNode::new(name);
+    if let Some(ty) = ty {
+        merged.set_ty(ty);
+    }
+    let fmt_of = |node: &KdlNode| node.format().cloned().unwrap_or_default();
+    let (bf, lf, rf) = (fmt_of(base), fmt_of(left), fmt_of(right));
+    let merged_fmt = KdlNodeFormat {
+        leading: pick(bf.leading, lf.leading, rf.leading)
+            .ok_or("conflicting leading comments or indentation")?,
+        before_ty_name: pick(bf.before_ty_name, lf.before_ty_name, rf.before_ty_name)
+            .ok_or("conflicting formatting")?,
+        after_ty_name: pick(bf.after_ty_name, lf.after_ty_name, rf.after_ty_name)
+            .ok_or("conflicting formatting")?,
+        after_ty: pick(bf.after_ty, lf.after_ty, rf.after_ty).ok_or("conflicting formatting")?,
+        before_children: String::new(),
+        before_terminator: pick(
+            bf.before_terminator,
+            lf.before_terminator,
+            rf.before_terminator,
+        )
+        .ok_or("conflicting formatting")?,
+        terminator: pick(bf.terminator, lf.terminator, rf.terminator)
+            .ok_or("conflicting node terminators")?,
+        trailing: pick(bf.trailing, lf.trailing, rf.trailing)
+            .ok_or("conflicting trailing comments")?,
+    };
+    merged.set_format(merged_fmt);
+
+    for mut entry in merged_pos.into_iter().chain(merged_props) {
+        if let Some(fmt) = entry.format_mut()
+            && fmt.leading.is_empty()
+        {
+            fmt.leading = " ".into();
+        }
+        merged.push(entry);
+    }
+    Ok(merged)
+}
+
+fn node(base: &KdlNode, left: &KdlNode, right: &KdlNode) -> Result<KdlNode, String> {
+    // Whitespace before the opening brace belongs to the block. Adding a
+    // completer to a leaf can coincide with an upstream help text change.
+    let mut merged = merge_header(base, left, right)?;
     let before = |node: &KdlNode| node.format().map(|f| f.before_children.clone());
     if let Some(fmt) = merged.format_mut() {
         fmt.before_children = pick(before(base), before(left), before(right))
@@ -276,5 +441,63 @@ echo '}'
         );
         assert!(merge_kdl("", "cmd a", "cmd b").is_err());
         assert!(merge_kdl("", "", "cmd a {").is_err());
+    }
+
+    #[test]
+    fn merges_multiple_errors_requires_groups_includes_and_mounts() {
+        let base = r#"name "demo"
+include file="a.kdl"
+include file="b.kdl"
+mount run="tool tasks"
+mount run="tool plugins"
+group "fmt" "--json" "--yaml"
+group "mode" "--fast" "--safe"
+nusage-require "network"
+nusage-require "credential:github" env="GH_TOKEN"
+nusage-error "NotFound" code=2
+nusage-error "Denied" code=3
+"#;
+        let left = base.replace("code=2", "code=2 channel=\"stderr\"").replace(
+            "include file=\"b.kdl\"\n",
+            "include file=\"b.kdl\"\ninclude file=\"c.kdl\"\n",
+        );
+        let right = base
+            .replace("env=\"GH_TOKEN\"", "env=\"GITHUB_TOKEN\"")
+            .replace(
+                "group \"mode\" \"--fast\" \"--safe\"",
+                "group \"mode\" \"--fast\" \"--safe\" required=#true",
+            );
+        let merged = merge_kdl(base, &left, &right).unwrap();
+        assert!(merged.contains("code=2 channel=\"stderr\""), "{merged}");
+        assert!(merged.contains("include file=\"c.kdl\""), "{merged}");
+        assert!(merged.contains("env=\"GITHUB_TOKEN\""), "{merged}");
+        assert!(
+            merged.contains("group \"mode\" \"--fast\" \"--safe\" required=#true"),
+            "{merged}"
+        );
+    }
+
+    #[test]
+    fn merges_independent_header_edits_on_same_node() {
+        let base = "cmd \"list\" help=\"Old\" {\n    flag \"--limit <n>\" help=\"Max\" default=\"10\"\n}\n";
+        let left = "cmd \"list\" help=\"New\" {\n    flag \"-l --limit <n>\" help=\"Max items\" default=\"10\"\n}\n";
+        let right = "cmd \"list\" help=\"Old\" effect=\"read\" {\n    flag (int)\"--limit <n>\" help=\"Max\" default=\"20\"\n}\n";
+        let merged = merge_kdl(base, left, right).unwrap();
+        assert!(
+            merged.contains("cmd \"list\" help=\"New\" effect=\"read\""),
+            "{merged}"
+        );
+        assert!(
+            merged.contains("flag (int)\"-l --limit <n>\" help=\"Max items\" default=\"20\""),
+            "{merged}"
+        );
+
+        // Conflicting edits to the same property are still rejected.
+        let conflict = merge_kdl(
+            base,
+            &base.replace("default=\"10\"", "default=\"20\""),
+            &base.replace("default=\"10\"", "default=\"30\""),
+        );
+        assert!(conflict.is_err());
     }
 }

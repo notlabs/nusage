@@ -5,6 +5,7 @@
 //! Persistent stdio and WebSocket transports run a background reader task that routes responses by `id` (enabling concurrent multiplexed requests) while capturing every server-pushed notification in a sequence-numbered ring buffer + broadcast channel (`events`, `wait_event`, `call_streaming`, and live subscriptions).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -117,6 +118,14 @@ pub struct StreamedCall {
     pub result: Value,
 }
 
+/// One incremental item yielded by a streaming JSON-RPC 2.0 request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RpcStreamItem {
+    Event(RpcEvent),
+    Result { result: Value },
+}
+
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, Error>>>>>;
 type CloseHook = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
@@ -132,15 +141,26 @@ pub struct RpcConnection {
     alive: Arc<AtomicBool>,
     killer: CloseHook,
     omit_jsonrpc: bool,
+    request_timeout: Option<Duration>,
 }
 
 impl RpcConnection {
-    fn spawn_stdio(command: &str, args: &[String], framing: Framing) -> Result<Self, Error> {
+    fn spawn_stdio(
+        command: &str,
+        args: &[String],
+        framing: Framing,
+        cwd: Option<&Path>,
+        request_timeout: Option<Duration>,
+    ) -> Result<Self, Error> {
         let mut cmd = Command::new(command);
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
         let mut child = cmd.spawn()?;
         let mut stdin = child
             .stdin
@@ -231,6 +251,7 @@ impl RpcConnection {
             alive,
             killer: Arc::new(Mutex::new(Some(killer))),
             omit_jsonrpc: false,
+            request_timeout,
         })
     }
 
@@ -238,6 +259,8 @@ impl RpcConnection {
         url: &str,
         headers: &BTreeMap<String, String>,
         omit_jsonrpc: bool,
+        connect_timeout: Duration,
+        request_timeout: Option<Duration>,
     ) -> Result<Self, Error> {
         let mut req = url
             .into_client_request()
@@ -249,9 +272,20 @@ impl RpcConnection {
                 .map_err(|e| Error::Invalid(e.to_string()))?;
             req.headers_mut().insert(name, val);
         }
-        let (stream, _) = tokio_tungstenite::connect_async(req)
-            .await
-            .map_err(|e| Error::Ws(e.to_string()))?;
+        let (stream, _) = tokio::time::timeout(
+            connect_timeout,
+            tokio_tungstenite::connect_async(req),
+        )
+        .await
+        .map_err(|_| {
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "timed out connecting to JSON-RPC WebSocket `{url}` after {connect_timeout:?}"
+                ),
+            ))
+        })?
+        .map_err(|e| Error::Ws(e.to_string()))?;
         let (mut sink, mut source) = stream.split();
 
         let (outbound, mut out_rx) = mpsc::unbounded_channel::<Value>();
@@ -341,6 +375,7 @@ impl RpcConnection {
             alive,
             killer: Arc::new(Mutex::new(Some(killer))),
             omit_jsonrpc: omit_jsonrpc || is_cdp_ws_url(url),
+            request_timeout,
         })
     }
 
@@ -357,12 +392,24 @@ impl RpcConnection {
         self.event_tx.subscribe()
     }
 
-    /// Send a JSON-RPC request and await its matched response.
+    /// Send a JSON-RPC request and await its matched response (bounded by the connection's request timeout).
     pub async fn request(
         &self,
         method: &str,
         params: Value,
         session_id: Option<&str>,
+    ) -> Result<Value, Error> {
+        self.request_with_timeout(method, params, session_id, self.request_timeout)
+            .await
+    }
+
+    /// Send a JSON-RPC request and await its matched response with an explicit optional timeout.
+    pub async fn request_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+        timeout: Option<Duration>,
     ) -> Result<Value, Error> {
         if !self.is_alive() {
             return Err(Error::Io(std::io::Error::new(
@@ -382,7 +429,20 @@ impl RpcConnection {
                 "JSON-RPC outbound channel closed",
             )));
         }
-        rx.await.map_err(|_| {
+        let response = match timeout {
+            Some(dur) => match tokio::time::timeout(dur, rx).await {
+                Ok(res) => res,
+                Err(_) => {
+                    self.pending.lock().await.remove(&id);
+                    return Err(Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("JSON-RPC request `{method}` timed out after {dur:?}"),
+                    )));
+                }
+            },
+            None => rx.await,
+        };
+        response.map_err(|_| {
             Error::Io(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "JSON-RPC connection closed before response arrived",
@@ -397,9 +457,21 @@ impl RpcConnection {
         params: Value,
         session_id: Option<&str>,
     ) -> Result<StreamedCall, Error> {
+        self.request_streaming_with_timeout(method, params, session_id, self.request_timeout)
+            .await
+    }
+
+    /// Send a JSON-RPC request and capture all server notifications emitted while it runs, bounded by an explicit optional timeout.
+    pub async fn request_streaming_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> Result<StreamedCall, Error> {
         let mut rx = self.subscribe();
         let start_seq = self.current_seq();
-        let req_fut = self.request(method, params, session_id);
+        let req_fut = self.request_with_timeout(method, params, session_id, timeout);
         tokio::pin!(req_fut);
 
         let mut collected = Vec::new();
@@ -432,6 +504,86 @@ impl RpcConnection {
             events: collected,
             result,
         })
+    }
+
+    /// Send a JSON-RPC request and stream server notifications followed by the final result incrementally over a bounded channel without unbounded buffering.
+    pub fn request_streaming_channel(
+        &self,
+        method: String,
+        params: Value,
+        session_id: Option<String>,
+        timeout: Option<Duration>,
+    ) -> mpsc::Receiver<Result<RpcStreamItem, Error>> {
+        let conn = self.clone();
+        let (tx, rx) = mpsc::channel(64);
+        tokio::spawn(async move {
+            let mut sub = conn.subscribe();
+            let start_seq = conn.current_seq();
+            let req_fut =
+                conn.request_with_timeout(&method, params, session_id.as_deref(), timeout);
+            tokio::pin!(req_fut);
+
+            let result = loop {
+                tokio::select! {
+                    res = &mut req_fut => break res,
+                    ev = sub.recv() => {
+                        match ev {
+                            Ok(event) if event.seq > start_seq => {
+                                if session_id.as_deref().is_none_or(|sid| event.session_id.as_deref() == Some(sid))
+                                    && tx.send(Ok(RpcStreamItem::Event(event))).await.is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                let _ = tx
+                                    .send(Err(Error::Io(std::io::Error::other(format!(
+                                        "JSON-RPC stream lagged and skipped {skipped} notifications"
+                                    )))))
+                                    .await;
+                                return;
+                            }
+                            Ok(_) | Err(broadcast::error::RecvError::Closed) => {}
+                        }
+                    }
+                }
+            };
+            loop {
+                match sub.try_recv() {
+                    Ok(event) => {
+                        if event.seq > start_seq
+                            && session_id
+                                .as_deref()
+                                .is_none_or(|sid| event.session_id.as_deref() == Some(sid))
+                            && tx.send(Ok(RpcStreamItem::Event(event))).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                        let _ = tx
+                            .send(Err(Error::Io(std::io::Error::other(format!(
+                                "JSON-RPC stream lagged and skipped {skipped} notifications"
+                            )))))
+                            .await;
+                        return;
+                    }
+                    Err(
+                        broadcast::error::TryRecvError::Empty
+                        | broadcast::error::TryRecvError::Closed,
+                    ) => break,
+                }
+            }
+            match result {
+                Ok(val) => {
+                    let _ = tx.send(Ok(RpcStreamItem::Result { result: val })).await;
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(err)).await;
+                }
+            }
+        });
+        rx
     }
 
     /// Send a JSON-RPC notification (no `id`, no response expected).
@@ -603,34 +755,6 @@ async fn dispatch_incoming(
     next_seq: &AtomicU64,
     event_tx: &broadcast::Sender<RpcEvent>,
 ) {
-    if let Some(id) = extract_id(&msg)
-        && let Some(tx) = pending.lock().await.remove(&id)
-    {
-        let _ = tx.send(extract_result(msg));
-        return;
-    }
-    // Per JSON-RPC 2.0 §5 (`"id": null`) and Chrome CDP (id-less `-32600` frames), protocol-level
-    // errors can arrive without a correlatable numeric `id`. Fail pending requests with the wire
-    // error instead of silently dropping the frame and hanging `request()` forever.
-    if msg.get("error").is_some_and(|e| !e.is_null()) && msg.get("method").is_none() {
-        let (code, message, data) = match extract_result(msg) {
-            Err(Error::Rpc {
-                code,
-                message,
-                data,
-            }) => (code, message, data),
-            _ => (-32000, "unknown JSON-RPC error".to_string(), None),
-        };
-        let drained: Vec<_> = pending.lock().await.drain().collect();
-        for (_, tx) in drained {
-            let _ = tx.send(Err(Error::Rpc {
-                code,
-                message: message.clone(),
-                data: data.clone(),
-            }));
-        }
-        return;
-    }
     if let Some(method) = msg.get("method").and_then(Value::as_str) {
         let event = RpcEvent {
             seq: next_seq.fetch_add(1, Ordering::SeqCst),
@@ -649,6 +773,40 @@ async fn dispatch_incoming(
             buf.push_back(event.clone());
         }
         let _ = event_tx.send(event);
+        return;
+    }
+    // Any response carrying a non-null `id` belongs strictly to that request: correlate only JSON
+    // number IDs (matching our strictly numeric outgoing `u64` IDs) and ignore unmatched or
+    // non-numeric IDs (such as string IDs like `"02"` or delayed errors after timeout). Never fall
+    // through to the id-less fail-all error path.
+    if msg.get("id").is_some_and(|id| !id.is_null()) {
+        if let Some(id) = extract_numeric_id(&msg)
+            && let Some(tx) = pending.lock().await.remove(&id)
+        {
+            let _ = tx.send(extract_result(msg));
+        }
+        return;
+    }
+    // Per JSON-RPC 2.0 §5 (`"id": null`) and Chrome CDP (id-less `-32600` frames), protocol-level
+    // errors can arrive without a correlatable `id`. Fail pending requests with the wire error
+    // instead of silently dropping the frame and hanging `request()` forever.
+    if msg.get("error").is_some_and(|e| !e.is_null()) {
+        let (code, message, data) = match extract_result(msg) {
+            Err(Error::Rpc {
+                code,
+                message,
+                data,
+            }) => (code, message, data),
+            _ => (-32000, "unknown JSON-RPC error".to_string(), None),
+        };
+        let drained: Vec<_> = pending.lock().await.drain().collect();
+        for (_, tx) in drained {
+            let _ = tx.send(Err(Error::Rpc {
+                code,
+                message: message.clone(),
+                data: data.clone(),
+            }));
+        }
     }
 }
 
@@ -665,12 +823,17 @@ async fn fail_all_pending(
     }
 }
 
+type RpcConnKey = (Target, Option<PathBuf>);
+
 /// Persistent JSON-RPC 2.0 session pool.
 #[derive(Clone)]
 pub struct RpcPool {
     http: reqwest::Client,
     http_id: Arc<AtomicU64>,
-    conns: Arc<Mutex<HashMap<Target, RpcConnection>>>,
+    conns: Arc<Mutex<HashMap<RpcConnKey, RpcConnection>>>,
+    cwd: Option<PathBuf>,
+    connect_timeout: Duration,
+    request_timeout: Option<Duration>,
 }
 
 impl Default for RpcPool {
@@ -682,47 +845,153 @@ impl Default for RpcPool {
 impl RpcPool {
     pub fn new() -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: crate::bridge_http_client().clone(),
             http_id: Arc::new(AtomicU64::new(1)),
             conns: Arc::new(Mutex::new(HashMap::new())),
+            cwd: None,
+            connect_timeout: crate::default_connect_timeout(),
+            request_timeout: crate::default_request_timeout(),
+        }
+    }
+
+    /// Return a lightweight handle sharing the same session pool, scoped to `cwd` for stdio spawns.
+    pub fn with_cwd(&self, cwd: Option<PathBuf>) -> Self {
+        let mut cloned = self.clone();
+        cloned.cwd = cwd;
+        cloned
+    }
+
+    /// Return a lightweight handle sharing the same session pool with custom connect/request timeouts.
+    pub fn with_timeouts(
+        &self,
+        connect_timeout: Duration,
+        request_timeout: Option<Duration>,
+    ) -> Self {
+        let mut cloned = self.clone();
+        cloned.connect_timeout = connect_timeout;
+        cloned.request_timeout = request_timeout;
+        cloned
+    }
+
+    /// Return a lightweight handle sharing the same session pool with a custom connect timeout.
+    pub fn with_connect_timeout(&self, connect_timeout: Duration) -> Self {
+        let mut cloned = self.clone();
+        cloned.connect_timeout = connect_timeout;
+        cloned
+    }
+
+    /// Return a lightweight handle sharing the same session pool with a custom request timeout (`None` disables request timeouts).
+    pub fn with_request_timeout(&self, request_timeout: Option<Duration>) -> Self {
+        let mut cloned = self.clone();
+        cloned.request_timeout = request_timeout;
+        cloned
+    }
+
+    fn conn_key(&self, target: &Target) -> RpcConnKey {
+        let cwd = match target {
+            Target::Stdio { .. } => self
+                .cwd
+                .as_ref()
+                .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())),
+            Target::Http { .. } | Target::Ws { .. } => None,
+        };
+        (target.clone(), cwd)
+    }
+
+    fn apply_http_timeout(
+        &self,
+        req: reqwest::RequestBuilder,
+        timeout: Option<Duration>,
+    ) -> reqwest::RequestBuilder {
+        match timeout {
+            Some(dur) => req.timeout(dur),
+            None => req,
         }
     }
 
     /// Connect or retrieve a live persistent [`RpcConnection`] for a stdio or WebSocket target.
     pub async fn connect(&self, target: &Target) -> Result<RpcConnection, Error> {
+        let key = self.conn_key(target);
         let mut map = self.conns.lock().await;
-        if let Some(existing) = map.get(target)
+        if let Some(existing) = map.get(&key)
             && existing.is_alive()
         {
             return Ok(existing.clone());
+        }
+        if let Some(stale) = map.remove(&key) {
+            stale.close().await;
         }
         let conn = match target {
             Target::Stdio {
                 command,
                 args,
                 framing,
-            } => RpcConnection::spawn_stdio(command, args, *framing)?,
+            } => RpcConnection::spawn_stdio(
+                command,
+                args,
+                *framing,
+                self.cwd.as_deref(),
+                self.request_timeout,
+            )?,
             Target::Ws {
                 url,
                 headers,
                 omit_jsonrpc,
-            } => RpcConnection::connect_ws(url, headers, *omit_jsonrpc).await?,
+            } => {
+                RpcConnection::connect_ws(
+                    url,
+                    headers,
+                    *omit_jsonrpc,
+                    self.connect_timeout,
+                    self.request_timeout,
+                )
+                .await?
+            }
             Target::Http { .. } => {
                 return Err(Error::Invalid(
                     "HTTP JSON-RPC is stateless; persistent connection requires stdio or ws".into(),
                 ));
             }
         };
-        map.insert(target.clone(), conn.clone());
+        map.insert(key, conn.clone());
+        Ok(conn)
+    }
+
+    async fn evict_if_same(&self, target: &Target, conn: &RpcConnection) {
+        let key = self.conn_key(target);
+        let removed = {
+            let mut map = self.conns.lock().await;
+            if map
+                .get(&key)
+                .is_some_and(|cur| Arc::ptr_eq(&cur.alive, &conn.alive))
+            {
+                map.remove(&key)
+            } else {
+                None
+            }
+        };
+        if let Some(stale) = removed {
+            stale.close().await;
+        }
+    }
+
+    /// Ensure a pooled connection is alive before dispatching request bytes, replacing a cached connection that died externally while idle without ever replaying dispatched calls.
+    async fn connect_live_before_dispatch(&self, target: &Target) -> Result<RpcConnection, Error> {
+        let conn = self.connect(target).await?;
+        if !conn.is_alive() {
+            self.evict_if_same(target, &conn).await;
+            return self.connect(target).await;
+        }
         Ok(conn)
     }
 
     /// Check whether a pooled stdio/WS connection for `target` exists and is currently alive.
     pub async fn is_connected_alive(&self, target: &Target) -> bool {
+        let key = self.conn_key(target);
         self.conns
             .lock()
             .await
-            .get(target)
+            .get(&key)
             .is_some_and(RpcConnection::is_alive)
     }
 
@@ -732,6 +1001,8 @@ impl RpcPool {
     }
 
     /// Invoke a JSON-RPC 2.0 method with an optional top-level `sessionId` (flat-session CDP).
+    ///
+    /// Replaces a dead cached session before dispatch and evicts dead sessions on disconnect, but never replays an already-dispatched request because the server may have already committed a non-idempotent mutation before closing the transport.
     pub async fn call_with_session(
         &self,
         target: &Target,
@@ -743,7 +1014,8 @@ impl RpcPool {
             Target::Http { url, headers } => {
                 let id = self.http_id.fetch_add(1, Ordering::Relaxed);
                 let payload = build_request(Some(id), method, params, session_id, false);
-                let mut req = self.http.post(url).json(&payload);
+                let mut req = self
+                    .apply_http_timeout(self.http.post(url).json(&payload), self.request_timeout);
                 for (k, v) in headers {
                     req = req.header(k.as_str(), v.as_str());
                 }
@@ -757,16 +1029,14 @@ impl RpcPool {
                 extract_result(val)
             }
             Target::Stdio { .. } | Target::Ws { .. } => {
-                let conn = self.connect(target).await?;
-                match conn.request(method, params.clone(), session_id).await {
-                    Ok(v) => Ok(v),
-                    Err(Error::Io(_)) | Err(Error::Ws(_)) if !conn.is_alive() => {
-                        self.conns.lock().await.remove(target);
-                        let fresh = self.connect(target).await?;
-                        fresh.request(method, params, session_id).await
-                    }
-                    Err(other) => Err(other),
+                let conn = self.connect_live_before_dispatch(target).await?;
+                let res = conn
+                    .request_with_timeout(method, params, session_id, self.request_timeout)
+                    .await;
+                if res.is_err() && !conn.is_alive() {
+                    self.evict_if_same(target, &conn).await;
                 }
+                res
             }
         }
     }
@@ -795,7 +1065,10 @@ impl RpcPool {
                 };
                 let id = self.http_id.fetch_add(1, Ordering::Relaxed);
                 let payload = build_request(Some(id), method, params, session_id, false);
-                let mut req = self.http.post(&stream_url).json(&payload);
+                let mut req = self.apply_http_timeout(
+                    self.http.post(&stream_url).json(&payload),
+                    self.request_timeout,
+                );
                 for (k, v) in headers {
                     req = req.header(k.as_str(), v.as_str());
                 }
@@ -820,8 +1093,59 @@ impl RpcPool {
                 Ok(StreamedCall { events, result })
             }
             Target::Stdio { .. } | Target::Ws { .. } => {
-                let conn = self.connect(target).await?;
-                conn.request_streaming(method, params, session_id).await
+                let conn = self.connect_live_before_dispatch(target).await?;
+                let res = conn
+                    .request_streaming_with_timeout(
+                        method,
+                        params,
+                        session_id,
+                        self.request_timeout,
+                    )
+                    .await;
+                if res.is_err() && !conn.is_alive() {
+                    self.evict_if_same(target, &conn).await;
+                }
+                res
+            }
+        }
+    }
+
+    /// Invoke a JSON-RPC 2.0 method and stream notifications plus the final result incrementally over a bounded channel.
+    pub async fn call_streaming_channel(
+        &self,
+        target: &Target,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+    ) -> Result<mpsc::Receiver<Result<RpcStreamItem, Error>>, Error> {
+        match target {
+            Target::Stdio { .. } | Target::Ws { .. } => {
+                let conn = self.connect_live_before_dispatch(target).await?;
+                Ok(conn.request_streaming_channel(
+                    method.to_string(),
+                    params,
+                    session_id.map(ToOwned::to_owned),
+                    self.request_timeout,
+                ))
+            }
+            Target::Http { .. } => {
+                let streamed = self
+                    .call_streaming(target, method, params, session_id)
+                    .await?;
+                let (tx, rx) = mpsc::channel(64);
+                tokio::spawn(async move {
+                    for ev in streamed.events {
+                        if tx.send(Ok(RpcStreamItem::Event(ev))).await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = tx
+                        .send(Ok(RpcStreamItem::Result {
+                            result: streamed.result,
+                        }))
+                        .await;
+                });
+                Ok(rx)
             }
         }
     }
@@ -842,7 +1166,8 @@ impl RpcPool {
         match target {
             Target::Http { url, headers } => {
                 let payload = build_request(None, method, params, session_id, false);
-                let mut req = self.http.post(url).json(&payload);
+                let mut req = self
+                    .apply_http_timeout(self.http.post(url).json(&payload), self.request_timeout);
                 for (k, v) in headers {
                     req = req.header(k.as_str(), v.as_str());
                 }
@@ -855,8 +1180,12 @@ impl RpcPool {
                 Ok(())
             }
             Target::Stdio { .. } | Target::Ws { .. } => {
-                let conn = self.connect(target).await?;
-                conn.notify(method, params, session_id).await
+                let conn = self.connect_live_before_dispatch(target).await?;
+                let res = conn.notify(method, params, session_id).await;
+                if res.is_err() && !conn.is_alive() {
+                    self.evict_if_same(target, &conn).await;
+                }
+                res
             }
         }
     }
@@ -876,10 +1205,13 @@ impl RpcPool {
                     .trim_end_matches('/')
                     .strip_suffix("/rpc")
                     .unwrap_or(url.trim_end_matches('/'));
-                let mut req = self.http.get(format!("{base}/rpc/events")).query(&[
-                    ("after", after_seq.to_string()),
-                    ("limit", limit.to_string()),
-                ]);
+                let mut req = self.apply_http_timeout(
+                    self.http.get(format!("{base}/rpc/events")).query(&[
+                        ("after", after_seq.to_string()),
+                        ("limit", limit.to_string()),
+                    ]),
+                    self.request_timeout,
+                );
                 if let Some(m) = method_prefix {
                     req = req.query(&[("method", m)]);
                 }
@@ -929,7 +1261,10 @@ impl RpcPool {
                     "sessionId": session_id,
                     "timeout_ms": timeout.as_millis() as u64,
                 });
-                let mut req = self.http.post(format!("{base}/rpc/wait-event")).json(&body);
+                let mut req = self.apply_http_timeout(
+                    self.http.post(format!("{base}/rpc/wait-event")).json(&body),
+                    Some(timeout.saturating_add(Duration::from_secs(5))),
+                );
                 for (k, v) in headers {
                     req = req.header(k.as_str(), v.as_str());
                 }
@@ -944,9 +1279,14 @@ impl RpcPool {
                 Ok(serde_json::from_str(&text)?)
             }
             Target::Stdio { .. } | Target::Ws { .. } => {
-                let conn = self.connect(target).await?;
-                conn.wait_event(method, after_seq, session_id, timeout)
-                    .await
+                let conn = self.connect_live_before_dispatch(target).await?;
+                let res = conn
+                    .wait_event(method, after_seq, session_id, timeout)
+                    .await;
+                if res.is_err() && !conn.is_alive() {
+                    self.evict_if_same(target, &conn).await;
+                }
+                res
             }
         }
     }
@@ -958,7 +1298,7 @@ impl RpcPool {
             .lock()
             .await
             .keys()
-            .map(Target::describe)
+            .map(|(target, _)| target.describe())
             .collect();
         out.sort();
         out
@@ -966,18 +1306,31 @@ impl RpcPool {
 
     /// Close all pooled sessions (or those matching a substring filter).
     pub async fn close(&self, filter: Option<&str>) -> usize {
-        let mut map = self.conns.lock().await;
-        let keys: Vec<Target> = map
-            .keys()
-            .filter(|k| filter.is_none_or(|f| k.describe().contains(f)))
-            .cloned()
-            .collect();
-        let mut closed = 0usize;
-        for k in keys {
-            if let Some(conn) = map.remove(&k) {
-                conn.close().await;
-                closed += 1;
+        let removed: Vec<RpcConnection> = {
+            let mut map = self.conns.lock().await;
+            let keys: Vec<RpcConnKey> = map
+                .keys()
+                .filter(|(target, cwd)| {
+                    filter.is_none_or(|f| {
+                        target.describe().contains(f)
+                            || cwd
+                                .as_ref()
+                                .is_some_and(|p| p.to_string_lossy().contains(f))
+                    })
+                })
+                .cloned()
+                .collect();
+            let mut removed = Vec::with_capacity(keys.len());
+            for k in keys {
+                if let Some(conn) = map.remove(&k) {
+                    removed.push(conn);
+                }
             }
+            removed
+        };
+        let closed = removed.len();
+        for conn in removed {
+            conn.close().await;
         }
         closed
     }
@@ -1009,10 +1362,10 @@ fn build_request(
     Value::Object(obj)
 }
 
-fn extract_id(msg: &Value) -> Option<u64> {
+/// Extract a JSON-RPC numeric (`u64`) response ID without coercing string IDs (e.g. `"02"` must never collide with numeric `2`).
+fn extract_numeric_id(msg: &Value) -> Option<u64> {
     match msg.get("id") {
         Some(Value::Number(n)) => n.as_u64(),
-        Some(Value::String(s)) => s.parse::<u64>().ok(),
         _ => None,
     }
 }
@@ -1035,4 +1388,132 @@ fn extract_result(msg: Value) -> Result<Value, Error> {
         });
     }
     Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_numeric_id_never_coerces_string_ids() {
+        assert_eq!(extract_numeric_id(&json!({ "id": 2 })), Some(2));
+        assert_eq!(extract_numeric_id(&json!({ "id": "02" })), None);
+        assert_eq!(extract_numeric_id(&json!({ "id": "2" })), None);
+        assert_eq!(extract_numeric_id(&json!({ "id": "req-2" })), None);
+        assert_eq!(extract_numeric_id(&json!({ "id": null })), None);
+        assert_eq!(extract_numeric_id(&json!({})), None);
+    }
+
+    #[tokio::test]
+    async fn dispatch_incoming_ignores_string_id_errors_without_corrupting_numeric_request() {
+        let pending = Mutex::new(HashMap::new());
+        let events = Mutex::new(VecDeque::new());
+        let next_seq = AtomicU64::new(1);
+        let (event_tx, _) = broadcast::channel(16);
+
+        let (tx2, mut rx2) = oneshot::channel();
+        pending.lock().await.insert(2, tx2);
+
+        for foreign_id in [json!("02"), json!("2"), json!("foreign-id")] {
+            dispatch_incoming(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": foreign_id,
+                    "error": { "code": -32602, "message": "unrelated string-id error" }
+                }),
+                &pending,
+                &events,
+                &next_seq,
+                &event_tx,
+            )
+            .await;
+            assert!(
+                rx2.try_recv().is_err(),
+                "string ID error must neither match numeric ID 2 nor fail-all pending requests"
+            );
+            assert!(pending.lock().await.contains_key(&2));
+        }
+
+        dispatch_incoming(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": { "ok": "legitimate-numeric-2" }
+            }),
+            &pending,
+            &events,
+            &next_seq,
+            &event_tx,
+        )
+        .await;
+
+        let result = rx2
+            .await
+            .expect("numeric request 2 channel must resolve")
+            .expect("numeric request 2 must receive legitimate result");
+        assert_eq!(result, json!({ "ok": "legitimate-numeric-2" }));
+    }
+
+    #[tokio::test]
+    async fn request_streaming_channel_propagates_broadcast_lag_as_error() {
+        let (outbound, mut out_rx) = mpsc::unbounded_channel::<Value>();
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let events = Arc::new(Mutex::new(VecDeque::new()));
+        let next_seq = Arc::new(AtomicU64::new(1));
+        let (event_tx, _) = broadcast::channel(4);
+        let conn = RpcConnection {
+            outbound,
+            next_id: Arc::new(AtomicU64::new(1)),
+            pending: pending.clone(),
+            events: events.clone(),
+            next_seq: next_seq.clone(),
+            event_tx: event_tx.clone(),
+            alive: Arc::new(AtomicBool::new(true)),
+            killer: Arc::new(Mutex::new(None)),
+            omit_jsonrpc: false,
+            request_timeout: Some(Duration::from_secs(5)),
+        };
+
+        let mut rx = conn.request_streaming_channel(
+            "demo/stream".into(),
+            json!({}),
+            None,
+            Some(Duration::from_secs(5)),
+        );
+        let req = out_rx.recv().await.expect("outbound request");
+        let id = req["id"].as_u64().expect("request id");
+
+        // Overflow the 4-slot broadcast channel before the stream task drains it.
+        for i in 0..10 {
+            dispatch_incoming(
+                json!({ "jsonrpc": "2.0", "method": "chunk", "params": { "n": i } }),
+                &pending,
+                &events,
+                &next_seq,
+                &event_tx,
+            )
+            .await;
+        }
+        dispatch_incoming(
+            json!({ "jsonrpc": "2.0", "id": id, "result": { "done": true } }),
+            &pending,
+            &events,
+            &next_seq,
+            &event_tx,
+        )
+        .await;
+
+        let mut saw_lag_err = false;
+        while let Some(item) = rx.recv().await {
+            if let Err(err) = item {
+                assert!(err.to_string().contains("lagged"), "unexpected err: {err}");
+                saw_lag_err = true;
+                break;
+            }
+        }
+        assert!(
+            saw_lag_err,
+            "stream channel must propagate RecvError::Lagged instead of silently dropping chunks"
+        );
+    }
 }

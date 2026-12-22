@@ -1,9 +1,29 @@
 //! Select a reader from the active task's Usage declaration.
 //! Mise handles freshness, dependency expansion and stderr.
+
+use std::collections::BTreeSet;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command as Process, Stdio};
+
+use crate::SpecContext;
 use crate::task::{self, TaskUsage};
-use nusage_model::Decoder;
+use nusage_model::{Command, CommandPath, Decoder, Structured, identifier};
+use nusage_nu::plan::MiseTaskContext;
+use serde::Serialize;
 use serde_json::{Value, json};
-use std::path::Path;
+use usage::parse::{ParseOutput, ParseValue};
+
+/// Structured output-negotiation plan emitted by `nus mise-output` (`mise-output.schema.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct MiseOutputPlan {
+    pub argv: Vec<String>,
+    pub format: Option<String>,
+    pub objects: bool,
+    pub pipeline: Option<String>,
+    pub schema: Option<String>,
+    pub typed_errors: bool,
+}
 
 pub(crate) fn module(nus: &Path) -> String {
     format!(
@@ -13,48 +33,375 @@ pub(crate) fn module(nus: &Path) -> String {
     )
 }
 
+/// Extracted task contract and live parse output for one resolved Mise task.
+struct ResolvedTask {
+    spec: usage::Spec,
+    prefix: CommandPath,
+    call: Option<TaskUsage>,
+    parsed: ParseOutput,
+    command: Option<Command>,
+    effective_outputs: Vec<usage::SpecOutput>,
+    output: Option<Structured>,
+    typed_errors: bool,
+}
+
+fn usage_spec_is_empty(usage_spec: Option<&Value>) -> bool {
+    let Some(spec) = usage_spec else {
+        return true;
+    };
+    let empty_arr = |v: Option<&Value>| {
+        v.is_none_or(|x| x.is_null() || x.as_array().is_some_and(Vec::is_empty))
+    };
+    let empty_obj = |v: Option<&Value>| {
+        v.is_none_or(|x| x.is_null() || x.as_object().is_some_and(serde_json::Map::is_empty))
+    };
+    let Some(cmd) = spec.get("cmd") else {
+        return empty_arr(spec.get("outputs"));
+    };
+    empty_arr(spec.get("outputs"))
+        && empty_arr(cmd.get("args"))
+        && empty_arr(cmd.get("flags"))
+        && empty_arr(cmd.get("outputs"))
+        && empty_arr(cmd.get("mounts"))
+        && empty_obj(cmd.get("subcommands"))
+}
+
+fn live_parser<'a>(
+    spec: &'a usage::Spec,
+    env: Option<&std::collections::BTreeMap<String, String>>,
+) -> usage::parse::Parser<'a> {
+    let parser = usage::parse::Parser::new(spec);
+    match env {
+        Some(vars) => parser.with_env(vars.clone().into_iter().collect()),
+        None => parser,
+    }
+}
+
+impl ResolvedTask {
+    fn resolve(
+        task: &MiseTaskContext,
+        raw_usage: Option<&str>,
+        args: &[String],
+        root: &Path,
+        env: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> Result<Option<Self>, String> {
+        let mut facts = SpecContext::default();
+        if let Some(vars) = env {
+            facts.usage_env = Some(vars.clone());
+        }
+        let file = task::backing(task, root);
+        let script_backing = if let Some(path) = file {
+            let source = std::fs::read_to_string(&path).ok();
+            match source {
+                Some(src)
+                    if crate::calls::names_nusage(&src)
+                        || crate::calls::has_script_parent(&path) =>
+                {
+                    task::supply_template(&mut facts, task, &path, &src);
+                    crate::task_surface::backing_declarations(&path, &facts).ok()
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        // File-backed task whose Usage header was not mirrored into `usage_spec` (or whose
+        // `#USAGE` used `nusage-decode` / `nusage-args`, causing raw `mise` to emit an empty spec).
+        if usage_spec_is_empty(task.usage_spec.as_ref())
+            && let Some((script_assembled, prefix)) = script_backing
+        {
+            let mut argv = vec![script_assembled.spec.bin.clone()];
+            argv.extend(prefix.words().iter().cloned());
+            argv.extend(args.iter().cloned());
+            let Ok(parsed) = live_parser(&script_assembled.spec, env).parse(&argv) else {
+                return Ok(None);
+            };
+            let command = nusage_model::model_with_context(&script_assembled, Some(&facts))
+                .ok()
+                .and_then(|tree| {
+                    let selected = crate::route::command_path(&parsed);
+                    tree.commands.into_iter().find(|c| c.path == selected)
+                });
+            let effective_outputs = command
+                .as_ref()
+                .map(|c| c.usage.outputs.clone())
+                .unwrap_or_else(|| usage::effective_outputs(&script_assembled.spec, &parsed.cmds));
+            let output = match &command {
+                Some(cmd) => cmd.automatic_output(&parsed)?,
+                None => nusage_model::invocation_output(&script_assembled.spec, &parsed)?,
+            };
+            let typed_errors = command.as_ref().is_some_and(Command::has_errors);
+            return Ok(Some(Self {
+                spec: script_assembled.spec,
+                prefix,
+                call: None,
+                parsed,
+                command,
+                effective_outputs,
+                output,
+                typed_errors,
+            }));
+        }
+
+        let Ok(mut call) = TaskUsage::new(task, args) else {
+            return Ok(None);
+        };
+        if let Some(backing) = &script_backing {
+            crate::task_surface::normalize_sibling_choices(&mut call.spec, backing);
+        }
+        let Ok(parsed) = live_parser(&call.spec, env).parse(&call.argv) else {
+            return Ok(None);
+        };
+        let inline_backing = if script_backing.is_none() {
+            raw_usage
+                .filter(|u| !u.contains("{{") && !u.contains("{%") && !u.contains("include"))
+                .and_then(|u| nusage_spec::assemble_text(&task.name, u).ok())
+                .map(|assembled| (assembled, CommandPath::root()))
+        } else {
+            None
+        };
+        let backing = script_backing.or(inline_backing);
+        let command = call.model(&facts, backing).ok().and_then(|tree| {
+            let selected = crate::route::command_path(&parsed);
+            tree.commands.into_iter().find(|c| c.path == selected)
+        });
+        let effective_outputs = usage::effective_outputs(&call.spec, &parsed.cmds);
+        let output = match &command {
+            Some(cmd) => cmd.automatic_output(&parsed)?,
+            None => nusage_model::invocation_output(&call.spec, &parsed)?,
+        };
+        let typed_errors = command.as_ref().is_some_and(Command::has_errors);
+        Ok(Some(Self {
+            spec: call.spec.clone(),
+            prefix: CommandPath::root(),
+            call: Some(call),
+            parsed,
+            command,
+            effective_outputs,
+            output,
+            typed_errors,
+        }))
+    }
+
+    /// Resolve a task whose dependency arguments contain unexpanded non-usage Tera.
+    /// Safe only when the target declares a single unconditional default output and no subcommands.
+    fn unconditional_default(
+        task: &MiseTaskContext,
+        raw_usage: Option<&str>,
+        root: &Path,
+        env: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> Result<Option<(Option<Structured>, bool)>, String> {
+        let Some(resolved) = Self::resolve(task, raw_usage, &[], root, env)? else {
+            return Ok(None);
+        };
+        let has_subcommands = !resolved.spec.cmd.subcommands.is_empty();
+        let has_select = resolved
+            .command
+            .as_ref()
+            .and_then(|c| c.usage.select.as_ref())
+            .is_some()
+            || usage::effective_select(&resolved.spec, &resolved.parsed.cmds).is_some();
+        let single_default = resolved.effective_outputs.len() == 1
+            && resolved.effective_outputs[0].default
+            && resolved.effective_outputs[0].select.is_none();
+        if has_subcommands || has_select {
+            return Ok(None);
+        }
+        if single_default {
+            let output = resolved.output.filter(|o| o.args.is_empty());
+            if output.is_some() || resolved.typed_errors {
+                return Ok(Some((output, resolved.typed_errors)));
+            }
+            return Ok(Some((None, false)));
+        }
+        if resolved.effective_outputs.is_empty() && resolved.typed_errors {
+            return Ok(Some((None, true)));
+        }
+        Ok(None)
+    }
+}
+
 /// Negotiate output for a single task.
 /// Pass through runner modes with different output or discovery rules and leave syntax diagnostics to Mise.
-fn select(words: Vec<String>) -> Result<Option<Value>, String> {
+pub(crate) fn select(words: Vec<String>) -> Result<Option<MiseOutputPlan>, String> {
+    select_in(words, Path::new("."), None)
+}
+
+/// [`select`], executing `mise` in `cwd` with optional explicit environment variables (for plugin callers).
+pub(crate) fn select_in(
+    words: Vec<String>,
+    cwd: &Path,
+    env: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<Option<MiseOutputPlan>, String> {
     if words.iter().any(|w| w == ":::") {
         return Ok(None);
     }
-    let mut context = Vec::new();
+    let mut context: Vec<String> = Vec::new();
+    let mut cd_dir: Option<PathBuf> = None;
     let mut quiet = false;
+    let mut skip_deps = false;
     let mut iter = words.iter().enumerate();
     let index = loop {
         let Some((index, word)) = iter.next() else {
             return Ok(None);
         };
         match word.as_str() {
+            "--" => {
+                let Some((task_idx, _)) = iter.next() else {
+                    return Ok(None);
+                };
+                break task_idx;
+            }
             "-q" | "--quiet" => quiet = true,
-            "-C" | "--cd" | "-E" | "--env" | "-P" | "--profile" => {
+            "-n" | "--dry-run" | "-S" | "--silent" => return Ok(None),
+            "-C" | "--cd" => {
                 let Some((_, value)) = iter.next() else {
                     return Ok(None);
                 };
-                context.extend([word.as_str(), value.as_str()]);
+                cd_dir = Some(PathBuf::from(value));
+                context.push("-C".into());
+                context.push(value.clone());
             }
-            w if w.starts_with("--cd=") || w.starts_with("--env=") => context.push(w),
-            "-f" | "--force" | "--no-deps" | "--skip-deps" | "--skip-tools" | "--raw" => (),
+            "-E" | "--env" | "-P" | "--profile" => {
+                let Some((_, value)) = iter.next() else {
+                    return Ok(None);
+                };
+                context.push("-E".into());
+                context.push(value.clone());
+            }
+            w if w.starts_with("--cd=") || w.starts_with("-C=") => {
+                let value = w.split_once('=').unwrap().1;
+                cd_dir = Some(PathBuf::from(value));
+                context.push("-C".into());
+                context.push(value.to_string());
+            }
+            w if w.starts_with("--env=")
+                || w.starts_with("-E=")
+                || w.starts_with("--profile=")
+                || w.starts_with("-P=") =>
+            {
+                let value = w.split_once('=').unwrap().1;
+                context.push("-E".into());
+                context.push(value.to_string());
+            }
+            "-o" | "--output" => {
+                let Some((_, value)) = iter.next() else {
+                    return Ok(None);
+                };
+                match value.as_str() {
+                    "interleave" => {}
+                    "quiet" => quiet = true,
+                    _ => return Ok(None),
+                }
+            }
+            w if w.starts_with("--output=") || w.starts_with("-o=") => {
+                let value = w.split_once('=').unwrap().1;
+                match value {
+                    "interleave" => {}
+                    "quiet" => quiet = true,
+                    _ => return Ok(None),
+                }
+            }
+            "--no-deps" | "--skip-deps" => skip_deps = true,
+            "-f"
+            | "--force"
+            | "-r"
+            | "--raw"
+            | "-c"
+            | "--continue-on-error"
+            | "--skip-tools"
+            | "--no-cache"
+            | "--timings"
+            | "--no-timings"
+            | "--fresh-env"
+            | "--locked"
+            | "-y"
+            | "--yes" => (),
+            "-j" | "--jobs" | "-t" | "--tool" | "-s" | "--shell" | "--timeout" | "--retry"
+            | "--lock-timeout" | "--task-cache" | "--report-file" => {
+                if iter.next().is_none() {
+                    return Ok(None);
+                }
+            }
+            w if w.starts_with("-j=")
+                || w.starts_with("--jobs=")
+                || w.starts_with("-t=")
+                || w.starts_with("--tool=")
+                || w.starts_with("-s=")
+                || w.starts_with("--shell=")
+                || w.starts_with("--timeout=")
+                || w.starts_with("--retry=")
+                || w.starts_with("--lock-timeout=")
+                || w.starts_with("--task-cache=")
+                || w.starts_with("--report-file=") => {}
             w if w.starts_with('-') => return Ok(None),
             _ => break index,
         }
     };
-    let Ok(task) = task::query(Path::new(&words[index]), Path::new("."), &context) else {
+
+    let context_refs: Vec<&str> = context.iter().map(String::as_str).collect();
+    let root_buf = match &cd_dir {
+        Some(cd) if cd.is_absolute() => cd.clone(),
+        Some(cd) => cwd.join(cd),
+        None => cwd.to_path_buf(),
+    };
+    let root = root_buf.as_path();
+    let Ok((task, raw_usage)) =
+        task::query_with_usage_in(Path::new(&words[index]), cwd, &context_refs, env)
+    else {
         return Ok(None);
     };
-    let Ok(call) = TaskUsage::new(&task, &words[index + 1..]) else {
+    let Some(resolved) =
+        ResolvedTask::resolve(&task, raw_usage.as_deref(), &words[index + 1..], root, env)?
+    else {
         return Ok(None);
     };
-    let Ok(parsed) = call.parser(&Default::default()).parse(&call.argv) else {
-        return Ok(None);
+
+    let (output, typed_errors) = match resolved.output {
+        Some(output) => (Some(output), resolved.typed_errors),
+        None if !skip_deps && resolved.effective_outputs.is_empty() => {
+            if let Some((dep_out, dep_err)) = resolve_depends_facade(
+                &task,
+                Some((&resolved.spec, &resolved.parsed)),
+                &context_refs,
+                cwd,
+                root,
+                env,
+            )? {
+                (dep_out, resolved.typed_errors || dep_err)
+            } else if resolved.typed_errors {
+                (None, true)
+            } else {
+                return Ok(None);
+            }
+        }
+        None if resolved.typed_errors => (None, true),
+        None => return Ok(None),
     };
-    let Some(output) = nusage_model::invocation_output(&call.spec, &parsed)? else {
-        return Ok(None);
+
+    let (format, objects, pipeline, schema, selector_args, output_name) = match output {
+        Some(out) => match out.decoder {
+            Decoder::From { format, objects } => (
+                Some(format),
+                objects,
+                None,
+                out.schema,
+                out.args,
+                Some(out.name),
+            ),
+            Decoder::Pipeline(pipe) => (
+                None,
+                false,
+                Some(pipe),
+                out.schema,
+                out.args,
+                Some(out.name),
+            ),
+        },
+        None => (None, false, None, None, Vec::new(), None),
     };
-    let Decoder::From { format, objects } = output.decoder else {
-        return Ok(None);
-    };
+
     let mut argv = words;
     // A selector belongs after the selected subcommand and before any literal tail.
     let at = argv
@@ -63,39 +410,86 @@ fn select(words: Vec<String>) -> Result<Option<Value>, String> {
         .skip(index + 1)
         .find(|(_, s)| *s == "--")
         .map_or(argv.len(), |(i, _)| i);
-    if let Some(first) = output.args.first() {
-        let flag = first.split('=').next().unwrap();
-        let Some(selector) = parsed.available_flags.get(flag) else {
+    if !selector_args.is_empty() {
+        let Some(first) = selector_args.first() else {
             return Ok(None);
         };
-        argv.splice(at..at, output.args.iter().cloned());
+        let flag = first.split('=').next().unwrap();
+        if !resolved.parsed.available_flags.contains_key(flag) {
+            return Ok(None);
+        }
+        let mut selector_keys = BTreeSet::new();
+        for word in &selector_args {
+            if word.starts_with('-')
+                && let Some(spec_flag) = resolved
+                    .parsed
+                    .available_flags
+                    .get(word.split('=').next().unwrap())
+            {
+                selector_keys.insert(identifier(&spec_flag.name).key);
+            }
+        }
+        argv.splice(at..at, selector_args.iter().cloned());
         // A selector may conflict with, override or be swallowed by other
         // arguments. Ask Usage about the proposed call before changing it.
-        let mut proposed = vec![call.argv[0].clone()];
-        proposed.extend_from_slice(&argv[index + 1..]);
-        let Ok(next) = call.parser(&Default::default()).parse(&proposed) else {
-            return Ok(None);
+        let mut proposed = if let Some(call) = &resolved.call {
+            vec![call.argv[0].clone()]
+        } else {
+            let mut words = vec![resolved.spec.bin.clone()];
+            words.extend(resolved.prefix.words().iter().cloned());
+            words
         };
-        let key = nusage_model::identifier(&selector.name).key;
-        let comparable = |out| {
-            let mut fields = call.bound(out, &Default::default()).ok()?;
+        proposed.extend_from_slice(&argv[index + 1..]);
+        let next = if let Some(call) = &resolved.call {
+            let Ok(next) = live_parser(&call.spec, env).parse(&proposed) else {
+                return Ok(None);
+            };
+            next
+        } else {
+            let Ok(next) = live_parser(&resolved.spec, env).parse(&proposed) else {
+                return Ok(None);
+            };
+            next
+        };
+        let comparable = |out: &ParseOutput| -> Option<Value> {
+            let mut fields = if let Some(call) = &resolved.call {
+                Value::Object(call.bound(out, &Default::default()).ok()?)
+            } else if let Some(cmd) = &resolved.command {
+                let record = crate::interpret::usage_record(cmd, out).ok()?;
+                nusage_plugin::value::to_json(&record).ok()?
+            } else {
+                return None;
+            };
             if let Some(Value::Object(flags)) = fields.get_mut("flags") {
-                flags.remove(&key);
+                for key in &selector_keys {
+                    flags.remove(key);
+                }
             }
             Some(fields)
         };
-        let Some(original) = comparable(&parsed) else {
+        let Some(original) = comparable(&resolved.parsed) else {
             return Ok(None);
         };
+        let next_output = match &resolved.command {
+            Some(cmd) => cmd.automatic_output(&next)?,
+            None => nusage_model::invocation_output(&resolved.spec, &next)?,
+        };
+        let same_cmd = resolved
+            .parsed
+            .cmds
+            .iter()
+            .map(|c| c.name.as_str())
+            .eq(next.cmds.iter().map(|c| c.name.as_str()));
         // Usage lists even absent flags as overridden. Losing an actual
         // occurrence matters, including a supplied false equal to omission.
-        if parsed
-            .flags
-            .keys()
-            .any(|flag| !next.flags.contains_key(flag))
+        if !same_cmd
+            || resolved
+                .parsed
+                .flags
+                .keys()
+                .any(|flag| !next.flags.contains_key(flag))
             || comparable(&next) != Some(original)
-            || !nusage_model::invocation_output(&call.spec, &next)?
-                .is_some_and(|resolved| resolved.name == output.name && resolved.args.is_empty())
+            || !next_output.is_some_and(|r| Some(r.name) == output_name && r.args.is_empty())
         {
             return Ok(None);
         }
@@ -103,25 +497,231 @@ fn select(words: Vec<String>) -> Result<Option<Value>, String> {
     if !quiet {
         argv.insert(0, "--quiet".into());
     }
-    Ok(Some(
-        json!({"argv":argv,"format":format,"objects":objects,"schema":output.schema}),
-    ))
+    Ok(Some(MiseOutputPlan {
+        argv,
+        format,
+        objects,
+        pipeline,
+        schema,
+        typed_errors,
+    }))
 }
 
-pub(crate) fn run(decode: bool, words: Vec<String>) -> Result<(), String> {
-    if !decode {
-        println!("{}", select(words)?.unwrap_or(Value::Null));
-        return Ok(());
+/// Extract scalar `usage.<key>` bindings from a [`ParseOutput`] for Tera facade expansion.
+fn extract_usage_scalars(parsed: &ParseOutput) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for (flag, value) in &parsed.flags {
+        if let Some(scalar) = parse_value_scalar(value) {
+            map.insert(flag.name.clone(), scalar.clone());
+            map.insert(identifier(&flag.name).key, scalar);
+        }
     }
-    let input = std::io::stdin().lock();
-    let input: Value = serde_json::from_reader(input).map_err(|e| e.to_string())?;
+    for (arg, value) in &parsed.args {
+        if let Some(scalar) = parse_value_scalar(value) {
+            map.insert(arg.name.clone(), scalar.clone());
+            map.insert(identifier(&arg.name).key, scalar);
+        }
+    }
+    map
+}
+
+/// Expand simple `{{ usage.<key> }}` Tera expressions using bound scalar values.
+/// Returns `(expanded, has_remaining_tera)`.
+fn expand_usage_tera(
+    template: &str,
+    scalars: &std::collections::BTreeMap<String, String>,
+) -> (String, bool) {
+    if !template.contains("{{") && !template.contains("{%") {
+        return (template.to_string(), false);
+    }
+    if template.contains("{%") {
+        return (template.to_string(), true);
+    }
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    let mut remaining = false;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            out.push_str(&rest[start..]);
+            remaining = true;
+            return (out, remaining);
+        };
+        let expr = after[..end].trim();
+        let resolved = expr
+            .strip_prefix("usage.")
+            .filter(|name| {
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            })
+            .and_then(|name| {
+                scalars
+                    .get(name)
+                    .or_else(|| scalars.get(&identifier(name).key))
+            });
+        if let Some(value) = resolved {
+            out.push_str(value);
+        } else {
+            out.push_str(&rest[start..start + 2 + end + 2]);
+            remaining = true;
+        }
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    (out, remaining)
+}
+
+fn parse_value_scalar(value: &ParseValue) -> Option<String> {
+    match value {
+        ParseValue::String(s) => Some(s.clone()),
+        ParseValue::Bool(b) => Some(b.to_string()),
+        ParseValue::MultiBool(items) => Some(items.len().to_string()),
+        ParseValue::MultiString(_) => None,
+    }
+}
+
+/// Follow a pure single-dependency `depends` facade across multi-step chains and simple `{{ usage.<key> }}` Tera templates.
+/// Resolves to the target task's already-active structured output (`args.is_empty()`) and typed-error contract.
+fn resolve_depends_facade(
+    initial: &MiseTaskContext,
+    initial_parse: Option<(&usage::Spec, &ParseOutput)>,
+    context: &[&str],
+    cwd: &Path,
+    root: &Path,
+    env: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<Option<(Option<Structured>, bool)>, String> {
+    let mut visited = BTreeSet::new();
+    visited.insert(initial.name.clone());
+    let mut current = initial.clone();
+    let mut current_scalars = initial_parse.map(|(_, p)| extract_usage_scalars(p));
+    for _ in 0..16 {
+        if !current.run.is_empty()
+            || current.file.is_some()
+            || !current.depends_post.is_empty()
+            || !current.wait_for.is_empty()
+            || current.depends.len() != 1
+        {
+            return Ok(None);
+        }
+        let Some((raw_dep_name, raw_dep_args)) = current.depends[0].split() else {
+            return Ok(None);
+        };
+        let (dep_name, name_has_tera) = match &current_scalars {
+            Some(scalars) => expand_usage_tera(raw_dep_name, scalars),
+            None => (
+                raw_dep_name.to_string(),
+                raw_dep_name.contains("{{") || raw_dep_name.contains("{%"),
+            ),
+        };
+        if name_has_tera || !visited.insert(dep_name.clone()) {
+            return Ok(None);
+        }
+        let Ok((dep_task, dep_raw_usage)) =
+            task::query_with_usage_in(Path::new(&dep_name), cwd, context, env)
+        else {
+            return Ok(None);
+        };
+        if dep_task.name != dep_name && !visited.insert(dep_task.name.clone()) {
+            return Ok(None);
+        }
+        let mut dep_args = Vec::with_capacity(raw_dep_args.len());
+        let mut args_have_tera = false;
+        for arg in raw_dep_args {
+            let (expanded, still_tera) = match &current_scalars {
+                Some(scalars) => expand_usage_tera(arg, scalars),
+                None => (arg.clone(), arg.contains("{{") || arg.contains("{%")),
+            };
+            args_have_tera |= still_tera;
+            dep_args.push(expanded);
+        }
+
+        if args_have_tera {
+            if let Some(unconditional) =
+                ResolvedTask::unconditional_default(&dep_task, dep_raw_usage.as_deref(), root, env)?
+            {
+                return Ok(Some(unconditional));
+            }
+            // If `dep_task` itself declares no outputs and is another facade, keep walking without
+            // bound args for the next hop.
+            current = dep_task;
+            current_scalars = None;
+            continue;
+        }
+
+        if let Some(dep_resolved) =
+            ResolvedTask::resolve(&dep_task, dep_raw_usage.as_deref(), &dep_args, root, env)?
+        {
+            if !dep_resolved.effective_outputs.is_empty() {
+                let output = dep_resolved.output.filter(|o| o.args.is_empty());
+                if output.is_some() || dep_resolved.typed_errors {
+                    return Ok(Some((output, dep_resolved.typed_errors)));
+                }
+                // Explicit opaque/text output stops inheritance cleanly.
+                return Ok(None);
+            }
+            if dep_resolved.typed_errors
+                && (!dep_task.run.is_empty()
+                    || dep_task.file.is_some()
+                    || dep_task.depends.len() != 1)
+            {
+                return Ok(Some((None, true)));
+            }
+            current_scalars = Some(extract_usage_scalars(&dep_resolved.parsed));
+        } else {
+            current_scalars = None;
+        }
+        current = dep_task;
+    }
+    Ok(None)
+}
+
+fn decode_text_as_json(format: &str, text: &str) -> Result<Value, String> {
+    match format {
+        "json" => serde_json::from_str(text).map_err(|e| e.to_string()),
+        "nuon" => {
+            let nu_val = nuon::from_nuon(text, None).map_err(|e| e.to_string())?;
+            nusage_plugin::value::to_json(&nu_val).map_err(|e| e.to_string())
+        }
+        "yaml" | "toml" | "csv" | "tsv" | "xml" => {
+            let script = format!("from {format} | to json --raw");
+            let mut child = Process::new(crate::nu::real_nu())
+                .args(["-n", "--stdin", "-c", &script])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("failed to spawn nu for `{format}` decoding: {e}"))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(text.as_bytes())
+                    .map_err(|e| format!("failed to write `{format}` input: {e}"))?;
+            }
+            let out = child
+                .wait_with_output()
+                .map_err(|e| format!("failed to read `{format}` decoding output: {e}"))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(if stderr.is_empty() {
+                    format!("failed to decode `{format}` output")
+                } else {
+                    stderr
+                });
+            }
+            serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
+        }
+        other => Err(format!("unsupported schema-backed output format `{other}`")),
+    }
+}
+
+pub(crate) fn decode_value(input: Value) -> Result<nu_protocol::Value, String> {
     let schema = input["schema"].as_str().ok_or("missing output schema")?;
-    let text = input["text"].as_str().ok_or("expected JSON output")?;
     let shape = nushell_schema::shape(schema).map_err(|e| e.to_string())?;
     let document = serde_json::from_str(schema).map_err(|e| e.to_string())?;
     let validator = nushell_schema::validate::Schema::new(&document).map_err(|e| e.to_string())?;
-    let read = |s: &str| {
-        let value = serde_json::from_str(s).map_err(|e| e.to_string())?;
+    let validate_and_decode = |value: Value| -> Result<nu_protocol::Value, String> {
         if let Some(first) = validator.findings(&value).first() {
             return Err(format!(
                 "invalid task output at {}: {}",
@@ -130,16 +730,68 @@ pub(crate) fn run(decode: bool, words: Vec<String>) -> Result<(), String> {
         }
         nusage_plugin::value::decode_document(value, &shape)
     };
-    let result = if input["lines"] == true {
-        let rows = text
-            .lines()
-            .filter(|s| !s.trim().is_empty())
-            .map(read)
-            .collect::<Result<Vec<_>, _>>()?;
-        nu_protocol::Value::list(rows, nu_protocol::Span::unknown())
+    let lines = input["lines"] == true;
+    if let Some(value) = input.get("value").cloned() {
+        if lines {
+            let Value::Array(items) = value else {
+                return Err("expected array value for line-framed output".into());
+            };
+            let rows = items
+                .into_iter()
+                .map(validate_and_decode)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(nu_protocol::Value::list(rows, nu_protocol::Span::unknown()))
+        } else {
+            validate_and_decode(value)
+        }
     } else {
-        read(text)?
-    };
+        let format = input
+            .get("format")
+            .and_then(Value::as_str)
+            .unwrap_or("json");
+        let text = input["text"]
+            .as_str()
+            .ok_or("expected encoded output text")?;
+        if lines && format == "json" {
+            let rows = text
+                .lines()
+                .filter(|s| !s.trim().is_empty())
+                .map(|line| {
+                    let value = decode_text_as_json("json", line)?;
+                    validate_and_decode(value)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(nu_protocol::Value::list(rows, nu_protocol::Span::unknown()))
+        } else {
+            let value = decode_text_as_json(format, text)?;
+            if lines {
+                let Value::Array(items) = value else {
+                    return Err("expected array value for line-framed output".into());
+                };
+                let rows = items
+                    .into_iter()
+                    .map(validate_and_decode)
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(nu_protocol::Value::list(rows, nu_protocol::Span::unknown()))
+            } else {
+                validate_and_decode(value)
+            }
+        }
+    }
+}
+
+pub(crate) fn run(decode: bool, words: Vec<String>) -> Result<(), String> {
+    if !decode {
+        let plan = select(words)?;
+        println!(
+            "{}",
+            serde_json::to_string(&plan).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    let input = std::io::stdin().lock();
+    let input: Value = serde_json::from_reader(input).map_err(|e| e.to_string())?;
+    let result = decode_value(input)?;
     println!("{}", nusage_nu::nuon(&result));
     Ok(())
 }

@@ -1,19 +1,22 @@
-//! `nus nu`: `nu`, for a command wrapper standing in Nushell's place ([`crate::cli::Nu`]).
+//! `nus nu`: `nu` with nusage in it ([`crate::cli::Nu`]), which a command wrapper may put in Nushell's place.
+//! A command (`-c`) or a script file with something for nusage in it runs through [`crate::interpret`] under Nushell's flags, `--lsp` serves nusage's language server, and the rest is Nushell's.
 //! An interactive shell has its packages from `nus activate nu`, as overlays that follow the working directory ([`crate::activate`]).
-//! The arguments are read by Nushell's own command line, as a usage spec, so `--lsp` is found among Nushell's flags and never among a script's.
+//! The arguments are read by Nushell's own command line, as a usage spec, so Nushell's flags are told from a script's.
 
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use usage::parse::TokenRole;
+
 /// Set for the `nu` a language server of nusage's starts: that one is Nushell's own.
 pub const SERVING: &str = "NUS_LSP";
 
 /// Set on the `nu` this runs, to this process's id.
 /// Should that `nu` lead back here, through a shim or wrapper [`real_nu`] did not see for one, the `nus nu` it reaches is this same process, as a wrapper that execs on unix leaves it, and it stops instead of going round for ever.
-/// A `nu` that Nushell starts in turn is a process of its own, and runs.
-const RAN: &str = "NUS_NU_PID";
+/// A `nu` that Nushell starts in turn is a process of its own, and runs; a script nusage runs has the mark hidden, so it may also `exec` one.
+pub(crate) const RAN: &str = "NUS_NU_PID";
 
 /// nusage's layer for kakehashi: the queries it adds, by path under the layer.
 const LAYER: &[(&str, &str)] = &[
@@ -29,45 +32,167 @@ const LAYER: &[(&str, &str)] = &[
 
 /// Run as `nu` with these arguments; the exit code is what ran's.
 pub fn run(args: &[String]) -> io::Result<i32> {
-    let pid = std::process::id().to_string();
-    if std::env::var(RAN).is_ok_and(|ran| ran == pid) {
+    if std::env::var(RAN).is_ok_and(|ran| ran == std::process::id().to_string()) {
         return Err(io::Error::other(
             "the `nu` on PATH leads back to `nus nu`: there is no Nushell past it",
         ));
     }
-    let Some(rest) = lsp_requested(args).filter(|_| std::env::var_os(SERVING).is_none()) else {
-        return replace_with(Command::new(real_nu()).args(args).env(RAN, pid));
+    let failed = |why: crate::Diagnostic| io::Error::other(why.to_string());
+    let ran = match asked(args) {
+        Asked::Lsp(rest) if std::env::var_os(SERVING).is_none() => return serve(&rest),
+        Asked::Commands {
+            flags,
+            script,
+            args,
+        } => crate::interpret::interpret_inline_as_nu(&script, args, &flags).map_err(failed)?,
+        Asked::Script {
+            flags,
+            script,
+            args,
+        } if script.is_file() => {
+            crate::interpret::interpret_as_nu(script, args, &flags).map_err(failed)?
+        }
+        _ => None,
     };
+    match ran {
+        Some(code) => Ok(code),
+        None => replace_with(nushell().args(args)),
+    }
+}
+
+/// Serve nusage's language server with Nushell's other arguments, behind kakehashi when it is on PATH.
+fn serve(rest: &[String]) -> io::Result<i32> {
     let nusage = std::env::current_exe()?;
     match on_path("kakehashi") {
         Some(kakehashi) => {
-            let config = layer(&nusage, &rest)?;
+            let config = layer(&nusage, rest)?;
             replace_with(Command::new(kakehashi).arg("--config-file").arg(config))
         }
-        None => crate::lsp::serve(&rest),
+        None => crate::lsp::serve(rest),
     }
+}
+
+/// The [`real_nu`] to become, marked with [`RAN`].
+pub(crate) fn nushell() -> Command {
+    let mut nu = Command::new(real_nu());
+    nu.env(RAN, std::process::id().to_string());
+    nu
 }
 
 /// Nushell's own command line, as a usage spec.
 const SPEC: &str = include_str!("nu.usage.kdl");
 
-/// Whether `nu` is asked to serve its language server, and then the rest of its arguments: `--lsp` among Nushell's own flags, before a script or a command takes the rest. usage reads the arguments by Nushell's spec; arguments it cannot read are Nushell's to refuse.
-fn lsp_requested(args: &[String]) -> Option<Vec<String>> {
-    let spec: usage::Spec = SPEC.parse().expect("Nushell's spec reads");
+/// What `nu` is asked for by its arguments.
+#[derive(Debug, PartialEq)]
+enum Asked<'a> {
+    /// The language server, `--lsp`, with the rest of the arguments.
+    Lsp(Vec<String>),
+    /// `-c <script> [args...]`, after these flags.
+    Commands {
+        flags: Vec<String>,
+        script: String,
+        args: &'a [String],
+    },
+    /// `<script> [args...]`, after these flags.
+    Script {
+        flags: Vec<String>,
+        script: &'a Path,
+        args: &'a [String],
+    },
+    /// Anything else, arguments Nushell refuses included: a prompt, `--help`, `--version`, another server.
+    Nushell,
+}
+
+/// Read Nushell's arguments by its spec.
+/// Its flags, `--lsp` among them, end where `-c`'s script or a script file is named, and what follows is that script's own; one `--` after `-c`'s script only parts the two.
+fn asked(args: &[String]) -> Asked<'_> {
+    static PARSED_SPEC: std::sync::OnceLock<usage::Spec> = std::sync::OnceLock::new();
+    let spec = PARSED_SPEC.get_or_init(|| {
+        let mut spec: usage::Spec = SPEC.parse().expect("Nushell's spec reads");
+        // Nushell's own CLI parser takes the next word as a valued flag's argument even
+        // when it starts with `-` (e.g. `nu -c "--lsp" --lsp`).
+        for flag in &mut spec.cmd.flags {
+            if let Some(arg) = &mut flag.arg {
+                arg.double_dash = usage::SpecDoubleDashChoices::Automatic;
+            }
+        }
+        spec
+    });
     let argv: Vec<String> = std::iter::once("nu".to_string())
         .chain(args.iter().cloned())
         .collect();
-    let parsed = usage::parse::Parser::new(&spec)
-        .without_running_commands()
-        .parse(&argv)
-        .ok()?;
-    if !parsed.flags.keys().any(|flag| flag.name == "lsp") {
-        return None;
+    // A line usage refuses is still read up to the word it refuses.
+    let parser = usage::parse::Parser::new(spec).without_running_commands();
+    let (tokens, whole) = match parser.explain_refused(&argv) {
+        Ok(out) => {
+            let whole = out.errors.is_empty() && out.flag_awaiting_value.is_empty();
+            (out.tokens, whole)
+        }
+        Err(tokens) => (tokens, false),
+    };
+    let named = |role: &TokenRole, name: &str| matches!(role, TokenRole::Flag { flag, .. } if flag.name == name);
+    // Where a script is named, all before it read as Nushell's.
+    let script = tokens.iter().position(|token| {
+        token.roles.iter().any(|role| match role {
+            TokenRole::Value { flag, .. } => flag.name == "commands",
+            role => matches!(role, TokenRole::Arg { .. }),
+        })
+    });
+    let lsp: Vec<usize> = tokens[..script.unwrap_or(tokens.len())]
+        .iter()
+        // `--lsp=true` is Nushell's to refuse.
+        .filter(|token| token.word == "--lsp" && token.roles.iter().any(|role| named(role, "lsp")))
+        .map(|token| token.index)
+        .collect();
+    if (whole || script.is_some()) && !lsp.is_empty() {
+        let rest = args
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !lsp.contains(&(i + 1)))
+            .map(|(_, word)| word.clone())
+            .collect();
+        return Asked::Lsp(rest);
     }
-    let at = args.iter().position(|word| word == "--lsp")?;
-    let mut rest = args.to_vec();
-    rest.remove(at);
-    Some(rest)
+    let mut flags = Vec::new();
+    'words: for token in tokens.iter().filter(|token| token.index > 0) {
+        let after = &args[token.index..];
+        // In `-nc`, `-n` is still a flag of Nushell's.
+        let bundled = token.roles.iter().any(|role| named(role, "commands"));
+        for role in &token.roles {
+            match role {
+                TokenRole::Flag { flag, .. } if elsewhere(&flag.name) => return Asked::Nushell,
+                TokenRole::Flag { flag, spelling, .. } if bundled && flag.name != "commands" => {
+                    flags.push(spelling.clone());
+                }
+                TokenRole::Value { flag, values, .. } if flag.name == "commands" => {
+                    return Asked::Commands {
+                        flags,
+                        script: values.concat(),
+                        args: after.strip_prefix(&["--".to_string()]).unwrap_or(after),
+                    };
+                }
+                TokenRole::Arg { .. } => {
+                    return Asked::Script {
+                        flags,
+                        script: Path::new(&args[token.index - 1]),
+                        args: after,
+                    };
+                }
+                TokenRole::Separator => continue 'words,
+                TokenRole::Flag { .. } | TokenRole::Value { .. } => {}
+                _ => return Asked::Nushell,
+            }
+        }
+        if !bundled {
+            flags.push(token.word.clone());
+        }
+    }
+    Asked::Nushell
+}
+
+/// Whether a flag of Nushell's has it do something other than run a script it is also given.
+fn elsewhere(flag: &str) -> bool {
+    matches!(flag, "help" | "version" | "lsp" | "dap" | "mcp") || flag.starts_with("ide-")
 }
 
 /// The `nu` to run: the first on PATH that is Nushell, a file named `nu` once its links are followed, and not this program.
@@ -75,10 +200,16 @@ fn lsp_requested(args: &[String]) -> Option<Vec<String>> {
 /// A wrapper that takes its own directory off PATH for the command it starts, as mise's does, leaves none to pass.
 /// Should one that does not look so lead back here, [`RAN`] stops the loop.
 pub fn real_nu() -> PathBuf {
+    real_nu_from_path(None)
+}
+
+pub(crate) fn real_nu_from_path(path: Option<&str>) -> PathBuf {
     let here = std::env::current_exe().and_then(std::fs::canonicalize).ok();
     let name = format!("nu{}", std::env::consts::EXE_SUFFIX);
-    std::env::var_os("PATH")
-        .iter()
+    let raw = path
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"));
+    raw.iter()
         .flat_map(std::env::split_paths)
         .map(|dir| dir.join(&name))
         .find(|candidate| {
@@ -196,6 +327,13 @@ mod tests {
         text.split_whitespace().map(str::to_string).collect()
     }
 
+    fn lsp_requested(args: &[String]) -> Option<Vec<String>> {
+        match asked(args) {
+            Asked::Lsp(rest) => Some(rest),
+            _ => None,
+        }
+    }
+
     #[test]
     fn lsp_is_asked_for_among_nushells_own_flags() {
         assert_eq!(lsp_requested(&words("--lsp")), Some(vec![]));
@@ -203,20 +341,132 @@ mod tests {
             lsp_requested(&words("--config x.nu --lsp -n")),
             Some(words("--config x.nu -n"))
         );
+        assert_eq!(
+            lsp_requested(&words("--lsp --config x.nu")),
+            Some(words("--config x.nu"))
+        );
         // A script's own flag, and a command's.
-        assert_eq!(lsp_requested(&words("script.nu --lsp")), None);
-        assert_eq!(lsp_requested(&words("-c foo --lsp")), Some(words("-c foo")));
+        for line in [
+            "script.nu --lsp",
+            "-c foo --lsp",
+            "--commands=foo --lsp",
+            "-n -c foo -- --lsp",
+            "-c --lsp --lsp",
+            "-c --lsp -n --lsp",
+        ] {
+            assert_eq!(lsp_requested(&words(line)), None, "{line}");
+        }
+        // What follows a script does not keep an `--lsp` before it from being Nushell's.
+        assert_eq!(
+            lsp_requested(&words("--lsp -c foo --no-such-flag --lsp")),
+            Some(words("-c foo --no-such-flag --lsp"))
+        );
         assert_eq!(lsp_requested(&words("--ide-check 10 x.nu")), None);
         assert_eq!(lsp_requested(&words("--mcp")), None);
-        // A flag's value that reads as `--lsp` is the value, and a repeated flag takes its
-        // value each time.
+        // A flag's value that reads as `--lsp` is the value.
         assert_eq!(lsp_requested(&words("-c --lsp")), None);
+        assert_eq!(lsp_requested(&words("--config --lsp")), None);
+        assert_eq!(
+            lsp_requested(&words("--lsp -c --lsp")),
+            Some(words("-c --lsp"))
+        );
+        assert_eq!(
+            lsp_requested(&words("--config --lsp --lsp -n")),
+            Some(words("--config --lsp -n"))
+        );
+        assert_eq!(
+            lsp_requested(&words("--lsp -- script.nu --lsp")),
+            Some(words("-- script.nu --lsp"))
+        );
+        assert_eq!(lsp_requested(&words("-- --lsp")), None);
+        // Nushell rejects `--lsp=true` itself; forward it to `nu` to refuse.
+        assert_eq!(lsp_requested(&words("--lsp=true")), None);
         assert_eq!(
             lsp_requested(&words("--plugins a --plugins b --lsp")),
             Some(words("--plugins a --plugins b"))
         );
         // A flag Nushell does not have is Nushell's to refuse.
         assert_eq!(lsp_requested(&words("--no-such-flag --lsp")), None);
+    }
+
+    #[test]
+    fn a_command_or_a_script_is_told_from_nushells_flags() {
+        let commands = |line: &str| match asked(&words(line)) {
+            Asked::Commands {
+                flags,
+                script,
+                args,
+            } => Some((flags.join(" "), script, args.join(" "))),
+            _ => None,
+        };
+        let script = |line: &str| match asked(&words(line)) {
+            Asked::Script {
+                flags,
+                script,
+                args,
+            } => Some((
+                flags.join(" "),
+                script.display().to_string(),
+                args.join(" "),
+            )),
+            _ => None,
+        };
+        for (line, flags, args) in [
+            ("-c x", "", ""),
+            ("-n -c x", "-n", ""),
+            ("-nc x", "-n", ""),
+            ("--commands x", "", ""),
+            ("-n --commands=x a", "-n", "a"),
+            (
+                "-I lib --stdin --config=c.nu --plugins a --plugins b -c x",
+                "-I lib --stdin --config=c.nu --plugins a --plugins b",
+                "",
+            ),
+            // What follows the script is its own, as Nushell has it, flags of Nushell's too.
+            ("-c x a --times 4", "", "a --times 4"),
+            ("-c x --times 4", "", "--times 4"),
+            ("-c x -n --help", "", "-n --help"),
+            ("-c x -c y", "", "-c y"),
+            ("-c x --lsp", "", "--lsp"),
+            // One `--` only parts the two.
+            ("-c x -- --version", "", "--version"),
+            ("-c x -- -- -a", "", "-- -a"),
+            ("-c x a -- -b", "", "a -- -b"),
+        ] {
+            let expected = (flags.to_string(), "x".to_string(), args.to_string());
+            assert_eq!(commands(line), Some(expected), "{line}");
+        }
+        // The script may read as a flag.
+        assert_eq!(
+            commands("-c -n"),
+            Some((String::new(), "-n".into(), String::new()))
+        );
+        for (line, flags, args) in [
+            ("x.nu", "", ""),
+            ("-n -I lib x.nu -n -c y --lsp", "-n -I lib", "-n -c y --lsp"),
+            ("-n -- x.nu --help", "-n", "--help"),
+            ("x.nu -- a", "", "-- a"),
+        ] {
+            let expected = (flags.to_string(), "x.nu".to_string(), args.to_string());
+            assert_eq!(script(line), Some(expected), "{line}");
+        }
+        for line in [
+            "",
+            "-n",
+            "-i",
+            "-e x",
+            "--help",
+            "-h -c x",
+            "-v x.nu",
+            "--mcp",
+            "--ide-check 10 x.nu",
+            "-c",
+            "--config",
+            "--no-such-flag -c x",
+            "--no-such-flag x.nu",
+        ] {
+            assert_eq!(asked(&words(line)), Asked::Nushell, "{line}");
+        }
     }
 
     /// The spec is the Nushell nusage is built against: its version is that of the Nushell crates in Cargo.lock, and where the `nu` on PATH is that version, its flags are the ones `nu --help` lists, each taking a value as it does there.

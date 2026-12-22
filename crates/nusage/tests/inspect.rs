@@ -134,3 +134,76 @@ fn package_errors_are_data_for_direct_and_nested_calls() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn inspect_surfaces_error_diagnostics_handlers_and_spec_flag() {
+    let dir = std::env::temp_dir().join(format!("nusage-inspect-v2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let spec = dir.join("gate.usage.kdl");
+    std::fs::write(
+        &spec,
+        "name \"gate\"\nbin \"gate\"\ncmd \"check\" {\n    nusage-error \"Missing\" code=2 channel=\"none\"\n}\n",
+    )
+    .unwrap();
+
+    let script = dir.join("app.nu");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env nus
+#USAGE subcommand_required #true
+#USAGE cmd "show" { arg (int)"<id>" }
+export def show [request] {
+    match (gate check) {
+        { _tag: "Ok", value: $v } => $v
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args(["inspect", "--spec"])
+        .arg(&spec)
+        .arg(&script)
+        .env_remove("NUS_MODULES")
+        .env_remove("NUS_TOOLS")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let schema = serde_json::from_str(include_str!("../schemas/inspection.schema.json")).unwrap();
+    let schema_findings = nushell_schema::validate::Schema::new(&schema)
+        .unwrap()
+        .findings(&value);
+    assert!(schema_findings.is_empty(), "{schema_findings:?}");
+
+    let handlers = value["handlers"].as_array().unwrap();
+    assert_eq!(handlers.len(), 1, "{value}");
+    assert_eq!(handlers[0]["command"], serde_json::json!(["show"]));
+    assert_eq!(handlers[0]["definition"], "show");
+    assert_eq!(handlers[0]["file"], script.to_str().unwrap());
+    assert!(
+        handlers[0]["usage_type"]
+            .as_str()
+            .is_some_and(|t| t.contains("args: record<id: int>")),
+        "{handlers:?}"
+    );
+    assert!(handlers[0]["declaration"].is_object());
+
+    let err_diags = value["error_diagnostics"].as_array().unwrap();
+    assert!(
+        err_diags
+            .iter()
+            .any(|d| d["code"] == "non_exhaustive_result_match"
+                && d["message"].as_str().is_some_and(|m| m.contains("Missing"))),
+        "expected non_exhaustive_result_match from --spec in nus inspect: {err_diags:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

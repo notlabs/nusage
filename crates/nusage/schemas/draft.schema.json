@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://notlabs.dev/domains/nusage/draft.schema.json",
+  "title": "Nusage Invocation Draft",
+  "description": "Portable ordered field occurrences emitted by `nus explain` and accepted by `--draft` / `--draft-json`. Stores explicit user-supplied text only, never effective defaults or environment values.",
+  "type": "object",
+  "required": ["fields"],
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "description": "Draft format version (currently 1).",
+      "type": ["integer", "null"],
+      "enum": [1, null]
+    },
+    "command": {
+      "description": "Selected command path words (empty for the root command).",
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "fields": {
+      "description": "Ordered explicit occurrences to encode into argv.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/occurrence" }
+    },
+    "contract": {
+      "description": "BLAKE3 fingerprint of the selected command's input contract.",
+      "type": ["string", "null"]
+    },
+    "parent": {
+      "description": "Previous draft identifier when derived from an earlier saved draft.",
+      "type": ["string", "null"]
+    },
+    "id": {
+      "description": "BLAKE3 content identifier of this saved draft.",
+      "type": ["string", "null"]
+    }
+  },
+  "$defs": {
+    "path_segment": {
+      "oneOf": [
+        { "type": "string" },
+        { "type": "integer", "minimum": 0 }
+      ]
+    },
+    "occurrence": {
+      "type": "object",
+      "required": ["path"],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "description": "Canonical field path, e.g. [\"flags\", \"format\"], [\"args\", \"target\"], or [\"clauses\", \"item\", 0, \"flags\", \"x\"].",
+          "type": "array",
+          "minItems": 2,
+          "items": { "$ref": "#/$defs/path_segment" }
+        },
+        "value": {
+          "description": "Explicit text value, or null for a bare value_optional / default_missing flag occurrence.",
+          "type": ["string", "null"]
+        },
+        "owner": {
+          "description": "Owning ancestor command path when the occurrence targets an ancestor-only parameter.",
+          "type": ["array", "null"],
+          "items": { "type": "string" }
+        },
+        "occurrence": {
+          "description": "Zero-based ordinal among occurrences of the same field (optional when reusing explain occurrences).",
+          "type": "integer",
+          "minimum": 0
+        },
+        "tokens": {
+          "description": "Source argv token indices (ignored when encoding drafts).",
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0 }
+        }
+      }
+    }
+  }
+}

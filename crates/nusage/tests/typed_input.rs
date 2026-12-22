@@ -5,7 +5,6 @@
 //! - Script shim + `nus` interpreter enforcement of `#USAGE nusage-input`
 //! - Explicit distinction between `PipelineInput::Absent` and `PipelineInput::Present { value: null }` and rejection of undeclared `$in` as a pure/closed input.
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -59,8 +58,10 @@ fn run_nu(script: &str, extra_path: &[&Path]) -> std::process::Output {
         .unwrap()
 }
 
+#[cfg(unix)]
 #[test]
 fn binary_nusage_input_via_replaces_schema_jsonl_encode_and_errors_live() {
+    use std::os::unix::fs::PermissionsExt;
     if find_nu().is_none() {
         eprintln!("skipped: nu is not available");
         return;
@@ -1043,6 +1044,484 @@ $v
             .any(|r| r.capability == "stdin:undeclared"),
         "expected stdin:undeclared requirement, got: {:?}",
         rep_undeclared.analysis
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn event_schema_input_enforced_identically_across_stdin_nested_and_generated_calls() {
+    if find_nu().is_none() {
+        return;
+    }
+    let dir = temp_dir("event-boundaries");
+    std::fs::write(
+        dir.join("schemas/event.json"),
+        r#"{
+  "type": "object",
+  "required": ["at", "epoch", "elapsed", "size", "data"],
+  "additionalProperties": false,
+  "properties": {
+    "at": {"type": "string", "format": "date-time"},
+    "epoch": {"type": "integer", "x-nu": {"type": "datetime", "unit": "sec"}},
+    "elapsed": {"type": "number", "x-nu": {"type": "duration", "unit": "ms"}},
+    "extra": {"type": "integer", "x-nu": {"type": "duration", "unit": "sec"}},
+    "size": {"type": "integer", "minimum": 2, "x-nu": {"type": "filesize", "unit": "kB"}},
+    "data": {"type": "string", "contentEncoding": "base64"}
+  }
+}"#,
+    )
+    .unwrap();
+    let event_script = dir.join("event.nu");
+    std::fs::write(
+        &event_script,
+        r#"#!/usr/bin/env nus
+#NUSAGE nusage-input "event" framing="json" required=#true {
+#NUSAGE   schema file="schemas/event.json"
+#NUSAGE }
+#USAGE output ("record<at: datetime, epoch: datetime, elapsed: duration, extra: oneof<duration, nothing>, size: filesize, data: binary>")"nuon" default=#true
+$in
+"#,
+    )
+    .unwrap();
+    let caller_script = dir.join("caller.nu");
+    std::fs::write(
+        &caller_script,
+        r#"#!/usr/bin/env nus
+#USAGE flag "--size-kb <n>" default="8"
+#USAGE flag "--fractional"
+#USAGE flag "--with-extra-null"
+let sz = if $usage.flags.fractional { 1500B } else { ($usage.flags.size_kb | into int) * 1kB }
+let base = {
+  at: ("2026-03-22T01:02:03+01:00" | into datetime)
+  epoch: ("1970-01-01T00:00:05Z" | into datetime)
+  elapsed: 12ms
+  size: $sz
+  data: 0x[00ff]
+}
+let payload = if $usage.flags.with_extra_null { $base | insert extra null } else { $base }
+$payload | ./event.nu | to nuon
+"#,
+    )
+    .unwrap();
+
+    // Generate module for `event.nu`.
+    let mod_path = dir.join("event_mod.nu");
+    let generated = nusage::generate(&event_script, Some(&mod_path)).unwrap();
+    std::fs::write(&mod_path, &generated).unwrap();
+
+    // 1. Valid 8kB succeeds across direct stdin, nested `./event.nu`, and generated module,
+    //    filling optional `extra` to `null` identically in all three paths.
+    let valid_json = json!({
+        "at": "2026-03-22T01:02:03+01:00", "epoch": 5, "elapsed": 12, "size": 8, "data": "AP8="
+    });
+    let direct_ok = run_nu(
+        &format!(
+            "'{valid_json}' | ^nus {}",
+            nusage_nu::word(&event_script.to_string_lossy())
+        ),
+        &[],
+    );
+    let nested_ok = run_nu(
+        &format!("^nus {}", nusage_nu::word(&caller_script.to_string_lossy())),
+        &[],
+    );
+    let nested_null_extra = run_nu(
+        &format!(
+            "^nus {} --with-extra-null",
+            nusage_nu::word(&caller_script.to_string_lossy())
+        ),
+        &[],
+    );
+    let gen_ok = run_nu(
+        &format!(
+            "use {}; {{at: (\"2026-03-22T01:02:03+01:00\" | into datetime), epoch: (\"1970-01-01T00:00:05Z\" | into datetime), elapsed: 12ms, size: 8kB, data: 0x[00ff]}} | event_mod | to nuon",
+            nusage_nu::word(&mod_path.to_string_lossy())
+        ),
+        &[],
+    );
+    for (label, out) in [
+        ("direct", direct_ok),
+        ("nested", nested_ok),
+        ("nested_with_extra_null", nested_null_extra),
+        ("generated", gen_ok),
+    ] {
+        assert!(out.status.success(), "{label}: {out:?}");
+        let val = nuon::from_nuon(String::from_utf8_lossy(&out.stdout).trim(), None).unwrap();
+        let rec = val.as_record().unwrap();
+        assert_eq!(rec["size"].as_filesize().unwrap().get(), 8000, "{label}");
+        assert_eq!(rec["elapsed"].as_duration().unwrap(), 12_000_000, "{label}");
+        assert!(
+            rec["extra"].is_nothing(),
+            "{label} must fill optional extra: null"
+        );
+        assert_eq!(rec["data"].as_binary().unwrap(), &[0, 255], "{label}");
+    }
+
+    // 2. 1 kB violates `minimum: 2` across direct stdin, nested `./event.nu`, and generated module!
+    let mut small_json = valid_json.clone();
+    small_json["size"] = json!(1);
+    let direct_small = run_nu(
+        &format!(
+            "'{small_json}' | ^nus {}",
+            nusage_nu::word(&event_script.to_string_lossy())
+        ),
+        &[],
+    );
+    let nested_small = run_nu(
+        &format!(
+            "^nus {} --size-kb 1",
+            nusage_nu::word(&caller_script.to_string_lossy())
+        ),
+        &[],
+    );
+    let nested_frac = run_nu(
+        &format!(
+            "^nus {} --fractional",
+            nusage_nu::word(&caller_script.to_string_lossy())
+        ),
+        &[],
+    );
+    let gen_small = run_nu(
+        &format!(
+            "use {}; {{at: (\"2026-03-22T01:02:03+01:00\" | into datetime), epoch: (\"1970-01-01T00:00:05Z\" | into datetime), elapsed: 12ms, size: 1kB, data: 0x[00ff]}} | event_mod",
+            nusage_nu::word(&mod_path.to_string_lossy())
+        ),
+        &[],
+    );
+    for (label, out) in [
+        ("direct_1kB", direct_small),
+        ("nested_1kB", nested_small),
+        ("nested_1500B", nested_frac),
+        ("generated_1kB", gen_small),
+    ] {
+        assert!(!out.status.success(), "{label} must fail: {out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("does not match declared schema"),
+            "{label}: expected schema error, got: {err}"
+        );
+    }
+
+    // 3. Optional vs required schema inputs distinguish absent/null cleanly.
+    std::fs::write(
+        dir.join("schemas/box.json"),
+        r#"{"type": "object", "required": ["x"], "properties": {"x": {"type": "integer"}}}"#,
+    )
+    .unwrap();
+    let opt_script = dir.join("opt.nu");
+    std::fs::write(
+        &opt_script,
+        "#!/usr/bin/env nus\n#NUSAGE nusage-input \"box\" framing=\"json\" {\n#NUSAGE   schema file=\"schemas/box.json\"\n#NUSAGE }\n$in | describe\n",
+    )
+    .unwrap();
+    let req_script = dir.join("req.nu");
+    std::fs::write(
+        &req_script,
+        "#!/usr/bin/env nus\n#NUSAGE nusage-input \"box\" framing=\"json\" required=#true {\n#NUSAGE   schema file=\"schemas/box.json\"\n#NUSAGE }\n$in | describe\n",
+    )
+    .unwrap();
+    let opt_mod = dir.join("opt_mod.nu");
+    std::fs::write(
+        &opt_mod,
+        nusage::generate(&opt_script, Some(&opt_mod)).unwrap(),
+    )
+    .unwrap();
+    let req_mod = dir.join("req_mod.nu");
+    std::fs::write(
+        &req_mod,
+        nusage::generate(&req_script, Some(&req_mod)).unwrap(),
+    )
+    .unwrap();
+
+    let opt_absent = run_nu(
+        &format!(
+            "use {}; opt_mod",
+            nusage_nu::word(&opt_mod.to_string_lossy())
+        ),
+        &[],
+    );
+    assert!(opt_absent.status.success(), "{opt_absent:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&opt_absent.stdout).trim(),
+        "nothing"
+    );
+    // Explicitly piping `null` into an optional non-nullable schema MUST fail (matching JSON `null` on stdin).
+    for (label, cmd) in [
+        (
+            "opt_mod_do_null",
+            format!(
+                "use {}; (do {{ null }}) | opt_mod",
+                nusage_nu::word(&opt_mod.to_string_lossy())
+            ),
+        ),
+        (
+            "opt_mod_null_lit",
+            format!(
+                "use {}; null | opt_mod",
+                nusage_nu::word(&opt_mod.to_string_lossy())
+            ),
+        ),
+        (
+            "opt_stdin_null",
+            format!(
+                "'null' | ^nus {}",
+                nusage_nu::word(&opt_script.to_string_lossy())
+            ),
+        ),
+    ] {
+        let out = run_nu(&cmd, &[]);
+        assert!(
+            !out.status.success(),
+            "{label} must reject explicit null against non-nullable schema: {out:?}"
+        );
+    }
+    // Nested `./opt.nu` also allows absent input and rejects explicit `null`.
+    let opt_caller = dir.join("opt_caller.nu");
+    std::fs::write(
+        &opt_caller,
+        "#!/usr/bin/env nus\n#USAGE flag \"--pass-null\"\nif $usage.flags.pass_null { (do { null }) | ./opt.nu } else { ./opt.nu }\n",
+    )
+    .unwrap();
+    let nested_opt_absent = run_nu(
+        &format!("^nus {}", nusage_nu::word(&opt_caller.to_string_lossy())),
+        &[],
+    );
+    assert!(nested_opt_absent.status.success(), "{nested_opt_absent:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&nested_opt_absent.stdout).trim(),
+        "nothing"
+    );
+    let nested_opt_null = run_nu(
+        &format!(
+            "^nus {} --pass-null",
+            nusage_nu::word(&opt_caller.to_string_lossy())
+        ),
+        &[],
+    );
+    assert!(
+        !nested_opt_null.status.success(),
+        "nested optional non-nullable schema must reject explicit null: {nested_opt_null:?}"
+    );
+    let req_null = run_nu(
+        &format!(
+            "use {}; (do {{ null }}) | req_mod",
+            nusage_nu::word(&req_mod.to_string_lossy())
+        ),
+        &[],
+    );
+    assert!(!req_null.status.success(), "{req_null:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn binary_and_scalar_text_stdin_inputs_preserve_types() {
+    let Some(nu_bin) = find_nu() else {
+        eprintln!("skipped: nu is not available");
+        return;
+    };
+    let dir = temp_dir("binary-and-scalars");
+    let nus_exe = PathBuf::from(env!("CARGO_BIN_EXE_nus"));
+    let mut path_entries = vec![nus_bin_dir()];
+    if let Some(nu_dir) = Path::new(&nu_bin)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        path_entries.push(nu_dir.to_path_buf());
+    }
+    if let Some(existing) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&existing));
+    }
+    let path_env = std::env::join_paths(path_entries).unwrap();
+
+    let run_stdin = |script: &Path, payload: &[u8]| -> std::process::Output {
+        use std::io::Write;
+        let mut child = Command::new(&nus_exe)
+            .arg(script)
+            .env("PATH", &path_env)
+            .env("XDG_CACHE_HOME", dir.join(".cache"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(payload).unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    // 1. Required binary stdin preserves arbitrary non-UTF8 bytes and UTF-8 bytes as `binary`.
+    let bin_req = dir.join("bin_req.nu");
+    std::fs::write(
+        &bin_req,
+        r#"#!/usr/bin/env nus
+#NUSAGE nusage-input (binary)"raw" required=#true
+{kind: ($in | describe), len: ($in | length), hex: ($in | encode hex)} | to json --raw
+"#,
+    )
+    .unwrap();
+    for (bytes, expected_hex) in [
+        (b"\x00\xff\xfe\x01".as_slice(), "00FFFE01"),
+        (b"hello".as_slice(), "68656C6C6F"),
+    ] {
+        let out = run_stdin(&bin_req, bytes);
+        assert!(out.status.success(), "{out:?}");
+        let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(val["kind"], "binary");
+        assert_eq!(val["len"], bytes.len());
+        assert_eq!(val["hex"], expected_hex);
+    }
+    let bin_empty = run_stdin(&bin_req, b"");
+    assert_eq!(bin_empty.status.code(), Some(2), "{bin_empty:?}");
+    assert!(
+        String::from_utf8_lossy(&bin_empty.stderr).contains("empty stdin pipe"),
+        "{bin_empty:?}"
+    );
+
+    // 2. Optional binary stdin maps empty pipe to `null` and non-empty bytes to `binary`.
+    let bin_opt = dir.join("bin_opt.nu");
+    std::fs::write(
+        &bin_opt,
+        r#"#!/usr/bin/env nus
+#NUSAGE nusage-input (binary)"raw" required=#false
+if $in == null { "null" } else { $"($in | describe):($in | encode hex)" }
+"#,
+    )
+    .unwrap();
+    let opt_empty = run_stdin(&bin_opt, b"");
+    assert!(opt_empty.status.success(), "{opt_empty:?}");
+    assert_eq!(String::from_utf8_lossy(&opt_empty.stdout).trim(), "null");
+    let opt_bytes = run_stdin(&bin_opt, b"\x00\xff");
+    assert!(opt_bytes.status.success(), "{opt_bytes:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&opt_bytes.stdout).trim(),
+        "binary:00FF"
+    );
+
+    // 3. Text-framed datetime, duration, and filesize inputs decode into native Nu values
+    //    and reject malformed text with exit code 2.
+    for (ty, valid_input, expected_nuon, bad_input) in [
+        (
+            "datetime",
+            "2026-03-22T01:02:03Z\n",
+            "2026-03-22T01:02:03+00:00",
+            "not-a-date\n",
+        ),
+        ("duration", "250ms\n", "250000000ns", "not-a-duration\n"),
+        ("filesize", "8kB\n", "8000b", "not-a-filesize\n"),
+    ] {
+        let script = dir.join(format!("scalar_{ty}.nu"));
+        std::fs::write(
+            &script,
+            format!(
+                "#!/usr/bin/env nus\n#NUSAGE nusage-input ({ty})\"val\" required=#true\n[($in | describe) ($in | to nuon)] | to json --raw\n"
+            ),
+        )
+        .unwrap();
+        let ok = run_stdin(&script, valid_input.as_bytes());
+        assert!(ok.status.success(), "{ty}: {ok:?}");
+        let val: serde_json::Value = serde_json::from_slice(&ok.stdout).unwrap();
+        assert_eq!(val[0], ty, "{ty}: {val}");
+        assert_eq!(val[1], expected_nuon, "{ty}: {val}");
+
+        let bad = run_stdin(&script, bad_input.as_bytes());
+        assert_eq!(bad.status.code(), Some(2), "{ty}: {bad:?}");
+        let stderr = String::from_utf8_lossy(&bad.stderr);
+        assert!(
+            stderr.contains(&format!("malformed {ty}")),
+            "{ty}: expected malformed {ty} diagnostic, got: {stderr}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_replaces_handles_rest_and_switch_params_without_false_positives() {
+    use std::os::unix::fs::PermissionsExt;
+    if find_nu().is_none() {
+        eprintln!("skipped: nu is not available");
+        return;
+    }
+
+    let dir = temp_dir("replaces-rest-switch");
+    let bin_path = dir.join("echoer");
+    std::fs::write(&bin_path, "#!/bin/sh\ncat\n").unwrap();
+    std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let spec_path = dir.join("echoer.usage.kdl");
+    std::fs::write(
+        &spec_path,
+        r#"
+name "echoer"
+bin "echoer"
+cmd "files" {
+    arg "[files]..."
+    nusage-input "body" framing="text" replaces="arg:files"
+}
+cmd "inline" {
+    flag "--inline"
+    nusage-input "body" framing="text" replaces="flag:--inline"
+}
+"#,
+    )
+    .unwrap();
+    let mod_path = dir.join("echoer.nu");
+    let generated = nusage::generate(&spec_path, Some(&mod_path)).unwrap();
+    std::fs::write(&mod_path, &generated).unwrap();
+
+    // `Rest` parameter must use `is-not-empty`, not `!= null`.
+    assert!(generated.contains("is-not-empty"), "{generated}");
+    // `Switch` parameter must use `$inline`, not `$inline != null`.
+    assert!(!generated.contains("$inline != null"), "{generated}");
+    assert!(!generated.contains("$files != null"), "{generated}");
+
+    let extra = [dir.as_path()];
+    // Pipeline input with empty rest args succeeds.
+    let ok_rest = run_nu(
+        &format!(
+            "use {} *; \"hello\" | echoer files",
+            nusage_nu::word(&mod_path.to_string_lossy())
+        ),
+        &extra,
+    );
+    assert!(ok_rest.status.success(), "{ok_rest:?}");
+    // Pipeline input WITH rest args fails.
+    let bad_rest = run_nu(
+        &format!(
+            "use {} *; \"hello\" | echoer files a.txt",
+            nusage_nu::word(&mod_path.to_string_lossy())
+        ),
+        &extra,
+    );
+    assert!(!bad_rest.status.success(), "{bad_rest:?}");
+    assert!(
+        String::from_utf8_lossy(&bad_rest.stderr).contains("cannot supply both pipeline input"),
+        "{bad_rest:?}"
+    );
+
+    // Pipeline input without `--inline` switch succeeds.
+    let ok_switch = run_nu(
+        &format!(
+            "use {} *; \"hello\" | echoer inline",
+            nusage_nu::word(&mod_path.to_string_lossy())
+        ),
+        &extra,
+    );
+    assert!(ok_switch.status.success(), "{ok_switch:?}");
+    // Pipeline input WITH `--inline` switch fails.
+    let bad_switch = run_nu(
+        &format!(
+            "use {} *; \"hello\" | echoer inline --inline",
+            nusage_nu::word(&mod_path.to_string_lossy())
+        ),
+        &extra,
+    );
+    assert!(!bad_switch.status.success(), "{bad_switch:?}");
+    assert!(
+        String::from_utf8_lossy(&bad_switch.stderr).contains("cannot supply both pipeline input"),
+        "{bad_switch:?}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

@@ -333,3 +333,87 @@ run = "echo executed > marker"
     }
     assert!(!dir.join("marker").exists());
 }
+
+#[test]
+fn task_validate_expressions_evaluate_from_snapshot() {
+    let snapshot = json!({
+        "name": "//tasks:deploy",
+        "aliases": ["deploy"],
+        "file": null,
+        "run": [],
+        "usage_spec": {
+            "name": "//tasks:deploy",
+            "cmd": {
+                "name": "//tasks:deploy",
+                "args": [{
+                    "name": "slug",
+                    "required": true,
+                    "validate": "value matches '^[a-z0-9][a-z0-9-]*$'",
+                    "validate_error": "must be a kebab-case semantic identifier"
+                }],
+                "flags": [{
+                    "name": "port",
+                    "long": ["port"],
+                    "default": ["8080"],
+                    "arg": {
+                        "name": "port",
+                        "required": true,
+                        "validate": "int(value) >= 1 && int(value) <= 65535"
+                    }
+                }]
+            }
+        }
+    });
+
+    let ok = document(
+        invoke(
+            &snapshot,
+            "explain",
+            "deploy",
+            &["valid-slug-1", "--port=9229"],
+        ),
+        false,
+    );
+    assert_eq!(ok["valid"], true, "{ok}");
+    assert_eq!(ok["usage"]["args"]["slug"], "valid-slug-1");
+    assert_eq!(ok["usage"]["flags"]["port"], "9229");
+
+    let bad_arg = document(invoke(&snapshot, "explain", "deploy", &["Bad_Slug"]), false);
+    assert_eq!(bad_arg["valid"], false, "{bad_arg}");
+    assert_eq!(
+        bad_arg["diagnostics"][0]["code"], "invalid_value",
+        "{bad_arg}"
+    );
+    assert_eq!(
+        bad_arg["diagnostics"][0]["path"],
+        json!(["args", "slug"]),
+        "{bad_arg}"
+    );
+    assert!(
+        bad_arg["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("must be a kebab-case semantic identifier"),
+        "{bad_arg}"
+    );
+
+    let bad_flag = document(
+        invoke(
+            &snapshot,
+            "explain",
+            "deploy",
+            &["valid-slug-1", "--port=0"],
+        ),
+        false,
+    );
+    assert_eq!(bad_flag["valid"], false, "{bad_flag}");
+    assert_eq!(
+        bad_flag["diagnostics"][0]["code"], "invalid_value",
+        "{bad_flag}"
+    );
+    assert_eq!(
+        bad_flag["diagnostics"][0]["path"],
+        json!(["flags", "port"]),
+        "{bad_flag}"
+    );
+}

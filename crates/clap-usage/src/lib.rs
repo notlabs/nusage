@@ -49,21 +49,36 @@ fn spec_with(
     Ok(text)
 }
 
-// Usage converts positionals and flags in declaration order, with a separate list
-// for each. Attach a provider to that exact argument, even when two values have
-// the same placeholder (e.g. NAME for both a new and an existing resource).
+// Match each clap argument to its converted usage entry by name/flag spelling rather than
+// positional index zipping, while consuming matched slots in order so two positionals sharing
+// the same placeholder (e.g. NAME for both a new and an existing resource) still pair cleanly.
 fn attach_providers(
     command: &clap::Command,
     spec: &mut usage::SpecCommand,
     provider: &impl Fn(&clap::Arg) -> Option<usage::SpecComplete>,
 ) {
-    let mut args = spec.args.iter_mut();
-    let mut flags = spec.flags.iter_mut();
+    let mut matched_args = vec![false; spec.args.len()];
+    let mut matched_flags = vec![false; spec.flags.len()];
     for arg in command.get_arguments() {
         let value = if arg.is_positional() {
-            args.next()
+            let expected = usage::SpecArg::from(arg);
+            let id = arg.get_id().as_str();
+            let idx = spec
+                .args
+                .iter()
+                .enumerate()
+                .find(|(i, a)| !matched_args[*i] && (a.name == expected.name || a.name == id))
+                .map(|(i, _)| i);
+            idx.map(|i| {
+                matched_args[i] = true;
+                &mut spec.args[i]
+            })
         } else {
-            flags.next().and_then(|flag| flag.arg.as_mut())
+            let idx = find_matching_flag(arg, &spec.flags, &matched_flags);
+            idx.and_then(|i| {
+                matched_flags[i] = true;
+                spec.flags[i].arg.as_mut()
+            })
         };
         if let Some(value) = value
             && value.choices.is_none()
@@ -73,8 +88,44 @@ fn attach_providers(
         }
     }
     for child in command.get_subcommands() {
-        attach_providers(child, &mut spec.subcommands[child.get_name()], provider);
+        if let Some(sub) = spec.subcommands.get_mut(child.get_name()) {
+            attach_providers(child, sub, provider);
+        }
     }
+}
+
+fn find_matching_flag(
+    arg: &clap::Arg,
+    flags: &[usage::SpecFlag],
+    matched: &[bool],
+) -> Option<usize> {
+    let long = arg.get_long();
+    let short = arg.get_short();
+    let expected = usage::SpecFlag::from(arg);
+    let id = arg.get_id().as_str();
+    let negated = long.map(|l| format!("--{l}"));
+    flags
+        .iter()
+        .enumerate()
+        .find(|(i, flag)| {
+            if matched[*i] {
+                return false;
+            }
+            if let Some(l) = long
+                && (flag.long.iter().any(|fl| fl == l)
+                    || flag.negate.as_deref() == negated.as_deref())
+            {
+                return true;
+            }
+            if long.is_none()
+                && let Some(s) = short
+                && flag.short.contains(&s)
+            {
+                return true;
+            }
+            !expected.name.is_empty() && flag.name == expected.name || flag.name == id
+        })
+        .map(|(i, _)| i)
 }
 
 /// An extractor's `main`: prints the spec of `command` for the binary and version its arguments name, `<bin> <version>`.
@@ -187,5 +238,56 @@ mod tests {
         assert_eq!(choices.choices, ["text", "json"]);
         assert!(show.flags.iter().any(|f| f.short == ['v'] && f.count));
         assert!(show.args.iter().any(|a| a.name == "paths" && a.var));
+    }
+
+    #[test]
+    fn attach_providers_handles_reordered_or_missing_spec_entries_without_panicking() {
+        let command = Command::new("example")
+            .arg(Arg::new("alpha").long("alpha"))
+            .arg(Arg::new("beta").long("beta"))
+            .subcommand(Command::new("present").arg(Arg::new("item").long("item")))
+            .subcommand(Command::new("skipped"));
+
+        let mut spec = usage::Spec::from(&command);
+        // Simulate a spec where flags were reordered and a subcommand was omitted.
+        spec.cmd.flags.reverse();
+        spec.cmd.subcommands.shift_remove("skipped");
+
+        super::attach_providers(&command, &mut spec.cmd, &|arg| {
+            let id = arg.get_id().as_str();
+            Some(usage::SpecComplete::new(id).run(format!("complete-{id}")))
+        });
+
+        let alpha = spec.cmd.flags.iter().find(|f| f.name == "alpha").unwrap();
+        let beta = spec.cmd.flags.iter().find(|f| f.name == "beta").unwrap();
+        assert_eq!(
+            alpha
+                .arg
+                .as_ref()
+                .unwrap()
+                .complete
+                .as_ref()
+                .and_then(|c| c.run.as_deref()),
+            Some("complete-alpha")
+        );
+        assert_eq!(
+            beta.arg
+                .as_ref()
+                .unwrap()
+                .complete
+                .as_ref()
+                .and_then(|c| c.run.as_deref()),
+            Some("complete-beta")
+        );
+        let item = &spec.cmd.subcommands["present"].flags[0];
+        assert_eq!(
+            item.arg
+                .as_ref()
+                .unwrap()
+                .complete
+                .as_ref()
+                .and_then(|c| c.run.as_deref()),
+            Some("complete-item")
+        );
     }
 }

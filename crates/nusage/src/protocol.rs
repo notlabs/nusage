@@ -2,29 +2,40 @@
 //!
 //! Each generated module keeps the exact same Nushell interface contract as `http.rs` and `binary.rs`: `<bin> <cmd>` definitions with typed flags/args, `$in` typed input records, static/dynamic Usage completions, and `nus decoded` / `nus validate` output decoding.
 
+use std::path::Path;
+
 use nusage_model::{
     Auth, Command, CommandTree, ErrorMatcher, Execution, GraphqlCall, GrpcCall, McpCall, McpOpKind,
-    ParamStructure, ProtocolService, ResolvedBody, ResolvedParam, RpcCall, RpcFraming,
-    RpcTransport,
+    McpTransport, ParamStructure, ProtocolService, ResolvedBody, ResolvedParam, RpcCall,
+    RpcFraming, RpcTransport,
 };
-use nusage_nu::{CommandName, Def, Expr, Ident, Item, Module, Params, Stmt, SyntaxError, Type};
+use nusage_nu::{
+    CommandName, Def, Expr, Ident, Item, Module, Params, Stmt, SyntaxError, Type, word,
+};
 
 use crate::binary::{
     CompletionSpec, DECODED, HELPERS, RESULT_HELPERS, call, decode_stages, defect_expr, err_record,
     err_value_expr, escape_nu_interp, needs_decoded, needs_result_helpers, ok_record,
     ok_value_expr, spec_completer,
 };
-use crate::common::{Target, attr_usage_alias, doc_of, nu_params, usage_attrs};
+use crate::common::{Target, attr_usage_alias, doc_of, nu_params, relative, usage_attrs};
 
+const PROTOCOL_HELPERS: &str = include_str!("protocol-helpers.nu");
 const GRAPHQL_HELPERS: &str = include_str!("graphql-helpers.nu");
+const GRAPHQL_RESULT_HELPERS: &str = include_str!("graphql-result-helpers.nu");
 const RPC_HELPERS: &str = include_str!("rpc-helpers.nu");
 const RPC_RESULT_HELPERS: &str = include_str!("rpc-result-helpers.nu");
 const MCP_HELPERS: &str = include_str!("mcp-helpers.nu");
+const MCP_RESULT_HELPERS: &str = include_str!("mcp-result-helpers.nu");
 const GRPC_HELPERS: &str = include_str!("grpc-helpers.nu");
 const GRPC_RESULT_HELPERS: &str = include_str!("grpc-result-helpers.nu");
 
 /// Render a Nushell module for any non-HTTP protocol service.
-pub fn module(tree: &CommandTree, spec: Option<CompletionSpec>) -> Result<Module, SyntaxError> {
+pub fn module(
+    tree: &CommandTree,
+    spec: Option<CompletionSpec>,
+    base: &Path,
+) -> Result<Module, SyntaxError> {
     let proto = tree.protocol.as_ref().ok_or_else(|| {
         SyntaxError("the protocol target wraps a spec with a protocol mapping".to_string())
     })?;
@@ -32,6 +43,7 @@ pub fn module(tree: &CommandTree, spec: Option<CompletionSpec>) -> Result<Module
     if let Some(spec) = spec {
         items.push(Item::Verbatim(spec_completer(&tree.bin, spec)));
     }
+    items.push(Item::Verbatim(PROTOCOL_HELPERS.to_string()));
     items.push(Item::Verbatim(
         match proto {
             ProtocolService::Graphql { .. } => GRAPHQL_HELPERS,
@@ -41,15 +53,31 @@ pub fn module(tree: &CommandTree, spec: Option<CompletionSpec>) -> Result<Module
         }
         .to_string(),
     ));
+    if let ProtocolService::Grpc {
+        descriptor: Some(desc),
+        ..
+    } = proto
+    {
+        let rel = relative(base, Path::new(desc));
+        items.push(Item::Verbatim(format!(
+            "def \"nus grpc-descriptor\" []: nothing -> string {{\n    const path = (path self | path dirname | path join {})\n    $path\n}}\n",
+            word(&rel)
+        )));
+    }
     if tree.commands.iter().any(Command::has_errors) {
         match proto {
+            ProtocolService::Graphql { .. } => {
+                items.push(Item::Verbatim(GRAPHQL_RESULT_HELPERS.to_string()))
+            }
             ProtocolService::Rpc { .. } => {
                 items.push(Item::Verbatim(RPC_RESULT_HELPERS.to_string()))
+            }
+            ProtocolService::Mcp { .. } => {
+                items.push(Item::Verbatim(MCP_RESULT_HELPERS.to_string()))
             }
             ProtocolService::Grpc { .. } => {
                 items.push(Item::Verbatim(GRPC_RESULT_HELPERS.to_string()))
             }
-            _ => {}
         }
     }
     if needs_decoded(tree) {
@@ -90,8 +118,12 @@ fn wrapper(
     if matches!(command.execution, Execution::Service) {
         let info = match proto {
             ProtocolService::Graphql { endpoint, .. } => call(
-                "nus gql-endpoint",
-                vec![Expr::Str(tree.bin.clone()), opt_str(endpoint)],
+                "nus protocol-endpoint",
+                vec![
+                    Expr::Str(tree.bin.clone()),
+                    opt_str(endpoint),
+                    Expr::Str("GraphQL".to_string()),
+                ],
             )?,
             ProtocolService::Rpc {
                 transport: RpcTransport::Stdio,
@@ -99,8 +131,12 @@ fn wrapper(
                 ..
             } => Expr::Str(cmd.clone().unwrap_or_else(|| tree.bin.clone())),
             ProtocolService::Rpc { endpoint, .. } => call(
-                "nus rpc-endpoint",
-                vec![Expr::Str(tree.bin.clone()), opt_str(endpoint)],
+                "nus protocol-endpoint",
+                vec![
+                    Expr::Str(tree.bin.clone()),
+                    opt_str(endpoint),
+                    Expr::Str("RPC".to_string()),
+                ],
             )?,
             ProtocolService::Mcp {
                 endpoint,
@@ -113,8 +149,12 @@ fn wrapper(
                     .unwrap_or_else(|| tree.bin.clone()),
             ),
             ProtocolService::Grpc { endpoint, .. } => call(
-                "nus grpc-endpoint",
-                vec![Expr::Str(tree.bin.clone()), opt_str(endpoint)],
+                "nus protocol-endpoint",
+                vec![
+                    Expr::Str(tree.bin.clone()),
+                    opt_str(endpoint),
+                    Expr::Str("gRPC".to_string()),
+                ],
             )?,
         };
         return Ok(Def {
@@ -150,9 +190,22 @@ fn wrapper(
         Some(ResolvedBody { ty: None, .. }) => Type::new("any")?,
         None => Type::new("nothing")?,
     };
-    let output = match command.result_type() {
-        Some(output) => Type::new(output.as_str())?,
-        None => Type::new("string")?,
+    let has_graphql_fields_override = matches!(
+        &command.execution,
+        Execution::Graphql(gql_call) if gql_call.fields_var.is_some()
+    );
+    let output = if has_graphql_fields_override {
+        if command.has_errors() {
+            Type::new("record")?
+        } else {
+            Type::new("any")?
+        }
+    } else {
+        match command.result_type() {
+            Some(output) => Type::new(output.as_str())?,
+            None if command.structured.is_some() => Type::new("any")?,
+            None => Type::new("string")?,
+        }
     };
 
     let build_invoke = |carried: Ident| -> Result<Expr, SyntaxError> {
@@ -184,6 +237,10 @@ fn wrapper(
                     *omit_jsonrpc,
                     auths,
                     rpc_call,
+                    command
+                        .structured
+                        .as_ref()
+                        .is_some_and(|s| s.framing == nusage_model::Framing::Jsonl),
                     carried,
                 )?],
             ),
@@ -194,12 +251,13 @@ fn wrapper(
                     endpoint,
                     command: cmd,
                     args,
+                    session_id,
                     auths,
                 },
             ) => call(
                 "nus mcp-invoke",
                 vec![mcp_record(
-                    tree, *transport, endpoint, cmd, args, auths, mcp_call, carried,
+                    tree, *transport, endpoint, cmd, args, session_id, auths, mcp_call, carried,
                 )?],
             ),
             (
@@ -219,6 +277,10 @@ fn wrapper(
                     *reflection,
                     auths,
                     grpc_call,
+                    command
+                        .structured
+                        .as_ref()
+                        .is_some_and(|s| s.framing == nusage_model::Framing::Jsonl),
                     carried,
                 )?],
             ),
@@ -253,9 +315,203 @@ fn wrapper(
             var: outcome.clone(),
             path: vec!["error".into()],
         };
-        let ok_expr = ok_record(ok_value_expr(outcome_result, command.structured.as_ref())?);
+        let ok_expr = if let Execution::Graphql(gql_call) = &command.execution
+            && let Some(fields_var) = &gql_call.fields_var
+            && command
+                .structured
+                .as_ref()
+                .is_some_and(|s| s.schema.is_some())
+        {
+            let fields_ident = Ident::new(fields_var)?;
+            let parsed_override = ok_record(Expr::Pipeline(vec![
+                outcome_result.clone(),
+                call("from json", vec![])?,
+            ]));
+            let validated_default =
+                ok_record(ok_value_expr(outcome_result, command.structured.as_ref())?);
+            Expr::If {
+                cond: Box::new(Expr::Raw(format!("${} != null", fields_ident.as_str()))),
+                then: Box::new(parsed_override),
+                otherwise: Box::new(validated_default),
+            }
+        } else {
+            ok_record(ok_value_expr(outcome_result, command.structured.as_ref())?)
+        };
 
         match (&command.execution, proto) {
+            (Execution::Graphql(gql_call), ProtocolService::Graphql { endpoint, auths }) => {
+                stmts.push(Stmt::Let {
+                    name: outcome,
+                    value: call(
+                        "nus graphql-outcome",
+                        vec![graphql_record(tree, endpoint, auths, gql_call, carried)?],
+                    )?,
+                });
+                let gql_err = Ident::new("gql_err")?;
+                let mut arms = Vec::with_capacity(command.errors.len() + 1);
+                for variant in &command.errors {
+                    let Some(ErrorMatcher::GraphqlCode { code }) = &variant.matcher else {
+                        return Err(SyntaxError(format!(
+                            "GraphQL error `{}` requires a `graphql_code` matcher",
+                            variant.tag
+                        )));
+                    };
+                    let data = if variant.structured.is_some() {
+                        err_value_expr(
+                            Expr::Raw(
+                                "($gql_err | get --optional extensions | default {} | to json -r)"
+                                    .into(),
+                            ),
+                            variant,
+                        )?
+                    } else {
+                        Expr::Raw(
+                            "{code: ($gql_err | get --optional code | default \"\"), message: ($gql_err | get --optional message | default \"\"), extensions: ($gql_err | get --optional extensions | default {})}"
+                                .into(),
+                        )
+                    };
+                    arms.push((format!("{code:?}"), err_record(&variant.tag, data)));
+                }
+                let op_label = escape_nu_interp(
+                    gql_call
+                        .field
+                        .as_deref()
+                        .or(gql_call.operation_name.as_deref())
+                        .unwrap_or("graphql"),
+                );
+                arms.push((
+                    "$code".to_string(),
+                    defect_expr(&format!(
+                        r#"$"GraphQL error ($code) in {op_label}: ($gql_err | get --optional message | default ($gql_err | to json -r))""#
+                    ))?,
+                ));
+                let err_branch = Expr::Block(vec![
+                    Stmt::Let {
+                        name: gql_err,
+                        value: outcome_error,
+                    },
+                    Stmt::Pipeline(vec![Expr::Match {
+                        scrutinee: Box::new(Expr::Raw(
+                            "($gql_err | get --optional code | default \"\")".into(),
+                        )),
+                        arms,
+                    }]),
+                ]);
+                stmts.push(Stmt::Pipeline(vec![Expr::If {
+                    cond: Box::new(outcome_ok),
+                    then: Box::new(ok_expr),
+                    otherwise: Box::new(err_branch),
+                }]));
+                stmts
+            }
+            (
+                Execution::Mcp(mcp_call),
+                ProtocolService::Mcp {
+                    transport,
+                    endpoint,
+                    command: cmd,
+                    args,
+                    session_id,
+                    auths,
+                },
+            ) => {
+                stmts.push(Stmt::Let {
+                    name: outcome,
+                    value: call(
+                        "nus mcp-invoke-outcome",
+                        vec![mcp_record(
+                            tree, *transport, endpoint, cmd, args, session_id, auths, mcp_call,
+                            carried,
+                        )?],
+                    )?,
+                });
+                let mcp_err = Ident::new("mcp_err")?;
+                let mut tool_variant = None;
+                let mut rpc_arms = Vec::new();
+                for variant in &command.errors {
+                    match &variant.matcher {
+                        Some(ErrorMatcher::McpToolError) => {
+                            tool_variant = Some(variant);
+                        }
+                        Some(ErrorMatcher::RpcCode { code }) => {
+                            let data = if variant.structured.is_some() {
+                                err_value_expr(
+                                    Expr::Raw(
+                                        "($mcp_err | get --optional data | to json -r)".into(),
+                                    ),
+                                    variant,
+                                )?
+                            } else {
+                                Expr::Raw(
+                                    "{code: ($mcp_err | get --optional code | default 0), message: ($mcp_err | get --optional message | default \"\"), data: ($mcp_err | get --optional data)}"
+                                        .into(),
+                                )
+                            };
+                            rpc_arms.push((code.to_string(), err_record(&variant.tag, data)));
+                        }
+                        _ => {
+                            return Err(SyntaxError(format!(
+                                "MCP error `{}` requires `mcp_error=#true` or `rpc_code` matcher",
+                                variant.tag
+                            )));
+                        }
+                    }
+                }
+                let target_label = escape_nu_interp(mcp_call.target.as_deref().unwrap_or("mcp"));
+                let tool_expr = if let Some(variant) = tool_variant {
+                    let data = if variant.structured.is_some() {
+                        err_value_expr(
+                            Expr::Raw(
+                                "($mcp_err | get --optional structuredContent | default ($mcp_err | get --optional content | default []) | to json -r)"
+                                    .into(),
+                            ),
+                            variant,
+                        )?
+                    } else {
+                        Expr::Raw(
+                            "{message: ($mcp_err | get --optional message | default \"\"), content: ($mcp_err | get --optional content | default [])}"
+                                .into(),
+                        )
+                    };
+                    err_record(&variant.tag, data)
+                } else {
+                    defect_expr(&format!(
+                        r#"$"MCP tool error in {target_label}: ($mcp_err | get --optional message | default ($mcp_err | to json -r))""#
+                    ))?
+                };
+                rpc_arms.push((
+                    "$code".to_string(),
+                    defect_expr(&format!(
+                        r#"$"MCP JSON-RPC error ($code) in {target_label}: ($mcp_err | get --optional message | default ($mcp_err | to json -r))""#
+                    ))?,
+                ));
+                let rpc_match = Expr::Match {
+                    scrutinee: Box::new(Expr::Raw(
+                        "($mcp_err | get --optional code | default 0)".into(),
+                    )),
+                    arms: rpc_arms,
+                };
+                let err_branch = Expr::Block(vec![
+                    Stmt::Let {
+                        name: mcp_err,
+                        value: outcome_error,
+                    },
+                    Stmt::Pipeline(vec![Expr::If {
+                        cond: Box::new(Expr::Raw(
+                            "($mcp_err | get --optional kind | default \"tool\") == \"tool\""
+                                .into(),
+                        )),
+                        then: Box::new(tool_expr),
+                        otherwise: Box::new(rpc_match),
+                    }]),
+                ]);
+                stmts.push(Stmt::Pipeline(vec![Expr::If {
+                    cond: Box::new(outcome_ok),
+                    then: Box::new(ok_expr),
+                    otherwise: Box::new(err_branch),
+                }]));
+                stmts
+            }
             (
                 Execution::Rpc(rpc_call),
                 ProtocolService::Rpc {
@@ -282,6 +538,10 @@ fn wrapper(
                             *omit_jsonrpc,
                             auths,
                             rpc_call,
+                            command
+                                .structured
+                                .as_ref()
+                                .is_some_and(|s| s.framing == nusage_model::Framing::Jsonl),
                             carried,
                         )?],
                     )?,
@@ -354,6 +614,10 @@ fn wrapper(
                             *reflection,
                             auths,
                             grpc_call,
+                            command
+                                .structured
+                                .as_ref()
+                                .is_some_and(|s| s.framing == nusage_model::Framing::Jsonl),
                             carried,
                         )?],
                     )?,
@@ -385,7 +649,7 @@ fn wrapper(
                 arms.push((
                     "$status".to_string(),
                     defect_expr(&format!(
-                        r#"$"gRPC error ($status) in {rpc_label}: ($grpc_err | get --optional message | default \"\")""#
+                        r#"$"gRPC error ($status) in {rpc_label}: ($grpc_err | get --optional message | default "")""#
                     ))?,
                 ));
                 let err_branch = Expr::Block(vec![
@@ -409,7 +673,7 @@ fn wrapper(
             }
             _ => {
                 return Err(SyntaxError(
-                    "wire `nusage-error` codegen on protocol modules is supported for JSON-RPC and gRPC commands"
+                    "wire `nusage-error` codegen on protocol modules is supported for GraphQL, JSON-RPC, MCP, and gRPC commands"
                         .to_string(),
                 ));
             }
@@ -441,10 +705,25 @@ fn wrapper(
                     Ident::new("in")?
                 };
                 stmts.push(Stmt::Let {
-                    name: text,
+                    name: text.clone(),
                     value: build_invoke(carried)?,
                 });
-                stmts.push(Stmt::Pipeline(vec![call("nus decoded", args)?]));
+                let decoded_expr = call("nus decoded", args)?;
+                if let Execution::Graphql(gql_call) = &command.execution
+                    && let Some(fields_var) = &gql_call.fields_var
+                {
+                    let fields_ident = Ident::new(fields_var)?;
+                    stmts.push(Stmt::Pipeline(vec![Expr::If {
+                        cond: Box::new(Expr::Raw(format!("${} != null", fields_ident.as_str()))),
+                        then: Box::new(Expr::Pipeline(vec![
+                            Expr::Var(text),
+                            call("from json", vec![])?,
+                        ])),
+                        otherwise: Box::new(decoded_expr),
+                    }]));
+                } else {
+                    stmts.push(Stmt::Pipeline(vec![decoded_expr]));
+                }
                 stmts
             }
             Some(structured) => {
@@ -508,10 +787,22 @@ fn auths_expr(auths: &[Auth]) -> Expr {
     )
 }
 
+fn param_expr(binding: &ResolvedParam) -> Result<Expr, SyntaxError> {
+    let var = Ident::new(&binding.var)?;
+    if binding.json {
+        Ok(Expr::Raw(format!(
+            "(${} | nus protocol-json-value)",
+            var.as_str()
+        )))
+    } else {
+        Ok(Expr::Var(var))
+    }
+}
+
 fn param_record(bindings: &[ResolvedParam]) -> Result<Expr, SyntaxError> {
     bindings
         .iter()
-        .map(|b| Ok((b.wire.clone(), Expr::Var(Ident::new(&b.var)?))))
+        .map(|b| Ok((b.wire.clone(), param_expr(b)?)))
         .collect::<Result<Vec<_>, SyntaxError>>()
         .map(Expr::Record)
 }
@@ -534,6 +825,9 @@ fn graphql_record(
     ];
     if let Some(field) = &op.field {
         fields.push(("field".to_string(), Expr::Str(field.clone())));
+    }
+    if let Some(op_name) = &op.operation_name {
+        fields.push(("operation_name".to_string(), Expr::Str(op_name.clone())));
     }
     if op.raw {
         if let Some(qv) = &op.query_var {
@@ -585,6 +879,7 @@ fn rpc_record(
     omit_jsonrpc: bool,
     auths: &[Auth],
     op: &RpcCall,
+    jsonl: bool,
     carried: Ident,
 ) -> Result<Expr, SyntaxError> {
     let transport_str = match transport {
@@ -599,6 +894,7 @@ fn rpc_record(
     let structure_str = match op.param_structure {
         ParamStructure::ByName => "by-name",
         ParamStructure::ByPosition => "by-position",
+        ParamStructure::Either => "either",
     };
     let mut fields = vec![
         ("service".to_string(), Expr::Str(tree.bin.clone())),
@@ -628,15 +924,24 @@ fn rpc_record(
             Expr::Raw(if op.notification { "true" } else { "false" }.to_string()),
         ),
     ];
+    if op.streaming {
+        fields.push(("streaming".to_string(), Expr::Raw("true".to_string())));
+    }
+    if jsonl {
+        fields.push(("jsonl".to_string(), Expr::Raw("true".to_string())));
+    }
+    if op.event {
+        fields.push(("event".to_string(), Expr::Raw("true".to_string())));
+    }
     match op.param_structure {
-        ParamStructure::ByName => {
+        ParamStructure::ByName | ParamStructure::Either => {
             fields.push(("params".to_string(), param_record(&op.params)?));
         }
         ParamStructure::ByPosition => {
             let list = op
                 .params
                 .iter()
-                .map(|p| Ok(Expr::Var(Ident::new(&p.var)?)))
+                .map(param_expr)
                 .collect::<Result<Vec<_>, SyntaxError>>()?;
             fields.push(("param_list".to_string(), Expr::List(list)));
         }
@@ -646,6 +951,9 @@ fn rpc_record(
         if let Some(wire) = &body.wire {
             fields.push(("body_param".to_string(), Expr::Str(wire.clone())));
         }
+        if let Some(idx) = body.index {
+            fields.push(("body_index".to_string(), Expr::Raw(idx.to_string())));
+        }
     }
     Ok(Expr::Record(fields))
 }
@@ -653,21 +961,24 @@ fn rpc_record(
 #[allow(clippy::too_many_arguments)]
 fn mcp_record(
     tree: &CommandTree,
-    transport: nusage_model::McpTransport,
+    transport: McpTransport,
     endpoint: &Option<String>,
     command: &Option<String>,
     cmd_args: &[String],
+    session_id: &Option<String>,
     auths: &[Auth],
     op: &McpCall,
     carried: Ident,
 ) -> Result<Expr, SyntaxError> {
     let transport_str = match transport {
-        nusage_model::McpTransport::Stdio => "stdio",
-        nusage_model::McpTransport::Http => "http",
+        McpTransport::Stdio => "stdio",
+        McpTransport::Http => "http",
+        McpTransport::WebMcp => "webmcp",
     };
     let kind_str = match op.kind {
         McpOpKind::Tool => "tool",
         McpOpKind::ResourcesList => "resources_list",
+        McpOpKind::ResourceTemplatesList => "resource_templates_list",
         McpOpKind::ResourceRead => "resource_read",
         McpOpKind::PromptsList => "prompts_list",
         McpOpKind::Prompt => "prompt",
@@ -688,6 +999,9 @@ fn mcp_record(
         ("kind".to_string(), Expr::Str(kind_str.to_string())),
         ("args".to_string(), param_record(&op.args)?),
     ];
+    if let Some(sid) = session_id {
+        fields.push(("session_id".to_string(), Expr::Str(sid.clone())));
+    }
     if let Some(target) = &op.target {
         fields.push(("target".to_string(), Expr::Str(target.clone())));
     }
@@ -700,6 +1014,7 @@ fn mcp_record(
     Ok(Expr::Record(fields))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn grpc_record(
     tree: &CommandTree,
     endpoint: &Option<String>,
@@ -707,12 +1022,24 @@ fn grpc_record(
     reflection: bool,
     auths: &[Auth],
     op: &GrpcCall,
+    jsonl: bool,
     carried: Ident,
 ) -> Result<Expr, SyntaxError> {
+    let streaming_str = match op.streaming {
+        nusage_model::GrpcStreaming::Unary => "unary",
+        nusage_model::GrpcStreaming::Server => "server",
+        nusage_model::GrpcStreaming::Client => "client",
+        nusage_model::GrpcStreaming::Bidi => "bidi",
+    };
+    let desc_expr = if descriptor.is_some() {
+        Expr::Raw("(nus grpc-descriptor)".to_string())
+    } else {
+        Expr::Raw("null".to_string())
+    };
     let mut fields = vec![
         ("service_name".to_string(), Expr::Str(tree.bin.clone())),
         ("endpoint".to_string(), opt_str(endpoint)),
-        ("descriptor".to_string(), opt_str(descriptor)),
+        ("descriptor".to_string(), desc_expr),
         (
             "reflection".to_string(),
             Expr::Raw(if reflection { "true" } else { "false" }.to_string()),
@@ -720,8 +1047,15 @@ fn grpc_record(
         ("auth".to_string(), auths_expr(auths)),
         ("service".to_string(), Expr::Str(op.service.clone())),
         ("method".to_string(), Expr::Str(op.method.clone())),
+        (
+            "streaming".to_string(),
+            Expr::Str(streaming_str.to_string()),
+        ),
         ("fields".to_string(), param_record(&op.fields)?),
     ];
+    if jsonl {
+        fields.push(("jsonl".to_string(), Expr::Raw("true".to_string())));
+    }
     if op.body.is_some() {
         fields.push(("body".to_string(), Expr::Var(carried)));
     }

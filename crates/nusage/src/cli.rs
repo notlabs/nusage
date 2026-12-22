@@ -5,9 +5,34 @@ use std::path::PathBuf;
 
 use usage_rs::{Args, Cli, Run, Subcommands};
 
+fn explain_report_schema() -> String {
+    include_str!("../schemas/explain-report.schema.json").to_owned()
+}
+
+fn inspection_schema() -> String {
+    include_str!("../schemas/inspection.schema.json").to_owned()
+}
+
+fn plan_report_schema() -> String {
+    include_str!("../schemas/plan-report.schema.json").to_owned()
+}
+
+fn observe_event_schema() -> String {
+    include_str!("../schemas/observe-event.schema.json").to_owned()
+}
+
+fn model_schema() -> String {
+    include_str!("../schemas/model.schema.json").to_owned()
+}
+
+fn mise_output_schema() -> String {
+    include_str!("../schemas/mise-output.schema.json").to_owned()
+}
+
 /// Typed Nushell commands from usage-annotated scripts
 ///
 /// As an interpreter, `nus <script> [args...]` runs a script whose first line is `#!/usr/bin/env nus`: the arguments are parsed against its `#USAGE` header and the script runs in Nushell with its `$usage` record, as the generated module would run it.
+/// `nus nu` runs scripts the same way from Nushell's own command line, `nus nu [flags] -c <script> [-- <args>...]` and `nus nu [flags] <script.nu> [args...]`, without a shebang; Mise's inline tasks use it as `shell = "nus nu -n -c"`.
 ///
 /// The script runs in the `nu` on PATH.
 /// Such a script calls another by its path, `./x.nu ...`, or as `nus x.nu ...` or `nu x.nu ...`: the call is that script's typed command, which runs it in the same Nushell and returns its value typed, while what it prints passes through.
@@ -43,6 +68,9 @@ pub enum Commands {
     Search(Search),
     Plan(Plan),
     Validate(Validate),
+    SchemaValue(SchemaValue),
+    Extract(crate::extract::Extract),
+    Plugin(crate::plugin_cmd::Plugin),
     Bridge(crate::cli_clients::Bridge),
     Rpc(crate::cli_clients::Rpc),
     Ws(crate::cli_clients::Ws),
@@ -60,6 +88,7 @@ pub enum Commands {
 /// A script that captures `$mise` also needs `nus` on PATH and the Mise task exports when called.
 /// A `.kdl` spec file describes a binary on PATH: the module defines a command per command of the binary that runs it and decodes its output; write it as `<bin>.nu` and `use <bin>.nu *`.
 #[derive(Args)]
+#[usage(output("text", framing = "text", media_type = "text/plain", default))]
 pub struct Generate {
     /// The script, the directory of scripts, or the `.kdl` spec file
     #[usage(value_hint = usage_rs::ValueHint::AnyPath)]
@@ -127,6 +156,7 @@ impl Run for Generate {
 ///
 /// The tree's per-file headers merged into one spec, which every usage tool can read.
 #[derive(Args)]
+#[usage(output("text", framing = "text", media_type = "text/plain", default))]
 pub struct Spec {
     /// The script, the directory of scripts, or the `.kdl` spec file
     #[usage(value_hint = usage_rs::ValueHint::AnyPath)]
@@ -146,7 +176,7 @@ impl Run for Spec {
     }
 }
 
-/// Print the command model of a script, tree, spec or public Mise task as NUON
+/// Print the command model of a script, tree, spec or public Mise task as NUON or JSON
 ///
 /// Each parameter carries its effective Usage declaration in `usage`.
 /// A flag's `usage.required` governs presence and `usage.arg.required` governs its value.
@@ -154,7 +184,18 @@ impl Run for Spec {
 /// The `usage.ancestors` entries group parent-only parameters by declaring command.
 /// Use `spec` to see the assembled input and `generate` to produce the module.
 #[derive(Args)]
+#[usage(output("nuon", media_type = "application/nuon", default))]
+#[usage(output(
+    "json",
+    framing = "json",
+    media_type = "application/json",
+    select = "--json",
+    schema_fn = model_schema
+))]
 pub struct Model {
+    /// Emit JSON instead of NUON
+    #[usage(long)]
+    json: bool,
     /// JSON file with authoritative task info or host facts, as for plan
     #[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("json"))]
     context: Option<PathBuf>,
@@ -188,7 +229,14 @@ impl Run for Model {
             if !self.overlay.is_empty() || mapping.is_some() {
                 return Err("overlays and protocol mappings require a spec file".into());
             }
-            task.model()
+            task.model(self.json)
+        } else if self.json {
+            crate::model_json_with_context(
+                &self.source,
+                &self.overlay,
+                mapping,
+                &context.unwrap_or_default().spec_context(),
+            )
         } else {
             crate::model_with_context(
                 &self.source,
@@ -257,6 +305,7 @@ impl Run for Check {
 /// Save it and pass it to `generate --overlay`; a second overlay adds the types.
 /// A command already declaring such an output is left alone.
 #[derive(Args)]
+#[usage(output("text", framing = "text", media_type = "text/plain", default))]
 pub struct Overlay {
     /// The `.kdl` spec file
     #[usage(value_hint = usage_rs::ValueHint::AnyPath)]
@@ -289,6 +338,7 @@ impl Run for Overlay {
 /// Print the result or write it to --out.
 /// Conflicting edits and invalid documents fail before writing anything, so jj can leave the file unresolved.
 #[derive(Args)]
+#[usage(output("text", framing = "text", media_type = "text/plain", default))]
 pub struct MergeKdl {
     /// Common ancestor
     #[usage(value_hint = usage_rs::ValueHint::FilePath, extensions("kdl"))]
@@ -329,9 +379,12 @@ impl Run for MergeKdl {
 /// What a binary prints for an `output` whose schema a spec or overlay declares can be held to that schema this way, before a module decodes it.
 #[derive(Args)]
 pub struct Validate {
-    /// The JSON Schema
+    /// Inline JSON Schema document (instead of reading a schema file)
+    #[usage(long)]
+    schema_json: Option<String>,
+    /// The JSON Schema file path (or the first document when `--schema-json` is given)
     #[usage(value_hint = usage_rs::ValueHint::FilePath)]
-    schema: PathBuf,
+    schema: Option<PathBuf>,
     /// The JSON documents, `-` for standard input
     #[usage(value_hint = usage_rs::ValueHint::FilePath)]
     documents: Vec<PathBuf>,
@@ -344,7 +397,20 @@ impl Run for Validate {
     type Output = Result<(), String>;
 
     fn run(self) -> Self::Output {
-        let findings = match crate::validate(&self.schema, &self.documents, self.lines) {
+        let result = match (self.schema_json.as_deref(), self.schema) {
+            (Some(raw), first_doc) => {
+                let mut docs =
+                    Vec::with_capacity(self.documents.len() + usize::from(first_doc.is_some()));
+                if let Some(first) = first_doc {
+                    docs.push(first);
+                }
+                docs.extend(self.documents);
+                crate::validate::validate_inline(raw, &docs, self.lines)
+            }
+            (None, Some(schema)) => crate::validate(&schema, &self.documents, self.lines),
+            (None, None) => Err("missing schema: supply a schema path or --schema-json".into()),
+        };
+        let findings = match result {
             Ok(findings) => findings,
             // Not a finding: nothing was held to anything, as the exit code says.
             Err(why) => {
@@ -362,11 +428,78 @@ impl Run for Validate {
     }
 }
 
+/// Validate a native NUON value or JSON text against a JSON Schema and optionally emit JSON or decoded NUON
+#[derive(Args)]
+pub struct SchemaValue {
+    /// Path to a JSON Schema file (when omitted along with `--schema-json`, read `{schema, value}` or `{schema, text}` NUON from stdin)
+    #[usage(long, value_hint = usage_rs::ValueHint::FilePath)]
+    schema: Option<PathBuf>,
+    /// Inline JSON Schema document (instead of reading a schema file or NUON envelope)
+    #[usage(long)]
+    schema_json: Option<String>,
+    /// Validate as JSON lines (list of documents for native values, line-by-line for JSON text)
+    #[usage(long)]
+    lines: bool,
+    /// Read raw JSON/JSONL text instead of native NUON
+    #[usage(long)]
+    from_json: bool,
+    /// Emit mode after successful validation: `none`, `json`, or `nuon`
+    #[usage(long)]
+    emit: Option<String>,
+    /// Subject label used in schema violation messages (`output`, `input`, or `error`)
+    #[usage(long)]
+    label: Option<String>,
+}
+
+impl Run for SchemaValue {
+    type Output = Result<(), String>;
+
+    fn run(self) -> Self::Output {
+        let emit = match self.emit.as_deref().unwrap_or("none") {
+            "none" => crate::validate::SchemaEmit::None,
+            "json" => crate::validate::SchemaEmit::Json,
+            "nuon" => crate::validate::SchemaEmit::Nuon,
+            other => {
+                eprintln!("nus: unknown --emit mode `{other}` (expected none, json, or nuon)");
+                std::process::exit(2);
+            }
+        };
+        let label = self.label.as_deref().unwrap_or("output");
+        match crate::validate::check_schema_value(
+            self.schema.as_deref(),
+            self.schema_json.as_deref(),
+            self.lines,
+            self.from_json,
+            emit,
+            label,
+        ) {
+            crate::validate::SchemaValueOutcome::Ok(Some(text)) => {
+                if text.ends_with('\n') {
+                    print!("{text}");
+                } else {
+                    println!("{text}");
+                }
+                Ok(())
+            }
+            crate::validate::SchemaValueOutcome::Ok(None) => Ok(()),
+            crate::validate::SchemaValueOutcome::Violation(why) => {
+                eprintln!("nus: {why}");
+                std::process::exit(1);
+            }
+            crate::validate::SchemaValueOutcome::Error(why) => {
+                eprintln!("nus: {why}");
+                std::process::exit(2);
+            }
+        }
+    }
+}
+
 /// Print the `$usage` record a script would see for the arguments, as NUON
 ///
 /// What `nus <script> [args...]` hands the script, without running it: the arguments parsed by usage against the `#USAGE` header.
 /// Put the script's arguments after `--`.
 #[derive(Args)]
+#[usage(output("nuon", media_type = "application/nuon", default))]
 pub struct Parse {
     /// Supply template, task type and mount facts as JSON
     #[usage(long)]
@@ -440,6 +573,13 @@ impl InvocationInput {
 /// A null `valid` means live checks remain in `pending`.
 /// Arguments and effective environment values can be sensitive.
 #[derive(Args)]
+#[usage(output(
+    "json",
+    framing = "json",
+    media_type = "application/json",
+    default,
+    schema_fn = explain_report_schema
+))]
 pub struct Explain {
     #[usage(flatten)]
     input: InvocationInput,
@@ -511,49 +651,189 @@ impl Run for Explain {
     }
 }
 
-/// Execute a script or Mise task and stream JSON Lines events.
+/// Execute a script, `.kdl` wrapper target, or Mise task and stream JSON Lines events.
 ///
-/// Pass the target's arguments after `--`. The process inherits stdin.
-/// Output chunks are base64 encoded. The exit status follows the child.
-/// Context is used for draft validation only. The child inherits the live environment.
+/// Pass the target's arguments after `--`.
+/// The process inherits stdin unless `--stdin-null` is set. Output chunks are base64 encoded.
+/// The exit status follows the child. Context is used for draft validation only.
+/// The child inherits the live environment.
 ///
 /// On Unix, keyboard Ctrl-C goes to the foreground child group.
 /// For supervised cancellation, signal the observer directly or use `--timeout-ms`.
 #[derive(Args)]
+#[usage(output(
+    "jsonl",
+    framing = "jsonl",
+    media_type = "application/jsonl",
+    default,
+    schema_fn = observe_event_schema
+))]
 pub struct Observe {
     #[usage(flatten)]
     input: InvocationInput,
     /// Run a task through Mise instead of a script through nus
     #[usage(long)]
     mise: bool,
+    /// Usage KDL overlay to merge before running a spec file
+    #[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("kdl"))]
+    overlay: Vec<PathBuf>,
+    /// HTTP mapping beside a spec file
+    #[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("kdl"))]
+    http: Option<PathBuf>,
+    /// Protocol mapping beside a spec file
+    #[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("kdl"))]
+    protocol: Option<PathBuf>,
     /// Cancel the process group after this many milliseconds
     #[usage(long)]
     timeout_ms: Option<u64>,
-    /// Script file or, with --mise, a public task name
+    /// Milliseconds to wait after a graceful cancellation signal before forcing termination
+    #[usage(long)]
+    grace_ms: Option<u64>,
+    /// Milliseconds to keep draining stdout/stderr pipes after the child exits
+    #[usage(long)]
+    drain_ms: Option<u64>,
+    /// Redirect child standard input from the null device instead of inheriting stdin
+    #[usage(long)]
+    stdin_null: bool,
+    /// Script file, `.kdl` spec file, or, with --mise, a public task name
     target: PathBuf,
     /// Original argument words
     args: Vec<String>,
 }
 
-impl Run for Observe {
-    type Output = Result<(), String>;
-    fn run(self) -> Self::Output {
+impl Observe {
+    fn prepare(self, options: crate::observe::Options) -> Result<crate::observe::Prepared, String> {
         let (draft, context) = self.input.read(&self.args)?;
-        let args = if let Some(draft) = draft {
-            if self.mise {
+        let mapping = self.protocol.as_deref().or(self.http.as_deref());
+        let is_kdl = !self.mise && self.target.extension().is_some_and(|ext| ext == "kdl");
+
+        if self.mise && (!self.overlay.is_empty() || mapping.is_some()) {
+            return Err("overlays and protocol mappings cannot be combined with --mise".into());
+        }
+        if !is_kdl && (!self.overlay.is_empty() || mapping.is_some()) {
+            return Err("overlays and protocol mappings require a spec file".into());
+        }
+        if draft.is_none() && context.is_some() {
+            return Err("observe uses --context only when rechecking a draft".into());
+        }
+
+        if self.mise {
+            crate::task::task_name(&self.target).map_err(|why| why.to_string())?;
+            let args = if let Some(draft) = draft {
                 let task = crate::task_surface::Surface::named(&self.target, context.as_ref())
                     .map_err(|e| e.to_string())?;
                 draft.mise_words(task)?
             } else {
-                draft.words(&self.target, context.as_ref(), None)?
+                self.args
+            };
+            crate::task::single_task(&args)?;
+            return Ok(crate::observe::Prepared::Mise {
+                target: self.target,
+                args,
+            });
+        }
+
+        if is_kdl {
+            if !self.target.is_file() {
+                return Err(format!("expected a spec file: {}", self.target.display()));
             }
+            let facts = context
+                .as_ref()
+                .map(crate::MiseContext::spec_context)
+                .unwrap_or_default();
+            let explain = |words: &[String]| {
+                crate::explain::wrapper::wrapper(
+                    &self.target,
+                    &self.overlay,
+                    mapping,
+                    words,
+                    &facts,
+                )
+            };
+            let report = if let Some(draft) = &draft {
+                let tree = crate::explain::wrapper::model_declarations(
+                    &self.target,
+                    &self.overlay,
+                    mapping,
+                    &facts,
+                )
+                .and_then(|assembled| nusage_model::task_model(&assembled, &facts))
+                .map_err(|e| e.to_string())?;
+                draft
+                    .preview(&tree, &[], explain)
+                    .map_err(|e| e.to_string())?
+            } else {
+                explain(&self.args).map_err(|e| e.to_string())?
+            };
+            if report.valid == Some(false) || !report.fallbacks_applied || report.builtin.is_some()
+            {
+                let label = if draft.is_some() {
+                    "invalid draft"
+                } else {
+                    "invalid wrapper arguments"
+                };
+                let diagnostics =
+                    serde_json::to_string(&report.diagnostics).unwrap_or_else(|_| "[]".to_owned());
+                return Err(format!("{label}: {diagnostics}"));
+            }
+            let argv = report
+                .argv
+                .ok_or_else(|| "missing wrapper argv".to_string())?;
+            let Some((bin, args)) = argv.split_first() else {
+                return Err("wrapper spec resolved no command".into());
+            };
+            if bin.is_empty() {
+                return Err("wrapper spec declares no executable `bin`".into());
+            }
+            if let Some(mapping) = mapping {
+                // Validation context is for draft validation only; live execution
+                // resolves defaults and environment variables against the live environment.
+                let live = crate::SpecContext::default();
+                return crate::observe::prepare_protocol_wrapper(
+                    &self.target,
+                    &self.overlay,
+                    mapping,
+                    &argv,
+                    &live,
+                    options.stdin_null,
+                );
+            }
+            return Ok(crate::observe::Prepared::BinaryWrapper {
+                bin: bin.clone(),
+                args: args.to_vec(),
+            });
+        }
+
+        // A missing file must never be reinterpreted as a nus subcommand.
+        if !self.target.is_file() {
+            return Err(format!("expected a script file: {}", self.target.display()));
+        }
+        let args = if let Some(draft) = draft {
+            draft.words(&self.target, context.as_ref(), None)?
         } else {
-            if context.is_some() {
-                return Err("observe uses --context only when rechecking a draft".into());
-            }
             self.args
         };
-        crate::observe::run(&self.target, self.mise, &args, self.timeout_ms)
+        Ok(crate::observe::Prepared::Script {
+            target: std::path::absolute(&self.target).map_err(|e| e.to_string())?,
+            args,
+        })
+    }
+}
+
+impl Run for Observe {
+    type Output = Result<(), String>;
+    fn run(self) -> Self::Output {
+        let options = crate::observe::Options {
+            timeout_ms: self.timeout_ms,
+            grace_ms: self.grace_ms,
+            drain_ms: self.drain_ms,
+            stdin_null: self.stdin_null,
+        };
+        let prepared = match self.prepare(options) {
+            Ok(prepared) => prepared,
+            Err(message) => return crate::observe::validation_failure(&message),
+        };
+        crate::observe::run(prepared, options)
     }
 }
 
@@ -563,10 +843,20 @@ impl Run for Observe {
 /// Calls are resolved command shadows, not a complete dependency graph; paths are absolute and finding spans are UTF-8 byte offsets.
 /// Header and call findings remain structured data in the result.
 #[derive(Args)]
+#[usage(output(
+    "json",
+    framing = "json",
+    media_type = "application/json",
+    default,
+    schema_fn = inspection_schema
+))]
 pub struct Inspect {
     /// Supply template, task type and mount facts as JSON
     #[usage(long)]
     context_json: Option<String>,
+    /// Additional `.usage.kdl` spec files declaring `nusage-error` contracts
+    #[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("kdl"))]
+    spec: Vec<PathBuf>,
     /// The script whose shebang names `nus`
     #[usage(value_hint = usage_rs::ValueHint::FilePath)]
     script: PathBuf,
@@ -576,9 +866,12 @@ impl Run for Inspect {
     type Output = Result<(), String>;
 
     fn run(self) -> Self::Output {
-        let inspection =
-            crate::inspect::with_context(&self.script, &facts(self.context_json.as_deref())?)
-                .map_err(|e| e.to_string())?;
+        let inspection = crate::inspect::with_context(
+            &self.script,
+            &facts(self.context_json.as_deref())?,
+            &self.spec,
+        )
+        .map_err(|e| e.to_string())?;
         println!(
             "{}",
             serde_json::to_string_pretty(&inspection).map_err(|e| e.to_string())?
@@ -592,6 +885,19 @@ impl Run for Inspect {
 /// Combines Phase A (AST-based effect/requirement/authority/tool-graph audit using `.usage.kdl` `nusage-effect`, `nusage-require`, `nusage-input`, and `nusage-error` metadata) with Phase B (invocation-time partial evaluation folding concrete arguments and stripping dead branches).
 /// Put the script's concrete CLI arguments after `--`, supply structured bindings with `--args-json`, supply an explicit pipeline value (including `null`) with `--input-json`, or supply an authoritative host `MiseContext` via `--context` / `--context-json`.
 #[derive(Args)]
+#[usage(output(
+    "json",
+    framing = "json",
+    media_type = "application/json",
+    default,
+    schema_fn = plan_report_schema
+))]
+#[usage(output(
+    "text",
+    framing = "text",
+    media_type = "text/plain",
+    select = "--residual"
+))]
 pub struct Plan {
     #[usage(flatten)]
     input: InvocationInput,
@@ -704,6 +1010,7 @@ impl Run for Plan {
 /// Every other line stays where it was.
 /// What the calls get wrong goes to standard error, a line each, `<script>:<line>:<column>: <what>`.
 #[derive(Args)]
+#[usage(output("text", framing = "text", media_type = "text/plain", default))]
 pub struct Prelude {
     /// Supply template, task type and mount facts as JSON
     #[usage(long)]
@@ -739,7 +1046,7 @@ impl Run for Prelude {
     }
 }
 
-fn read_context(
+pub(crate) fn read_context(
     path: Option<&std::path::Path>,
     json: Option<&str>,
 ) -> Result<Option<crate::MiseContext>, String> {
@@ -754,7 +1061,7 @@ fn read_context(
     }
 }
 
-fn facts(json: Option<&str>) -> Result<crate::SpecContext, String> {
+pub(crate) fn facts(json: Option<&str>) -> Result<crate::SpecContext, String> {
     json.map(crate::parse_context_json)
         .transpose()
         .map(|ctx| ctx.unwrap_or_default().spec_context())
@@ -762,6 +1069,7 @@ fn facts(json: Option<&str>) -> Result<crate::SpecContext, String> {
 
 /// Search a trusted task type's suggestions as NUON. This explicitly runs its Nu search export.
 #[derive(Args)]
+#[usage(output("nuon", media_type = "application/nuon", default))]
 pub struct Search {
     /// An authoritative set of task_types, as for check. Omit to use active, trusted Mise tasks.
     #[usage(long)]
@@ -799,6 +1107,9 @@ impl Run for Search {
 /// Arguments after `--` go to `nu --lsp`.
 #[derive(Args)]
 pub struct Lsp {
+    /// Additional `.usage.kdl` spec files declaring `nusage-error` contracts
+    #[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("kdl"))]
+    spec: Vec<PathBuf>,
     /// Arguments for `nu --lsp`, such as `--config <file>`
     args: Vec<String>,
 }
@@ -807,16 +1118,21 @@ impl Run for Lsp {
     type Output = Result<(), String>;
 
     fn run(self) -> Self::Output {
-        let code = crate::lsp(&self.args).map_err(|err| err.to_string())?;
+        let code = crate::lsp_with_specs(&self.args, &self.spec).map_err(|err| err.to_string())?;
         std::process::exit(code)
     }
 }
 
-/// Run as `nu`, in Nushell's place
+/// Run as `nu`, with nusage
 ///
-/// For a command wrapper that starts every `nu` as `nus nu`, such as mise's `[wrappers.nu]` with `args = ["nu"]`, so an editor that starts `nu --lsp` gets nusage's language server unasked: kakehashi with nusage's layer when kakehashi is on PATH, which highlights a script's header and bridges the script to `nus lsp`, else `nus lsp` alone.
-/// Anything else is `nu` itself, as it was asked for.
 /// The arguments are Nushell's, flags included, read by Nushell's own command line.
+/// `nus nu [flags] -c <script> [-- <args>...]` and `nus nu [flags] <script.nu> [args...]` run the script as `nus <script>` does, a shebang or none, in a Nushell with those flags: `$usage` from its `#USAGE` header, `$mise` in a Mise task, and its declared input, output and errors.
+/// Mise runs inline tasks so with `shell = "nus nu -n -c"`, or `shell = "nus nu -c"` for a Nushell that loads what `nu -c` loads.
+/// One with no header, sidecar or `nus` shebang is `nu`'s, arguments and standard input included, unless it reads `$mise` in a Mise task.
+/// Every word after the script is the script's, `--lsp` and `--help` too.
+///
+/// It stands in for `nu` in a command wrapper, such as mise's `[wrappers.nu]` with `args = ["nu"]`, so an editor that starts `nu --lsp` gets nusage's language server unasked: kakehashi with nusage's layer when kakehashi is on PATH, which highlights a script's header and bridges the script to `nus lsp`, else `nus lsp` alone.
+/// Anything else, a prompt, `--help` or `--version`, is `nu` itself, as it was asked for.
 #[derive(Args)]
 pub struct Nu {
     /// Nushell's arguments
@@ -841,6 +1157,7 @@ impl Run for Nu {
 /// What is set at the prompt lands in the overlay `prompt` above them, and stays; it has `mise shell`.
 /// Only an interactive shell is activated.
 #[derive(Args)]
+#[usage(output("text", framing = "text", media_type = "text/plain", default))]
 pub struct Activate {
     /// The shell: `nu`
     #[usage(value_enum)]
@@ -858,6 +1175,20 @@ impl Run for Activate {
 
 /// Select a task's structured reader for the Nu activation
 #[derive(Args)]
+#[usage(output(
+    "json",
+    framing = "json",
+    media_type = "application/json",
+    default,
+    schema_fn = mise_output_schema
+))]
+#[usage(output("nuon", media_type = "application/nuon", select = "--decode"))]
+#[usage(output(
+    "text",
+    framing = "text",
+    media_type = "text/plain",
+    select = "--module"
+))]
 pub struct MiseOutput {
     /// Emit the Nu command for the interactive prompt overlay
     #[usage(long)]
@@ -887,6 +1218,7 @@ impl Run for MiseOutput {
 ///
 /// Reads the task exports at invocation time. Project variables may contain sensitive values.
 #[derive(Args)]
+#[usage(output("json", framing = "json", media_type = "application/json", default))]
 pub struct MiseContext;
 
 impl Run for MiseContext {
@@ -894,7 +1226,7 @@ impl Run for MiseContext {
 
     fn run(self) -> Self::Output {
         let binding = crate::mise_host::task_binding()?.ok_or(
-            "the script needs $mise, but this invocation has no Mise task context (NUS_MISE_VARS)",
+            "the script needs $mise, but this invocation has no Mise task context (MISE_TASK_* or NUS_MISE_VARS)",
         )?;
         println!("{}", serde_json::Value::Object(binding));
         Ok(())
@@ -905,6 +1237,7 @@ impl Run for MiseContext {
 ///
 /// A package that cannot be used, such as one whose tool `NUS_TOOLS` gives at another version than the package was generated from, is left out, and why is said on standard error.
 #[derive(Args)]
+#[usage(output("text", framing = "text", media_type = "text/plain", default))]
 pub struct Modules;
 
 impl Run for Modules {

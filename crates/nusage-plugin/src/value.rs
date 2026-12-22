@@ -1,8 +1,10 @@
 //! Values across the boundary: a JSON document as the value a command returns, and a value as the JSON document a schema is held to.
 //! JSON is what the CLI reads and writes, so a plugin that answers as the CLI does meets it here.
 
+use std::collections::HashSet;
+
 use nu_protocol::{CompareTypes, FromValue, IntoValue, LabeledError, Span, Type, Unit, Value};
-use nusage_model::Conversion;
+use nusage_model::{Conversion, Step};
 
 /// A JSON document as a value: an object a record with the document's key order, an array a list, a number an int when it is one.
 pub fn from_json(json: serde_json::Value, span: Span) -> Value {
@@ -81,7 +83,16 @@ fn restore_items(items: &mut [Value], ty: &Type) -> Result<(), String> {
 pub fn decode(json: serde_json::Value, conversions: &[Conversion]) -> Result<Value, String> {
     let mut value = from_json(json, Span::unknown());
     for conversion in conversions {
-        convert(&mut value, conversion, 0, &conversion.tables)?;
+        if conversion.steps.is_empty() {
+            convert(&mut value, conversion, 0, &conversion.tables)?;
+        } else {
+            convert_steps(
+                &mut value,
+                &conversion.steps,
+                &conversion.ty,
+                conversion.unit.as_deref(),
+            )?;
+        }
     }
     Ok(value)
 }
@@ -113,6 +124,1320 @@ pub fn decode_document(
     decode(json, &shape.conversions)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ConcreteSegment {
+    Field(String),
+    Index(usize),
+}
+
+fn format_concrete_path(path: &[ConcreteSegment]) -> String {
+    if path.is_empty() {
+        return "value".to_string();
+    }
+    let mut out = String::new();
+    for seg in path {
+        match seg {
+            ConcreteSegment::Field(name) => {
+                if !out.is_empty() {
+                    out.push('.');
+                }
+                out.push_str(name);
+            }
+            ConcreteSegment::Index(idx) => {
+                out.push_str(&format!("[{idx}]"));
+            }
+        }
+    }
+    out
+}
+
+/// Encode a native Nushell value back into the JSON wire document a schema validates.
+///
+/// Reverses [`decode_document`]: converts `datetime`, `duration`, `filesize`, and `binary` leaves according to `shape.conversions` (rejecting mismatched Nu value types), rejects non-JSON Nu leaf types where the schema specifies a plain JSON type without `x-nu`, and omits `null` entries for optional non-nullable properties in `shape.fills` so decoded Nu records round-trip back to valid JSON while required or undeclared `null`s stay intact.
+pub fn encode_document(
+    value: &Value,
+    shape: &nusage_model::Shape,
+    schema: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let mut doc = to_json(value).map_err(|e| e.to_string())?;
+    let mut converted_leaves: HashSet<Vec<ConcreteSegment>> = HashSet::new();
+    let mut cur_path = Vec::new();
+    for conversion in &shape.conversions {
+        cur_path.clear();
+        if conversion.steps.is_empty() {
+            encode_conversion(
+                value,
+                &mut doc,
+                conversion,
+                0,
+                &conversion.tables,
+                schema,
+                value,
+                &mut cur_path,
+                &mut converted_leaves,
+            )?;
+        } else {
+            encode_steps(
+                value,
+                &mut doc,
+                &conversion.steps,
+                &conversion.ty,
+                conversion.unit.as_deref(),
+                schema,
+                value,
+                &mut cur_path,
+                &mut converted_leaves,
+            )?;
+        }
+    }
+    for fill in shape.fills.iter().rev() {
+        if !subschema_allows_null(schema, schema, &fill.path) {
+            strip_null(&mut doc, &fill.path);
+        }
+    }
+    if contains_nu_only_leaf(value) {
+        cur_path.clear();
+        check_unconverted_leaves(
+            value,
+            Some(&doc),
+            schema,
+            &[schema],
+            &converted_leaves,
+            &mut cur_path,
+        )?;
+    }
+    Ok(doc)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_conversion(
+    nu_val: &Value,
+    json_val: &mut serde_json::Value,
+    c: &Conversion,
+    depth: usize,
+    rows: &[usize],
+    root_schema: &serde_json::Value,
+    root_val: &Value,
+    cur_path: &mut Vec<ConcreteSegment>,
+    converted: &mut HashSet<Vec<ConcreteSegment>>,
+) -> Result<(), String> {
+    if nu_val.is_nothing() {
+        *json_val = serde_json::Value::Null;
+        return Ok(());
+    }
+    if let Value::List { vals, .. } = nu_val {
+        let next = if rows.first() == Some(&depth) {
+            &rows[1..]
+        } else if depth == 0 && !c.path.is_empty() {
+            rows
+        } else {
+            *json_val = encode_leaf_at(
+                nu_val,
+                &c.ty,
+                c.unit.as_deref(),
+                root_schema,
+                root_val,
+                cur_path,
+            )?;
+            converted.insert(cur_path.clone());
+            return Ok(());
+        };
+        if let serde_json::Value::Array(items) = json_val {
+            for (i, (row, item)) in vals.iter().zip(items.iter_mut()).enumerate() {
+                cur_path.push(ConcreteSegment::Index(i));
+                encode_conversion(
+                    row,
+                    item,
+                    c,
+                    depth,
+                    next,
+                    root_schema,
+                    root_val,
+                    cur_path,
+                    converted,
+                )
+                .map_err(|e| format!("[{i}]: {e}"))?;
+                cur_path.pop();
+            }
+        }
+    } else if let Some(key) = c.path.get(depth) {
+        if let Value::Record { val, .. } = nu_val
+            && let Some(field) = val.get(key)
+            && let serde_json::Value::Object(fields) = json_val
+            && let Some(json_field) = fields.get_mut(key)
+        {
+            cur_path.push(ConcreteSegment::Field(key.clone()));
+            encode_conversion(
+                field,
+                json_field,
+                c,
+                depth + 1,
+                rows,
+                root_schema,
+                root_val,
+                cur_path,
+                converted,
+            )
+            .map_err(|e| format!("{key}: {e}"))?;
+            cur_path.pop();
+        }
+    } else {
+        *json_val = encode_leaf_at(
+            nu_val,
+            &c.ty,
+            c.unit.as_deref(),
+            root_schema,
+            root_val,
+            cur_path,
+        )?;
+        converted.insert(cur_path.clone());
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_steps(
+    nu_val: &Value,
+    json_val: &mut serde_json::Value,
+    steps: &[Step],
+    ty: &str,
+    unit: Option<&str>,
+    root_schema: &serde_json::Value,
+    root_val: &Value,
+    cur_path: &mut Vec<ConcreteSegment>,
+    converted: &mut HashSet<Vec<ConcreteSegment>>,
+) -> Result<(), String> {
+    let Some((step, rest)) = steps.split_first() else {
+        if nu_val.is_nothing() {
+            *json_val = serde_json::Value::Null;
+            return Ok(());
+        }
+        *json_val = encode_leaf_at(nu_val, ty, unit, root_schema, root_val, cur_path)?;
+        converted.insert(cur_path.clone());
+        return Ok(());
+    };
+    if nu_val.is_nothing() {
+        *json_val = serde_json::Value::Null;
+        return Ok(());
+    }
+    match step {
+        Step::IfNotNull => encode_steps(
+            nu_val,
+            json_val,
+            rest,
+            ty,
+            unit,
+            root_schema,
+            root_val,
+            cur_path,
+            converted,
+        ),
+        Step::Field { name, .. } => {
+            if let Value::Record { val, .. } = nu_val
+                && let Some(field) = val.get(name)
+                && let serde_json::Value::Object(fields) = json_val
+                && let Some(json_field) = fields.get_mut(name)
+            {
+                cur_path.push(ConcreteSegment::Field(name.clone()));
+                encode_steps(
+                    field,
+                    json_field,
+                    rest,
+                    ty,
+                    unit,
+                    root_schema,
+                    root_val,
+                    cur_path,
+                    converted,
+                )
+                .map_err(|e| format!("{name}: {e}"))?;
+                cur_path.pop();
+            }
+            Ok(())
+        }
+        Step::Each { from } => {
+            if let Value::List { vals, .. } = nu_val
+                && let serde_json::Value::Array(items) = json_val
+            {
+                for (i, (row, item)) in vals.iter().zip(items.iter_mut()).enumerate().skip(*from) {
+                    cur_path.push(ConcreteSegment::Index(i));
+                    encode_steps(
+                        row,
+                        item,
+                        rest,
+                        ty,
+                        unit,
+                        root_schema,
+                        root_val,
+                        cur_path,
+                        converted,
+                    )
+                    .map_err(|e| format!("[{i}]: {e}"))?;
+                    cur_path.pop();
+                }
+            }
+            Ok(())
+        }
+        Step::Index { index } => {
+            if let Value::List { vals, .. } = nu_val
+                && let serde_json::Value::Array(items) = json_val
+                && let (Some(row), Some(item)) = (vals.get(*index), items.get_mut(*index))
+            {
+                cur_path.push(ConcreteSegment::Index(*index));
+                encode_steps(
+                    row,
+                    item,
+                    rest,
+                    ty,
+                    unit,
+                    root_schema,
+                    root_val,
+                    cur_path,
+                    converted,
+                )
+                .map_err(|e| format!("[{index}]: {e}"))?;
+                cur_path.pop();
+            }
+            Ok(())
+        }
+        Step::Values { exclude } => {
+            if let Value::Record { val, .. } = nu_val
+                && let serde_json::Value::Object(fields) = json_val
+            {
+                for (key, field) in val.iter() {
+                    if exclude.iter().any(|fixed| fixed == key) {
+                        continue;
+                    }
+                    if let Some(json_field) = fields.get_mut(key) {
+                        cur_path.push(ConcreteSegment::Field(key.clone()));
+                        encode_steps(
+                            field,
+                            json_field,
+                            rest,
+                            ty,
+                            unit,
+                            root_schema,
+                            root_val,
+                            cur_path,
+                            converted,
+                        )
+                        .map_err(|e| format!("{key}: {e}"))?;
+                        cur_path.pop();
+                    }
+                }
+            }
+            Ok(())
+        }
+        Step::When { field, values } => {
+            if let Value::Record { val, .. } = nu_val
+                && let Some(tag) = val.get(field)
+                && values
+                    .iter()
+                    .any(|expected| nu_value_matches_json(tag, expected))
+            {
+                encode_steps(
+                    nu_val,
+                    json_val,
+                    rest,
+                    ty,
+                    unit,
+                    root_schema,
+                    root_val,
+                    cur_path,
+                    converted,
+                )?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn encode_leaf_at(
+    nu_val: &Value,
+    ty: &str,
+    unit: Option<&str>,
+    root_schema: &serde_json::Value,
+    root_val: &Value,
+    cur_path: &[ConcreteSegment],
+) -> Result<serde_json::Value, String> {
+    let encoded = encode_leaf(nu_val, ty, unit)?;
+    if !nu_val.is_nothing()
+        && let Some(lit) =
+            match_converted_literal(nu_val, ty, unit, root_schema, root_val, cur_path)
+    {
+        return Ok(lit);
+    }
+    Ok(encoded)
+}
+
+/// When encoding a converted native value against a schema node with `enum` or `const`, prefer an allowed literal whose decoded native value matches `nu_val` (e.g., `"2026-01-01T00:00:00Z"` or padded base64url).
+fn match_converted_literal(
+    nu_val: &Value,
+    ty: &str,
+    unit: Option<&str>,
+    root: &serde_json::Value,
+    root_val: &Value,
+    path: &[ConcreteSegment],
+) -> Option<serde_json::Value> {
+    let mut nodes: Vec<&serde_json::Value> = vec![root];
+    let mut cur_val: Option<&Value> = Some(root_val);
+    for seg in path {
+        let objs = collect_matching_objects(root, &nodes, cur_val);
+        if objs.is_empty() {
+            return None;
+        }
+        match seg {
+            ConcreteSegment::Field(name) => {
+                nodes = collect_property_subschemas(&objs, name);
+                cur_val = cur_val
+                    .and_then(|v| v.as_record().ok())
+                    .and_then(|r| r.get(name));
+            }
+            ConcreteSegment::Index(idx) => {
+                nodes = collect_item_subschemas(&objs, *idx);
+                cur_val = cur_val
+                    .and_then(|v| v.as_list().ok())
+                    .and_then(|l| l.get(*idx));
+            }
+        }
+        if nodes.is_empty() {
+            return None;
+        }
+    }
+    let leaf_objs = collect_matching_objects(root, &nodes, cur_val);
+    let mut candidates: Vec<&serde_json::Value> = Vec::new();
+    for obj in &leaf_objs {
+        if let Some(c) = obj.get("const") {
+            candidates.push(c);
+        }
+        if let Some(en) = obj.get("enum").and_then(serde_json::Value::as_array) {
+            candidates.extend(en.iter());
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    // Keep only literals allowed by every `const`/`enum` on the leaf conjunction (excluding union branches handled separately).
+    let conjunction = effective_objects(root, &nodes, true).unwrap_or_default();
+    let mut fallback: Option<serde_json::Value> = None;
+    for lit in candidates {
+        let allowed_by_conjunction = conjunction.iter().all(|obj| {
+            obj.get("const").is_none_or(|c| c == lit)
+                && obj
+                    .get("enum")
+                    .and_then(serde_json::Value::as_array)
+                    .is_none_or(|arr| arr.contains(lit))
+        });
+        if !allowed_by_conjunction {
+            continue;
+        }
+        let mut decoded = from_json(lit.clone(), Span::unknown());
+        if convert_leaf(&mut decoded, ty, unit).is_err() {
+            continue;
+        }
+        match (nu_val, &decoded) {
+            (Value::Date { val: a, .. }, Value::Date { val: b, .. }) if a == b => {
+                if a.offset() == b.offset() {
+                    return Some(lit.clone());
+                }
+                if fallback.is_none() {
+                    fallback = Some(lit.clone());
+                }
+            }
+            (Value::Duration { val: a, .. }, Value::Duration { val: b, .. }) if a == b => {
+                return Some(lit.clone());
+            }
+            (Value::Filesize { val: a, .. }, Value::Filesize { val: b, .. }) if a == b => {
+                return Some(lit.clone());
+            }
+            (Value::Binary { val: a, .. }, Value::Binary { val: b, .. }) if a == b => {
+                return Some(lit.clone());
+            }
+            _ => {}
+        }
+    }
+    fallback
+}
+
+/// Collect effective objects for `nodes`, also descending into `oneOf`/`anyOf` branches compatible with `cur_val`'s record discriminator tags (when known).
+fn collect_matching_objects<'a>(
+    root: &'a serde_json::Value,
+    nodes: &[&'a serde_json::Value],
+    cur_val: Option<&Value>,
+) -> Vec<&'a serde_json::Map<String, serde_json::Value>> {
+    let Some(base) = effective_objects(root, nodes, true) else {
+        return Vec::new();
+    };
+    let mut out = base.clone();
+    for obj in base {
+        for kw in ["oneOf", "anyOf"] {
+            if let Some(branches) = obj.get(kw).and_then(serde_json::Value::as_array) {
+                for branch in branches {
+                    if let Some(branch_objs) = effective_objects(root, &[branch], true) {
+                        if let Some(Value::Record { val, .. }) = cur_val
+                            && !record_matches_branch_literals(root, &branch_objs, val)
+                        {
+                            continue;
+                        }
+                        out.extend(branch_objs);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn record_matches_branch_literals(
+    root: &serde_json::Value,
+    branch_objs: &[&serde_json::Map<String, serde_json::Value>],
+    rec: &nu_protocol::Record,
+) -> bool {
+    for obj in branch_objs {
+        if let Some(req) = obj.get("required").and_then(serde_json::Value::as_array)
+            && req
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .any(|k| rec.get(k).is_none())
+        {
+            return false;
+        }
+        if let Some(props) = obj.get("properties").and_then(serde_json::Value::as_object) {
+            for (k, prop_schema) in props {
+                let Some(field_val) = rec.get(k) else {
+                    continue;
+                };
+                if is_nu_only_leaf(field_val) {
+                    continue;
+                }
+                if let Some(prop_objs) = effective_objects(root, &[prop_schema], false) {
+                    for po in prop_objs {
+                        if let Some(c) = po.get("const")
+                            && !nu_value_matches_json(field_val, c)
+                        {
+                            return false;
+                        }
+                        if let Some(en) = po.get("enum").and_then(serde_json::Value::as_array)
+                            && !en.iter().any(|e| nu_value_matches_json(field_val, e))
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn encode_leaf(value: &Value, ty: &str, unit: Option<&str>) -> Result<serde_json::Value, String> {
+    use serde_json::{Number, Value as Json};
+    if value.is_nothing() {
+        return Ok(Json::Null);
+    }
+    let number_from_scaled = |raw: i128, scale: i128| -> Result<Json, String> {
+        if raw % scale == 0 {
+            let quotient = raw / scale;
+            if let Ok(n) = i64::try_from(quotient) {
+                return Ok(Json::Number(n.into()));
+            }
+        }
+        let f = (raw as f64) / (scale as f64);
+        Number::from_f64(f)
+            .map(Json::Number)
+            .ok_or_else(|| format!("non-finite numeric value for {ty}"))
+    };
+    match (ty, unit) {
+        ("datetime", None) => match value {
+            Value::Date { val, .. } => Ok(Json::String(val.to_rfc3339())),
+            other => Err(format!("expected datetime, got {}", other.get_type())),
+        },
+        ("datetime", Some(unit)) => match value {
+            Value::Date { val, .. } => {
+                let scale = datetime_unit_nanos(unit)?;
+                let nanos = (val.timestamp() as i128) * 1_000_000_000
+                    + (val.timestamp_subsec_nanos() as i128);
+                number_from_scaled(nanos, scale)
+            }
+            other => Err(format!("expected datetime, got {}", other.get_type())),
+        },
+        ("iso-duration", None) => match value {
+            Value::Duration { val, .. } => Ok(Json::String(format_iso_duration(*val))),
+            other => Err(format!("expected duration, got {}", other.get_type())),
+        },
+        ("duration", unit) => match value {
+            Value::Duration { val, .. } => {
+                let scale = duration_unit_nanos(unit.unwrap_or("ns"))?;
+                number_from_scaled(*val as i128, scale)
+            }
+            other => Err(format!("expected duration, got {}", other.get_type())),
+        },
+        ("filesize", unit) => match value {
+            Value::Filesize { val, .. } => {
+                let scale = filesize_unit_bytes(unit.unwrap_or("b"))?;
+                number_from_scaled(val.get() as i128, scale)
+            }
+            other => Err(format!("expected filesize, got {}", other.get_type())),
+        },
+        ("base64", None) => match value {
+            Value::Binary { val, .. } => Ok(Json::String(data_encoding::BASE64.encode(val))),
+            other => Err(format!("expected binary, got {}", other.get_type())),
+        },
+        ("base64url", None) => match value {
+            Value::Binary { val, .. } => {
+                Ok(Json::String(data_encoding::BASE64URL_NOPAD.encode(val)))
+            }
+            other => Err(format!("expected binary, got {}", other.get_type())),
+        },
+        ("binary", None) => match value {
+            Value::Binary { val, .. } => {
+                Ok(Json::Array(val.iter().map(|b| Json::from(*b)).collect()))
+            }
+            other => Err(format!("expected binary, got {}", other.get_type())),
+        },
+        _ => Err(format!("cannot encode {ty} from {}", value.get_type())),
+    }
+}
+
+fn format_iso_duration(nanos: i64) -> String {
+    if nanos == 0 {
+        return "PT0S".to_string();
+    }
+    let negative = nanos < 0;
+    let abs: u128 = nanos.unsigned_abs() as u128;
+    const NS_PER_SEC: u128 = 1_000_000_000;
+    const NS_PER_MIN: u128 = 60 * NS_PER_SEC;
+    const NS_PER_HR: u128 = 3_600 * NS_PER_SEC;
+    const NS_PER_DAY: u128 = 86_400 * NS_PER_SEC;
+    const NS_PER_WK: u128 = 7 * NS_PER_DAY;
+
+    let mut out = String::new();
+    if negative {
+        out.push('-');
+    }
+    out.push('P');
+    if abs.is_multiple_of(NS_PER_WK) {
+        out.push_str(&format!("{}W", abs / NS_PER_WK));
+        return out;
+    }
+    let days = abs / NS_PER_DAY;
+    let rem = abs % NS_PER_DAY;
+    let hours = rem / NS_PER_HR;
+    let rem = rem % NS_PER_HR;
+    let minutes = rem / NS_PER_MIN;
+    let rem = rem % NS_PER_MIN;
+    let seconds = rem / NS_PER_SEC;
+    let subsec = rem % NS_PER_SEC;
+
+    if days > 0 {
+        out.push_str(&format!("{days}D"));
+    }
+    if hours > 0 || minutes > 0 || seconds > 0 || subsec > 0 {
+        out.push('T');
+        if hours > 0 {
+            out.push_str(&format!("{hours}H"));
+        }
+        if minutes > 0 {
+            out.push_str(&format!("{minutes}M"));
+        }
+        if subsec > 0 {
+            let frac = format!("{subsec:09}");
+            let trimmed = frac.trim_end_matches('0');
+            out.push_str(&format!("{seconds}.{trimmed}S"));
+        } else if seconds > 0 {
+            out.push_str(&format!("{seconds}S"));
+        }
+    }
+    out
+}
+
+fn parse_iso_duration(input: &str) -> Result<i64, String> {
+    let invalid = || format!("expected an ISO 8601 duration, got {input:?}");
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    let negative = match bytes.first() {
+        Some(b'-') => {
+            i += 1;
+            true
+        }
+        Some(b'+') => {
+            i += 1;
+            false
+        }
+        _ => false,
+    };
+    if bytes.get(i) != Some(&b'P') {
+        return Err(invalid());
+    }
+    i += 1;
+    if i >= bytes.len() {
+        return Err(invalid());
+    }
+
+    let mut in_time = false;
+    let mut saw_any = false;
+    let mut saw_time_component = false;
+    let mut total_ns: i128 = 0;
+    let mut seen_week = false;
+    let mut last_date_order = 0u8;
+    let mut last_time_order = 0u8;
+
+    while i < bytes.len() {
+        if bytes[i] == b'T' {
+            if in_time || seen_week {
+                return Err(invalid());
+            }
+            in_time = true;
+            i += 1;
+            if i >= bytes.len() {
+                return Err(invalid());
+            }
+            continue;
+        }
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == num_start || i >= bytes.len() {
+            return Err(invalid());
+        }
+        let whole: i128 = input[num_start..i].parse().map_err(|_| invalid())?;
+        let mut frac_ns: i128 = 0;
+        let mut has_frac = false;
+        if bytes[i] == b'.' || bytes[i] == b',' {
+            has_frac = true;
+            i += 1;
+            let frac_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i == frac_start || i >= bytes.len() {
+                return Err(invalid());
+            }
+            let frac_str = &input[frac_start..i];
+            let mut scale = 100_000_000_i128;
+            for ch in frac_str.bytes().take(9) {
+                frac_ns += ((ch - b'0') as i128) * scale;
+                scale /= 10;
+            }
+        }
+        let unit = bytes[i];
+        i += 1;
+        saw_any = true;
+
+        if !in_time {
+            if has_frac {
+                return Err(invalid());
+            }
+            match unit {
+                b'W' => {
+                    if last_date_order > 0 || i != bytes.len() {
+                        return Err(invalid());
+                    }
+                    seen_week = true;
+                    total_ns = total_ns
+                        .checked_add(
+                            whole
+                                .checked_mul(7 * 86_400 * 1_000_000_000)
+                                .ok_or_else(|| format!("duration overflow: {input:?}"))?,
+                        )
+                        .ok_or_else(|| format!("duration overflow: {input:?}"))?;
+                }
+                b'Y' => {
+                    if last_date_order >= 1 {
+                        return Err(invalid());
+                    }
+                    last_date_order = 1;
+                    if whole != 0 {
+                        return Err(format!(
+                            "ISO 8601 duration {input:?} with years has no fixed Nushell duration"
+                        ));
+                    }
+                }
+                b'M' => {
+                    if last_date_order >= 2 {
+                        return Err(invalid());
+                    }
+                    last_date_order = 2;
+                    if whole != 0 {
+                        return Err(format!(
+                            "ISO 8601 duration {input:?} with months has no fixed Nushell duration"
+                        ));
+                    }
+                }
+                b'D' => {
+                    if last_date_order >= 3 {
+                        return Err(invalid());
+                    }
+                    last_date_order = 3;
+                    total_ns = total_ns
+                        .checked_add(
+                            whole
+                                .checked_mul(86_400 * 1_000_000_000)
+                                .ok_or_else(|| format!("duration overflow: {input:?}"))?,
+                        )
+                        .ok_or_else(|| format!("duration overflow: {input:?}"))?;
+                }
+                _ => return Err(invalid()),
+            }
+        } else {
+            saw_time_component = true;
+            match unit {
+                b'H' => {
+                    if has_frac || last_time_order >= 1 {
+                        return Err(invalid());
+                    }
+                    last_time_order = 1;
+                    total_ns = total_ns
+                        .checked_add(
+                            whole
+                                .checked_mul(3_600 * 1_000_000_000)
+                                .ok_or_else(|| format!("duration overflow: {input:?}"))?,
+                        )
+                        .ok_or_else(|| format!("duration overflow: {input:?}"))?;
+                }
+                b'M' => {
+                    if has_frac || last_time_order >= 2 {
+                        return Err(invalid());
+                    }
+                    last_time_order = 2;
+                    total_ns = total_ns
+                        .checked_add(
+                            whole
+                                .checked_mul(60 * 1_000_000_000)
+                                .ok_or_else(|| format!("duration overflow: {input:?}"))?,
+                        )
+                        .ok_or_else(|| format!("duration overflow: {input:?}"))?;
+                }
+                b'S' => {
+                    if last_time_order >= 3 {
+                        return Err(invalid());
+                    }
+                    last_time_order = 3;
+                    let sec_ns = whole
+                        .checked_mul(1_000_000_000)
+                        .and_then(|s| s.checked_add(frac_ns))
+                        .ok_or_else(|| format!("duration overflow: {input:?}"))?;
+                    total_ns = total_ns
+                        .checked_add(sec_ns)
+                        .ok_or_else(|| format!("duration overflow: {input:?}"))?;
+                }
+                _ => return Err(invalid()),
+            }
+        }
+    }
+
+    if !saw_any || (in_time && !saw_time_component) {
+        return Err(invalid());
+    }
+    let signed = if negative { -total_ns } else { total_ns };
+    i64::try_from(signed).map_err(|_| format!("duration overflow: {input:?}"))
+}
+
+fn datetime_unit_nanos(unit: &str) -> Result<i128, String> {
+    match unit {
+        "ns" => Ok(1),
+        "us" => Ok(1_000),
+        "ms" => Ok(1_000_000),
+        "sec" => Ok(1_000_000_000),
+        other => Err(format!("invalid datetime unit {other:?}")),
+    }
+}
+
+fn duration_unit_nanos(unit: &str) -> Result<i128, String> {
+    match unit {
+        "ns" => Ok(1),
+        "us" => Ok(1_000),
+        "ms" => Ok(1_000_000),
+        "sec" => Ok(1_000_000_000),
+        "min" => Ok(60 * 1_000_000_000),
+        "hr" => Ok(3_600 * 1_000_000_000),
+        "day" => Ok(86_400 * 1_000_000_000),
+        "wk" => Ok(7 * 86_400 * 1_000_000_000),
+        other => Err(format!("invalid duration unit {other:?}")),
+    }
+}
+
+fn filesize_unit_bytes(unit: &str) -> Result<i128, String> {
+    match unit {
+        "b" | "B" => Ok(1),
+        "kB" => Ok(1_000),
+        "MB" => Ok(1_000_000),
+        "GB" => Ok(1_000_000_000),
+        "TB" => Ok(1_000_000_000_000),
+        "PB" => Ok(1_000_000_000_000_000),
+        "EB" => Ok(1_000_000_000_000_000_000),
+        "KiB" => Ok(1_024),
+        "MiB" => Ok(1_024_i128.pow(2)),
+        "GiB" => Ok(1_024_i128.pow(3)),
+        "TiB" => Ok(1_024_i128.pow(4)),
+        "PiB" => Ok(1_024_i128.pow(5)),
+        "EiB" => Ok(1_024_i128.pow(6)),
+        other => Err(format!("invalid filesize unit {other:?}")),
+    }
+}
+
+fn nu_value_matches_json(val: &Value, expected: &serde_json::Value) -> bool {
+    match (val, expected) {
+        (Value::Nothing { .. }, serde_json::Value::Null) => true,
+        (Value::Bool { val: a, .. }, serde_json::Value::Bool(b)) => a == b,
+        (Value::String { val: a, .. }, serde_json::Value::String(b)) => a == b,
+        (Value::Int { val: a, .. }, serde_json::Value::Number(b)) => {
+            if let Some(bi) = b.as_i64() {
+                *a == bi
+            } else if let Some(bu) = b.as_u64() {
+                *a >= 0 && (*a as u64) == bu
+            } else if let Some(bf) = b.as_f64() {
+                (*a as f64) == bf
+            } else {
+                false
+            }
+        }
+        (Value::Float { val: a, .. }, serde_json::Value::Number(b)) => {
+            b.as_f64().is_some_and(|bf| *a == bf)
+        }
+        _ => false,
+    }
+}
+
+/// Collect all effective schema objects applying simultaneously at `node`, preserving Draft 2020-12 `$ref` siblings and `allOf` branches.
+/// Returns `None` if a boolean `false` schema makes the conjunction unsatisfiable.
+fn effective_objects<'a>(
+    root: &'a serde_json::Value,
+    nodes: &[&'a serde_json::Value],
+    unwrap_nullable: bool,
+) -> Option<Vec<&'a serde_json::Map<String, serde_json::Value>>> {
+    let mut out = Vec::new();
+    let mut seen_refs: Vec<&'a str> = Vec::new();
+    for &node in nodes {
+        collect_effective_objects(root, node, unwrap_nullable, 0, &mut seen_refs, &mut out)?;
+    }
+    Some(out)
+}
+
+fn collect_effective_objects<'a>(
+    root: &'a serde_json::Value,
+    node: &'a serde_json::Value,
+    unwrap_nullable: bool,
+    depth: usize,
+    seen_refs: &mut Vec<&'a str>,
+    out: &mut Vec<&'a serde_json::Map<String, serde_json::Value>>,
+) -> Option<()> {
+    if depth > 32 {
+        return Some(());
+    }
+    match node {
+        serde_json::Value::Bool(false) => None,
+        serde_json::Value::Bool(true) => Some(()),
+        serde_json::Value::Object(obj) => {
+            out.push(obj);
+            if let Some(reference) = obj.get("$ref").and_then(|v| v.as_str())
+                && let Some(pointer) = reference.strip_prefix('#')
+                && !seen_refs.contains(&reference)
+                && let Some(target) = root.pointer(pointer)
+            {
+                seen_refs.push(reference);
+                let res = collect_effective_objects(
+                    root,
+                    target,
+                    unwrap_nullable,
+                    depth + 1,
+                    seen_refs,
+                    out,
+                );
+                seen_refs.pop();
+                res?;
+            }
+            if let Some(branches) = obj.get("allOf").and_then(|v| v.as_array()) {
+                for branch in branches {
+                    collect_effective_objects(
+                        root,
+                        branch,
+                        unwrap_nullable,
+                        depth + 1,
+                        seen_refs,
+                        out,
+                    )?;
+                }
+            }
+            if unwrap_nullable {
+                for kw in ["oneOf", "anyOf"] {
+                    if let Some(branches) = obj.get(kw).and_then(|v| v.as_array())
+                        && let Some(inner) = single_non_null_branch(root, branches)
+                    {
+                        collect_effective_objects(root, inner, true, depth + 1, seen_refs, out)?;
+                    }
+                }
+            }
+            Some(())
+        }
+        _ => Some(()),
+    }
+}
+
+/// If `branches` is a nullable union of one or more pure-null arms and exactly one non-null arm, return that non-null arm.
+fn single_non_null_branch<'a>(
+    root: &'a serde_json::Value,
+    branches: &'a [serde_json::Value],
+) -> Option<&'a serde_json::Value> {
+    let mut saw_null = false;
+    let mut non_null: Option<&'a serde_json::Value> = None;
+    for branch in branches {
+        if is_pure_null_schema(root, branch, 0) {
+            saw_null = true;
+        } else if non_null.is_none() {
+            non_null = Some(branch);
+        } else {
+            return None;
+        }
+    }
+    if saw_null { non_null } else { None }
+}
+
+fn is_pure_null_schema(root: &serde_json::Value, node: &serde_json::Value, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let Some(objs) = effective_objects(root, &[node], false) else {
+        return false;
+    };
+    !objs.is_empty()
+        && objs.iter().any(|obj| {
+            obj.get("type").and_then(|v| v.as_str()) == Some("null")
+                || obj.get("const").is_some_and(serde_json::Value::is_null)
+                || obj
+                    .get("enum")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| {
+                        !arr.is_empty() && arr.iter().all(serde_json::Value::is_null)
+                    })
+        })
+}
+
+fn contains_nu_only_leaf(value: &Value) -> bool {
+    match value {
+        Value::Date { .. }
+        | Value::Duration { .. }
+        | Value::Filesize { .. }
+        | Value::Binary { .. } => true,
+        Value::Record { val, .. } => val.values().any(contains_nu_only_leaf),
+        Value::List { vals, .. } => vals.iter().any(contains_nu_only_leaf),
+        _ => false,
+    }
+}
+
+fn check_unconverted_leaves(
+    value: &Value,
+    json_val: Option<&serde_json::Value>,
+    root: &serde_json::Value,
+    nodes: &[&serde_json::Value],
+    converted: &HashSet<Vec<ConcreteSegment>>,
+    path: &mut Vec<ConcreteSegment>,
+) -> Result<(), String> {
+    if !contains_nu_only_leaf(value) {
+        return Ok(());
+    }
+    let Some(objs) = effective_objects(root, nodes, false) else {
+        return Ok(());
+    };
+
+    // Check `oneOf`/`anyOf` constraints against only the branches that actually validate the encoded JSON value, saving and restoring `path` around each candidate.
+    for obj in &objs {
+        for kw in ["oneOf", "anyOf"] {
+            if let Some(branches) = obj.get(kw).and_then(|v| v.as_array()) {
+                let candidates: Vec<&serde_json::Value> = match json_val {
+                    Some(jval) => branches
+                        .iter()
+                        .filter(|b| nushell_schema::validate::subschema_is_valid(root, b, jval))
+                        .collect(),
+                    None => Vec::new(),
+                };
+                if !candidates.is_empty() {
+                    let saved_len = path.len();
+                    let mut first_err = None;
+                    let mut any_ok = false;
+                    for branch in candidates {
+                        let res = check_unconverted_leaves(
+                            value,
+                            json_val,
+                            root,
+                            &[branch],
+                            converted,
+                            path,
+                        );
+                        path.truncate(saved_len);
+                        match res {
+                            Ok(()) => {
+                                any_ok = true;
+                                break;
+                            }
+                            Err(err) => {
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
+                            }
+                        }
+                    }
+                    if !any_ok && let Some(err) = first_err {
+                        return Err(err);
+                    }
+                } else if is_nu_only_leaf(value)
+                    && !converted.contains(path.as_slice())
+                    && branches
+                        .iter()
+                        .any(|b| schema_constrains_json_type(root, b, 0))
+                {
+                    return Err(format!(
+                        "{}: expected plain JSON value, got {}",
+                        format_concrete_path(path),
+                        value.get_type()
+                    ));
+                }
+            }
+        }
+    }
+
+    match value {
+        Value::Record { val, .. } => {
+            let json_obj = json_val.and_then(serde_json::Value::as_object);
+            for (k, v) in val.iter() {
+                let child_nodes = collect_property_subschemas(&objs, k);
+                if !child_nodes.is_empty() {
+                    let saved_len = path.len();
+                    path.push(ConcreteSegment::Field(k.clone()));
+                    let res = check_unconverted_leaves(
+                        v,
+                        json_obj.and_then(|m| m.get(k)),
+                        root,
+                        &child_nodes,
+                        converted,
+                        path,
+                    );
+                    path.truncate(saved_len);
+                    res?;
+                }
+            }
+        }
+        Value::List { vals, .. } => {
+            let json_arr = json_val.and_then(serde_json::Value::as_array);
+            for (i, v) in vals.iter().enumerate() {
+                let item_nodes = collect_item_subschemas(&objs, i);
+                if !item_nodes.is_empty() {
+                    let saved_len = path.len();
+                    path.push(ConcreteSegment::Index(i));
+                    let res = check_unconverted_leaves(
+                        v,
+                        json_arr.and_then(|a| a.get(i)),
+                        root,
+                        &item_nodes,
+                        converted,
+                        path,
+                    );
+                    path.truncate(saved_len);
+                    res?;
+                }
+            }
+        }
+        _ if is_nu_only_leaf(value)
+            && !converted.contains(path.as_slice())
+            && objs.iter().any(|obj| {
+                obj.contains_key("type") || obj.contains_key("enum") || obj.contains_key("const")
+            }) =>
+        {
+            return Err(format!(
+                "{}: expected plain JSON value, got {}",
+                format_concrete_path(path),
+                value.get_type()
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn is_nu_only_leaf(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Date { .. } | Value::Duration { .. } | Value::Filesize { .. } | Value::Binary { .. }
+    )
+}
+
+fn collect_property_subschemas<'a>(
+    objs: &[&'a serde_json::Map<String, serde_json::Value>],
+    key: &str,
+) -> Vec<&'a serde_json::Value> {
+    let mut out = Vec::new();
+    for obj in objs {
+        if let Some(prop) = obj
+            .get("properties")
+            .and_then(|p| p.as_object())
+            .and_then(|p| p.get(key))
+        {
+            out.push(prop);
+        } else if let Some(addl) = obj.get("additionalProperties")
+            && addl.is_object()
+        {
+            out.push(addl);
+        }
+    }
+    out
+}
+
+fn collect_item_subschemas<'a>(
+    objs: &[&'a serde_json::Map<String, serde_json::Value>],
+    index: usize,
+) -> Vec<&'a serde_json::Value> {
+    let mut out = Vec::new();
+    for obj in objs {
+        if let Some(prefix) = obj.get("prefixItems").and_then(|v| v.as_array()) {
+            if let Some(item) = prefix.get(index) {
+                out.push(item);
+            } else if let Some(items) = obj.get("items")
+                && items.is_object()
+            {
+                out.push(items);
+            }
+        } else if let Some(items) = obj.get("items")
+            && items.is_object()
+        {
+            out.push(items);
+        }
+    }
+    out
+}
+
+fn schema_constrains_json_type(
+    root: &serde_json::Value,
+    node: &serde_json::Value,
+    depth: usize,
+) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let Some(objs) = effective_objects(root, &[node], false) else {
+        return true;
+    };
+    for obj in objs {
+        if obj.contains_key("type") || obj.contains_key("enum") || obj.contains_key("const") {
+            return true;
+        }
+        for kw in ["anyOf", "oneOf"] {
+            if let Some(branches) = obj.get(kw).and_then(|v| v.as_array())
+                && branches
+                    .iter()
+                    .any(|b| schema_constrains_json_type(root, b, depth + 1))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn subschema_allows_null(
+    root: &serde_json::Value,
+    node: &serde_json::Value,
+    path: &[String],
+) -> bool {
+    subschemas_allow_null(root, &[node], path)
+}
+
+fn subschemas_allow_null(
+    root: &serde_json::Value,
+    nodes: &[&serde_json::Value],
+    path: &[String],
+) -> bool {
+    let Some((key, rest)) = path.split_first() else {
+        return nodes.iter().all(|n| node_allows_null(root, n, 0));
+    };
+    let Some(objs) = effective_objects(root, nodes, true) else {
+        return false;
+    };
+    let is_array = objs.iter().any(|obj| {
+        obj.get("type").and_then(|v| v.as_str()) == Some("array")
+            || obj
+                .get("type")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| arr.iter().any(|t| t.as_str() == Some("array")))
+            || (obj.get("type").is_none()
+                && obj.get("properties").is_none()
+                && obj.contains_key("items"))
+    });
+    if is_array {
+        let item_nodes: Vec<&serde_json::Value> = objs
+            .iter()
+            .filter_map(|obj| obj.get("items").filter(|items| items.is_object()))
+            .collect();
+        if !item_nodes.is_empty() {
+            return subschemas_allow_null(root, &item_nodes, path);
+        }
+    }
+    let child_nodes = collect_property_subschemas(&objs, key);
+    if child_nodes.is_empty() {
+        return true;
+    }
+    subschemas_allow_null(root, &child_nodes, rest)
+}
+
+fn node_allows_null(root: &serde_json::Value, node: &serde_json::Value, depth: usize) -> bool {
+    if depth > 16 {
+        return true;
+    }
+    let Some(objs) = effective_objects(root, &[node], false) else {
+        return false;
+    };
+    for obj in objs {
+        if let Some(ty) = obj.get("type") {
+            let ok = match ty {
+                serde_json::Value::String(s) => s == "null",
+                serde_json::Value::Array(arr) => arr.iter().any(|v| v.as_str() == Some("null")),
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        if let Some(c) = obj.get("const")
+            && !c.is_null()
+        {
+            return false;
+        }
+        if let Some(en) = obj.get("enum").and_then(|v| v.as_array())
+            && !en.iter().any(serde_json::Value::is_null)
+        {
+            return false;
+        }
+        for kw in ["anyOf", "oneOf"] {
+            if let Some(branches) = obj.get(kw).and_then(|v| v.as_array())
+                && !branches
+                    .iter()
+                    .any(|b| node_allows_null(root, b, depth + 1))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn strip_null(doc: &mut serde_json::Value, path: &[String]) {
+    match doc {
+        serde_json::Value::Array(rows) => rows.iter_mut().for_each(|row| strip_null(row, path)),
+        serde_json::Value::Object(fields) => {
+            if let Some((key, rest)) = path.split_first() {
+                if rest.is_empty() {
+                    if fields.get(key).is_some_and(serde_json::Value::is_null) {
+                        fields.remove(key);
+                    }
+                } else if let Some(child) = fields.get_mut(key) {
+                    strip_null(child, rest);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn convert(value: &mut Value, c: &Conversion, depth: usize, rows: &[usize]) -> Result<(), String> {
     if value.is_nothing() {
         return Ok(());
@@ -141,6 +1466,76 @@ fn convert(value: &mut Value, c: &Conversion, depth: usize, rows: &[usize]) -> R
     Ok(())
 }
 
+fn convert_steps(
+    value: &mut Value,
+    steps: &[Step],
+    ty: &str,
+    unit: Option<&str>,
+) -> Result<(), String> {
+    let Some((step, rest)) = steps.split_first() else {
+        if value.is_nothing() {
+            return Ok(());
+        }
+        return convert_leaf(value, ty, unit);
+    };
+    if value.is_nothing() {
+        return Ok(());
+    }
+    match step {
+        Step::IfNotNull => convert_steps(value, rest, ty, unit),
+        Step::Field { name, .. } => {
+            if let Value::Record { val, .. } = value
+                && let Some(field) = val.to_mut().get_mut(name)
+            {
+                convert_steps(field, rest, ty, unit).map_err(|e| format!("{name}: {e}"))?;
+            }
+            Ok(())
+        }
+        Step::Each { from } => {
+            if let Value::List { vals, .. } = value {
+                for (i, item) in vals.to_mut().iter_mut().enumerate().skip(*from) {
+                    convert_steps(item, rest, ty, unit).map_err(|e| format!("[{i}]: {e}"))?;
+                }
+            }
+            Ok(())
+        }
+        Step::Index { index } => {
+            if let Value::List { vals, .. } = value
+                && let Some(item) = vals.to_mut().get_mut(*index)
+            {
+                convert_steps(item, rest, ty, unit).map_err(|e| format!("[{index}]: {e}"))?;
+            }
+            Ok(())
+        }
+        Step::Values { exclude } => {
+            if let Value::Record { val, .. } = value {
+                let keys: Vec<String> = val
+                    .columns()
+                    .filter(|k| !exclude.iter().any(|fixed| fixed == *k))
+                    .cloned()
+                    .collect();
+                for key in keys {
+                    if let Some(field) = val.to_mut().get_mut(&key) {
+                        convert_steps(field, rest, ty, unit).map_err(|e| format!("{key}: {e}"))?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        Step::When { field, values } => {
+            if let Value::Record { val, .. } = value
+                && let Some(tag) = val.get(field)
+                && values
+                    .iter()
+                    .any(|expected| nu_value_matches_json(tag, expected))
+            {
+                convert_steps(value, rest, ty, unit)?;
+            }
+            Ok(())
+        }
+    }
+}
+
 fn convert_leaf(value: &mut Value, ty: &str, unit: Option<&str>) -> Result<(), String> {
     let span = value.span();
     let err = |e: nu_protocol::ShellError| e.to_string();
@@ -153,6 +1548,10 @@ fn convert_leaf(value: &mut Value, ty: &str, unit: Option<&str>) -> Result<(), S
                 span,
             )
         }
+        ("iso-duration", None) => {
+            let text = value.as_str().map_err(err)?;
+            Value::duration(parse_iso_duration(text)?, span)
+        }
         ("binary", None) if matches!(value, Value::List { .. }) => {
             Value::binary(Vec::<u8>::from_value(value.clone()).map_err(err)?, span)
         }
@@ -160,6 +1559,16 @@ fn convert_leaf(value: &mut Value, ty: &str, unit: Option<&str>) -> Result<(), S
             let bytes = data_encoding::BASE64
                 .decode(value.as_str().map_err(err)?.as_bytes())
                 .map_err(|e| e.to_string())?;
+            Value::binary(bytes, span)
+        }
+        ("base64url", None) => {
+            let text = value.as_str().map_err(err)?;
+            let codec = if text.contains('=') {
+                data_encoding::BASE64URL
+            } else {
+                data_encoding::BASE64URL_NOPAD
+            };
+            let bytes = codec.decode(text.as_bytes()).map_err(|e| e.to_string())?;
             Value::binary(bytes, span)
         }
         ("duration" | "filesize" | "datetime", unit) => {
@@ -301,5 +1710,533 @@ mod tests {
         let b = json!({"a": 0, "b": {"x": [{"p": 2, "q": 1}], "y": 1}});
         assert_eq!(canonical(&a), canonical(&b));
         assert_eq!(canonical(&a), r#"{"a":0,"b":{"x":[{"p":2,"q":1}],"y":1}}"#);
+    }
+
+    #[test]
+    fn encode_document_reverses_x_nu_units_and_optional_fills() {
+        let schema_text = r#"{
+            "type": "object",
+            "required": ["size", "took", "at", "epoch", "blob"],
+            "additionalProperties": false,
+            "properties": {
+                "size": {"type": "integer", "minimum": 2, "x-nu": {"type": "filesize", "unit": "kB"}},
+                "took": {"type": "number", "x-nu": {"type": "duration", "unit": "ms"}},
+                "at": {"type": "string", "format": "date-time"},
+                "epoch": {"type": "integer", "x-nu": {"type": "datetime", "unit": "sec"}},
+                "blob": {"type": "string", "contentEncoding": "base64"},
+                "extra": {"type": "string"},
+                "nullable_opt": {"type": ["string", "null"]}
+            }
+        }"#;
+        let schema_json: serde_json::Value = serde_json::from_str(schema_text).unwrap();
+        let conv = |path: &str, ty: &str, unit: Option<&str>| Conversion {
+            path: vec![path.into()],
+            ty: ty.into(),
+            unit: unit.map(str::to_string),
+            nullable: Vec::new(),
+            tables: Vec::new(),
+            steps: Vec::new(),
+        };
+        let fill = |path: &str| nusage_model::Fill {
+            path: vec![path.into()],
+            nullable: Vec::new(),
+            tables: Vec::new(),
+        };
+        let shape = nusage_model::Shape {
+            ty: nusage_model::NuType("record<size: filesize, took: duration, at: datetime, epoch: datetime, blob: binary, extra: oneof<string, nothing>, nullable_opt: oneof<string, nothing>>".into()),
+            fills: vec![fill("extra"), fill("nullable_opt")],
+            conversions: vec![
+                conv("size", "filesize", Some("kB")),
+                conv("took", "duration", Some("ms")),
+                conv("at", "datetime", None),
+                conv("epoch", "datetime", Some("sec")),
+                conv("blob", "base64", None),
+            ],
+        };
+
+        let decoded = decode_document(
+            json!({
+                "size": 8,
+                "took": 1.5,
+                "at": "2026-03-22T01:02:03Z",
+                "epoch": 1700000000,
+                "blob": "AQID"
+            }),
+            &shape,
+        )
+        .unwrap();
+        let encoded = encode_document(&decoded, &shape, &schema_json).unwrap();
+        assert_eq!(
+            encoded,
+            json!({
+                "size": 8,
+                "took": 1.5,
+                "at": "2026-03-22T01:02:03+00:00",
+                "epoch": 1700000000,
+                "blob": "AQID",
+                "nullable_opt": null
+            })
+        );
+
+        // 1 kB encodes as integer 1 (not 1000 bytes), so minimum: 2 rejects it.
+        let small = Value::test_record(nu_protocol::record! {
+            "size" => Value::test_filesize(1000),
+            "took" => Value::test_duration(2_000_000),
+            "at" => Value::date("2026-03-22T01:02:03Z".parse().unwrap(), Span::test_data()),
+            "epoch" => Value::date("1970-01-01T00:00:05Z".parse().unwrap(), Span::test_data()),
+            "blob" => Value::test_binary(vec![1, 2, 3]),
+            "extra" => Value::test_nothing(),
+        });
+        let small_encoded = encode_document(&small, &shape, &schema_json).unwrap();
+        assert_eq!(small_encoded["size"], json!(1));
+        assert_eq!(small_encoded["took"], json!(2));
+        assert_eq!(small_encoded["epoch"], json!(5));
+        assert!(small_encoded.get("extra").is_none());
+
+        // Fractional kB encodes as 1.5, failing JSON Schema integer check.
+        let frac = Value::test_record(nu_protocol::record! {
+            "size" => Value::test_filesize(1500),
+            "took" => Value::test_duration(2_000_000),
+            "at" => Value::date("2026-03-22T01:02:03Z".parse().unwrap(), Span::test_data()),
+            "epoch" => Value::date("1970-01-01T00:00:05Z".parse().unwrap(), Span::test_data()),
+            "blob" => Value::test_binary(vec![1, 2, 3]),
+        });
+        assert_eq!(
+            encode_document(&frac, &shape, &schema_json).unwrap()["size"],
+            json!(1.5)
+        );
+
+        // Plain int passed where filesize is declared is rejected.
+        let wrong_leaf = Value::test_record(nu_protocol::record! {
+            "size" => Value::test_int(8),
+            "took" => Value::test_duration(2_000_000),
+            "at" => Value::date("2026-03-22T01:02:03Z".parse().unwrap(), Span::test_data()),
+            "epoch" => Value::date("1970-01-01T00:00:05Z".parse().unwrap(), Span::test_data()),
+            "blob" => Value::test_binary(vec![1, 2, 3]),
+        });
+        assert!(encode_document(&wrong_leaf, &shape, &schema_json).is_err());
+
+        // Filesize passed to plain integer field without x-nu is rejected.
+        let plain_schema =
+            r#"{"type": "object", "required": ["n"], "properties": {"n": {"type": "integer"}}}"#;
+        let plain_json: serde_json::Value = serde_json::from_str(plain_schema).unwrap();
+        let plain_shape = nusage_model::Shape {
+            ty: nusage_model::NuType("record<n: int>".into()),
+            fills: Vec::new(),
+            conversions: Vec::new(),
+        };
+        let sneaky = Value::test_record(nu_protocol::record! {
+            "n" => Value::test_filesize(8000),
+        });
+        assert!(encode_document(&sneaky, &plain_shape, &plain_json).is_err());
+
+        // Nullable oneOf/anyOf object wrappers still strip optional non-nullable filled nulls.
+        let nullable_schema = r#"{
+            "oneOf": [
+                {"type": "null"},
+                {
+                    "type": "object",
+                    "required": ["id"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "id": {"type": "integer"},
+                        "note": {"type": "string"}
+                    }
+                }
+            ]
+        }"#;
+        let nullable_json: serde_json::Value = serde_json::from_str(nullable_schema).unwrap();
+        let nullable_shape = nusage_model::Shape {
+            ty: nusage_model::NuType(
+                "oneof<nothing, record<id: int, note: oneof<string, nothing>>>".into(),
+            ),
+            fills: vec![nusage_model::Fill {
+                path: vec!["note".into()],
+                nullable: vec![0],
+                tables: Vec::new(),
+            }],
+            conversions: Vec::new(),
+        };
+        let dec_obj = decode_document(json!({"id": 1}), &nullable_shape).unwrap();
+        let enc_obj = encode_document(&dec_obj, &nullable_shape, &nullable_json).unwrap();
+        assert_eq!(enc_obj, json!({"id": 1}));
+        let dec_null = decode_document(json!(null), &nullable_shape).unwrap();
+        let enc_null = encode_document(&dec_null, &nullable_shape, &nullable_json).unwrap();
+        assert_eq!(enc_null, json!(null));
+
+        // Nested nullable object arm inside a parent object also strips optional non-nullable fields.
+        let nested_nullable_schema = r#"{
+            "type": "object",
+            "properties": {
+                "peer": {
+                    "anyOf": [
+                        {"type": "null"},
+                        {
+                            "type": "object",
+                            "required": ["host"],
+                            "properties": {
+                                "host": {"type": "string"},
+                                "port": {"type": "integer"}
+                            }
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let nested_json: serde_json::Value = serde_json::from_str(nested_nullable_schema).unwrap();
+        let nested_shape = nusage_model::Shape {
+            ty: nusage_model::NuType(
+                "record<peer: oneof<nothing, record<host: string, port: oneof<int, nothing>>>>"
+                    .into(),
+            ),
+            fills: vec![
+                nusage_model::Fill {
+                    path: vec!["peer".into()],
+                    nullable: vec![],
+                    tables: Vec::new(),
+                },
+                nusage_model::Fill {
+                    path: vec!["peer".into(), "port".into()],
+                    nullable: vec![1],
+                    tables: Vec::new(),
+                },
+            ],
+            conversions: Vec::new(),
+        };
+        let dec_nested = decode_document(json!({"peer": {"host": "a"}}), &nested_shape).unwrap();
+        let enc_nested = encode_document(&dec_nested, &nested_shape, &nested_json).unwrap();
+        assert_eq!(enc_nested, json!({"peer": {"host": "a"}}));
+    }
+
+    #[test]
+    fn encode_and_decode_handle_ref_siblings_implicit_arrays_unions_and_new_conversions() {
+        // 1. Draft 2020-12 `$ref` siblings: sibling property type checked and optional non-nullable null stripped.
+        let ref_sib = json!({
+            "$defs": {
+                "Base": {
+                    "type": "object",
+                    "required": ["id"],
+                    "properties": {"id": {"type": "integer"}}
+                }
+            },
+            "$ref": "#/$defs/Base",
+            "properties": {
+                "note": {"type": "string"},
+                "n": {"type": "integer"}
+            }
+        });
+        let ref_shape = nusage_model::Shape {
+            ty: nusage_model::NuType(
+                "record<id: int, note: oneof<string, nothing>, n: oneof<int, nothing>>".into(),
+            ),
+            fills: vec![
+                nusage_model::Fill {
+                    path: vec!["note".into()],
+                    nullable: vec![],
+                    tables: vec![],
+                },
+                nusage_model::Fill {
+                    path: vec!["n".into()],
+                    nullable: vec![],
+                    tables: vec![],
+                },
+            ],
+            conversions: vec![],
+        };
+        let dec = decode_document(json!({"id": 1}), &ref_shape).unwrap();
+        assert_eq!(
+            encode_document(&dec, &ref_shape, &ref_sib).unwrap(),
+            json!({"id": 1})
+        );
+        let bad_sib = Value::test_record(nu_protocol::record! {
+            "id" => Value::test_int(1),
+            "n" => Value::test_filesize(1024),
+        });
+        assert!(encode_document(&bad_sib, &ref_shape, &ref_sib).is_err());
+
+        // 2. Implicit `{"items": ...}` array without `"type": "array"` strips optional non-nullable nulls and checks leaves.
+        let implicit_arr = json!({
+            "items": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": {"type": "integer"},
+                    "opt": {"type": "string"}
+                }
+            }
+        });
+        let implicit_shape = nusage_model::Shape {
+            ty: nusage_model::NuType("table<id: int, opt: oneof<string, nothing>>".into()),
+            fills: vec![nusage_model::Fill {
+                path: vec!["opt".into()],
+                nullable: vec![],
+                tables: vec![],
+            }],
+            conversions: vec![],
+        };
+        let dec_arr = decode_document(json!([{"id": 1}]), &implicit_shape).unwrap();
+        assert_eq!(
+            encode_document(&dec_arr, &implicit_shape, &implicit_arr).unwrap(),
+            json!([{"id": 1}])
+        );
+        let bad_arr = Value::test_list(vec![Value::test_record(nu_protocol::record! {
+            "id" => Value::test_filesize(100),
+        })]);
+        assert!(encode_document(&bad_arr, &implicit_shape, &implicit_arr).is_err());
+
+        // 3. Multi-branch `oneOf` rejects unconverted Nu leaves on the matching arm.
+        let union_schema = json!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "required": ["kind", "n"],
+                    "properties": {"kind": {"const": "plain"}, "n": {"type": "integer"}}
+                },
+                {
+                    "type": "object",
+                    "required": ["kind", "s"],
+                    "properties": {"kind": {"const": "text"}, "s": {"type": "string"}}
+                }
+            ]
+        });
+        let union_shape = nusage_model::Shape {
+            ty: nusage_model::NuType(
+                "oneof<record<kind: string, n: int>, record<kind: string, s: string>>".into(),
+            ),
+            fills: vec![],
+            conversions: vec![],
+        };
+        let bad_union = Value::test_record(nu_protocol::record! {
+            "kind" => Value::test_string("plain"),
+            "n" => Value::test_filesize(4096),
+        });
+        assert!(encode_document(&bad_union, &union_shape, &union_schema).is_err());
+
+        // 4. Discriminated `oneOf` with conversion on one branch only.
+        let disc_schema = json!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "required": ["kind", "val"],
+                    "properties": {
+                        "kind": {"const": "time"},
+                        "val": {"type": "string", "format": "date-time"}
+                    }
+                },
+                {
+                    "type": "object",
+                    "required": ["kind", "val"],
+                    "properties": {
+                        "kind": {"const": "text"},
+                        "val": {"type": "string"}
+                    }
+                }
+            ]
+        });
+        let disc_shape = nusage_model::Shape {
+            ty: nusage_model::NuType(
+                "oneof<record<kind: string, val: datetime>, record<kind: string, val: string>>"
+                    .into(),
+            ),
+            fills: vec![],
+            conversions: vec![Conversion {
+                path: vec!["val".into()],
+                ty: "datetime".into(),
+                unit: None,
+                nullable: vec![],
+                tables: vec![],
+                steps: vec![
+                    Step::When {
+                        field: "kind".into(),
+                        values: vec![json!("time")],
+                    },
+                    Step::Field {
+                        name: "val".into(),
+                        optional: false,
+                    },
+                ],
+            }],
+        };
+        let dec_time = decode_document(
+            json!({"kind": "time", "val": "2026-03-22T01:02:03Z"}),
+            &disc_shape,
+        )
+        .unwrap();
+        assert!(
+            dec_time.as_record().unwrap()["val"].as_date().is_ok(),
+            "{dec_time:?}"
+        );
+        assert_eq!(
+            encode_document(&dec_time, &disc_shape, &disc_schema).unwrap(),
+            json!({"kind": "time", "val": "2026-03-22T01:02:03+00:00"})
+        );
+        let dec_text =
+            decode_document(json!({"kind": "text", "val": "hello"}), &disc_shape).unwrap();
+        assert_eq!(
+            dec_text.as_record().unwrap()["val"].as_str().unwrap(),
+            "hello"
+        );
+        // Passing a datetime to the `text` arm is rejected as an unconverted leaf!
+        let bad_disc = Value::test_record(nu_protocol::record! {
+            "kind" => Value::test_string("text"),
+            "val" => Value::date("2026-03-22T01:02:03Z".parse().unwrap(), Span::test_data()),
+        });
+        assert!(encode_document(&bad_disc, &disc_shape, &disc_schema).is_err());
+
+        // 5. List of `base64url` and ISO 8601 `format: "duration"` round-trip cleanly.
+        let new_conv_schema = json!({
+            "type": "object",
+            "required": ["blobs", "ttl"],
+            "properties": {
+                "blobs": {"type": "array", "items": {"type": "string", "contentEncoding": "base64url"}},
+                "ttl": {"type": "string", "format": "duration"}
+            }
+        });
+        let new_conv_shape = nusage_model::Shape {
+            ty: nusage_model::NuType("record<blobs: list<binary>, ttl: duration>".into()),
+            fills: vec![],
+            conversions: vec![
+                Conversion {
+                    path: vec!["blobs".into()],
+                    ty: "base64url".into(),
+                    unit: None,
+                    nullable: vec![],
+                    tables: vec![],
+                    steps: vec![
+                        Step::Field {
+                            name: "blobs".into(),
+                            optional: false,
+                        },
+                        Step::Each { from: 0 },
+                    ],
+                },
+                Conversion {
+                    path: vec!["ttl".into()],
+                    ty: "iso-duration".into(),
+                    unit: None,
+                    nullable: vec![],
+                    tables: vec![],
+                    steps: vec![],
+                },
+            ],
+        };
+        let dec_new = decode_document(
+            json!({"blobs": ["-_8", "-_8="], "ttl": "P1DT2H3M4S"}),
+            &new_conv_shape,
+        )
+        .unwrap();
+        let rec = dec_new.as_record().unwrap();
+        let blobs = rec["blobs"].as_list().unwrap();
+        assert_eq!(blobs[0].as_binary().unwrap(), &[0xfb, 0xff]);
+        assert_eq!(blobs[1].as_binary().unwrap(), &[0xfb, 0xff]);
+        assert_eq!(
+            rec["ttl"].as_duration().unwrap(),
+            (86_400 + 7_200 + 180 + 4) * 1_000_000_000
+        );
+        assert_eq!(
+            encode_document(&dec_new, &new_conv_shape, &new_conv_schema).unwrap(),
+            json!({"blobs": ["-_8", "-_8"], "ttl": "P1DT2H3M4S"})
+        );
+    }
+
+    #[test]
+    fn encode_document_rejects_one_of_bypass_and_does_not_leak_path() {
+        // `{n: 1ms}` encodes to `{"n": 1000000}`, which validates branch 0 (`n: integer`), not branch 1 (`additionalProperties: false`).
+        let bypass_schema = json!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "required": ["n"],
+                    "properties": {"n": {"type": "integer"}}
+                },
+                {
+                    "type": "object",
+                    "additionalProperties": false
+                }
+            ]
+        });
+        let bypass_shape = nushell_schema::shape_of(&bypass_schema).unwrap();
+        let val = Value::test_record(nu_protocol::record! {
+            "n" => Value::test_duration(1_000_000),
+        });
+        assert!(encode_document(&val, &bypass_shape, &bypass_schema).is_err());
+
+        // Path restoration across candidate branches: branch 0 fails at nested `a`, branch 1 still checks `b` at the right path without leaked segments.
+        let any_of_schema = json!({
+            "anyOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "a": {"type": "integer"},
+                        "b": {"type": "integer"}
+                    }
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "b": {"type": "integer"}
+                    }
+                }
+            ]
+        });
+        let any_of_shape = nushell_schema::shape_of(&any_of_schema).unwrap();
+        let leaked = Value::test_record(nu_protocol::record! {
+            "a" => Value::test_duration(1_000_000),
+            "b" => Value::test_duration(2_000_000),
+        });
+        let err = encode_document(&leaked, &any_of_shape, &any_of_schema).unwrap_err();
+        assert!(!err.contains("a.b"), "leaked path segment in error: {err}");
+    }
+
+    #[test]
+    fn encode_document_round_trips_converted_enum_and_const_literals() {
+        for (schema, doc) in [
+            (
+                json!({
+                    "type": "string",
+                    "format": "date-time",
+                    "const": "2026-01-01T00:00:00Z"
+                }),
+                json!("2026-01-01T00:00:00Z"),
+            ),
+            (
+                json!({
+                    "type": "object",
+                    "required": ["at", "blob", "ttl"],
+                    "properties": {
+                        "at": {
+                            "type": "string",
+                            "format": "date-time",
+                            "enum": ["2026-01-01T00:00:00Z", "2026-06-01T12:00:00+02:00"]
+                        },
+                        "blob": {
+                            "type": "string",
+                            "contentEncoding": "base64url",
+                            "const": "-_8="
+                        },
+                        "ttl": {
+                            "type": "string",
+                            "format": "duration",
+                            "const": "PT60S"
+                        }
+                    }
+                }),
+                json!({
+                    "at": "2026-01-01T00:00:00Z",
+                    "blob": "-_8=",
+                    "ttl": "PT60S"
+                }),
+            ),
+        ] {
+            let validator = nushell_schema::validate::Schema::new(&schema).unwrap();
+            let shape = nushell_schema::shape_of(&schema).unwrap();
+            let decoded = decode_document(doc.clone(), &shape).unwrap();
+            let encoded = encode_document(&decoded, &shape, &schema).unwrap();
+            assert_eq!(encoded, doc);
+            assert!(
+                validator.is_valid(&encoded),
+                "re-encoded {encoded} failed schema {schema}"
+            );
+        }
     }
 }

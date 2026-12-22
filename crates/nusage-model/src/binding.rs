@@ -6,6 +6,27 @@ impl Param {
     /// Usage accepts these exact spellings in boolean defaults and environment values.
     pub const TRUE_FALLBACKS: [&'static str; 4] = ["1", "true", "True", "TRUE"];
 
+    /// Whether a `bool_value` switch needs a tri-state `oneof<bool, nothing>` Nu parameter because omission (truthy default, env, `default_if`, or `required`) differs from explicit `false`.
+    /// Otherwise Nu's native switch `--flag` accepts bare `--flag`, `--flag=true`, and `--flag=false`.
+    pub fn flag_needs_tristate_bool_value(flag: &usage::SpecFlag) -> bool {
+        flag.bool_value
+            && flag.arg.is_none()
+            && !flag.count
+            && (flag.required
+                || !flag.default_if.is_empty()
+                || flag.env_names().next().is_some()
+                || flag
+                    .default
+                    .first()
+                    .is_some_and(|s| Self::TRUE_FALLBACKS.contains(&s.as_str())))
+    }
+
+    /// [`Self::flag_needs_tristate_bool_value`] for a modeled parameter.
+    pub fn needs_tristate_bool_value(&self) -> bool {
+        self.kind == ParamKind::Switch
+            && matches!(&self.usage, Some(ParamUsage::Flag(flag)) if Self::flag_needs_tristate_bool_value(flag))
+    }
+
     /// A flag's value can be mandatory even when the flag itself is optional.
     pub fn required(&self) -> bool {
         match &self.usage {
@@ -34,11 +55,14 @@ impl Param {
     /// Type of the field the handler receives after applying defaults.
     pub fn bound_type(&self) -> String {
         let ty = self.ty.as_str();
+        let bare_value_optional = matches!(
+            &self.usage,
+            Some(ParamUsage::Flag(flag)) if flag.value_optional && flag.default_missing.is_none()
+        );
         if self.is_list() {
             format!("list<{ty}>")
         } else if matches!(self.kind, ParamKind::Optional | ParamKind::Valued)
-            && !self.required()
-            && self.default.is_none()
+            && (bare_value_optional || (!self.required() && self.default.is_none()))
         {
             format!("oneof<{ty}, nothing>")
         } else {
@@ -101,9 +125,32 @@ impl Param {
     pub fn env_names(&self) -> Vec<&str> {
         match &self.usage {
             Some(ParamUsage::Arg(arg)) if !self.clause => arg.env_names().collect(),
-            Some(ParamUsage::Flag(flag)) if !self.clause => flag.env_names().collect(),
+            Some(ParamUsage::Flag(flag)) => flag.env_names().collect(),
             _ => Vec::new(),
         }
+    }
+
+    /// Whether a CLI flag spelling (`--json`, `-j`, or a bare long/short/hidden alias) names this flag parameter.
+    pub fn matches_flag_name(&self, selector: &str) -> bool {
+        let bare = selector.trim_start_matches('-');
+        let single = (bare.chars().count() == 1).then(|| bare.chars().next().unwrap());
+        if self.long.as_deref() == Some(bare) || single.is_some_and(|c| self.short == Some(c)) {
+            return true;
+        }
+        if let Some(ParamUsage::Flag(flag)) = &self.usage {
+            return flag
+                .long
+                .iter()
+                .chain(&flag.hidden_aliases)
+                .any(|long| long == bare)
+                || single.is_some_and(|c| {
+                    flag.short
+                        .iter()
+                        .chain(&flag.hidden_short_aliases)
+                        .any(|&short| short == c)
+                });
+        }
+        false
     }
 
     /// Bounds that survive flattening to a single list.
@@ -111,7 +158,28 @@ impl Param {
         if let Some(ParamUsage::Flag(flag)) = &self.usage
             && flag.var
         {
-            return (flag.var_min, flag.var_max);
+            return match flag.arg.as_ref().filter(|arg| arg.var) {
+                Some(arg) => {
+                    let min = match (flag.var_min, arg.var_min) {
+                        (Some(f), Some(a)) => Some(f.saturating_mul(a)),
+                        (Some(f), None) => Some(f),
+                        (None, Some(a)) => Some(a),
+                        (None, None) => None,
+                    };
+                    let max = match (flag.var_max, arg.var_max) {
+                        (Some(f), Some(a)) => Some(f.saturating_mul(a)),
+                        _ => None,
+                    };
+                    (min, max)
+                }
+                None => {
+                    let arg = flag.arg.as_ref();
+                    (
+                        flag.var_min.or_else(|| arg.and_then(|a| a.var_min)),
+                        flag.var_max.or_else(|| arg.and_then(|a| a.var_max)),
+                    )
+                }
+            };
         }
         self.argument()
             .filter(|arg| arg.var)

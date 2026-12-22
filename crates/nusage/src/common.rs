@@ -143,10 +143,20 @@ pub fn nu_params(param: &Param, target: Target) -> Result<Vec<NuParam>, SyntaxEr
             completer: None,
             doc,
         },
+        // Nushell rejects `--flag: bool` ("Type annotations are not allowed for boolean
+        // switches"); a valued boolean flag (`flag (bool)"--active <active>"`) uses
+        // `oneof<bool, nothing>` so `--active false`, `--active true`, and omission (`null`)
+        // all parse and type-check cleanly.
         ParamKind::Valued | ParamKind::Count => NuParam::Flag {
             long: flag_name(param)?,
             short: param.short,
-            ty: Some(Type::new(param.ty.as_str())?),
+            ty: Some(Type::new(
+                if param.kind == ParamKind::Valued && param.ty.as_str() == "bool" {
+                    "oneof<bool, nothing>"
+                } else {
+                    param.ty.as_str()
+                },
+            )?),
             default,
             completer,
             doc,

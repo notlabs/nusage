@@ -13,12 +13,14 @@ name = "openapi-usage"
 path = "src/main.rs"
 
 [dependencies]
+nusage-spec.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # A YAML document read as it is written, by the reader Nushell reads YAML with.
 serde-saphyr = { version = "3", default-features = false, features = [
   "deserialize",
 ] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
 thiserror.workspace = true
 nushell-schema.workspace = true
 usage-rs.workspace = true
