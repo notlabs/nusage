@@ -348,6 +348,7 @@ fn key_matches_filter(key: &McpSessionKey, filter: Option<&str>) -> bool {
 ///
 /// Connections to a server on this machine stay open between requests.
 /// One to a server elsewhere is not kept, since something on the way may drop it without saying so, and a tool call lost that way must not be sent again.
+/// A local server that closes an idle connection just as a tool call goes out fails that call too, but there the close is noticed at once, so only a call already on its way is lost.
 fn mcp_http_client(url: &str) -> &'static reqwest::Client {
     static REMOTE: OnceLock<reqwest::Client> = OnceLock::new();
     if reqwest::Url::parse(url).is_ok_and(|url| crate::bridge::is_loopback(&url)) {

@@ -43,6 +43,7 @@ use crate::pitchfork::{
 use crate::ws::{WsFrame, WsKey};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The limit for bridges, unless `NUSAGE_CONNECT_TIMEOUT` sets another.
 /// This machine accepts or refuses a connection at once.
 /// WSL2 may do neither for a port nobody listens on, so the wait for a bridge that is gone is kept short.
 const LOOPBACK_CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
@@ -75,7 +76,7 @@ pub(crate) fn loopback_http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         http_client_builder()
-            .connect_timeout(LOOPBACK_CONNECT_TIMEOUT)
+            .connect_timeout(connect_timeout_or(LOOPBACK_CONNECT_TIMEOUT))
             .no_proxy()
             .tls_certs_only([])
             .build()
@@ -125,7 +126,11 @@ pub(crate) fn parse_optional_duration_env(
 }
 
 pub(crate) fn default_connect_timeout() -> Duration {
-    parse_duration_env("NUSAGE_CONNECT_TIMEOUT").unwrap_or(DEFAULT_CONNECT_TIMEOUT)
+    connect_timeout_or(DEFAULT_CONNECT_TIMEOUT)
+}
+
+fn connect_timeout_or(default: Duration) -> Duration {
+    parse_duration_env("NUSAGE_CONNECT_TIMEOUT").unwrap_or(default)
 }
 
 pub(crate) fn default_request_timeout() -> Option<Duration> {
@@ -220,6 +225,7 @@ impl ClientPool {
     /// Construct a pool for a process that makes one call and exits, configured like [`Self::new`].
     ///
     /// It starts no threads: everything runs on the calling thread, inside [`Self::block_on`].
+    /// A pool that outlives a call needs [`Self::new`], whose threads keep its sessions going between calls.
     pub fn one_shot() -> Result<Self, Error> {
         let runtime = Builder::new_current_thread().enable_all().build()?;
         Ok(Self::on_runtime(
@@ -354,6 +360,8 @@ impl ClientPool {
     }
 
     /// A bridge that was there last time and whose process still is: one this pool has used, or else one that another process left an endpoint file for.
+    ///
+    /// The request itself would tell that the process has ended, but only after waiting for a connection where the port does not refuse one.
     fn known_bridge(&self, name: &str, kind: &str) -> Option<Arc<BridgeEndpoint>> {
         let used = self.bridges().get(name).cloned();
         if let Some(endpoint) = used.filter(|endpoint| is_running(endpoint.pid)) {
@@ -792,6 +800,9 @@ impl ClientPool {
         self.mcp.introspect(&mcp).await
     }
 
+    /// Ask the MCP server for its tools, resources and prompts, past what its bridge has cached.
+    ///
+    /// This is a session of several requests, so it starts from a bridge whose health is confirmed, which [`SupervisorMode::Pitchfork`] needs the supervisor for.
     pub async fn mcp_introspect(&self, target: &McpTarget) -> Result<Introspected, Error> {
         if let Some(spec) = self.mcp_bridge(target)
             && self.uses_pitchfork_async().await?

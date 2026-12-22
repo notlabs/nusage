@@ -40,7 +40,9 @@ const DEFAULT_BRIDGE_START_TIMEOUT: Duration = Duration::from_secs(10);
 pub enum SupervisorMode {
     /// Use Pitchfork when its supervisor is running; otherwise fall back to the in-process pool.
     Auto,
-    /// Require Pitchfork supervision (fail if Pitchfork is unavailable or not running).
+    /// Use the bridges of Pitchfork, and never an in-process session in their place.
+    /// A request to a bridge that is already running needs only that bridge.
+    /// Starting, listing and closing bridges fails while the supervisor is not running.
     Pitchfork,
     /// Bypass Pitchfork and keep sessions in-process.
     InProcess,
