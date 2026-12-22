@@ -86,6 +86,18 @@ pub(crate) fn project(mut fields: Map<String, Value>) -> Result<Map<String, Valu
     Ok(fields)
 }
 
+/// Whether this process runs in a Mise task, where [`task_binding`] has a `$mise` to give.
+pub(crate) fn has_task_context() -> bool {
+    in_task(&mut |name| std::env::var_os(name))
+}
+
+fn in_task(get: &mut impl FnMut(&str) -> Option<OsString>) -> bool {
+    get("NUS_MISE_VARS").is_some()
+        || TASK_CONTEXT_MARKERS
+            .iter()
+            .any(|name| get(name).is_some_and(|value| !value.is_empty()))
+}
+
 /// Build the task's `$mise` record from native `MISE_*` task variables and optional `NUS_MISE` / `NUS_MISE_VARS` exports.
 ///
 /// The project export `NUS_MISE` can exist outside a task, so `$mise` is only bound when a native Mise task marker (`MISE_TASK_NAME`, `MISE_TASK_FILE`, `MISE_TASK_DIR`, `MISE_TASK_MATRIX`, or `MISE_TASK_LOCKS`) or `NUS_MISE_VARS` is present.
@@ -97,14 +109,11 @@ pub(crate) fn task_binding() -> Result<Option<Map<String, Value>>, String> {
 pub(crate) fn task_binding_from(
     mut get: impl FnMut(&str) -> Option<OsString>,
 ) -> Result<Option<Map<String, Value>>, String> {
-    let raw_vars = get("NUS_MISE_VARS");
-    let raw_mise = get("NUS_MISE");
-    let has_task_marker = TASK_CONTEXT_MARKERS
-        .iter()
-        .any(|name| get(name).is_some_and(|value| !value.is_empty()));
-    if raw_vars.is_none() && !has_task_marker {
+    if !in_task(&mut get) {
         return Ok(None);
     }
+    let raw_vars = get("NUS_MISE_VARS");
+    let raw_mise = get("NUS_MISE");
     let mut fields = match raw_mise {
         Some(raw) => {
             let raw = raw.to_str().ok_or("NUS_MISE must be a JSON object")?;

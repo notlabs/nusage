@@ -104,8 +104,7 @@ enum Asked<'a> {
 }
 
 /// Read Nushell's arguments by its spec.
-/// Its flags end where `-c`'s script or a script file is named, and what follows is that script's own; one `--` after `-c`'s script only parts the two.
-/// `--lsp` alone is also found after `-c`'s script, in arguments that all read as Nushell's.
+/// Its flags, `--lsp` among them, end where `-c`'s script or a script file is named, and what follows is that script's own; one `--` after `-c`'s script only parts the two.
 fn asked(args: &[String]) -> Asked<'_> {
     static PARSED_SPEC: std::sync::OnceLock<usage::Spec> = std::sync::OnceLock::new();
     let spec = PARSED_SPEC.get_or_init(|| {
@@ -132,13 +131,20 @@ fn asked(args: &[String]) -> Asked<'_> {
         Err(tokens) => (tokens, false),
     };
     let named = |role: &TokenRole, name: &str| matches!(role, TokenRole::Flag { flag, .. } if flag.name == name);
-    let lsp: Vec<usize> = tokens
+    // Where a script is named, all before it read as Nushell's.
+    let script = tokens.iter().position(|token| {
+        token.roles.iter().any(|role| match role {
+            TokenRole::Value { flag, .. } => flag.name == "commands",
+            role => matches!(role, TokenRole::Arg { .. }),
+        })
+    });
+    let lsp: Vec<usize> = tokens[..script.unwrap_or(tokens.len())]
         .iter()
         // `--lsp=true` is Nushell's to refuse.
         .filter(|token| token.word == "--lsp" && token.roles.iter().any(|role| named(role, "lsp")))
         .map(|token| token.index)
         .collect();
-    if whole && !lsp.is_empty() {
+    if (whole || script.is_some()) && !lsp.is_empty() {
         let rest = args
             .iter()
             .enumerate()
@@ -335,23 +341,31 @@ mod tests {
             lsp_requested(&words("--config x.nu --lsp -n")),
             Some(words("--config x.nu -n"))
         );
+        assert_eq!(
+            lsp_requested(&words("--lsp --config x.nu")),
+            Some(words("--config x.nu"))
+        );
         // A script's own flag, and a command's.
-        assert_eq!(lsp_requested(&words("script.nu --lsp")), None);
-        assert_eq!(lsp_requested(&words("-c foo --lsp")), Some(words("-c foo")));
+        for line in [
+            "script.nu --lsp",
+            "-c foo --lsp",
+            "--commands=foo --lsp",
+            "-n -c foo -- --lsp",
+            "-c --lsp --lsp",
+            "-c --lsp -n --lsp",
+        ] {
+            assert_eq!(lsp_requested(&words(line)), None, "{line}");
+        }
+        // What follows a script does not keep an `--lsp` before it from being Nushell's.
+        assert_eq!(
+            lsp_requested(&words("--lsp -c foo --no-such-flag --lsp")),
+            Some(words("-c foo --no-such-flag --lsp"))
+        );
         assert_eq!(lsp_requested(&words("--ide-check 10 x.nu")), None);
         assert_eq!(lsp_requested(&words("--mcp")), None);
-        // A flag's value that reads as `--lsp` is the value, and a repeated flag takes its
-        // value each time.
+        // A flag's value that reads as `--lsp` is the value.
         assert_eq!(lsp_requested(&words("-c --lsp")), None);
         assert_eq!(lsp_requested(&words("--config --lsp")), None);
-        assert_eq!(
-            lsp_requested(&words("-c --lsp --lsp")),
-            Some(words("-c --lsp"))
-        );
-        assert_eq!(
-            lsp_requested(&words("-c --lsp -n --lsp")),
-            Some(words("-c --lsp -n"))
-        );
         assert_eq!(
             lsp_requested(&words("--lsp -c --lsp")),
             Some(words("-c --lsp"))
@@ -413,6 +427,7 @@ mod tests {
             ("-c x --times 4", "", "--times 4"),
             ("-c x -n --help", "", "-n --help"),
             ("-c x -c y", "", "-c y"),
+            ("-c x --lsp", "", "--lsp"),
             // One `--` only parts the two.
             ("-c x -- --version", "", "--version"),
             ("-c x -- -- -a", "", "-- -a"),

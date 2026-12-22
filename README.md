@@ -29,8 +29,9 @@ Omit a switch to leave it unset. Use its declared negation to turn off a default
 `nus nu` takes the arguments of `nu`, and runs what they name with nusage: a command, `nus nu -c '...'`, or a script file, `nus nu script.nu ...`.
 Either may have a `#USAGE` header, without a shebang, and then has `$usage`, `$mise` and its declared input, output and errors.
 Nushell's flags go before the command or the script and apply as they do to `nu`, such as `-n`, `-I`, `--stdin` or `--config`. The words after it are its own arguments, with an optional `--` between.
-Without a header or a `nus` shebang, `$mise` and typed calls of other scripts still work, and anything else runs in Nushell exactly as `nu` runs it: a `main` reads its arguments by its own signature, and `$in` needs `--stdin`.
-A prompt, `--help`, `--version` and the rest are Nushell's too, except [`--lsp`](#editors).
+A script asks for nusage by a `#USAGE` or `#NUSAGE` header, `#MISE extends`, a `.usage.kdl` sidecar or a `#!/usr/bin/env nus` first line, which a command may have too; in a Mise task, reading `$mise` is enough.
+Typed calls of other scripts and Mise tasks need one of these, and anything else runs in Nushell exactly as `nu` runs it: a `main` reads its arguments by its own signature, and `$in` needs `--stdin`.
+A prompt, `--help`, `--version` and the rest are Nushell's too, except [`--lsp`](#editors) among Nushell's own flags.
 
 An inline Mise task is such a command:
 
