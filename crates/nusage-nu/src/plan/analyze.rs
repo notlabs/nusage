@@ -15,8 +15,9 @@ use super::catalog::{
 };
 use super::{
     CalleeSource, ConstFunction, EffectEntry, EnvRead, Gate, MiseTaskCall, ParsedProgram,
-    PlanDiagnostic, RequirementEntry, StaticAudit, ToolAudit, build_engine, lookup_callee_source,
-    parse_program_with_header, push_requirement, resolve_run_script,
+    PlanDiagnostic, RequirementEntry, StaticAudit, ToolAudit, build_engine,
+    called_script_requirements, lookup_callee_source, parse_program_with_header, push_requirement,
+    resolve_run_script,
 };
 
 #[derive(Default)]
@@ -950,6 +951,10 @@ fn walk_call(
             record_cli_invocation(ctx, bin, &arg_strings, false, line, guard, state);
             return;
         }
+    }
+
+    for req in called_script_requirements(ctx.prog, ctx.catalog, call.decl_id, line) {
+        push_requirement(&mut state.requirements, req);
     }
 
     // If custom user `def` (local or imported module helper), traverse its body transitively.

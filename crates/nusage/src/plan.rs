@@ -1329,6 +1329,7 @@ fn collect_script_preludes(
             .collect();
         if !words.is_empty() {
             catalog.set_errors(&words, &tags);
+            catalog.insert_requirements(&words, shadow.command.requirements.clone());
         }
         shadow_targets.push(shadow.target.clone());
     }
@@ -1344,6 +1345,7 @@ fn collect_script_preludes(
         &mut needs_mise_output,
         Some(nu_lib_dirs),
         None,
+        crate::calls::Purpose::Plan,
     )
     .unwrap_or_default();
     let parse_source = if !implicit_mods.is_empty() || !shadow_defs.is_empty() {

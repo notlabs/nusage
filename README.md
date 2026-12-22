@@ -76,6 +76,56 @@ It cannot establish which flags were supplied or how many times they occurred.
 Use `nus plan script.nu -- ...` to have Usage check the original arguments.
 Planning does not execute `choices run=`.
 
+### Errors and requirements
+
+A script can declare the errors its callers should handle and what it needs before it starts.
+
+```nu
+#!/usr/bin/env nus
+#USAGE arg "<id>"
+#NUSAGE nusage-error ("record<id: string>")"NotFound"
+#NUSAGE nusage-error "Forbidden"
+#NUSAGE nusage-require "credential:catalog" env="CATALOG_TOKEN" help="a catalog token"
+match $usage.args.id {
+  "a1" => { {_tag: "Ok", value: {title: "Lamp"}} }
+  "secret" => { {_tag: "Err", error: {_tag: "Forbidden", data: null}} }
+  $id => { {_tag: "Err", error: {_tag: "NotFound", data: {id: $id}}} }
+}
+```
+
+Save this as `item.nu`.
+A script that calls it handles each error with `match` or declares it for its own callers.
+
+```nu
+#!/usr/bin/env nus
+#USAGE arg "<id>"
+#NUSAGE nusage-error "Forbidden"
+match (./item.nu $usage.args.id) {
+  {_tag: "Err", error: {_tag: "NotFound"}} => { {_tag: "Ok", value: null} }
+  $rest => $rest
+}
+```
+
+Each arm sees only what earlier arms left, so `$rest` is `Ok` or `Forbidden`.
+Without the `Forbidden` declaration, `nus check` reports that it escapes.
+
+Other programs tell the outcomes apart by exit code.
+
+| `nus item.nu` | Exit | Output |
+| --- | --- | --- |
+| `a1` | 0 | The value inside `Ok`, on stdout |
+| `nope` | 3 | `{"_tag":"Err","error":{"_tag":"NotFound","data":{"id":"nope"}}}` on stderr |
+| No `<id>`, or `CATALOG_TOKEN` is not set | 2 | What to supply, on stderr |
+| Fails in a way it doesn't declare | 1 | Nushell's error, on stderr |
+
+A requirement with `env=`, or one written `env:NAME`, is checked after the arguments and before the script runs.
+A script called by another is checked when it is called, and the caller fails with exit 1.
+The variable only has to exist. nusage doesn't check that a credential works.
+Other requirements, such as `tool:git`, are not checked when the script runs.
+
+`nus plan` lists every requirement, including those of called scripts, without running the script.
+Pass `--capability credential:catalog` to mark one as supplied.
+
 ### Inspect an invocation
 
 Use `nus model` to discover declarations and `nus explain` to preview an ordered list of arguments.
