@@ -131,6 +131,8 @@ sources = [
   "!.git/**",
   "!.jj/**",
   "!.rumdl_cache/**",
+  "!effect/node_modules/**",
+  "!effect/dist/**",
 ]
 outputs = []
 

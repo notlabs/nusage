@@ -1,0 +1,217 @@
+import { assert, describe, it } from "@effect/vitest"
+import { Deferred, Effect, Fiber, Layer, Stream } from "effect"
+import { ChildProcess, ChildProcessSpawner } from "effect/process"
+import { NodeServices } from "@effect/platform-node"
+import { existsSync, readFileSync, statSync } from "node:fs"
+import { join } from "node:path"
+import { Nus, NusFailure, Reports } from "@notlabs/nusage"
+import { altered, command, layer, scripts } from "./support.ts"
+
+const lookup = { script: join(scripts, "lookup.nu") }
+const watch = { script: join(scripts, "watch.nu") }
+
+const reasonOf = <A, R>(effect: Effect.Effect<A, NusFailure, R>) =>
+  Effect.map(Effect.flip(effect), ({ reason }) => reason)
+
+const isRunning = (pid: number) => {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+describe("reports", () => {
+  it.live("decode as the schemas nus publishes", () =>
+    Effect.gen(function*() {
+      const nus = yield* Nus
+      const input = { args: ["a1", "--times", "2"] }
+      const [model, explained, plan, inspection] = yield* Effect.all([
+        nus.model(lookup),
+        nus.explain(lookup, input),
+        nus.plan(lookup, input),
+        nus.inspect(lookup.script)
+      ], { concurrency: "unbounded" })
+      assert.deepStrictEqual(model.commands.map(({ errors }) => errors?.map(({ tag }) => tag)), [["NotFound", "Forbidden"]])
+      assert.strictEqual(explained.valid, true)
+      assert.strictEqual(plan.schema_version, Reports.PlanReport.schemaVersion)
+      assert.strictEqual(inspection.script, lookup.script)
+    }).pipe(Effect.provide(layer())))
+
+  it.live("explain invalid input instead of failing", () =>
+    Effect.gen(function*() {
+      const nus = yield* Nus
+      const report = yield* nus.explain(lookup, { args: ["a1", "--times", "often"] })
+      assert.strictEqual(report.valid, false)
+      assert.isNotEmpty(report.diagnostics)
+    }).pipe(Effect.provide(layer())))
+
+  it.live("take a script as a file URL, and a relative path from `cwd`", () =>
+    Effect.gen(function*() {
+      const nus = yield* Nus
+      const byUrl = yield* nus.model({ script: new URL("./scripts/lookup.nu", import.meta.url) })
+      const byPath = yield* nus.model({ script: "lookup.nu" })
+      assert.strictEqual(byUrl.bin, byPath.bin)
+    }).pipe(Effect.provide(layer({ cwd: scripts }))))
+})
+
+describe("failures", () => {
+  it.live("say why nus refused", () =>
+    Effect.gen(function*() {
+      const nus = yield* Nus
+      const reason = yield* reasonOf(nus.model({ script: "no-such-script.nu" }))
+      assert.strictEqual(reason._tag, "Rejected")
+      assert.include(reason.message, "no-such-script.nu")
+    }).pipe(Effect.provide(layer())))
+
+  it.live("name a nus that is not there", () =>
+    Effect.gen(function*() {
+      const reason = yield* reasonOf(Effect.flatMap(Nus, (nus) => nus.model(lookup)))
+      assert.strictEqual(reason._tag, "Unavailable")
+      assert.include(reason.message, "no-such-nus")
+    }).pipe(Effect.provide(layer({ command: "no-such-nus" }))))
+
+  const version = Effect.gen(function*() {
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
+    return (yield* spawner.string(ChildProcess.make(command, ["--version"]))).trim()
+  })
+  const everyReport = Effect.gen(function*() {
+    const nus = yield* Nus
+    const input = { args: ["a1"] }
+    return yield* Effect.all({
+      model: reasonOf(nus.model(lookup)),
+      explain: reasonOf(nus.explain(lookup, input)),
+      plan: reasonOf(nus.plan(lookup, input)),
+      inspect: reasonOf(nus.inspect(lookup.script)),
+      observe: reasonOf(Stream.runDrain(nus.observe(lookup, input)))
+    }, { concurrency: "unbounded" })
+  })
+
+  const versioned = (edit: (report: object) => object) => ({
+    report: (report: object) => "schema_version" in report ? edit(report) : report
+  })
+  for (
+    const [name, alter, found] of [
+      // What a later version adds would not decode either: the version is what is wrong with it.
+      ["writes another schema_version", versioned((report) => ({ ...report, schema_version: 99, added: true })), 99],
+      ["writes none, as versions before it had one", versioned(({ schema_version: _, ...report }: any) => report), null]
+    ] as const
+  ) {
+    it.live(`name the version of a nus that ${name}`, () =>
+      Effect.gen(function*() {
+        const printed = yield* version
+        for (const [report, reason] of Object.entries(yield* everyReport)) {
+          assert.strictEqual(reason._tag, "VersionMismatch", `${report}: ${reason.message}`)
+          if (reason._tag !== "VersionMismatch") return
+          assert.deepStrictEqual([reason.report, reason.found, reason.version], [report, found, printed])
+          assert.include(reason.message, printed)
+        }
+      }).pipe(Effect.provide(altered(alter))))
+  }
+
+  // The others take an unknown flag for the script, and say that it is none.
+  it.live("name the version of a nus that does not know a flag", () =>
+    Effect.gen(function*() {
+      const nus = yield* Nus
+      for (const report of [nus.model(lookup), nus.inspect(lookup.script)]) {
+        const reason = yield* reasonOf<unknown, never>(report)
+        assert.strictEqual(reason._tag, "VersionMismatch", reason.message)
+        assert.include(reason.message, yield* version)
+      }
+    }).pipe(Effect.provide(altered({ args: ([name, ...args]) => [name!, "--added-later", ...args] }))))
+
+  it.live("tell a report that does not match its schema from another version's", () =>
+    Effect.gen(function*() {
+      for (const [report, reason] of Object.entries(yield* everyReport)) {
+        assert.strictEqual(reason._tag, "InvalidReport", `${report}: ${reason.message}`)
+        assert.include(reason.message, "unexpected")
+      }
+    }).pipe(Effect.provide(altered(versioned((report) => ({ ...report, unexpected: true }))))))
+})
+
+describe("contexts and drafts", () => {
+  it.live("reach nus in files only their owner reads, gone afterwards", () => {
+    const secret = "s3cret-token"
+    const started: Array<{ readonly args: ReadonlyArray<string>; readonly files: ReadonlyArray<string> }> = []
+    const recording = Layer.effect(
+      ChildProcessSpawner.ChildProcessSpawner,
+      Effect.map(ChildProcessSpawner.ChildProcessSpawner, (real) =>
+        ChildProcessSpawner.make((command) => {
+          if (ChildProcess.isStandardCommand(command)) {
+            const args = command.args.map(String)
+            const files = args.flatMap((arg) => /^--(?:context|draft)=(.*)$/.exec(arg)?.[1] ?? [])
+            for (const file of files) {
+              assert.strictEqual(statSync(file).mode & 0o777, 0o600)
+              assert.include(readFileSync(file, "utf8"), secret)
+            }
+            started.push({ args, files })
+          }
+          return real.spawn(command)
+        }))
+    )
+    return Effect.gen(function*() {
+      const nus = yield* Nus
+      const target = { script: join(scripts, "token.nu") }
+      const context = { usage_env: { FLEET_TOKEN: secret } }
+      const draft = { fields: [{ path: ["flags", "note"], value: secret }] }
+
+      const report = yield* nus.explain(target, { draft }, { context })
+      assert.strictEqual(report.valid, true)
+      assert.deepInclude(report.usage?.flags, { token: secret, note: secret })
+      yield* nus.plan(target, { draft }, { context })
+      yield* nus.model(target, { context })
+      yield* nus.inspect(target.script, { context })
+      yield* Stream.runDrain(nus.observe(target, { draft }, { context }))
+
+      assert.strictEqual(started.length, 5)
+      for (const { args, files } of started) {
+        assert.isNotEmpty(files)
+        assert.notInclude(args.join(" "), secret)
+        assert.isFalse(files.some(existsSync))
+      }
+    }).pipe(Effect.provide(
+      Nus.layer({ command }).pipe(Layer.provide(recording), Layer.provideMerge(NodeServices.layer))
+    ))
+  })
+})
+
+describe("observe", () => {
+  it.live("streams what the script prints, and ends with how it ended", () =>
+    Effect.gen(function*() {
+      const nus = yield* Nus
+      const events = yield* Stream.runCollect(nus.observe(lookup, { args: ["missing"] }))
+      assert.strictEqual(events[0]?.event, "started")
+      assert.deepInclude(events.at(-1), { event: "finished", reason: "typed_error", exit_code: 3 })
+    }).pipe(Effect.provide(layer())))
+
+  for (const [name, args] of [["", []], [", even one that ignores the request", ["--stubborn"]]] as const) {
+    it.live(`stops the observed process group when interrupted${name}`, () =>
+      Effect.gen(function*() {
+        const nus = yield* Nus
+        const started = yield* Deferred.make<number>()
+        const ready = yield* Deferred.make<void>()
+        const observing = yield* nus.observe(watch, { args }).pipe(
+          Stream.runForEach((event) =>
+            event.event === "started"
+              ? Deferred.succeed(started, event.pid!)
+              : Deferred.succeed(ready, undefined)
+          ),
+          Effect.forkChild
+        )
+        const group = yield* Deferred.await(started)
+        yield* Deferred.await(ready)
+        assert.isTrue(isRunning(group) && isRunning(-group))
+        yield* Fiber.interrupt(observing)
+        assert.isFalse(isRunning(group), "the script is still running")
+        assert.isFalse(isRunning(-group), "something the script started is still running")
+      }).pipe(Effect.provide(layer())))
+  }
+
+  it.live("stops the script after its timeout", () =>
+    Effect.gen(function*() {
+      const nus = yield* Nus
+      const events = yield* Stream.runCollect(nus.observe(watch, { args: [] }, { timeout: "300 millis" }))
+      assert.deepInclude(events.at(-1), { event: "finished", reason: "timeout" })
+    }).pipe(Effect.provide(layer())))
+})

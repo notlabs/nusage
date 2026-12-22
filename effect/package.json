@@ -1,0 +1,67 @@
+{
+  "name": "@notlabs/nusage",
+  "version": "0.0.0",
+  "description": "Typed Effect client for nusage: task forms, typed calls and typed errors from Nushell scripts",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/notlabs/nusage.git",
+    "directory": "effect"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "src"
+  ],
+  "exports": {
+    ".": "./src/index.ts",
+    "./reports": "./src/reports/index.ts",
+    "./generate": "./src/generate.ts"
+  },
+  "bin": {
+    "nusage-effect": "./src/bin.ts"
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "./reports": {
+        "types": "./dist/reports/index.d.ts",
+        "default": "./dist/reports/index.js"
+      },
+      "./generate": {
+        "types": "./dist/generate.d.ts",
+        "default": "./dist/generate.js"
+      }
+    },
+    "bin": {
+      "nusage-effect": "./dist/bin.js"
+    }
+  },
+  "scripts": {
+    "prepack": "tsc -p tsconfig.build.json"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "peerDependencies": {
+    "@effect/platform-node": "^4.2.1",
+    "effect": "^4.2.1"
+  },
+  "peerDependenciesMeta": {
+    "@effect/platform-node": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@effect/platform-node": "4.2.1",
+    "@effect/vitest": "4.2.1",
+    "@types/node": "26.6.12",
+    "effect": "4.2.1",
+    "typescript": "7.1.2",
+    "vitest": "5.1.2"
+  }
+}
