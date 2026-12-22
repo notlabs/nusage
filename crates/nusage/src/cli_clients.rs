@@ -182,7 +182,7 @@ impl Run for Bridge {
 // nus rpc (JSON-RPC 2.0 / OpenRPC / ACP / CDP over HTTP, stdio, WebSocket)
 // ============================================================================
 
-/// Invoke JSON-RPC 2.0 / OpenRPC / ACP / CDP endpoints over HTTP, stdio, or WebSocket
+/// Call a JSON-RPC service, such as OpenRPC, ACP or CDP, over HTTP, stdio or WebSocket
 #[derive(Args)]
 pub struct Rpc {
     #[usage(subcommand)]
@@ -599,7 +599,7 @@ impl Run for RpcClose {
 // nus ws (Persistent WebSocket client supervised via Pitchfork bridges)
 // ============================================================================
 
-/// Send and receive frames on persistent WebSocket connections
+/// Send and receive WebSocket frames on a connection that stays open
 #[derive(Args)]
 pub struct Ws {
     #[usage(subcommand)]
@@ -757,7 +757,9 @@ impl Run for WsClose {
 // nus mcp (Pitchfork-supervised rmcp MCP client + opt-in dynamic mount exec)
 // ============================================================================
 
-/// Invoke MCP servers (stdio or Streamable HTTP) via Pitchfork-supervised `rmcp` bridges
+/// Call an MCP server's tools, and read its resources and prompts
+///
+/// Over stdio or Streamable HTTP, through `rmcp` bridges that Pitchfork supervises.
 #[derive(Args)]
 pub struct Mcp {
     #[usage(subcommand)]
@@ -1284,7 +1286,7 @@ impl Run for McpCloseCmd {
 // nus proto (Dynamic Protobuf wire codec via prost-reflect)
 // ============================================================================
 
-/// Encode and decode Protobuf binary payloads dynamically using a FileDescriptorSet
+/// Encode and decode Protobuf payloads by a descriptor set, without calling anything
 #[derive(Args)]
 pub struct Proto {
     #[usage(subcommand)]
@@ -1363,7 +1365,7 @@ impl Run for ProtoDecode {
 // nus grpc (Dynamic gRPC client via tonic + prost-reflect)
 // ============================================================================
 
-/// Dynamically invoke gRPC services using compiled descriptors or live Server Reflection
+/// Call a gRPC service by its descriptors or its server reflection
 #[derive(Args)]
 pub struct Grpc {
     #[usage(subcommand)]

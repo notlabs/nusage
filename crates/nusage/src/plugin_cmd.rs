@@ -6,7 +6,7 @@ use std::process::Command;
 
 use usage_rs::{Args, Run, Subcommands};
 
-/// Manage the companion `nu_plugin_nus` Nushell plugin
+/// Register the Nushell plugin that serves these commands inside Nushell
 #[derive(Args)]
 pub struct Plugin {
     #[usage(subcommand)]

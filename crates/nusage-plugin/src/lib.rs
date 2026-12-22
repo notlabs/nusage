@@ -27,8 +27,15 @@ pub use command::{Adapter, Args, Context, Run};
 /// The commands a usage spec declares, as the model every target of nusage's is handed.
 /// `name` stands for the spec's file, and names the spec when it names itself in no `name` node; the spec of a CLI built with usage-rs is its `to_kdl()`.
 /// Keeps the public Usage signature (including output-selector flags such as `--json`, `--residual`, `--decode`, and `--module`) because the plugin serves the CLI's own commands rather than a hidden-selector wrapper.
+/// Keeps hidden commands for the same reason: the CLI hides from its help what only other programs call, and a module calls it here.
 pub fn commands(name: &str, kdl: &str) -> Result<CommandTree, Diagnostic> {
-    let assembled = nusage_spec::assemble_text(name, kdl)?;
+    let mut assembled = nusage_spec::assemble_text(name, kdl)?;
+    // The model leaves a binary's hidden commands out.
+    let mut shown = vec![&mut assembled.spec.cmd];
+    while let Some(command) = shown.pop() {
+        command.hide = false;
+        shown.extend(command.subcommands.values_mut());
+    }
     nusage_model::task_model(&assembled, &nusage_spec::SpecContext::default())
 }
 
@@ -284,6 +291,22 @@ cmd "run" help="Run demo" {
 
         let out = by_short('o').expect("long+short `-o --output` present");
         assert_eq!(out.long, "output");
+    }
+
+    #[test]
+    fn hidden_commands_are_declared_at_every_depth() {
+        let kdl = r#"
+name "demo"
+bin "demo"
+cmd "internal" hide=#true {
+    cmd "call"
+    cmd "debug" hide=#true
+}
+"#;
+        let tree = commands("demo", kdl).unwrap();
+        for words in [&["internal", "call"][..], &["internal", "debug"]] {
+            Declared::from_spec(&tree, words).unwrap();
+        }
     }
 
     #[test]
