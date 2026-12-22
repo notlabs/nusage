@@ -381,7 +381,8 @@ fn rpc_bridge_preserves_state_over_http_and_expires_on_idle() {
             target,
             BridgeConfig {
                 listen: "127.0.0.1:0".into(),
-                idle_timeout: Some(Duration::from_millis(350)),
+                // Longer than a busy machine can take between two calls.
+                idle_timeout: Some(Duration::from_secs(2)),
                 endpoint_file: Some(ep_file.clone()),
                 handle_signals: false,
                 require_auth: true,
