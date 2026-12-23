@@ -121,6 +121,21 @@ fn a_call_returns_the_called_scripts_value_typed() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A program that crashes on Windows ends with a code outside a byte, such as that of an access violation.
+#[cfg(windows)]
+#[test]
+fn an_exit_code_is_passed_on_whole() {
+    for code in [-1, -1_073_741_819, 256, 300] {
+        let script = format!("#!/usr/bin/env nus\nexit ({code})\n");
+        let dir = scripts(&[("exits.nu", &script)]);
+        let Some(output) = nus(&dir, "exits.nu", &[], None) else {
+            return;
+        };
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 #[test]
 fn a_script_runs_as_nushell_runs_one() {
     let dir = scripts(&[(
