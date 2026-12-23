@@ -123,9 +123,26 @@ pub struct MiseTaskContext {
     pub outputs: Option<MiseTaskOutputs>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tools: BTreeMap<String, String>,
+    /// The keys that Mise resolves for the task, see [`Self::task_secrets`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secrets: Option<Vec<String>>,
+    /// The task's variables as `NAME=value`, before Mise expands the values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<Vec<String>>,
     /// Resolved Usage spec JSON emitted by Mise (`usage_spec`), when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_spec: Option<serde_json::Value>,
+}
+
+impl MiseTaskContext {
+    /// The variables that hold secrets in the task.
+    /// The script it runs gets them, and so does every script that one calls.
+    pub fn task_secrets(&self) -> nusage_spec::TaskSecrets {
+        nusage_spec::TaskSecrets::new(
+            self.secrets.as_deref().unwrap_or_default(),
+            self.env.as_deref().unwrap_or_default(),
+        )
+    }
 }
 
 /// Which host context representation supplied [`MiseContext`].
@@ -513,6 +530,16 @@ pub struct RequirementEntry {
     pub detail: Option<String>,
     #[serde(default)]
     pub line: usize,
+}
+
+impl RequirementEntry {
+    /// The variables that supply the capability: its `env`, and the name in a capability written `env:NAME`.
+    fn variables(&self) -> impl Iterator<Item = &str> {
+        self.env
+            .as_deref()
+            .into_iter()
+            .chain(self.capability.strip_prefix("env:"))
+    }
 }
 
 /// One remaining concrete effect (`nusage.tonto`: `Effect`) on an [`EffectStatus::Effectful`] analysis.
@@ -1475,27 +1502,22 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
 
     // Build set of provided capabilities from `input.capabilities` + `input.context.capabilities`.
     let mut provided_caps: BTreeSet<String> = input.capabilities.iter().cloned().collect();
+    let mut secrets = nusage_spec::TaskSecrets::default();
     if let Some(ctx) = &input.context {
         provided_caps.extend(ctx.capabilities.iter().cloned());
         if ctx.task.is_some() || mise.is_some() {
             provided_caps.insert("task-context".into());
         }
+        if let Some(task) = &ctx.task {
+            secrets = task.task_secrets();
+            provided_caps.extend(secrets.supplied.iter().map(|name| format!("env:{name}")));
+        }
     }
     let is_satisfied = |req: &RequirementEntry| -> bool {
-        if provided_caps.contains(&req.capability) {
-            return true;
-        }
-        if let Some(env_key) = &req.env
-            && input.vars.contains_key(env_key)
-        {
-            return true;
-        }
-        if let Some(env_key) = req.capability.strip_prefix("env:")
-            && input.vars.contains_key(env_key)
-        {
-            return true;
-        }
-        false
+        provided_caps.contains(&req.capability)
+            || req.variables().any(|name| {
+                input.vars.contains_key(name) || provided_caps.contains(&format!("env:{name}"))
+            })
     };
 
     // Collect unsatisfied requirements (stillRequires) from live Phase B execution.
@@ -1596,6 +1618,19 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
                 push_requirement(&mut still_requires, entry);
             }
         }
+    }
+
+    for req in &mut still_requires {
+        let Some(name) = req.variables().find(|name| secrets.unclear.contains(*name)) else {
+            continue;
+        };
+        let why = format!(
+            "an `env` value of the Mise task refers to `{name}`, and `mise tasks info` does not say whether its `secrets` lists that too; if it does, pass `--capability env:{name}`"
+        );
+        req.detail = Some(match req.detail.take() {
+            Some(detail) => format!("{detail}; {why}"),
+            None => why,
+        });
     }
 
     // Collect remaining concrete effects and unknown-effect flag (orthogonal to requirements!).
@@ -1803,11 +1838,15 @@ pub(crate) fn called_script_requirements(
         .collect()
 }
 
+/// Add a requirement, unless the list has it.
+/// One capability can come from different variables, and a host that supplies one of them may not supply the other.
 pub(crate) fn push_requirement(list: &mut Vec<RequirementEntry>, entry: RequirementEntry) {
-    if !list
-        .iter()
-        .any(|existing| existing.capability == entry.capability)
-    {
+    let same = |existing: &RequirementEntry| {
+        let (one, other) = (existing.variables().next(), entry.variables().next());
+        existing.capability == entry.capability
+            && (one == other || one.is_none() || other.is_none())
+    };
+    if !list.iter().any(same) {
         list.push(entry);
     }
 }

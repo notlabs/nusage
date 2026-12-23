@@ -303,8 +303,15 @@ export const modules = Effect.fn("generate.modules")(function*(
       Effect.map(({ type }) => type === "Directory"),
       Effect.catch(() => Effect.succeed(false))
     )
-    const model = yield* nus.model({ script: source })
     const from = path.relative(path.resolve(out), path.resolve(isDirectory ? path.join(source, "mod.nu") : source))
+    // As it is between two drives of Windows.
+    if (path.isAbsolute(from)) {
+      return yield* new CannotGenerate({
+        target: given,
+        message: `a module finds its script by a relative path, and there is none from ${path.resolve(out)} to ${from}`
+      })
+    }
+    const model = yield* nus.model({ script: source })
     const url = from.split(path.sep).map(encodeURIComponent).join("/")
     return {
       file: `${path.basename(path.resolve(source), ".nu")}.ts`,

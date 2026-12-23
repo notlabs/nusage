@@ -9,6 +9,9 @@
 //! ```
 //!
 //! A script that runs outside Mise says so itself, with `#NUSAGE nusage-require "env:GH_TOKEN" secret=#true`.
+//!
+//! A task in `mise.toml` has its secrets there, where the header can't show them.
+//! A host that asks Mise for them reads the answer with [`TaskSecrets`], and finds the parameters they reach with [`Assembled::env_parameters`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,7 +19,7 @@ use usage::{SpecArg, SpecCommand, SpecFlag};
 
 use crate::header::{Header, HeaderNode, mise_directives};
 use crate::require::{CommandRequirements, effective_requirements};
-use crate::{CommandPath, Diagnostic};
+use crate::{Assembled, CommandPath, Diagnostic};
 
 /// The variables a script's Mise task puts a secret in: the keys in `secrets`, and each `env` value that is one.
 pub(crate) fn granted(source: &str) -> BTreeSet<String> {
@@ -42,11 +45,9 @@ pub(crate) fn granted(source: &str) -> BTreeSet<String> {
 /// Whether Mise keeps an `env` value out of the task's output: one composed from a secret, encrypted with age or marked `redact`.
 fn is_secret(value: &toml::Value) -> bool {
     let composed = |value: &toml::Value| {
-        value.as_str().is_some_and(|text| {
-            text.split("{{")
-                .skip(1)
-                .any(|reference| reference.trim_start().starts_with("secrets."))
-        })
+        value
+            .as_str()
+            .is_some_and(|text| secret_references(text).next().is_some())
     };
     let age = value.get("age");
     let redact = value
@@ -54,6 +55,142 @@ fn is_secret(value: &toml::Value) -> bool {
         .or_else(|| age?.get("redact"))
         .and_then(toml::Value::as_bool);
     composed(value) || value.get("value").is_some_and(composed) || redact.unwrap_or(age.is_some())
+}
+
+/// The keys that an `env` value refers to, each as `{{ secrets.KEY }}`.
+fn secret_references(text: &str) -> impl Iterator<Item = &str> {
+    text.split("{{").skip(1).filter_map(|reference| {
+        reference
+            .trim_start()
+            .strip_prefix("secrets.")?
+            .split(|c: char| c == '}' || c.is_whitespace())
+            .next()
+    })
+}
+
+/// The variables that hold secrets in a Mise task, as `mise tasks info --json` and `mise tasks ls --json` have them.
+///
+/// Mise's `secrets` has the keys that the task lists, and also each key that one of its `env` values refers to.
+/// The task gets the variable composed from such a key.
+/// It gets the key itself only if it lists that too, and the JSON doesn't say whether it does.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskSecrets {
+    /// The variables that the task gets.
+    pub supplied: BTreeSet<String>,
+    /// The keys that the task may get, as an `env` value refers to them.
+    pub unclear: BTreeSet<String>,
+}
+
+impl TaskSecrets {
+    /// Read the task's `secrets` and its `env`, which has a `NAME=value` for each variable, before Mise expands the value.
+    pub fn new(secrets: &[String], env: &[String]) -> Self {
+        // The last value of a variable is the one the task gets.
+        let values: BTreeMap<&str, &str> = env
+            .iter()
+            .filter_map(|variable| variable.split_once('='))
+            .collect();
+        let mut supplied: BTreeSet<String> = secrets.iter().cloned().collect();
+        let mut unclear = BTreeSet::new();
+        let mut composed = BTreeSet::new();
+        for (name, value) in values {
+            for key in secret_references(value) {
+                unclear.extend(supplied.take(key));
+                composed.insert(name.to_string());
+            }
+        }
+        unclear.retain(|key| !composed.contains(key));
+        supplied.extend(composed);
+        Self { supplied, unclear }
+    }
+
+    /// Whether the variable has a secret in it, or may have one.
+    pub fn may_hold(&self, variable: &str) -> bool {
+        self.supplied.contains(variable) || self.unclear.contains(variable)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.supplied.is_empty() && self.unclear.is_empty()
+    }
+}
+
+/// A flag or argument that takes its value from a variable when the call leaves it out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvParameter {
+    /// The command that declares it.
+    pub command: CommandPath,
+    /// How usage writes it, such as `--key <key>`.
+    pub usage: String,
+    /// The variables it reads.
+    pub variables: Vec<String>,
+    /// Whether the commands below take it too.
+    global: bool,
+}
+
+impl EnvParameter {
+    /// Whether a run of the script at `path` can give the parameter a value.
+    pub fn reaches(&self, path: &CommandPath) -> bool {
+        self.command.words().starts_with(path.words())
+            || (self.global && path.words().starts_with(self.command.words()))
+    }
+}
+
+/// The parameters of `cmd`, and of the commands below it, that read a variable.
+fn env_parameters(cmd: &SpecCommand, path: &CommandPath, found: &mut Vec<EnvParameter>) {
+    let of_arg = |arg: &SpecArg| -> Vec<String> {
+        let names = arg.env.iter().chain(&arg.env_fallback);
+        names.chain(&arg.deprecated_env).cloned().collect()
+    };
+    let of_flag = |flag: &SpecFlag| -> Vec<String> {
+        let names = flag.env.iter().chain(&flag.env_fallback);
+        names
+            .chain(&flag.deprecated_env)
+            .cloned()
+            .chain(flag.arg.as_ref().map(of_arg).unwrap_or_default())
+            .collect()
+    };
+    let clause = cmd.clause.as_ref();
+    let args = cmd
+        .args
+        .iter()
+        .chain(clause.into_iter().flat_map(|c| &c.args))
+        .map(|arg| (&arg.usage, of_arg(arg), false));
+    let flags = cmd
+        .flags
+        .iter()
+        .chain(clause.into_iter().flat_map(|c| &c.flags))
+        .map(|flag| (&flag.usage, of_flag(flag), flag.global));
+    found.extend(
+        args.chain(flags)
+            .filter(|(_, variables, _)| !variables.is_empty())
+            .map(|(usage, variables, global)| EnvParameter {
+                command: path.clone(),
+                usage: usage.clone(),
+                variables,
+                global,
+            }),
+    );
+    for (name, child) in &cmd.subcommands {
+        env_parameters(child, &path.child(name), found);
+    }
+}
+
+impl Assembled {
+    /// The parameters of every command that read a variable.
+    pub fn env_parameters(&self) -> Vec<EnvParameter> {
+        let mut found = Vec::new();
+        env_parameters(&self.spec.cmd, &CommandPath::root(), &mut found);
+        found
+    }
+
+    /// Why `parameter` can't take its value from `variable`, in which Mise gives a secret to `tasks`.
+    pub fn refuse_granted(
+        &self,
+        parameter: &EnvParameter,
+        variable: &str,
+        tasks: &[&str],
+    ) -> Diagnostic {
+        refusal(parameter, variable, tasks, &self.headers)
+    }
 }
 
 /// Refuse a parameter of `cmd`, or of a command below it, that takes its value from a variable with a secret in it.
@@ -65,60 +202,34 @@ pub(crate) fn refuse_parameters(
     requirements: &CommandRequirements,
     headers: &BTreeMap<CommandPath, Header>,
 ) -> Result<(), Diagnostic> {
-    let mut secrets = granted.clone();
-    secrets.extend(
-        effective_requirements(requirements, path)
-            .iter()
-            .filter(|required| required.secret)
-            .filter_map(|required| required.variable().map(str::to_string)),
-    );
-    let of_arg = |arg: &SpecArg| {
-        let mut names = arg
-            .env
-            .iter()
-            .chain(&arg.env_fallback)
-            .chain(&arg.deprecated_env);
-        names.find(|name| secrets.contains(*name)).cloned()
-    };
-    let of_flag = |flag: &SpecFlag| {
-        let mut names = flag
-            .env
-            .iter()
-            .chain(&flag.env_fallback)
-            .chain(&flag.deprecated_env);
-        names
-            .find(|name| secrets.contains(*name))
-            .cloned()
-            .or_else(|| flag.arg.as_ref().and_then(of_arg))
-    };
-    let clause = cmd.clause.as_ref();
-    let args = cmd
-        .args
-        .iter()
-        .chain(clause.into_iter().flat_map(|c| &c.args));
-    let flags = cmd
-        .flags
-        .iter()
-        .chain(clause.into_iter().flat_map(|c| &c.flags));
-    let found = args
-        .filter_map(|arg| Some((arg.usage.as_str(), of_arg(arg)?)))
-        .chain(flags.filter_map(|flag| Some((flag.usage.as_str(), of_flag(flag)?))))
-        .next();
-    if let Some((usage, variable)) = found {
-        return Err(refusal(usage, &variable, path, headers));
-    }
-    for (name, child) in &cmd.subcommands {
-        refuse_parameters(child, &path.child(name), granted, requirements, headers)?;
+    let mut parameters = Vec::new();
+    env_parameters(cmd, path, &mut parameters);
+    for parameter in &parameters {
+        let required = effective_requirements(requirements, &parameter.command);
+        let is_secret = |name: &str| {
+            granted.contains(name)
+                || required
+                    .iter()
+                    .any(|required| required.secret && required.variable() == Some(name))
+        };
+        if let Some(variable) = parameter.variables.iter().find(|name| is_secret(name)) {
+            return Err(refusal(parameter, variable, &[], headers));
+        }
     }
     Ok(())
 }
 
 fn refusal(
-    usage: &str,
+    parameter: &EnvParameter,
     variable: &str,
-    path: &CommandPath,
+    tasks: &[&str],
     headers: &BTreeMap<CommandPath, Header>,
 ) -> Diagnostic {
+    let EnvParameter {
+        command: path,
+        usage,
+        ..
+    } = parameter;
     let header = (0..=path.words().len())
         .rev()
         .find_map(|depth| headers.get(&CommandPath(path.words()[..depth].to_vec())));
@@ -127,10 +238,15 @@ fn refusal(
     } else {
         format!("`{path}`: ")
     };
+    let from = if tasks.is_empty() {
+        String::new()
+    } else {
+        format!(", which Mise grants to `{}`", tasks.join("`, `"))
+    };
     let diagnostic = Diagnostic::new(
         header.map_or_else(Default::default, |header| header.path.clone()),
         format!(
-            "{command}`{usage}` takes the secret in `{variable}`, and other users of the machine can list the values of parameters while a script runs. Remove its `env` and read `$env.{variable}`"
+            "{command}`{usage}` takes the secret in `{variable}`{from}, and other users of the machine can list the values of parameters while a script runs. Remove its `env` and read `$env.{variable}`"
         ),
     );
     match header.and_then(|header| line_naming(&header.nodes, variable)) {
@@ -196,6 +312,37 @@ mod tests {
             "#NUSAGE nusage-require \"credential:db\" env=\"KEY\"",
         ] {
             read(&format!("{plain}\n{flag}")).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_task_gets_what_it_lists_and_what_it_composes() {
+        let read = |secrets: &[&str], env: &[&str]| {
+            let owned = |items: &[&str]| -> Vec<String> {
+                items.iter().map(|item| item.to_string()).collect()
+            };
+            let read = TaskSecrets::new(&owned(secrets), &owned(env));
+            let names = |set: BTreeSet<String>| set.into_iter().collect::<Vec<_>>().join(" ");
+            (names(read.supplied), names(read.unclear))
+        };
+        for (secrets, env, supplied, unclear) in [
+            (&["A", "B"][..], &["PLAIN=x", "Q (required)"][..], "A B", ""),
+            (&["A", "P"], &["DB=app:{{ secrets.P }}@db"], "A DB", "P"),
+            (
+                &["P", "Q"],
+                &["DB={{secrets.P}}:{{ secrets.Q }}"],
+                "DB",
+                "P Q",
+            ),
+            (&["P"], &["P={{ secrets.P }}"], "P", ""),
+            // Mise drops a value that a later one replaces.
+            (&["A"], &["DB={{ secrets.A }}", "DB=plain"], "A", ""),
+        ] {
+            assert_eq!(
+                read(secrets, env),
+                (supplied.to_string(), unclear.to_string()),
+                "{secrets:?} {env:?}"
+            );
         }
     }
 

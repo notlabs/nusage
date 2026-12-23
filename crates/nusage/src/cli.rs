@@ -258,6 +258,7 @@ impl Run for Model {
 ///
 /// With two paths (`source` and `module`), every command the spec shows must be a definition with the spec's positionals, flags and completers, named as `generate` names them, with its description once.
 /// With one script or directory, check the header, handler coverage and signatures, calls, and typed-error (`nusage-error`) match exhaustiveness and propagation rules.
+/// If a parameter reads a variable, Mise is asked for the secrets of the tasks that run the script, as a parameter may not take one.
 #[derive(Args)]
 pub struct Check {
     /// Supply template, task type and mount facts as JSON

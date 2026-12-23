@@ -4,6 +4,7 @@
 //! When a script does not reference `#MISE extends` or colon-scoped task-backed KDL types `(scope:task)`, this module performs zero `mise` invocations.
 //! When an explicit [`SpecContext`] is supplied, it is authoritative and `mise` is never queried.
 //! Only when no explicit context was given AND a script actually references `#MISE extends` or `(scope:task)` does `nusage` ask native `mise` (`mise tasks ls --all --hidden --json`), preserving active `MISE_ENV` config-fragment selection, trust, and diagnostics.
+//! `nus check` asks for the same list when a parameter reads a variable, see [`crate::granted`].
 //!
 //! File tasks receive `$mise` without queries through the exports in `tests/mise/mise.toml`.
 //! The project supplies resolved Tera fields, the task supplies its effective variables, and the task process supplies the execution fields below.
@@ -15,7 +16,7 @@ use std::process::Command as Process;
 
 use nusage_model::{CommandPath, CommandTree};
 use nusage_spec::{
-    Assembled, Diagnostic, SpecContext, SuppliedTaskType, SuppliedTemplate, Texts,
+    Assembled, Diagnostic, SpecContext, SuppliedTaskType, SuppliedTemplate, TaskSecrets, Texts,
     assemble_in_with_context, script_mise_extends, task_type_refs,
 };
 use serde_json::{Map, Value};
@@ -164,6 +165,7 @@ struct MiseListedTask {
     source: Option<PathBuf>,
     config_sources: Vec<PathBuf>,
     args: Vec<String>,
+    secrets: TaskSecrets,
     usage: Option<String>,
     usage_spec: Option<Value>,
 }
@@ -172,15 +174,14 @@ impl MiseListedTask {
     fn from_json(val: &serde_json::Value) -> Option<Self> {
         let obj = val.as_object()?;
         let name = obj.get("name")?.as_str()?.to_string();
-        let aliases = obj
-            .get("aliases")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let strings = |key: &str| -> Vec<String> {
+            let items = obj.get(key).and_then(Value::as_array);
+            items
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        };
         let path_field = |key: &str| {
             obj.get(key)
                 .and_then(|v| v.as_str())
@@ -211,12 +212,13 @@ impl MiseListedTask {
         let usage_spec = obj.get("usage_spec").filter(|v| v.is_object()).cloned();
         Some(Self {
             name,
-            aliases,
+            aliases: strings("aliases"),
             dir: path_field("dir"),
             file: path_field("file"),
             source: path_field("source"),
             config_sources,
             args,
+            secrets: TaskSecrets::new(&strings("secrets"), &strings("env")),
             usage,
             usage_spec,
         })
@@ -328,10 +330,41 @@ fn query_mise_tasks(dir: &Path, env: Option<&BTreeMap<String, String>>) -> MiseT
     }
 }
 
+/// A task that Mise gives secrets, and the script it runs.
+pub(crate) struct GrantedTask {
+    pub name: String,
+    pub secrets: TaskSecrets,
+    pub script: PathBuf,
+}
+
+/// The active tasks that run a file with secrets, from one `mise tasks ls`.
+/// Without Mise there are none. The error says why Mise could not list them.
+///
+/// Mise alone knows what a `run` command starts, so a task that has one is not here.
+pub(crate) fn granted_tasks(dir: &Path) -> Result<Vec<GrantedTask>, String> {
+    let tasks = match query_mise_tasks(dir, None) {
+        MiseTasksQuery::Ok(tasks) => tasks,
+        MiseTasksQuery::Unavailable => return Ok(Vec::new()),
+        MiseTasksQuery::Failed(why) => return Err(why),
+    };
+    Ok(tasks
+        .into_iter()
+        .filter(|task| !task.secrets.is_empty())
+        .filter_map(|task| {
+            let script = resolve_task_file(&task, Some(dir))?;
+            Some(GrantedTask {
+                name: task.name,
+                secrets: task.secrets,
+                script,
+            })
+        })
+        .collect())
+}
+
 fn resolve_task_file(task: &MiseListedTask, fallback_dir: Option<&Path>) -> Option<PathBuf> {
-    let file = task.file.as_ref()?;
+    let file = crate::task::in_config_root(task.file.as_ref()?);
     if file.is_absolute() {
-        return Some(file.clone());
+        return Some(file.to_path_buf());
     }
     if let Some(source) = task.source.as_deref() {
         if source.extension().and_then(|e| e.to_str()) != Some("toml")
@@ -574,7 +607,7 @@ fn ensure_task_listing<'a>(
     Ok(cached.as_deref().unwrap_or(&[]))
 }
 
-fn discovery_dir(root: &Path) -> PathBuf {
+pub(crate) fn discovery_dir(root: &Path) -> PathBuf {
     let probe = if root.is_dir() {
         root
     } else {

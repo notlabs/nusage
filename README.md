@@ -130,10 +130,14 @@ A script that also runs without Mise marks the requirement with `secret=#true` i
 
 A parameter with a secret as its `env=` is an error, because other users of the machine can list the values of parameters while a script runs.
 `nus` takes these variables for secrets: a key in `#MISE secrets=[…]`, one marked `secret=#true`, and one that `#MISE env=` composes from a secret, encrypts with age or marks `redact = true`.
+A script can't show the secrets that a task gets in `mise.toml`.
+`nus check` asks Mise for them if a parameter reads a variable, and without Mise it skips this.
 A parameter can take a variable that is only required, as with `nusage-require "env:REGION"`.
 
 `nus plan` lists every requirement, including those of called scripts, without running the script.
 Pass `--capability env:CATALOG_TOKEN` to mark one as supplied.
+The plan of a Mise task, as in `nus plan --mise deploy`, counts the secrets Mise grants it as supplied.
+The plan of the same script as a file doesn't.
 
 ### Inspect an invocation
 
@@ -358,6 +362,7 @@ Standalone `openapi-usage`, `graphql-usage`, `openrpc-usage`, `mcp-usage` and `p
 ## Nushell plugin
 
 Release archives ship `nus` and `nu_plugin_nus` together for Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`) and Windows (`x86_64`).
+A `-dev` prerelease always has the archive for Linux `x86_64`, and the others only when a change in it was made for that platform.
 Register the companion plugin with Nushell after installation:
 
 ```sh

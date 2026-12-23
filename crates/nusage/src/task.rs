@@ -210,10 +210,20 @@ pub(crate) fn config_root(source: &Path) -> Option<&Path> {
     None
 }
 
+/// A task's `file` without a leading `{{config_root}}/`, which Mise's JSON has as it is written.
+/// A relative `file` is relative to that directory anyway.
+pub(crate) fn in_config_root(file: &Path) -> &Path {
+    let below = file.to_str().and_then(|text| {
+        let (variable, rest) = text.strip_prefix("{{")?.split_once("}}")?;
+        (variable.trim() == "config_root").then(|| rest.trim_start_matches(['/', '\\']))
+    });
+    below.map_or(file, Path::new)
+}
+
 pub(crate) fn backing(task: &MiseTaskContext, base: &Path) -> Option<PathBuf> {
-    let file = task.file.as_ref()?;
+    let file = in_config_root(task.file.as_ref()?);
     if file.is_absolute() {
-        return Some(std::path::absolute(file).unwrap_or_else(|_| file.clone()));
+        return Some(std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf()));
     }
     let source_direct = task.source.as_deref().and_then(|source| {
         let source_path = Path::new(source);
