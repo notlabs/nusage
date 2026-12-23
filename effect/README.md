@@ -7,10 +7,10 @@ It needs `nus` on `PATH`, Node 22.19 or later, and Effect 4.
 
 ## Install
 
-Every nusage release carries the package as an archive. Take the one of the `nus` you run:
+Every version of `nus` has an archive of the package. Take the one of the `nus` you run:
 
 ```sh
-npm install https://github.com/notlabs/nusage/releases/download/v<version>/notlabs-nusage-<version>.tgz
+npm install https://github.com/notlabs/nusage/releases/download/client/v<version>/notlabs-nusage-<version>.tgz
 npm install effect @effect/platform-node
 ```
 
