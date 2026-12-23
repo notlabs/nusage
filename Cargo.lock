@@ -3942,6 +3942,7 @@ dependencies = [
  "usage-lib",
  "usage-rs",
  "win32job",
+ "winapi-util",
 ]
 
 [[package]]

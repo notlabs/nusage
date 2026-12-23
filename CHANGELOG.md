@@ -49,6 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - In the plugin, `nus ws recv`, `nus rpc events` and `nus rpc wait-event` accept their number flags, such as `--count` and `--limit`. They used to fail with "Can't convert to int".
 - On Windows, `nus` and `nus observe` pass on the exit code of a script unchanged. A crash, such as an access violation, used to count as a success with exit code 0, and every code above 255 became 255.
 - On Windows, `nus observe` ends when the script does, as on Linux. It used to wait for every program that the script left running. Those keep running now. A timeout, Ctrl-C and ending the observer still stop everything that the script started.
+- On Windows, a script that is started without input, from `NUL` or with `nus observe --stdin-null`, gets none, as on Linux. It used to get an empty string, and a missing `required=#true` input was reported as an empty pipe.
 - On Windows, `nus` starts Nushell in a Mise environment with `[wrappers.nu]`. It used to start the wrapper that Mise makes for it, which fails outside of the project.
 - `nus generate` accepts what `nus extract mcp` and `nus extract proto` write with `--auth`. It used to fail with "unknown property `name`". Tokens and passwords are marked as secrets.
 - Generated OpenAPI, GraphQL and OpenRPC clients with basic authentication also list the variable of the password as a requirement, marked as a secret. They used to list only the one of the username.
