@@ -12,11 +12,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Inspect typed fields, ordered occurrences, provider dependencies and output alternatives with `nus explain` for scripts, Mise tasks and Usage KDL wrappers.
 - Edit and resume explicit fields with `--draft` or `--draft-json` in `explain`, `plan` and `observe`. Supply `usage_env` to isolate argument defaults during validation.
 - Run a script or one Mise task with `nus observe` for JSON Lines events, byte counts, cancellation and exit status.
+- Call scripts and Mise tasks from TypeScript with typed arguments, output and errors, or build forms for them, with the Effect client in `effect/`.
+- Read the JSON Schema of each parameter, input, output and declared error in `nus model --json`. The `model`, `inspect` and `observe` reports carry a `schema_version`.
+- Pass `--mise` to `nus model`, `explain` and `plan` for a task that shares its name with a file, and `--context` to `nus inspect`.
 
 ### Changed
 
 - A missing mount output in `nus explain` now produces a pending diagnostic. Check `valid` in the report before using the binding.
 - Built-in `nus` commands and aliases take precedence over local filenames. Use an explicit path to run a script with the same name.
+- **Breaking:** a script no longer runs when the `env=` of a flag or argument names a secret, as other users of the machine can list its value. Remove the `env=` and read the variable from `$env`. A secret is a key in `#MISE secrets=[…]`, an `#MISE env=` value that Mise redacts, or the variable of a `credential:` requirement.
 
 ## [0.2.0](https://github.com/notlabs/nusage/compare/v0.1.1...v0.2.0) - 2026-12-17
 
