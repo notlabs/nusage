@@ -7,7 +7,17 @@
     { "type": "null" },
     {
       "type": "object",
-      "required": ["argv", "format", "objects", "pipeline", "schema", "typed_errors"],
+      "required": [
+        "argv",
+        "format",
+        "objects",
+        "pipeline",
+        "schema",
+        "typed_errors",
+        "task",
+        "cached",
+        "report"
+      ],
       "additionalProperties": false,
       "properties": {
         "argv": {
@@ -36,6 +46,18 @@
         "typed_errors": {
           "description": "True when the task declares `nusage-error` variants and uses exit code 3 for structured `{_tag: \"Err\", error: ...}` envelopes on stderr.",
           "type": "boolean"
+        },
+        "task": {
+          "description": "Name of the task that prints the output, as in the report of `mise run --report-file`. A task that only depends on another one has that one here.",
+          "type": "string"
+        },
+        "cached": {
+          "description": "True when Mise prints the last output of the task again if it skips the task, because the task has an artifact cache.",
+          "type": "boolean"
+        },
+        "report": {
+          "description": "File the caller has Mise write its run report to, by flag or `MISE_TASK_REPORT_FILE`, or null.",
+          "type": ["string", "null"]
         }
       }
     }

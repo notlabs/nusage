@@ -150,7 +150,8 @@ def check-interpreter [dir: path, bin: string, case: record] {
 # PATH, as a module holds a failed decode to its schema through it.
 def check-invoke [dir: path, import: string, case: record] {
     let argv_file = mktemp
-    let out = run-nu $"($import); ($case.invoke) | to nuon" {
+    let flags = if ($case.interactive? | default false) { [-i] } else { [] }
+    let out = run-nu $"($import); ($case.invoke) | to nuon" --flags $flags {
         PATH: (search-path [
             ($dir | path join fake)
             ($env.NUS_BIN | path dirname)
@@ -337,8 +338,8 @@ def check-prelude [dir: path, bin: string, case: record] {
     } | compare $case.usage
 }
 
-def run-nu [code: string, env_vars: record] {
-    let out = with-env $env_vars { ^$nu.current-exe -n -c $code } | complete
+def run-nu [code: string, env_vars: record, --flags: list<string> = []] {
+    let out = with-env $env_vars { ^$nu.current-exe -n ...$flags -c $code } | complete
     if $out.exit_code != 0 {
         {
             ok: false

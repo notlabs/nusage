@@ -25,7 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - A generated CLI with subcommands passes what it doesn't define to the real tool, such as `jj --version` or an alias from the user's config. `nus check` still reports a misspelled command in a script.
-- When a generated CLI command with decoded output fails, the caught error's message is what the tool printed to stderr. Left uncaught, it now exits with 1 instead of the tool's exit code.
+- When a generated CLI command with decoded output fails, the caught error's message is what the tool printed to stderr, and `$err.details.code` has the exit code, as in `nus::exit::23`. Left uncaught, it now exits with 1 instead of the tool's exit code.
+- The same goes for `mise run` of a task with a declared output, other than text. Its stderr still shows while it runs.
+- At a prompt, both keep the terminal for colors and progress bars, and fail with Nushell's own error. A task with declared errors is the exception, as its error arrives on stderr.
 - Generated modules have to be written again to get these changes. `nus check <spec> <module>` reports a module without its aliases.
 - A missing mount output in `nus explain` now produces a pending diagnostic. Check `valid` in the report before using the binding.
 - `--capability env:NAME` in `nus plan` also supplies a requirement with another name and `env="NAME"`. Two requirements with the same name and different variables are listed separately.
@@ -39,6 +41,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `mise run` in a script fails when Mise skips a task with a declared output, instead of returning `null`. With `cache = { enabled = true }` on the task, it returns the cached result.
+- When a dependency's output makes the result of `mise run` unreadable, the error names the other tasks that ran and says how to keep their output apart.
+- When the output of `mise run` doesn't fit its schema, the caught error says what is wrong, instead of only printing it.
+- Input piped to `mise run` in a script reaches the task.
+- Scripts no longer search `PATH` for the plugin, which was slow under WSL.
 - In the plugin, `nus ws recv`, `nus rpc events` and `nus rpc wait-event` accept their number flags, such as `--count` and `--limit`. They used to fail with "Can't convert to int".
 
 ## [0.2.0](https://github.com/notlabs/nusage/compare/v0.1.1...v0.2.0) - 2026-12-17
