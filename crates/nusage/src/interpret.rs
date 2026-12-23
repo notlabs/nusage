@@ -5,6 +5,7 @@
 //! A script inside a tree (a `mod.nu` beside it) is parsed as that tree's command, with its siblings as providers and its ancestors' globals; a script on its own is its own root.
 //! The interpreter becomes that `nu`, so the script's value is shown as Nushell shows it, an error reported as Nushell reports it, and the exit code the script's.
 
+#[cfg(windows)]
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
@@ -427,8 +428,7 @@ fn execute(
         return Ok(2);
     }
     let asked_stdin = flags.iter().any(|flag| flag == "--stdin");
-    let has_stdin =
-        asked_stdin || stdin_is_stream() || (!cfg!(unix) && !std::io::stdin().is_terminal());
+    let has_stdin = asked_stdin || stdin_is_stream();
     if let Some(input) = command.as_ref().and_then(|c| c.input.as_ref())
         && input.required
         && !has_stdin
@@ -1102,9 +1102,13 @@ pub(crate) fn stdin_is_stream() -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(not(unix))]
+/// Whether standard input is a pipe, regular file, or socket. The null device is a character device, as a console is.
+#[cfg(windows)]
 pub(crate) fn stdin_is_stream() -> bool {
-    false
+    let stdin = std::io::stdin();
+    // The terminal of Git Bash is a pipe.
+    !stdin.is_terminal()
+        && winapi_util::file::typ(&stdin).is_ok_and(|kind| kind.is_pipe() || kind.is_disk())
 }
 
 /// The `$usage` record: `{cmd, args, flags}`, as the shim builds it.

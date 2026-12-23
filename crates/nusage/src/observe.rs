@@ -241,9 +241,7 @@ pub(crate) fn prepare_protocol_wrapper(
         Execution::Grpc(call) if call.body.is_some() => Some("application/json"),
         _ => None,
     };
-    let has_stdin = !stdin_null
-        && (crate::interpret::stdin_is_stream()
-            || (!cfg!(unix) && !std::io::IsTerminal::is_terminal(&io::stdin())));
+    let has_stdin = !stdin_null && crate::interpret::stdin_is_stream();
     let pass_stdin = body_media.is_some() && has_stdin;
     let pipe_prefix = match body_media {
         Some(media) if pass_stdin && media.to_ascii_lowercase().contains("json") => {
