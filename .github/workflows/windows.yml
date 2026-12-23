@@ -1,0 +1,64 @@
+name: windows
+
+# Compiles a pull request on Windows. `ci` runs on Linux only, so without this the first
+# Windows build is the release's, after the merge. It takes a runner for minutes, so only a pull
+# request with the `windows` label gets it. `gh workflow run windows --ref <branch>` checks a
+# branch without one.
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, labeled]
+  workflow_dispatch:
+
+permissions: {}
+
+# As in the release's Windows build, which this stands in for.
+env:
+  MBX_DISABLE: "1"
+  MISE_TASK_CACHE: "off"
+  MISE_LOCKED: "true"
+  NUSAGE_GRAPH_ACTIVE: "1"
+  # Loads `mise.release.toml`: only the locked build toolchain, and no build of nusage first.
+  MISE_ENV: release
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  windows:
+    # Adding another label to a pull request that already has this one starts nothing.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (contains(github.event.pull_request.labels.*.name, 'windows') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'windows'))
+    concurrency:
+      group: windows-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The plugin has to be there before mise loads the project to install from it.
+      - uses: jdx/mise-action@6be3c7ed4c21d4f76b208d351d95aac273ebb76d # v5.2.4
+        with:
+          auto_update: true
+          minimum_release_age: 0s
+          install: false
+          env: false
+          export_path: false
+          cache: false
+      - shell: bash
+        run: mise plugins link --force nusage-graph ./graph/plugin
+      - uses: jdx/mise-action@6be3c7ed4c21d4f76b208d351d95aac273ebb76d # v5.2.4
+        with:
+          auto_update: true
+          minimum_release_age: 0s
+          install_args: rust mr-boxington
+          monorepo: false
+          cache: false
+      # rustc's findings as annotations.
+      - shell: bash
+        run: echo "::add-matcher::.github/matchers/rust.json"
+      - shell: bash
+        run: cargo check --locked --workspace --all-targets
