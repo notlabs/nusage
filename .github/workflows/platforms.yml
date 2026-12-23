@@ -1,9 +1,8 @@
 name: platforms
 
-# Compiles a pull request on the platforms it has a label for: `windows`, `macos` or `arm`.
+# Tests a pull request on the platforms it has a label for: `windows`, `macos` or `arm`.
 # `ci` runs on Linux x86_64 only, and so does the build of a prerelease, unless a pull request
-# in it has the label (see release.yml). Releases have no macOS build for now, so `macos` only
-# compiles.
+# in it has the label (see release.yml). Releases have no macOS build for now.
 # `gh workflow run platforms --ref <branch> -f platform=<label>` checks a branch without one.
 #
 # It is not part of `ci` because a label has to start it, and a workflow has one set of
@@ -14,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       platform:
-        description: The platform to compile on
+        description: The platform to test on
         type: choice
         required: true
         options: [windows, macos, arm]
@@ -45,7 +44,7 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
-    steps: &compile
+    steps: &test
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -64,14 +63,20 @@ jobs:
         with:
           auto_update: true
           minimum_release_age: 0s
-          install_args: rust mr-boxington
+          install_args: rust mr-boxington cargo-nextest nu usage http:usage-source
           monorepo: false
           cache: false
       # rustc's findings as annotations.
       - shell: bash
         run: echo "::add-matcher::.github/matchers/rust.json"
+      # A test runs `nu` in a directory of its own, where Mise's shims have no version for it, so
+      # the tools themselves go first on PATH. The corpus is as in `crates/nusage/mise.toml`.
       - shell: bash
-        run: cargo check --locked --workspace --all-targets
+        run: |
+          mise bin-paths >> "$GITHUB_PATH"
+          echo "NUS_CORPUS=$(mise where http:usage-source)/corpus" >> "$GITHUB_ENV"
+      - shell: bash
+        run: cargo nextest run --locked --workspace --no-fail-fast
 
   macos:
     if: >-
@@ -85,7 +90,7 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
-    steps: *compile
+    steps: *test
 
   arm:
     if: >-
@@ -99,4 +104,4 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
-    steps: *compile
+    steps: *test

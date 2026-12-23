@@ -1219,10 +1219,12 @@ mod tests {
     #[test]
     fn paths_are_the_callers() {
         let dir = Path::new("/a/b");
-        assert_eq!(resolve(dir, "./x.nu"), Path::new("/a/b/x.nu"));
-        assert_eq!(resolve(dir, "x.nu"), Path::new("/a/b/x.nu"));
-        assert_eq!(resolve(dir, "../c/./x.nu"), Path::new("/a/c/x.nu"));
-        assert_eq!(resolve(dir, "/d/x.nu"), Path::new("/d/x.nu"));
+        // On Windows, with the drive.
+        let absolute = |path| std::path::absolute(path).unwrap();
+        assert_eq!(resolve(dir, "./x.nu"), absolute("/a/b/x.nu"));
+        assert_eq!(resolve(dir, "x.nu"), absolute("/a/b/x.nu"));
+        assert_eq!(resolve(dir, "../c/./x.nu"), absolute("/a/c/x.nu"));
+        assert_eq!(resolve(dir, "/d/x.nu"), absolute("/d/x.nu"));
     }
 
     #[test]
@@ -1342,7 +1344,7 @@ mod tests {
         // `a.nu`'s own `./b.nu` is its sibling, defined where only its run sees it.
         let inner = format!(
             "def \"./b.nu\" [] {{ let usage = {{ cmd: [] args: {{}} flags: {{}} }}; $in | run {:?} }}",
-            dir.join("a/b.nu").to_string_lossy()
+            dir.join("a").join("b.nu").to_string_lossy()
         );
         assert!(a.contains(&inner), "{a}");
         std::fs::remove_dir_all(dir).unwrap();
