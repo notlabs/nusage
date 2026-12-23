@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// One request as the server saw it: the request line, the headers in lower case, the body.
 #[derive(Debug)]
@@ -128,15 +128,16 @@ fn answer(answers: Vec<fn(&mut TcpStream)>) -> String {
     url
 }
 
-/// The message `call` fails with, then the error as Nushell prints it, and how long that takes.
+/// The message `call` fails with, then the error as Nushell prints it, and how long the call takes, without the start of Nushell.
 fn failure(url: &str, env: &[(&str, &str)], call: &str) -> Option<(String, Duration)> {
-    let started = Instant::now();
-    let code =
-        format!("try {{ {call} }} catch {{|err| print --stderr $err.msg $err.rendered; exit 1 }}");
+    let code = format!(
+        "let started = date now; try {{ {call} }} catch {{|err| print ((date now) - $started | into int); print --stderr $err.msg $err.rendered; exit 1 }}"
+    );
     let output = run_with(url, env, &code)?;
     let message = String::from_utf8(output.stderr).unwrap();
     assert_eq!(output.status.code(), Some(1), "{message}");
-    Some((message, started.elapsed()))
+    let took = String::from_utf8(output.stdout).unwrap();
+    Some((message, Duration::from_nanos(took.trim().parse().unwrap())))
 }
 
 const PET: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 23\r\nConnection: close\r\n\r\n{\"id\": 7,\"name\": \"Kit\"}";
