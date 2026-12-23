@@ -552,9 +552,10 @@ fn an_endpoint_file_outlives_its_process() {
 fn a_port_that_nobody_listens_on_is_given_up_quickly() {
     for name in ["mcp read-resource", "mcp call"] {
         let stage = Stage::new();
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // Bound but not listening, so that it refuses connections and no other test gets it.
+        let port = tokio::net::TcpSocket::new_v4().unwrap();
+        port.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let url = format!("http://{}", port.local_addr().unwrap());
-        drop(port);
         let operation = operation(name);
         stage.leave_endpoint(&operation.spec, &url, std::process::id());
         check_replaced(&operation, &stage, None);
