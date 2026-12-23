@@ -19,10 +19,9 @@ def "nus timeout" [service: string]: nothing -> oneof<duration, nothing> {
     let given = $env | get --optional $name | default --empty 30sec | into string
     let limit = try {
         # `into duration` would read a number as nanoseconds.
-        try {
-            ($given | into float) * 1sec
-        } catch {
-            $given | into duration
+        match (try { $given | into float }) {
+            null => ($given | into duration)
+            $seconds => ($seconds * 1sec)
         }
     } catch {
         -1sec
@@ -185,6 +184,8 @@ def "nus http-send" [request: record]: nothing -> record<status: int, body: any,
     # Without an answer the status is null. An answer that breaks off keeps its status, and its body
     # is null, or what had arrived with an `error` beside it: neither is the whole body. One that has
     # no body to break off can also give null, when its headers say how that body would be encoded.
+    # An empty body with another status that is sent as compressed looks the same as one that breaks
+    # off, so it is an error too.
     let bodyless = $request.method == "head" or $response.status in [204 304]
     if $response.status == null or $response.error? != null or ($response.body == null and not $bodyless) {
         let why = if $limit != null and (date now) - $started >= $limit {

@@ -419,11 +419,11 @@ Each name starts with the service in upper case, as `PETSTORE_URL` does for `pet
 A `-` in the name of the service becomes `_`, so `pet-store` has `PET_STORE_URL`.
 
 The time limit runs from connecting to the last byte of the answer.
-It is a Nushell duration such as `10min`, or a number of seconds.
-Set a longer one for a large download, or `0sec` for a call that stays open:
+It is a Nushell duration such as `2min`, or a number of seconds.
+Set a longer one for a large answer, or `0sec` for no limit:
 
 ```nu
-with-env {PETSTORE_TIMEOUT: 0sec} { petstore watch-pets }
+with-env {PETSTORE_TIMEOUT: 10min} { petstore list-pets }
 ```
 
 A request that gets no complete answer in that time, or loses its connection, is an error.

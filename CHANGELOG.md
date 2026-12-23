@@ -38,7 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nus mcp` keeps its connections to HTTP servers on this machine open between requests.
 - While Pitchfork is not running, `sessions` and `close` of `nus mcp`, `nus rpc` and `nus ws` also cover the bridges that still run.
 - `nus rpc notify` without a bridge waits up to two seconds for the server to act on the message, instead of killing it at once.
-- A request of a generated HTTP client may take 30 seconds, including the download of the answer. Set `<SERVICE>_TIMEOUT` to change that, for example `PETSTORE_TIMEOUT=10min`, or to `0sec` for no limit. Generate the client again to get this and the fixes below.
+- A request of a generated HTTP client may take 30 seconds, including the download of the answer. Set `<SERVICE>_TIMEOUT` to change that, for example `PETSTORE_TIMEOUT=10min`, or to `0sec` for no limit. Generate the client again to get this and the fixes of HTTP clients below.
 
 ### Fixed
 

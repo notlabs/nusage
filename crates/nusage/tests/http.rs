@@ -225,7 +225,7 @@ let limited = try { petstore show-pet-by-id 7 | get name } catch { 'gave up' }
 
 #[test]
 fn a_time_limit_that_is_no_duration_is_refused() {
-    for limit in ["soon", "-1sec"] {
+    for limit in ["soon", "-1sec", "9999999999"] {
         let env = [("PETSTORE_TIMEOUT", limit)];
         let code = "petstore show-pet-by-id 7";
         let Some((stderr, _)) = failure("http://127.0.0.1:1", &env, code) else {
@@ -326,6 +326,33 @@ fn a_url_that_nushell_refuses_is_named_without_credentials() {
     }
 }
 
+#[test]
+fn the_error_of_a_refused_request_names_no_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let import = keyed(dir.path());
+    let address = answer(vec![|stream| {
+        stream
+            .write_all(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 4\r\nConnection: close\r\n\r\nNope",
+            )
+            .unwrap();
+    }]);
+    let url = address.replace("http://", "http://ana:passw0rd@");
+    let env = [("KEYED_URL", &*url), ("KEYED_TOKEN", "t0ken")];
+    let code = format!("{import}; keyed get --session s3ssion");
+    let Some((message, _)) = failure("", &env, &code) else {
+        return;
+    };
+    let shown = address.replace("http://", "http://***@");
+    assert!(
+        message.starts_with(&format!("GET {shown}/pets answered 403\nNope\n")),
+        "{message}"
+    );
+    for secret in ["t0ken", "passw0rd", "s3ssion"] {
+        assert!(!message.contains(secret), "{message}");
+    }
+}
+
 /// Nushell asks for a compressed body, and finds none where the server names the encoding but the answer has no body.
 #[test]
 fn an_answer_without_a_body_is_complete() {
@@ -342,14 +369,19 @@ fn an_answer_without_a_body_is_complete() {
                 .write_all(b"HTTP/1.1 204 No Content\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n")
                 .unwrap();
         },
+        |stream| {
+            stream
+                .write_all(b"HTTP/1.1 304 Not Modified\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        },
     ]);
-    let code = format!("{import}; [(keyed head) (keyed delete)] | to nuon");
+    let code = format!("{import}; [(keyed head) (keyed delete) (keyed get)] | to nuon");
     let Some(output) = run_with("", &[("KEYED_URL", &url)], &code) else {
         return;
     };
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(stdout.trim(), r#"["", ""]"#, "{stderr}");
+    assert_eq!(stdout.trim(), r#"["", "", ""]"#, "{stderr}");
 }
 
 #[test]
