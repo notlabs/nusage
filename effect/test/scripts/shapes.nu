@@ -19,7 +19,7 @@
 #NUSAGE nusage-error "Unfinished"
 let sum = $in
 let flags = $usage.flags
-if ($flags.exit? | is-not-empty) { ^sh -c $"exit ($flags.exit)" }
+if ($flags.exit? | is-not-empty) { exit ($flags.exit | into int) }
 if ($flags.fail? | default false) {
     print --stderr --no-newline "working... "
     {_tag: "Err", error: {_tag: "Unfinished", data: null}}

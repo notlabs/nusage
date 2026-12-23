@@ -33,7 +33,8 @@ const generate = Command.make("generate", {
   )
   const stale = yield* Effect.filter(written, ({ file, source }) =>
     fs.readFileString(path.join(out, file)).pipe(
-      Effect.map((present) => present !== source),
+      // Git checks a module out with CRLF on Windows, unless it is told not to.
+      Effect.map((present) => present.replaceAll("\r\n", "\n") !== source),
       Effect.catch(() => Effect.succeed(true))
     ))
   if (check) {

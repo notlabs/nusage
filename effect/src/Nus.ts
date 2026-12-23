@@ -56,7 +56,10 @@ export interface ObserveOptions
   readonly stdin?: string | undefined
   /** Stop the process group after this long. */
   readonly timeout?: Duration.Input | undefined
-  /** How long a script that is asked to stop has until it is killed: 250 milliseconds by default. */
+  /**
+   * How long a script that is asked to stop has until it is killed: 250 milliseconds by default.
+   * On Windows it cannot be asked, and is killed at once.
+   */
   readonly grace?: Duration.Input | undefined
   /** How long to read what the script left behind still prints: 250 milliseconds by default. */
   readonly drain?: Duration.Input | undefined

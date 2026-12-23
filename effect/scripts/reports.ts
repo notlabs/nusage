@@ -61,7 +61,8 @@ mkdirSync(reports, { recursive: true })
 const present = readdirSync(reports)
 const leftOver = present.filter((file) => !expected.has(file))
 const outOfDate = [...expected].filter(([file, source]) =>
-  !present.includes(file) || readFileSync(join(reports, file), "utf8") !== source
+  // Git checks them out with CRLF on Windows, unless it is told not to.
+  !present.includes(file) || readFileSync(join(reports, file), "utf8").replaceAll("\r\n", "\n") !== source
 )
 
 if (process.argv.includes("--check")) {
