@@ -1028,7 +1028,7 @@ fn describe_header_node(
                 .into(),
         ),
         "nusage-require" => Some(
-            "**`nusage-require`** — Declares a host capability or environment variable required by this command. `nus plan` lists it for the command and its callers, and a script does not start without the variable in `env=`."
+            "**`nusage-require`** — Declares a host capability or environment variable required by this command. `nus plan` lists it for the command and its callers, and a script does not start without the variable in `env=`. With `secret=#true`, no parameter may take that variable."
                 .into(),
         ),
         "nusage-args" => Some(

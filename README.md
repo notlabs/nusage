@@ -4,6 +4,7 @@ Typed Nushell commands from usage-annotated scripts, and typed wrappers from the
 The command is `nus`, and so is the shebang, `#!/usr/bin/env nus`. Early development.
 
 - `crates/`: `nus` and its crates; `nus --help` for the CLI, and each crate's documentation, `cargo doc --workspace --no-deps`, for what it is.
+- `effect/`: [`@notlabs/nusage`](effect/README.md), the typed Effect client: scripts as TypeScript functions, and forms for tasks.
 - `mergiraf/`: Mergiraf, the structural merge tool `jj resolve` runs here, built with patches that teach it Nushell.
 
 ## Scripts
@@ -85,7 +86,7 @@ A script can declare the errors its callers should handle and what it needs befo
 #USAGE arg "<id>"
 #NUSAGE nusage-error ("record<id: string>")"NotFound"
 #NUSAGE nusage-error "Forbidden"
-#NUSAGE nusage-require "credential:catalog" env="CATALOG_TOKEN" help="a catalog token"
+#NUSAGE nusage-require "env:CATALOG_TOKEN" secret=#true help="a catalog token"
 match $usage.args.id {
   "a1" => { {_tag: "Ok", value: {title: "Lamp"}} }
   "secret" => { {_tag: "Err", error: {_tag: "Forbidden", data: null}} }
@@ -123,8 +124,16 @@ A script called by another is checked when it is called, and the caller fails wi
 The variable only has to exist. nusage doesn't check that a credential works.
 Other requirements, such as `tool:git`, are not checked when the script runs.
 
+Read a secret from `$env`, as in `$env.CATALOG_TOKEN`.
+A Mise task lists its secrets in `#MISE secrets=[…]`, or in `mise.toml` if it is defined there. Mise supplies them and stops when it can't, so the script needs no `nusage-require` for them.
+A script that also runs without Mise marks the requirement with `secret=#true` instead.
+
+A parameter with a secret as its `env=` is an error, because other users of the machine can list the values of parameters while a script runs.
+`nus` takes these variables for secrets: a key in `#MISE secrets=[…]`, one marked `secret=#true`, and one that `#MISE env=` composes from a secret, encrypts with age or marks `redact = true`.
+A parameter can take a variable that is only required, as with `nusage-require "env:REGION"`.
+
 `nus plan` lists every requirement, including those of called scripts, without running the script.
-Pass `--capability credential:catalog` to mark one as supplied.
+Pass `--capability env:CATALOG_TOKEN` to mark one as supplied.
 
 ### Inspect an invocation
 
@@ -156,6 +165,16 @@ Read `usage.arg.choices.strict` to distinguish a closed set from suggestions.
 Positionals carry `choices` directly under `usage`.
 A synthetic forwarding parameter has no declaration.
 
+`nus model --json` also gives JSON Schemas for other languages to take their types from.
+`json_schema` describes the JSON a parameter takes, and `must_supply` says that a call has to give it.
+`default_words` has its default as the words a caller would write, one an occurrence.
+Choices are compared as text, so `choice_words` has the word to write for each value of its `enum`.
+A command's `json_output` describes what it prints as JSON, with the flags that ask for it in `fields` and those that ask for another output in `excludes`, and each declared error and input has its own.
+A duration is an integer of nanoseconds and a file size one of bytes, each marked with `x-nu`. A date is an RFC 3339 string.
+The [Effect client](effect/README.md) is generated from these.
+
+The `model`, `explain`, `plan`, `inspect` and `observe` reports carry a `schema_version`, which changes when a reader of the last version could misread the next.
+
 A command's `usage.groups` includes inherited groups.
 Hidden flags remain in `usage.hidden_flags`.
 Look in `usage.ancestors` for parameters accepted before the subcommand, grouped by declaring path.
@@ -172,6 +191,7 @@ A script's spec is its `#USAGE` header, or the hidden `.<filename>.usage.kdl` be
 Type annotations such as `arg (int)"<n>"` are kept from the header and the sidecar, not from included or mounted specs, where the value stays a string.
 
 `nus inspect script.nu | from json` gives the calls the analyzer resolves and its findings without running the script, as `crates/nusage/schemas/inspection.schema.json` describes.
+It takes a `--context` file, or `--context-json`, as `nus model` does.
 
 ### Edit and resume a draft
 
@@ -271,6 +291,7 @@ Searching can return a partial page. Only lookup establishes membership.
 `nus model`, `nus explain` and `nus plan` accept public task names and aliases.
 They query Mise for live task metadata. Pass `--context task.json` with saved `mise tasks info -J` output for offline inspection.
 Supply `task_types` and `mount_outputs` in an explicit context alongside `task` when needed.
+A file or directory of the same name comes first, unless the command has `--mise`.
 A dependencies-only task can bind successfully while its execution graph remains outside static analysis.
 
 In a `nus` script or a shell with `nus activate nu`, a single `mise run` can return structured data directly.

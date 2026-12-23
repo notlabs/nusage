@@ -405,7 +405,9 @@ components:
     // Overlay emits `nusage-require` and `nusage-effect` (observe vs mutate).
     let overlay = out.overlay.as_deref().unwrap();
     assert!(
-        overlay.contains(r#"nusage-require "credential:widget-api" env="WIDGET_API_TOKEN""#),
+        overlay.contains(
+            r#"nusage-require "credential:widget-api" env="WIDGET_API_TOKEN" secret=#true"#
+        ),
         "{overlay}"
     );
     assert!(

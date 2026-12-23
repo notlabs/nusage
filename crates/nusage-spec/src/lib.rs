@@ -19,6 +19,7 @@ pub mod mise;
 mod overlay;
 pub mod protocol;
 pub mod require;
+mod secret;
 mod tree;
 
 pub use args::{NODE as ARGS_NODE, OutputArgs, flag_word};

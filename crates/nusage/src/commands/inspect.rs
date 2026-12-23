@@ -270,6 +270,7 @@ impl Run for Plan {
             cli_args: tail,
             workspace_root,
             context,
+            mise: false,
         };
         let report = crate::plan::plan_with_draft_in(
             &script,
@@ -451,9 +452,15 @@ impl Run for Inspect {
             .into_iter()
             .map(|p| resolve_path(&cwd, &p))
             .collect();
+        let context_path = args
+            .get_flag::<String>("context")?
+            .map(|p| resolve_path(&cwd, &p));
         let context_json = args.get_flag::<String>("context-json")?;
         let mut context =
-            crate::cli::facts(context_json.as_deref()).map_err(|e| err_at(e, span))?;
+            crate::cli::read_context(context_path.as_deref(), context_json.as_deref())
+                .map_err(|e| err_at(e, span))?
+                .unwrap_or_default()
+                .spec_context();
         if context.usage_env.is_none() {
             context.usage_env = Some(env.clone());
         }

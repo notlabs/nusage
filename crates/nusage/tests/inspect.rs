@@ -207,3 +207,34 @@ export def show [request] {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Another process hands over a context that can hold secrets in a file, as the other reports take it.
+#[test]
+fn inspect_reads_its_context_from_a_file() {
+    let dir = std::env::temp_dir().join(format!("nusage-inspect-context-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("item.nu");
+    std::fs::write(
+        &script,
+        "#!/usr/bin/env nus\n#USAGE arg \"<id>\"\n$usage.args.id\n",
+    )
+    .unwrap();
+    let context = dir.join("context.json");
+    let inspect = |json: &str| {
+        std::fs::write(&context, json).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args(["inspect", "--context"])
+            .args([&context, &script])
+            .output()
+            .unwrap()
+    };
+    let output = inspect(r#"{"usage_env": {}}"#);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["script"], script.to_str().unwrap());
+
+    let refused = inspect(r#"{"usage_env": 1}"#);
+    assert!(!refused.status.success(), "the file was not read");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
