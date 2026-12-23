@@ -38,6 +38,7 @@ pub use input::{
 pub use merge::merge_kdl;
 pub use mise::{SpecContext, SuppliedTaskType, SuppliedTemplate};
 pub use require::{CommandRequirements, NODE as REQUIRE_NODE, RequirementSpec};
+pub use secret::{EnvParameter, TaskSecrets};
 pub use tree::{
     Assembled, CommandPath, Dependency, DependencyKind, Provider, ProviderKind, Source, assemble,
     assemble_directory, assemble_http, assemble_in, assemble_in_with_context, assemble_protocol,

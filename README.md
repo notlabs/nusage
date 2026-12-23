@@ -130,10 +130,14 @@ A script that also runs without Mise marks the requirement with `secret=#true` i
 
 A parameter with a secret as its `env=` is an error, because other users of the machine can list the values of parameters while a script runs.
 `nus` takes these variables for secrets: a key in `#MISE secrets=[…]`, one marked `secret=#true`, and one that `#MISE env=` composes from a secret, encrypts with age or marks `redact = true`.
+A script can't show the secrets that a task gets in `mise.toml`.
+`nus check` asks Mise for them if a parameter reads a variable, and without Mise it skips this.
 A parameter can take a variable that is only required, as with `nusage-require "env:REGION"`.
 
 `nus plan` lists every requirement, including those of called scripts, without running the script.
 Pass `--capability env:CATALOG_TOKEN` to mark one as supplied.
+The plan of a Mise task, as in `nus plan --mise deploy`, counts the secrets Mise grants it as supplied.
+The plan of the same script as a file doesn't.
 
 ### Inspect an invocation
 
