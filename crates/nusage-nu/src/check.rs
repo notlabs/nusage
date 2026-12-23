@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use nu_protocol::ast::{Block, CellPath, Expr, Expression, PathMember, Traverse};
 use nu_protocol::engine::{EngineState, StateWorkingSet, VirtualPath};
@@ -10,15 +10,34 @@ use nusage_spec::Texts;
 
 use crate::SyntaxError;
 
-/// Nushell's parser with its commands, so calls in a module resolve and type-check.
-pub(crate) static ENGINE: LazyLock<EngineState> =
-    LazyLock::new(|| nu_command::add_shell_command_context(nu_cmd_lang::create_default_context()));
+/// Nushell's parser with its commands, so calls resolve and type-check.
+/// Reading a script's bindings, which every run does, needs no more; what reports parse errors uses [`STD_ENGINE`].
+pub(crate) static ENGINE: LazyLock<EngineState> = LazyLock::new(|| {
+    nu_cmd_extra::add_extra_command_context(nu_command::add_shell_command_context(
+        nu_cmd_lang::create_default_context(),
+    ))
+});
+
+/// [`ENGINE`] with the standard library, which `nu` loads before it runs a script: without it, `use std/…` is a parse error here and not there.
+pub(crate) static STD_ENGINE: LazyLock<EngineState> = LazyLock::new(|| {
+    let mut engine_state = ENGINE.clone();
+    nu_std::load_standard_library(&mut engine_state)
+        .expect("Nushell's own standard library parses");
+    engine_state
+});
 
 /// Whether Nushell parses the module, as `use <name>.nu` would: the source is parsed inside `module <name> { }`, which is where Nushell also rejects a definition named after the module or a parser keyword, or a parameter named like a built-in variable.
 /// `dir` is where the module file will live, for what the parser resolves at parse time: `run`'s path, and `path self`, which is the file's own.
 /// The error names the line of generated Nushell at fault.
 pub fn check_module(name: &str, source: &str, dir: Option<&Path>) -> Result<(), SyntaxError> {
     with_module(name, source, dir, None, |_, _, _| ())
+}
+
+/// Whether a module can export an alias by this name.
+/// Nushell refuses a parser keyword such as `run`, `main`, and a word it reads as a number.
+pub fn can_alias(name: &str) -> bool {
+    let source = format!("export alias {} = echo", crate::word(name));
+    check_module("nus", &source, None).is_ok()
 }
 
 /// A definition of a parsed module, as Nushell sees it: what `scope commands` reports.
@@ -33,6 +52,18 @@ pub struct Decl {
     pub optional: Vec<DeclArg>,
     pub rest: Option<DeclArg>,
     pub flags: Vec<DeclFlag>,
+    /// Whether it is a `def --wrapped`, which passes on flags it does not declare.
+    pub forwards: bool,
+}
+
+impl Decl {
+    /// Whether a call of one is a call of the other, as with an alias and its target.
+    pub fn same_signature(&self, other: &Decl) -> bool {
+        self.required == other.required
+            && self.optional == other.optional
+            && self.rest == other.rest
+            && self.flags == other.flags
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +104,7 @@ pub fn signatures(name: &str, source: &str, dir: Option<&Path>) -> Result<Vec<De
                     required: sig.required_positional.iter().map(arg).collect(),
                     optional: sig.optional_positional.iter().map(arg).collect(),
                     rest: sig.rest_positional.as_ref().map(arg),
+                    forwards: sig.allows_unknown_args,
                     flags: sig
                         .named
                         .iter()
@@ -421,7 +453,7 @@ fn with_module<T>(
     texts: Option<&Texts>,
     read: impl FnOnce(&StateWorkingSet<'_>, &nu_protocol::Module, usize) -> T,
 ) -> Result<T, SyntaxError> {
-    let mut engine_state = ENGINE.clone();
+    let mut engine_state = STD_ENGINE.clone();
     // The parser resolves against `PWD` as an absolute path.
     let dir = dir
         .and_then(|dir| std::path::absolute(dir).ok())
@@ -591,11 +623,17 @@ pub struct ScriptBindings {
 
 pub fn script_bindings(source: &str) -> ScriptBindings {
     let mut working_set = StateWorkingSet::new(&ENGINE);
-    parse_bindings(&mut working_set, None, source)
+    let (block, mise) = parse_script(&mut working_set, None, source);
+    bindings(&working_set, &block, mise)
 }
 
 /// Stage the actual file so Nu resolves nested `use`, `source`, and `run` paths relative to it and active `NU_LIB_DIRS`, with attribute aliases enabled.
 pub fn script_bindings_at(path: &Path, source: &str) -> Result<ScriptBindings, SyntaxError> {
+    script_bindings_at_with_lib_dirs(path, source, &ambient_lib_dirs())
+}
+
+/// The directories `NU_LIB_DIRS` has in the environment.
+pub(crate) fn ambient_lib_dirs() -> Vec<PathBuf> {
     let mut nu_lib_dirs = Vec::new();
     if let Some(raw_dirs) = std::env::var_os("NU_LIB_DIRS") {
         for dir in std::env::split_paths(&raw_dirs) {
@@ -604,7 +642,7 @@ pub fn script_bindings_at(path: &Path, source: &str) -> Result<ScriptBindings, S
             }
         }
     }
-    script_bindings_at_with_lib_dirs(path, source, &nu_lib_dirs)
+    nu_lib_dirs
 }
 
 /// Like [`script_bindings_at`], with explicit `NU_LIB_DIRS` instead of reading the ambient environment.
@@ -613,6 +651,18 @@ pub fn script_bindings_at_with_lib_dirs(
     source: &str,
     nu_lib_dirs: &[PathBuf],
 ) -> Result<ScriptBindings, SyntaxError> {
+    staged(path, nu_lib_dirs, |working_set, file| {
+        let (block, mise) = parse_script(working_set, Some(file), source);
+        bindings(working_set, &block, mise)
+    })
+}
+
+/// Read with the script at `path` staged, which `read` gets the name of.
+pub(crate) fn staged<T>(
+    path: &Path,
+    nu_lib_dirs: &[PathBuf],
+    read: impl FnOnce(&mut StateWorkingSet<'_>, &str) -> T,
+) -> Result<T, SyntaxError> {
     let path = std::path::absolute(path).map_err(|err| SyntaxError(err.to_string()))?;
     let mut engine_state = ENGINE.clone();
     let dir = path
@@ -637,34 +687,38 @@ pub fn script_bindings_at_with_lib_dirs(
         .files
         .push(path.clone(), Span::unknown())
         .map_err(|err| SyntaxError(format!("cannot stage {}: {err}", path.display())))?;
-    Ok(parse_bindings(
-        &mut working_set,
-        Some(&path.to_string_lossy()),
-        source,
-    ))
+    Ok(read(&mut working_set, &path.to_string_lossy()))
 }
 
-fn parse_bindings(
+/// The script's block, and the `$mise` it may capture.
+pub(crate) fn parse_script(
     working_set: &mut StateWorkingSet<'_>,
     file: Option<&str>,
     source: &str,
-) -> ScriptBindings {
+) -> (Arc<Block>, VarId) {
     host_record(working_set, "usage");
     let mise = host_record(working_set, "mise");
     let full_source = format!("{ATTR_PREAMBLE}{source}");
     let block = nu_parser::parse(working_set, file, full_source.as_bytes(), false);
+    (block, mise)
+}
+
+pub(crate) fn bindings(
+    working_set: &StateWorkingSet<'_>,
+    block: &Block,
+    mise: VarId,
+) -> ScriptBindings {
     let main_decl = working_set.find_decl(b"main");
     let has_main = main_decl.is_some();
     let main_takes_arg = main_decl.is_some_and(|id| {
         let sig = working_set.get_decl(id).signature();
         !sig.required_positional.is_empty() || !sig.optional_positional.is_empty()
     });
-    let captures_mise =
-        |block: &nu_protocol::ast::Block| block.captures.iter().any(|(id, _)| *id == mise);
+    let captures_mise = |block: &Block| block.captures.iter().any(|(id, _)| *id == mise);
     ScriptBindings {
         has_main,
         main_takes_arg,
-        captures_mise: captures_mise(&block)
+        captures_mise: captures_mise(block)
             || working_set.delta.blocks.iter().any(|b| captures_mise(b)),
     }
 }
@@ -694,7 +748,7 @@ pub fn check_script_syntax(
     check_closed_usage: bool,
     extra_usage: &UsageCheckFields,
 ) -> Vec<ScriptCheckError> {
-    let mut engine_state = ENGINE.clone();
+    let mut engine_state = STD_ENGINE.clone();
     let dir = file
         .and_then(|f| f.parent())
         .and_then(|d| std::path::absolute(d).ok())

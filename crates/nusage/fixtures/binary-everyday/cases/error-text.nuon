@@ -1,0 +1,6 @@
+# What the binary printed is the error's message, in place of Nushell's "non-zero exit code".
+{
+    cmd: [log],
+    invoke: "try { repo log -r nope } catch {|e| $e.msg }",
+    output: "Error: Revision `nope` doesn't exist",
+}

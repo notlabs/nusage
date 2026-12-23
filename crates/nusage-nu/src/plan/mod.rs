@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod errors;
 pub mod outputs;
 pub mod residualize;
+mod typed_calls;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -15,7 +16,7 @@ use nu_protocol::engine::{EngineState, StateWorkingSet};
 use nu_protocol::{DeclId, Span, Value, VarId};
 use nusage_spec::EffectKind;
 
-use crate::check::{ENGINE, host_record};
+use crate::check::{ENGINE, STD_ENGINE, host_record};
 pub use catalog::{Classification, EffectCatalog, classify_effects};
 pub use errors::{check_script_errors, check_script_errors_with_header};
 pub use outputs::{ExitReturn, ResultLiteral, collect_exit_returns};
@@ -743,6 +744,18 @@ impl<'a> ParsedProgram<'a> {
                 .is_some_and(|s| self.line_of(s) == 1)
     }
 
+    /// Whether `decl_id` is a helper that takes a name and a closure and runs the closure, so its effects are the closure's and it adds none.
+    /// These are the generated `nus output` of an imported module, which copies stderr, and the `with-span` of the prelude, which records a step.
+    pub fn runs_its_closure(&self, decl_id: DeclId) -> bool {
+        let decl = self.working_set.get_decl(decl_id);
+        decl.block_id().is_some()
+            && match decl.name() {
+                "nus output" => !self.local_decls.contains(&decl_id),
+                "with-span" => self.is_prelude_decl(decl_id),
+                _ => false,
+            }
+    }
+
     /// Whether `vid` refers to the host `$mise` binding (directly or via prelude `__nus_mise`).
     pub fn is_mise_var(&self, vid: VarId) -> bool {
         vid == self.mise_id || self.nus_mise_id == Some(vid)
@@ -751,7 +764,7 @@ impl<'a> ParsedProgram<'a> {
 
 /// Build an `EngineState` configured with `PWD` and `NU_LIB_DIRS` for native `use` resolution.
 pub(crate) fn build_engine(file: Option<&Path>, nu_lib_dirs: &[PathBuf]) -> EngineState {
-    let mut engine_state = ENGINE.clone();
+    let mut engine_state = STD_ENGINE.clone();
     let dir = file
         .and_then(|f| f.parent())
         .and_then(|d| std::path::absolute(d).ok())

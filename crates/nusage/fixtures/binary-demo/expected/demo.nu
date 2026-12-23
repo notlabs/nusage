@@ -97,7 +97,7 @@ def "nus candidates" [
 
     # A list flag is one token in Nu. Complete only the element under the
     # cursor, keeping earlier elements and their separators in place.
-    let list = ($place.shape | str starts-with "list<") and ($words | last | str starts-with "[")
+    let list = ($place.shape | str contains "list<") and ($words | last | str starts-with "[")
     let prefix = if $list {
         let part = ast -f ($words | last) | last
         if $part.shape == "shape_list" { "" } else { $part.content }
@@ -193,13 +193,56 @@ cmd label help=\"Label groups\" {
     nus candidates $place $buffer demo "-" $spec
 }
 
+# Run a command for its output, and fail with what the command said when it fails.
+# Nushell's own error has only the exit code, since stderr went to the terminal. Here
+# `tee` shows stderr as it arrives and `complete` keeps a copy for the error.
+def "nus output" [
+    command: string  # The command as an error names it.
+    run: closure
+]: any -> any {
+    # At a prompt the person sees stderr, so the command keeps the terminal for its colors and
+    # progress bars, and a failure is Nushell's own error.
+    if $nu.is-interactive {
+        let out = do $run
+        $out
+    } else {
+        let ran = do $run | tee --stderr { print --stderr --raw --no-newline } | complete
+        if $ran.exit_code != 0 { nus failed $command $ran }
+        # A captured external loses its last newline, as in `let text = ^command`.
+        if ($ran.stdout | describe) == string {
+            $ran.stdout | str replace --regex '\r?\n\z' ""
+        } else {
+            $ran.stdout
+        }
+    }
+}
+
+# The error of a command that `complete` collected: what it said on stderr, and its exit code
+# in `$err.details.code`, as only Nushell's own error for an external can have an `exit_code`.
+def "nus failed" [command: string, ran: record]: nothing -> error {
+    let said = $ran.stderr | ansi strip | str trim
+    let why = if $ran.exit_code < 0 {
+        $"`($command)` was stopped by signal (0 - $ran.exit_code)"
+    } else {
+        $"`($command)` exited with code ($ran.exit_code)"
+    }
+    let code = $"nus::exit::($ran.exit_code)"
+    error make --unspanned (if ($said | is-empty) {
+        {msg: $why, code: $code}
+    } else {
+        {msg: $said, code: $code, help: $why}
+    })
+}
+
 # A demo CLI
 @usage 'flag "-v --verbose" help="Say more" global=#true count=#true'
 @usage 'complete "plugin" run="echo \"plugin-1\nplugin-2\nplugin-3\""'
-export def main [
+@usage 'nusage-forward "--help" "-h" "help" bin="demo"'
+export def --wrapped main [
+    ...rest,              # Anything else `demo` accepts
     --verbose (-v): int,  # Say more
-]: nothing -> string {
-    ^demo ...(nus argv [] {--verbose: $verbose})
+] {
+    ^demo ...(nus argv [] {--verbose: $verbose}) ...$rest
 }
 
 # Install a plugin
@@ -230,10 +273,10 @@ export def "demo install" [
 @usage 'flag "-e --set <var>" help="Variable to set, repeatable" var=#true'
 @usage 'complete "task" descriptions=#true run="echo \"build:Build it\ntest:Test it\""'
 export def "demo run" [
-    task: string@"nus complete",  # Task to run
-    ...args: string,              # Arguments for the task
-    --verbose (-v): int,          # Say more
-    --set (-e): list<string>,     # Variable to set, repeatable
+    task: string@"nus complete",              # Task to run
+    ...args: string,                          # Arguments for the task
+    --verbose (-v): int,                      # Say more
+    --set (-e): oneof<string, list<string>>,  # Variable to set, repeatable
 ]: nothing -> string {
     ^demo run ...(nus argv [] {--verbose: $verbose, --set: $set} --forward [$task ...$args])
 }
@@ -266,7 +309,7 @@ export def "demo reload" [
 export def "demo status" [
     --verbose (-v): int,  # Say more
 ]: nothing -> record<ok: bool, tasks: list<string>> {
-    ^demo status --format json ...(nus argv [] {--verbose: $verbose}) | from json
+    nus output demo { ^demo status --format json ...(nus argv [] {--verbose: $verbose}) } | from json
 }
 
 # Stream events

@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 
 use nusage_client::ClientPool;
 use nusage_spec::emit::{
-    Node, OutputBundle, kebab_case, one_line, parse_headers, render_nodes, unique_name,
+    Node, OutputBundle, auth_requirements, kebab_case, one_line, parse_headers, render_nodes,
+    unique_name,
 };
 use prost::Message;
 use prost_reflect::{DescriptorPool, FieldDescriptor, FileDescriptor, Kind, MessageDescriptor};
@@ -227,7 +228,7 @@ pub fn transform_pool(pool: &DescriptorPool, options: &Options) -> Result<Transf
         }
     }
 
-    let mut overlay_nodes = build_auth_requirements(&bin, &options.auths);
+    let mut overlay_nodes = auth_requirements(&bin, "gRPC", &options.auths);
     let mut schemas = BTreeMap::new();
     let mut used_service_cmds = BTreeSet::new();
 
@@ -404,48 +405,6 @@ fn method_effect(method: &prost_reflect::MethodDescriptor) -> (&'static str, &'s
         Some(2) => ("write", "write"),
         _ => ("write", "mutate"),
     }
-}
-
-/// What `--auth` needs from the environment, as the module's `nus protocol-auth` reads it there.
-fn build_auth_requirements(bin: &str, auths: &[String]) -> Vec<Node> {
-    let prefix = bin.to_ascii_uppercase().replace('-', "_");
-    let has = |kinds: &[&str]| {
-        auths.iter().any(|auth| {
-            let kind = auth.split_once(':').map_or(auth.as_str(), |(kind, _)| kind);
-            kinds.iter().any(|known| kind.eq_ignore_ascii_case(known))
-        })
-    };
-    let require = |capability: String, variable: &str, help: &str| {
-        Node::new("nusage-require")
-            .arg(capability)
-            .prop("env", format!("{prefix}_{variable}"))
-            .prop("help", format!("{bin} gRPC {help}"))
-    };
-    let needs_token = has(&["bearer", "header"]);
-    let mut nodes = Vec::new();
-    if needs_token {
-        nodes.push(
-            require(format!("credential:{bin}"), "TOKEN", "authentication token").flag("secret"),
-        );
-    }
-    if has(&["basic"]) {
-        let user = if needs_token {
-            format!("credential:{bin}:basic")
-        } else {
-            format!("credential:{bin}")
-        };
-        nodes.push(require(user, "USER", "basic authentication username"));
-        // A capability of its own, as a second requirement of the same one replaces the first.
-        nodes.push(
-            require(
-                format!("credential:{bin}:password"),
-                "PASSWORD",
-                "basic authentication password",
-            )
-            .flag("secret"),
-        );
-    }
-    nodes
 }
 
 fn source_comment(file: &FileDescriptor, path: &[i32]) -> Option<String> {
@@ -1096,7 +1055,7 @@ mod tests {
         let overlay = out.overlay.as_deref().expect("overlay");
         assert!(
             overlay.contains(
-                r#"nusage-require "credential:catalog" env="CATALOG_TOKEN" help="catalog gRPC authentication token" secret=#true"#
+                r#"nusage-require "credential:catalog" env="CATALOG_TOKEN" secret=#true help="catalog gRPC authentication token""#
             ),
             "{overlay}"
         );

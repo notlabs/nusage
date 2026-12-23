@@ -86,7 +86,26 @@ struct Prepared {
     modules: Vec<PathBuf>,
     calls: Calls,
     definitions: Vec<Def>,
+    /// Nushell source with the definitions for `with-span`, when the script has one.
+    steps: Option<String>,
     needs_mise_output: bool,
+}
+
+impl Prepared {
+    fn print(self) -> String {
+        if self.modules.is_empty() && self.definitions.is_empty() && self.steps.is_none() {
+            return String::new();
+        }
+        nusage_nu::print(&Module {
+            preamble: modules::statements(&self.modules),
+            items: self
+                .steps
+                .map(Item::Verbatim)
+                .into_iter()
+                .chain(self.definitions.into_iter().map(Item::Def))
+                .collect(),
+        })
+    }
 }
 
 fn prepare(
@@ -127,7 +146,7 @@ fn prepare_with_host(
         None => modules::Context::from_env(),
     }
     .map_err(|why| Diagnostic::new(script, why))?;
-    let wants_modules = context.has_modules();
+    let wants_modules = context.may_call(source);
     let wants_nu_calls = source.contains(".nu");
     let parsed_calls = if wants_modules || wants_nu_calls {
         match nu_lib_dirs {
@@ -175,6 +194,7 @@ fn prepare_with_host(
         modules,
         calls,
         definitions,
+        steps: crate::trace::step_definitions(source),
         needs_mise_output,
     })
 }
@@ -332,6 +352,13 @@ pub(crate) fn analyze_with_cache_in_env(
         Ok(prepared) => (
             modules::uses(&prepared.modules)
                 .into_iter()
+                .chain(
+                    prepared
+                        .steps
+                        .filter(|_| !crate::trace::has_own_steps(source))
+                        .as_deref()
+                        .map(nusage_nu::one_line),
+                )
                 .map(|line| line + "; ")
                 .collect::<String>(),
             prepared.calls,
@@ -519,17 +546,9 @@ pub(crate) fn runtime_with(
     host: &mut crate::mise_host::Resolver,
 ) -> Result<RuntimePrepared, Diagnostic> {
     let prepared = prepare_with_host(script, source, texts, None, host, None, None, None)?;
-    let definitions = if prepared.modules.is_empty() && prepared.definitions.is_empty() {
-        String::new()
-    } else {
-        nusage_nu::print(&Module {
-            preamble: modules::statements(&prepared.modules),
-            items: prepared.definitions.into_iter().map(Item::Def).collect(),
-        })
-    };
     Ok(RuntimePrepared {
-        definitions,
         needs_mise_output: prepared.needs_mise_output,
+        definitions: prepared.print(),
     })
 }
 
@@ -549,13 +568,7 @@ fn definitions_of(
     {
         return Err(Diagnostic::new(script, &finding.message));
     }
-    if prepared.modules.is_empty() && prepared.definitions.is_empty() {
-        return Ok(String::new());
-    }
-    Ok(nusage_nu::print(&Module {
-        preamble: modules::statements(&prepared.modules),
-        items: prepared.definitions.into_iter().map(Item::Def).collect(),
-    }))
+    Ok(prepared.print())
 }
 
 fn read(script: &Path) -> Result<String, Diagnostic> {

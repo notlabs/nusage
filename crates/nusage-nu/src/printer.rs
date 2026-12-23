@@ -27,6 +27,7 @@ pub fn print(module: &Module) -> String {
         $(if !module.preamble.is_empty() => $['\n'])
         $(for item in &module.items join ($['\n']) => $(match item {
             Item::Def(def) => $(def_tokens(def)),
+            Item::Aliases { names, target } => $(for name in names join ($['\r']) => export alias $(name.printed()) = $(target.as_str())),
             Item::Verbatim(source) => $(verbatim_tokens(source)),
         }))
     };
@@ -44,8 +45,13 @@ pub fn print_line(def: &Def) -> String {
     };
     let body: Vec<String> = def.body.iter().map(stmt_line).collect();
     format!(
-        "{}def {} [{}]{io} {{ {} }}",
+        "{}def {}{} [{}]{io} {{ {} }}",
         if def.export { "export " } else { "" },
+        if def.params.wrapped() {
+            "--wrapped "
+        } else {
+            ""
+        },
         def.name.printed(),
         params.join(", "),
         body.join("; ")
@@ -204,6 +210,11 @@ fn block_body_line(expr: &Expr) -> String {
         Expr::Block(stmts) => stmts.iter().map(stmt_line).collect::<Vec<_>>().join("; "),
         other => expr_line(other, false),
     }
+}
+
+/// Nushell source on one line, without its comments.
+pub fn one_line(source: &str) -> String {
+    flatten_raw(source)
 }
 
 /// Flatten arbitrary raw Nushell source onto one safe line for [`print_line`]: strips `#` line comments outside strings (so they cannot swallow the rest of the single-line `def`), joins statement-separating newlines with `; `, and escapes literal newlines inside string literals.
@@ -433,7 +444,16 @@ fn split_closure_params(inner: &str) -> Option<(&str, &str)> {
     Some((params, &after_first[close + 1..]))
 }
 
+/// By Nushell's own rule a `:` after the first word makes it a record, whatever the names in it stand for.
+/// The parser knows the rest, such as a record that begins with `...`.
 fn is_record_literal(braced: &str) -> bool {
+    let inner = &braced.as_bytes()[1..braced.len() - 1];
+    let (tokens, _) = nu_parser::lex(inner, 0, b"\n\r,", b":", true);
+    if let [_, second, ..] = &tokens[..]
+        && &inner[second.span.start..second.span.end] == b":"
+    {
+        return true;
+    }
     let mut ws = nu_protocol::engine::StateWorkingSet::new(&crate::check::ENGINE);
     let block = nu_parser::parse(&mut ws, None, braced.as_bytes(), false);
     block
@@ -651,7 +671,7 @@ fn comment(line: &str) -> String {
 fn def_tokens(def: &Def) -> Tokens {
     quote! {
         $(head(&def.doc, &def.attrs))
-        $(if def.export => export$[' '])def $(def.name.printed()) $(signature(&def.params, &def.io)) {
+        $(if def.export => export$[' '])def $(if def.params.wrapped() => --wrapped$[' '])$(def.name.printed()) $(signature(&def.params, &def.io)) {
             $(for stmt in &def.body join ($['\r']) => $(stmt_tokens(stmt)))
         }
     }
@@ -751,6 +771,7 @@ fn param_text(param: &Param) -> String {
             ty.as_str(),
             completer_text(completer)
         ),
+        Param::Words { name, .. } => format!("...{}", name.as_str()),
         Param::Flag {
             long,
             short,
@@ -772,9 +793,10 @@ fn param_text(param: &Param) -> String {
 /// A parameter's documentation on one line: Nushell reads only the comment beside it.
 fn param_doc(param: &Param) -> Option<String> {
     let doc = match param {
-        Param::Positional { doc, .. } | Param::Rest { doc, .. } | Param::Flag { doc, .. } => {
-            doc.as_deref()?
-        }
+        Param::Positional { doc, .. }
+        | Param::Rest { doc, .. }
+        | Param::Words { doc, .. }
+        | Param::Flag { doc, .. } => doc.as_deref()?,
     };
     Some(
         doc.split('\n')
@@ -1237,6 +1259,15 @@ export def "demo status" [
         );
         crate::check_module("sample_mod", &full, None)
             .unwrap_or_else(|err| panic!("full print failed nu_parser:\n{full}\n{err}"));
+    }
+
+    #[test]
+    fn a_record_of_unknown_names_stays_one_on_one_line() {
+        let source = "def f [] {\n    let id = own-command # a comment\n    {\n        id: $id\n        at: (own-command | into int)\n    }\n}";
+        assert_eq!(
+            one_line(source),
+            "def f [] { let id = own-command; { id: $id at: (own-command | into int) } }"
+        );
     }
 
     #[test]

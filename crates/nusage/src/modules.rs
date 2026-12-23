@@ -1,10 +1,12 @@
 //! The modules a project makes available to its scripts, which a script gets by calling them rather than importing them.
-//! `NUS_MODULES` is a NUON record from a command's first word to the absolute directory of the module exporting it; `NUS_TOOLS`, from each tool the project has to the version it resolves to. nusage's mise fragment, `nusage/conf.d/nus.toml`, writes both from the project's own installs.
+//! They are those of the packages on PATH, which [`crate::packages`] finds, and those that `NUS_MODULES` names, which come first, such as one built here and not released yet.
+//! `NUS_MODULES` is a NUON record from a command's first word to the absolute path of the module exporting it; `NUS_TOOLS`, from each tool the project has to the version it resolves to.
 //!
-//! A call Nushell cannot resolve, `jj log ...` where nothing defines `jj`, whose first word `NUS_MODULES` names, is the module's: the interpreter puts `use <module> *` before the script, by the module's absolute path, so nothing is searched, and the line the editor checks opens with the same.
+//! A call Nushell cannot resolve, `jj log ...` where nothing defines `jj`, whose first word is a module's, is that module's: the interpreter puts `use <module> *` before the script, by the module's absolute path, so nothing is searched, and the line the editor checks opens with the same.
 //! `^jj` is still the binary.
 //!
-//! A package records in `package.nuon`, beside its module, the tool and version its wrappers were generated from, and its wrappers run that tool's binary from PATH: a project whose own version of the tool differs cannot have the module, since its types describe another binary.
+//! A module that `NUS_MODULES` names can have a `package.nuon` beside it, which records the tool and version its wrappers were generated from.
+//! Its wrappers run that tool's binary from PATH: a project whose own version of the tool differs cannot have the module, since its types describe another binary.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -18,8 +20,8 @@ type PackageCache = BTreeMap<PathBuf, Result<Option<(String, String)>, String>>;
 /// Outcome of checking a module directory and its optional `package.nuon` tool pin.
 enum CheckOutcome {
     Ok,
-    /// The directory named by `NUS_MODULES` no longer exists on disk (stale entry).
-    MissingDir(String),
+    /// The module is not on disk.
+    Missing(String),
     /// A package tool pin mismatch or malformed `package.nuon`.
     Error(String),
 }
@@ -48,19 +50,26 @@ impl Context {
     }
 
     fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
-        let Some(modules) = record_from(MODULES, &get)? else {
-            return Ok(Self::default());
-        };
+        // Windows spells it `Path`, and a map of the environment keeps the spelling.
+        let path = get("PATH").or_else(|| get("Path")).unwrap_or_default();
+        let mut modules = crate::packages::modules(&path);
+        let mut tools = None;
+        if let Some(named) = record_from(MODULES, &get)? {
+            modules.extend(named);
+            tools = record_from(TOOLS, &get)?;
+        }
         Ok(Self {
             modules,
-            tools: record_from(TOOLS, &get)?,
+            tools,
             packages: RefCell::new(BTreeMap::new()),
         })
     }
 
-    /// Whether any project modules are declared in `NUS_MODULES`.
-    pub fn has_modules(&self) -> bool {
-        !self.modules.is_empty()
+    /// Whether a script with this text can call one of the modules, and so has to be parsed for its calls.
+    pub fn may_call(&self, source: &str) -> bool {
+        self.modules
+            .keys()
+            .any(|word| source.contains(word.as_str()))
     }
 
     /// The modules these parsed calls name, with their tool versions checked.
@@ -76,15 +85,10 @@ impl Context {
     }
 }
 
-/// Every module `NUS_MODULES` names, for an interactive session, which has no calls to read beforehand; and why any is left out.
+/// Every module there is, for an interactive session, which has no calls to read beforehand; and why any is left out.
 pub fn every() -> (Vec<PathBuf>, Vec<String>) {
-    let modules = match record(MODULES) {
-        Ok(Some(modules)) => modules,
-        Ok(None) => return (Vec::new(), Vec::new()),
-        Err(why) => return (Vec::new(), vec![why]),
-    };
-    let tools = match record(TOOLS) {
-        Ok(tools) => tools,
+    let Context { modules, tools, .. } = match Context::from_env() {
+        Ok(context) => context,
         Err(why) => return (Vec::new(), vec![why]),
     };
     let mut cache = PackageCache::new();
@@ -97,7 +101,7 @@ pub fn every() -> (Vec<PathBuf>, Vec<String>) {
         }
         match check(word, &dir, tools.as_ref(), &mut cache) {
             CheckOutcome::Ok => found.push(dir),
-            CheckOutcome::MissingDir(why) | CheckOutcome::Error(why) => left.push(why),
+            CheckOutcome::Missing(why) | CheckOutcome::Error(why) => left.push(why),
         }
     }
     (found, left)
@@ -163,7 +167,7 @@ fn select_from_calls(
         }
         match check(&head.text, &dir, tools, cache) {
             CheckOutcome::Ok => found.push(dir),
-            CheckOutcome::MissingDir(why) => {
+            CheckOutcome::Missing(why) => {
                 eprintln!("nus: {why}");
             }
             CheckOutcome::Error(why) => return Err(why),
@@ -224,8 +228,9 @@ fn check(
     cache: &mut PackageCache,
 ) -> CheckOutcome {
     if !dir.exists() {
-        return CheckOutcome::MissingDir(format!(
-            "`{word}` points to {}, which does not exist (stale {MODULES} entry)",
+        return CheckOutcome::Missing(format!(
+            "the module of `{word}` does not exist: {} (its package was installed without it, \
+             or {MODULES} is out of date)",
             dir.display()
         ));
     }
@@ -261,10 +266,6 @@ fn check(
 }
 
 /// A record variable as names to strings: none when it is unset or empty.
-fn record(var: &str) -> Result<Option<BTreeMap<String, String>>, String> {
-    record_from(var, |name| std::env::var(name).ok())
-}
-
 fn record_from(
     var: &str,
     get: impl Fn(&str) -> Option<String>,
@@ -405,11 +406,11 @@ mod tests {
         let found = select(&script, "ghost\ngreet\n", &modules, Some(&tools)).unwrap();
         assert_eq!(found, std::slice::from_ref(&existing));
 
-        // Direct `check` reports missing dir cleanly as `MissingDir`, and memoizes `package.nuon`.
+        // Direct `check` reports a missing module as `Missing`, and memoizes `package.nuon`.
         let mut cache = PackageCache::new();
         assert!(matches!(
             check("ghost", &missing, Some(&tools), &mut cache),
-            CheckOutcome::MissingDir(ref msg) if msg.contains("does not exist")
+            CheckOutcome::Missing(ref msg) if msg.contains("does not exist")
         ));
         assert!(matches!(
             check("greet", &existing, Some(&tools), &mut cache),

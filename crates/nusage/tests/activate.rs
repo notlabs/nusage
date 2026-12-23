@@ -139,7 +139,20 @@ fn the_overlays_follow_the_directory_and_leave_what_was_set_at_the_prompt() {
     )
     .unwrap();
     std::fs::create_dir_all(dir.join("proj")).unwrap();
-    let tools = dir.join("tools");
+    // The project has a package on PATH, as Mise installs it, and names the module above.
+    let tools = dir.join("tools/.mise-bins");
+    executable(&tools.join("wave"), "#!/bin/sh\n");
+    std::fs::create_dir_all(dir.join("tools/.mise-packslip/assets")).unwrap();
+    std::fs::write(
+        dir.join("tools/.mise-packslip/assets/wave.nu"),
+        "export def \"wave twice\" [] { 'typed wave' }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("tools/.mise-packslip.json"),
+        r#"{"predicate": {"resources": [{"kind": "nu-module", "name": "wave", "asset": "wave.nu"}]}}"#,
+    )
+    .unwrap();
     // mise, as far as the activation asks it: `env --json` for the working directory, with
     // `LEVEL` from `MISE_ENV` in the project, and what it adds before the PATH it is given;
     // and as its `mise` asks it, the variables `mise shell` sets, in an activated shell.
@@ -225,6 +238,7 @@ esac
 
     assert!(prompt(&mut nu));
     assert_eq!(nu.eval("greet hello"), json!("typed hello"));
+    assert_eq!(nu.eval("wave twice"), json!("typed wave"));
     assert_eq!(nu.eval("$env.PATH.0"), json!(tools.to_string_lossy()));
     assert_eq!(
         nu.eval(state),
@@ -260,6 +274,10 @@ esac
     assert_eq!(
         nu.eval(state),
         json!(["gone", "none", true, "kept", 0, ["zero", "mise", "prompt"]])
+    );
+    assert_eq!(
+        nu.eval(r#"scope commands | where name == "wave twice" | length"#),
+        json!(0)
     );
     assert_eq!(
         nu.eval("pwd"),

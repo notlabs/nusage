@@ -6,7 +6,7 @@ def "nus decoded-strict" [
     decode: closure
     --lines
 ]: nothing -> any {
-    if (which "nus validate" | where type == plugin | is-not-empty) {
+    if (plugin list --engine | any {|p| "nus validate" in $p.commands.name }) {
         let findings = try {
             if $lines {
                 $text | nus validate --schema-json $schema --lines -

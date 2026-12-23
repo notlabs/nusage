@@ -26,6 +26,7 @@ mod mise_output;
 mod modules;
 mod nu;
 mod observe;
+mod packages;
 mod plan;
 pub mod plugin_cmd;
 mod prelude;
@@ -36,6 +37,7 @@ mod shim;
 mod switch_overlay;
 mod task;
 mod task_surface;
+mod trace;
 mod validate;
 
 use std::path::{Path, PathBuf};
@@ -56,6 +58,8 @@ pub use nusage_nu::plan::{
 pub use nusage_spec::{SpecContext, SuppliedTaskType, SuppliedTemplate};
 pub use observe::OBSERVE_EVENT_SCHEMA_VERSION;
 pub use plan::{PlanOptions, parse_context_json, plan};
+#[cfg(unix)]
+pub use trace::{WITNESS, witness};
 pub use validate::validate;
 
 pub use nusage_spec::Diagnostic;
@@ -124,7 +128,7 @@ fn render(
         Source::Binary if tree.protocol.is_some() => {
             protocol::module(&tree, completion_spec, &base)
         }
-        Source::Binary => binary::module(&tree, completion_spec),
+        Source::Binary => binary::module(&tree, &assembled.spec, completion_spec),
     }
     .map_err(|err| Diagnostic::new(source, err.to_string()))?;
     let text = nusage_nu::print(&module);

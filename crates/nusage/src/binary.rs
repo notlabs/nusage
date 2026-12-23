@@ -10,20 +10,37 @@ use nusage_model::{
     StructuredInput,
 };
 use nusage_nu::{
-    CommandName, Def, Expr, Ident, Infix, Item, Module, Param as NuParam, Params, Stmt,
-    SyntaxError, Type, word,
+    Attr, CommandName, Def, Expr, FlagName, Ident, Infix, Item, Module, Param as NuParam, Params,
+    Stmt, SyntaxError, Type, word,
 };
 
-use crate::common::{SPEC_COMPLETER, Target, attr_usage_alias, doc_of, nu_params, usage_attrs};
+use nusage_spec::forward::Forward;
+
+use crate::common::{
+    SPEC_COMPLETER, Target, aliases, attr_usage_alias, doc_of, nu_params, usage_attrs,
+};
 
 /// The fixed helpers every binary and service module carries.
 pub(crate) const HELPERS: &str = include_str!("binary-helpers.nu");
+/// The helper that runs a command whose output a wrapper decodes, so that its error is what the command printed.
+pub(crate) const OUTPUT_HELPERS: &str = include_str!("output-helpers.nu");
 /// The helper that holds a failed decode to the output's schema, carried when a wrapper decodes a JSON document that has one.
 pub(crate) const DECODED: &str = include_str!("binary-decoded.nu");
 /// Strict schema validation helper carried when a command declaring `nusage-error` validates success or error payloads so schema mismatches always raise `Defect`.
 pub(crate) const RESULT_HELPERS: &str = include_str!("result-helpers.nu");
 /// Strict stdin schema validation helper carried when a command declares a schema-backed `nusage-input` contract.
 pub(crate) const INPUT_HELPERS: &str = include_str!("input-helpers.nu");
+
+/// Whether the wrapper collects the command's output before decoding it, and so can report what a failed command printed.
+/// JSON Lines without a schema are decoded as they arrive, which a caller following a running command relies on.
+/// A text command keeps the terminal for its colors, pager and prompts, and declared errors read stderr themselves.
+fn collects_output(command: &Command) -> bool {
+    !command.has_errors()
+        && command
+            .structured
+            .as_ref()
+            .is_some_and(|s| s.schema.is_some() || s.framing != Framing::Jsonl)
+}
 
 pub(crate) fn needs_decoded(tree: &CommandTree) -> bool {
     tree.commands.iter().any(|command| {
@@ -84,10 +101,17 @@ pub fn needs_spec(tree: &CommandTree) -> bool {
 }
 
 /// The module for a binary: the helpers, the completer when a parameter wants one, then a wrapper per command.
-pub fn module(tree: &CommandTree, spec: Option<CompletionSpec>) -> Result<Module, SyntaxError> {
+pub fn module(
+    tree: &CommandTree,
+    declared: &usage::Spec,
+    spec: Option<CompletionSpec>,
+) -> Result<Module, SyntaxError> {
     let mut items = vec![Item::Verbatim(HELPERS.to_string())];
     if let Some(spec) = spec {
         items.push(Item::Verbatim(spec_completer(&tree.bin, spec)));
+    }
+    if tree.commands.iter().any(collects_output) {
+        items.push(Item::Verbatim(OUTPUT_HELPERS.to_string()));
     }
     if needs_decoded(tree) {
         items.push(Item::Verbatim(DECODED.to_string()));
@@ -99,9 +123,16 @@ pub fn module(tree: &CommandTree, spec: Option<CompletionSpec>) -> Result<Module
         items.push(Item::Verbatim(INPUT_HELPERS.to_string()));
     }
     for command in &tree.commands {
-        let def = wrapper(tree, command)
-            .map_err(|err| SyntaxError(format!("`{} {}`: {err}", tree.bin, command.path)))?;
+        let def = if forwards(tree, command) {
+            forwarder(tree, declared, command)
+        } else {
+            wrapper(tree, command)
+        };
+        let def =
+            def.map_err(|err| SyntaxError(format!("`{} {}`: {err}", tree.bin, command.path)))?;
+        let aliases = aliases(tree, command, &def.name)?;
         items.push(Item::Def(def));
+        items.extend(aliases);
     }
     Ok(Module {
         preamble: vec![attr_usage_alias()?],
@@ -129,6 +160,109 @@ def "{SPEC_COMPLETER}" [place: record, buffer: string] {{
         candidates = include_str!("binary-complete.nu"),
         bin = word(bin),
     )
+}
+
+/// Whether the root hands words the module does not define to the binary: `jj --version`, a hidden command, or an alias from the user's own config.
+/// Only a root that selects a command does.
+/// One with arguments, input, a decoded output or declared errors is a command of its own, which checks its call.
+/// The spec's `unknown_flags` does not matter here, since it says what the binary does with a word it does not know.
+fn forwards(tree: &CommandTree, command: &Command) -> bool {
+    command.path.is_root()
+        && (tree.commands.len() > 1 || command.usage.external_subcommand)
+        && command.positionals.is_empty()
+        && command.usage.clause.is_none()
+        && command.structured.is_none()
+        && command.input.is_none()
+        && !command.has_errors()
+}
+
+/// `def --wrapped main [...rest, --repository: path] { ^jj ...(nus argv [] {--repository: $repository}) ...$rest }`.
+/// Only the global flags are parameters, because they mean the same before a command and after it.
+/// A flag of the root alone stays where the caller put it: `git -p log` pages, and `git log -p` shows patches.
+fn forwarder(
+    tree: &CommandTree,
+    declared: &usage::Spec,
+    command: &Command,
+) -> Result<Def, SyntaxError> {
+    let mut command = command.clone();
+    command.flags.retain(|flag| match &flag.usage {
+        Some(ParamUsage::Flag(flag)) => flag.global,
+        _ => false,
+    });
+    let mut taken = command.flags.iter().map(|flag| flag.var.clone()).collect();
+    let rest = Ident::new(nusage_model::disambiguate_var("rest", &mut taken))?;
+    let (mut params, argv) = params_and_argv(&command, Target::Binary)?;
+    params.insert(
+        0,
+        NuParam::Words {
+            name: rest.clone(),
+            doc: Some(format!("Anything else `{}` accepts", tree.bin)),
+        },
+    );
+    let mut args = Vec::new();
+    if !command.flags.is_empty() {
+        args.push(Expr::Spread(Box::new(argv)));
+    }
+    args.push(Expr::Spread(Box::new(Expr::Var(rest))));
+    let mut attrs = usage_attrs(&command)?;
+    if !command.usage.external_subcommand {
+        attrs.push(Attr {
+            name: FlagName::new("usage")?,
+            args: vec![
+                Forward {
+                    bin: tree.bin.clone(),
+                    words: undefined_words(declared),
+                }
+                .attr_text(),
+            ],
+        });
+    }
+    Ok(Def {
+        export: true,
+        doc: doc_of(&command),
+        attrs,
+        name: CommandName::new("main")?,
+        params: Params::new(params)?,
+        // As an external: input, output and both streams are the binary's.
+        io: None,
+        body: vec![Stmt::Pipeline(vec![Expr::External {
+            name: tree.bin.clone(),
+            args,
+        }])],
+    })
+}
+
+/// The words that the spec accepts after the binary's name and the module does not define: usage's own flags and `help`, the root's flags and hidden commands.
+/// `nus check` lets them through and reports any other.
+fn undefined_words(spec: &usage::Spec) -> Vec<String> {
+    let root = &spec.cmd;
+    let mut words = Vec::new();
+    if spec.disable_help != Some(true) {
+        if !root.disable_help_flag {
+            words.extend(["--help".to_string(), "-h".to_string()]);
+        }
+        if !root.disable_help_subcommand {
+            words.push("help".to_string());
+        }
+    }
+    if (spec.version.is_some() || spec.long_version.is_some()) && !root.disable_version_flag {
+        words.extend(["--version".to_string(), "-V".to_string()]);
+    }
+    for flag in root.flags.iter().filter(|flag| !flag.global || flag.hide) {
+        let longs = flag.long.iter().chain(&flag.hidden_aliases);
+        words.extend(longs.map(|long| format!("--{long}")));
+        let shorts = flag.short.iter().chain(&flag.hidden_short_aliases);
+        words.extend(shorts.map(|short| format!("-{short}")));
+        words.extend(flag.negate.clone());
+    }
+    for hidden in root.subcommands.values().filter(|cmd| cmd.hide) {
+        words.push(hidden.name.clone());
+        let aliases = hidden.aliases.iter().chain(&hidden.hidden_aliases);
+        words.extend(aliases.cloned());
+    }
+    let mut seen = std::collections::HashSet::new();
+    words.retain(|word| seen.insert(word.clone()));
+    words
 }
 
 fn wrapper(tree: &CommandTree, command: &Command) -> Result<Def, SyntaxError> {
@@ -242,6 +376,18 @@ fn wrapper(tree: &CommandTree, command: &Command) -> Result<Def, SyntaxError> {
             arms,
         }]));
     } else {
+        let run_expr = if collects_output(command) {
+            let run = match run_expr {
+                Expr::Group(run) => run,
+                run => Box::new(run),
+            };
+            call(
+                "nus output",
+                vec![Expr::Str(tree.bin.clone()), Expr::Closure(run)],
+            )?
+        } else {
+            run_expr
+        };
         // Then `| from json | into datetime at` for a structured output. An output with a
         // schema is decoded by `nus decoded`, which holds the output to the schema when
         // decoding fails, line by line for JSON lines.
@@ -634,11 +780,20 @@ fn row_field(section: &str, param: &Param) -> Expr {
 
 /// A flag's value as `nus argv` takes it.
 /// The helper spells a flag by its value's type, an `int` as a count and a `bool` as a switch, so a valued flag of a type other than text goes as the list of its value, empty when absent, which it spells `--flag value`.
+/// A repeatable one goes as the list of its values, whether the caller gave one or a list.
 fn flag_value(param: &Param, var: Expr) -> Result<Expr, SyntaxError> {
-    if param.kind != ParamKind::Valued || matches!(param.ty.as_str(), "string" | "path") {
+    if matches!(param.ty.as_str(), "string" | "path") {
         return Ok(var);
     }
-    single_value(var)
+    match param.kind {
+        ParamKind::Valued => single_value(var),
+        ParamKind::Repeated => Ok(Expr::Group(Box::new(Expr::Pipeline(vec![
+            Expr::List(vec![var]),
+            call("flatten", vec![])?,
+            call("compact", vec![])?,
+        ])))),
+        _ => Ok(var),
+    }
 }
 
 fn single_value(var: Expr) -> Result<Expr, SyntaxError> {

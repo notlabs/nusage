@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use graphql_parser::query as gql_query;
 use graphql_parser::schema as gql_schema;
 use nusage_spec::emit::{
-    Node, OutputBundle, kebab_case, one_line, parse_header, render_nodes,
+    Node, OutputBundle, auth_requirements, kebab_case, one_line, parse_header, render_nodes,
     unique_name as unique_flag_name,
 };
 use serde::Deserialize;
@@ -866,7 +866,7 @@ fn transform_schema(schema: &Schema, options: &Options) -> Result<Transformed, E
         }
     }
 
-    let mut overlay_nodes = build_auth_requirements(&bin, &options.auths);
+    let mut overlay_nodes = auth_requirements(&bin, "GraphQL", &options.auths);
     let mut schemas = BTreeMap::new();
     let mut used_names = BTreeSet::new();
 
@@ -1008,50 +1008,6 @@ fn transform_schema(schema: &Schema, options: &Options) -> Result<Transformed, E
         overlay: (!overlay_nodes.is_empty()).then(|| render_nodes(&overlay_nodes)),
         schemas,
     })
-}
-
-fn build_auth_requirements(bin: &str, auths: &[String]) -> Vec<Node> {
-    let prefix = bin.to_ascii_uppercase().replace('-', "_");
-    let mut needs_token = false;
-    let mut needs_basic = false;
-    for auth in auths {
-        let kind = auth
-            .split_once(':')
-            .map(|(k, _)| k)
-            .unwrap_or(auth.as_str());
-        match kind {
-            "bearer" | "header" | "query" => needs_token = true,
-            "basic" => needs_basic = true,
-            _ => {}
-        }
-    }
-    let mut nodes = Vec::new();
-    if needs_token {
-        nodes.push(
-            Node::new("nusage-require")
-                .arg(format!("credential:{bin}"))
-                .prop("env", format!("{prefix}_TOKEN"))
-                .flag("secret")
-                .prop("help", format!("{bin} GraphQL authentication token")),
-        );
-    }
-    if needs_basic {
-        let cap = if needs_token {
-            format!("credential:{bin}:basic")
-        } else {
-            format!("credential:{bin}")
-        };
-        nodes.push(
-            Node::new("nusage-require")
-                .arg(cap)
-                .prop("env", format!("{prefix}_USER"))
-                .prop(
-                    "help",
-                    format!("{bin} GraphQL basic authentication username"),
-                ),
-        );
-    }
-    nodes
 }
 
 fn effect_overlay_cmd(cmd_name: &str, effect: &str) -> Node {

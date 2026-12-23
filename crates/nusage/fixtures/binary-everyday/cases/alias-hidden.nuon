@@ -1,0 +1,8 @@
+# A hidden alias is left out of help and still names the command.
+{
+    cmd: [bookmark, list],
+    invoke: "repo bookmark ls",
+    argv: [bookmark, list, --json],
+    stdout: "[]",
+    output: [],
+}

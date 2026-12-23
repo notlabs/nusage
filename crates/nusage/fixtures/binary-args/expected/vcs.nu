@@ -52,6 +52,47 @@ def "nus flag-words" []: record -> list<string> {
     } | flatten
 }
 
+# Run a command for its output, and fail with what the command said when it fails.
+# Nushell's own error has only the exit code, since stderr went to the terminal. Here
+# `tee` shows stderr as it arrives and `complete` keeps a copy for the error.
+def "nus output" [
+    command: string  # The command as an error names it.
+    run: closure
+]: any -> any {
+    # At a prompt the person sees stderr, so the command keeps the terminal for its colors and
+    # progress bars, and a failure is Nushell's own error.
+    if $nu.is-interactive {
+        let out = do $run
+        $out
+    } else {
+        let ran = do $run | tee --stderr { print --stderr --raw --no-newline } | complete
+        if $ran.exit_code != 0 { nus failed $command $ran }
+        # A captured external loses its last newline, as in `let text = ^command`.
+        if ($ran.stdout | describe) == string {
+            $ran.stdout | str replace --regex '\r?\n\z' ""
+        } else {
+            $ran.stdout
+        }
+    }
+}
+
+# The error of a command that `complete` collected: what it said on stderr, and its exit code
+# in `$err.details.code`, as only Nushell's own error for an external can have an `exit_code`.
+def "nus failed" [command: string, ran: record]: nothing -> error {
+    let said = $ran.stderr | ansi strip | str trim
+    let why = if $ran.exit_code < 0 {
+        $"`($command)` was stopped by signal (0 - $ran.exit_code)"
+    } else {
+        $"`($command)` exited with code ($ran.exit_code)"
+    }
+    let code = $"nus::exit::($ran.exit_code)"
+    error make --unspanned (if ($said | is-empty) {
+        {msg: $why, code: $code}
+    } else {
+        {msg: $said, code: $code, help: $why}
+    })
+}
+
 # A binary's output decoded as the module's closure decodes it. When that fails and
 # `nu_plugin_nus` is loaded or `nus` is on PATH, the output is held to the schema the spec
 # declares, line by line with `--lines`, so the error names what does not match it rather
@@ -68,7 +109,7 @@ def "nus decoded" [
     try {
         $text | do $decode
     } catch {|err|
-        if (which "nus validate" | where type == plugin | is-not-empty) {
+        if (plugin list --engine | any {|p| "nus validate" in $p.commands.name }) {
             let findings = try {
                 if $lines {
                     $text | nus validate --schema-json $schema --lines -
@@ -119,10 +160,12 @@ def "nus decoded" [
 
 # A version control system whose JSON is a template's, as jj's is
 @usage 'flag "-R --repository <REPOSITORY>" help="Where to work" global=#true'
-export def main [
+@usage 'nusage-forward "--help" "-h" "help" bin="vcs"'
+export def --wrapped main [
+    ...rest,                    # Anything else `vcs` accepts
     --repository (-R): string,  # Where to work
-]: nothing -> string {
-    ^vcs ...(nus argv [] {--repository: $repository})
+] {
+    ^vcs ...(nus argv [] {--repository: $repository}) ...$rest
 }
 
 # Show revisions
@@ -136,12 +179,12 @@ export def main [
         schema #"{"type": "object", "required": ["commit_id", "author"], "properties": {"commit_id": {"type": "string"}, "author": {"type": "object", "required": ["name", "timestamp"], "properties": {"name": {"type": "string"}, "timestamp": {"type": "string", "format": "date-time"}}}}}"#
     }'
 export def "vcs log" [
-    ...filesets: string,            # Only revisions touching these
-    --repository (-R): string,      # Where to work
-    --revision (-r): list<string>,  # Which revisions to show
-    --limit (-n): int,              # At most this many revisions
+    ...filesets: string,                           # Only revisions touching these
+    --repository (-R): string,                     # Where to work
+    --revision (-r): oneof<string, list<string>>,  # Which revisions to show
+    --limit (-n): int,                             # At most this many revisions
 ]: nothing -> table<commit_id: string, author: record<name: string, timestamp: datetime>> {
-    let text = ^vcs log --no-graph --template "json(self) ++ \"\\n\"" ...(nus argv [...$filesets] {--repository: $repository, --revision: $revision, --limit: ([$limit] | compact)})
+    let text = nus output vcs { ^vcs log --no-graph --template "json(self) ++ \"\\n\"" ...(nus argv [...$filesets] {--repository: $repository, --revision: $revision, --limit: ([$limit] | compact)}) }
     nus decoded $text "{\"type\":\"object\",\"required\":[\"commit_id\",\"author\"],\"properties\":{\"commit_id\":{\"type\":\"string\"},\"author\":{\"type\":\"object\",\"required\":[\"name\",\"timestamp\"],\"properties\":{\"name\":{\"type\":\"string\"},\"timestamp\":{\"type\":\"string\",\"format\":\"date-time\"}}}}}" { from json --objects | each --keep-empty { into datetime author.timestamp } } --lines
 }
 
@@ -154,6 +197,6 @@ export def "vcs log" [
 export def "vcs evolog" [
     --repository (-R): string,  # Where to work
 ]: nothing -> table<commit_id: string, operation: oneof<record<time: record<start: datetime>>, nothing>> {
-    let text = ^vcs evolog --no-graph --template "json(self) ++ \"\\n\"" ...(nus argv [] {--repository: $repository})
+    let text = nus output vcs { ^vcs evolog --no-graph --template "json(self) ++ \"\\n\"" ...(nus argv [] {--repository: $repository}) }
     nus decoded $text "{\"type\":\"object\",\"required\":[\"commit_id\",\"operation\"],\"properties\":{\"commit_id\":{\"type\":\"string\"},\"operation\":{\"anyOf\":[{\"type\":\"object\",\"required\":[\"time\"],\"properties\":{\"time\":{\"type\":\"object\",\"required\":[\"start\"],\"properties\":{\"start\":{\"type\":\"string\",\"format\":\"date-time\"}}}}},{\"type\":\"null\"}]}}}" { from json --objects | each --keep-empty { update operation {|row| if $row.operation == null { null } else { $row.operation | into datetime time.start } } } } --lines
 }

@@ -15,4 +15,6 @@ Use `clap_spec::main` for static commands.
 The [JJ extractor](jj/src/main.rs) uses `main_with` to attach a Usage completer to each argument with a Clap provider.
 JJ supplies the live values and descriptions on Tab.
 The Fish protocol is a tab-separated output format and requires no Fish installation.
+The extractor also adds the aliases of JJ's built-in config, such as `jj st`.
+The user's own are left out, since a spec is shared.
 Keep local adjustments in overlays so the base spec can be regenerated.

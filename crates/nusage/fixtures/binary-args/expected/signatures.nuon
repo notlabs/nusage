@@ -1,15 +1,17 @@
 [
   [name,         signatures,                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      attributes];
   [vcs,          {
-      nothing: [
-        [parameter_name, parameter_type, syntax_shape, is_optional, short_flag, description,     completion, parameter_default];
-        [null,           input,          nothing,      false,       null,       null,            null,       null],
-        [repository,     named,          string,       true,        R,          "Where to work", null,       null],
-        [null,           output,         string,       false,       null,       null,            null,       null]
+      any: [
+        [parameter_name, parameter_type, syntax_shape,      is_optional, short_flag, description,                   completion, parameter_default];
+        [null,           input,          any,               false,       null,       null,                          null,       null],
+        ["",             rest,           external-argument, true,        null,       "Anything else `vcs` accepts", null,       null],
+        [repository,     named,          string,            true,        R,          "Where to work",               null,       null],
+        [null,           output,         any,               false,       null,       null,                          null,       null]
       ]
-    },                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    [
+    },                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     [
       [name,  value];
-      [usage, "flag \"-R --repository <REPOSITORY>\" help=\"Where to work\" global=#true"]
+      [usage, "flag \"-R --repository <REPOSITORY>\" help=\"Where to work\" global=#true"],
+      [usage, "nusage-forward \"--help\" \"-h\" \"help\" bin=\"vcs\""]
     ]],
   ["vcs evolog", {
       nothing: [
@@ -32,7 +34,7 @@
         [null,           input,          nothing,                                                                       false,       null,       null,                            null,       null],
         [filesets,       rest,           string,                                                                        true,        null,       "Only revisions touching these", null,       null],
         [repository,     named,          string,                                                                        true,        R,          "Where to work",                 null,       null],
-        [revision,       named,          list<string>,                                                                  true,        r,          "Which revisions to show",       null,       null],
+        [revision,       named,          "oneof<string, list<string>>",                                                 true,        r,          "Which revisions to show",       null,       null],
         [limit,          named,          int,                                                                           true,        n,          "At most this many revisions",   null,       null],
         [null,           output,         "table<commit_id: string, author: record<name: string, timestamp: datetime>>", false,       null,       null,                            null,       null]
       ]

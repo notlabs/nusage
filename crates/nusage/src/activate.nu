@@ -9,7 +9,7 @@
 # bootstrap` does. Its own commands stay in the module.
 #
 # The environment mise resolves for the working directory and `MISE_ENV` is an overlay,
-# `mise-<n>`, and the typed commands of the packages it names, `NUS_MODULES`, another,
+# `mise-<n>`, and the typed commands of its packages, and of `NUS_MODULES`, another,
 # `nus-<n>`. Before each prompt a hook checks whether `PWD`, `MISE_ENV`, or relevant mise
 # config/lockfiles changed and, when they did, asks mise for the environment and hides the
 # overlays of the last one and uses those of this one, so the line after a `cd` has the
@@ -345,7 +345,7 @@ def nus-overlays [dir: path]: nothing -> bool {
     let prompt = $dir | path join prompt.nu
     let prompt_wrapper_flag = $dir | path join prompt-has-wrapper
     let prev_has_wrapper = (try { open --raw $prompt_wrapper_flag } catch { "" }) == "1"
-    let has_plugin = (which "nus mise-output" | where type == plugin | is-not-empty)
+    let has_plugin = (plugin list --engine | any {|p| "nus mise-output" in $p.commands.name })
     let can_wrap_now = $has_plugin or ((with-env {PATH: $pstate.cur_path} {
         which --all nus | where type == external | get path.0?
     }) != null)
@@ -411,13 +411,17 @@ def nus-overlays [dir: path]: nothing -> bool {
         which --all nus | where type == external | get path.0?
     }
     mut modules_ok = true
-    let packages = if "NUS_MODULES" in $vars {
+    # A package has its programs in a `.mise-bins`, and `nus modules` finds those with a module.
+    let installed = $nus != null and ($final_path | any {|dir| ($dir | path basename) == ".mise-bins" })
+    let packages = if "NUS_MODULES" in $vars or $installed {
         if $nus == null {
             print --stderr "nus: the environment names packages, and nus is not on its PATH"
             $modules_ok = false
             ""
         } else {
-            let mod_res = with-env $vars { ^$nus modules | complete }
+            # Not the modules of the environment this shell is still in.
+            let mod_env = {NUS_MODULES: null, NUS_TOOLS: null} | merge $vars
+            let mod_res = with-env $mod_env { ^$nus modules | complete }
             if $mod_res.exit_code != 0 {
                 let why = $mod_res.stderr | str trim
                 if ($why | is-not-empty) {

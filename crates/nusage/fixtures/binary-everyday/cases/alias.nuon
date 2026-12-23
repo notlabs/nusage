@@ -1,0 +1,8 @@
+# An alias at each level of the path, with the output type of the full name.
+{
+    cmd: [bookmark, list],
+    invoke: "repo b l",
+    argv: [bookmark, list, --json],
+    stdout: "[{\"name\": \"main\", \"at\": \"2026-10-28T21:31:02Z\"}]",
+    output: [[name, at]; [main, 2026-10-28T21:31:02+00:00]],
+}

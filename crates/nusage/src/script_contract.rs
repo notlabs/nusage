@@ -107,7 +107,7 @@ impl SchemaRunner {
             _ => "$__nusage_chk.stdout",
         };
         format!(
-            "(if (which \"nus schema-value\" | where type == plugin | is-not-empty) {{ {plugin_cmd} }} else {{ let __nusage_chk = ({cli_pipe_input} | {cli_cmd} | complete); if $__nusage_chk.exit_code != 0 {{ error make --unspanned {{msg: ($__nusage_chk.stderr | str trim)}} }}; {cli_out} }})"
+            "(if (plugin list --engine | any {{|p| \"nus schema-value\" in $p.commands.name }}) {{ {plugin_cmd} }} else {{ let __nusage_chk = ({cli_pipe_input} | {cli_cmd} | complete); if $__nusage_chk.exit_code != 0 {{ error make --unspanned {{msg: ($__nusage_chk.stderr | str trim)}} }}; {cli_out} }})"
         )
     }
 }

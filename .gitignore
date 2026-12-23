@@ -8,3 +8,4 @@ target
 
 /.mise/conf.d/_projects.toml
 /crates/*/.mise/conf.d/_cargo.toml
+packages/*/dist

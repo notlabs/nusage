@@ -957,6 +957,14 @@ fn walk_call(
         push_requirement(&mut state.requirements, req);
     }
 
+    // A closure written in the call was walked with the arguments. One from elsewhere is as unknown as for `do`.
+    if ctx.prog.runs_its_closure(call.decl_id)
+        && let Some(step) = call.positional_iter().nth(1)
+        && matches!(step.expr, Expr::Closure(_))
+    {
+        return;
+    }
+
     // If custom user `def` (local or imported module helper), traverse its body transitively.
     if let Some(bid) = decl.block_id() {
         if ctx.visiting.insert(call.decl_id) {

@@ -7,6 +7,7 @@
 
 mod calls;
 mod check;
+mod entry;
 mod literal;
 pub mod plan;
 mod printer;
@@ -15,10 +16,11 @@ mod syntax;
 pub use calls::{ScriptCall, Word, script_calls, script_calls_with_lib_dirs};
 pub use check::{
     Decl, DeclArg, DeclFlag, Handler, ScriptBindings, ScriptCheckError, TaskExports,
-    UsageCheckFields, check_module, check_script_syntax, handlers, handlers_with_texts,
+    UsageCheckFields, can_alias, check_module, check_script_syntax, handlers, handlers_with_texts,
     main_takes_arg, reserved_variable, script_bindings, script_bindings_at,
     script_bindings_at_with_lib_dirs, signatures, task_exports,
 };
+pub use entry::{ScriptEntry, script_entry_at};
 pub use literal::{Value, check_default, default_text, nuon, try_default_text, try_nuon};
-pub use printer::{print, print_line};
+pub use printer::{one_line, print, print_line};
 pub use syntax::*;

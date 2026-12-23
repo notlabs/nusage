@@ -15,32 +15,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Call scripts and Mise tasks from TypeScript with typed arguments, output and errors, or build forms for them, with the Effect client in `effect/`.
 - Read the JSON Schema of each parameter, input, output and declared error in `nus model --json`. The `model`, `inspect` and `observe` reports carry a `schema_version`.
 - Mark the variable of a `nusage-require` as a secret with `secret=#true`. Generated OpenAPI, GraphQL and OpenRPC clients mark their token.
+- Call a generated CLI command by any alias in its spec, such as `jj st` or `jj b l`, with the flags and types of the full name.
+- Give a repeatable flag of a generated CLI command one value, as in `jj describe -m hello`. A list still works.
+- `nus check` reports a repeatable flag given twice, because Nushell keeps only the last value.
 - Pass `--mise` to `nus model`, `explain` and `plan` for a task that shares its name with a file, and `--context` to `nus inspect`.
 - `nus plan` counts the secrets that Mise grants a task as supplied, for its script and the scripts that one calls. The report has them in `provided_capabilities`, as `env:NAME`.
+- Trace scripts and the requests of generated HTTP clients with OpenTelemetry. Set `OTEL_EXPORTER_OTLP_ENDPOINT` to turn it on. Each run of a script is a span with its exit code, and each request is one with its method, route and status. The values of arguments, headers, bodies and queries are never recorded.
+- Put a step of a script in the trace with `with-span "jj log" { jj log }`.
+- A generated HTTP client passes the trace in `TRACEPARENT` on to the service, in the `traceparent` header. Generate the client again to get this and its spans. Set `OTEL_PROPAGATORS=none` to leave the header out.
 - `nus check` finds a flag or argument whose `env=` names a secret that a task gets in `mise.toml`. It lists the Mise tasks for that, once, and only if a parameter has an `env=`.
+- Scripts get the typed commands of an installed package without naming its module in `NUS_MODULES`. A package is a program and its Nushell module, released with Packslip for Mise. The first is `jj`.
 
 ### Changed
 
+- A generated CLI with subcommands passes what it doesn't define to the real tool, such as `jj --version` or an alias from the user's config. `nus check` still reports a misspelled command in a script.
+- When a generated CLI command with decoded output fails, the caught error's message is what the tool printed to stderr, and `$err.details.code` has the exit code, as in `nus::exit::23`. A `nus` script that doesn't catch it still exits with the tool's exit code. In plain `nu`, it now exits with 1.
+- The same goes for `mise run` of a task with a declared output, other than text. Its stderr still shows while it runs.
+- At a prompt, both keep the terminal for colors and progress bars, and fail with Nushell's own error. A task with declared errors is the exception, as its error arrives on stderr.
+- Generated modules have to be written again to get these changes. `nus check <spec> <module>` reports a module without its aliases.
 - A missing mount output in `nus explain` now produces a pending diagnostic. Check `valid` in the report before using the binding.
 - `--capability env:NAME` in `nus plan` also supplies a requirement with another name and `env="NAME"`. Two requirements with the same name and different variables are listed separately.
 - Built-in `nus` commands and aliases take precedence over local filenames. Use an explicit path to run a script with the same name.
 - **Breaking:** a script no longer runs when the `env=` of a flag or argument names a secret, as other users of the machine can list its value. Remove the `env=` and read the variable from `$env`. A secret is a key in `#MISE secrets=[…]`, an `#MISE env=` value that Mise redacts, or the variable of a `nusage-require` with `secret=#true`.
 - `nus mcp`, `nus rpc` and `nus ws` send a request straight to a bridge that is already running, instead of checking Pitchfork and the bridge first. If the bridge is gone, a new one starts and gets the request. A tool call, message or other request that may already have run is reported as failed and is never sent twice.
 - Requests to bridges no longer go through `HTTP_PROXY`.
+- Each platform has its own series of releases. Linux x86_64 keeps `v0.3.0`, and the others are named like `windows-x64/v0.3.0`. If your `mise.toml` has nusage with `version_prefix = "v"`, copy the entry for your platform from `share/nusage.toml`.
 - `nus mcp` keeps its connections to HTTP servers on this machine open between requests.
 - While Pitchfork is not running, `sessions` and `close` of `nus mcp`, `nus rpc` and `nus ws` also cover the bridges that still run.
 - `nus rpc notify` without a bridge waits up to two seconds for the server to act on the message, instead of killing it at once.
+- A request of a generated HTTP client may take 30 seconds, including the download of the answer. Set `<SERVICE>_TIMEOUT` to change that, for example `PETSTORE_TIMEOUT=10min`, or to `0sec` for no limit. Generate the client again to get this and the fixes of HTTP clients below.
 
 ### Fixed
 
+- `mise run` in a script fails when Mise skips a task with a declared output, instead of returning `null`. With `cache = { enabled = true }` on the task, it returns the cached result.
+- When a dependency's output makes the result of `mise run` unreadable, the error names the other tasks that ran and says how to keep their output apart.
+- When the output of `mise run` doesn't fit its schema, the caught error says what is wrong, instead of only printing it.
+- Input piped to `mise run` in a script reaches the task.
+- Scripts no longer search `PATH` for the plugin, which was slow under WSL.
 - In the plugin, `nus ws recv`, `nus rpc events` and `nus rpc wait-event` accept their number flags, such as `--count` and `--limit`. They used to fail with "Can't convert to int".
 - On Windows, `nus` and `nus observe` pass on the exit code of a script unchanged. A crash, such as an access violation, used to count as a success with exit code 0, and every code above 255 became 255.
 - On Windows, `nus observe` ends when the script does, as on Linux. It used to wait for every program that the script left running. Those keep running now. A timeout, Ctrl-C and ending the observer still stop everything that the script started.
+- On Windows, a script that is started without input, from `NUL` or with `nus observe --stdin-null`, gets none, as on Linux. It used to get an empty string, and a missing `required=#true` input was reported as an empty pipe.
 - On Windows, `nus` starts Nushell in a Mise environment with `[wrappers.nu]`. It used to start the wrapper that Mise makes for it, which fails outside of the project.
-- On Windows, `$in` is nothing in a script that is run without input, as on Linux. It used to be an empty string, and a missing required input was not reported.
 - `nus generate` accepts what `nus extract mcp` and `nus extract proto` write with `--auth`. It used to fail with "unknown property `name`". Tokens and passwords are marked as secrets.
+- Generated OpenAPI, GraphQL and OpenRPC clients with basic authentication also list the variable of the password as a requirement, marked as a secret. They used to list only the one of the username.
 - A script that declares errors or a typed output no longer waits for its input to be closed when it does not read it. The same goes for a script that calls one, and for generated modules once you generate them again.
 - On Windows, calls to a stdio server, such as `nus rpc call`, no longer fail while Pitchfork runs. `nus` keeps the session in its own process there, as it cannot make the private files that a bridge needs. `NUSAGE_SUPERVISOR=pitchfork` still fails.
+- A request of a generated HTTP client that gets no answer fails with the method, the URL and the reason, instead of hanging or failing with "Type mismatch".
+- An answer that breaks off is an error in a generated HTTP client. It used to pass for an empty one.
+- The errors of a generated HTTP client no longer show the query of the URL, which holds the token of a service with `query` authentication, or a user and password in `<SERVICE>_URL`.
 
 ## [0.2.0](https://github.com/notlabs/nusage/compare/v0.1.1...v0.2.0) - 2026-12-17
 

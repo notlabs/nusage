@@ -11,6 +11,7 @@ pub mod effect;
 pub mod emit;
 mod error;
 pub mod errors;
+pub mod forward;
 mod header;
 pub mod http;
 pub mod input;

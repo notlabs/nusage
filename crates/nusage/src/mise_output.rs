@@ -23,12 +23,19 @@ pub(crate) struct MiseOutputPlan {
     pub pipeline: Option<String>,
     pub schema: Option<String>,
     pub typed_errors: bool,
+    /// The task that prints the output, by the name Mise's run report has for it.
+    pub task: String,
+    /// Whether Mise prints the task's last output again when it skips the task.
+    pub cached: bool,
+    /// Where the caller has Mise write its run report.
+    pub report: Option<PathBuf>,
 }
 
 pub(crate) fn module(nus: &Path) -> String {
     format!(
-        "const __nus_reader = {}\n{}",
+        "const __nus_reader = {}\n{}\n{}",
         json!(nus.to_string_lossy()),
+        crate::binary::OUTPUT_HELPERS,
         include_str!("mise-run.nu")
     )
 }
@@ -222,6 +229,14 @@ impl ResolvedTask {
     }
 }
 
+/// What `mise run` prints for a task: the output and errors of the task itself, or of the one a facade ends at.
+struct Contract {
+    output: Option<Structured>,
+    typed_errors: bool,
+    task: String,
+    cached: bool,
+}
+
 /// Negotiate output for a single task.
 /// Pass through runner modes with different output or discovery rules and leave syntax diagnostics to Mise.
 pub(crate) fn select(words: Vec<String>) -> Result<Option<MiseOutputPlan>, String> {
@@ -241,6 +256,12 @@ pub(crate) fn select_in(
     let mut cd_dir: Option<PathBuf> = None;
     let mut quiet = false;
     let mut skip_deps = false;
+    let var = |name: &str| match env {
+        Some(vars) => vars.get(name).cloned(),
+        None => std::env::var(name).ok(),
+    };
+    let mut report = var("MISE_TASK_REPORT_FILE").filter(|path| !path.is_empty());
+    let mut cache_mode = var("MISE_TASK_CACHE");
     let mut iter = words.iter().enumerate();
     let index = loop {
         let Some((index, word)) = iter.next() else {
@@ -318,8 +339,25 @@ pub(crate) fn select_in(
             | "--locked"
             | "-y"
             | "--yes" => (),
+            "--task-cache" | "--report-file" => {
+                let Some((_, value)) = iter.next() else {
+                    return Ok(None);
+                };
+                let kept = if word == "--report-file" {
+                    &mut report
+                } else {
+                    &mut cache_mode
+                };
+                *kept = Some(value.clone());
+            }
+            w if w.starts_with("--report-file=") => {
+                report = w.split_once('=').map(|(_, path)| path.to_string());
+            }
+            w if w.starts_with("--task-cache=") => {
+                cache_mode = w.split_once('=').map(|(_, mode)| mode.to_string());
+            }
             "-j" | "--jobs" | "-t" | "--tool" | "-s" | "--shell" | "--timeout" | "--retry"
-            | "--lock-timeout" | "--task-cache" | "--report-file" => {
+            | "--lock-timeout" => {
                 if iter.next().is_none() {
                     return Ok(None);
                 }
@@ -332,9 +370,7 @@ pub(crate) fn select_in(
                 || w.starts_with("--shell=")
                 || w.starts_with("--timeout=")
                 || w.starts_with("--retry=")
-                || w.starts_with("--lock-timeout=")
-                || w.starts_with("--task-cache=")
-                || w.starts_with("--report-file=") => {}
+                || w.starts_with("--lock-timeout=") => {}
             w if w.starts_with('-') => return Ok(None),
             _ => break index,
         }
@@ -347,40 +383,49 @@ pub(crate) fn select_in(
         None => cwd.to_path_buf(),
     };
     let root = root_buf.as_path();
-    let Ok((task, raw_usage)) =
-        task::query_with_usage_in(Path::new(&words[index]), cwd, &context_refs, env)
-    else {
+    let Ok(found) = task::query_in(Path::new(&words[index]), cwd, &context_refs, env) else {
         return Ok(None);
     };
+    let task = &found.task;
     let Some(resolved) =
-        ResolvedTask::resolve(&task, raw_usage.as_deref(), &words[index + 1..], root, env)?
+        ResolvedTask::resolve(task, found.usage.as_deref(), &words[index + 1..], root, env)?
     else {
         return Ok(None);
     };
 
-    let (output, typed_errors) = match resolved.output {
-        Some(output) => (Some(output), resolved.typed_errors),
+    let own = |output| Contract {
+        output,
+        typed_errors: resolved.typed_errors,
+        task: task.name.clone(),
+        cached: found.cached,
+    };
+    let contract = match resolved.output.clone() {
+        Some(output) => own(Some(output)),
         None if !skip_deps && resolved.effective_outputs.is_empty() => {
-            if let Some((dep_out, dep_err)) = resolve_depends_facade(
-                &task,
+            if let Some(end) = resolve_depends_facade(
+                task,
                 Some((&resolved.spec, &resolved.parsed)),
                 &context_refs,
                 cwd,
                 root,
                 env,
             )? {
-                (dep_out, resolved.typed_errors || dep_err)
+                Contract {
+                    typed_errors: resolved.typed_errors || end.typed_errors,
+                    ..end
+                }
             } else if resolved.typed_errors {
-                (None, true)
+                own(None)
             } else {
                 return Ok(None);
             }
         }
-        None if resolved.typed_errors => (None, true),
+        None if resolved.typed_errors => own(None),
         None => return Ok(None),
     };
+    let replays = !matches!(cache_mode.as_deref(), Some("off" | "write-only"));
 
-    let (format, objects, pipeline, schema, selector_args, output_name) = match output {
+    let (format, objects, pipeline, schema, selector_args, output_name) = match contract.output {
         Some(out) => match out.decoder {
             Decoder::From { format, objects } => (
                 Some(format),
@@ -503,7 +548,10 @@ pub(crate) fn select_in(
         objects,
         pipeline,
         schema,
-        typed_errors,
+        typed_errors: contract.typed_errors,
+        task: contract.task,
+        cached: contract.cached && replays,
+        report: report.map(|path| root.join(path)),
     }))
 }
 
@@ -584,7 +632,7 @@ fn parse_value_scalar(value: &ParseValue) -> Option<String> {
 }
 
 /// Follow a pure single-dependency `depends` facade across multi-step chains and simple `{{ usage.<key> }}` Tera templates.
-/// Resolves to the target task's already-active structured output (`args.is_empty()`) and typed-error contract.
+/// Resolves to the target task's name, already-active structured output (`args.is_empty()`) and typed errors.
 fn resolve_depends_facade(
     initial: &MiseTaskContext,
     initial_parse: Option<(&usage::Spec, &ParseOutput)>,
@@ -592,7 +640,7 @@ fn resolve_depends_facade(
     cwd: &Path,
     root: &Path,
     env: Option<&std::collections::BTreeMap<String, String>>,
-) -> Result<Option<(Option<Structured>, bool)>, String> {
+) -> Result<Option<Contract>, String> {
     let mut visited = BTreeSet::new();
     visited.insert(initial.name.clone());
     let mut current = initial.clone();
@@ -619,10 +667,19 @@ fn resolve_depends_facade(
         if name_has_tera || !visited.insert(dep_name.clone()) {
             return Ok(None);
         }
-        let Ok((dep_task, dep_raw_usage)) =
-            task::query_with_usage_in(Path::new(&dep_name), cwd, context, env)
+        let Ok(task::Resolved {
+            task: dep_task,
+            usage: dep_raw_usage,
+            cached,
+        }) = task::query_in(Path::new(&dep_name), cwd, context, env)
         else {
             return Ok(None);
+        };
+        let contract = |output, typed_errors| Contract {
+            output,
+            typed_errors,
+            task: dep_task.name.clone(),
+            cached,
         };
         if dep_task.name != dep_name && !visited.insert(dep_task.name.clone()) {
             return Ok(None);
@@ -639,10 +696,10 @@ fn resolve_depends_facade(
         }
 
         if args_have_tera {
-            if let Some(unconditional) =
+            if let Some((output, typed_errors)) =
                 ResolvedTask::unconditional_default(&dep_task, dep_raw_usage.as_deref(), root, env)?
             {
-                return Ok(Some(unconditional));
+                return Ok(Some(contract(output, typed_errors)));
             }
             // If `dep_task` itself declares no outputs and is another facade, keep walking without
             // bound args for the next hop.
@@ -657,7 +714,7 @@ fn resolve_depends_facade(
             if !dep_resolved.effective_outputs.is_empty() {
                 let output = dep_resolved.output.filter(|o| o.args.is_empty());
                 if output.is_some() || dep_resolved.typed_errors {
-                    return Ok(Some((output, dep_resolved.typed_errors)));
+                    return Ok(Some(contract(output, dep_resolved.typed_errors)));
                 }
                 // Explicit opaque/text output stops inheritance cleanly.
                 return Ok(None);
@@ -667,7 +724,7 @@ fn resolve_depends_facade(
                     || dep_task.file.is_some()
                     || dep_task.depends.len() != 1)
             {
-                return Ok(Some((None, true)));
+                return Ok(Some(contract(None, true)));
             }
             current_scalars = Some(extract_usage_scalars(&dep_resolved.parsed));
         } else {

@@ -10,16 +10,17 @@ use nusage_spec::Texts;
 
 use crate::binding::script_params;
 use crate::calls::{self, Paths};
-use crate::common::{Target, attr_usage_alias, doc_of, usage_attrs};
+use crate::common::{Target, aliases, attr_usage_alias, doc_of, usage_attrs};
 
 /// The module for a command tree, with `run` paths relative to `base`.
 pub fn module(tree: &CommandTree, base: &Path) -> Result<Module, SyntaxError> {
-    let items = tree
-        .commands
-        .iter()
-        .filter(|command| command.exported())
-        .map(|command| def(command, base).map(Item::Def))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut items = Vec::new();
+    for command in tree.commands.iter().filter(|command| command.exported()) {
+        let def = def(command, base)?;
+        let aliases = aliases(tree, command, &def.name)?;
+        items.push(Item::Def(def));
+        items.extend(aliases);
+    }
     Ok(Module {
         preamble: vec![attr_usage_alias()?],
         items,

@@ -117,7 +117,8 @@ Other programs tell the outcomes apart by exit code.
 | `a1` | 0 | The value inside `Ok`, on stdout |
 | `nope` | 3 | `{"_tag":"Err","error":{"_tag":"NotFound","data":{"id":"nope"}}}` on stderr |
 | No `<id>`, or `CATALOG_TOKEN` is not set | 2 | What to supply, on stderr |
-| Fails in a way it doesn't declare | 1 | Nushell's error, on stderr |
+| A program it runs fails, and it doesn't catch that | The program's | What the program printed, on stderr |
+| Fails in another way it doesn't declare | 1 | Nushell's error, on stderr |
 
 A requirement with `env=`, or one written `env:NAME`, is checked after the arguments and before the script runs.
 A script called by another is checked when it is called, and the caller fails with exit 1.
@@ -271,6 +272,68 @@ When the script ends by itself, the programs that it left running keep running. 
 If a detached process keeps a pipe open after cancellation, `finished.failure.output_incomplete` is true.
 The observer preserves each stream's bytes and leaves interpretation to the consumer.
 
+### Trace scripts and requests
+
+`nus` can send an [OpenTelemetry](https://opentelemetry.io/) trace of each script it runs.
+Name a collector to turn that on:
+
+```nu
+$env.OTEL_EXPORTER_OTLP_ENDPOINT = "http://127.0.0.1:4318"
+nus sync.nu
+```
+
+A trace has these spans:
+
+| Span | Name | Attributes |
+| --- | --- | --- |
+| The command that ran | The command in the Usage contract, such as `tool sync` | `process.exit.code`, `error.type` |
+| A request of a [generated HTTP client](#generated-http-clients) | The method and the route, such as `GET /pets/{petId}` | `http.request.method`, `url.template`, `server.address`, `server.port`, `http.response.status_code`, `error.type` |
+| A step in `with-span` | The name you give it | `error.type` |
+
+The values of arguments and flags, the environment, headers, bodies, the filled path, the query and the text of errors are never in a span.
+The names of steps are, so keep secrets out of them.
+
+Use `with-span` in a script for any other step that you want to see:
+
+```nu
+let changes = with-span "jj log" { jj log --no-graph }
+```
+
+It returns what the step returns, and works the same with tracing off.
+A stream arrives once the step has ended, so do not put a step around output that you want to follow.
+A module can use `with-span` only if the script that loads it does so too.
+
+The trace goes on across programs.
+A script adds to the trace in `TRACEPARENT`, which Mise sets for its tasks when its own tracing is on.
+Programs that the script starts get that variable, so a nested `mise run` or `nus` script is in the same trace.
+Generated HTTP clients send it as the `traceparent` header, also when tracing is off.
+Set `OTEL_PROPAGATORS=none` to leave it out.
+
+These standard variables have an effect:
+
+| Variable | What it sets |
+| --- | --- |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | The collector. Without one, nothing is recorded |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf`, the default, `http/json` or `grpc` |
+| `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_COMPRESSION` | What the collector asks for |
+| `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES` | What the trace is from, `nus` by default |
+| `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` | Which traces to record |
+| `OTEL_SDK_DISABLED=true`, `OTEL_TRACES_EXPORTER=none` | Turns tracing off |
+
+`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` and the other names with `TRACES` work too.
+
+Tracing never changes the result, the output, the errors or the exit code of a script.
+It does change its process id: `nus` stays beside the script until that ends, and passes on the signals it gets.
+The trace is sent when the script ends, which takes one second at most, or 0.2 seconds after a signal.
+If the collector does not answer in that time or refuses the trace, the trace is lost without a message.
+Set `OTEL_LOG_LEVEL=debug` to see why.
+When a script starts others and one of them waits in vain, the rest of them do not wait again for a minute.
+
+A script that another one calls as a Nushell command, such as `./load.nu`, has no span of its own.
+Its requests and steps are in the span of the command that calls it.
+Nor does a script or command that `nus nu` hands to Nushell as it is, because nothing in it is for nusage.
+There is no `with-span` in those either. A first line `#!/usr/bin/env nus` gives them both.
+
 ### Provider resolution
 
 For scripts, `check`, `inspect`, `model`, `prelude`, `parse`, `explain`, `plan` and editor requests use local declarations and explicitly supplied facts.
@@ -303,7 +366,30 @@ A dependencies-only task can bind successfully while its execution graph remains
 In a `nus` script or a shell with `nus activate nu`, a single `mise run` can return structured data directly.
 For a catalog declaring a selectable YAML output, use `mise run catalog | where kind == setting`.
 The wrapper respects explicit formats, asks Usage to check any added selector and lets Mise run the graph once.
-Untyped tasks and multi-task invocations pass through. Use `^mise run` for raw output.
+Untyped tasks, text outputs and multi-task invocations pass through. Use `^mise run` for raw output.
+
+When a call gives no result, it fails and `$err.details.code` says why:
+
+| Code | Meaning |
+| --- | --- |
+| `nus::exit::23` | The run failed with exit code 23. `$err.msg` is what it printed to stderr, which also shows while it runs |
+| `nus::mise::skipped` | Mise skipped the task, for example because its outputs are up to date |
+| `nus::mise::no_output` | The task printed nothing |
+| `nus::mise::unreadable` | The output can't be read, and Mise also ran other tasks |
+
+- Mise prints the stdout of a task and its dependencies together.
+  Mixed JSON, NUON or XML can't be read, which is an error.
+  **Mixed YAML, TOML or rows can be read, so the result silently includes the dependency's data.**
+  A task that prints nothing also returns what its dependency printed.
+  Let the dependency print to stderr, or give it `silent = "stdout"`.
+  If the dependencies already ran, `mise run --skip-deps` runs only the task itself.
+  For YAML and TOML, a declared schema with `"additionalProperties": false` turns the mix into an error.
+- A skipped task with `cache = { enabled = true }`, which is experimental in Mise, returns the result of its last run.
+- `$err.details.code | parse "nus::exit::{code}"` reads the exit code.
+  A `nus` script that leaves a failed run uncaught exits with that code.
+- At a prompt, the task keeps the terminal for its colors and progress bars.
+  A failed run is then Nushell's own error, with `$err.exit_code`.
+  A task with declared errors can't keep the terminal, because its error arrives on stderr.
 
 ### Subcommands
 
@@ -336,6 +422,30 @@ It follows immutable aliases such as `let args = $usage.args` and points to `typ
 When migrating a top-level `if` or `match $usage.cmd` over static commands, move each branch into its corresponding export.
 Single-command scripts can still use `$usage` at the top level.
 
+## Generated CLI commands
+
+`nus generate jj.usage.kdl --out jj.nu` writes a typed Nushell command for each command in the spec.
+Call them as you would call the CLI:
+
+| Call | What runs |
+| --- | --- |
+| `jj log -r @-`, `jj log -r [main @]` | A repeatable flag takes one value or a list |
+| `jj st`, `jj b l` | Every alias in the spec, with the flags and types of the full name |
+| `jj --version`, `jj my-alias` | The real `jj`, for a word that the module doesn't define |
+
+- Give a repeatable flag one list.
+  Nushell keeps only the last value of a flag given twice, which `nus check` reports.
+- When several commands claim an alias, Usage's rule decides: a command's name first, then the first command that declares the alias.
+- Only a CLI with subcommands passes unknown words on. Its text output isn't decoded.
+- `nus check` reports a misspelled command, such as `jj stauts`, in a script.
+  Write `^jj` to call a command that the spec doesn't have.
+- When a command with decoded output fails, the caught error's `msg` is what the CLI printed to stderr.
+  Its `details.code` has the exit code, as in `nus::exit::23`.
+  A `nus` script that doesn't catch it exits with that code, and plain `nu` exits with 1.
+  At a prompt, the CLI keeps the terminal instead, and the error is Nushell's own.
+- A text command keeps the terminal for its colors, pager and prompts, so its error text is shown but not caught.
+  The same goes for JSON Lines without a schema, which are decoded as they arrive.
+
 ## Binary completions
 
 `nus generate tool.usage.kdl --overlay tool.overlay.kdl --out tool.nu` writes `tool.completions.kdl` beside the module when a parameter uses Usage's completer.
@@ -343,8 +453,34 @@ Move both files together. The KDL contains the assembled spec, including the ove
 Generating to stdout embeds the spec in the module. Single-value static choices are built in.
 Dynamic and list completions use `usage` on PATH.
 Providers run in the current directory, so a mounted command such as `mise run` sees the project's tasks and their arguments.
-Enter repeatable flags as Nu lists, for example `jj log -r [main @]`.
 To pass flags through to a child command, spread its arguments, as in `mise run build ...[--release]`.
+
+## Packages
+
+A package is a program with the Nushell module that types it, released for Mise's `packslip:` backend.
+Install one in place of the program.
+
+```toml
+[tools]
+"packslip:github.com/notlabs/nusage/jj" = { version = "0.48.0", prerelease = true, minimum_release_age = "0s" }
+```
+
+This installs jj 0.48.0 from jj's own release, and the module made for that version.
+A script that `nus` runs then has the typed commands without an import: `jj log` returns a table, and `^jj log` prints text as before.
+An activated Nushell has them too.
+
+A package of an upstream program has versions such as `0.48.0-2`, the second release of the package for 0.48.0.
+With `prerelease = true`, `0.48.0` is the newest of them.
+Without `minimum_release_age = "0s"`, Mise passes over releases from the last 24 hours.
+
+`nus` finds a module by its command.
+If the program that PATH has first is from a package, the module is the one that the package's Packslip manifest declares as a resource of the kind `nu-module` with the name of the command.
+`NUS_MODULES` names a module by its path and comes before the installed ones, for example to try one that isn't released: `$env.NUS_MODULES = "{jj: '/path/to/jj.nu'}"`.
+
+The folders in `packages/` are the packages of this repository.
+To add one, make a folder with a `pack` task that calls `packages/pack.nu` with the module and either a script or the repository that releases the program.
+`mise run //packages/jj:pack` writes to `packages/jj/dist` what would be released.
+Every day `.github/workflows/packages.yml` packs each for the newest release of its program, and releases those that changed.
 
 ## Spec extractors
 
@@ -359,11 +495,38 @@ To pass flags through to a child command, spread its arguments, as in `mise run 
 Pass the extracted `.usage.kdl` and sidecar to `nus generate <name>.usage.kdl --protocol <name>.<ext>.kdl --out <name>.nu` to build the typed Nushell wrapper module.
 Standalone `openapi-usage`, `graphql-usage`, `openrpc-usage`, `mcp-usage` and `proto-usage` binaries remain available as thin wrappers over the same library entrypoints.
 
+### Generated HTTP clients
+
+A client from an OpenAPI schema reads its settings from the environment.
+Each name starts with the service in upper case, as `PETSTORE_URL` does for `petstore`.
+
+| Variable | What it sets |
+| --- | --- |
+| `<SERVICE>_URL` | Where the service is, instead of the address in the schema |
+| `<SERVICE>_TOKEN` | The bearer token or API key |
+| `<SERVICE>_USER`, `<SERVICE>_PASSWORD` | Basic authentication |
+| `<SERVICE>_TIMEOUT` | How long a request may take, `30sec` by default |
+
+A `-` in the name of the service becomes `_`, so `pet-store` has `PET_STORE_URL`.
+
+The time limit runs from connecting to the last byte of the answer.
+It is a Nushell duration such as `2min`, or a number of seconds.
+Set a longer one for a large answer, or `0sec` for no limit:
+
+```nu
+with-env {PETSTORE_TIMEOUT: 10min} { petstore list-pets }
+```
+
+A request that gets no complete answer in that time, or loses its connection, is an error.
+
+Requests can be part of a trace. See [Trace scripts and requests](#trace-scripts-and-requests).
+
 ## Nushell plugin
 
-Release archives ship `nus` and `nu_plugin_nus` together for Linux (`x86_64`, `aarch64`) and Windows (`x86_64`).
-Builds for macOS are paused.
-A `-dev` prerelease always has the archive for Linux `x86_64`, and the others only when a change in it was made for that platform.
+Release archives ship `nus` and `nu_plugin_nus` together, and each platform has its own series of releases.
+Those for Linux `x86_64` are named like `v0.3.0`. The others have the platform in front, as in `windows-x64/v0.3.0`: `linux-arm64`, `macos-arm64`, `macos-x64` or `windows-x64`.
+[`share/nusage.toml`](share/nusage.toml) has the Mise entry that installs the newest version built for the platform.
+A `-dev` prerelease is always built for Linux `x86_64`, and for the others only when a change in it was made for that platform, so their newest one can be older.
 Register the companion plugin with Nushell after installation:
 
 ```sh
