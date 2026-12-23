@@ -1,6 +1,6 @@
 #!/usr/bin/env nus
 #USAGE about "List the packed packages that differ from their last release, with the version to release each as"
-#USAGE output ("table<name: string, version: string, tag: string>")"json" default=#true
+#USAGE output ("table<name: string, version: string>")"json" default=#true
 #NUSAGE nusage-input "json" framing="json" required=#true
 # A module changes more often than the program it types, so a package of an upstream program is
 # `<version>-<n>`: its version, and how many releases the package has had for it. A script that
@@ -13,7 +13,7 @@ let found = ls */dist/upload/release.toml | get name | each {|manifest|
     let package = open $manifest
     let tag = $"($name)-v($package.version)"
     if ($package.artifact | all {|archive| "url" not-in $archive }) {
-        if $tag in $releases.tag_name { null } else { {name: $name, version: $package.version, tag: $tag} }
+        if $tag in $releases.tag_name { null } else { {name: $name, version: $package.version} }
     } else {
         let last = $releases
         | where tag_name starts-with $"($tag)-"
@@ -25,7 +25,7 @@ let found = ls */dist/upload/release.toml | get name | each {|manifest|
         | sort-by name
         let released = $last.assets? | default [] | select name digest | where name !~ '\.sigstore\.json$' | sort-by name
         let n = ($last.n? | default 0) + 1
-        if $files == $released { null } else { {name: $name, version: $"($package.version)-($n)", tag: $"($tag)-($n)"} }
+        if $files == $released { null } else { {name: $name, version: $"($package.version)-($n)"} }
     }
 }
 $found | compact | to json --raw

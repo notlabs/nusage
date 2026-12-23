@@ -52,14 +52,42 @@ jobs:
             packages/*/dist/upload
           if-no-files-found: error
 
-  # Signs with the identity of this workflow, and cannot change a release.
-  sign:
+  # The list is from the job that ran upstream code, which could name anything, such as a
+  # release of nusage itself. Only packages of this commit pass, and their tags are made here.
+  plan:
     needs: pack
     if: needs.pack.outputs.packages != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      packages: ${{ steps.plan.outputs.packages }}
+    steps:
+      - id: plan
+        shell: bash
+        run: |
+          known=$(gh api "repos/$GITHUB_REPOSITORY/contents/packages?ref=$GITHUB_SHA" \
+            --jq '[.[] | select(.type == "dir").name]')
+          packages=$(jq --compact-output --argjson known "$known" '
+            map(
+              if (.name | IN($known[])) and (.version | test("\\A[0-9][0-9A-Za-z.+-]*\\z"))
+              then {name, version, tag: "\(.name)-v\(.version)"}
+              else error("not a package of this commit: \(.)")
+              end
+            )' <<< "$PACKAGES")
+          echo "packages=$packages" | tee -a "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGES: ${{ needs.pack.outputs.packages }}
+
+  # Signs with the identity of this workflow, and cannot change a release.
+  sign:
+    needs: plan
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.pack.outputs.packages) }}
+        include: ${{ fromJSON(needs.plan.outputs.packages) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -95,11 +123,11 @@ jobs:
 
   # Creates each release with all its files, so none is ever there unsigned.
   release:
-    needs: [pack, sign]
+    needs: [plan, sign]
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.pack.outputs.packages) }}
+        include: ${{ fromJSON(needs.plan.outputs.packages) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

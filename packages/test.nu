@@ -34,7 +34,7 @@ let unreleased = {|releases|
     [$releases] | to json | ^nus ($here | path join unreleased.nu) | from json
 }
 assert equal (do $unreleased []) [
-    {name: greet, version: "1.0.0", tag: greet-v1.0.0}
+    {name: greet, version: "1.0.0"}
 ]
 assert equal (do $unreleased [
     {
@@ -59,11 +59,7 @@ let signed = $assets | append {name: packslip.tool.sigstore.json, digest: "sha25
 cd $root
 let next = {|n|
     [
-        {
-            name: tool
-            version: $"2.1.0-($n)"
-            tag: $"tool-v2.1.0-($n)"
-        }
+        {name: tool, version: $"2.1.0-($n)"}
     ]
 }
 assert equal (do $unreleased []) (do $next 1)
