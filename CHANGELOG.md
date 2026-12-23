@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On Windows, `nus` and `nus observe` pass on the exit code of a script unchanged. A crash, such as an access violation, used to count as a success with exit code 0, and every code above 255 became 255.
 - On Windows, `nus observe` ends when the script does, as on Linux. It used to wait for every program that the script left running. Those keep running now. A timeout, Ctrl-C and ending the observer still stop everything that the script started.
 - On Windows, `nus` starts Nushell in a Mise environment with `[wrappers.nu]`. It used to start the wrapper that Mise makes for it, which fails outside of the project.
+- `nus generate` accepts what `nus extract mcp` and `nus extract proto` write with `--auth`. It used to fail with "unknown property `name`". Tokens and passwords are marked as secrets.
 
 ## [0.2.0](https://github.com/notlabs/nusage/compare/v0.1.1...v0.2.0) - 2026-12-17
 

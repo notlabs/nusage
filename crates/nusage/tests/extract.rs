@@ -26,6 +26,48 @@ fn petstore_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../openapi-usage/tests/petstore.json")
 }
 
+/// Extract with each kind of `--auth`, and generate a module from what that writes.
+fn generates_with_auth(dir: &Path, extract: &[&str], name: &str, sidecar: &str) {
+    let prefix = name.to_uppercase();
+    // Each variable, and whether it is a secret.
+    let (token, user, password) = (("TOKEN", true), ("USER", false), ("PASSWORD", true));
+    for (auth, expected) in [
+        (vec!["bearer"], vec![token]),
+        (vec!["header:X-Key"], vec![token]),
+        (vec!["basic"], vec![user, password]),
+        (vec!["bearer", "basic"], vec![token, user, password]),
+    ] {
+        let out = dir.join(auth.join("-").replace(':', "-"));
+        let output = Command::new(nus())
+            .args(["extract"])
+            .args(extract)
+            .args(["--name", name, "-o", out.to_str().unwrap()])
+            .args(auth.iter().flat_map(|auth| ["--auth", auth]))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{auth:?}: {output:?}");
+        let overlay = out.join(format!("{name}.overlay.kdl"));
+        let text = std::fs::read_to_string(&overlay).unwrap();
+        let required: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("nusage-require"))
+            .collect();
+        assert_eq!(required.len(), expected.len(), "{auth:?}: {text}");
+        for (line, (variable, secret)) in required.iter().zip(expected) {
+            let env = format!("env=\"{prefix}_{variable}\"");
+            assert!(line.contains(&env), "{auth:?}: {text}");
+            assert_eq!(line.contains("secret=#true"), secret, "{auth:?}: {text}");
+        }
+        nusage::generate_with(
+            &out.join(format!("{name}.usage.kdl")),
+            None,
+            &[overlay],
+            Some(&out.join(format!("{name}.{sidecar}.kdl"))),
+        )
+        .unwrap_or_else(|error| panic!("{auth:?}: {error}"));
+    }
+}
+
 #[test]
 fn nus_extract_openapi_writes_bundle_and_generates_module() {
     let dir = temp_dir("openapi");
@@ -284,6 +326,8 @@ fn nus_extract_mcp_supports_positional_and_from_json_and_mount() {
     )
     .unwrap();
     assert!(module.contains(r#"export def "kb search-docs""#));
+    let extract = ["mcp", snapshot.to_str().unwrap(), "--command", "kb-mcp"];
+    generates_with_auth(&dir, &extract, "kb", "mcp");
 
     // `--mount` emits a self-contained Usage KDL fragment without top-level `name`/`bin`.
     let mount_out = Command::new(nus())
@@ -387,6 +431,9 @@ fn nus_extract_proto_writes_bundle_with_descriptors_and_generates_module() {
 
     let module = nusage::generate_with(&spec, None, &[overlay], Some(&sidecar)).unwrap();
     assert!(module.contains(r#"export def "echo echo-service say""#));
+    let endpoint = "http://127.0.0.1:50051";
+    let extract = ["proto", desc_path.to_str().unwrap(), "--endpoint", endpoint];
+    generates_with_auth(&dir, &extract, "echo", "grpc");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

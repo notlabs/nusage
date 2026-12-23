@@ -572,43 +572,44 @@ fn shell_double_quote(s: &str) -> String {
     out
 }
 
+/// What `--auth` needs from the environment, as the module's `nus protocol-auth` reads it there.
 fn build_auth_requirements(bin: &str, auths: &[String]) -> Vec<Node> {
     let prefix = bin.to_ascii_uppercase().replace('-', "_");
+    let has = |kinds: &[&str]| {
+        auths.iter().any(|auth| {
+            let kind = auth.split_once(':').map_or(auth.as_str(), |(kind, _)| kind);
+            kinds.iter().any(|known| kind.eq_ignore_ascii_case(known))
+        })
+    };
+    let require = |capability: String, variable: &str, help: &str| {
+        Node::new("nusage-require")
+            .arg(capability)
+            .prop("env", format!("{prefix}_{variable}"))
+            .prop("help", format!("{bin} MCP {help}"))
+    };
+    let needs_token = has(&["bearer", "header"]);
     let mut nodes = Vec::new();
-    for auth in auths {
-        if let Some((kind, param)) = auth.split_once(':') {
-            if kind.eq_ignore_ascii_case("header") {
-                nodes.push(
-                    Node::new("nusage-require")
-                        .arg("credential")
-                        .prop("name", param)
-                        .prop("env", format!("{prefix}_TOKEN")),
-                );
-            }
-        } else if auth.eq_ignore_ascii_case("bearer") {
-            let env = format!("{prefix}_TOKEN");
-            nodes.push(
-                Node::new("nusage-require")
-                    .arg("credential")
-                    .prop("name", &env)
-                    .prop("env", &env),
-            );
-        } else if auth.eq_ignore_ascii_case("basic") {
-            let user_env = format!("{prefix}_USER");
-            let pass_env = format!("{prefix}_PASSWORD");
-            nodes.push(
-                Node::new("nusage-require")
-                    .arg("credential")
-                    .prop("name", &user_env)
-                    .prop("env", &user_env),
-            );
-            nodes.push(
-                Node::new("nusage-require")
-                    .arg("credential")
-                    .prop("name", &pass_env)
-                    .prop("env", &pass_env),
-            );
-        }
+    if needs_token {
+        nodes.push(
+            require(format!("credential:{bin}"), "TOKEN", "authentication token").flag("secret"),
+        );
+    }
+    if has(&["basic"]) {
+        let user = if needs_token {
+            format!("credential:{bin}:basic")
+        } else {
+            format!("credential:{bin}")
+        };
+        nodes.push(require(user, "USER", "basic authentication username"));
+        // A capability of its own, as a second requirement of the same one replaces the first.
+        nodes.push(
+            require(
+                format!("credential:{bin}:password"),
+                "PASSWORD",
+                "basic authentication password",
+            )
+            .flag("secret"),
+        );
     }
     nodes
 }
@@ -1462,7 +1463,9 @@ mod tests {
         // Overlay maps auth + openWorldHint/idempotentHint/readOnlyHint.
         let overlay = out.overlay.as_deref().expect("overlay");
         assert!(
-            overlay.contains("nusage-require \"credential\" name=\"BROWSER_TOKEN\""),
+            overlay.contains(
+                r#"nusage-require "credential:browser" env="BROWSER_TOKEN" help="browser MCP authentication token" secret=#true"#
+            ),
             "{overlay}"
         );
         assert!(
