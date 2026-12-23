@@ -36,6 +36,7 @@ mod shim;
 mod switch_overlay;
 mod task;
 mod task_surface;
+mod trace;
 mod validate;
 
 use std::path::{Path, PathBuf};
@@ -56,6 +57,8 @@ pub use nusage_nu::plan::{
 pub use nusage_spec::{SpecContext, SuppliedTaskType, SuppliedTemplate};
 pub use observe::OBSERVE_EVENT_SCHEMA_VERSION;
 pub use plan::{PlanOptions, parse_context_json, plan};
+#[cfg(unix)]
+pub use trace::{WITNESS, witness};
 pub use validate::validate;
 
 pub use nusage_spec::Diagnostic;

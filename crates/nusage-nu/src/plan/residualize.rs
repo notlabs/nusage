@@ -2578,7 +2578,7 @@ fn eval_call(
     }
 
     // The residual runs the closure's command itself: only the error's text differs.
-    if ctx.prog.is_output_helper(call.decl_id)
+    if ctx.prog.runs_its_closure(call.decl_id)
         && let Some(CallPosArg::Regular(AbsVal::Closure { bid, captured, .. })) = pos_args.get(1)
     {
         return eval_do_closure(

@@ -5,6 +5,8 @@ run = [
   "cargo nextest run --locked --no-tests=pass",
   "cargo test --locked --doc",
 ]
+# Tests run scripts. Their traces are not for the collector that the environment may name.
+env.OTEL_SDK_DISABLED = "true"
 outputs = []
 [clippy]
 run = "cargo clippy --quiet --all-targets --locked -- -D warnings"

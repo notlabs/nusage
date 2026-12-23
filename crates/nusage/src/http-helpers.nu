@@ -52,6 +52,46 @@ def "nus given" []: record -> record {
     }
 }
 
+# The headers of a request with the ones that carry the trace on to the service, unless the request
+# has one of its own or `OTEL_PROPAGATORS` leaves `tracecontext` out.
+def "nus propagated" [span: record, headers: record]: nothing -> record {
+    let propagators = $env.OTEL_PROPAGATORS? | default --empty tracecontext | split row "," | str trim
+    let own = $headers | columns | str lowercase | any { $in in [traceparent tracestate] }
+    if $span.traceparent == null or $own or "tracecontext" not-in $propagators {
+        return $headers
+    }
+    let state = $env.TRACESTATE? | default ""
+    $headers
+    | insert traceparent $span.traceparent
+    | if $state =~ "^[!-~][ -~]*$" { insert tracestate $state } else { }
+}
+
+# What a span says about a request: neither the path as sent nor the query, as either may hold a
+# value that nobody should see.
+def "nus request-attributes" [request: record, base: string, status: oneof<int, nothing>]: nothing -> record {
+    let server = try {
+        $base | url parse
+    } catch {
+        {}
+    }
+    let port = match $server {
+        {port: "", scheme: "https"} => 443
+        {port: "", scheme: "http"} => 80
+        _ => (
+            try {
+                $server.port | into int
+            }
+        )
+    }
+    {
+        http.request.method: ($request.method | str uppercase)
+        url.template: $request.path
+        server.address: $server.host?
+        server.port: $port
+        http.response.status_code: $status
+    }
+}
+
 # Execute an HTTP request and return `{status, body, url, method}` without raising on non-2xx
 # status codes. Shared by `nus request` and `nus request-raw`. A request that gets no complete
 # answer within `nus timeout` is an error. `url` is for messages: it has neither the query nor the
@@ -99,7 +139,8 @@ def "nus http-send" [request: record]: nothing -> record<status: int, body: any,
     } else {
         $base_headers | insert Cookie $cookies
     }
-    let headers = $base_headers | merge $credentials.headers
+    let span = nus span start
+    let headers = nus propagated $span ($base_headers | merge $credentials.headers)
     let query = ($request.query | nus given) | merge $credentials.query
     let url = if ($query | is-empty) {
         $"($base)($path)"
@@ -191,8 +232,20 @@ def "nus http-send" [request: record]: nothing -> record<status: int, body: any,
     # An empty body with another status that is sent as compressed looks the same as one that breaks
     # off, so it is an error too.
     let bodyless = $request.method == "head" or $response.status in [204 304]
-    if $response.status == null or $response.error? != null or ($response.body == null and not $bodyless) {
-        let why = if $limit != null and (date now) - $started >= $limit {
+    let broken = $response.status == null or $response.error? != null or ($response.body == null and not $bodyless)
+    let late = $broken and $limit != null and (date now) - $started >= $limit
+    let failed = if $late {
+        "timeout"
+    } else if $broken {
+        "transport"
+    } else if $response.status >= 400 {
+        $response.status | into string
+    }
+    nus span end $span $"($request.method | str uppercase) ($request.path)" client (
+        nus request-attributes $request $base $response.status
+    ) $failed
+    if $broken {
+        let why = if $late {
             $"no complete answer within ($limit); set $env.($prefix)_TIMEOUT to allow more time, or to `0sec` for no limit"
         } else if $response.status != null {
             $"the answer broke off after status ($response.status)"
