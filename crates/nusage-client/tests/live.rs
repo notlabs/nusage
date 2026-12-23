@@ -3642,7 +3642,7 @@ fn supervised_mcp_catalog_falls_back_on_legacy_or_empty_payload_and_verifies_end
  {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    use nusage_client::bridge::BridgeEndpoint;
+    use nusage_client::bridge::{BRIDGE_PROTOCOL, BridgeEndpoint};
     use nusage_client::pitchfork::{BridgeSpec, PitchforkSupervisor, SupervisorMode};
     use rmcp::handler::server::ServerHandler;
     use rmcp::model::{
@@ -3799,6 +3799,7 @@ fn supervised_mcp_catalog_falls_back_on_legacy_or_empty_payload_and_verifies_end
             pid: std::process::id(),
             idle_timeout_ms: Some(60_000),
             token: Some(bridge_token.into()),
+            protocol: BRIDGE_PROTOCOL,
         },
         0o600,
     );
@@ -3814,6 +3815,7 @@ fn supervised_mcp_catalog_falls_back_on_legacy_or_empty_payload_and_verifies_end
             pid: std::process::id(),
             idle_timeout_ms: Some(60_000),
             token: Some(bridge_token.into()),
+            protocol: BRIDGE_PROTOCOL,
         },
         0o600,
     );
@@ -3828,6 +3830,7 @@ fn supervised_mcp_catalog_falls_back_on_legacy_or_empty_payload_and_verifies_end
         pid: std::process::id(),
         idle_timeout_ms: Some(60_000),
         token: Some(bridge_token.into()),
+        protocol: BRIDGE_PROTOCOL,
     };
     write_ep(&valid_ep, 0o644);
     let err = pool.block_on(sup.ensure_bridge(&spec)).unwrap_err();
@@ -3882,6 +3885,7 @@ fn supervised_mcp_catalog_falls_back_on_legacy_or_empty_payload_and_verifies_end
             pid: std::process::id(),
             idle_timeout_ms: Some(60_000),
             token: Some(bridge_token.into()),
+            protocol: BRIDGE_PROTOCOL,
         },
         0o600,
     );
@@ -5402,7 +5406,7 @@ fn mcp_bridge_shuts_down_promptly_when_catalog_stalls_on_upstream() {
 fn supervised_mcp_and_webmcp_usage_kdl_fall_back_on_marked_invalid_and_empty_bodies() {
     use std::os::unix::fs::PermissionsExt;
 
-    use nusage_client::bridge::BridgeEndpoint;
+    use nusage_client::bridge::{BRIDGE_PROTOCOL, BridgeEndpoint};
     use nusage_client::pitchfork::{BridgeSpec, PitchforkSupervisor, SupervisorMode};
     use rmcp::handler::server::ServerHandler;
     use rmcp::model::{
@@ -5558,6 +5562,7 @@ fn supervised_mcp_and_webmcp_usage_kdl_fall_back_on_marked_invalid_and_empty_bod
             pid: std::process::id(),
             idle_timeout_ms: Some(60_000),
             token: Some("stdio-token".into()),
+            protocol: BRIDGE_PROTOCOL,
         })
         .unwrap(),
     )
@@ -5633,6 +5638,7 @@ fn supervised_mcp_and_webmcp_usage_kdl_fall_back_on_marked_invalid_and_empty_bod
             pid: std::process::id(),
             idle_timeout_ms: Some(60_000),
             token: Some("webmcp-token".into()),
+            protocol: BRIDGE_PROTOCOL,
         })
         .unwrap(),
     )
@@ -6232,7 +6238,7 @@ fn supervised_usage_kdl_rejects_fifo_include_and_mount_and_falls_back_without_bl
     use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
 
-    use nusage_client::bridge::BridgeEndpoint;
+    use nusage_client::bridge::{BRIDGE_PROTOCOL, BridgeEndpoint};
     use nusage_client::pitchfork::{BridgeSpec, PitchforkSupervisor, SupervisorMode};
     use rmcp::handler::server::ServerHandler;
     use rmcp::model::{
@@ -6386,6 +6392,7 @@ fn supervised_usage_kdl_rejects_fifo_include_and_mount_and_falls_back_without_bl
             pid: std::process::id(),
             idle_timeout_ms: Some(60_000),
             token: Some("fifo-token".into()),
+            protocol: BRIDGE_PROTOCOL,
         })
         .unwrap(),
     )

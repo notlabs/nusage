@@ -1521,3 +1521,58 @@ let grpc_stream_list = (nus grpc-prepare {{
         serde_json::json!([{ "msg": "one" }, { "msg": "two", "extra": null }])
     );
 }
+
+#[test]
+fn proto_commands_round_trip_from_the_command_line() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    use prost::Message;
+    use prost_types::field_descriptor_proto::{Label, Type};
+    use prost_types::{
+        DescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet,
+    };
+
+    let dir = temp_dir("proto-cli");
+    let descriptor = dir.join("hello.binpb");
+    let set = FileDescriptorSet {
+        file: vec![FileDescriptorProto {
+            name: Some("hello.proto".into()),
+            package: Some("demo".into()),
+            syntax: Some("proto3".into()),
+            message_type: vec![DescriptorProto {
+                name: Some("Hello".into()),
+                field: vec![FieldDescriptorProto {
+                    name: Some("name".into()),
+                    number: Some(1),
+                    label: Some(Label::Optional as i32),
+                    r#type: Some(Type::String as i32),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    std::fs::write(&descriptor, set.encode_to_vec()).unwrap();
+    let run = |command: &str, message: &str, input: &[u8]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args(["proto", command, "--message", message, "--descriptor"])
+            .arg(&descriptor)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let json = br#"{"name":"nusage"}"#;
+    let encoded = run("encode", "demo.Hello", json).stdout;
+    assert_eq!(encoded, b"\x0a\x06nusage");
+    let decoded = run("decode", "demo.Hello", &encoded).stdout;
+    assert_eq!(decoded.trim_ascii_end(), json);
+    let unknown = run("encode", "demo.Goodbye", json);
+    assert!(!unknown.status.success());
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("demo.Goodbye"));
+}

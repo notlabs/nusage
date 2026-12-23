@@ -221,12 +221,14 @@ impl ClientCommands {
                 tree,
                 &["rpc", "events"],
                 vec![(Type::Nothing, Some(Type::Any))],
-            )?,
+            )?
+            .with_int_flags(&["after", "limit"])?,
             rpc_wait_event: Declared::new(
                 tree,
                 &["rpc", "wait-event"],
                 vec![(Type::Nothing, Some(Type::Any))],
-            )?,
+            )?
+            .with_int_flags(&["after", "timeout-ms"])?,
             rpc_sessions: Declared::new(
                 tree,
                 &["rpc", "sessions"],
@@ -249,7 +251,8 @@ impl ClientCommands {
                 tree,
                 &["ws", "recv"],
                 vec![(Type::Nothing, Some(Type::List(Box::new(Type::Any))))],
-            )?,
+            )?
+            .with_int_flags(&["count", "timeout-ms"])?,
             ws_sessions: Declared::new(
                 tree,
                 &["ws", "sessions"],
@@ -748,10 +751,16 @@ impl Run for Cmd {
             Kind::McpReadResource => {
                 let target = build_mcp_target(args)?;
                 let uri = req_flag_str(args, "uri")?;
+                if raw {
+                    let text = pool
+                        .block_on(pool.mcp_read_resource_raw(&target, &uri))
+                        .map_err(|e| err_at(e.to_string(), span))?;
+                    return Ok(PipelineData::value(Value::string(text, span), None));
+                }
                 let res = pool
                     .block_on(pool.mcp_read_resource(&target, &uri))
                     .map_err(|e| err_at(e.to_string(), span))?;
-                json_output(res, raw, span)
+                json_output(res, false, span)
             }
             Kind::McpPrompts => {
                 let target = build_mcp_target(args)?;

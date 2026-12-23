@@ -23,7 +23,10 @@ use tokio::time::Instant as TokioInstant;
 use uuid::Uuid;
 
 use crate::Error;
-use crate::bridge::{BRIDGE_MARKER_HEADER, BridgeEndpoint, is_loopback_http_origin};
+use crate::bridge::{
+    BRIDGE_MARKER_HEADER, BRIDGE_PROTOCOL, BridgeEndpoint, is_loopback_http_origin,
+};
+use crate::exchange::BridgePeer;
 use crate::jsonrpc::{Framing, Target as RpcTarget};
 use crate::mcp::McpTarget;
 use crate::private_fs::{
@@ -37,9 +40,11 @@ const DEFAULT_BRIDGE_START_TIMEOUT: Duration = Duration::from_secs(10);
 /// Supervision mode controlled by `NUSAGE_SUPERVISOR`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SupervisorMode {
-    /// Use Pitchfork when its supervisor is running; otherwise fall back to the in-process pool.
+    /// Use a bridge that is already running, or have Pitchfork start one.
+    /// Fall back to the in-process pool when there is no bridge and the supervisor is not running.
     Auto,
-    /// Require Pitchfork supervision (fail if Pitchfork is unavailable or not running).
+    /// Like [`Self::Auto`], but fail instead of falling back.
+    /// Starting, listing and closing bridges needs the supervisor to run.
     Pitchfork,
     /// Bypass Pitchfork and keep sessions in-process.
     InProcess,
@@ -388,6 +393,92 @@ impl PitchforkSupervisor {
             return None;
         }
         Some(ep)
+    }
+
+    /// The bridge an endpoint file names, if it [takes requests directly](takes_requests_directly).
+    ///
+    /// This costs a file read, where [`Self::ensure_bridge`] asks the bridge for its health.
+    /// The process id may have gone to another program since, so check that the bridge answers with its marker.
+    pub(crate) fn running_endpoint(&self, daemon_name: &str, kind: &str) -> Option<BridgeEndpoint> {
+        self.read_verified_endpoint(daemon_name, Some(kind))
+            .filter(takes_requests_directly)
+    }
+
+    /// Take back the endpoint file of a bridge that left a request unanswered, unless the bridge is well after all.
+    ///
+    /// The next request then gets a replacement, instead of the same bridge again.
+    pub(crate) async fn retire_unless_healthy(&self, daemon_name: &str, endpoint: &BridgeEndpoint) {
+        const LOCK_TIMEOUT: Duration = Duration::from_secs(1);
+        let (token, kind) = (endpoint.token.as_deref(), Some(endpoint.kind.as_str()));
+        if probe_health(&endpoint.url, token, kind).await
+            || ensure_private_dir(&self.locks_dir()).is_err()
+        {
+            return;
+        }
+        // Whoever holds the lock is replacing the bridge already.
+        let deadline = TokioInstant::now() + LOCK_TIMEOUT;
+        let lock = acquire_lock_before(&self.lock_file(daemon_name), deadline, LOCK_TIMEOUT).await;
+        let same = |now: BridgeEndpoint| now.pid == endpoint.pid && now.url == endpoint.url;
+        if lock.is_ok()
+            && self
+                .read_verified_endpoint(daemon_name, kind)
+                .is_some_and(same)
+        {
+            let _ = std::fs::remove_file(self.endpoint_file(daemon_name));
+        }
+    }
+
+    /// The bridges of `kind` that requests go to although Pitchfork does not run, found by their endpoint files.
+    pub(crate) async fn unsupervised(&self, kind: &str) -> Vec<SupervisedSession> {
+        let mut found = Vec::new();
+        let files = std::fs::read_dir(self.endpoints_dir());
+        for file in files.into_iter().flatten().flatten() {
+            let file = file.file_name();
+            let Some(name) = file.to_str().and_then(|name| name.strip_suffix(".json")) else {
+                continue;
+            };
+            let Some(endpoint) = self.running_endpoint(name, kind) else {
+                continue;
+            };
+            let token = endpoint.token.as_deref();
+            let Some(health) = fetch_health(&endpoint.url, token, Some(kind)).await else {
+                continue;
+            };
+            let millis = |field: &str| health.get(field).and_then(|value| value.as_u64());
+            found.push(SupervisedSession {
+                id: format!("{}/{name}", self.namespace),
+                kind: kind.to_owned(),
+                status: "unsupervised".into(),
+                pid: Some(endpoint.pid),
+                idle_ms: millis("idle_ms"),
+                idle_timeout_ms: millis("idle_timeout_ms").or(endpoint.idle_timeout_ms),
+                url: Some(endpoint.url),
+                target: Some(endpoint.target),
+            });
+        }
+        found.sort_by(|a, b| a.id.cmp(&b.id));
+        found
+    }
+
+    /// Tell the matching bridges that [`Self::unsupervised`] finds to end, since Pitchfork cannot.
+    pub(crate) async fn close_unsupervised(&self, kind: &str, filter: Option<&str>) -> usize {
+        let mut closed = 0;
+        for bridge in self.unsupervised(kind).await {
+            let named = |text: &Option<String>, filter| {
+                text.as_ref()
+                    .is_some_and(|text: &String| text.contains(filter))
+            };
+            let wanted = filter.is_none_or(|filter: &str| {
+                bridge.id.contains(filter)
+                    || named(&bridge.url, filter)
+                    || named(&bridge.target, filter)
+            });
+            // It has just answered with its marker and accepted its token, so the process is the bridge.
+            if wanted && bridge.pid.is_some_and(terminate) {
+                closed += 1;
+            }
+        }
+        closed
     }
 
     /// Ensure a dynamic Pitchfork-supervised bridge daemon is running via `pitchfork run`.
@@ -935,6 +1026,47 @@ async fn acquire_lock_before(
     }
 }
 
+/// Whether a request may go to this bridge without asking for its health first.
+///
+/// One that is too old would run a request without a sign that it did, or that it did not.
+pub(crate) fn takes_requests_directly(endpoint: &BridgeEndpoint) -> bool {
+    endpoint.protocol >= BRIDGE_PROTOCOL && is_running(endpoint.pid)
+}
+
+/// Ask a process to end. A bridge then closes its session and removes its endpoint file.
+#[cfg(unix)]
+fn terminate(pid: u32) -> bool {
+    i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        .is_some_and(|pid| {
+            rustix::process::kill_process(pid, rustix::process::Signal::TERM).is_ok()
+        })
+}
+
+#[cfg(not(unix))]
+fn terminate(_pid: u32) -> bool {
+    false
+}
+
+/// Whether a process with this id exists.
+#[cfg(unix)]
+fn is_running(pid: u32) -> bool {
+    i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        .is_some_and(|pid| {
+            // Not being allowed to signal a process also means that it exists.
+            rustix::process::test_kill_process(pid) != Err(rustix::io::Errno::SRCH)
+        })
+}
+
+/// Without a check for processes, a bridge has to be asked for its health.
+#[cfg(not(unix))]
+fn is_running(_pid: u32) -> bool {
+    false
+}
+
 async fn probe_health(base_url: &str, token: Option<&str>, expected_kind: Option<&str>) -> bool {
     fetch_health(base_url, token, expected_kind).await.is_some()
 }
@@ -963,14 +1095,9 @@ async fn fetch_health(
     if !is_loopback_http_origin(base_url) {
         return None;
     }
-    let mut req = crate::bridge_http_client()
-        .get(format!("{}/health", base_url.trim_end_matches('/')))
+    let req = BridgePeer::confirmed(base_url, token)
+        .request(reqwest::Method::GET, "/health")
         .timeout(Duration::from_millis(800));
-    if let Some(t) = token
-        && !t.is_empty()
-    {
-        req = req.bearer_auth(t);
-    }
     let resp = req.send().await.ok()?;
     if !resp.status().is_success() {
         return None;
@@ -1474,6 +1601,7 @@ mod tests {
             pid: std::process::id(),
             idle_timeout_ms: Some(60_000),
             token: Some("healthy-token".into()),
+            protocol: BRIDGE_PROTOCOL,
         })
         .unwrap();
 

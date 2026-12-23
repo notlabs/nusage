@@ -28,6 +28,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
+use reqwest::Method;
 use rmcp::handler::client::ClientHandler;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
@@ -53,12 +54,19 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::Error;
+use crate::exchange::{BridgePeer, Failure, Reply, bears_marker, exchange};
 use crate::jsonrpc::{RpcConnection, RpcPool, Target as RpcTarget};
 use crate::mcp::{Introspected, McpTarget};
 use crate::ws::{WsFrame, WsKey, WsPool};
 
 /// Callback projecting an introspected MCP catalog into self-contained Usage KDL for `/usage.kdl`.
 pub type KdlRenderer = Arc<dyn Fn(&Introspected) -> String + Send + Sync>;
+
+/// The version of what a bridge promises to clients that send it requests without asking for its health first.
+///
+/// A bridge of version 1 marks every answer as its own, and says so when it did not run a request.
+/// Raise it when clients come to rely on something that bridges which are already running do not do.
+pub const BRIDGE_PROTOCOL: u32 = 1;
 
 /// Metadata written to `--endpoint-file` and stdout once a bridge is bound and ready.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,6 +79,9 @@ pub struct BridgeEndpoint {
     pub idle_timeout_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    /// The [`BRIDGE_PROTOCOL`] of the bridge, or 0 for one that is too old to say.
+    #[serde(default)]
+    pub protocol: u32,
 }
 
 /// Configuration common to every bridge mode.
@@ -205,6 +216,8 @@ impl ActivityTracker {
 // ============================================================================
 
 pub(crate) const BRIDGE_MARKER_HEADER: &str = "x-nusage-bridge";
+/// Marks an answer to a request that the bridge turned away without running it.
+pub(crate) const BRIDGE_REFUSED_HEADER: &str = "x-nusage-bridge-refused";
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
@@ -251,6 +264,35 @@ async fn guard_middleware(State(guard): State<AuthGuard>, req: Request, next: Ne
         HeaderValue::from_static(guard.kind),
     );
     resp
+}
+
+/// What every kind of bridge knows about the upstream it holds open.
+trait BridgeState: Clone + Send + Sync + 'static {
+    fn tracker(&self) -> &ActivityTracker;
+
+    /// Whether the upstream can still serve a request, `GET /health` included.
+    fn upstream_alive(&self) -> impl Future<Output = bool> + Send;
+}
+
+/// Turn a request away before it runs when the upstream is gone or the bridge is shutting down.
+///
+/// Clients send requests to a bridge they know without asking `GET /health` first. [`BRIDGE_REFUSED_HEADER`] tells them that this one did not run, so that even a request that changes something can go to the bridge that replaces this one.
+async fn refuse_without_upstream<S: BridgeState>(
+    State(state): State<S>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let cancel = &state.tracker().cancel;
+    if !cancel.is_cancelled() && state.upstream_alive().await {
+        return next.run(req).await;
+    }
+    cancel.cancel();
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(BRIDGE_REFUSED_HEADER, "true")],
+        Json(json!({ "error": "bridge is shutting down or its upstream has closed" })),
+    )
+        .into_response()
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -383,6 +425,16 @@ struct McpBridgeState {
     renderer: KdlRenderer,
     tracker: ActivityTracker,
     endpoint: BridgeEndpoint,
+}
+
+impl BridgeState for McpBridgeState {
+    fn tracker(&self) -> &ActivityTracker {
+        &self.tracker
+    }
+
+    async fn upstream_alive(&self) -> bool {
+        !self.upstream.is_closed() && !self.upstream.is_transport_closed()
+    }
 }
 
 impl McpBridgeState {
@@ -698,7 +750,7 @@ async fn connect_mcp_upstream(
 }
 
 async fn mcp_health(State(state): State<McpBridgeState>) -> Response {
-    if state.upstream.is_closed() || state.upstream.is_transport_closed() {
+    if !state.upstream_alive().await {
         state.tracker.cancel.cancel();
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -854,6 +906,7 @@ pub async fn start_mcp(
         pid: std::process::id(),
         idle_timeout_ms: config.idle_timeout.map(|d| d.as_millis() as u64),
         token: token.clone(),
+        protocol: BRIDGE_PROTOCOL,
     };
     if let Some(ref path) = config.endpoint_file {
         write_endpoint_file(path, &endpoint)?;
@@ -887,10 +940,14 @@ pub async fn start_mcp(
         kind: "mcp",
     };
     let app = Router::new()
-        .route("/health", get(mcp_health))
         .route("/usage.kdl", get(mcp_usage_kdl))
         .route("/catalog", get(mcp_catalog))
         .nest_service("/mcp", mcp_service)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            refuse_without_upstream::<McpBridgeState>,
+        ))
+        .route("/health", get(mcp_health))
         .with_state(state)
         .layer(middleware::from_fn_with_state(guard, guard_middleware));
 
@@ -1010,6 +1067,16 @@ struct WebMcpState {
     renderer: KdlRenderer,
     tracker: ActivityTracker,
     endpoint: BridgeEndpoint,
+}
+
+impl BridgeState for WebMcpState {
+    fn tracker(&self) -> &ActivityTracker {
+        &self.tracker
+    }
+
+    async fn upstream_alive(&self) -> bool {
+        self.conn.is_alive()
+    }
 }
 
 impl WebMcpState {
@@ -1296,7 +1363,7 @@ impl ServerHandler for WebMcpProxyHandler {
 }
 
 async fn webmcp_health(State(state): State<WebMcpState>) -> Response {
-    if !state.conn.is_alive() {
+    if !state.upstream_alive().await {
         state.tracker.cancel.cancel();
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1506,6 +1573,7 @@ pub async fn start_webmcp(
         pid: std::process::id(),
         idle_timeout_ms: config.idle_timeout.map(|d| d.as_millis() as u64),
         token: token.clone(),
+        protocol: BRIDGE_PROTOCOL,
     };
     if let Some(ref path) = config.endpoint_file {
         write_endpoint_file(path, &endpoint)?;
@@ -1542,10 +1610,14 @@ pub async fn start_webmcp(
         kind: "webmcp",
     };
     let app = Router::new()
-        .route("/health", get(webmcp_health))
         .route("/usage.kdl", get(webmcp_usage_kdl))
         .route("/catalog", get(webmcp_catalog))
         .nest_service("/mcp", mcp_service)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            refuse_without_upstream::<WebMcpState>,
+        ))
+        .route("/health", get(webmcp_health))
         .with_state(state)
         .layer(middleware::from_fn_with_state(guard, guard_middleware));
 
@@ -1598,6 +1670,17 @@ struct RpcBridgeState {
     endpoint: BridgeEndpoint,
 }
 
+impl BridgeState for RpcBridgeState {
+    fn tracker(&self) -> &ActivityTracker {
+        &self.tracker
+    }
+
+    async fn upstream_alive(&self) -> bool {
+        matches!(self.target, RpcTarget::Http { .. })
+            || self.pool.is_connected_alive(&self.target).await
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct EventsQuery {
     #[serde(default)]
@@ -1630,9 +1713,7 @@ fn default_wait_timeout_ms() -> u64 {
 }
 
 async fn rpc_health(State(state): State<RpcBridgeState>) -> Response {
-    if !matches!(state.target, RpcTarget::Http { .. })
-        && !state.pool.is_connected_alive(&state.target).await
-    {
+    if !state.upstream_alive().await {
         state.tracker.cancel.cancel();
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1891,6 +1972,7 @@ pub async fn start_rpc(target: RpcTarget, config: BridgeConfig) -> Result<Runnin
         pid: std::process::id(),
         idle_timeout_ms: config.idle_timeout.map(|d| d.as_millis() as u64),
         token: token.clone(),
+        protocol: BRIDGE_PROTOCOL,
     };
     if let Some(ref path) = config.endpoint_file {
         write_endpoint_file(path, &endpoint)?;
@@ -1907,11 +1989,15 @@ pub async fn start_rpc(target: RpcTarget, config: BridgeConfig) -> Result<Runnin
         kind: "rpc",
     };
     let app = Router::new()
-        .route("/health", get(rpc_health))
         .route("/rpc", post(rpc_dispatch))
         .route("/rpc/stream", post(rpc_stream))
         .route("/rpc/events", get(rpc_events))
         .route("/rpc/wait-event", post(rpc_wait_event))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            refuse_without_upstream::<RpcBridgeState>,
+        ))
+        .route("/health", get(rpc_health))
         .with_state(state)
         .layer(middleware::from_fn_with_state(guard, guard_middleware));
 
@@ -1949,12 +2035,39 @@ struct WsBridgeState {
     endpoint: BridgeEndpoint,
 }
 
+impl BridgeState for WsBridgeState {
+    fn tracker(&self) -> &ActivityTracker {
+        &self.tracker
+    }
+
+    /// A closed socket still counts while it has buffered frames to hand out.
+    async fn upstream_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst) && self.pool.is_connected_or_draining(&self.key).await
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct WsSendRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binary_base64: Option<String>,
+}
+
+impl WsSendRequest {
+    pub(crate) fn text(text: String) -> Self {
+        Self {
+            text: Some(text),
+            binary_base64: None,
+        }
+    }
+
+    pub(crate) fn binary(bytes: &[u8]) -> Self {
+        Self {
+            text: None,
+            binary_base64: Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1978,8 +2091,7 @@ pub enum WsBridgeFrame {
 }
 
 async fn ws_health(State(state): State<WsBridgeState>) -> Response {
-    if !state.alive.load(Ordering::SeqCst) || !state.pool.is_connected_or_draining(&state.key).await
-    {
+    if !state.upstream_alive().await {
         state.alive.store(false, Ordering::SeqCst);
         state.tracker.cancel.cancel();
         return (
@@ -2147,6 +2259,7 @@ pub async fn start_ws(key: WsKey, config: BridgeConfig) -> Result<RunningBridge,
         pid: std::process::id(),
         idle_timeout_ms: config.idle_timeout.map(|d| d.as_millis() as u64),
         token: token.clone(),
+        protocol: BRIDGE_PROTOCOL,
     };
     if let Some(ref path) = config.endpoint_file {
         write_endpoint_file(path, &endpoint)?;
@@ -2164,9 +2277,13 @@ pub async fn start_ws(key: WsKey, config: BridgeConfig) -> Result<RunningBridge,
         kind: "ws",
     };
     let app = Router::new()
-        .route("/health", get(ws_health))
         .route("/ws/send", post(ws_send))
         .route("/ws/recv", post(ws_recv))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            refuse_without_upstream::<WsBridgeState>,
+        ))
+        .route("/health", get(ws_health))
         .with_state(state)
         .layer(middleware::from_fn_with_state(guard, guard_middleware));
 
@@ -2195,13 +2312,6 @@ pub async fn start_ws(key: WsKey, config: BridgeConfig) -> Result<RunningBridge,
 // Client helpers for talking to a bridge (with optional Bearer auth)
 // ============================================================================
 
-fn with_bearer(req: reqwest::RequestBuilder, token: Option<&str>) -> reqwest::RequestBuilder {
-    match token {
-        Some(t) if !t.is_empty() => req.bearer_auth(t),
-        _ => req,
-    }
-}
-
 fn with_request_timeout(
     req: reqwest::RequestBuilder,
     timeout: Option<Duration>,
@@ -2218,15 +2328,8 @@ pub async fn ws_bridge_send_text(
     token: Option<&str>,
     text: String,
 ) -> Result<(), Error> {
-    ws_bridge_send(
-        bridge_url,
-        token,
-        WsSendRequest {
-            text: Some(text),
-            binary_base64: None,
-        },
-    )
-    .await
+    let peer = BridgePeer::confirmed(bridge_url, token);
+    Ok(ws_send_through(&peer, &WsSendRequest::text(text)).await?)
 }
 
 /// Send a binary frame through a running WebSocket bridge (`POST <url>/ws/send`).
@@ -2235,40 +2338,28 @@ pub async fn ws_bridge_send_binary(
     token: Option<&str>,
     bytes: Vec<u8>,
 ) -> Result<(), Error> {
-    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-    ws_bridge_send(
-        bridge_url,
-        token,
-        WsSendRequest {
-            text: None,
-            binary_base64: Some(encoded),
-        },
-    )
-    .await
+    let peer = BridgePeer::confirmed(bridge_url, token);
+    Ok(ws_send_through(&peer, &WsSendRequest::binary(&bytes)).await?)
 }
 
-async fn ws_bridge_send(
-    bridge_url: &str,
-    token: Option<&str>,
-    req: WsSendRequest,
-) -> Result<(), Error> {
-    let client = crate::bridge_http_client();
-    let resp = with_request_timeout(
-        with_bearer(
-            client
-                .post(format!("{}/ws/send", bridge_url.trim_end_matches('/')))
-                .json(&req),
-            token,
-        ),
+pub(crate) async fn ws_send_through(
+    peer: &BridgePeer<'_>,
+    frame: &WsSendRequest,
+) -> Result<(), Failure> {
+    let request = with_request_timeout(
+        peer.request(Method::POST, "/ws/send").json(frame),
         crate::default_request_timeout(),
-    )
-    .send()
-    .await
-    .map_err(|e| Error::Ws(format!("bridge /ws/send failed: {e}")))?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(Error::Ws(format!("bridge /ws/send HTTP {status}: {body}")));
+    );
+    let reply = exchange(request, peer.kind, |e| {
+        Error::Ws(format!("bridge /ws/send failed: {e}"))
+    })
+    .await?;
+    if !reply.status.is_success() {
+        return Err(reply.failure(Error::Ws(format!(
+            "bridge /ws/send HTTP {}: {}",
+            reply.status,
+            reply.text()
+        ))));
     }
     Ok(())
 }
@@ -2291,29 +2382,33 @@ pub async fn ws_bridge_recv(
     count: usize,
     timeout_ms: Option<u64>,
 ) -> Result<Vec<WsFrame>, Error> {
-    let client = crate::bridge_http_client();
-    let http_timeout = ws_bridge_recv_http_timeout(count, timeout_ms);
-    let resp = with_request_timeout(
-        with_bearer(
-            client
-                .post(format!("{}/ws/recv", bridge_url.trim_end_matches('/')))
-                .json(&WsRecvRequest { count, timeout_ms }),
-            token,
-        ),
-        http_timeout,
-    )
-    .send()
-    .await
-    .map_err(|e| Error::Ws(format!("bridge /ws/recv failed: {e}")))?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(Error::Ws(format!("bridge /ws/recv HTTP {status}: {body}")));
+    let peer = BridgePeer::confirmed(bridge_url, token);
+    Ok(ws_recv_through(&peer, count, timeout_ms).await?)
+}
+
+pub(crate) async fn ws_recv_through(
+    peer: &BridgePeer<'_>,
+    count: usize,
+    timeout_ms: Option<u64>,
+) -> Result<Vec<WsFrame>, Failure> {
+    let request = with_request_timeout(
+        peer.request(Method::POST, "/ws/recv")
+            .json(&WsRecvRequest { count, timeout_ms }),
+        ws_bridge_recv_http_timeout(count, timeout_ms),
+    );
+    let reply = exchange(request, peer.kind, |e| {
+        Error::Ws(format!("bridge /ws/recv failed: {e}"))
+    })
+    .await?;
+    if !reply.status.is_success() {
+        return Err(reply.failure(Error::Ws(format!(
+            "bridge /ws/recv HTTP {}: {}",
+            reply.status,
+            reply.text()
+        ))));
     }
-    let frames: Vec<WsBridgeFrame> = resp
-        .json()
-        .await
-        .map_err(|e| Error::Ws(format!("invalid /ws/recv JSON: {e}")))?;
+    let frames: Vec<WsBridgeFrame> = serde_json::from_slice(&reply.body)
+        .map_err(|e| Failure::received(Error::Ws(format!("invalid /ws/recv JSON: {e}"))))?;
     let mut out = Vec::with_capacity(frames.len());
     for frame in frames {
         match frame {
@@ -2321,7 +2416,9 @@ pub async fn ws_bridge_recv(
             WsBridgeFrame::Binary { data_base64 } => {
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(data_base64.as_bytes())
-                    .map_err(|e| Error::Ws(format!("invalid frame base64: {e}")))?;
+                    .map_err(|e| {
+                        Failure::received(Error::Ws(format!("invalid frame base64: {e}")))
+                    })?;
                 out.push(WsFrame::Binary(bytes));
             }
             WsBridgeFrame::Closed => out.push(WsFrame::Closed),
@@ -2330,11 +2427,32 @@ pub async fn ws_bridge_recv(
     Ok(out)
 }
 
-fn has_mcp_bridge_marker(headers: &reqwest::header::HeaderMap) -> bool {
-    headers
-        .get(BRIDGE_MARKER_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|kind| kind == "mcp" || kind == "webmcp")
+/// `GET` one of the cached MCP documents of an MCP or WebMCP bridge.
+async fn fetch_mcp_document(peer: &BridgePeer<'_>, path: &str) -> Result<Reply, Failure> {
+    let request = with_request_timeout(
+        peer.request(Method::GET, path),
+        crate::default_request_timeout(),
+    );
+    let reply = exchange(request, peer.kind, |e| {
+        Error::Http(format!("bridge {path} failed: {e}"))
+    })
+    .await?;
+    if !reply.status.is_success() {
+        return Err(reply.failure(Error::Http(format!(
+            "bridge {path} HTTP {}: {}",
+            reply.status,
+            reply.text()
+        ))));
+    }
+    if !["mcp", "webmcp"]
+        .iter()
+        .any(|kind| bears_marker(&reply.headers, kind))
+    {
+        return Err(Failure::received(Error::Http(format!(
+            "bridge {path} response missing nusage bridge marker header"
+        ))));
+    }
+    Ok(reply)
 }
 
 /// Return `true` only when `url` is a plain-HTTP loopback origin (`http://127.0.0.1:<port>`, `http://[::1]:<port>`, or `http://localhost:<port>`) with no credentials, subpath, query, or fragment.
@@ -2355,7 +2473,12 @@ pub(crate) fn is_loopback_http_origin(url: &str) -> bool {
     if parsed.path() != "" && parsed.path() != "/" {
         return false;
     }
-    let Some(host) = parsed.host_str() else {
+    is_loopback(&parsed)
+}
+
+/// Whether the host of `url` is this machine.
+pub(crate) fn is_loopback(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
         return false;
     };
     host.eq_ignore_ascii_case("localhost")
@@ -2442,34 +2565,13 @@ fn validate_usage_kdl(body: &str) -> Result<(), Error> {
 
 /// Fetch cached self-contained Usage KDL from a running MCP/WebMCP bridge (`GET <url>/usage.kdl`).
 pub async fn fetch_usage_kdl(bridge_url: &str, token: Option<&str>) -> Result<String, Error> {
-    let client = crate::bridge_http_client();
-    let resp = with_request_timeout(
-        with_bearer(
-            client.get(format!("{}/usage.kdl", bridge_url.trim_end_matches('/'))),
-            token,
-        ),
-        crate::default_request_timeout(),
-    )
-    .send()
-    .await
-    .map_err(|e| Error::Http(format!("bridge /usage.kdl failed: {e}")))?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(Error::Http(format!(
-            "bridge /usage.kdl HTTP {status}: {body}"
-        )));
-    }
-    if !has_mcp_bridge_marker(resp.headers()) {
-        return Err(Error::Http(
-            "bridge /usage.kdl response missing nusage bridge marker header".into(),
-        ));
-    }
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| Error::Http(format!("read /usage.kdl body: {e}")))?;
-    validate_usage_kdl(&body)?;
+    Ok(fetch_usage_kdl_through(&BridgePeer::confirmed(bridge_url, token)).await?)
+}
+
+pub(crate) async fn fetch_usage_kdl_through(peer: &BridgePeer<'_>) -> Result<String, Failure> {
+    let reply = fetch_mcp_document(peer, "/usage.kdl").await?;
+    let body = reply.text().into_owned();
+    validate_usage_kdl(&body).map_err(Failure::received)?;
     Ok(body)
 }
 
@@ -2478,38 +2580,20 @@ pub async fn fetch_mcp_catalog(
     bridge_url: &str,
     token: Option<&str>,
 ) -> Result<Introspected, Error> {
-    let client = crate::bridge_http_client();
-    let resp = with_request_timeout(
-        with_bearer(
-            client.get(format!("{}/catalog", bridge_url.trim_end_matches('/'))),
-            token,
-        ),
-        crate::default_request_timeout(),
-    )
-    .send()
-    .await
-    .map_err(|e| Error::Http(format!("bridge /catalog failed: {e}")))?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(Error::Http(format!(
-            "bridge /catalog HTTP {status}: {body}"
-        )));
-    }
-    if !has_mcp_bridge_marker(resp.headers()) {
-        return Err(Error::Http(
-            "bridge /catalog response missing nusage bridge marker header".into(),
-        ));
-    }
-    let payload = resp
-        .json::<BridgeCatalogPayload>()
-        .await
-        .map_err(|e| Error::Http(format!("invalid /catalog JSON: {e}")))?;
+    Ok(fetch_mcp_catalog_through(&BridgePeer::confirmed(bridge_url, token)).await?)
+}
+
+pub(crate) async fn fetch_mcp_catalog_through(
+    peer: &BridgePeer<'_>,
+) -> Result<Introspected, Failure> {
+    let reply = fetch_mcp_document(peer, "/catalog").await?;
+    let payload: BridgeCatalogPayload = serde_json::from_slice(&reply.body)
+        .map_err(|e| Failure::received(Error::Http(format!("invalid /catalog JSON: {e}"))))?;
     if payload.nusage_bridge != "mcp" && payload.nusage_bridge != "webmcp" {
-        return Err(Error::Http(format!(
+        return Err(Failure::received(Error::Http(format!(
             "unexpected /catalog bridge marker `{}`",
             payload.nusage_bridge
-        )));
+        ))));
     }
     Ok(Introspected {
         tools: payload.tools,
@@ -2669,5 +2753,78 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Clone)]
+    struct Upstream {
+        tracker: ActivityTracker,
+        alive: Arc<AtomicBool>,
+        ran: Arc<AtomicU64>,
+    }
+
+    impl BridgeState for Upstream {
+        fn tracker(&self) -> &ActivityTracker {
+            &self.tracker
+        }
+
+        async fn upstream_alive(&self) -> bool {
+            self.alive.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Serve one operation that counts how often it ran, as a bridge serves its own.
+    async fn serve_upstream() -> (Upstream, String) {
+        let state = Upstream {
+            tracker: ActivityTracker::new(None, CancellationToken::new()),
+            alive: Arc::new(AtomicBool::new(true)),
+            ran: Arc::default(),
+        };
+        let run = |State(state): State<Upstream>| async move {
+            state.ran.fetch_add(1, Ordering::SeqCst);
+            [(BRIDGE_MARKER_HEADER, "mcp")]
+        };
+        let app = Router::new()
+            .route("/run", post(run))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                refuse_without_upstream::<Upstream>,
+            ))
+            .with_state(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (state, url)
+    }
+
+    async fn run_once(url: &str) -> Reply {
+        let peer = BridgePeer::confirmed(url, None);
+        let request = peer.request(Method::POST, "/run");
+        exchange(request, None, Error::Http).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_request_is_refused_before_it_runs_when_the_upstream_is_gone() {
+        let (state, url) = serve_upstream().await;
+        assert!(run_once(&url).await.status.is_success());
+
+        state.alive.store(false, Ordering::SeqCst);
+        let refused = run_once(&url).await;
+        assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(refused.headers.contains_key(BRIDGE_REFUSED_HEADER));
+        assert_eq!(state.ran.load(Ordering::SeqCst), 1);
+        assert!(state.tracker.cancel.is_cancelled(), "the bridge shuts down");
+    }
+
+    #[tokio::test]
+    async fn a_request_is_refused_before_it_runs_while_the_bridge_shuts_down() {
+        let (state, url) = serve_upstream().await;
+        state.tracker.cancel.cancel();
+        assert!(
+            run_once(&url)
+                .await
+                .headers
+                .contains_key(BRIDGE_REFUSED_HEADER)
+        );
+        assert_eq!(state.ran.load(Ordering::SeqCst), 0);
     }
 }

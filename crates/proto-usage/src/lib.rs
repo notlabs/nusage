@@ -75,7 +75,7 @@ impl Run for CliArgs {
 pub fn extract_from_args(args: &CliArgs) -> Result<(Transformed, Vec<u8>), String> {
     let bytes = if let Some(url) = &args.reflect {
         let headers = parse_headers(&args.header)?;
-        let pool = ClientPool::new().map_err(|e| e.to_string())?;
+        let pool = ClientPool::one_shot().map_err(|e| e.to_string())?;
         let fds = pool
             .block_on(pool.grpc.reflect_descriptor_set(url, &headers))
             .map_err(|e| e.to_string())?;
