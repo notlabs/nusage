@@ -95,8 +95,14 @@ const program = Effect.gen(function*() {
 The `Nus` service has a method for each report: `model`, `explain`, `plan`, `inspect` and `observe`, which runs a script and streams its output.
 Their types and schemas are under `Reports`, generated from the JSON Schemas in `crates/nusage/schemas`.
 
+The options of a method are the flags of its command, generated from the Usage spec of `nus` itself:
+
+```ts
+nus.plan({ script: "deploy.nu" }, { args: ["eu"] }, { capability: ["credential:deploy"] })
+```
+
 Input that a script would refuse is a successful `explain` with `valid: false`, not a failure.
-Drafts and contexts, which can hold secrets, reach `nus` in files only their owner can read, never on its command line. Words given as `args` do appear there.
+Drafts and contexts, which can hold secrets, reach `nus` in files only their owner can read, never on its command line. Words given as `args` and other options do appear there.
 The arguments of a script that runs do too. A script reads its secrets from `$env`, and declares each with `nusage-require`.
 
 ## Limits
@@ -115,5 +121,5 @@ The checks run the `nus` built from the same checkout:
 
 ```sh
 mise run //effect:check
-mise run //effect:generate   # after a change to a JSON Schema or a test script
+mise run //effect:generate   # after a change to a JSON Schema, a flag of nus or a test script
 ```

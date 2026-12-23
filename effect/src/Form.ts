@@ -4,7 +4,7 @@
  */
 import { Effect, type Schema } from "effect"
 import { type Field, type Fields, fieldsOf, toDraft, type Values } from "./Field.ts"
-import { Nus, type NusFailure, type ReportOptions, type Target } from "./Nus.ts"
+import { type ExplainOptions, type ModelOptions, Nus, type NusFailure, type Target } from "./Nus.ts"
 import type { Draft, ExplainReport, Model } from "./reports/index.ts"
 
 export type { Clause, Field, Fields, Value, Values } from "./Field.ts"
@@ -37,7 +37,7 @@ export interface Checked {
 /** A form for each command of a target that can be run. */
 export const forTarget = Effect.fn("Form.forTarget")(function*(
   target: Target,
-  options?: ReportOptions
+  options?: ModelOptions
 ): Effect.fn.Return<ReadonlyArray<Form>, NusFailure, Nus> {
   const nus = yield* Nus
   const { commands } = yield* nus.model(target, options)
@@ -68,7 +68,7 @@ export const initial = ({ param }: Field<Model.Param>): Schema.Json | undefined 
 export const check = Effect.fn("Form.check")(function*(
   form: Form,
   values: Values,
-  options?: ReportOptions
+  options?: ExplainOptions
 ): Effect.fn.Return<Checked, NusFailure, Nus> {
   const nus = yield* Nus
   const draft = toDraft(form, values, "typed")

@@ -1,11 +1,13 @@
 /**
  * Nushell scripts with typed headers, as `nus` reports on them.
  *
- * `Nus` runs the command and decodes what it prints with the schemas in `./reports`, which are
- * generated from the ones nus publishes.
+ * `Nus` runs the command and decodes what it prints. What each command takes is in `./Cli.ts` and what
+ * it prints in `./reports`, both generated: from the Usage spec of nus, and the JSON Schemas it publishes.
  */
 import { Context, Duration, Effect, Fiber, FileSystem, Layer, Path, Schema, Stream } from "effect"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
+import { argv, type Command, type Values } from "./argv.ts"
+import * as Cli from "./Cli.ts"
 import * as Reports from "./reports/index.ts"
 
 /** A script file, a directory of scripts or a Usage KDL file; or a public Mise task by name. */
@@ -25,11 +27,39 @@ export interface ReportOptions {
   readonly context?: Reports.Context.Context | undefined
 }
 
-export interface ObserveOptions extends ReportOptions {
+/** The flags of a command that are its caller's to give. The rest the client gives itself, or has another way to. */
+type Flags<Args, Given extends keyof Args> = Omit<Args, Given>
+type Files = "context" | "context_json" | "draft" | "draft_json"
+
+export interface ModelOptions
+  extends ReportOptions, Flags<Cli.ModelArgs, "source" | "mise" | "context" | "context_json">
+{}
+
+export interface ExplainOptions extends ReportOptions, Flags<Cli.ExplainArgs, "script" | "args" | "mise" | Files> {}
+
+/** Without `strict`: it changes the exit code, and the report says as much. */
+export interface PlanOptions
+  extends ReportOptions, Flags<Cli.PlanArgs, "script" | "args" | "mise" | "strict" | Files>
+{}
+
+export interface InspectOptions extends ReportOptions, Flags<Cli.InspectArgs, "script" | "context" | "context_json"> {}
+
+export interface ObserveOptions
+  extends
+    ReportOptions,
+    Flags<
+      Cli.ObserveArgs,
+      "target" | "args" | "mise" | "stdin_null" | "timeout_ms" | "grace_ms" | "drain_ms" | Files
+    >
+{
   /** What the script reads from standard input. It reads nothing by default. */
   readonly stdin?: string | undefined
   /** Stop the process group after this long. */
   readonly timeout?: Duration.Input | undefined
+  /** How long a script that is asked to stop has until it is killed: 250 milliseconds by default. */
+  readonly grace?: Duration.Input | undefined
+  /** How long to read what the script left behind still prints: 250 milliseconds by default. */
+  readonly drain?: Duration.Input | undefined
 }
 
 /** `nus` did not start, or its input could not be written. */
@@ -121,12 +151,15 @@ const readDiagnostics = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Array(Reports.ExplainReport.ExplainDiagnostic))
 )
 
-/** A signal reaches nus first, which passes it on and gives the script this long to act on it. */
-const stopping = { killSignal: "SIGTERM", forceKillAfter: "5 seconds" } as const
+/** In whole milliseconds, which is what nus takes, up to the most that a number holds exactly. */
+const millis = (duration: Duration.Input | undefined) =>
+  duration === undefined
+    ? undefined
+    : String(Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.ceil(Duration.toMillis(duration)))))
 
 export class Nus extends Context.Service<Nus, {
   /** Every command of a target with its parameters, outputs and errors: enough to build a form. */
-  model(target: Target, options?: ReportOptions): Effect.Effect<Reports.Model.Model, NusFailure>
+  model(target: Target, options?: ModelOptions): Effect.Effect<Reports.Model.Model, NusFailure>
   /**
    * How the target would read the input, without running it. Input it would refuse is explained,
    * with `valid: false` and diagnostics, not failed.
@@ -134,12 +167,12 @@ export class Nus extends Context.Service<Nus, {
   explain(
     target: Target,
     input: Input,
-    options?: ReportOptions
+    options?: ExplainOptions
   ): Effect.Effect<Reports.ExplainReport.ExplainReport, NusFailure>
   /** What running the script would do: effects, requirements and the program left to run. */
-  plan(target: Target, input: Input, options?: ReportOptions): Effect.Effect<Reports.PlanReport.PlanReport, NusFailure>
+  plan(target: Target, input: Input, options?: PlanOptions): Effect.Effect<Reports.PlanReport.PlanReport, NusFailure>
   /** The calls a script makes and the findings on it. */
-  inspect(script: string | URL, options?: ReportOptions): Effect.Effect<Reports.Inspection.Inspection, NusFailure>
+  inspect(script: string | URL, options?: InspectOptions): Effect.Effect<Reports.Inspection.Inspection, NusFailure>
   /**
    * Runs the target and streams its output, ending with the `finished` event, which has the exit
    * status. Interrupting the stream stops the process group. The context is for checking a draft;
@@ -166,14 +199,16 @@ export class Nus extends Context.Service<Nus, {
 
         const unavailable = (cause: unknown) => new NusFailure({ reason: new Unavailable({ command, cause }) })
 
-        const start = (args: ReadonlyArray<string>, stdin?: string) =>
+        /** A signal reaches nus first, which has `stopping` to pass it on and end before it is killed itself. */
+        const start = (args: ReadonlyArray<string>, stdin?: string, stopping: Duration.Duration = Duration.zero) =>
           spawner.spawn(ChildProcess.make(command, args, {
             cwd: options.cwd,
             env: options.env,
             extendEnv: true,
             // An inherited terminal or pipe that never closes would leave a script waiting on it.
             stdin: stdin === undefined ? "ignore" : Stream.make(new TextEncoder().encode(stdin)),
-            ...stopping
+            killSignal: "SIGTERM",
+            forceKillAfter: Duration.sum(stopping, Duration.seconds(5))
           })).pipe(Effect.mapError(unavailable))
 
         const text = <E>(bytes: Stream.Stream<Uint8Array, E>) =>
@@ -198,92 +233,111 @@ export class Nus extends Context.Service<Nus, {
         })
 
         /** The version is read before the rest, so another version's report is named as one. */
-        const decode = <A>(report: string, schema: Schema.Decoder<A>, expected: number) => {
-          const invalid = (cause: unknown) => new NusFailure({ reason: new InvalidReport({ report, cause }) })
-          const read = Schema.decodeUnknownEffect(schema)
+        const decode = <Args, Report>({ name, report, schemaVersion: expected }: Command<Args, Report>) => {
+          const invalid = (cause: unknown) => new NusFailure({ reason: new InvalidReport({ report: name, cause }) })
+          const read = Schema.decodeUnknownEffect(report)
           return Effect.fnUntraced(function*(source: string, versioned: (json: any) => boolean = () => true) {
             const json = yield* Effect.try({ try: () => JSON.parse(source), catch: invalid })
             if (versioned(json) && json?.schema_version !== expected) {
-              return yield* mismatch(report, expected, json?.schema_version ?? null)
+              return yield* mismatch(name, expected, json?.schema_version ?? null)
             }
             return yield* Effect.mapError(read(json), invalid)
           })
         }
 
         /** Its own exit code 2 is for a flag it does not know, and this client passes only its own. */
-        const refused = (report: string, expected: number, status: ChildProcessSpawner.ExitStatus, stderr: string) =>
+        const refused = <Args, Report>(
+          { name, schemaVersion }: Command<Args, Report>,
+          status: ChildProcessSpawner.ExitStatus,
+          stderr: string
+        ) =>
           status._tag === "Exited" && status.code === 2
-            ? mismatch(report, expected, null)
-            : Effect.fail(rejected(stderr.trim() || `${command} ended without a ${report} report`))
+            ? mismatch(name, schemaVersion, null)
+            : Effect.fail(rejected(stderr.trim() || `${command} ended without a ${name} report`))
 
-        const report = <A>(name: string, schema: Schema.Decoder<A>, expected: number) => {
-          const read = decode(name, schema, expected)
-          return Effect.fnUntraced(function*(args: ReadonlyArray<string>) {
-            const { status, stderr, stdout } = yield* run([name, ...args])
+        const report = <Args extends Values<Args>, Report>(command: Command<Args, Report>) => {
+          const read = decode(command)
+          return Effect.fnUntraced(function*(args: Args) {
+            const { status, stderr, stdout } = yield* run(argv(command, args))
             return status._tag === "Exited" && status.code === 0
               ? yield* read(stdout)
-              : yield* refused(name, expected, status, stderr)
+              : yield* refused(command, status, stderr)
           })
         }
-        const model = report("model", Reports.Model.Model, Reports.Model.schemaVersion)
-        const explain = report("explain", Reports.ExplainReport.ExplainReport, Reports.ExplainReport.schemaVersion)
-        const plan = report("plan", Reports.PlanReport.PlanReport, Reports.PlanReport.schemaVersion)
-        const inspect = report("inspect", Reports.Inspection.Inspection, Reports.Inspection.schemaVersion)
-        const event = decode("observe", Reports.ObserveEvent.ObserveEvent, Reports.ObserveEvent.schemaVersion)
+        const model = report(Cli.model)
+        const explain = report(Cli.explain)
+        const plan = report(Cli.plan)
+        const inspect = report(Cli.inspect)
+        const event = decode(Cli.observe)
 
         const file = (script: string | URL) =>
           typeof script === "string" ? Effect.succeed(script) : Effect.mapError(path.fromFileUrl(script), unavailable)
-        // Otherwise a file or directory in the way has the name.
-        const mise = (target: Target) => "task" in target ? ["--mise"] : []
-        const nameOf = (target: Target) => "task" in target ? Effect.succeed(target.task) : file(target.script)
 
         /** Files only this user reads, gone when the scope closes. */
-        const flags = Effect.fnUntraced(function*(files: Record<string, unknown>) {
-          const given = Object.entries(files).filter(([, value]) => value !== undefined)
-          if (given.length === 0) return []
+        const files = Effect.fnUntraced(function*<Name extends string>(contents: { readonly [name in Name]: unknown }) {
+          const given = (Object.keys(contents) as Array<Name>).filter((name) => contents[name] !== undefined)
+          const paths: { [name in Name]?: string } = {}
+          if (given.length === 0) return paths
           const directory = yield* fs.makeTempDirectoryScoped({ prefix: "nusage-" })
-          return yield* Effect.forEach(given, ([name, value]) => {
+          for (const name of given) {
             const at = path.join(directory, `${name}.json`)
-            return Effect.as(fs.writeFileString(at, JSON.stringify(value), { mode: 0o600 }), `--${name}=${at}`)
-          })
+            yield* fs.writeFileString(at, JSON.stringify(contents[name]), { mode: 0o600 })
+            paths[name] = at
+          }
+          return paths
         }, Effect.mapError(unavailable))
 
-        const invocation = Effect.fnUntraced(function*(target: Target, input: Input, options: ReportOptions) {
-          const files = yield* flags({
-            context: options.context,
-            draft: "draft" in input ? input.draft : undefined
-          })
-          return [...files, ...mise(target), yield* nameOf(target), ...("args" in input ? ["--", ...input.args] : [])]
+        const nameOf = Effect.fnUntraced(function*(target: Target) {
+          // Without `mise`, a file or directory in the way has the name of a task.
+          return "task" in target
+            ? { name: target.task, mise: true }
+            : { name: yield* file(target.script), mise: false }
         })
 
-        /** In whole milliseconds, which is what nus takes. An infinite one is none. */
-        const timeout = (after: Duration.Input = Duration.infinity) => {
-          const millis = Math.max(0, Math.ceil(Duration.toMillis(after)))
-          return Number.isSafeInteger(millis) ? [`--timeout-ms=${millis}`] : []
-        }
+        const invocation = Effect.fnUntraced(function*(
+          target: Target,
+          input: Input,
+          context: ReportOptions["context"]
+        ) {
+          const given = "args" in input
+            ? { ...yield* files({ context }), args: input.args }
+            : yield* files({ context, draft: input.draft })
+          return { ...given, ...yield* nameOf(target) }
+        })
 
         return Nus.of({
-          model: Effect.fn("Nus.model")(function*(target, options = {}) {
-            const files = yield* flags({ context: options.context })
-            return yield* model(["--json", ...files, ...mise(target), yield* nameOf(target)])
+          model: Effect.fn("Nus.model")(function*(target, { context, ...flags } = {}) {
+            const { mise, name } = yield* nameOf(target)
+            return yield* model({ ...flags, ...yield* files({ context }), mise, source: name })
           }, Effect.scoped),
-          explain: Effect.fn("Nus.explain")(function*(target, input, options = {}) {
-            return yield* explain(yield* invocation(target, input, options))
+          explain: Effect.fn("Nus.explain")(function*(target, input, { context, ...flags } = {}) {
+            const { name, ...given } = yield* invocation(target, input, context)
+            return yield* explain({ ...flags, ...given, script: name })
           }, Effect.scoped),
-          plan: Effect.fn("Nus.plan")(function*(target, input, options = {}) {
-            return yield* plan(yield* invocation(target, input, options))
+          plan: Effect.fn("Nus.plan")(function*(target, input, { context, ...flags } = {}) {
+            const { name, ...given } = yield* invocation(target, input, context)
+            return yield* plan({ ...flags, ...given, script: name })
           }, Effect.scoped),
-          inspect: Effect.fn("Nus.inspect")(function*(script, options = {}) {
-            return yield* inspect([...yield* flags({ context: options.context }), yield* file(script)])
+          inspect: Effect.fn("Nus.inspect")(function*(script, { context, ...flags } = {}) {
+            return yield* inspect({ ...flags, ...yield* files({ context }), script: yield* file(script) })
           }, Effect.scoped),
-          observe: (target, input, options = {}) =>
+          observe: (target, input, { context, drain, grace, stdin, timeout, ...flags } = {}) =>
             Effect.gen(function*() {
-              const process = yield* start([
-                "observe",
-                ...(options.stdin === undefined ? ["--stdin-null"] : []),
-                ...timeout(options.timeout),
-                ...yield* invocation(target, input, options)
-              ], options.stdin)
+              const { name, ...given } = yield* invocation(target, input, context)
+              const args = argv(Cli.observe, {
+                ...flags,
+                ...given,
+                target: name,
+                stdin_null: stdin === undefined,
+                timeout_ms: millis(timeout),
+                grace_ms: millis(grace),
+                drain_ms: millis(drain)
+              })
+              const stopping = Duration.sum(
+                Duration.fromInputUnsafe(grace ?? Duration.zero),
+                Duration.fromInputUnsafe(drain ?? Duration.zero)
+              )
+              const process = yield* start(args, stdin, stopping)
               const stderr = yield* Effect.forkScoped(text(process.stderr))
               let finished = false
               return process.stdout.pipe(
@@ -300,7 +354,7 @@ export class Nus extends Context.Service<Nus, {
                 Stream.concat(Stream.unwrap(Effect.gen(function*() {
                   if (finished) return Stream.empty
                   const status = yield* Effect.mapError(process.exitStatus, unavailable)
-                  return yield* refused("observe", Reports.ObserveEvent.schemaVersion, status, yield* Fiber.join(stderr))
+                  return yield* refused(Cli.observe, status, yield* Fiber.join(stderr))
                 })))
               )
             }).pipe(Stream.unwrap, Stream.withSpan("Nus.observe"))

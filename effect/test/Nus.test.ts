@@ -1,11 +1,10 @@
 import { assert, describe, it } from "@effect/vitest"
-import { Deferred, Duration, Effect, Fiber, Layer, Record, Stream } from "effect"
+import { Deferred, Duration, Effect, Fiber, Record, Stream } from "effect"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
-import { NodeServices } from "@effect/platform-node"
 import { existsSync, readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
-import { Nus, NusFailure, Reports } from "@notlabs/nusage"
-import { altered, command, layer, scripts } from "./support.ts"
+import { Nus, NusFailure, type PlanOptions, Reports } from "@notlabs/nusage"
+import { altered, command, layer, recording, scripts } from "./support.ts"
 
 const lookup = { script: join(scripts, "lookup.nu") }
 const watch = { script: join(scripts, "watch.nu") }
@@ -138,26 +137,46 @@ describe("failures", () => {
     }).pipe(Effect.provide(altered({ report: (report) => ({ ...report, added: true }) }))))
 })
 
+describe("options", () => {
+  it.live("are the flags of the command", () =>
+    Effect.gen(function*() {
+      const nus = yield* Nus
+      const missing = (options?: PlanOptions) =>
+        nus.plan({ script: join(scripts, "deploy.nu") }, { args: ["eu"] }, options).pipe(
+          Effect.map(({ analysis }) => analysis.still_requires.map(({ capability }) => capability))
+        )
+      assert.deepStrictEqual(yield* missing(), ["credential:deploy", "env:DEPLOY_KEY"])
+      assert.deepStrictEqual(yield* missing({ capability: ["credential:deploy"] }), ["env:DEPLOY_KEY"])
+      assert.deepStrictEqual(yield* missing({ capability: ["credential:deploy", "env:DEPLOY_KEY"] }), [])
+    }).pipe(Effect.provide(layer())))
+
+  it.live("leave nus the time it gives the script before it is killed itself", () => {
+    const started: Array<ChildProcess.StandardCommand> = []
+    return Effect.gen(function*() {
+      const nus = yield* Nus
+      const options = { grace: "10 seconds", drain: "1500 micros" } as const
+      const events = yield* Stream.runCollect(nus.observe(lookup, { args: ["a1"] }, options))
+      assert.deepInclude(events.at(-1), { event: "finished", exit_code: 0 })
+      const [{ args, options: { forceKillAfter } }] = started as [ChildProcess.StandardCommand]
+      assert.includeMembers(args.map(String), ["--grace-ms=10000", "--drain-ms=2"])
+      assert.isAbove(Duration.toMillis(forceKillAfter!), 10_002)
+    }).pipe(Effect.provide(recording((command) => started.push(command))))
+  })
+})
+
 describe("contexts and drafts", () => {
   it.live("reach nus in files only their owner reads, gone afterwards", () => {
     const secret = "s3cret-token"
     const started: Array<{ readonly args: ReadonlyArray<string>; readonly files: ReadonlyArray<string> }> = []
-    const recording = Layer.effect(
-      ChildProcessSpawner.ChildProcessSpawner,
-      Effect.map(ChildProcessSpawner.ChildProcessSpawner, (real) =>
-        ChildProcessSpawner.make((command) => {
-          if (ChildProcess.isStandardCommand(command)) {
-            const args = command.args.map(String)
-            const files = args.flatMap((arg) => /^--(?:context|draft)=(.*)$/.exec(arg)?.[1] ?? [])
-            for (const file of files) {
-              assert.strictEqual(statSync(file).mode & 0o777, 0o600)
-              assert.include(readFileSync(file, "utf8"), secret)
-            }
-            started.push({ args, files })
-          }
-          return real.spawn(command)
-        }))
-    )
+    const record = (command: ChildProcess.StandardCommand) => {
+      const args = command.args.map(String)
+      const files = args.flatMap((arg) => /^--(?:context|draft)=(.*)$/.exec(arg)?.[1] ?? [])
+      for (const file of files) {
+        assert.strictEqual(statSync(file).mode & 0o777, 0o600)
+        assert.include(readFileSync(file, "utf8"), secret)
+      }
+      started.push({ args, files })
+    }
     return Effect.gen(function*() {
       const nus = yield* Nus
       const target = { script: join(scripts, "note.nu") }
@@ -178,9 +197,7 @@ describe("contexts and drafts", () => {
         assert.notInclude(args.join(" "), secret)
         assert.isFalse(files.some(existsSync))
       }
-    }).pipe(Effect.provide(
-      Nus.layer({ command }).pipe(Layer.provide(recording), Layer.provideMerge(NodeServices.layer))
-    ))
+    }).pipe(Effect.provide(recording(record)))
   })
 })
 

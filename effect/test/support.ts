@@ -11,6 +11,19 @@ export const scripts = join(import.meta.dirname, "scripts")
 export const layer = (options?: Options) =>
   Nus.layer({ command, ...options }).pipe(Layer.provideMerge(NodeServices.layer))
 
+/** The same `nus`, with what it is started with recorded first. */
+export const recording = (record: (command: ChildProcess.StandardCommand) => void) => {
+  const spawner = Layer.effect(
+    ChildProcessSpawner.ChildProcessSpawner,
+    Effect.map(ChildProcessSpawner.ChildProcessSpawner, (real) =>
+      ChildProcessSpawner.make((started) => {
+        if (ChildProcess.isStandardCommand(started)) record(started)
+        return real.spawn(started)
+      }))
+  )
+  return Nus.layer({ command }).pipe(Layer.provide(spawner), Layer.provideMerge(NodeServices.layer))
+}
+
 /**
  * The same `nus` as another version of it would act: started with other arguments, or with each
  * JSON document it prints rewritten.
