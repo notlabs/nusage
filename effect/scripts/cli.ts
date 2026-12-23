@@ -91,9 +91,12 @@ import * as Reports from "./reports/index.ts"
 
 ${definitions.join("\n")}`
 
+// Git checks the module out with CRLF on Windows, unless it is told not to.
+const isCurrent = () => readFileSync(file, "utf8").replaceAll("\r\n", "\n") === source
+
 if (!process.argv.includes("--check")) {
   writeFileSync(file, source)
-} else if (readFileSync(file, "utf8") !== source) {
+} else if (!isCurrent()) {
   console.error("src/Cli.ts is out of date with the nus of this checkout.\nRun `mise run //effect:generate`.")
   process.exitCode = 1
 }

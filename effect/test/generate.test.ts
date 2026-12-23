@@ -92,6 +92,13 @@ export const call = ${name}({ id: "a1", times: 2 }).pipe(
       assert.strictEqual((yield* cli(...target)).code, 0)
       assert.deepInclude(yield* cli(...target, "--check"), { code: 0 })
 
+      // As Git checks both out on Windows.
+      for (const file of [script, join(directory, "lookup.ts")]) {
+        const text = yield* fs.readFileString(file)
+        yield* fs.writeFileString(file, text.replace(/\r?\n/g, "\r\n"))
+      }
+      assert.deepInclude(yield* cli(...target, "--check"), { code: 0 })
+
       yield* without(directory, "lookup", /--times/)
       const stale = yield* cli(...target, "--check")
       assert.notStrictEqual(stale.code, 0)
@@ -114,6 +121,14 @@ $in.since
       assert.instanceOf(failure, CannotGenerate)
       assert.include(failure.message, "record<since: datetime>")
     }).pipe(Effect.scoped, Effect.provide(layer())))
+
+  // Only Windows has drives and shares. Elsewhere there is a relative path between any two files.
+  it.live.runIf(process.platform === "win32")("refuses a script that no relative path leads to", () =>
+    Effect.gen(function*() {
+      const failure = yield* Effect.flip(modules({ scripts: [join(scripts, "lookup.nu")], out: "\\\\server\\share" }))
+      assert.instanceOf(failure, CannotGenerate)
+      assert.include(failure.message, "lookup.nu")
+    }).pipe(Effect.provide(layer())))
 })
 
 describe("a Mise task", () => {
