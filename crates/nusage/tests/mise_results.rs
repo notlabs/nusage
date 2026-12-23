@@ -319,6 +319,30 @@ run = '''"x" | save --force cached.out; print "{\"ok\":true}"'''
 [tasks.facade]
 depends = ["fresh"]
 
+[tasks.no_rows]
+sources = ["input"]
+outputs = ["no_rows.out"]
+cache = { enabled = true }
+usage = '''output ("record<ok: bool>")"rows" framing="jsonl" default=#true'''
+run = '''"x" | save --force no_rows.out'''
+
+[tasks.wrong_shape]
+depends = ["quiet_dep"]
+usage = '''
+output "json" default=#true {
+  schema #"{"type":"object","properties":{"ok":{"type":"boolean"}}}"#
+}
+'''
+run = '''print "{\"ok\":\"nope\"}"'''
+
+[tasks.untyped]
+run = '''print "untyped line"'''
+
+[tasks.first_two]
+raw = true
+shell = "sh -c"
+run = "head -n 2"
+
 [tasks.nothing]
 usage = '''output ("record<ok: bool>")"json" default=#true'''
 run = '''print --stderr "no result"'''
@@ -347,7 +371,7 @@ fn a_typed_call_returns_its_own_result_or_says_why_not() {
 #USAGE output ("record<ok: bool>")"json" default=#true
 #NUSAGE nusage-error ("record<id: int>")"NotFound"
 print --stderr "typed is broken"
-exit 9
+exit (if ($env.DECLARED? | is-empty) { 9 } else { print --stderr '{"_tag":"Err","error":{"_tag":"NotFound","id":7}}'; 3 })
 "#,
     )
     .unwrap();
@@ -385,7 +409,7 @@ exit 9
     let ok = serde_json::json!({"ok": true});
     let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_string();
 
-    // A failure has the text of the task that failed and the exit code of the run.
+    // A failure has what the run printed to stderr, and its exit code.
     let (results, stderr) = run(&["mise run bad", "mise run after_bad"]);
     for result in &results {
         let result = text(result);
@@ -396,12 +420,19 @@ exit 9
     // A failure that a task with declared errors does not declare has them too.
     #[cfg(unix)]
     {
-        let (results, _) = run(&["mise run typed"]);
+        let (results, stderr) = run(&[
+            "mise run typed",
+            "with-env {DECLARED: yes} { mise run typed }",
+        ]);
         let result = text(&results[0]);
         assert!(
             result.starts_with("nus::exit::9|typed is broken"),
             "{result}"
         );
+        assert_eq!(results[1]["error"]["id"], 7, "{results:?}");
+        // The declared error is the value of the call, and only the other text shows.
+        assert_eq!(stderr.matches("typed is broken").count(), 2, "{stderr}");
+        assert!(!stderr.contains("NotFound"), "{stderr}");
     }
 
     // A dependency that prints makes the output unreadable, and the error says which one it was.
@@ -409,6 +440,7 @@ exit 9
         "mise run after_dep",
         "mise run after_quiet_dep",
         "mise run dep",
+        "mise run wrong_shape",
     ]);
     let mixed = text(&results[0]);
     assert!(
@@ -419,12 +451,23 @@ exit 9
     assert_eq!(results[1], ok);
     assert_eq!(results[2], serde_json::json!({"dep": true}));
     assert_eq!(stderr.matches("dep on stderr").count(), 2, "{stderr}");
+    let wrong = text(&results[3]);
+    assert!(
+        wrong.contains(r#""nope" is not of type "boolean""#),
+        "{wrong}"
+    );
 
     // The first run of each task gives its result.
-    let (results, _) = run(&["mise run fresh", "mise run cached", "mise run fresh_rows"]);
+    let (results, _) = run(&[
+        "mise run fresh",
+        "mise run cached",
+        "mise run fresh_rows",
+        "mise run no_rows",
+    ]);
     assert_eq!(results[0], ok);
     assert_eq!(results[1], ok);
     assert_eq!(results[2], serde_json::json!([{"ok": true}]));
+    assert_eq!(results[3], serde_json::json!([]));
     run(&["mise run fresh_after_dep"]);
     // Mise skips the second, and prints only the cached output again.
     let (results, _) = run(&[
@@ -436,6 +479,7 @@ exit 9
         "mise run --report-file own.json fresh",
         "mise run --force fresh",
         "mise run nothing",
+        "mise run no_rows",
     ]);
     assert_eq!(results[0], ok);
     for (result, task) in
@@ -452,6 +496,7 @@ exit 9
     assert!(dir.join("own.json").exists());
     assert_eq!(results[6], ok);
     assert!(text(&results[7]).starts_with("nus::mise::no_output|`nothing`"));
+    assert_eq!(results[8], serde_json::json!([]));
 
     // At a prompt the task keeps the terminal, so the text is shown once and the error is Nushell's.
     let (results, stderr) = run(&[r#"
@@ -462,19 +507,46 @@ exit 9
     "#]);
     assert_eq!(results[0], serde_json::json!([{"dep": true}, 23]));
     assert_eq!(stderr.matches("disk is full").count(), 1, "{stderr}");
+
+    // A task without a declared output prints wherever it is called, and reads its input as it comes.
+    #[cfg(unix)]
+    {
+        fs::write(
+            dir.join("caller.nu"),
+            "#!/usr/bin/env nus\nmise run untyped\nprint after\n\"a\\nb\\nc\\n\" | mise run first_two\n^yes | mise run first_two\nprint end\n",
+        )
+        .unwrap();
+        let out = command.output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "untyped line\nafter\na\nb\ny\ny\nend\n",
+            "{out:?}"
+        );
+    }
 }
 
 /// `which` searches every directory of PATH for a command that is not loaded, which takes long where some are slow, as those of Windows are under WSL.
 #[test]
-fn nushell_sources_do_not_search_path_for_the_plugin() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    for entry in fs::read_dir(src).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_some_and(|ext| ext == "nu") {
-            let text = fs::read_to_string(&path).unwrap();
-            assert!(!text.contains("which \"nus "), "{}", path.display());
+fn no_nushell_code_searches_path_for_the_plugin() {
+    let mut dirs = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    let mut read = 0;
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path
+                .extension()
+                .is_some_and(|ext| ext == "nu" || ext == "rs")
+            {
+                // Some of the code is in Rust strings, with its quotes escaped.
+                let text = fs::read_to_string(&path).unwrap().replace('\\', "");
+                assert!(!text.contains("which \"nus "), "{}", path.display());
+                read += 1;
+            }
         }
     }
+    assert!(read > 50, "read only {read} files");
 }
 
 #[cfg(unix)]

@@ -304,7 +304,7 @@ When a call gives no result, it fails and `$err.details.code` says why:
 | Code | Meaning |
 | --- | --- |
 | `nus::exit::23` | The run failed with exit code 23. `$err.msg` is what it printed to stderr, which also shows while it runs |
-| `nus::mise::skipped` | Mise skipped the task because its outputs are up to date |
+| `nus::mise::skipped` | Mise skipped the task, for example because its outputs are up to date |
 | `nus::mise::no_output` | The task printed nothing |
 | `nus::mise::unreadable` | The output can't be read, and Mise also ran other tasks |
 
@@ -314,11 +314,13 @@ When a call gives no result, it fails and `$err.details.code` says why:
   A task that prints nothing also returns what its dependency printed.
   Let the dependency print to stderr, or give it `silent = "stdout"`.
   If the dependencies already ran, `mise run --skip-deps` runs only the task itself.
+  For YAML and TOML, a declared schema with `"additionalProperties": false` turns the mix into an error.
 - A skipped task with `cache = { enabled = true }`, which is experimental in Mise, returns the result of its last run.
 - `$err.details.code | parse "nus::exit::{code}"` reads the exit code.
   Left uncaught, a failed run exits with 1 instead.
 - At a prompt, the task keeps the terminal for its colors and progress bars.
   A failed run is then Nushell's own error, with `$err.exit_code`.
+  A task with declared errors can't keep the terminal, because its error arrives on stderr.
 
 ### Subcommands
 
