@@ -359,7 +359,8 @@ Standalone `openapi-usage`, `graphql-usage`, `openrpc-usage`, `mcp-usage` and `p
 
 ## Nushell plugin
 
-Release archives ship `nus` and `nu_plugin_nus` together for Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`) and Windows (`x86_64`).
+Release archives ship `nus` and `nu_plugin_nus` together for Linux (`x86_64`, `aarch64`) and Windows (`x86_64`).
+Builds for macOS are paused.
 A `-dev` prerelease always has the archive for Linux `x86_64`, and the others only when a change in it was made for that platform.
 Register the companion plugin with Nushell after installation:
 
