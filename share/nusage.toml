@@ -4,8 +4,8 @@ nusage_usage_version = "7.6.0"
 
 # The released nusage, with what it runs: `nus nu` and the language server start `nu`, and
 # a generated module's completions run `usage`. Releases ship both `nus` and
-# `nu_plugin_nus` across Linux (x86_64/aarch64), macOS (aarch64/x86_64) and Windows
-# (x86_64); run `nus plugin register` after installation to add the plugin to Nushell.
+# `nu_plugin_nus` for Linux (x86_64/aarch64) and Windows (x86_64); run `nus plugin register`
+# after installation to add the plugin to Nushell. Builds for macOS are paused.
 [tools]
 "github:notlabs/nusage" = { version = "latest", version_prefix = "v" }
 nu = "0.118.0"

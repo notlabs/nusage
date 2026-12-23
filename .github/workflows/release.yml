@@ -70,6 +70,8 @@ jobs:
   # commit that is itself the last release's has nothing to prerelease.
   # A release has every target. A prerelease has the targets without a label, and those whose
   # label is on a pull request merged since the last tag, which platforms.yml compiled too.
+  # Neither has a paused target. macOS is paused because GitHub often has no runner for it, and
+  # nothing is published until every target is built. Remove `paused` to build it again.
   plan:
     needs: tag
     if: ${{ !cancelled() && needs.tag.result == 'success' }}
@@ -100,15 +102,15 @@ jobs:
             [
               {"target": "x86_64-unknown-linux-gnu", "os": "ubuntu-latest", "build-tool": "cargo"},
               {"target": "aarch64-unknown-linux-gnu", "os": "ubuntu-24.04-arm", "build-tool": "cargo", "label": "arm"},
-              {"target": "aarch64-apple-darwin", "os": "macos-15", "build-tool": "cargo", "label": "macos"},
-              {"target": "x86_64-apple-darwin", "os": "macos-15", "build-tool": "cargo", "label": "macos"},
+              {"target": "aarch64-apple-darwin", "os": "macos-15", "build-tool": "cargo", "label": "macos", "paused": true},
+              {"target": "x86_64-apple-darwin", "os": "macos-15", "build-tool": "cargo", "label": "macos", "paused": true},
               {"target": "x86_64-pc-windows-msvc", "os": "windows-latest", "build-tool": "cargo", "label": "windows"}
             ]
         run: |
+          targets=$(jq 'map(select(.paused | not))' <<< "$TARGETS")
           if [ -n "$RELEASED_TAG" ]; then
             tag=$RELEASED_TAG
             prerelease=false
-            targets=$TARGETS
           else
             last=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude 'v*-*' "$SHA")
             count=$(git rev-list --count "$last..$SHA")
@@ -127,7 +129,7 @@ jobs:
               labels+=$(gh api "repos/$GITHUB_REPOSITORY/commits/$commit/pulls" --jq '.[].labels[].name')$'\n'
             done
             targets=$(jq --arg labels "$labels" \
-              'map(select(.label | IN(null, ($labels | split("\n")[]))))' <<< "$TARGETS")
+              'map(select(.label | IN(null, ($labels | split("\n")[]))))' <<< "$targets")
             # A rerun finds the tag and the release it made before, and builds again.
             if ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
               git tag "$tag" "$SHA"
