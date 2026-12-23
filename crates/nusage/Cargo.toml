@@ -61,6 +61,7 @@ signal-hook = { version = "0.3", features = ["extended-siginfo"] }
 [target.'cfg(windows)'.dependencies]
 filedescriptor = "0.8"
 win32job = "2.1"
+winapi-util = "0.1"
 
 [dev-dependencies]
 openapi-usage = { path = "../openapi-usage" }
