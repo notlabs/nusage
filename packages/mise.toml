@@ -1,0 +1,31 @@
+# Packages for Mise's `packslip:` backend: a program, and the Nushell module that types it. A script
+# that nus runs gets the module by calling the program, `jj log`, and `^jj` is still the program.
+# Each folder here is a package, whose `pack` task writes what is released into its `dist/`.
+# `.github/workflows/packages.yml` releases a package when its program or its module has changed.
+[_.nusage.project]
+depends_add = ["cargo:nusage"]
+
+[tools]
+packslip = "1.12.1"
+
+[task_config]
+cache = { enabled = true }
+
+[tasks.upgrade]
+description = "Move each package to the newest release of the program it is for"
+file = "upgrade.nu"
+cache = { enabled = false }
+
+[tasks.unreleased]
+description = "List the packed packages that differ from their last release, read as pages of GitHub releases on stdin"
+file = "unreleased.nu"
+cache = { enabled = false }
+
+[tasks.test]
+description = "Pack a script and its module, sign them, and call the module through nus"
+file = "test.nu"
+sources = ["*.nu", "../target/install/bin/nus"]
+outputs = []
+
+[tasks.check]
+depends = [":test"]

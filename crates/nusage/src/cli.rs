@@ -1249,9 +1249,9 @@ impl Run for MiseContext {
     }
 }
 
-/// Print a module that exports every package `NUS_MODULES` names, for `overlay use`
+/// Print a module that exports the modules of the packages on PATH and those `NUS_MODULES` names, for `overlay use`
 ///
-/// A package that cannot be used, such as one whose tool `NUS_TOOLS` gives at another version than the package was generated from, is left out, and why is said on standard error.
+/// A module that cannot be used, such as one whose tool `NUS_TOOLS` gives at another version than it was generated from, is left out, and why is said on standard error.
 #[derive(Args)]
 #[usage(output("text", framing = "text", media_type = "text/plain", default))]
 pub struct Modules;

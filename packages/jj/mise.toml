@@ -1,0 +1,45 @@
+# jj with typed commands: `jj log` is a table. jj's own archives, and a module generated from its
+# Usage spec, which is read from the source of the same release, and the overlays here, which say
+# what each command returns.
+[_.nusage.project]
+depends_add = ["cargo:clap-usage"]
+
+# The release that is packaged. `//packages:upgrade` moves it.
+[tools]
+jujutsu = "0.48.0"
+
+[task_config]
+cache = { enabled = true }
+
+[tasks.spec]
+description = "Read jj's Usage spec from the source of its release, which takes minutes to compile"
+run = "mkdir -p dist && nus ../../crates/clap-usage/spec.nu ../../crates/clap-usage/jj --force --out dist/jj.usage.kdl"
+sources = [
+  "mise.toml",
+  "../../crates/clap-usage/**/*",
+  "!../../crates/clap-usage/**/target/**",
+]
+outputs = ["dist/jj.usage.kdl"]
+
+[tasks.module]
+description = "Generate jj's typed commands"
+depends = [":spec"]
+run = "nus generate --overlay schemas.overlay.kdl --overlay typed.overlay.kdl dist/jj.usage.kdl > dist/jj.nu"
+sources = ["*.kdl", "dist/jj.usage.kdl", "../../target/install/bin/nus"]
+outputs = ["dist/jj.nu"]
+
+[tasks.pack]
+description = "Pack the module with jj's archives for each platform"
+depends = [":module"]
+run = "nus ../pack.nu dist/jj.nu --version {{ tools.jujutsu.version }} --upstream jj-vcs/jj --archives '(apple-darwin|windows-msvc|linux-musl)[.](tar[.]gz|zip)$'"
+cache = { enabled = false }
+
+[tasks.test]
+description = "Call the typed commands of this jj in a repository"
+depends = [":module"]
+file = "test.nu"
+sources = ["test.nu", "dist/jj.nu", "../../target/install/bin/nus"]
+outputs = []
+
+[tasks.check]
+depends = [":test"]

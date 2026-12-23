@@ -146,7 +146,7 @@ fn prepare_with_host(
         None => modules::Context::from_env(),
     }
     .map_err(|why| Diagnostic::new(script, why))?;
-    let wants_modules = context.has_modules();
+    let wants_modules = context.may_call(source);
     let wants_nu_calls = source.contains(".nu");
     let parsed_calls = if wants_modules || wants_nu_calls {
         match nu_lib_dirs {

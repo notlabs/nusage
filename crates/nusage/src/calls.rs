@@ -978,7 +978,9 @@ impl<'a> Writer<'a> {
             Purpose::Plan => crate::trace::step_outline(&source),
         };
         body.extend(steps.map(|steps| Stmt::Pipeline(vec![Expr::Raw(steps)])));
-        let wants_modules = self.modules.is_some_and(modules::Context::has_modules);
+        let wants_modules = self
+            .modules
+            .is_some_and(|modules| modules.may_call(&source));
         let wants_nu_calls = source.contains(".nu");
         let parsed_calls = if wants_modules || wants_nu_calls {
             match self.nu_lib_dirs {

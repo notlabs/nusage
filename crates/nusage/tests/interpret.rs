@@ -403,6 +403,51 @@ fn a_call_gets_the_module_its_word_names() {
     std::fs::remove_dir_all(package).unwrap();
 }
 
+/// A package that Mise installed brings its module: nothing names it, and `^greet` is still its program.
+#[test]
+#[cfg(unix)]
+fn a_call_gets_the_module_of_an_installed_package() {
+    let install = scripts(&[
+        (".mise-bins/greet", "#!/bin/sh\necho \"plain $1\"\n"),
+        (
+            ".mise-packslip/assets/greet.nu",
+            "export def \"greet hello\" [who: string]: nothing -> record<who: string> { {who: $who} }\n",
+        ),
+        (
+            ".mise-packslip.json",
+            r#"{"predicate": {"resources": [{"kind": "nu-module", "name": "greet", "asset": "greet.nu"}]}}"#,
+        ),
+    ]);
+    let dir = scripts(&[
+        (
+            "calls.nu",
+            "#!/usr/bin/env nus\n[(greet hello ana).who (^greet hello | str trim)] | to nuon\n",
+        ),
+        ("middle.nu", "#!/usr/bin/env nus\n(greet hello bo).who\n"),
+        ("nested.nu", "#!/usr/bin/env nus\n./middle.nu\n"),
+    ]);
+    let path = std::env::join_paths(std::iter::once(install.join(".mise-bins")).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .unwrap();
+    let vars = [("PATH", path.into_string().unwrap())];
+    let Some(called) = nus_with(&dir, "calls.nu", &[], None, &vars) else {
+        return;
+    };
+    assert!(called.status.success(), "{called:?}");
+    assert_eq!(stdout(&called), "[ana, \"plain hello\"]");
+    let nested = nus_with(&dir, "nested.nu", &[], None, &vars).unwrap();
+    assert!(nested.status.success(), "{nested:?}");
+    assert_eq!(stdout(&nested), "bo");
+    // A release that declares a module, installed without it: the call is the program's, and why is said.
+    std::fs::remove_file(install.join(".mise-packslip/assets/greet.nu")).unwrap();
+    let without = nus_with(&dir, "middle.nu", &[], None, &vars).unwrap();
+    let said = String::from_utf8_lossy(&without.stderr);
+    assert!(said.contains("`greet` does not exist"), "{said}");
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(install).unwrap();
+}
+
 fn number_package(version: &str) -> (PathBuf, [(&'static str, String); 2]) {
     let package = scripts(&[
         (

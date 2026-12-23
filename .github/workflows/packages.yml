@@ -1,0 +1,149 @@
+name: packages
+
+# Releases the packages in `packages/` for Mise's `packslip:` backend. Each is packed for the
+# newest release of its program, and released when there is no release of it yet or a file of
+# it has changed: a new version of the program, another overlay, or a change to what nus
+# generates.
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: packages
+
+jobs:
+  # Compiles and runs upstream code, so it can neither sign nor release.
+  pack:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    outputs:
+      packages: ${{ steps.unreleased.outputs.packages }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-mise
+        env:
+          MISE_LOCKED: "true"
+      # Only in this checkout. Renovate moves the versions that are committed.
+      - run: mise run //packages:upgrade
+      - run: mise run --timings '//packages/...:pack'
+      - run: mise run --timings '//packages/...:check'
+      - id: unreleased
+        # With `pipefail`, for a failure of `gh`.
+        shell: bash
+        run: |
+          packages=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" | mise run --quiet //packages:unreleased)
+          echo "packages=$packages" | tee -a "$GITHUB_OUTPUT"
+      - if: steps.unreleased.outputs.packages != '[]'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: packages
+          path: |
+            packages/*/dist/archives
+            packages/*/dist/upload
+          if-no-files-found: error
+
+  # The list is from the job that ran upstream code, which could name anything, such as a
+  # release of nusage itself. Only packages of this commit pass, and their tags are made here.
+  plan:
+    needs: pack
+    if: needs.pack.outputs.packages != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      packages: ${{ steps.plan.outputs.packages }}
+    steps:
+      - id: plan
+        shell: bash
+        run: |
+          known=$(gh api "repos/$GITHUB_REPOSITORY/contents/packages?ref=$GITHUB_SHA" \
+            --jq '[.[] | select(.type == "dir").name]')
+          packages=$(jq --compact-output --argjson known "$known" '
+            map(
+              if (.name | IN($known[])) and (.version | test("\\A[0-9][0-9A-Za-z.+-]*\\z"))
+              then {name, version, tag: "\(.name)-v\(.version)"}
+              else error("not a package of this commit: \(.)")
+              end
+            )' <<< "$PACKAGES")
+          echo "packages=$packages" | tee -a "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGES: ${{ needs.pack.outputs.packages }}
+
+  # Signs with the identity of this workflow, and cannot change a release.
+  sign:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.packages) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: packages
+      # The paths in `release.toml` start at the package's `dist`.
+      - env:
+          NAME: ${{ matrix.name }}
+        run: mv "$NAME"/dist/* .
+      - uses: jdx/packslip@9c99dc0dc4b5607684826dfbb1ffbb1cb27f2041 # v1.12.1
+        id: packslip
+        with:
+          manifest: upload/release.toml
+          artifacts: archives/* upload/*.tar.gz
+          project: github.com/${{ github.repository }}/${{ matrix.name }}
+          version: ${{ matrix.version }}
+          tag: ${{ matrix.tag }}
+          # The archives of an upstream program were not built here.
+          attest: false
+          upload: false
+      - run: mv "$BUNDLE" upload
+        env:
+          BUNDLE: ${{ steps.packslip.outputs.bundle }}
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-${{ matrix.name }}
+          path: upload
+          if-no-files-found: error
+
+  # Creates each release with all its files, so none is ever there unsigned.
+  release:
+    needs: [plan, sign]
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.packages) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-${{ matrix.name }}
+          path: upload
+      # Never the repository's latest release, which is nusage's.
+      - run: |
+          gh release create "$TAG" upload/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --prerelease --latest=false --title "$NAME $VERSION" \
+            --notes "$NAME with typed Nushell commands, for Mise: \`packslip:github.com/$GITHUB_REPOSITORY/$NAME\`"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ matrix.name }}
+          TAG: ${{ matrix.tag }}
+          VERSION: ${{ matrix.version }}

@@ -26,6 +26,7 @@ mod mise_output;
 mod modules;
 mod nu;
 mod observe;
+mod packages;
 mod plan;
 pub mod plugin_cmd;
 mod prelude;
