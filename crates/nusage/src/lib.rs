@@ -123,7 +123,7 @@ fn render(
         Source::Binary if tree.protocol.is_some() => {
             protocol::module(&tree, completion_spec, &base)
         }
-        Source::Binary => binary::module(&tree, completion_spec),
+        Source::Binary => binary::module(&tree, &assembled.spec, completion_spec),
     }
     .map_err(|err| Diagnostic::new(source, err.to_string()))?;
     let text = nusage_nu::print(&module);

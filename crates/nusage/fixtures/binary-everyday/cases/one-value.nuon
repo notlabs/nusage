@@ -1,0 +1,6 @@
+# One value for a repeatable flag, as the binary takes it.
+{
+    cmd: [describe],
+    invoke: "repo describe -m hello",
+    argv: [describe, --message, hello],
+}

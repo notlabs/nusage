@@ -52,9 +52,37 @@ def "nus flag-words" []: record -> list<string> {
     } | flatten
 }
 
+# Run a command for its output, and fail with what the command said when it fails.
+# Nushell's own error has only the exit code, since stderr went to the terminal. Here
+# `tee` shows stderr as it arrives and `complete` keeps a copy for the error.
+def "nus output" [
+    command: string  # The command as an error names it.
+    run: closure
+]: nothing -> any {
+    let ran = do $run | tee --stderr { print --stderr --raw --no-newline } | complete
+    if $ran.exit_code != 0 {
+        let said = $ran.stderr | ansi strip | str trim
+        let why = if $ran.exit_code < 0 {
+            $"`($command)` was stopped by signal (0 - $ran.exit_code)"
+        } else {
+            $"`($command)` exited with code ($ran.exit_code)"
+        }
+        error make --unspanned (if ($said | is-empty) { {msg: $why} } else { {msg: $said, help: $why} })
+    }
+    # A captured external loses its last newline, as in `let text = ^command`.
+    if ($ran.stdout | describe) == string {
+        $ran.stdout | str replace --regex '\r?\n\z' ""
+    } else {
+        $ran.stdout
+    }
+}
+
 # A tool whose own spec, as `tool usage` prints it, declares no outputs or types
-export def main []: nothing -> string {
-    ^tool ...(nus argv [] {})
+@usage 'nusage-forward "--help" "-h" "help" bin="tool"'
+export def --wrapped main [
+    ...rest,  # Anything else `tool` accepts
+] {
+    ^tool ...$rest
 }
 
 # List things
@@ -65,5 +93,5 @@ export def main []: nothing -> string {
 export def "tool ls" [
     name?: string,  # Only this one, by name
 ]: nothing -> table<name: string, size: filesize> {
-    ^tool ls --json ...(nus argv [$name] {}) | from json | into filesize size
+    nus output tool { ^tool ls --json ...(nus argv [$name] {}) } | from json | into filesize size
 }

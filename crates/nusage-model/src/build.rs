@@ -156,6 +156,7 @@ type Found = Option<(Completer, Option<String>)>;
 impl From<&SpecCommand> for CommandUsage {
     fn from(cmd: &SpecCommand) -> Self {
         Self {
+            aliases: Vec::new(),
             outputs: Vec::new(),
             output_hints: BTreeMap::new(),
             select: None,
@@ -193,10 +194,27 @@ fn waive_requirements(flag: &mut SpecFlag) {
     flag.requires_if.clear();
 }
 
+/// The aliases of `cmd` that Usage resolves to it under `parent`: a sibling's name, then the first declaration of an alias, comes before the rest.
+fn selecting_aliases(parent: &SpecCommand, cmd: &SpecCommand) -> Vec<String> {
+    let mut aliases: Vec<String> = Vec::new();
+    for alias in cmd.aliases.iter().chain(&cmd.hidden_aliases) {
+        let selects = parent
+            .find_subcommand(alias)
+            .is_some_and(|found| found.name == cmd.name);
+        if selects && *alias != cmd.name && !aliases.contains(alias) {
+            aliases.push(alias.clone());
+        }
+    }
+    aliases
+}
+
 impl CommandUsage {
     fn for_path(cmd: &SpecCommand, ancestors: &[Level<'_>]) -> Self {
         let mut usage = Self::from(cmd);
         usage.hidden |= ancestors.iter().any(|parent| parent.cmd.hide);
+        if let Some(parent) = ancestors.last() {
+            usage.aliases = selecting_aliases(parent.cmd, cmd);
+        }
         let mut groups = Vec::new();
         for parent in ancestors {
             groups.extend(parent.cmd.groups.iter().cloned().map(|mut group| {

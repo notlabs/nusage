@@ -129,6 +129,12 @@ pub struct Module {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
     Def(Def),
+    /// `export alias NAME = TARGET` for each other name of an exported definition.
+    /// Nushell gives an alias the flags, types and completions of its target.
+    Aliases {
+        names: Vec<CommandName>,
+        target: CommandName,
+    },
     /// Nushell source written as given: a fixed block the generator ships, such as helper definitions, kept as Nushell rather than modelled.
     Verbatim(String),
 }
@@ -173,7 +179,7 @@ impl Params {
                     ..
                 } => 0,
                 Param::Positional { .. } => 1,
-                Param::Rest { .. } => 2,
+                Param::Rest { .. } | Param::Words { .. } => 2,
                 Param::Flag { .. } => 3,
             };
             if this < stage {
@@ -196,6 +202,13 @@ impl Params {
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
+
+    /// Whether the definition takes words its signature does not declare, which Nushell spells `def --wrapped`.
+    pub fn wrapped(&self) -> bool {
+        self.items
+            .iter()
+            .any(|param| matches!(param, Param::Words { .. }))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -216,6 +229,8 @@ pub enum Param {
         completer: Option<Completer>,
         doc: Option<String>,
     },
+    /// `...name` of a `def --wrapped`: every word the signature does not declare, unknown flags included, as the caller wrote it.
+    Words { name: Ident, doc: Option<String> },
     Flag {
         long: FlagName,
         short: Option<char>,

@@ -2,10 +2,10 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use nusage_model::{Command, Completer, Param, ParamKind};
+use nusage_model::{Command, CommandTree, Completer, Param, ParamKind};
 use nusage_nu::{
-    Attr, CommandName, Completer as NuCompleter, Expr, FlagName, Ident, Infix, Param as NuParam,
-    Stmt, SyntaxError, Type, Value,
+    Attr, CommandName, Completer as NuCompleter, Expr, FlagName, Ident, Infix, Item,
+    Param as NuParam, Stmt, SyntaxError, Type, Value, can_alias,
 };
 
 /// The binary module's completer, which runs usage's against the spec.
@@ -23,13 +23,16 @@ pub fn nu_flag_name(flag: &usage::SpecFlag) -> String {
 }
 
 /// Which module a parameter is written for.
-/// In each, a counted flag is an `int` and a repeatable one a `list`, since a `def`'s flags cannot repeat.
+/// In each, a counted flag is an `int` and a repeatable one a `list`, since a `def`'s flags cannot repeat; a binary's also takes a single value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
     /// A `def` that hands the script `$usage`: declared defaults apply.
     Script,
     /// A `def` that runs a binary: no defaults, since the binary applies its own, and the wrapper passes only what the call gave.
     Binary,
+    /// A `def` that sends a request, as [`Target::Binary`].
+    /// Its repeatable parameters are lists only, since the request encodes a list and one value differently.
+    Service,
     /// A `def` that runs another script, named as a call writes it: it hands the script `$usage` as a module's does, so declared defaults apply, and only static choices complete, since that script's providers and usage's completer are not where the call is.
     Call,
 }
@@ -39,6 +42,42 @@ pub fn attr_usage_alias() -> Result<Stmt, SyntaxError> {
         name: CommandName::new("attr usage")?,
         target: CommandName::new("echo")?,
     })
+}
+
+/// The other names of an exported command: `demo bm ls` for `demo bookmark list`, with an alias in place of any of its words.
+/// A name that Nushell refuses, such as `run` for a script's command, is left out, so the command stays callable by its own.
+pub fn aliases(
+    tree: &CommandTree,
+    command: &Command,
+    target: &CommandName,
+) -> Result<Option<Item>, SyntaxError> {
+    let words = command.path.words();
+    let path = command.path.to_string();
+    let prefix = target.as_str().strip_suffix(&path).unwrap_or_default();
+    let mut spellings = vec![prefix.trim_end().to_string()];
+    for depth in 1..=words.len() {
+        let at = tree
+            .commands
+            .iter()
+            .find(|c| c.path.words() == &words[..depth]);
+        let choices: Vec<&String> = std::iter::once(&words[depth - 1])
+            .chain(at.iter().flat_map(|c| &c.usage.aliases))
+            .collect();
+        spellings = spellings
+            .iter()
+            .flat_map(|start| choices.iter().map(move |word| format!("{start} {word}")))
+            .map(|name| name.trim_start().to_string())
+            .collect();
+    }
+    let names = spellings
+        .into_iter()
+        .filter(|name| !words.is_empty() && name != target.as_str() && can_alias(name))
+        .map(CommandName::new)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((!names.is_empty()).then(|| Item::Aliases {
+        names,
+        target: target.clone(),
+    }))
 }
 
 /// `about` as the description paragraph, `long_about` as the extra ones.
@@ -109,14 +148,16 @@ pub fn nu_params(param: &Param, target: Target) -> Result<Vec<NuParam>, SyntaxEr
         }
         // A script's bare `type=` says what the value is and completes nothing here.
         Some(Completer::Spec) => match target {
-            Target::Binary => Some(NuCompleter::Command(CommandName::new(SPEC_COMPLETER)?)),
+            Target::Binary | Target::Service => {
+                Some(NuCompleter::Command(CommandName::new(SPEC_COMPLETER)?))
+            }
             Target::Script | Target::Call => None,
         },
         None => None,
     };
     let default = match target {
         Target::Script | Target::Call => param.default.clone(),
-        Target::Binary => None,
+        Target::Binary | Target::Service => None,
     };
     let doc = param.doc.clone();
     let main = match param.kind {
@@ -164,7 +205,13 @@ pub fn nu_params(param: &Param, target: Target) -> Result<Vec<NuParam>, SyntaxEr
         ParamKind::Repeated => NuParam::Flag {
             long: flag_name(param)?,
             short: param.short,
-            ty: Some(Type::new(format!("list<{}>", param.ty.as_str()))?),
+            // `--message hello` as the binary takes it, or `--message [a b]` for several.
+            ty: Some(Type::new(match target {
+                Target::Binary => format!("oneof<{ty}, list<{ty}>>", ty = param.ty.as_str()),
+                Target::Script | Target::Service | Target::Call => {
+                    format!("list<{}>", param.ty.as_str())
+                }
+            })?),
             default,
             completer,
             doc,

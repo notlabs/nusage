@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod errors;
 pub mod outputs;
 pub mod residualize;
+mod typed_calls;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -714,6 +715,15 @@ impl<'a> ParsedProgram<'a> {
                 .block_id()
                 .and_then(|bid| self.working_set.get_block(bid).span)
                 .is_some_and(|s| self.line_of(s) == 1)
+    }
+
+    /// Whether `decl_id` is the generated `nus output` helper of an imported module.
+    /// It runs its closure and copies stderr, so its effects are the closure's and it adds none.
+    pub fn is_output_helper(&self, decl_id: DeclId) -> bool {
+        let decl = self.working_set.get_decl(decl_id);
+        decl.name() == "nus output"
+            && decl.block_id().is_some()
+            && !self.local_decls.contains(&decl_id)
     }
 
     /// Whether `vid` refers to the host `$mise` binding (directly or via prelude `__nus_mise`).

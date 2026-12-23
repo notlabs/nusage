@@ -1,0 +1,8 @@
+# One number is the flag's value, not how many times to give the flag.
+{
+    cmd: [log],
+    invoke: "repo log -r @- -n 2",
+    argv: [log, --json, --revision, "@-", --limit, "2"],
+    stdout: "{\"id\": \"a1\"}",
+    output: {id: a1},
+}

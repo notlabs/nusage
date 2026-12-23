@@ -728,6 +728,10 @@ pub struct OutputHints {
 /// Rules that apply to the whole command, including groups from its ancestors.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct CommandUsage {
+    /// The other words that select this command after its parent, visible and hidden, in declaration order.
+    /// A word that selects another command, by its name or an earlier alias, is not one of them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
     /// Effective output choices, including the selector used for a public call.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<usage::SpecOutput>,

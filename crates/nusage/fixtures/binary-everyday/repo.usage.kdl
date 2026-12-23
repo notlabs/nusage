@@ -1,0 +1,33 @@
+name "repo"
+bin "repo"
+version "1.2.0"
+about "A version control system, called the way people call one"
+flag "-R --repository <REPOSITORY>" help="Where to work" global=#true
+flag "-p --paginate" help="Page what the command prints"
+cmd "status" help="Show what changed"
+cmd "log" help="Show revisions" {
+    // `l` is a command's name below, and a name comes before an alias.
+    alias "l" "lg"
+    flag "-r --revision <REVSETS>" var=#true help="Which revisions to show"
+    flag "-n --limit" var=#true help="At most this many revisions per page" { arg (int)"<LIMIT>" }
+    flag "--json" help="Print JSON"
+    output "text" default=#true
+    output ("record<id: string>")"json" framing="json" select="--json"
+}
+cmd "l" help="List files"
+cmd "describe" help="Say what a revision is for" {
+    flag "-m --message <MESSAGE>" var=#true help="A paragraph of the description"
+}
+cmd "bookmark" help="Manage bookmarks" {
+    alias "b"
+    cmd "list" help="List bookmarks" {
+        alias "l"
+        alias "ls" hide=#true
+        flag "--json" help="Print JSON"
+        output "text" default=#true
+        output ("table<name: string, at: datetime>")"json" framing="json" select="--json"
+    }
+    // `list` declares `l` first.
+    cmd "link" help="Track a remote bookmark" { alias "l" }
+}
+cmd "debug" hide=#true help="Look inside"

@@ -644,6 +644,7 @@
       ],
       "additionalProperties": false,
       "properties": {
+        "aliases": { "type": "array", "items": { "type": "string" } },
         "outputs": { "type": "array", "items": { "type": "object" } },
         "select": { "type": "string" },
         "hidden": { "type": "boolean" },

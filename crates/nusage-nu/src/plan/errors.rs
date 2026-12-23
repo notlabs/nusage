@@ -235,6 +235,8 @@ pub(crate) fn check_program_errors_with_header(
     }
     checker.report_unconsumed(&entry_scope);
 
+    checker.diagnostics.extend(super::typed_calls::check(prog));
+
     // Deduplicate identical diagnostics (e.g. same code + line + message).
     let mut seen = HashSet::new();
     checker
