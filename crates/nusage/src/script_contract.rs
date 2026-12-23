@@ -290,6 +290,18 @@ fn nu_type_is_nullable(ty: &NuType) -> bool {
     nu_type(ty).is_ok_and(|parsed| type_is_nullable(&parsed))
 }
 
+/// Run `run_expr` and bind what it gives as `binding`: a name, with a type when it must match one.
+/// `let` ends the pipeline, so the script reads its input as it goes.
+/// `let NAME = ($in | …)` collects that input first, and so waits for whoever holds it open even when the script never reads it.
+fn bind_result(binding: &str, run_expr: Expr) -> Stmt {
+    let mut stages = match run_expr {
+        Expr::Pipeline(stages) => stages,
+        single => vec![single],
+    };
+    stages.push(Expr::Raw(format!("let {binding}")));
+    Stmt::Pipeline(stages)
+}
+
 /// Statements wrapping `run_expr` (executed once) with output contract enforcement, process-boundary wire serialization, and `#NUSAGE nusage-error` `Ok`/`Err`/`Defect` handling.
 pub(crate) fn output_stmts(
     command: &Command,
@@ -313,10 +325,7 @@ pub(crate) fn output_stmts(
         let result_expr =
             enforce_result_expr(&command.errors, &ok_expr, mode, err_uses_nuon, runner);
         return Ok(vec![
-            Stmt::Let {
-                name: Ident::new("__nusage_raw")?,
-                value: Expr::Group(Box::new(run_expr)),
-            },
+            bind_result("__nusage_raw", run_expr),
             Stmt::Pipeline(vec![Expr::Raw(result_expr)]),
         ]);
     }
@@ -334,10 +343,7 @@ pub(crate) fn output_stmts(
             }
             let enforced = enforce_value_expr(contract, "__nusage_raw", mode, runner);
             Ok(vec![
-                Stmt::Let {
-                    name: Ident::new("__nusage_raw")?,
-                    value: Expr::Group(Box::new(run_expr)),
-                },
+                bind_result("__nusage_raw", run_expr),
                 Stmt::Pipeline(vec![Expr::Raw(enforced)]),
             ])
         }
@@ -366,26 +372,15 @@ pub(crate) fn output_stmts(
                     if ty.as_str() == "any" {
                         return Ok(vec![Stmt::Pipeline(vec![run_expr])]);
                     }
-                    let printed_run = nusage_nu::print(&nusage_nu::Module {
-                        preamble: vec![Stmt::Pipeline(vec![run_expr])],
-                        items: Vec::new(),
-                    });
-                    let trimmed = printed_run.trim();
                     return Ok(vec![
-                        Stmt::Pipeline(vec![Expr::Raw(format!(
-                            "let __nusage_out: {} = ({trimmed})",
-                            ty.as_str()
-                        ))]),
+                        bind_result(&format!("__nusage_out: {}", ty.as_str()), run_expr),
                         Stmt::Pipeline(vec![Expr::Var(Ident::new("__nusage_out")?)]),
                     ]);
                 }
             }
             let dispatch = in_process_dispatch_expr(command, "__nusage_raw", runner)?;
             Ok(vec![
-                Stmt::Let {
-                    name: Ident::new("__nusage_raw")?,
-                    value: Expr::Group(Box::new(run_expr)),
-                },
+                bind_result("__nusage_raw", run_expr),
                 Stmt::Pipeline(vec![Expr::Raw(dispatch)]),
             ])
         }

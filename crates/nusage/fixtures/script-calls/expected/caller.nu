@@ -17,7 +17,7 @@ export def main [
             args: {name: $name}
             flags: {loud: $loud, times: $times, chatty: $chatty}
         }
-        let __nusage_raw = ($in | run "../callee.nu")
+        $in | run "../callee.nu" | let __nusage_raw
         (do { let __nusage_val = (if ($__nusage_raw | describe) == "string" { $__nusage_raw | from nuon } else { $__nusage_raw }); (do { let __nusage_typed: record<greeting: string, times: int, at: datetime> = $__nusage_val; $__nusage_typed }) })
     }
     def "nu callee.nu" [
@@ -31,7 +31,7 @@ export def main [
             args: {name: $name}
             flags: {loud: $loud, times: $times, chatty: $chatty}
         }
-        let __nusage_raw = ($in | run "../callee.nu")
+        $in | run "../callee.nu" | let __nusage_raw
         (do { let __nusage_val = (if ($__nusage_raw | describe) == "string" { $__nusage_raw | from nuon } else { $__nusage_raw }); (do { let __nusage_typed: record<greeting: string, times: int, at: datetime> = $__nusage_val; $__nusage_typed }) })
     }
     def "nus callee.nu" [
@@ -45,7 +45,7 @@ export def main [
             args: {name: $name}
             flags: {loud: $loud, times: $times, chatty: $chatty}
         }
-        let __nusage_raw = ($in | run "../callee.nu")
+        $in | run "../callee.nu" | let __nusage_raw
         (do { let __nusage_val = (if ($__nusage_raw | describe) == "string" { $__nusage_raw | from nuon } else { $__nusage_raw }); (do { let __nusage_typed: record<greeting: string, times: int, at: datetime> = $__nusage_val; $__nusage_typed }) })
     }
     let usage = {
@@ -53,6 +53,6 @@ export def main [
         args: {who: $who}
         flags: {}
     }
-    let __nusage_raw = ($in | run "../script.nu")
+    $in | run "../script.nu" | let __nusage_raw
     (do { let __nusage_val = (if ($__nusage_raw | describe) == "string" { $__nusage_raw | from nuon } else { $__nusage_raw }); (do { let __nusage_typed: record<path: record<greeting: string, times: int, at: datetime>, nus: string, nu: int, at: string> = $__nusage_val; $__nusage_typed }) })
 }

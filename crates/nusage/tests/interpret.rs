@@ -137,6 +137,64 @@ fn an_exit_code_is_passed_on_whole() {
 }
 
 #[test]
+fn only_a_script_that_reads_its_input_waits_for_it() {
+    use std::{sync::mpsc, thread, time::Duration};
+    let dir = scripts(&[
+        (
+            "errors.nu",
+            "#!/usr/bin/env nus\n#NUSAGE nusage-error \"NotFound\"\nprint done\n{_tag: Ok, value: null}\n",
+        ),
+        (
+            "typed.nu",
+            "#!/usr/bin/env nus\n#USAGE output (int)\"nuon\" default=#true\nprint done\n1\n",
+        ),
+        (
+            "caller.nu",
+            "#!/usr/bin/env nus\n./errors.nu\n./typed.nu\nprint outer\n",
+        ),
+        (
+            "reads.nu",
+            "#!/usr/bin/env nus\n#NUSAGE nusage-error \"NotFound\"\nlet read = $in\nprint $\"read ($read)\"\n{_tag: Ok, value: null}\n",
+        ),
+    ]);
+    let Some(reads) = nus(&dir, "reads.nu", &[], Some("piped")) else {
+        return;
+    };
+    assert!(reads.status.success(), "{reads:?}");
+    assert_eq!(stdout(&reads), "read piped");
+    for (script, printed) in [
+        ("errors.nu", "done"),
+        ("typed.nu", "done\n1"),
+        ("caller.nu", "done\ndone\nouter"),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .arg(dir.join(script))
+            .current_dir(&dir)
+            .env("XDG_CACHE_HOME", dir.join(".cache"))
+            .env("LOCALAPPDATA", dir.join(".cache"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Held open, as a terminal or another program's pipe is, but not for good: a script that waits still ends.
+        let input = child.stdin.take().unwrap();
+        let (ended, end) = mpsc::channel::<()>();
+        let holder = thread::spawn(move || {
+            let waited = end.recv_timeout(Duration::from_secs(20)).is_err();
+            drop(input);
+            waited
+        });
+        let output = child.wait_with_output().unwrap();
+        let _ = ended.send(());
+        assert!(!holder.join().unwrap(), "{script} waited: {output:?}");
+        assert!(output.status.success(), "{script}: {output:?}");
+        assert_eq!(stdout(&output).replace('\r', ""), printed, "{script}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_script_runs_as_nushell_runs_one() {
     let dir = scripts(&[(
         "here.nu",
