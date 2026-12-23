@@ -52,8 +52,14 @@ jobs:
       # not both.
       # Only main saves. A pull request restores that entry; its own would be several gigabytes
       # that no other branch can read, and would push main's out of the repository's limit.
+      # The key is what Cargo compiles, not the commit: an entry whose key exists is not saved
+      # again. A push to main that changes no Rust replays its checks, so it would save the build
+      # alone, and pull requests would restore that newer entry in place of the full one. The
+      # graph writes `.mise` in each crate from its sources.
       - uses: jdx/mr-boxington-action@88acf2bb50552c7c508cbac13e5f8c576b95b1de # v1.7.3
         with:
+          cache-key: mbx-${{ runner.os }}-${{ hashFiles('.mise/conf.d/rust.toml', 'Cargo.toml', 'Cargo.lock', 'crates/**', '!crates/*/.mise/**') }}
+          restore-keys: mbx-${{ runner.os }}-
           # `mise run ci` mounts the machine's own store, so under act nothing is restored or saved.
           backend: ${{ env.ACT && 'local' || 'github' }}
           github-cache-mode: objects
