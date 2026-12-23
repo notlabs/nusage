@@ -213,6 +213,11 @@ fn block_body_line(expr: &Expr) -> String {
 }
 
 /// Flatten arbitrary raw Nushell source onto one safe line for [`print_line`]: strips `#` line comments outside strings (so they cannot swallow the rest of the single-line `def`), joins statement-separating newlines with `; `, and escapes literal newlines inside string literals.
+/// Nushell source on one line, without its comments.
+pub fn one_line(source: &str) -> String {
+    flatten_raw(source)
+}
+
 fn flatten_raw(text: &str) -> String {
     flatten_nu_source(text, true)
 }
@@ -439,7 +444,16 @@ fn split_closure_params(inner: &str) -> Option<(&str, &str)> {
     Some((params, &after_first[close + 1..]))
 }
 
+/// By Nushell's own rule a `:` after the first word makes it a record, whatever the names in it stand for.
+/// The parser knows the rest, such as a record that begins with `...`.
 fn is_record_literal(braced: &str) -> bool {
+    let inner = &braced.as_bytes()[1..braced.len() - 1];
+    let (tokens, _) = nu_parser::lex(inner, 0, b"\n\r,", b":", true);
+    if let [_, second, ..] = &tokens[..]
+        && &inner[second.span.start..second.span.end] == b":"
+    {
+        return true;
+    }
     let mut ws = nu_protocol::engine::StateWorkingSet::new(&crate::check::ENGINE);
     let block = nu_parser::parse(&mut ws, None, braced.as_bytes(), false);
     block
@@ -1245,6 +1259,15 @@ export def "demo status" [
         );
         crate::check_module("sample_mod", &full, None)
             .unwrap_or_else(|err| panic!("full print failed nu_parser:\n{full}\n{err}"));
+    }
+
+    #[test]
+    fn a_record_of_unknown_names_stays_one_on_one_line() {
+        let source = "def f [] {\n    let id = own-command # a comment\n    {\n        id: $id\n        at: (own-command | into int)\n    }\n}";
+        assert_eq!(
+            one_line(source),
+            "def f [] { let id = own-command; { id: $id at: (own-command | into int) } }"
+        );
     }
 
     #[test]
