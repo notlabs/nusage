@@ -540,7 +540,7 @@ fn collect_extends_in(path: &Path, texts: &Texts, out: &mut Vec<(PathBuf, String
             {
                 out.push((entry, tpl, line));
             }
-        } else if entry.is_dir() && entry.join("mod.nu").is_file() {
+        } else if entry.is_dir() && crate::calls::is_command_tree_in(&entry, texts) {
             collect_extends_in(&entry, texts, out);
         }
     }
@@ -1027,7 +1027,7 @@ pub(crate) fn assemble_for_command(
     let mut deferred = BTreeSet::new();
     if !requested.is_root() {
         for (file, _, _) in &refs {
-            let (_, path) = crate::calls::place_in_tree(file)?;
+            let (_, path) = crate::calls::place_in_tree_in(file, texts)?;
             if !requested.words().starts_with(path.words())
                 && !path.words().starts_with(requested.words())
             {

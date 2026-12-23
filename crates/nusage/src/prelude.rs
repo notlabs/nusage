@@ -583,7 +583,7 @@ fn command_of(
     spec_context: &SpecContext,
     views: &mut Vec<nusage_model::HandlerView>,
 ) -> Result<(Command, bool, Vec<Command>), Diagnostic> {
-    let (root, path) = calls::place_in_tree(script)?;
+    let (root, path) = calls::place_in_tree_in(script, texts)?;
     let tree = crate::declared(&root, &path, texts, spec_context, views)?;
     let commands = tree.commands;
     let command = commands

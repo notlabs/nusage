@@ -159,7 +159,7 @@ fn entry_fingerprint(
     }
     let mut files = BTreeSet::new();
     if root.is_dir() {
-        collect_tree_files(root, &mut files);
+        collect_tree_files(root, texts, &mut files);
         for open_path in texts.keys() {
             if open_path.starts_with(root) {
                 files.insert(open_path.clone());
@@ -255,7 +255,7 @@ fn collect_route_dependencies(
     deps
 }
 
-fn collect_tree_files(dir: &Path, out: &mut BTreeSet<PathBuf>) {
+fn collect_tree_files(dir: &Path, texts: &Texts, out: &mut BTreeSet<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -266,8 +266,8 @@ fn collect_tree_files(dir: &Path, out: &mut BTreeSet<PathBuf>) {
             if name.ends_with(".nu") || name.ends_with(".usage.kdl") {
                 out.insert(path);
             }
-        } else if path.is_dir() && path.join("mod.nu").is_file() {
-            collect_tree_files(&path, out);
+        } else if path.is_dir() && is_command_tree_in(&path, texts) {
+            collect_tree_files(&path, texts, out);
         }
     }
 }
@@ -511,10 +511,27 @@ pub fn is_nusage_script(path: &Path) -> bool {
     std::fs::read_to_string(path).is_ok_and(|source| names_nusage(&source))
 }
 
+/// Whether `dir` is a nusage command tree: it holds a `mod.nu` whose shebang names `nus` or that declares a usage interface (including a sidecar or a header missing its shebang).
+pub(crate) fn is_command_tree_in(dir: &Path, texts: &Texts) -> bool {
+    let mod_nu = dir.join("mod.nu");
+    let source = match texts.get(&mod_nu) {
+        Some(text) => std::borrow::Cow::Borrowed(text.as_str()),
+        None => match std::fs::read_to_string(&mod_nu) {
+            Ok(text) => std::borrow::Cow::Owned(text),
+            Err(_) => return false,
+        },
+    };
+    names_nusage(&source) || nusage_spec::declares_usage(&mod_nu, &source, texts)
+}
+
+/// [`is_command_tree_in`], reading from disk.
+pub(crate) fn is_command_tree(dir: &Path) -> bool {
+    is_command_tree_in(dir, &Texts::new())
+}
+
 /// A plain module may implement a command declared in its parent.
 pub(crate) fn has_script_parent(path: &Path) -> bool {
-    path.parent()
-        .is_some_and(|dir| is_nusage_script(&dir.join("mod.nu")))
+    path.parent().is_some_and(is_command_tree)
 }
 
 /// Whether a script's text opens with a shebang naming nusage.
@@ -545,7 +562,7 @@ fn commands_of(
     host: &mut crate::mise_host::Resolver,
     cache: Option<&mut CallsCache>,
 ) -> Result<(Vec<(Vec<String>, Command)>, BTreeSet<PathBuf>), Diagnostic> {
-    let (root, path) = place_in_tree(script)?;
+    let (root, path) = place_in_tree_in(script, texts)?;
     let can_cache = facts.is_none_or(|f| {
         f.usage_env.is_none()
             && f.mount_outputs.is_empty()
@@ -723,17 +740,25 @@ fn flag_takes_value(
     false
 }
 
-/// Where the script stands: the root of the tree it belongs to and its path in it, or the script itself and the root path when no `mod.nu` lies beside it.
-/// The tree's root is the outermost directory that has a `mod.nu` in each directory down to the script's.
+/// Where the script stands: the root of the tree it belongs to and its path in it, or the script itself and the root path when no command-tree `mod.nu` lies beside it.
+/// The tree's root is the outermost directory that forms a command tree in each directory down to the script's.
 pub fn place_in_tree(script: &Path) -> Result<(PathBuf, CommandPath), Diagnostic> {
+    place_in_tree_in(script, &Texts::new())
+}
+
+/// [`place_in_tree`], reading unsaved editor buffers from `texts` when present.
+pub(crate) fn place_in_tree_in(
+    script: &Path,
+    texts: &Texts,
+) -> Result<(PathBuf, CommandPath), Diagnostic> {
     let script = std::path::absolute(script)
         .map_err(|err| Diagnostic::new(script, format!("cannot resolve: {err}")))?;
-    let Some(mut dir) = script.parent().filter(|dir| dir.join("mod.nu").is_file()) else {
+    let Some(mut dir) = script.parent().filter(|dir| is_command_tree_in(dir, texts)) else {
         return Ok((script, CommandPath::root()));
     };
     while let Some(parent) = dir
         .parent()
-        .filter(|parent| parent.join("mod.nu").is_file())
+        .filter(|parent| is_command_tree_in(parent, texts))
     {
         dir = parent;
     }
@@ -1641,6 +1666,40 @@ mod tests {
             cache.commands.is_empty(),
             "invalidate_path on dependency must prune dependent cache entry"
         );
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn command_tree_predicate_distinguishes_plain_mod_nu_from_trees() {
+        let dir = scripts(&[
+            ("plain/mod.nu", "export def greet [] { \"hi\" }\n"),
+            ("plain/script.nu", "#!/usr/bin/env nus\n\"hi\"\n"),
+            (
+                "nu_shebang/mod.nu",
+                "#!/usr/bin/env nu\nexport def f [] { 1 }\n",
+            ),
+            ("nus_shebang/mod.nu", "#!/usr/bin/env nus\n"),
+            ("sidecar/mod.nu", "export def f [] { 1 }\n"),
+            ("sidecar/.mod.nu.usage.kdl", "subcommand_required #true\n"),
+            ("missing_shebang/mod.nu", "#USAGE flag \"--loud\"\n"),
+        ]);
+        assert!(!is_command_tree(&dir.join("plain")));
+        assert!(!is_command_tree(&dir.join("nu_shebang")));
+        assert!(is_command_tree(&dir.join("nus_shebang")));
+        assert!(is_command_tree(&dir.join("sidecar")));
+        assert!(is_command_tree(&dir.join("missing_shebang")));
+
+        let (root, path) = place_in_tree(&dir.join("plain/script.nu")).unwrap();
+        assert_eq!(root, dir.join("plain/script.nu"));
+        assert_eq!(path, CommandPath::root());
+
+        // Unsaved editor text turning a plain `mod.nu` into a tree is honored by `place_in_tree_in`.
+        let mut texts = Texts::new();
+        texts.insert(dir.join("plain/mod.nu"), "#!/usr/bin/env nus\n".into());
+        let (root, path) = place_in_tree_in(&dir.join("plain/script.nu"), &texts).unwrap();
+        assert_eq!(root, dir.join("plain"));
+        assert_eq!(path, CommandPath::root().child("script"));
 
         std::fs::remove_dir_all(dir).unwrap();
     }

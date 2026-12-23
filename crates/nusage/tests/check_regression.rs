@@ -475,3 +475,150 @@ fn subcommand_handlers_can_use_the_standard_library() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn script_beside_or_below_plain_mod_nu_runs_and_checks() {
+    let dir = temp_dir("plain-mod-nu");
+    let nus = env!("CARGO_BIN_EXE_nus");
+
+    // 1. Plain `mod.nu` beside a `nus` script is a normal Nu module, not a command tree.
+    let beside = dir.join("beside");
+    fs::create_dir_all(&beside).unwrap();
+    fs::write(beside.join("mod.nu"), "export def greet [] { \"hi\" }\n").unwrap();
+    let script = beside.join("script.nu");
+    fs::write(&script, "#!/usr/bin/env nus\nuse ./mod.nu greet\ngreet\n").unwrap();
+
+    let checked = Command::new(nus)
+        .args(["check"])
+        .arg(&script)
+        .output()
+        .unwrap();
+    assert!(
+        checked.status.success(),
+        "nus check must accept script beside plain mod.nu:\n{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    let ran = Command::new(nus).arg(&script).output().unwrap();
+    assert!(
+        ran.status.success(),
+        "nus must run script beside plain mod.nu:\n{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "hi");
+
+    // 2. Plain `mod.nu` in an ancestor does not hijack a nested script or command tree,
+    //    and a plain `helpers/mod.nu` inside a real command tree is ignored as a subcommand.
+    let ancestor = dir.join("ancestor");
+    fs::create_dir_all(ancestor.join("tree/helpers")).unwrap();
+    fs::write(ancestor.join("mod.nu"), "export def helper [] { \"ok\" }\n").unwrap();
+    fs::write(
+        ancestor.join("tree/mod.nu"),
+        "#!/usr/bin/env nus\n#USAGE subcommand_required #true\n#USAGE flag \"--loud\" global=#true\n",
+    )
+    .unwrap();
+    fs::write(
+        ancestor.join("tree/helpers/mod.nu"),
+        "export def fmt [s: string] { $s | str upcase }\n",
+    )
+    .unwrap();
+    let sub = ancestor.join("tree/say.nu");
+    fs::write(
+        &sub,
+        "#!/usr/bin/env nus\n#USAGE arg \"<word>\"\nuse ./helpers fmt\nif $usage.flags.loud { fmt $usage.args.word } else { $usage.args.word }\n",
+    )
+    .unwrap();
+
+    let checked_sub = Command::new(nus)
+        .args(["check"])
+        .arg(&sub)
+        .output()
+        .unwrap();
+    assert!(
+        checked_sub.status.success(),
+        "nus check must stop at real tree root below plain ancestor mod.nu:\n{}",
+        String::from_utf8_lossy(&checked_sub.stderr)
+    );
+    let checked_tree = Command::new(nus)
+        .args(["check"])
+        .arg(ancestor.join("tree"))
+        .output()
+        .unwrap();
+    assert!(
+        checked_tree.status.success(),
+        "nus check <tree> must ignore plain helper subdirectory mod.nu:\n{}",
+        String::from_utf8_lossy(&checked_tree.stderr)
+    );
+    let ran_sub = Command::new(nus)
+        .arg(&sub)
+        .args(["--loud", "hello"])
+        .output()
+        .unwrap();
+    assert!(
+        ran_sub.status.success(),
+        "nus must run subcommand below plain ancestor mod.nu:\n{}",
+        String::from_utf8_lossy(&ran_sub.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ran_sub.stdout).trim(), "HELLO");
+
+    // 3. A `mod.nu` with a `.mod.nu.usage.kdl` sidecar (and no shebang) still forms a command tree.
+    let sidecar_dir = dir.join("sidecar-tree");
+    fs::create_dir_all(&sidecar_dir).unwrap();
+    fs::write(sidecar_dir.join("mod.nu"), "export def helper [] { 1 }\n").unwrap();
+    fs::write(
+        sidecar_dir.join(".mod.nu.usage.kdl"),
+        "subcommand_required #true\nflag \"--loud\" global=#true\n",
+    )
+    .unwrap();
+    let leaf = sidecar_dir.join("leaf.nu");
+    fs::write(&leaf, "#!/usr/bin/env nus\n$usage.flags.loud\n").unwrap();
+
+    let checked_leaf = Command::new(nus)
+        .args(["check"])
+        .arg(&leaf)
+        .output()
+        .unwrap();
+    assert!(
+        checked_leaf.status.success(),
+        "nus check must treat sidecar-backed mod.nu as a command tree:\n{}",
+        String::from_utf8_lossy(&checked_leaf.stderr)
+    );
+    let ran_leaf = Command::new(nus).arg(&leaf).arg("--loud").output().unwrap();
+    assert!(
+        ran_leaf.status.success(),
+        "nus must inherit global flag from sidecar-backed mod.nu:\n{}",
+        String::from_utf8_lossy(&ran_leaf.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ran_leaf.stdout).trim(), "true");
+
+    // 4. A `mod.nu` that declares `#USAGE` without a shebang still fails with the shebang error.
+    let broken = dir.join("broken-mod");
+    fs::create_dir_all(&broken).unwrap();
+    let broken_mod = broken.join("mod.nu");
+    fs::write(
+        &broken_mod,
+        "#USAGE flag \"--loud\" global=#true\nexport def greet [] { \"hi\" }\n",
+    )
+    .unwrap();
+    let broken_sibling = broken.join("script.nu");
+    fs::write(&broken_sibling, "#!/usr/bin/env nus\n\"hi\"\n").unwrap();
+
+    for args in [
+        vec![broken_mod.to_string_lossy().into_owned()],
+        vec!["check".into(), broken_mod.to_string_lossy().into_owned()],
+        vec![broken_sibling.to_string_lossy().into_owned()],
+        vec![
+            "check".into(),
+            broken_sibling.to_string_lossy().into_owned(),
+        ],
+    ] {
+        let out = Command::new(nus).args(&args).output().unwrap();
+        assert!(!out.status.success(), "expected failure for {args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("a script's usage header is only read after a shebang line"),
+            "expected shebang diagnostic for {args:?}, got:\n{stderr}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

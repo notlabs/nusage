@@ -283,7 +283,7 @@ fn collect_tree_scripts(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Diagno
             if is_nu && !is_mod {
                 out.push(entry);
             }
-        } else if entry.is_dir() && entry.join("mod.nu").is_file() {
+        } else if entry.is_dir() && calls::is_command_tree(&entry) {
             collect_tree_scripts(&entry, out)?;
         }
     }
