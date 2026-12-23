@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** a script no longer runs when the `env=` of a flag or argument names a secret, as other users of the machine can list its value. Remove the `env=` and read the variable from `$env`. A secret is a key in `#MISE secrets=[…]`, an `#MISE env=` value that Mise redacts, or the variable of a `nusage-require` with `secret=#true`.
 - `nus mcp`, `nus rpc` and `nus ws` send a request straight to a bridge that is already running, instead of checking Pitchfork and the bridge first. If the bridge is gone, a new one starts and gets the request. A tool call, message or other request that may already have run is reported as failed and is never sent twice.
 - Requests to bridges no longer go through `HTTP_PROXY`.
+- Each platform has its own series of releases. Linux x86_64 keeps `v0.3.0`, and the others are named like `windows-x64/v0.3.0`. If your `mise.toml` has nusage with `version_prefix = "v"`, copy the entry for your platform from `share/nusage.toml`.
 - `nus mcp` keeps its connections to HTTP servers on this machine open between requests.
 - While Pitchfork is not running, `sessions` and `close` of `nus mcp`, `nus rpc` and `nus ws` also cover the bridges that still run.
 - `nus rpc notify` without a bridge waits up to two seconds for the server to act on the message, instead of killing it at once.
