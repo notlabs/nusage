@@ -20,10 +20,10 @@ on:
 
 permissions: {}
 
-# As in the release's builds, which these stand in for.
+# As in the release's builds, which these stand in for, but without `MISE_TASK_CACHE`: no task runs
+# here, and tests of cached tasks would get it.
 env:
   MBX_DISABLE: "1"
-  MISE_TASK_CACHE: "off"
   MISE_LOCKED: "true"
   NUSAGE_GRAPH_ACTIVE: "1"
   # Loads `mise.release.toml`: only the locked build toolchain, and no build of nusage first.
