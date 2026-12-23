@@ -1278,6 +1278,54 @@ fn cancellation_kills_same_group_descendant_after_leader_exits_and_pipes_close()
     assert_eq!(finished["output_incomplete"], false);
 }
 
+#[cfg(unix)]
+#[test]
+fn cancellation_kills_a_mise_task_that_ignores_it() {
+    use nix::{
+        errno::Errno,
+        sys::signal::{Signal, kill},
+        unistd::Pid,
+    };
+    use std::{
+        io::{BufRead, BufReader},
+        time::{Duration, Instant},
+    };
+    let Some((_dir, mut cmd)) = mise_project(
+        "shell = \"sh -c\"\nrun = \"trap '' TERM; echo $$; while :; do sleep 0.1; done\"",
+    ) else {
+        return;
+    };
+    let mut observer = cmd
+        // What a Mise that runs this test tells the one it starts: that a group is there already.
+        .env_remove("MISE_TASK_PGID_MANAGED")
+        .args(["--stdin-null", "record"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut events = BufReader::new(observer.stdout.take().unwrap())
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap());
+    let printed = events.find(|event| event["event"] == "stdout").unwrap();
+    let task = STANDARD
+        .decode(printed["base64"].as_str().unwrap())
+        .unwrap();
+    let task = Pid::from_raw(String::from_utf8(task).unwrap().trim().parse().unwrap());
+    kill(task, None).unwrap();
+
+    kill(Pid::from_raw(observer.id() as i32), Signal::SIGTERM).unwrap();
+    assert_eq!(events.last().unwrap()["reason"], "terminate");
+    observer.wait().unwrap();
+    // Whoever adopts the killed task may still have to reap it.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while kill(task, None) != Err(Errno::ESRCH) {
+        if Instant::now() > deadline {
+            let _ = kill(task, Signal::SIGKILL);
+            panic!("the task survived");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn observe_protocol_wrapper_draft_context_does_not_leak_into_live_execution() {
     use std::{

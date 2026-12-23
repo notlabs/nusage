@@ -450,7 +450,17 @@ async fn observe(mut command: CommandWrap, options: Options, kind: TargetKind) -
     let cancel = cancellation(options.timeout_ms)?;
     command.wrap(KillOnDrop);
     #[cfg(unix)]
-    command.wrap(process_wrap::tokio::ProcessGroup::leader());
+    {
+        use std::io::IsTerminal;
+        // Mise puts a task in a process group of its own, which no signal to the observed one reaches.
+        // It does not where it leads a session, nor for a task that reads the terminal, which a new session would lose.
+        let reads_terminal = !options.stdin_null && io::stdin().is_terminal();
+        if matches!(kind, TargetKind::Mise) && !reads_terminal {
+            command.wrap(process_wrap::tokio::ProcessSession);
+        } else {
+            command.wrap(process_wrap::tokio::ProcessGroup::leader());
+        }
+    }
     #[cfg(windows)]
     command.wrap(process_wrap::tokio::JobObject);
     let sink = EventSink::new();
