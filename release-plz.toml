@@ -1,8 +1,8 @@
 # The crates share the repository and are never published: git tags are the version
 # authority. `release-plz update` (`mise run release`) bumps the versions and writes
 # nusage's changelog from the commits since the last tag, to commit; `release-plz release`
-# in release.yml then tags that version and creates its GitHub release, as a draft that the
-# workflow publishes once every binary is attached.
+# in release.yml then tags that version and creates its GitHub release, as a draft that
+# build.yml publishes with the binaries for Linux x86_64.
 [workspace]
 git_only = true
 publish = false

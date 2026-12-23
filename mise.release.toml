@@ -1,4 +1,4 @@
-# Loaded by `MISE_ENV=release`, which release.yml sets for the job that builds the binaries.
+# Loaded by `MISE_ENV=release`, which build.yml sets for the job that builds the binaries.
 # That job installs only the locked Rust toolchain and builds nusage from the checkout.
 
 # The `nus` step builds this checkout with a released nusage, which not every platform has.
