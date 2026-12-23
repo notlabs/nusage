@@ -957,8 +957,11 @@ fn walk_call(
         push_requirement(&mut state.requirements, req);
     }
 
-    // Its closure was walked with the arguments.
-    if ctx.prog.is_output_helper(call.decl_id) {
+    // A closure written in the call was walked with the arguments. One from elsewhere is as unknown as for `do`.
+    if ctx.prog.runs_its_closure(call.decl_id)
+        && let Some(step) = call.positional_iter().nth(1)
+        && matches!(step.expr, Expr::Closure(_))
+    {
         return;
     }
 

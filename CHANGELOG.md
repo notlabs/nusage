@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nus check` reports a repeatable flag given twice, because Nushell keeps only the last value.
 - Pass `--mise` to `nus model`, `explain` and `plan` for a task that shares its name with a file, and `--context` to `nus inspect`.
 - `nus plan` counts the secrets that Mise grants a task as supplied, for its script and the scripts that one calls. The report has them in `provided_capabilities`, as `env:NAME`.
+- Trace scripts and the requests of generated HTTP clients with OpenTelemetry. Set `OTEL_EXPORTER_OTLP_ENDPOINT` to turn it on. Each run of a script is a span with its exit code, and each request is one with its method, route and status. The values of arguments, headers, bodies and queries are never recorded.
+- Put a step of a script in the trace with `with-span "jj log" { jj log }`.
+- A generated HTTP client passes the trace in `TRACEPARENT` on to the service, in the `traceparent` header. Generate the client again to get this and its spans. Set `OTEL_PROPAGATORS=none` to leave the header out.
 - `nus check` finds a flag or argument whose `env=` names a secret that a task gets in `mise.toml`. It lists the Mise tasks for that, once, and only if a parameter has an `env=`.
 - Scripts get the typed commands of an installed package without naming its module in `NUS_MODULES`. A package is a program and its Nushell module, released with Packslip for Mise. The first is `jj`.
 
@@ -39,6 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nus mcp` keeps its connections to HTTP servers on this machine open between requests.
 - While Pitchfork is not running, `sessions` and `close` of `nus mcp`, `nus rpc` and `nus ws` also cover the bridges that still run.
 - `nus rpc notify` without a bridge waits up to two seconds for the server to act on the message, instead of killing it at once.
+- A request of a generated HTTP client may take 30 seconds, including the download of the answer. Set `<SERVICE>_TIMEOUT` to change that, for example `PETSTORE_TIMEOUT=10min`, or to `0sec` for no limit. Generate the client again to get this and the fixes of HTTP clients below.
 
 ### Fixed
 
@@ -55,6 +59,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Generated OpenAPI, GraphQL and OpenRPC clients with basic authentication also list the variable of the password as a requirement, marked as a secret. They used to list only the one of the username.
 - A script that declares errors or a typed output no longer waits for its input to be closed when it does not read it. The same goes for a script that calls one, and for generated modules once you generate them again.
 - On Windows, calls to a stdio server, such as `nus rpc call`, no longer fail while Pitchfork runs. `nus` keeps the session in its own process there, as it cannot make the private files that a bridge needs. `NUSAGE_SUPERVISOR=pitchfork` still fails.
+- A request of a generated HTTP client that gets no answer fails with the method, the URL and the reason, instead of hanging or failing with "Type mismatch".
+- An answer that breaks off is an error in a generated HTTP client. It used to pass for an empty one.
+- The errors of a generated HTTP client no longer show the query of the URL, which holds the token of a service with `query` authentication, or a user and password in `<SERVICE>_URL`.
 
 ## [0.2.0](https://github.com/notlabs/nusage/compare/v0.1.1...v0.2.0) - 2026-12-17
 

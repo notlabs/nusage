@@ -46,11 +46,18 @@ pub fn parse_with_context(
 /// Both come from the assembled tree, including sidecars and inherited contracts.
 pub(crate) struct Selected {
     pub command: Command,
+    /// The command as it is [`called`].
+    pub name: String,
     pub input: Option<nusage_spec::InputSpec>,
     /// Resolved output contract for the parsed invocation, when declared.
     pub output: Option<OutputContract>,
     /// Only an offline argv parse can say which occurrences still need a provider.
     pub argv_checks: Option<Vec<crate::route::Pending>>,
+}
+
+/// The command as it is called: the name of the program and the words after it.
+pub(crate) fn called(bin: &str, command: &Command) -> String {
+    format!("{bin} {}", command.path).trim_end().to_string()
 }
 
 pub(crate) fn route_offline(
@@ -178,6 +185,7 @@ fn route_parsed(
         .map_err(|message| Diagnostic::new(script, message))?;
     let selected = Selected {
         command: command.clone(),
+        name: called(&tree.bin, command),
         input: route.assembled.input(&command.path),
         output,
         argv_checks: (!run_choices).then(|| crate::route::pending_argv(&parsed)),
@@ -308,6 +316,9 @@ fn interpret_file(
     flags: &[String],
     alone: bool,
 ) -> Result<i32, Diagnostic> {
+    if let Some(code) = crate::trace::run() {
+        return Ok(code);
+    }
     let mut texts = Texts::new();
     if let Ok(abs) = std::path::absolute(script)
         && abs.is_file()
@@ -372,6 +383,9 @@ fn current_dir() -> PathBuf {
 
 /// Run a script that is in no file in a Nushell with these flags.
 fn interpret_source(script: &str, args: &[String], flags: &[String]) -> Result<i32, Diagnostic> {
+    if let Some(code) = crate::trace::run() {
+        return Ok(code);
+    }
     let base_dir = current_dir();
     let texts = Texts::new();
     let mut host = crate::mise_host::Resolver::default();
@@ -398,9 +412,9 @@ fn execute(
     host: &mut crate::mise_host::Resolver,
 ) -> Result<i32, Diagnostic> {
     let diag = target.diagnostic_path();
-    let (command, output_contract) = match selected {
-        Some(sel) => (Some(sel.command), sel.output),
-        None => (None, None),
+    let (command, name, output_contract) = match selected {
+        Some(sel) => (Some(sel.command), sel.name, sel.output),
+        None => (None, String::new(), None),
     };
     let record = match parsed {
         Parsed::Help(page) => {
@@ -466,6 +480,7 @@ fn execute(
         nu.arg("--stdin");
     }
     nu.arg("-c").arg(code);
+    crate::trace::begin(&mut nu, &name);
     crate::nu::replace_with(&mut nu).map_err(|err| {
         Diagnostic::new(
             diag,

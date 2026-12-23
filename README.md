@@ -271,6 +271,68 @@ When the script ends by itself, the programs that it left running keep running. 
 If a detached process keeps a pipe open after cancellation, `finished.failure.output_incomplete` is true.
 The observer preserves each stream's bytes and leaves interpretation to the consumer.
 
+### Trace scripts and requests
+
+`nus` can send an [OpenTelemetry](https://opentelemetry.io/) trace of each script it runs.
+Name a collector to turn that on:
+
+```nu
+$env.OTEL_EXPORTER_OTLP_ENDPOINT = "http://127.0.0.1:4318"
+nus sync.nu
+```
+
+A trace has these spans:
+
+| Span | Name | Attributes |
+| --- | --- | --- |
+| The command that ran | The command in the Usage contract, such as `tool sync` | `process.exit.code`, `error.type` |
+| A request of a [generated HTTP client](#generated-http-clients) | The method and the route, such as `GET /pets/{petId}` | `http.request.method`, `url.template`, `server.address`, `server.port`, `http.response.status_code`, `error.type` |
+| A step in `with-span` | The name you give it | `error.type` |
+
+The values of arguments and flags, the environment, headers, bodies, the filled path, the query and the text of errors are never in a span.
+The names of steps are, so keep secrets out of them.
+
+Use `with-span` in a script for any other step that you want to see:
+
+```nu
+let changes = with-span "jj log" { jj log --no-graph }
+```
+
+It returns what the step returns, and works the same with tracing off.
+A stream arrives once the step has ended, so do not put a step around output that you want to follow.
+A module can use `with-span` only if the script that loads it does so too.
+
+The trace goes on across programs.
+A script adds to the trace in `TRACEPARENT`, which Mise sets for its tasks when its own tracing is on.
+Programs that the script starts get that variable, so a nested `mise run` or `nus` script is in the same trace.
+Generated HTTP clients send it as the `traceparent` header, also when tracing is off.
+Set `OTEL_PROPAGATORS=none` to leave it out.
+
+These standard variables have an effect:
+
+| Variable | What it sets |
+| --- | --- |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | The collector. Without one, nothing is recorded |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf`, the default, `http/json` or `grpc` |
+| `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_COMPRESSION` | What the collector asks for |
+| `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES` | What the trace is from, `nus` by default |
+| `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` | Which traces to record |
+| `OTEL_SDK_DISABLED=true`, `OTEL_TRACES_EXPORTER=none` | Turns tracing off |
+
+`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` and the other names with `TRACES` work too.
+
+Tracing never changes the result, the output, the errors or the exit code of a script.
+It does change its process id: `nus` stays beside the script until that ends, and passes on the signals it gets.
+The trace is sent when the script ends, which takes one second at most, or 0.2 seconds after a signal.
+If the collector does not answer in that time or refuses the trace, the trace is lost without a message.
+Set `OTEL_LOG_LEVEL=debug` to see why.
+When a script starts others and one of them waits in vain, the rest of them do not wait again for a minute.
+
+A script that another one calls as a Nushell command, such as `./load.nu`, has no span of its own.
+Its requests and steps are in the span of the command that calls it.
+Nor does a script or command that `nus nu` hands to Nushell as it is, because nothing in it is for nusage.
+There is no `with-span` in those either. A first line `#!/usr/bin/env nus` gives them both.
+
 ### Provider resolution
 
 For scripts, `check`, `inspect`, `model`, `prelude`, `parse`, `explain`, `plan` and editor requests use local declarations and explicitly supplied facts.
@@ -430,6 +492,32 @@ Every day `.github/workflows/packages.yml` packs each for the newest release of 
 
 Pass the extracted `.usage.kdl` and sidecar to `nus generate <name>.usage.kdl --protocol <name>.<ext>.kdl --out <name>.nu` to build the typed Nushell wrapper module.
 Standalone `openapi-usage`, `graphql-usage`, `openrpc-usage`, `mcp-usage` and `proto-usage` binaries remain available as thin wrappers over the same library entrypoints.
+
+### Generated HTTP clients
+
+A client from an OpenAPI schema reads its settings from the environment.
+Each name starts with the service in upper case, as `PETSTORE_URL` does for `petstore`.
+
+| Variable | What it sets |
+| --- | --- |
+| `<SERVICE>_URL` | Where the service is, instead of the address in the schema |
+| `<SERVICE>_TOKEN` | The bearer token or API key |
+| `<SERVICE>_USER`, `<SERVICE>_PASSWORD` | Basic authentication |
+| `<SERVICE>_TIMEOUT` | How long a request may take, `30sec` by default |
+
+A `-` in the name of the service becomes `_`, so `pet-store` has `PET_STORE_URL`.
+
+The time limit runs from connecting to the last byte of the answer.
+It is a Nushell duration such as `2min`, or a number of seconds.
+Set a longer one for a large answer, or `0sec` for no limit:
+
+```nu
+with-env {PETSTORE_TIMEOUT: 10min} { petstore list-pets }
+```
+
+A request that gets no complete answer in that time, or loses its connection, is an error.
+
+Requests can be part of a trace. See [Trace scripts and requests](#trace-scripts-and-requests).
 
 ## Nushell plugin
 

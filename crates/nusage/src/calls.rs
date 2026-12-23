@@ -973,6 +973,11 @@ impl<'a> Writer<'a> {
             self.needs_mise_output = true;
         }
         let mut body = Vec::new();
+        let steps = match self.purpose {
+            Purpose::Run => crate::trace::step_definitions(&source),
+            Purpose::Plan => crate::trace::step_outline(&source),
+        };
+        body.extend(steps.map(|steps| Stmt::Pipeline(vec![Expr::Raw(steps)])));
         let wants_modules = self
             .modules
             .is_some_and(|modules| modules.may_call(&source));

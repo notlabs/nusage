@@ -744,13 +744,16 @@ impl<'a> ParsedProgram<'a> {
                 .is_some_and(|s| self.line_of(s) == 1)
     }
 
-    /// Whether `decl_id` is the generated `nus output` helper of an imported module.
-    /// It runs its closure and copies stderr, so its effects are the closure's and it adds none.
-    pub fn is_output_helper(&self, decl_id: DeclId) -> bool {
+    /// Whether `decl_id` is a helper that takes a name and a closure and runs the closure, so its effects are the closure's and it adds none.
+    /// These are the generated `nus output` of an imported module, which copies stderr, and the `with-span` of the prelude, which records a step.
+    pub fn runs_its_closure(&self, decl_id: DeclId) -> bool {
         let decl = self.working_set.get_decl(decl_id);
-        decl.name() == "nus output"
-            && decl.block_id().is_some()
-            && !self.local_decls.contains(&decl_id)
+        decl.block_id().is_some()
+            && match decl.name() {
+                "nus output" => !self.local_decls.contains(&decl_id),
+                "with-span" => self.is_prelude_decl(decl_id),
+                _ => false,
+            }
     }
 
     /// Whether `vid` refers to the host `$mise` binding (directly or via prelude `__nus_mise`).
