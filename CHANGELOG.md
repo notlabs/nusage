@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Run a script or one Mise task with `nus observe` for JSON Lines events, byte counts, cancellation and exit status.
 - Call scripts and Mise tasks from TypeScript with typed arguments, output and errors, or build forms for them, with the Effect client in `effect/`.
 - Read the JSON Schema of each parameter, input, output and declared error in `nus model --json`. The `model`, `inspect` and `observe` reports carry a `schema_version`.
-- Mark the variable of a `nusage-require` as a secret with `secret=#true`. Generated OpenAPI, GraphQL and OpenRPC clients mark their token.
+- Mark the variable of a `nusage-require` as a secret with `secret=#true`. Generated OpenAPI, GraphQL and OpenRPC clients mark their token, and list and mark the password of `--auth basic`.
 - Pass `--mise` to `nus model`, `explain` and `plan` for a task that shares its name with a file, and `--context` to `nus inspect`.
 - `nus plan` counts the secrets that Mise grants a task as supplied, for its script and the scripts that one calls. The report has them in `provided_capabilities`, as `env:NAME`.
 - `nus check` finds a flag or argument whose `env=` names a secret that a task gets in `mise.toml`. It lists the Mise tasks for that, once, and only if a parameter has an `env=`.

@@ -26,16 +26,18 @@ fn petstore_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../openapi-usage/tests/petstore.json")
 }
 
+// Each variable that authentication reads, and whether it is a secret.
+const TOKEN: (&str, bool) = ("TOKEN", true);
+const USER: (&str, bool) = ("USER", false);
+const PASSWORD: (&str, bool) = ("PASSWORD", true);
+
 /// Extract with each kind of `--auth`, and generate a module from what that writes.
 fn generates_with_auth(dir: &Path, extract: &[&str], name: &str, sidecar: &str) {
-    let prefix = name.to_uppercase();
-    // Each variable, and whether it is a secret.
-    let (token, user, password) = (("TOKEN", true), ("USER", false), ("PASSWORD", true));
     for (auth, expected) in [
-        (vec!["bearer"], vec![token]),
-        (vec!["header:X-Key"], vec![token]),
-        (vec!["basic"], vec![user, password]),
-        (vec!["bearer", "basic"], vec![token, user, password]),
+        (vec!["bearer"], vec![TOKEN]),
+        (vec!["header:X-Key"], vec![TOKEN]),
+        (vec!["basic"], vec![USER, PASSWORD]),
+        (vec!["bearer", "basic"], vec![TOKEN, USER, PASSWORD]),
     ] {
         let out = dir.join(auth.join("-").replace(':', "-"));
         let output = Command::new(nus())
@@ -46,26 +48,31 @@ fn generates_with_auth(dir: &Path, extract: &[&str], name: &str, sidecar: &str) 
             .output()
             .unwrap();
         assert!(output.status.success(), "{auth:?}: {output:?}");
-        let overlay = out.join(format!("{name}.overlay.kdl"));
-        let text = std::fs::read_to_string(&overlay).unwrap();
-        let required: Vec<&str> = text
-            .lines()
-            .filter(|line| line.contains("nusage-require"))
-            .collect();
-        assert_eq!(required.len(), expected.len(), "{auth:?}: {text}");
-        for (line, (variable, secret)) in required.iter().zip(expected) {
-            let env = format!("env=\"{prefix}_{variable}\"");
-            assert!(line.contains(&env), "{auth:?}: {text}");
-            assert_eq!(line.contains("secret=#true"), secret, "{auth:?}: {text}");
-        }
-        nusage::generate_with(
-            &out.join(format!("{name}.usage.kdl")),
-            None,
-            &[overlay],
-            Some(&out.join(format!("{name}.{sidecar}.kdl"))),
-        )
-        .unwrap_or_else(|error| panic!("{auth:?}: {error}"));
+        generates_requiring(&out, name, sidecar, &expected);
     }
+}
+
+/// Generate a module from the bundle in `out`, whose overlay requires those variables.
+fn generates_requiring(out: &Path, name: &str, sidecar: &str, expected: &[(&str, bool)]) {
+    let overlay = out.join(format!("{name}.overlay.kdl"));
+    let text = std::fs::read_to_string(&overlay).unwrap();
+    let required: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("nusage-require"))
+        .collect();
+    assert_eq!(required.len(), expected.len(), "{text}");
+    for (line, (variable, secret)) in required.iter().zip(expected) {
+        let env = format!("env=\"{}_{variable}\"", name.to_uppercase());
+        assert!(line.contains(&env), "{text}");
+        assert_eq!(line.contains("secret=#true"), *secret, "{text}");
+    }
+    nusage::generate_with(
+        &out.join(format!("{name}.usage.kdl")),
+        None,
+        &[overlay],
+        Some(&out.join(format!("{name}.{sidecar}.kdl"))),
+    )
+    .unwrap_or_else(|error| panic!("{error}\n{text}"));
 }
 
 #[test]
@@ -114,6 +121,30 @@ fn nus_extract_openapi_writes_bundle_and_generates_module() {
     // Extracted spec + HTTP sidecar + overlays generate a valid Nushell module.
     let module = nusage::generate_with(&spec, None, &[overlay, errors], Some(&http)).unwrap();
     assert!(module.contains(r#"export def "swagger-petstore list-pets""#));
+
+    // The document says how to authenticate, where the others have a flag.
+    let mut document: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(petstore_path()).unwrap()).unwrap();
+    document["components"]["securitySchemes"]["login"] =
+        json!({ "type": "http", "scheme": "basic" });
+    for (security, expected) in [
+        (json!({ "login": [] }), vec![USER, PASSWORD]),
+        (
+            json!({ "bearer": [], "login": [] }),
+            vec![TOKEN, USER, PASSWORD],
+        ),
+    ] {
+        document["security"] = json!([security]);
+        let path = dir.join("login.json");
+        std::fs::write(&path, document.to_string()).unwrap();
+        let output = Command::new(nus())
+            .args(["extract", "openapi", path.to_str().unwrap()])
+            .args(["--name", "pets", "--out", out_dir.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        generates_requiring(&out_dir, "pets", "http", &expected);
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -170,6 +201,8 @@ fn nus_extract_graphql_writes_bundle_and_generates_module() {
 
     let module = nusage::generate_with(&spec, None, &[overlay], Some(&sidecar)).unwrap();
     assert!(module.contains(r#"export def "catalog items""#));
+    let extract = ["graphql", sdl.to_str().unwrap()];
+    generates_with_auth(&dir, &extract, "catalog", "graphql");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -241,6 +274,8 @@ fn nus_extract_openrpc_writes_bundle_and_generates_module() {
 
     let module = nusage::generate_with(&spec, None, &[overlay, errors], Some(&sidecar)).unwrap();
     assert!(module.contains(r#"export def "tasks tasks get""#));
+    let extract = ["openrpc", doc_path.to_str().unwrap()];
+    generates_with_auth(&dir, &extract, "tasks", "rpc");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -451,6 +451,14 @@ fn build_auth_requirements(bin: &str, auths: &[String]) -> Vec<Node> {
                 .prop("env", format!("{prefix}_USER"))
                 .prop("help", format!("{bin} RPC basic authentication username")),
         );
+        // A capability of its own, as a second requirement of the same one replaces the first.
+        nodes.push(
+            Node::new("nusage-require")
+                .arg(format!("credential:{bin}:password"))
+                .prop("env", format!("{prefix}_PASSWORD"))
+                .flag("secret")
+                .prop("help", format!("{bin} RPC basic authentication password")),
+        );
     }
     nodes
 }
