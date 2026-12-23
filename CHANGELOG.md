@@ -16,10 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Read the JSON Schema of each parameter, input, output and declared error in `nus model --json`. The `model`, `inspect` and `observe` reports carry a `schema_version`.
 - Mark the variable of a `nusage-require` as a secret with `secret=#true`. Generated OpenAPI, GraphQL and OpenRPC clients mark their token.
 - Pass `--mise` to `nus model`, `explain` and `plan` for a task that shares its name with a file, and `--context` to `nus inspect`.
+- `nus plan` counts the secrets that Mise grants a task as supplied, for its script and the scripts that one calls. The report has them in `provided_capabilities`, as `env:NAME`.
+- `nus check` finds a flag or argument whose `env=` names a secret that a task gets in `mise.toml`. It lists the Mise tasks for that, once, and only if a parameter has an `env=`.
 
 ### Changed
 
 - A missing mount output in `nus explain` now produces a pending diagnostic. Check `valid` in the report before using the binding.
+- `--capability env:NAME` in `nus plan` also supplies a requirement with another name and `env="NAME"`. Two requirements with the same name and different variables are listed separately.
 - Built-in `nus` commands and aliases take precedence over local filenames. Use an explicit path to run a script with the same name.
 - **Breaking:** a script no longer runs when the `env=` of a flag or argument names a secret, as other users of the machine can list its value. Remove the `env=` and read the variable from `$env`. A secret is a key in `#MISE secrets=[…]`, an `#MISE env=` value that Mise redacts, or the variable of a `nusage-require` with `secret=#true`.
 - `nus mcp`, `nus rpc` and `nus ws` send a request straight to a bridge that is already running, instead of checking Pitchfork and the bridge first. If the bridge is gone, a new one starts and gets the request. A tool call, message or other request that may already have run is reported as failed and is never sent twice.
