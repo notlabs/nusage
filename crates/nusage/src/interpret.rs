@@ -1102,7 +1102,8 @@ pub(crate) fn stdin_is_stream() -> bool {
         .unwrap_or(false)
 }
 
-/// Whether standard input is a pipe, regular file, or socket. The null device is a character device, as a console is.
+/// Whether standard input is a pipe, regular file, or socket.
+/// The null device is a character device, as a console is.
 #[cfg(windows)]
 pub(crate) fn stdin_is_stream() -> bool {
     let stdin = std::io::stdin();
