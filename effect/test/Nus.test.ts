@@ -145,9 +145,9 @@ describe("options", () => {
         nus.plan({ script: join(scripts, "deploy.nu") }, { args: ["eu"] }, options).pipe(
           Effect.map(({ analysis }) => analysis.still_requires.map(({ capability }) => capability))
         )
-      assert.deepStrictEqual(yield* missing(), ["credential:deploy", "env:DEPLOY_KEY"])
-      assert.deepStrictEqual(yield* missing({ capability: ["credential:deploy"] }), ["env:DEPLOY_KEY"])
-      assert.deepStrictEqual(yield* missing({ capability: ["credential:deploy", "env:DEPLOY_KEY"] }), [])
+      assert.deepStrictEqual(yield* missing(), ["env:DEPLOY_KEY"])
+      assert.deepStrictEqual(yield* missing({ capability: ["network"] }), ["env:DEPLOY_KEY"])
+      assert.deepStrictEqual(yield* missing({ capability: ["network", "env:DEPLOY_KEY"] }), [])
     }).pipe(Effect.provide(layer())))
 
   it.live("leave nus the time it gives the script before it is killed itself", () => {

@@ -77,9 +77,9 @@ export type EffectSpec = { readonly "kind": "pure" | "read" | "write" | "delegat
 
 export const EffectSpec = Schema.Struct({ "kind": Schema.Literals(["pure", "read", "write", "delegate", "observe", "mutate", "unknown"]), "authority": Schema.String, "reads": Schema.optionalKey(Schema.Array(Schema.String)), "writes": Schema.optionalKey(Schema.Array(Schema.String)) }).annotate({ "identifier": "EffectSpec" })
 
-export type RequirementSpec = { readonly "capability": string, readonly "env"?: string, readonly "help"?: string, readonly "hide"?: boolean, readonly "line": number }
+export type RequirementSpec = { readonly "capability": string, readonly "env"?: string, readonly "secret"?: boolean, readonly "help"?: string, readonly "hide"?: boolean, readonly "line": number }
 
-export const RequirementSpec = Schema.Struct({ "capability": Schema.String, "env": Schema.optionalKey(Schema.String), "help": Schema.optionalKey(Schema.String), "hide": Schema.optionalKey(Schema.Boolean), "line": Schema.Int.check(Schema.isGreaterThanOrEqualTo(0).annotate({ "expected": "a value greater than or equal to 0" })) }).annotate({ "identifier": "RequirementSpec" })
+export const RequirementSpec = Schema.Struct({ "capability": Schema.String, "env": Schema.optionalKey(Schema.String), "secret": Schema.optionalKey(Schema.Boolean), "help": Schema.optionalKey(Schema.String), "hide": Schema.optionalKey(Schema.Boolean), "line": Schema.Int.check(Schema.isGreaterThanOrEqualTo(0).annotate({ "expected": "a value greater than or equal to 0" })) }).annotate({ "identifier": "RequirementSpec" })
 
 export type Encoder = "raw" | { readonly "to": { readonly "format": string, readonly "lines": boolean } } | { readonly "pipeline": string }
 

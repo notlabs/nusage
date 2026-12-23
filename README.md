@@ -86,7 +86,7 @@ A script can declare the errors its callers should handle and what it needs befo
 #USAGE arg "<id>"
 #NUSAGE nusage-error ("record<id: string>")"NotFound"
 #NUSAGE nusage-error "Forbidden"
-#NUSAGE nusage-require "credential:catalog" env="CATALOG_TOKEN" help="a catalog token"
+#NUSAGE nusage-require "env:CATALOG_TOKEN" secret=#true help="a catalog token"
 match $usage.args.id {
   "a1" => { {_tag: "Ok", value: {title: "Lamp"}} }
   "secret" => { {_tag: "Err", error: {_tag: "Forbidden", data: null}} }
@@ -124,13 +124,16 @@ A script called by another is checked when it is called, and the caller fails wi
 The variable only has to exist. nusage doesn't check that a credential works.
 Other requirements, such as `tool:git`, are not checked when the script runs.
 
-Read a credential from `$env`, as in `$env.CATALOG_TOKEN`.
+Read a secret from `$env`, as in `$env.CATALOG_TOKEN`.
+A Mise task lists its secrets in `#MISE secrets=[…]`. Mise supplies them and stops when it can't, so the script needs no `nusage-require` for them.
+A script that also runs without Mise marks the requirement with `secret=#true` instead.
+
 A parameter with a secret as its `env=` is an error, because other users of the machine can list the values of parameters while a script runs.
-That holds for a variable that a `credential:` requirement names, a key in `#MISE secrets=[…]`, and one that `#MISE env=` composes from a secret, encrypts with age or marks `redact = true`.
-A variable that is no secret is required the same way, as `env:REGION`, and a parameter can take it.
+Besides those two, a secret is a variable that `#MISE env=` composes from one, encrypts with age or marks `redact = true`.
+A parameter can take a variable that is only required, as with `nusage-require "env:REGION"`.
 
 `nus plan` lists every requirement, including those of called scripts, without running the script.
-Pass `--capability credential:catalog` to mark one as supplied.
+Pass `--capability env:CATALOG_TOKEN` to mark one as supplied.
 
 ### Inspect an invocation
 

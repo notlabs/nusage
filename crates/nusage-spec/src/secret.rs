@@ -1,13 +1,14 @@
-//! A secret reaches a script as a variable that only its Mise task has, and the script reads it from `$env`.
+//! A secret reaches a script as a variable, which its Mise task alone is given, and the script reads it from `$env`.
 //!
 //! A parameter with that variable as its `env=` would copy the value into `$usage`, which Nushell is given on its command line.
 //! Every user of the machine can list that, so a header that declares one is refused.
 //!
 //! ```nu
 //! #MISE secrets=["GH_TOKEN"]
-//! #NUSAGE nusage-require "credential:github" env="GH_TOKEN"
 //! http get --headers {Authorization: $"Bearer ($env.GH_TOKEN)"} $url
 //! ```
+//!
+//! A script that runs outside Mise says so itself, with `#NUSAGE nusage-require "env:GH_TOKEN" secret=#true`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -56,7 +57,7 @@ fn is_secret(value: &toml::Value) -> bool {
 }
 
 /// Refuse a parameter of `cmd`, or of a command below it, that takes its value from a variable with a secret in it.
-/// That is one in `granted`, or one that a `credential:` requirement in effect there names.
+/// That is one in `granted`, or one that a requirement in effect there marks `secret`.
 pub(crate) fn refuse_parameters(
     cmd: &SpecCommand,
     path: &CommandPath,
@@ -68,8 +69,8 @@ pub(crate) fn refuse_parameters(
     secrets.extend(
         effective_requirements(requirements, path)
             .iter()
-            .filter(|required| required.capability.starts_with("credential:"))
-            .filter_map(|required| required.env.clone()),
+            .filter(|required| required.secret)
+            .filter_map(|required| required.variable().map(str::to_string)),
     );
     let of_arg = |arg: &SpecArg| {
         let mut names = arg
@@ -175,7 +176,8 @@ mod tests {
             ("#MISE env={KEY={age=\"YWdl\"}}", 3),
             ("#MISE env={KEY={required=\"Set KEY\", redact=true}}", 3),
             ("#MISE env.KEY.age={value=\"YWdl\", redact=true}", 3),
-            ("#NUSAGE nusage-require \"credential:db\" env=\"KEY\"", 3),
+            ("#NUSAGE nusage-require \"env:KEY\" secret=#true", 3),
+            ("#NUSAGE nusage-require \"db\" env=\"KEY\" secret=#true", 3),
         ] {
             let why = read(&format!("{secret}\n{flag}")).unwrap_err();
             assert_eq!(why.line, Some(line), "{secret}: {why}");
@@ -191,6 +193,7 @@ mod tests {
             "#MISE env={KEY={required=\"Set KEY\"}}",
             "#MISE env={KEY={age=\"YWdl\", redact=false}}",
             "#NUSAGE nusage-require \"env:KEY\"",
+            "#NUSAGE nusage-require \"credential:db\" env=\"KEY\"",
         ] {
             read(&format!("{plain}\n{flag}")).unwrap();
         }
@@ -220,12 +223,12 @@ mod tests {
     }
 
     #[test]
-    fn a_group_holds_its_commands_to_the_credentials_it_requires() {
+    fn a_group_holds_its_commands_to_the_secrets_it_requires() {
         let dir = std::env::temp_dir().join(format!("nusage-spec-secret-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("mod.nu"),
-            "#!/usr/bin/env nus\n#USAGE subcommand_required #true\n#NUSAGE nusage-require \"credential:db\" env=\"KEY\"\n",
+            "#!/usr/bin/env nus\n#USAGE subcommand_required #true\n#NUSAGE nusage-require \"env:KEY\" secret=#true\n",
         )
         .unwrap();
         let up = dir.join("up.nu");

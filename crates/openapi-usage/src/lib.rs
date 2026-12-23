@@ -1503,6 +1503,7 @@ fn build_auth_requirements(bin: &str, auths: &[AuthSpec]) -> Vec<Node> {
             Node::new("nusage-require")
                 .arg(format!("credential:{bin}"))
                 .prop("env", format!("{prefix}_TOKEN"))
+                .flag("secret")
                 .prop("help", format!("{bin} API authentication token")),
         );
     }

@@ -462,6 +462,7 @@
       "properties": {
         "capability": { "type": "string" },
         "env": { "type": "string" },
+        "secret": { "type": "boolean" },
         "help": { "type": "string" },
         "hide": { "type": "boolean" },
         "line": { "type": "integer", "minimum": 0 }

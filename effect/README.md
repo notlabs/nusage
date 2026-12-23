@@ -98,12 +98,12 @@ Their types and schemas are under `Reports`, generated from the JSON Schemas in 
 The options of a method are the flags of its command, generated from the Usage spec of `nus` itself:
 
 ```ts
-nus.plan({ script: "deploy.nu" }, { args: ["eu"] }, { capability: ["credential:deploy"] })
+nus.plan({ script: "deploy.nu" }, { args: ["eu"] }, { capability: ["env:DEPLOY_KEY"] })
 ```
 
 Input that a script would refuse is a successful `explain` with `valid: false`, not a failure.
 Drafts and contexts, which can hold secrets, reach `nus` in files only their owner can read, never on its command line. Words given as `args` and other options do appear there.
-The arguments of a script that runs do too. A script reads its secrets from `$env`, and declares each with `nusage-require`.
+The arguments of a script that runs do too. A script reads its secrets from `$env`. A Mise task lists them in `#MISE secrets=[…]`, and a script that runs without Mise declares each as `nusage-require "env:NAME" secret=#true`.
 
 ## Limits
 
