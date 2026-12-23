@@ -37,7 +37,9 @@ if not $usage.flags.force and ($out | path exists) and (open --raw $out | str st
             msg: $"the extractor builds ($target.crate) ($resolved.0?.version?), and PATH has ($target.bin) ($version)"
         }
     }
-    let spec = ^cargo run --quiet --locked --manifest-path $manifest -- $target.bin $version
+    # Built outside this crate: its checks read every file here, and can run at the same time.
+    let build = $env.FILE_PWD | path join ../../target/clap-spec $target.crate | path expand --no-symlink
+    let spec = ^cargo run --quiet --locked --manifest-path $manifest --target-dir $build -- $target.bin $version
     $header + ($spec | str trim --right) + "\n" | save --force $out
     print $"($out): ($target.bin) ($version), from ($target.crate)"
 }
