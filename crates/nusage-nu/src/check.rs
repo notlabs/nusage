@@ -10,9 +10,21 @@ use nusage_spec::Texts;
 
 use crate::SyntaxError;
 
-/// Nushell's parser with its commands, so calls in a module resolve and type-check.
-pub(crate) static ENGINE: LazyLock<EngineState> =
-    LazyLock::new(|| nu_command::add_shell_command_context(nu_cmd_lang::create_default_context()));
+/// Nushell's parser with its commands, so calls resolve and type-check.
+/// Reading a script's bindings, which every run does, needs no more; what reports parse errors uses [`STD_ENGINE`].
+pub(crate) static ENGINE: LazyLock<EngineState> = LazyLock::new(|| {
+    nu_cmd_extra::add_extra_command_context(nu_command::add_shell_command_context(
+        nu_cmd_lang::create_default_context(),
+    ))
+});
+
+/// [`ENGINE`] with the standard library, which `nu` loads before it runs a script: without it, `use std/…` is a parse error here and not there.
+pub(crate) static STD_ENGINE: LazyLock<EngineState> = LazyLock::new(|| {
+    let mut engine_state = ENGINE.clone();
+    nu_std::load_standard_library(&mut engine_state)
+        .expect("Nushell's own standard library parses");
+    engine_state
+});
 
 /// Whether Nushell parses the module, as `use <name>.nu` would: the source is parsed inside `module <name> { }`, which is where Nushell also rejects a definition named after the module or a parser keyword, or a parameter named like a built-in variable.
 /// `dir` is where the module file will live, for what the parser resolves at parse time: `run`'s path, and `path self`, which is the file's own.
@@ -421,7 +433,7 @@ fn with_module<T>(
     texts: Option<&Texts>,
     read: impl FnOnce(&StateWorkingSet<'_>, &nu_protocol::Module, usize) -> T,
 ) -> Result<T, SyntaxError> {
-    let mut engine_state = ENGINE.clone();
+    let mut engine_state = STD_ENGINE.clone();
     // The parser resolves against `PWD` as an absolute path.
     let dir = dir
         .and_then(|dir| std::path::absolute(dir).ok())
@@ -694,7 +706,7 @@ pub fn check_script_syntax(
     check_closed_usage: bool,
     extra_usage: &UsageCheckFields,
 ) -> Vec<ScriptCheckError> {
-    let mut engine_state = ENGINE.clone();
+    let mut engine_state = STD_ENGINE.clone();
     let dir = file
         .and_then(|f| f.parent())
         .and_then(|d| std::path::absolute(d).ok())
