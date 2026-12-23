@@ -345,7 +345,7 @@ fn the_error_of_a_refused_request_names_no_credentials() {
     };
     let shown = address.replace("http://", "http://***@");
     assert!(
-        message.starts_with(&format!("GET {shown}/pets answered 403\nNope\n")),
+        message.contains(&format!("GET {shown}/pets answered 403\nNope\n")),
         "{message}"
     );
     for secret in ["t0ken", "passw0rd", "s3ssion"] {

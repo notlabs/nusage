@@ -73,7 +73,11 @@ def "nus timeout" [service: string]: nothing -> oneof<duration, nothing> {
     let given = $env | get --optional $name | default --empty 30sec | into string
     let limit = try {
         # `into duration` would read a number as nanoseconds.
-        match (try { $given | into float }) {
+        match (
+            try {
+                $given | into float
+            }
+        ) {
             null => ($given | into duration)
             $seconds => ($seconds * 1sec)
         }
