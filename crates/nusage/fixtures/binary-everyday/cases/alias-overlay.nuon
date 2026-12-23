@@ -1,0 +1,6 @@
+# An alias an overlay adds is as good as the spec's own, and inherits the global flags.
+{
+    cmd: [status],
+    invoke: "repo st -R there",
+    argv: [status, --repository, there],
+}

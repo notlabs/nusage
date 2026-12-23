@@ -1,0 +1,5 @@
+{
+    cmd: [describe],
+    invoke: "repo describe -m [hello 'more words']",
+    argv: [describe, --message, hello, --message, "more words"],
+}

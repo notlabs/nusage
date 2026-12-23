@@ -1,0 +1,82 @@
+[
+  [name,                 signatures,                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           attributes];
+  [repo,                 {
+      any: [
+        [parameter_name, parameter_type, syntax_shape,      is_optional, short_flag, description,                    completion, parameter_default];
+        [null,           input,          any,               false,       null,       null,                           null,       null],
+        ["",             rest,           external-argument, true,        null,       "Anything else `repo` accepts", null,       null],
+        [repository,     named,          string,            true,        R,          "Where to work",                null,       null],
+        [null,           output,         any,               false,       null,       null,                           null,       null]
+      ]
+    },                                                                                                                                                                                                                                                                     [
+      [name,  value];
+      [usage, "version \"1.2.0\""],
+      [usage, "flag \"-R --repository <REPOSITORY>\" help=\"Where to work\" global=#true"],
+      [usage, "flag \"-p --paginate\" help=\"Page what the command prints\""],
+      [usage, "nusage-forward \"--help\" \"-h\" \"help\" \"--version\" \"-V\" \"--paginate\" \"-p\" \"debug\" bin=\"repo\""]
+    ]],
+  ["repo bookmark list", {
+      nothing: [
+        [parameter_name, parameter_type, syntax_shape,                        is_optional, short_flag, description,     completion, parameter_default];
+        [null,           input,          nothing,                             false,       null,       null,            null,       null],
+        [repository,     named,          string,                              true,        R,          "Where to work", null,       null],
+        [null,           output,         "table<name: string, at: datetime>", false,       null,       null,            null,       null]
+      ]
+    },                                                                                                                                                                                                                                                                                                                                                                                             [
+      [name,  value];
+      [usage, "alias \"l\""],
+      [usage, "alias \"ls\" hide=#true"],
+      [usage, "flag \"--json\" help=\"Print JSON\""],
+      [usage, "output \"text\" default=#true"],
+      [usage, "output (\"table<name: string, at: datetime>\")\"json\" framing=\"json\" select=\"--json\""]
+    ]],
+  ["repo describe",      {
+      nothing: [
+        [parameter_name, parameter_type, syntax_shape,                  is_optional, short_flag, description,                      completion, parameter_default];
+        [null,           input,          nothing,                       false,       null,       null,                             null,       null],
+        [repository,     named,          string,                        true,        R,          "Where to work",                  null,       null],
+        [message,        named,          "oneof<string, list<string>>", true,        m,          "A paragraph of the description", null,       null],
+        [null,           output,         string,                        false,       null,       null,                             null,       null]
+      ]
+    },                                                                                                                                                                                           [
+      [name,  value];
+      [usage, "flag \"-m --message <MESSAGE>\" var=#true help=\"A paragraph of the description\""]
+    ]],
+  ["repo l",             {
+      nothing: [
+        [parameter_name, parameter_type, syntax_shape, is_optional, short_flag, description,     completion, parameter_default];
+        [null,           input,          nothing,      false,       null,       null,            null,       null],
+        [repository,     named,          string,       true,        R,          "Where to work", null,       null],
+        [null,           output,         string,       false,       null,       null,            null,       null]
+      ]
+    },                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         []],
+  ["repo log",           {
+      nothing: [
+        [parameter_name, parameter_type, syntax_shape,                  is_optional, short_flag, description,                            completion, parameter_default];
+        [null,           input,          nothing,                       false,       null,       null,                                   null,       null],
+        [repository,     named,          string,                        true,        R,          "Where to work",                        null,       null],
+        [revision,       named,          "oneof<string, list<string>>", true,        r,          "Which revisions to show",              null,       null],
+        [limit,          named,          "oneof<int, list<int>>",       true,        n,          "At most this many revisions per page", null,       null],
+        [null,           output,         "record<id: string>",          false,       null,       null,                                   null,       null]
+      ]
+    }, [
+      [name,  value];
+      [usage, "alias \"l\" \"lg\""],
+      [usage, "flag \"-r --revision <REVSETS>\" var=#true help=\"Which revisions to show\""],
+      [usage, "flag \"-n --limit\" var=#true help=\"At most this many revisions per page\" { arg (int)\"<LIMIT>\" }"],
+      [usage, "flag \"--json\" help=\"Print JSON\""],
+      [usage, "output \"text\" default=#true"],
+      [usage, "output (\"record<id: string>\")\"json\" framing=\"json\" select=\"--json\""]
+    ]],
+  ["repo status",        {
+      nothing: [
+        [parameter_name, parameter_type, syntax_shape, is_optional, short_flag, description,     completion, parameter_default];
+        [null,           input,          nothing,      false,       null,       null,            null,       null],
+        [repository,     named,          string,       true,        R,          "Where to work", null,       null],
+        [null,           output,         string,       false,       null,       null,            null,       null]
+      ]
+    },                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         [
+      [name,  value];
+      [usage, "alias \"st\""]
+    ]]
+]

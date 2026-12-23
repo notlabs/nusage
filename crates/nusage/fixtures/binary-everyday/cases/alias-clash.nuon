@@ -1,0 +1,6 @@
+# `l` is a command and an alias of `log`: the command keeps its name.
+{
+    cmd: [l],
+    invoke: "repo l",
+    argv: [l],
+}

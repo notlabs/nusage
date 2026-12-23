@@ -27,6 +27,7 @@ pub fn print(module: &Module) -> String {
         $(if !module.preamble.is_empty() => $['\n'])
         $(for item in &module.items join ($['\n']) => $(match item {
             Item::Def(def) => $(def_tokens(def)),
+            Item::Aliases { names, target } => $(for name in names join ($['\r']) => export alias $(name.printed()) = $(target.as_str())),
             Item::Verbatim(source) => $(verbatim_tokens(source)),
         }))
     };
@@ -44,8 +45,13 @@ pub fn print_line(def: &Def) -> String {
     };
     let body: Vec<String> = def.body.iter().map(stmt_line).collect();
     format!(
-        "{}def {} [{}]{io} {{ {} }}",
+        "{}def {}{} [{}]{io} {{ {} }}",
         if def.export { "export " } else { "" },
+        if def.params.wrapped() {
+            "--wrapped "
+        } else {
+            ""
+        },
         def.name.printed(),
         params.join(", "),
         body.join("; ")
@@ -651,7 +657,7 @@ fn comment(line: &str) -> String {
 fn def_tokens(def: &Def) -> Tokens {
     quote! {
         $(head(&def.doc, &def.attrs))
-        $(if def.export => export$[' '])def $(def.name.printed()) $(signature(&def.params, &def.io)) {
+        $(if def.export => export$[' '])def $(if def.params.wrapped() => --wrapped$[' '])$(def.name.printed()) $(signature(&def.params, &def.io)) {
             $(for stmt in &def.body join ($['\r']) => $(stmt_tokens(stmt)))
         }
     }
@@ -751,6 +757,7 @@ fn param_text(param: &Param) -> String {
             ty.as_str(),
             completer_text(completer)
         ),
+        Param::Words { name, .. } => format!("...{}", name.as_str()),
         Param::Flag {
             long,
             short,
@@ -772,9 +779,10 @@ fn param_text(param: &Param) -> String {
 /// A parameter's documentation on one line: Nushell reads only the comment beside it.
 fn param_doc(param: &Param) -> Option<String> {
     let doc = match param {
-        Param::Positional { doc, .. } | Param::Rest { doc, .. } | Param::Flag { doc, .. } => {
-            doc.as_deref()?
-        }
+        Param::Positional { doc, .. }
+        | Param::Rest { doc, .. }
+        | Param::Words { doc, .. }
+        | Param::Flag { doc, .. } => doc.as_deref()?,
     };
     Some(
         doc.split('\n')

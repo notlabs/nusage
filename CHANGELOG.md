@@ -15,12 +15,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Call scripts and Mise tasks from TypeScript with typed arguments, output and errors, or build forms for them, with the Effect client in `effect/`.
 - Read the JSON Schema of each parameter, input, output and declared error in `nus model --json`. The `model`, `inspect` and `observe` reports carry a `schema_version`.
 - Mark the variable of a `nusage-require` as a secret with `secret=#true`. Generated OpenAPI, GraphQL and OpenRPC clients mark their token.
+- Call a generated CLI command by any alias in its spec, such as `jj st` or `jj b l`, with the flags and types of the full name.
+- Give a repeatable flag of a generated CLI command one value, as in `jj describe -m hello`. A list still works.
+- `nus check` reports a repeatable flag given twice, because Nushell keeps only the last value.
 - Pass `--mise` to `nus model`, `explain` and `plan` for a task that shares its name with a file, and `--context` to `nus inspect`.
 - `nus plan` counts the secrets that Mise grants a task as supplied, for its script and the scripts that one calls. The report has them in `provided_capabilities`, as `env:NAME`.
 - `nus check` finds a flag or argument whose `env=` names a secret that a task gets in `mise.toml`. It lists the Mise tasks for that, once, and only if a parameter has an `env=`.
 
 ### Changed
 
+- A generated CLI with subcommands passes what it doesn't define to the real tool, such as `jj --version` or an alias from the user's config. `nus check` still reports a misspelled command in a script.
+- When a generated CLI command with decoded output fails, the caught error's message is what the tool printed to stderr. Left uncaught, it now exits with 1 instead of the tool's exit code.
+- Generated modules have to be written again to get these changes. `nus check <spec> <module>` reports a module without its aliases.
 - A missing mount output in `nus explain` now produces a pending diagnostic. Check `valid` in the report before using the binding.
 - `--capability env:NAME` in `nus plan` also supplies a requirement with another name and `env="NAME"`. Two requirements with the same name and different variables are listed separately.
 - Built-in `nus` commands and aliases take precedence over local filenames. Use an explicit path to run a script with the same name.

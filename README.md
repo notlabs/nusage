@@ -334,6 +334,28 @@ It follows immutable aliases such as `let args = $usage.args` and points to `typ
 When migrating a top-level `if` or `match $usage.cmd` over static commands, move each branch into its corresponding export.
 Single-command scripts can still use `$usage` at the top level.
 
+## Generated CLI commands
+
+`nus generate jj.usage.kdl --out jj.nu` writes a typed Nushell command for each command in the spec.
+Call them as you would call the CLI:
+
+| Call | What runs |
+| --- | --- |
+| `jj log -r @-`, `jj log -r [main @]` | A repeatable flag takes one value or a list |
+| `jj st`, `jj b l` | Every alias in the spec, with the flags and types of the full name |
+| `jj --version`, `jj my-alias` | The real `jj`, for a word that the module doesn't define |
+
+- Give a repeatable flag one list.
+  Nushell keeps only the last value of a flag given twice, which `nus check` reports.
+- When several commands claim an alias, Usage's rule decides: a command's name first, then the first command that declares the alias.
+- Only a CLI with subcommands passes unknown words on. Its text output isn't decoded.
+- `nus check` reports a misspelled command, such as `jj stauts`, in a script.
+  Write `^jj` to call a command that the spec doesn't have.
+- When a command with decoded output fails, the caught error's `msg` is what the CLI printed to stderr.
+  An uncaught one exits with 1.
+- A text command keeps the terminal for its colors, pager and prompts, so its error text is shown but not caught.
+  The same goes for JSON Lines without a schema, which are decoded as they arrive.
+
 ## Binary completions
 
 `nus generate tool.usage.kdl --overlay tool.overlay.kdl --out tool.nu` writes `tool.completions.kdl` beside the module when a parameter uses Usage's completer.
@@ -341,7 +363,6 @@ Move both files together. The KDL contains the assembled spec, including the ove
 Generating to stdout embeds the spec in the module. Single-value static choices are built in.
 Dynamic and list completions use `usage` on PATH.
 Providers run in the current directory, so a mounted command such as `mise run` sees the project's tasks and their arguments.
-Enter repeatable flags as Nu lists, for example `jj log -r [main @]`.
 To pass flags through to a child command, spread its arguments, as in `mise run build ...[--release]`.
 
 ## Spec extractors

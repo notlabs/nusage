@@ -2577,6 +2577,22 @@ fn eval_call(
         push_requirement(&mut state.missing_requirements, req);
     }
 
+    // The residual runs the closure's command itself: only the error's text differs.
+    if ctx.prog.is_output_helper(call.decl_id)
+        && let Some(CallPosArg::Regular(AbsVal::Closure { bid, captured, .. })) = pos_args.get(1)
+    {
+        return eval_do_closure(
+            ctx,
+            *bid,
+            captured,
+            &[],
+            &BTreeMap::new(),
+            pipe_in,
+            guard,
+            state,
+        );
+    }
+
     // 2. Check custom user `def` (either statically pure/@const -> fold! or effectful -> specialize inline!).
     if let Some(bid) = decl.block_id() {
         if ctx.inlining.contains(&call.decl_id) {

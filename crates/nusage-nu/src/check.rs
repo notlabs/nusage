@@ -33,6 +33,13 @@ pub fn check_module(name: &str, source: &str, dir: Option<&Path>) -> Result<(), 
     with_module(name, source, dir, None, |_, _, _| ())
 }
 
+/// Whether a module can export an alias by this name.
+/// Nushell refuses a parser keyword such as `run`, `main`, and a word it reads as a number.
+pub fn can_alias(name: &str) -> bool {
+    let source = format!("export alias {} = echo", crate::word(name));
+    check_module("nus", &source, None).is_ok()
+}
+
 /// A definition of a parsed module, as Nushell sees it: what `scope commands` reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decl {
@@ -45,6 +52,18 @@ pub struct Decl {
     pub optional: Vec<DeclArg>,
     pub rest: Option<DeclArg>,
     pub flags: Vec<DeclFlag>,
+    /// Whether it is a `def --wrapped`, which passes on flags it does not declare.
+    pub forwards: bool,
+}
+
+impl Decl {
+    /// Whether a call of one is a call of the other, as with an alias and its target.
+    pub fn same_signature(&self, other: &Decl) -> bool {
+        self.required == other.required
+            && self.optional == other.optional
+            && self.rest == other.rest
+            && self.flags == other.flags
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +104,7 @@ pub fn signatures(name: &str, source: &str, dir: Option<&Path>) -> Result<Vec<De
                     required: sig.required_positional.iter().map(arg).collect(),
                     optional: sig.optional_positional.iter().map(arg).collect(),
                     rest: sig.rest_positional.as_ref().map(arg),
+                    forwards: sig.allows_unknown_args,
                     flags: sig
                         .named
                         .iter()

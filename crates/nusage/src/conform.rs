@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use nusage_model::identifier;
-use nusage_nu::{Decl, SyntaxError, signatures};
+use nusage_nu::{Decl, SyntaxError, can_alias, signatures};
 use nusage_spec::{Assembled, CommandPath, Source};
 use usage::{Spec, SpecArg, SpecCommand, SpecFlag};
 
@@ -35,7 +35,7 @@ pub fn conform(
         providers,
         decls: &decls,
     };
-    checker.command(&assembled.spec.cmd, &[], &[], &mut findings);
+    checker.command(&assembled.spec.cmd, &[], &[], &[Vec::new()], &mut findings);
     Ok(findings)
 }
 
@@ -61,19 +61,36 @@ impl Checker<'_> {
         cmd: &SpecCommand,
         ancestors: &[&SpecCommand],
         words: &[String],
+        spellings: &[Vec<String>],
         findings: &mut Vec<String>,
     ) {
         let chain: Vec<&SpecCommand> = ancestors.iter().copied().chain([cmd]).collect();
-        let def = if words.is_empty() {
-            "main".to_string()
-        } else if self.binary {
-            format!("{} {}", self.spec.bin, words.join(" "))
-        } else {
-            words.join(" ")
+        let name = |words: &[String]| {
+            if words.is_empty() {
+                "main".to_string()
+            } else if self.binary {
+                format!("{} {}", self.spec.bin, words.join(" "))
+            } else {
+                words.join(" ")
+            }
         };
+        let def = name(words);
         if !self.assembled.is_group(&CommandPath(words.to_vec())) {
             match self.decls.get(&def) {
-                Some(decl) => self.definition(cmd, &chain, words, &def, decl, findings),
+                Some(decl) => {
+                    self.definition(cmd, &chain, words, &def, decl, findings);
+                    for alias in spellings.iter().map(|words| name(words)) {
+                        match self.decls.get(&alias) {
+                            _ if alias == def => {}
+                            Some(found) if found.same_signature(decl) => {}
+                            Some(_) => findings.push(format!(
+                                "`{alias}`: the spec has it as an alias of `{def}`, whose parameters differ"
+                            )),
+                            None if !can_alias(&alias) => {}
+                            None => findings.push(format!("`{alias}`: no alias of `{def}`")),
+                        }
+                    }
+                }
                 None => findings.push(format!("`{def}`: no definition")),
             }
         }
@@ -81,9 +98,28 @@ impl Checker<'_> {
             if sub.hide {
                 continue;
             }
+            // Usage says which command a word selects, so an alias that another command
+            // answers to is not one of this command's names.
+            let aliases = sub
+                .aliases
+                .iter()
+                .chain(&sub.hidden_aliases)
+                .filter(|alias| {
+                    cmd.find_subcommand(alias)
+                        .is_some_and(|found| found.name == *name)
+                });
+            let choices: Vec<&String> = std::iter::once(name).chain(aliases).collect();
+            let spellings: Vec<Vec<String>> = spellings
+                .iter()
+                .flat_map(|start| {
+                    choices
+                        .iter()
+                        .map(move |word| [start.as_slice(), &[(*word).clone()]].concat())
+                })
+                .collect();
             let mut words = words.to_vec();
             words.push(name.clone());
-            self.command(sub, &chain, &words, findings);
+            self.command(sub, &chain, &words, &spellings, findings);
         }
     }
 
@@ -135,6 +171,15 @@ impl Checker<'_> {
             selectors.iter().any(|name| matches_name(name))
                 || named.iter().any(|name| matches_name(name))
         };
+        // A root that selects a command hands the binary what it does not define. Its own
+        // flags are among that: only a global one means the same after a command.
+        let forwards = self.binary
+            && words.is_empty()
+            && decl.forwards
+            && (cmd.external_subcommand || cmd.subcommands.values().any(|sub| !sub.hide));
+        if decl.forwards && !forwards {
+            note("takes words the spec does not declare".to_string());
+        }
         let mut expected_flags: Vec<(String, Option<char>, bool, bool)> = Vec::new();
         let mut taken_vars: std::collections::HashSet<String> = std::collections::HashSet::new();
         let available = if provider {
@@ -145,6 +190,7 @@ impl Checker<'_> {
         for flag in &available {
             if flag.hide
                 || flag.builtin
+                || (forwards && !flag.global)
                 || (self.binary && selects(flag))
                 || cmd
                     .clause
@@ -256,6 +302,7 @@ impl Checker<'_> {
         }
         match (&rest, &decl.rest) {
             (None, None) => {}
+            (None, Some(_)) if forwards => {}
             (Some(expected), Some(found)) => {
                 if expected.name != found.name {
                     note(format!(

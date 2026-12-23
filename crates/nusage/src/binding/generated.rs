@@ -101,7 +101,7 @@ pub(crate) fn script_params(
                     *default = None;
                 }
                 NuParam::Flag { default, .. } => *default = None,
-                NuParam::Rest { .. } => {}
+                NuParam::Rest { .. } | NuParam::Words { .. } => {}
             }
         }
         params.extend(signature);

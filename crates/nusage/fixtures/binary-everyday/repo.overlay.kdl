@@ -1,0 +1,2 @@
+// An alias the base spec lacks, as `jj st` is defined in jj's config and not in its command.
+cmd "status" { alias "st" }

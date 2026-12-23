@@ -43,7 +43,7 @@ def "nus candidates" [
 
     # A list flag is one token in Nu. Complete only the element under the
     # cursor, keeping earlier elements and their separators in place.
-    let list = ($place.shape | str starts-with "list<") and ($words | last | str starts-with "[")
+    let list = ($place.shape | str contains "list<") and ($words | last | str starts-with "[")
     let prefix = if $list {
         let part = ast -f ($words | last) | last
         if $part.shape == "shape_list" { "" } else { $part.content }

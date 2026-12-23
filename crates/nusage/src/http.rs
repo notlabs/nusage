@@ -13,7 +13,7 @@ use crate::binary::{
     CompletionSpec, DECODED, HELPERS, RESULT_HELPERS, call, decode_stages, defect_expr, err_record,
     err_value_expr, needs_decoded, needs_result_helpers, ok_record, ok_value_expr, spec_completer,
 };
-use crate::common::{Target, attr_usage_alias, doc_of, nu_params, usage_attrs};
+use crate::common::{Target, aliases, attr_usage_alias, doc_of, nu_params, usage_attrs};
 
 /// The helpers that make a request, carried by every service module.
 const REQUEST: &str = include_str!("http-helpers.nu");
@@ -44,7 +44,9 @@ pub fn module(tree: &CommandTree, spec: Option<CompletionSpec>) -> Result<Module
     for command in &tree.commands {
         let def = wrapper(tree, service, command)
             .map_err(|err| SyntaxError(format!("`{} {}`: {err}", tree.bin, command.path)))?;
+        let aliases = aliases(tree, command, &def.name)?;
         items.push(Item::Def(def));
+        items.extend(aliases);
     }
     Ok(Module {
         preamble: vec![attr_usage_alias()?],
@@ -62,7 +64,7 @@ fn wrapper(tree: &CommandTree, service: &Service, command: &Command) -> Result<D
         .positionals
         .iter()
         .chain(command.flags.iter())
-        .map(|param| nu_params(param, Target::Binary))
+        .map(|param| nu_params(param, Target::Service))
         .collect::<Result<Vec<_>, _>>()?
         .concat();
     let base = match &service.base {

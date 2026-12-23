@@ -52,9 +52,37 @@ def "nus flag-words" []: record -> list<string> {
     } | flatten
 }
 
+# Run a command for its output, and fail with what the command said when it fails.
+# Nushell's own error has only the exit code, since stderr went to the terminal. Here
+# `tee` shows stderr as it arrives and `complete` keeps a copy for the error.
+def "nus output" [
+    command: string  # The command as an error names it.
+    run: closure
+]: nothing -> any {
+    let ran = do $run | tee --stderr { print --stderr --raw --no-newline } | complete
+    if $ran.exit_code != 0 {
+        let said = $ran.stderr | ansi strip | str trim
+        let why = if $ran.exit_code < 0 {
+            $"`($command)` was stopped by signal (0 - $ran.exit_code)"
+        } else {
+            $"`($command)` exited with code ($ran.exit_code)"
+        }
+        error make --unspanned (if ($said | is-empty) { {msg: $why} } else { {msg: $said, help: $why} })
+    }
+    # A captured external loses its last newline, as in `let text = ^command`.
+    if ($ran.stdout | describe) == string {
+        $ran.stdout | str replace --regex '\r?\n\z' ""
+    } else {
+        $ran.stdout
+    }
+}
+
 # A tool with text outputs no reader covers: each declares the pipeline that decodes it
-export def main []: nothing -> string {
-    ^wc ...(nus argv [] {})
+@usage 'nusage-forward "--help" "-h" "help" bin="wc"'
+export def --wrapped main [
+    ...rest,  # Anything else `wc` accepts
+] {
+    ^wc ...$rest
 }
 
 # List things, one per line as `name size`
@@ -62,7 +90,7 @@ export def main []: nothing -> string {
     nusage-decode "lines | parse \"{name} {size}\""
 }'
 export def "wc ls" []: nothing -> table<name: string, size: filesize> {
-    ^wc ls ...(nus argv [] {}) | lines | parse "{name} {size}" | into filesize size
+    nus output wc { ^wc ls ...(nus argv [] {}) } | lines | parse "{name} {size}" | into filesize size
 }
 
 # Disk use, one per line as `size path`
@@ -70,5 +98,5 @@ export def "wc ls" []: nothing -> table<name: string, size: filesize> {
         nusage-decode "detect columns --no-headers | rename size path"
     }'
 export def "wc du" []: nothing -> table<size: filesize, path: string> {
-    ^wc du ...(nus argv [] {}) | detect columns --no-headers | rename size path | into filesize size
+    nus output wc { ^wc du ...(nus argv [] {}) } | detect columns --no-headers | rename size path | into filesize size
 }

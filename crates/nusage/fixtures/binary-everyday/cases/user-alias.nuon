@@ -1,0 +1,7 @@
+# An alias from the user's own config, with a flag that only it knows. A flag of the root
+# stays where the caller put it, and a global one is the same anywhere.
+{
+    cmd: [],
+    invoke: "repo mine -p --stat=full a.txt -R there",
+    argv: [--repository, there, mine, -p, "--stat=full", a.txt],
+}

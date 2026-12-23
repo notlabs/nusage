@@ -957,6 +957,11 @@ fn walk_call(
         push_requirement(&mut state.requirements, req);
     }
 
+    // Its closure was walked with the arguments.
+    if ctx.prog.is_output_helper(call.decl_id) {
+        return;
+    }
+
     // If custom user `def` (local or imported module helper), traverse its body transitively.
     if let Some(bid) = decl.block_id() {
         if ctx.visiting.insert(call.decl_id) {

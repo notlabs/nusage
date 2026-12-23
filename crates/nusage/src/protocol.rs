@@ -18,7 +18,7 @@ use crate::binary::{
     err_value_expr, escape_nu_interp, needs_decoded, needs_result_helpers, ok_record,
     ok_value_expr, spec_completer,
 };
-use crate::common::{Target, attr_usage_alias, doc_of, nu_params, relative, usage_attrs};
+use crate::common::{Target, aliases, attr_usage_alias, doc_of, nu_params, relative, usage_attrs};
 
 const PROTOCOL_HELPERS: &str = include_str!("protocol-helpers.nu");
 const GRAPHQL_HELPERS: &str = include_str!("graphql-helpers.nu");
@@ -89,7 +89,9 @@ pub fn module(
     for command in &tree.commands {
         let def = wrapper(tree, proto, command)
             .map_err(|err| SyntaxError(format!("`{} {}`: {err}", tree.bin, command.path)))?;
+        let aliases = aliases(tree, command, &def.name)?;
         items.push(Item::Def(def));
+        items.extend(aliases);
     }
     Ok(Module {
         preamble: vec![attr_usage_alias()?],
@@ -111,7 +113,7 @@ fn wrapper(
         .positionals
         .iter()
         .chain(command.flags.iter())
-        .map(|param| nu_params(param, Target::Binary))
+        .map(|param| nu_params(param, Target::Service))
         .collect::<Result<Vec<_>, _>>()?
         .concat();
 

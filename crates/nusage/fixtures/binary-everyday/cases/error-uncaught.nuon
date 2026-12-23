@@ -1,0 +1,5 @@
+{
+    cmd: [log],
+    invoke: "repo log -r nope",
+    error: "`repo` exited with code 3",
+}
