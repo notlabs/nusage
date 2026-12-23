@@ -281,6 +281,23 @@ run = "echo executed > marker"
         .unwrap();
     assert!(snapshot.status.success(), "{snapshot:?}");
     std::fs::write(dir.join("task.json"), snapshot.stdout).unwrap();
+    // The name is the task with `--mise`, though without it a directory has the name first.
+    let shared = dir.join("shared/items");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("mod.nu"), "#!/usr/bin/env nus\n").unwrap();
+    std::fs::copy(dir.join("task.json"), dir.join("shared/task.json")).unwrap();
+    for op in ["model", "explain", "plan"] {
+        let mut command = isolated(env!("CARGO_BIN_EXE_nus"));
+        command
+            .current_dir(dir.join("shared"))
+            .args([op, "--mise", "--context", "task.json"])
+            .args((op == "model").then_some("--json"))
+            .arg("items");
+        let report = document(command.output().unwrap(), false);
+        if op != "plan" {
+            assert_eq!(report["task"]["name"], "report", "{op}");
+        }
+    }
     for op in ["model", "explain"] {
         let call = |saved: bool| {
             let mut command = isolated(env!("CARGO_BIN_EXE_nus"));

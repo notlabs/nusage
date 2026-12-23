@@ -1,0 +1,56 @@
+# The typed Effect client of nusage: `nus` reports as a service, and typed functions from
+# scripts. The project `nu:effect`, which is checked again whenever the nus it runs changes.
+[_.nusage.project]
+depends_add = ["cargo:nusage"]
+
+[tools]
+node = "26.15.1"
+pnpm = "12.30.1"
+
+[deps.pnpm]
+auto = true
+
+[task_config]
+cache = { enabled = true }
+
+# The modules the tests call are written as a user's are, by the command the package ships.
+# The root's `deps` keep the nus that every task here runs built from this checkout.
+[tasks.generate]
+description = "Write the report types from the JSON Schemas nus publishes, the commands from its own Usage spec, and the modules the tests call"
+usage = 'flag "--check" help="Write nothing, and fail when a module is missing or out of date, or a report type is left over"'
+cache = { enabled = false }
+run = [
+  "node scripts/reports.ts {% if usage.check %}--check{% endif %}",
+  "node scripts/cli.ts {% if usage.check %}--check{% endif %}",
+  "node src/bin.ts generate {% if usage.check %}--check{% endif %} --nus ../target/install/bin/nus --out test/generated test/scripts/laps.nu test/scripts/lookup.nu test/scripts/mix.nu test/scripts/shapes.nu test/scripts/fleet",
+]
+
+[tasks.typecheck]
+description = "Hold the client, its generated modules and its tests to their types"
+sources = ["**/*.ts", "tsconfig*.json", "package.json", "pnpm-lock.yaml", "!node_modules/**", "!dist/**"]
+outputs = []
+run = "pnpm exec tsc"
+
+[tasks.test]
+description = "Test the client against the nus built from this checkout"
+sources = [
+  "**/*.ts",
+  "test/scripts/**",
+  "tsconfig*.json",
+  "package.json",
+  "pnpm-lock.yaml",
+  "../target/install/bin/nus",
+  "!node_modules/**",
+  "!dist/**",
+]
+outputs = []
+run = "pnpm exec vitest run"
+
+# The version in package.json is a placeholder: a release sets its own before it packs.
+[tasks.pack]
+description = "Pack the archive a release carries, compiled by the package's `prepack`"
+run = "pnpm pack"
+
+[tasks.check]
+description = "Check the client: its modules are current, it typechecks, and its tests pass"
+depends = [":generate --check", ":typecheck", ":test"]

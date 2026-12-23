@@ -435,6 +435,7 @@ fn build_auth_requirements(bin: &str, auths: &[String]) -> Vec<Node> {
             Node::new("nusage-require")
                 .arg(format!("credential:{bin}"))
                 .prop("env", format!("{prefix}_TOKEN"))
+                .flag("secret")
                 .prop("help", format!("{bin} RPC authentication token")),
         );
     }
@@ -1520,7 +1521,9 @@ mod tests {
         // Overlay has `nusage-require` and `nusage-effect`.
         let overlay = out.overlay.as_deref().unwrap();
         assert!(
-            overlay.contains(r#"nusage-require "credential:orders-rpc" env="ORDERS_RPC_TOKEN""#),
+            overlay.contains(
+                r#"nusage-require "credential:orders-rpc" env="ORDERS_RPC_TOKEN" secret=#true"#
+            ),
             "{overlay}"
         );
         assert!(

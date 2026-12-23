@@ -1031,6 +1031,7 @@ fn build_auth_requirements(bin: &str, auths: &[String]) -> Vec<Node> {
             Node::new("nusage-require")
                 .arg(format!("credential:{bin}"))
                 .prop("env", format!("{prefix}_TOKEN"))
+                .flag("secret")
                 .prop("help", format!("{bin} GraphQL authentication token")),
         );
     }
@@ -2193,7 +2194,9 @@ mod tests {
         // Overlay emits `nusage-require` from `--auth` and `nusage-effect` per command.
         let overlay = out.overlay.as_deref().unwrap();
         assert!(
-            overlay.contains(r#"nusage-require "credential:library" env="LIBRARY_TOKEN""#),
+            overlay.contains(
+                r#"nusage-require "credential:library" env="LIBRARY_TOKEN" secret=#true"#
+            ),
             "{overlay}"
         );
         assert!(

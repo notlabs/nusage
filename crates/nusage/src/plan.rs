@@ -40,6 +40,8 @@ pub struct PlanOptions {
     /// Authoritative host-supplied Mise activation context (`--context` / `--context-json`).
     /// When provided, `nusage` validates target identity against it and never re-discovers Mise state.
     pub context: Option<MiseContext>,
+    /// Whether the target is a public Mise task name, whatever file shares it.
+    pub mise: bool,
 }
 
 const TASK_INFO_KEYS: &[&str] = &[
@@ -450,7 +452,7 @@ pub(crate) fn plan_with_draft_in(
         .or_else(|| context.workspace_root.clone())
         .or_else(|| context.task.as_ref().and_then(|t| t.dir.clone()));
 
-    let target_is_file = target.is_file();
+    let target_is_file = !options.mise && target.is_file();
 
     // 1. Validate identity when an explicit `MiseTaskContext` was supplied, OR resolve an active
     //    Mise task directly via Mise (`mise tasks info --json <task>`). Never fall back to private

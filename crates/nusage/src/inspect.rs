@@ -4,6 +4,9 @@ use std::path::{Path, PathBuf};
 use nusage_spec::{Diagnostic, Texts};
 use serde_json::{Value, json};
 
+/// The version of the document `nus inspect` prints, `schema_version` in `inspection.schema.json`: raised whenever a reader of the last one could misread the next.
+pub const INSPECTION_SCHEMA_VERSION: u32 = 1;
+
 /// Inspect the calls, handlers, and static diagnostics known to the same analysis the interpreter and language server use.
 ///
 /// Paths are absolute, as they are in the analysis; spans are zero-based, end-exclusive UTF-8 byte offsets in the caller.
@@ -108,6 +111,7 @@ pub(crate) fn with_context_in(
         })
         .collect();
     Ok(json!({
+        "schema_version": INSPECTION_SCHEMA_VERSION,
         "script": script,
         "calls": calls,
         "findings": findings,

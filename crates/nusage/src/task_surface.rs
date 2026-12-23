@@ -65,6 +65,19 @@ impl Surface {
         Self::named_in_env(target, supplied, cwd, env).map(Some)
     }
 
+    /// The task a report is of: one asked for with `--mise`, or one named where no file or directory is.
+    pub fn target(
+        target: &Path,
+        mise: bool,
+        supplied: Option<&MiseContext>,
+    ) -> Result<Option<Self>, Diagnostic> {
+        if mise {
+            Self::named(target, supplied).map(Some)
+        } else {
+            Self::resolve(target, supplied)
+        }
+    }
+
     /// An explicit task name takes precedence over files in the caller's directory.
     pub fn named(target: &Path, supplied: Option<&MiseContext>) -> Result<Self, Diagnostic> {
         let cwd =
@@ -154,9 +167,7 @@ impl Surface {
             need.command.words().starts_with(prefix.words())
                 || prefix.words().starts_with(need.command.words())
         });
-        let mut document = serde_json::to_value(tree).map_err(|err| {
-            Diagnostic::new(target, format!("the model does not serialize: {err}"))
-        })?;
+        let mut document = tree.document(target, self.script.is_some())?;
         document["task"] = serde_json::to_value(&self.identity).map_err(|err| {
             Diagnostic::new(target, format!("task identity does not serialize: {err}"))
         })?;

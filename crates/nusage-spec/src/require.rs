@@ -9,7 +9,7 @@
 //!
 //! ```kdl
 //! cmd "pr" {
-//!     nusage-require "credential:github" env="GH_TOKEN" help="GitHub API token"
+//!     nusage-require "env:GH_TOKEN" secret=#true help="GitHub API token"
 //!     cmd "list" {
 //!         nusage-effect "observe" authority="network"
 //!     }
@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use usage::kdl::{KdlDocument, KdlNode};
+use usage::kdl::{KdlDocument, KdlNode, KdlValue};
 
 use crate::{CommandPath, Diagnostic};
 
@@ -36,6 +36,9 @@ pub struct RequirementSpec {
     /// Optional environment variable name that satisfies this capability when supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<String>,
+    /// When `true`, the variable holds a secret, so no parameter takes its value.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secret: bool,
     /// Optional human-readable description.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub help: Option<String>,
@@ -53,6 +56,9 @@ impl RequirementSpec {
         let mut out = format!("{NODE} {:?}", self.capability);
         if let Some(env) = &self.env {
             out.push_str(&format!(" env={env:?}"));
+        }
+        if self.secret {
+            out.push_str(" secret=#true");
         }
         out
     }
@@ -274,8 +280,19 @@ fn parse_require_node(
     }
     let mut capability: Option<String> = None;
     let mut env: Option<String> = None;
+    let mut secret = false;
     let mut help: Option<String> = None;
     let mut hide = false;
+    let boolean = |name: &str, value: &KdlValue| {
+        value.as_bool().ok_or_else(|| {
+            at(
+                path,
+                file,
+                line,
+                &format!("property `{name}` must be a boolean, got `{value}`"),
+            )
+        })
+    };
 
     for entry in node.entries() {
         match entry.name() {
@@ -334,23 +351,16 @@ fn parse_require_node(
                     };
                     help = Some(val.to_string());
                 }
-                "hide" => {
-                    let Some(val) = entry.value().as_bool() else {
-                        return Err(at(
-                            path,
-                            file,
-                            line,
-                            &format!("property `hide` must be a boolean, got `{}`", entry.value()),
-                        ));
-                    };
-                    hide = val;
-                }
+                "secret" => secret = boolean("secret", entry.value())?,
+                "hide" => hide = boolean("hide", entry.value())?,
                 other => {
                     return Err(at(
                         path,
                         file,
                         line,
-                        &format!("unknown property `{other}` (expected env, help, or hide)"),
+                        &format!(
+                            "unknown property `{other}` (expected env, secret, help, or hide)"
+                        ),
                     ));
                 }
             },
@@ -361,13 +371,23 @@ fn parse_require_node(
         return Err(at(path, file, line, "missing capability name"));
     };
 
-    Ok(RequirementSpec {
+    let spec = RequirementSpec {
         capability,
         env,
+        secret,
         help,
         hide,
         line,
-    })
+    };
+    if spec.secret && spec.variable().is_none() {
+        return Err(at(
+            path,
+            file,
+            line,
+            "`secret` is about a variable, so name it with `env` or as `env:NAME`",
+        ));
+    }
+    Ok(spec)
 }
 
 fn at(path: &CommandPath, file: &Path, line: usize, what: &str) -> Diagnostic {
@@ -434,6 +454,21 @@ cmd "pr" {
     }
 
     #[test]
+    fn a_generated_definition_keeps_the_mark_of_a_secret() {
+        for (declared, secret) in [
+            (r#"nusage-require "env:KEY" secret=#true"#, true),
+            (r#"nusage-require "db" env="KEY" secret=#true"#, true),
+            (r#"nusage-require "env:KEY""#, false),
+        ] {
+            let source = format!("#!/usr/bin/env nus\n#NUSAGE {declared}\n");
+            let found = parse_script_header_requirements(&source, Path::new("s.nu")).unwrap();
+            assert_eq!(found[0].secret, secret);
+            assert_eq!(found[0].variable(), Some("KEY"));
+            assert_eq!(found[0].attr_text(), declared);
+        }
+    }
+
+    #[test]
     fn rejects_invalid_require_nodes() {
         fn line_of(text: &str) -> impl Fn(usize) -> usize + '_ {
             move |offset: usize| text[..offset.min(text.len())].matches('\n').count() + 1
@@ -442,6 +477,11 @@ cmd "pr" {
             (r#"nusage-require"#, "missing capability"),
             (r#"nusage-require "has space""#, "without whitespace"),
             (r#"nusage-require "net" bogus="1""#, "unknown property"),
+            (
+                r#"nusage-require "env:KEY" secret="yes""#,
+                "must be a boolean",
+            ),
+            (r#"nusage-require "net" secret=#true"#, "name it with `env`"),
             (
                 r#"nusage-require "net"; nusage-require "net""#,
                 "more than once",
