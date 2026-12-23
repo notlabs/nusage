@@ -2,9 +2,10 @@
 //! Nushell runs the module, so without `nu` on PATH the test is skipped, except in CI, where it fails.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
-use std::path::Path;
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 /// One request as the server saw it: the request line, the headers in lower case, the body.
 #[derive(Debug)]
@@ -71,6 +72,11 @@ fn serve(replies: Vec<(u16, &'static str)>) -> (String, std::thread::JoinHandle<
 
 /// `code` run by `nu` with the petstore module in scope, pointed at `url`; the output, or `None` without a `nu` to run it.
 fn run(url: &str, code: &str) -> Option<std::process::Output> {
+    run_with(url, &[], code)
+}
+
+/// [`run`], with these variables as well.
+fn run_with(url: &str, env: &[(&str, &str)], code: &str) -> Option<std::process::Output> {
     if Command::new("nu").arg("--version").output().is_err() {
         assert!(
             std::env::var("CI").as_deref() != Ok("true"),
@@ -79,23 +85,323 @@ fn run(url: &str, code: &str) -> Option<std::process::Output> {
         eprintln!("skipped: nu is not on PATH");
         return None;
     }
-    let module = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("fixtures/http-petstore/expected/petstore.nu")
-        .canonicalize()
-        .unwrap();
-    let script = format!("use {} *\n{code}", nuon_string(&module.to_string_lossy()));
+    let script = format!(
+        "use {} *\n{code}",
+        nuon_string(&petstore().to_string_lossy())
+    );
     Some(
         Command::new("nu")
             .args(["-n", "-c", &script])
             .env("PETSTORE_URL", url)
             .env("PETSTORE_TOKEN", "s3cret")
+            .envs(env.iter().copied())
             .output()
             .unwrap(),
     )
 }
 
+fn petstore() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures/http-petstore/expected/petstore.nu")
+        .canonicalize()
+        .unwrap()
+}
+
 fn nuon_string(text: &str) -> String {
     format!("{:?}", text)
+}
+
+/// A server that reads the head of one request on each connection, then leaves the connection to the next of `answers`.
+fn answer(answers: Vec<fn(&mut TcpStream)>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for answer in answers {
+            let mut reader = BufReader::new(listener.accept().unwrap().0);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 2 {
+                line.clear();
+            }
+            answer(reader.get_mut());
+        }
+    });
+    url
+}
+
+/// The message `call` fails with, then the error as Nushell prints it, and how long the call takes, without the start of Nushell.
+fn failure(url: &str, env: &[(&str, &str)], call: &str) -> Option<(String, Duration)> {
+    let code = format!(
+        "let started = date now; try {{ {call} }} catch {{|err| print ((date now) - $started | into int); print --stderr $err.msg $err.rendered; exit 1 }}"
+    );
+    let output = run_with(url, env, &code)?;
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{message}");
+    let took = String::from_utf8(output.stdout).unwrap();
+    Some((message, Duration::from_nanos(took.trim().parse().unwrap())))
+}
+
+const PET: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 23\r\nConnection: close\r\n\r\n{\"id\": 7,\"name\": \"Kit\"}";
+
+#[test]
+fn a_request_that_gets_no_answer_fails_within_its_time_limit() {
+    // Connections wait in the backlog: the server takes the request and never answers.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let code = "petstore show-pet-by-id 9";
+    let Some((stderr, took)) = failure(&url, &[("PETSTORE_TIMEOUT", "1sec")], code) else {
+        return;
+    };
+    assert!(
+        stderr.contains(&format!(
+            "GET {url}/pets/9 failed: no complete answer within 1sec; set $env.PETSTORE_TIMEOUT"
+        )),
+        "{stderr}"
+    );
+    assert!(took >= Duration::from_secs(1), "{took:?}");
+    assert!(took < Duration::from_secs(20), "{took:?}");
+}
+
+#[test]
+fn an_answer_that_does_not_end_is_an_error_and_not_a_short_body() {
+    // The status arrives, and only the start of the body before the limit.
+    let stalled = answer(vec![|stream| {
+        stream.write_all(&PET[..PET.len() - 5]).unwrap();
+        std::thread::sleep(Duration::from_secs(60));
+    }]);
+    let code = "petstore show-pet-by-id 7";
+    let Some((stderr, _)) = failure(&stalled, &[("PETSTORE_TIMEOUT", "1sec")], code) else {
+        return;
+    };
+    assert!(
+        stderr.contains("no complete answer within 1sec"),
+        "{stderr}"
+    );
+    // The server closes the connection in the middle of the body.
+    let cut = answer(vec![|stream| {
+        stream.write_all(&PET[..PET.len() - 5]).unwrap();
+    }]);
+    let (stderr, _) = failure(&cut, &[], code).unwrap();
+    assert!(
+        stderr.contains(&format!(
+            "GET {cut}/pets/7 failed: the answer broke off after status 200"
+        )),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_lost_connection_gives_its_reason() {
+    let url = answer(vec![|_| {}]);
+    let Some((stderr, _)) = failure(&url, &[], "petstore delete-pets-pet-id 7") else {
+        return;
+    };
+    assert!(
+        stderr.contains(&format!(
+            "DELETE {url}/pets/7 failed: transport error (timeout, DNS failure, connection refused, etc.)"
+        )),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_call_can_have_a_longer_time_limit_or_none() {
+    let late: fn(&mut TcpStream) = |stream| {
+        std::thread::sleep(Duration::from_millis(1500));
+        stream.write_all(PET).unwrap();
+    };
+    let url = answer(vec![late, late, late]);
+    let code = "
+let none = with-env {PETSTORE_TIMEOUT: 0sec} { petstore show-pet-by-id 7 | get name }
+let longer = with-env {PETSTORE_TIMEOUT: 5min} { petstore show-pet-by-id 7 | get name }
+let limited = try { petstore show-pet-by-id 7 | get name } catch { 'gave up' }
+[$none $longer $limited] | str join ' '
+";
+    let Some(output) = run_with(&url, &[("PETSTORE_TIMEOUT", "1sec")], code) else {
+        return;
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stdout.trim(), "Kit Kit gave up", "{stderr}");
+}
+
+#[test]
+fn a_time_limit_that_is_no_duration_is_refused() {
+    for limit in ["soon", "-1sec", "9999999999"] {
+        let env = [("PETSTORE_TIMEOUT", limit)];
+        let code = "petstore show-pet-by-id 7";
+        let Some((stderr, _)) = failure("http://127.0.0.1:1", &env, code) else {
+            return;
+        };
+        assert!(
+            stderr.contains(&format!("$env.PETSTORE_TIMEOUT is `{limit}`")),
+            "{stderr}"
+        );
+    }
+}
+
+/// A service that takes its token in the query, with a command for each method, `<method>`, and one that sends a body, `send-<method>`.
+fn keyed(dir: &Path) -> String {
+    let mut spec = "name \"keyed\"\nbin \"keyed\"\n".to_string();
+    let mut http = "auth \"query\" name=\"api_key\"\n".to_string();
+    for method in METHODS {
+        spec += &format!("cmd \"{method}\" {{ flag \"--session <session>\"; }}\n");
+        http += &format!(
+            "cmd \"{method}\" method=\"{method}\" path=\"/pets\" {{ query \"session\" flag=\"session\"; }}\n"
+        );
+    }
+    for method in ["delete", "post", "put", "patch"] {
+        spec += &format!("cmd \"send-{method}\"\n");
+        http += &format!(
+            "cmd \"send-{method}\" method=\"{method}\" path=\"/pets\" {{ body \"application/json\"; }}\n"
+        );
+    }
+    let (spec_file, http_file) = (dir.join("keyed.usage.kdl"), dir.join("keyed.http.kdl"));
+    std::fs::write(&spec_file, spec).unwrap();
+    std::fs::write(&http_file, http).unwrap();
+    let module = dir.join("keyed.nu");
+    let text = nusage::generate_with(&spec_file, Some(&module), &[], Some(&http_file)).unwrap();
+    std::fs::write(&module, text).unwrap();
+    format!("use {} *", nuon_string(&module.to_string_lossy()))
+}
+
+const METHODS: [&str; 8] = [
+    "get", "delete", "post", "put", "patch", "head", "options", "trace",
+];
+
+#[test]
+fn every_method_has_the_time_limit_and_its_error_names_no_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let import = keyed(dir.path());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let url = format!("http://ana:passw0rd@{address}/v1");
+    let env = [
+        ("KEYED_URL", &*url),
+        ("KEYED_TOKEN", "t0ken"),
+        ("KEYED_TIMEOUT", "200ms"),
+    ];
+    let calls = METHODS
+        .map(|method| (method, format!("keyed {method} --session s3ssion")))
+        .into_iter()
+        .chain(["delete", "post", "put", "patch"].map(|method| {
+            let call = format!("{{name: s3ssion}} | keyed send-{method}");
+            (method, call)
+        }));
+    for (method, call) in calls {
+        let Some((message, _)) = failure("", &env, &format!("{import}; {call}")) else {
+            return;
+        };
+        let sent = method.to_uppercase();
+        assert!(
+            message.contains(&format!(
+                "{sent} http://***@{address}/v1/pets failed: no complete answer within 200ms"
+            )),
+            "{call}: {message}"
+        );
+        for secret in ["t0ken", "passw0rd", "s3ssion"] {
+            assert!(!message.contains(secret), "{call}: {message}");
+        }
+    }
+}
+
+#[test]
+fn a_url_that_nushell_refuses_is_named_without_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let import = keyed(dir.path());
+    for (url, shown) in [
+        ("http://localhost:notaport", "http://localhost:notaport"),
+        ("http://ana:pass/w0rd@localhost", "http://***@localhost"),
+        ("ana:passw0rd@localhost:notaport", "***@localhost:notaport"),
+    ] {
+        let env = [("KEYED_URL", url), ("KEYED_TOKEN", "t0ken")];
+        let Some((message, _)) = failure("", &env, &format!("{import}; keyed get")) else {
+            return;
+        };
+        assert!(
+            message.contains(&format!("GET {shown}/pets failed: Unsupported input: ")),
+            "{message}"
+        );
+        for secret in ["t0ken", "w0rd"] {
+            assert!(!message.contains(secret), "{message}");
+        }
+    }
+}
+
+#[test]
+fn the_error_of_a_refused_request_names_no_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let import = keyed(dir.path());
+    let address = answer(vec![|stream| {
+        stream
+            .write_all(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 4\r\nConnection: close\r\n\r\nNope",
+            )
+            .unwrap();
+    }]);
+    let url = address.replace("http://", "http://ana:passw0rd@");
+    let env = [("KEYED_URL", &*url), ("KEYED_TOKEN", "t0ken")];
+    let code = format!("{import}; keyed get --session s3ssion");
+    let Some((message, _)) = failure("", &env, &code) else {
+        return;
+    };
+    let shown = address.replace("http://", "http://***@");
+    assert!(
+        message.contains(&format!("GET {shown}/pets answered 403\nNope\n")),
+        "{message}"
+    );
+    for secret in ["t0ken", "passw0rd", "s3ssion"] {
+        assert!(!message.contains(secret), "{message}");
+    }
+}
+
+/// Nushell asks for a compressed body, and finds none where the server names the encoding but the answer has no body.
+#[test]
+fn an_answer_without_a_body_is_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let import = keyed(dir.path());
+    let url = answer(vec![
+        |stream| {
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 20\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        },
+        |stream| {
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        },
+        |stream| {
+            stream
+                .write_all(b"HTTP/1.1 304 Not Modified\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        },
+    ]);
+    let code = format!("{import}; [(keyed head) (keyed delete) (keyed get)] | to nuon");
+    let Some(output) = run_with("", &[("KEYED_URL", &url)], &code) else {
+        return;
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.trim(), r#"["", "", ""]"#, "{stderr}");
+}
+
+#[test]
+fn the_time_limit_is_a_duration_or_seconds() {
+    let module = petstore();
+    let code = format!(
+        "source {}
+let given = [null, '', 45, ' 45 ', 1.5, '1e2', '2min', 1min, 0, '0sec']
+$given | each --keep-empty {{|limit| with-env {{PETSTORE_TIMEOUT: $limit}} {{ nus timeout petstore }} }} | to nuon",
+        nuon_string(&module.to_string_lossy())
+    );
+    let Some(output) = run_with("", &[], &code) else {
+        return;
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let limits = "[30sec, 30sec, 45sec, 45sec, 1500ms, 100sec, 2min, 1min, null, null]";
+    let read = |text: &str| nuon::from_nuon(text, None).unwrap();
+    assert_eq!(read(&stdout), read(limits), "{stderr}");
 }
 
 #[test]
