@@ -2,7 +2,7 @@ name: platforms
 
 # Tests a pull request on the platforms it has a label for: `windows`, `macos` or `arm`.
 # `ci` runs on Linux x86_64 only, and so does the build of a prerelease, unless a pull request
-# in it has the label (see release.yml). Releases have no macOS build for now.
+# in it has the label (see release.yml).
 # `gh workflow run platforms --ref <branch> -f platform=<label>` checks a branch without one.
 #
 # It is not part of `ci` because a label has to start it, and a workflow has one set of
