@@ -1085,7 +1085,7 @@ impl<'a> Writer<'a> {
                 Stmt::Let {
                     name: Ident::new("__nus_mise")?,
                     value: Expr::Raw(
-                        "(if (which \"nus mise-context\" | where type == plugin | is-not-empty) { nus mise-context } else { ^nus mise-context | from json --strict })".into(),
+                        "(if (plugin list --engine | any {|p| \"nus mise-context\" in $p.commands.name }) { nus mise-context } else { ^nus mise-context | from json --strict })".into(),
                     ),
                 },
             );

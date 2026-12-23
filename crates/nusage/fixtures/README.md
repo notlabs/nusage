@@ -5,7 +5,7 @@ Each directory holds a source (`script.nu`, a `<bin>/` tree, or `<bin>.usage.kdl
 A binary module completes through the `usage` CLI, so its completion checks need it on `PATH`.
 
 A script case is `{argv, invoke?, usage, output?, printed?, complete?}`: `argv` is what the interpreter receives, as `nus <script> ...argv` parses it; `invoke` the Nushell spelling when it differs; `usage` the record the script must see; `output` what the command returns when that is not the record; `printed` what it prints before returning it; `complete` a line and the completions expected at its end.
-A binary case is `{cmd, complete?, invoke?, argv?, stdout?, output?, error?}`: `invoke` is a call run with the fixture's `fake/<bin>` on `PATH`, a stand-in that records the argv it received, compared with `argv`, and prints `stdout`; `output` is what the call returns, or `error` text the failure must mention.
+A binary case is `{cmd, complete?, invoke?, interactive?, argv?, stdout?, output?, error?}`: `invoke` is a call run with the fixture's `fake/<bin>` on `PATH`, a stand-in that records the argv it received, compared with `argv`, and prints `stdout`; `output` is what the call returns, or `error` text the failure must mention. `interactive` runs it in an interactive Nushell, as at a prompt.
 
 The `$usage` record is `{cmd, args, flags}`. `cmd` is the subcommand path, `[]` at the root.
 `args` and `flags` are keyed by the usage name in `snake_case`, and every declared name is present: an absent switch is `false`, an absent value or optional positional `null`, an absent variadic or repeatable flag `[]`, an absent count `0`, a declared default applied.

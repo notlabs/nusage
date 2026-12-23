@@ -1,0 +1,9 @@
+# At a prompt a call decodes its output as in a script.
+{
+    cmd: [log],
+    interactive: true,
+    invoke: "repo log -r main",
+    argv: [log, --json, --revision, main],
+    stdout: "{\"id\": \"a1\"}",
+    output: {id: a1},
+}

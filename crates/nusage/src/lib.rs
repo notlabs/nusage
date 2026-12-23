@@ -16,6 +16,7 @@ mod common;
 mod conform;
 mod explain;
 pub mod extract;
+mod granted;
 mod http;
 mod inspect;
 mod interpret;
@@ -244,6 +245,11 @@ pub fn check_script_with_context(
         if let Err(diag) = check_script_file(target, specs, &nu_lib_dirs, spec_context) {
             failures.push(diag);
         }
+    }
+
+    // Supplied facts stand for the host, so Mise isn't asked.
+    if spec_context.is_none_or(SpecContext::is_empty) {
+        failures.extend(granted::check(&abs));
     }
 
     match failures.len() {

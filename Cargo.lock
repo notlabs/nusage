@@ -3296,6 +3296,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "nu-cmd-extra"
+version = "0.118.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4914c2a4b033aa5753403ee05955215965676e34837019f8b7e577a9e15f85d"
+dependencies = [
+ "fancy-regex 0.21.0",
+ "heck",
+ "itertools 0.15.0",
+ "mime",
+ "nu-ansi-term",
+ "nu-cmd-base",
+ "nu-engine",
+ "nu-heavy-utils",
+ "nu-pretty-hex",
+ "nu-protocol",
+ "nu-utils",
+ "num-traits",
+ "quote",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "v_htmlescape",
+]
+
+[[package]]
 name = "nu-cmd-lang"
 version = "0.118.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3705,6 +3730,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nu-std"
+version = "0.118.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3f6ecfbd7ed6a24c795b690fc32298526d21f0f56cd06d80aa7014ffde9dbde"
+dependencies = [
+ "log",
+ "miette 7.6.0",
+ "nu-parser",
+ "nu-protocol",
+]
+
+[[package]]
 name = "nu-system"
 version = "0.118.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3954,11 +3991,13 @@ name = "nusage-nu"
 version = "0.2.0"
 dependencies = [
  "genco",
+ "nu-cmd-extra",
  "nu-cmd-lang",
  "nu-command",
  "nu-json",
  "nu-parser",
  "nu-protocol",
+ "nu-std",
  "nu-utils",
  "nuon",
  "nusage-spec",

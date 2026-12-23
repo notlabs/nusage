@@ -68,6 +68,10 @@ jobs:
   # What this checked commit releases, and the targets built for it: the tag release-plz made,
   # or else a prerelease of the commit, tagged here with a draft release for its binaries. A
   # commit that is itself the last release's has nothing to prerelease.
+  # A release has every target. A prerelease has the targets without a label, and those whose
+  # label is on a pull request merged since the last tag, which platforms.yml compiled too.
+  # Neither has a paused target. macOS is paused because GitHub often has no runner for it, and
+  # nothing is published until every target is built. Remove `paused` to build it again.
   plan:
     needs: tag
     if: ${{ !cancelled() && needs.tag.result == 'success' }}
@@ -75,6 +79,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: write
+      # For the labels of the pull requests.
+      pull-requests: read
     outputs:
       tag: ${{ steps.plan.outputs.tag }}
       version: ${{ steps.plan.outputs.version }}
@@ -92,16 +98,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASED_TAG: ${{ needs.tag.outputs.tag }}
           SHA: ${{ github.event.workflow_run.head_sha }}
-          # Releases and prereleases build all five tier-1 platform targets.
           TARGETS: |
             [
               {"target": "x86_64-unknown-linux-gnu", "os": "ubuntu-latest", "build-tool": "cargo"},
-              {"target": "aarch64-unknown-linux-gnu", "os": "ubuntu-24.04-arm", "build-tool": "cargo"},
-              {"target": "aarch64-apple-darwin", "os": "macos-15", "build-tool": "cargo"},
-              {"target": "x86_64-apple-darwin", "os": "macos-15", "build-tool": "cargo"},
-              {"target": "x86_64-pc-windows-msvc", "os": "windows-latest", "build-tool": "cargo"}
+              {"target": "aarch64-unknown-linux-gnu", "os": "ubuntu-24.04-arm", "build-tool": "cargo", "label": "arm"},
+              {"target": "aarch64-apple-darwin", "os": "macos-15", "build-tool": "cargo", "label": "macos", "paused": true},
+              {"target": "x86_64-apple-darwin", "os": "macos-15", "build-tool": "cargo", "label": "macos", "paused": true},
+              {"target": "x86_64-pc-windows-msvc", "os": "windows-latest", "build-tool": "cargo", "label": "windows"}
             ]
         run: |
+          targets=$(jq 'map(select(.paused | not))' <<< "$TARGETS")
           if [ -n "$RELEASED_TAG" ]; then
             tag=$RELEASED_TAG
             prerelease=false
@@ -115,6 +121,15 @@ jobs:
             IFS=. read -r major minor patch <<< "${last#v}"
             tag="v$major.$minor.$((patch + 1))-dev.$count"
             prerelease=true
+            # Not only the pull request of this commit: a commit that main moved past while its
+            # checks ran got no prerelease of its own.
+            previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$SHA^")
+            labels=
+            for commit in $(git rev-list --first-parent "$previous..$SHA"); do
+              labels+=$(gh api "repos/$GITHUB_REPOSITORY/commits/$commit/pulls" --jq '.[].labels[].name')$'\n'
+            done
+            targets=$(jq --arg labels "$labels" \
+              'map(select(.label | IN(null, ($labels | split("\n")[]))))' <<< "$targets")
             # A rerun finds the tag and the release it made before, and builds again.
             if ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
               git tag "$tag" "$SHA"
@@ -129,7 +144,7 @@ jobs:
             echo "tag=$tag"
             echo "version=${tag#v}"
             echo "prerelease=$prerelease"
-            echo "matrix=$(jq -c . <<< "$TARGETS")"
+            echo "matrix=$(jq -c . <<< "$targets")"
           } >> "$GITHUB_OUTPUT"
 
   assets:
@@ -204,7 +219,8 @@ jobs:
           subject-path: ${{ steps.upload.outputs.tar || steps.upload.outputs.zip }}
 
   # The typed Effect client, packed from the same commit: an archive that npm, pnpm and the
-  # others install by its URL.
+  # others install by its URL. It has a release of its own, since on a platform without a build
+  # Mise would install any other archive in the release as `nus`.
   client:
     needs: plan
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.tag != '' }}
@@ -245,19 +261,27 @@ jobs:
         env:
           VERSION: ${{ needs.plan.outputs.version }}
       - run: mise run --skip-tools //effect:pack
-      - run: gh release upload "$TAG" effect/notlabs-nusage-*.tgz --repo "$GITHUB_REPOSITORY" --clobber
+      # Not the repository's latest release, which stays the one of `nus`. A rerun finds the
+      # release it made before.
+      - run: |
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$(git rev-parse HEAD)" \
+              --latest=false --prerelease="$PRERELEASE" --title "client $VERSION" \
+              --notes "The Effect client for nus $VERSION."
+          fi
+          gh release upload "$TAG" effect/notlabs-nusage-*.tgz --repo "$GITHUB_REPOSITORY" --clobber
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.plan.outputs.tag }}
+          TAG: client/${{ needs.plan.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          PRERELEASE: ${{ needs.plan.outputs.prerelease }}
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         if: ${{ !github.event.repository.private }}
         with:
           subject-path: effect/notlabs-nusage-*.tgz
 
-  # A client that fails does not hold the binaries back: its job, run again, adds the archive to
-  # the published release.
   publish:
-    needs: [plan, assets, client]
+    needs: [plan, assets]
     if: ${{ !cancelled() && needs.assets.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5

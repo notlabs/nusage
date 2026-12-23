@@ -97,15 +97,24 @@ pub(crate) fn resolve_in_env(
         }
         return Ok(task.clone());
     }
-    query_with_usage_in(target, dir, &[], env).map(|(task, _)| task)
+    query_in(target, dir, &[], env).map(|found| found.task)
 }
 
-pub(crate) fn query_with_usage_in(
+/// A task as Mise resolves it, with what `mise run` needs to know beyond its context.
+pub(crate) struct Resolved {
+    pub task: MiseTaskContext,
+    /// Its `usage` as written, before Mise parses it.
+    pub usage: Option<String>,
+    /// Whether it has an artifact cache, from which Mise prints its output again.
+    pub cached: bool,
+}
+
+pub(crate) fn query_in(
     target: &Path,
     dir: &Path,
     context: &[&str],
     env: Option<&std::collections::BTreeMap<String, String>>,
-) -> Result<(MiseTaskContext, Option<String>), Diagnostic> {
+) -> Result<Resolved, Diagnostic> {
     let name = task_name(target)?;
     let mut cmd = std::process::Command::new("mise");
     cmd.args(context)
@@ -142,13 +151,18 @@ pub(crate) fn query_with_usage_in(
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned);
+    let cached = raw["cache"]["enabled"] == true;
     let task: MiseTaskContext = serde_json::from_value(raw).map_err(|e| {
         Diagnostic::new(
             target,
             format!("invalid `mise tasks info --json` output: {e}"),
         )
     })?;
-    Ok((task, usage))
+    Ok(Resolved {
+        task,
+        usage,
+        cached,
+    })
 }
 
 pub(crate) fn activate(context: &mut MiseContext, task: MiseTaskContext) {
@@ -210,10 +224,20 @@ pub(crate) fn config_root(source: &Path) -> Option<&Path> {
     None
 }
 
+/// A task's `file` without a leading `{{config_root}}/`, which Mise's JSON has as it is written.
+/// A relative `file` is relative to that directory anyway.
+pub(crate) fn in_config_root(file: &Path) -> &Path {
+    let below = file.to_str().and_then(|text| {
+        let (variable, rest) = text.strip_prefix("{{")?.split_once("}}")?;
+        (variable.trim() == "config_root").then(|| rest.trim_start_matches(['/', '\\']))
+    });
+    below.map_or(file, Path::new)
+}
+
 pub(crate) fn backing(task: &MiseTaskContext, base: &Path) -> Option<PathBuf> {
-    let file = task.file.as_ref()?;
+    let file = in_config_root(task.file.as_ref()?);
     if file.is_absolute() {
-        return Some(std::path::absolute(file).unwrap_or_else(|_| file.clone()));
+        return Some(std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf()));
     }
     let source_direct = task.source.as_deref().and_then(|source| {
         let source_path = Path::new(source);

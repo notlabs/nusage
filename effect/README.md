@@ -7,10 +7,10 @@ It needs `nus` on `PATH`, Node 22.19 or later, and Effect 4.
 
 ## Install
 
-Every nusage release carries the package as an archive. Take the one of the `nus` you run:
+Every version of `nus` has an archive of the package. Take the one of the `nus` you run:
 
 ```sh
-npm install https://github.com/notlabs/nusage/releases/download/v<version>/notlabs-nusage-<version>.tgz
+npm install https://github.com/notlabs/nusage/releases/download/client/v<version>/notlabs-nusage-<version>.tgz
 npm install effect @effect/platform-node
 ```
 
@@ -65,6 +65,7 @@ lookup({ id: "a2" }).pipe(
 | Crashes, or is killed | Dies with `ScriptCrash` |
 
 Interrupting the function stops the script and what it started.
+On Windows they are killed at once, without the time to clean up that a signal gives them elsewhere.
 
 A duration is an Effect `Duration`, whichever unit its JSON Schema names. A file size is a number of bytes, and a date a string.
 
@@ -102,7 +103,7 @@ nus.plan({ script: "deploy.nu" }, { args: ["eu"] }, { capability: ["env:DEPLOY_K
 ```
 
 Input that a script would refuse is a successful `explain` with `valid: false`, not a failure.
-Drafts and contexts, which can hold secrets, reach `nus` in files only their owner can read, never on its command line. Words given as `args` and other options do appear there.
+Drafts and contexts, which can hold secrets, reach `nus` in files only their owner can read, never on its command line. On Windows, whoever can read your temporary folder can read them. Words given as `args` and other options do appear there.
 The arguments of a script that runs do too. A script reads its secrets from `$env`. A Mise task lists them in its `secrets`, and a script that runs without Mise declares each as `nusage-require "env:NAME" secret=#true`.
 
 ## Limits

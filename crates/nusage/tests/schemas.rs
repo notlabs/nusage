@@ -492,6 +492,15 @@ file = "pipe.nu"
 [tasks.err_task]
 file = "err.nu"
 
+[tasks.cached_task]
+usage = 'output "json" framing="json" default=#true'
+run = 'echo "{}"'
+sources = ["mise.toml"]
+cache = { enabled = true }
+
+[tasks.facade]
+depends = ["cached_task"]
+
 [tasks.plain_task]
 usage = 'output "text" default=#true'
 run = 'echo plain'
@@ -540,6 +549,17 @@ run = 'echo plain'
     let err_plan = run_mise_output(&["err_task"]);
     assert_eq!(err_plan["format"], "json");
     assert_eq!(err_plan["typed_errors"], true);
+
+    // The plan names the task that prints, which for a facade is not the one asked for.
+    assert_eq!(json_plan["task"], "json_task");
+    assert_eq!(json_plan["cached"], false);
+    assert!(json_plan["report"].is_null());
+    let facade = run_mise_output(&["facade"]);
+    assert_eq!(facade["task"], "cached_task");
+    assert_eq!(facade["cached"], true);
+    let uncached = run_mise_output(&["--task-cache=off", "--report-file", "r.json", "facade"]);
+    assert_eq!(uncached["cached"], false);
+    assert!(uncached["report"].as_str().unwrap().ends_with("r.json"));
 
     assert!(run_mise_output(&["plain_task"]).is_null());
     assert!(run_mise_output(&["--dry-run", "json_task"]).is_null());

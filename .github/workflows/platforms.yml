@@ -1,17 +1,27 @@
-name: windows
+name: platforms
 
-# Compiles a pull request on Windows. `ci` runs on Linux only, so without this the first
-# Windows build is the release's, after the merge. It takes a runner for minutes, so only a pull
-# request with the `windows` label gets it. `gh workflow run windows --ref <branch>` checks a
-# branch without one.
+# Compiles a pull request on the platforms it has a label for: `windows`, `macos` or `arm`.
+# `ci` runs on Linux x86_64 only, and so does the build of a prerelease, unless a pull request
+# in it has the label (see release.yml). Releases have no macOS build for now, so `macos` only
+# compiles.
+# `gh workflow run platforms --ref <branch> -f platform=<label>` checks a branch without one.
+#
+# It is not part of `ci` because a label has to start it, and a workflow has one set of
+# triggers: any label would then cancel and restart the checks on Linux.
 on:
   pull_request:
     types: [opened, reopened, synchronize, labeled]
   workflow_dispatch:
+    inputs:
+      platform:
+        description: The platform to compile on
+        type: choice
+        required: true
+        options: [windows, macos, arm]
 
 permissions: {}
 
-# As in the release's Windows build, which this stands in for.
+# As in the release's builds, which these stand in for.
 env:
   MBX_DISABLE: "1"
   MISE_TASK_CACHE: "off"
@@ -25,7 +35,7 @@ jobs:
   windows:
     # Adding another label to a pull request that already has this one starts nothing.
     if: >-
-      github.event_name == 'workflow_dispatch' ||
+      inputs.platform == 'windows' ||
       (contains(github.event.pull_request.labels.*.name, 'windows') &&
       (github.event.action != 'labeled' || github.event.label.name == 'windows'))
     concurrency:
@@ -35,7 +45,7 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
-    steps:
+    steps: &compile
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -62,3 +72,31 @@ jobs:
         run: echo "::add-matcher::.github/matchers/rust.json"
       - shell: bash
         run: cargo check --locked --workspace --all-targets
+
+  macos:
+    if: >-
+      inputs.platform == 'macos' ||
+      (contains(github.event.pull_request.labels.*.name, 'macos') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'macos'))
+    concurrency:
+      group: macos-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: macos-15
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps: *compile
+
+  arm:
+    if: >-
+      inputs.platform == 'arm' ||
+      (contains(github.event.pull_request.labels.*.name, 'arm') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'arm'))
+    concurrency:
+      group: arm-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps: *compile

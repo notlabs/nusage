@@ -130,10 +130,14 @@ A script that also runs without Mise marks the requirement with `secret=#true` i
 
 A parameter with a secret as its `env=` is an error, because other users of the machine can list the values of parameters while a script runs.
 `nus` takes these variables for secrets: a key in `#MISE secrets=[…]`, one marked `secret=#true`, and one that `#MISE env=` composes from a secret, encrypts with age or marks `redact = true`.
+A script can't show the secrets that a task gets in `mise.toml`.
+`nus check` asks Mise for them if a parameter reads a variable, and without Mise it skips this.
 A parameter can take a variable that is only required, as with `nusage-require "env:REGION"`.
 
 `nus plan` lists every requirement, including those of called scripts, without running the script.
 Pass `--capability env:CATALOG_TOKEN` to mark one as supplied.
+The plan of a Mise task, as in `nus plan --mise deploy`, counts the secrets Mise grants it as supplied.
+The plan of the same script as a file doesn't.
 
 ### Inspect an invocation
 
@@ -297,7 +301,30 @@ A dependencies-only task can bind successfully while its execution graph remains
 In a `nus` script or a shell with `nus activate nu`, a single `mise run` can return structured data directly.
 For a catalog declaring a selectable YAML output, use `mise run catalog | where kind == setting`.
 The wrapper respects explicit formats, asks Usage to check any added selector and lets Mise run the graph once.
-Untyped tasks and multi-task invocations pass through. Use `^mise run` for raw output.
+Untyped tasks, text outputs and multi-task invocations pass through. Use `^mise run` for raw output.
+
+When a call gives no result, it fails and `$err.details.code` says why:
+
+| Code | Meaning |
+| --- | --- |
+| `nus::exit::23` | The run failed with exit code 23. `$err.msg` is what it printed to stderr, which also shows while it runs |
+| `nus::mise::skipped` | Mise skipped the task, for example because its outputs are up to date |
+| `nus::mise::no_output` | The task printed nothing |
+| `nus::mise::unreadable` | The output can't be read, and Mise also ran other tasks |
+
+- Mise prints the stdout of a task and its dependencies together.
+  Mixed JSON, NUON or XML can't be read, which is an error.
+  **Mixed YAML, TOML or rows can be read, so the result silently includes the dependency's data.**
+  A task that prints nothing also returns what its dependency printed.
+  Let the dependency print to stderr, or give it `silent = "stdout"`.
+  If the dependencies already ran, `mise run --skip-deps` runs only the task itself.
+  For YAML and TOML, a declared schema with `"additionalProperties": false` turns the mix into an error.
+- A skipped task with `cache = { enabled = true }`, which is experimental in Mise, returns the result of its last run.
+- `$err.details.code | parse "nus::exit::{code}"` reads the exit code.
+  Left uncaught, a failed run exits with 1 instead.
+- At a prompt, the task keeps the terminal for its colors and progress bars.
+  A failed run is then Nushell's own error, with `$err.exit_code`.
+  A task with declared errors can't keep the terminal, because its error arrives on stderr.
 
 ### Subcommands
 
@@ -348,7 +375,8 @@ Call them as you would call the CLI:
 - `nus check` reports a misspelled command, such as `jj stauts`, in a script.
   Write `^jj` to call a command that the spec doesn't have.
 - When a command with decoded output fails, the caught error's `msg` is what the CLI printed to stderr.
-  An uncaught one exits with 1.
+  Its `details.code` has the exit code, as in `nus::exit::23`. An uncaught one exits with 1.
+  At a prompt, the CLI keeps the terminal instead, and the error is Nushell's own.
 - A text command keeps the terminal for its colors, pager and prompts, so its error text is shown but not caught.
   The same goes for JSON Lines without a schema, which are decoded as they arrive.
 
@@ -403,7 +431,9 @@ Standalone `openapi-usage`, `graphql-usage`, `openrpc-usage`, `mcp-usage` and `p
 
 ## Nushell plugin
 
-Release archives ship `nus` and `nu_plugin_nus` together for Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`) and Windows (`x86_64`).
+Release archives ship `nus` and `nu_plugin_nus` together for Linux (`x86_64`, `aarch64`) and Windows (`x86_64`).
+Builds for macOS are paused.
+A `-dev` prerelease always has the archive for Linux `x86_64`, and the others only when a change in it was made for that platform.
 Register the companion plugin with Nushell after installation:
 
 ```sh

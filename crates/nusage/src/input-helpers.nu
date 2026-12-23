@@ -1,7 +1,7 @@
 # Validate an encoded stdin document against its declared JSON Schema before sending it to
 # the wrapped command. Schema violations always raise a Defect (`error make`), never a Result.
 def "nus encoded-strict" [doc: string, schema: string, --lines]: nothing -> string {
-    if (which "nus validate" | where type == plugin | is-not-empty) {
+    if (plugin list --engine | any {|p| "nus validate" in $p.commands.name }) {
         let findings = try {
             if $lines {
                 $doc | nus validate --schema-json $schema --lines -

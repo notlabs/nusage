@@ -21,10 +21,10 @@ const isRunning = (pid: number) => {
   }
 }
 
-/** Whether a killed group goes. Each process needs a turn on a core to exit, and then someone to reap it. */
-const isGone = Effect.fnUntraced(function*(group: number) {
-  for (let left = 200; left > 0 && isRunning(-group); left--) yield* Effect.sleep("10 millis")
-  return !isRunning(-group)
+/** Whether a killed process or group goes. Each process needs a turn on a core to exit, and then someone to reap it. */
+const isGone = Effect.fnUntraced(function*(pid: number) {
+  for (let left = 200; left > 0 && isRunning(pid); left--) yield* Effect.sleep("10 millis")
+  return !isRunning(pid)
 })
 
 describe("reports", () => {
@@ -178,7 +178,8 @@ describe("contexts and drafts", () => {
       const args = command.args.map(String)
       const files = args.flatMap((arg) => /^--(?:context|draft)=(.*)$/.exec(arg)?.[1] ?? [])
       for (const file of files) {
-        assert.strictEqual(statSync(file).mode & 0o777, 0o600)
+        // Windows has no such modes. What keeps others out there is that the temporary folder is the user's own.
+        if (process.platform !== "win32") assert.strictEqual(statSync(file).mode & 0o777, 0o600)
         assert.include(readFileSync(file, "utf8"), secret)
       }
       started.push({ args, files })
@@ -221,20 +222,24 @@ describe("observe", () => {
       Effect.gen(function*() {
         const nus = yield* Nus
         const started = yield* Deferred.make<number>()
-        const ready = yield* Deferred.make<void>()
+        const ready = yield* Deferred.make<number>()
         const observing = yield* nus.observe(watch, { args }).pipe(
           Stream.runForEach((event) =>
             event.event === "started"
               ? Deferred.succeed(started, event.pid!)
-              : Deferred.succeed(ready, undefined)
+              : event.event === "stdout"
+              ? Deferred.succeed(ready, Number(Buffer.from(event.base64, "base64").toString()))
+              : Effect.void
           ),
           Effect.forkChild
         )
-        const group = yield* Deferred.await(started)
-        yield* Deferred.await(ready)
-        assert.isTrue(isRunning(group) && isRunning(-group))
+        const script = yield* Deferred.await(started)
+        const child = yield* Deferred.await(ready)
+        // The group has all that the script started. Windows has none, so what it started is looked for there.
+        const group = process.platform === "win32" ? child : -script
+        assert.isTrue(isRunning(script) && isRunning(group))
         yield* Fiber.interrupt(observing)
-        assert.isFalse(isRunning(group), "the script is still running")
+        assert.isFalse(isRunning(script), "the script is still running")
         assert.isTrue(yield* isGone(group), "something the script started is still running")
       }).pipe(Effect.provide(layer())))
   }
