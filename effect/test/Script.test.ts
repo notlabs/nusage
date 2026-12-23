@@ -119,6 +119,22 @@ describe("a generated function", () => {
       assert.deepInclude((yield* shapes({ either: 7, extra: { a: "1" } })).flags, { either: 7, extra: { a: "1" } })
     }).pipe(Effect.provide(layer())))
 
+  it.live("passes binaries and dates inside records and lists", () =>
+    Effect.gen(function*() {
+      const given = yield* shapes(
+        { stamp: { bytes: [1, 254], on: "2026-01-02" }, days: ["2026-01-02", "2026-01-03T04:05:06Z"] },
+        { scale: 1, terms: [1] }
+      )
+      assert.isTrue("types" in given)
+      if (!("types" in given)) return
+      assert.deepInclude(given.types, { stamp: "record<bytes: binary, on: datetime>", days: "list<datetime>" })
+      assert.deepNestedInclude(given.flags, { "stamp.bytes": [1, 254] })
+
+      const failure = yield* Effect.flip(shapes({ days: ["2026-01-02, 2026-01-03"] }))
+      assert.instanceOf(failure, NusFailure)
+      assert.strictEqual(failure.reason._tag, "Rejected", failure.message)
+    }).pipe(Effect.provide(layer())))
+
   it.live("has nus refuse a flag the script does not have, and a count that is none", () =>
     Effect.gen(function*() {
       const removed = { host: "a", retries: 2 }

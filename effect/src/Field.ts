@@ -85,6 +85,9 @@ const memberFor = (value: Value, schema: Value | undefined): { readonly [key: st
   return members.find((member) => countsTime(member) === isDuration) ?? members[0] ?? {}
 }
 
+/** Whether a list has the items nus describes a binary by, which it gives no other list. */
+const areBytes = (items: Value | undefined) => isRecord(items) && items.minimum === 0 && items.maximum === 255
+
 const binary = (bytes: ReadonlyArray<Value>) =>
   `0x[${bytes.map((byte) => Number(byte).toString(16).padStart(2, "0")).join("")}]`
 
@@ -103,7 +106,9 @@ const string = (value: string) =>
 const nuon = (value: Value, schema: Value | undefined): string => {
   if (Duration.isDuration(value)) return duration(value)
   const { format, items, properties, type, "x-nu": nu } = memberFor(value, schema)
-  if (Array.isArray(value)) return `[${value.map((item) => nuon(item, items)).join(", ")}]`
+  if (Array.isArray(value)) {
+    return areBytes(items) ? binary(value) : `[${value.map((item) => nuon(item, items)).join(", ")}]`
+  }
   if (isRecord(value)) {
     return `{${
       Object.entries(value).map(([key, item]) =>
@@ -115,7 +120,8 @@ const nuon = (value: Value, schema: Value | undefined): string => {
     if (isRecord(nu)) return `${value}${String(nu.unit)}`
     return type === "number" ? float(value) : String(value)
   }
-  return typeof value === "string" && format !== "date-time" ? string(value) : String(value)
+  // Text that is no date stays a string, which nus refuses.
+  return typeof value === "string" && !(format === "date-time" && /^[\w:.+-]+$/.test(value)) ? string(value) : String(value)
 }
 
 /** One word of the command line. */
@@ -129,7 +135,6 @@ const word = (
   // Of a parameter that takes other types too, nus would read `2024` as a number.
   const mayBeOther = ty === "any" || ty.startsWith("oneof<")
   if (typeof value === "string" && (text === "typed" || !mayBeOther)) return value
-  if (ty === "binary" && Array.isArray(value)) return binary(value)
   // Of a `number`, an integer is one too, and stays what it is.
   const write = (value: Value) => ty === "number" && typeof value === "number" ? String(value) : nuon(value, schema)
   const written = write(value)

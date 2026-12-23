@@ -5,6 +5,8 @@
 #USAGE flag "--tag <t>" var=#true default="a"
 #USAGE flag ("record<x: float, label: string>")"--point <p>"
 #USAGE flag ("list<float>")"--gains <g>"
+#USAGE flag ("record<bytes: binary, on: datetime>")"--stamp <s>"
+#USAGE flag ("list<datetime>")"--days <d>"
 #USAGE flag (any)"--extra <e>"
 #USAGE flag ("oneof<int, string>")"--either <e>"
 #USAGE flag "-v --verbose" count=#true
