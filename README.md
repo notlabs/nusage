@@ -361,6 +361,32 @@ Dynamic and list completions use `usage` on PATH.
 Providers run in the current directory, so a mounted command such as `mise run` sees the project's tasks and their arguments.
 To pass flags through to a child command, spread its arguments, as in `mise run build ...[--release]`.
 
+## Packages
+
+A package is a program with the Nushell module that types it, released for Mise's `packslip:` backend.
+Install one in place of the program.
+
+```toml
+[tools]
+"packslip:github.com/notlabs/nusage/jj" = { version = "0.48.0", prerelease = true, minimum_release_age = "0s" }
+```
+
+This installs jj 0.48.0 from jj's own release, and the module made for that version.
+A script that `nus` runs then has the typed commands without an import: `jj log` returns a table, and `^jj log` prints text as before.
+An activated Nushell has them too.
+
+A package of an upstream program has versions such as `0.48.0-2`, the second release of the package for 0.48.0.
+With `prerelease = true`, `0.48.0` is the newest of them.
+Without `minimum_release_age = "0s"`, Mise passes over releases from the last 24 hours.
+
+`nus` finds a module by its command.
+If the program that PATH has first is from a package, the module is the one that the package's Packslip manifest declares as a resource of the kind `nu-module` with the name of the command.
+`NUS_MODULES` names a module by its path and comes before the installed ones, for example to try one that isn't released: `$env.NUS_MODULES = "{jj: '/path/to/jj.nu'}"`.
+
+The folders in `packages/` are the packages of this repository.
+To add one, make a folder with a `pack` task that calls `packages/pack.nu` with the module and either a script or the repository that releases the program.
+`mise run //packages/jj:pack` writes to `packages/jj/dist` what would be released.
+
 ## Spec extractors
 
 `nus extract` converts API schemas and live endpoints into canonical Usage specs, protocol sidecars, overlays and Draft 2020-12 JSON Schemas:

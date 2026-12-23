@@ -27,7 +27,7 @@ if not $usage.flags.force and ($out | path exists) and (open --raw $out | str st
     # moved by hand to its tag for the version, and is only checked.
     let dependency = $package.dependencies | get $target.crate
     let fork = ($dependency | describe) starts-with record and ([git path] | any {|key| $key in ($dependency | columns) })
-    if not $fork {
+    if not $fork and $dependency != $"=($version)" {
         ^cargo add --quiet --manifest-path $manifest $"($target.crate)@=($version)"
     }
     let resolved = ^cargo tree --quiet --manifest-path $manifest --package $target.crate --depth 0

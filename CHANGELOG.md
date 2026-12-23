@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Give a repeatable flag of a generated CLI command one value, as in `jj describe -m hello`. A list still works.
 - `nus check` reports a repeatable flag given twice, because Nushell keeps only the last value.
 - Pass `--mise` to `nus model`, `explain` and `plan` for a task that shares its name with a file, and `--context` to `nus inspect`.
+- Scripts get the typed commands of an installed package without naming its module in `NUS_MODULES`. A package is a program and its Nushell module, released with Packslip for Mise. The first is `jj`.
 
 ### Changed
 
