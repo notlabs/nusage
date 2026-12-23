@@ -240,15 +240,15 @@ fn mise_owns_execution_and_only_declared_results_are_decoded() {
         "{bad:?}"
     );
 
-    // A failing task's malformed stdout must not replace its failure. The error of a typed call
-    // has the text that was shown while the task ran, so an uncaught one shows it again.
-    for (body, shown) in [("^mise run -q failed", 1), ("mise run failed", 2)] {
+    // A failing task's malformed stdout must not replace its failure. Its text was shown while it
+    // ran, and an uncaught error doesn't show it again.
+    for body in ["^mise run -q failed", "mise run failed"] {
         let failed = run(body);
-        assert!(!failed.status.success(), "{failed:?}");
+        assert_eq!(failed.status.code(), Some(23), "{failed:?}");
         let stderr = String::from_utf8_lossy(&failed.stderr);
         assert_eq!(
             stderr.matches("task failed on purpose").count(),
-            shown,
+            1,
             "{failed:?}"
         );
         assert!(!stderr.to_lowercase().contains("yaml"), "{failed:?}");

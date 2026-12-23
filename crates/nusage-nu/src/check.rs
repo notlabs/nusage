@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use nu_protocol::ast::{Block, CellPath, Expr, Expression, PathMember, Traverse};
 use nu_protocol::engine::{EngineState, StateWorkingSet, VirtualPath};
@@ -623,11 +623,17 @@ pub struct ScriptBindings {
 
 pub fn script_bindings(source: &str) -> ScriptBindings {
     let mut working_set = StateWorkingSet::new(&ENGINE);
-    parse_bindings(&mut working_set, None, source)
+    let (block, mise) = parse_script(&mut working_set, None, source);
+    bindings(&working_set, &block, mise)
 }
 
 /// Stage the actual file so Nu resolves nested `use`, `source`, and `run` paths relative to it and active `NU_LIB_DIRS`, with attribute aliases enabled.
 pub fn script_bindings_at(path: &Path, source: &str) -> Result<ScriptBindings, SyntaxError> {
+    script_bindings_at_with_lib_dirs(path, source, &ambient_lib_dirs())
+}
+
+/// The directories `NU_LIB_DIRS` has in the environment.
+pub(crate) fn ambient_lib_dirs() -> Vec<PathBuf> {
     let mut nu_lib_dirs = Vec::new();
     if let Some(raw_dirs) = std::env::var_os("NU_LIB_DIRS") {
         for dir in std::env::split_paths(&raw_dirs) {
@@ -636,7 +642,7 @@ pub fn script_bindings_at(path: &Path, source: &str) -> Result<ScriptBindings, S
             }
         }
     }
-    script_bindings_at_with_lib_dirs(path, source, &nu_lib_dirs)
+    nu_lib_dirs
 }
 
 /// Like [`script_bindings_at`], with explicit `NU_LIB_DIRS` instead of reading the ambient environment.
@@ -645,6 +651,18 @@ pub fn script_bindings_at_with_lib_dirs(
     source: &str,
     nu_lib_dirs: &[PathBuf],
 ) -> Result<ScriptBindings, SyntaxError> {
+    staged(path, nu_lib_dirs, |working_set, file| {
+        let (block, mise) = parse_script(working_set, Some(file), source);
+        bindings(working_set, &block, mise)
+    })
+}
+
+/// Read with the script at `path` staged, which `read` gets the name of.
+pub(crate) fn staged<T>(
+    path: &Path,
+    nu_lib_dirs: &[PathBuf],
+    read: impl FnOnce(&mut StateWorkingSet<'_>, &str) -> T,
+) -> Result<T, SyntaxError> {
     let path = std::path::absolute(path).map_err(|err| SyntaxError(err.to_string()))?;
     let mut engine_state = ENGINE.clone();
     let dir = path
@@ -669,34 +687,38 @@ pub fn script_bindings_at_with_lib_dirs(
         .files
         .push(path.clone(), Span::unknown())
         .map_err(|err| SyntaxError(format!("cannot stage {}: {err}", path.display())))?;
-    Ok(parse_bindings(
-        &mut working_set,
-        Some(&path.to_string_lossy()),
-        source,
-    ))
+    Ok(read(&mut working_set, &path.to_string_lossy()))
 }
 
-fn parse_bindings(
+/// The script's block, and the `$mise` it may capture.
+pub(crate) fn parse_script(
     working_set: &mut StateWorkingSet<'_>,
     file: Option<&str>,
     source: &str,
-) -> ScriptBindings {
+) -> (Arc<Block>, VarId) {
     host_record(working_set, "usage");
     let mise = host_record(working_set, "mise");
     let full_source = format!("{ATTR_PREAMBLE}{source}");
     let block = nu_parser::parse(working_set, file, full_source.as_bytes(), false);
+    (block, mise)
+}
+
+pub(crate) fn bindings(
+    working_set: &StateWorkingSet<'_>,
+    block: &Block,
+    mise: VarId,
+) -> ScriptBindings {
     let main_decl = working_set.find_decl(b"main");
     let has_main = main_decl.is_some();
     let main_takes_arg = main_decl.is_some_and(|id| {
         let sig = working_set.get_decl(id).signature();
         !sig.required_positional.is_empty() || !sig.optional_positional.is_empty()
     });
-    let captures_mise =
-        |block: &nu_protocol::ast::Block| block.captures.iter().any(|(id, _)| *id == mise);
+    let captures_mise = |block: &Block| block.captures.iter().any(|(id, _)| *id == mise);
     ScriptBindings {
         has_main,
         main_takes_arg,
-        captures_mise: captures_mise(&block)
+        captures_mise: captures_mise(block)
             || working_set.delta.blocks.iter().any(|b| captures_mise(b)),
     }
 }
