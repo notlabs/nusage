@@ -103,7 +103,7 @@ nus.plan({ script: "deploy.nu" }, { args: ["eu"] }, { capability: ["env:DEPLOY_K
 
 Input that a script would refuse is a successful `explain` with `valid: false`, not a failure.
 Drafts and contexts, which can hold secrets, reach `nus` in files only their owner can read, never on its command line. Words given as `args` and other options do appear there.
-The arguments of a script that runs do too. A script reads its secrets from `$env`. A Mise task lists them in `#MISE secrets=[…]`, and a script that runs without Mise declares each as `nusage-require "env:NAME" secret=#true`.
+The arguments of a script that runs do too. A script reads its secrets from `$env`. A Mise task lists them in its `secrets`, and a script that runs without Mise declares each as `nusage-require "env:NAME" secret=#true`.
 
 ## Limits
 

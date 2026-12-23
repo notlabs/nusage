@@ -125,11 +125,11 @@ The variable only has to exist. nusage doesn't check that a credential works.
 Other requirements, such as `tool:git`, are not checked when the script runs.
 
 Read a secret from `$env`, as in `$env.CATALOG_TOKEN`.
-A Mise task lists its secrets in `#MISE secrets=[…]`. Mise supplies them and stops when it can't, so the script needs no `nusage-require` for them.
+A Mise task lists its secrets in `#MISE secrets=[…]`, or in `mise.toml` if it is defined there. Mise supplies them and stops when it can't, so the script needs no `nusage-require` for them.
 A script that also runs without Mise marks the requirement with `secret=#true` instead.
 
 A parameter with a secret as its `env=` is an error, because other users of the machine can list the values of parameters while a script runs.
-Besides those two, a secret is a variable that `#MISE env=` composes from one, encrypts with age or marks `redact = true`.
+`nus` takes these variables for secrets: a key in `#MISE secrets=[…]`, one marked `secret=#true`, and one that `#MISE env=` composes from a secret, encrypts with age or marks `redact = true`.
 A parameter can take a variable that is only required, as with `nusage-require "env:REGION"`.
 
 `nus plan` lists every requirement, including those of called scripts, without running the script.
