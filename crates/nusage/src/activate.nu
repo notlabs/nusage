@@ -345,7 +345,7 @@ def nus-overlays [dir: path]: nothing -> bool {
     let prompt = $dir | path join prompt.nu
     let prompt_wrapper_flag = $dir | path join prompt-has-wrapper
     let prev_has_wrapper = (try { open --raw $prompt_wrapper_flag } catch { "" }) == "1"
-    let has_plugin = (which "nus mise-output" | where type == plugin | is-not-empty)
+    let has_plugin = (plugin list --engine | any {|p| "nus mise-output" in $p.commands.name })
     let can_wrap_now = $has_plugin or ((with-env {PATH: $pstate.cur_path} {
         which --all nus | where type == external | get path.0?
     }) != null)

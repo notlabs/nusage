@@ -299,6 +299,21 @@ For a catalog declaring a selectable YAML output, use `mise run catalog | where 
 The wrapper respects explicit formats, asks Usage to check any added selector and lets Mise run the graph once.
 Untyped tasks and multi-task invocations pass through. Use `^mise run` for raw output.
 
+When a task with a declared output gives no result, the call fails and `$err.details.code` says why:
+
+| Code | Meaning |
+| --- | --- |
+| `nus::exit::23` | The run failed with exit code 23. `$err.msg` is what it printed to stderr, which also shows while it runs |
+| `nus::mise::skipped` | Mise skipped the task because its outputs are up to date |
+| `nus::mise::no_output` | The task printed nothing |
+| `nus::mise::unreadable` | The output can't be read, and Mise also ran other tasks |
+
+- Mise prints the stdout of a task and its dependencies together, so a dependency that prints makes the result unreadable.
+  Let it print to stderr, or give it `silent = "stdout"`.
+  If the dependencies already ran, `mise run --skip-deps` runs only the task itself.
+- A skipped task with `cache = { enabled = true }`, which is experimental in Mise, returns the result of its last run.
+- Left uncaught, a failed run exits with 1 instead of the task's exit code.
+
 ### Subcommands
 
 For static `cmd` declarations, export a Nu definition for each invocable path.
@@ -348,7 +363,7 @@ Call them as you would call the CLI:
 - `nus check` reports a misspelled command, such as `jj stauts`, in a script.
   Write `^jj` to call a command that the spec doesn't have.
 - When a command with decoded output fails, the caught error's `msg` is what the CLI printed to stderr.
-  An uncaught one exits with 1.
+  Its `details.code` has the exit code, as in `nus::exit::23`. An uncaught one exits with 1.
 - A text command keeps the terminal for its colors, pager and prompts, so its error text is shown but not caught.
   The same goes for JSON Lines without a schema, which are decoded as they arrive.
 

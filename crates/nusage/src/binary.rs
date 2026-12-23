@@ -23,7 +23,7 @@ use crate::common::{
 /// The fixed helpers every binary and service module carries.
 pub(crate) const HELPERS: &str = include_str!("binary-helpers.nu");
 /// The helper that runs a command whose output a wrapper decodes, so that its error is what the command printed.
-const OUTPUT_HELPERS: &str = include_str!("output-helpers.nu");
+pub(crate) const OUTPUT_HELPERS: &str = include_str!("output-helpers.nu");
 /// The helper that holds a failed decode to the output's schema, carried when a wrapper decodes a JSON document that has one.
 pub(crate) const DECODED: &str = include_str!("binary-decoded.nu");
 /// Strict schema validation helper carried when a command declaring `nusage-error` validates success or error payloads so schema mismatches always raise `Defect`.

@@ -65,7 +65,7 @@ usage = 'output "yaml" media_type="application/yaml" default=#true'
 run = 'print "["; print --stderr "task failed on purpose"; exit 23'
 "##;
 
-fn caller(dir: &Path) -> Command {
+fn caller(dir: &Path, project: &str) -> Command {
     let exe = Path::new(env!("CARGO_BIN_EXE_nus"));
     // The isolated project has no tools of its own. Use the actual Nu executable,
     // even when the parent project's PATH contains a Mise shim.
@@ -78,7 +78,7 @@ fn caller(dir: &Path) -> Command {
     let shell = serde_json::to_string(&format!(r#""{}" -n -c"#, nu.trim())).unwrap();
     fs::write(
         dir.join("mise.toml"),
-        format!("[task_config]\nshell = {shell}\n{PROJECT}"),
+        format!("[task_config]\nshell = {shell}\n{project}"),
     )
     .unwrap();
     let path = std::env::join_paths(
@@ -92,6 +92,11 @@ fn caller(dir: &Path) -> Command {
     command
         .current_dir(dir)
         .env("PATH", path)
+        // Mise writes to the home directory too, whatever its own directories are.
+        .env("HOME", dir.join("home"))
+        .env("USERPROFILE", dir.join("home"))
+        .env("MISE_DATA_DIR", dir.join("data/mise"))
+        .env("MISE_STATE_DIR", dir.join("state/mise"))
         .env("XDG_CACHE_HOME", dir.join("cache"))
         .env("XDG_CONFIG_HOME", dir.join("config"))
         .env("MISE_CONFIG_DIR", dir.join("config/mise"))
@@ -129,13 +134,16 @@ fn mise_owns_execution_and_only_declared_results_are_decoded() {
     fs::create_dir(&dir).unwrap();
     // The active alias has the same output declaration in inspection and execution.
     // Usage treats a presence-only switch as present even when spelled =false.
-    let model = caller(&dir).args(["model", "items"]).output().unwrap();
+    let model = caller(&dir, PROJECT)
+        .args(["model", "items"])
+        .output()
+        .unwrap();
     assert!(model.status.success(), "{model:?}");
     let model = nuon::from_nuon(&String::from_utf8_lossy(&model.stdout), None).unwrap();
     let model = nusage_plugin::value::to_json(&model).unwrap();
     assert_eq!(model["commands"][0]["usage"]["select"], "--format");
     assert_eq!(model["commands"][0]["structured"]["name"], "yaml");
-    let explained = caller(&dir)
+    let explained = caller(&dir, PROJECT)
         .args(["explain", "items", "--", "--force=false"])
         .output()
         .unwrap();
@@ -144,7 +152,7 @@ fn mise_owns_execution_and_only_declared_results_are_decoded() {
     assert_eq!(explained["usage"]["flags"]["force"], true, "{explained}");
     assert_eq!(explained["usage"]["flags"]["format"], "text");
     assert!(!dir.join("executions").exists());
-    let mut command = caller(&dir);
+    let mut command = caller(&dir, PROJECT);
     command.arg("caller.nu");
     let mut run = |body: &str| {
         fs::write(
@@ -232,20 +240,231 @@ fn mise_owns_execution_and_only_declared_results_are_decoded() {
         "{bad:?}"
     );
 
-    // A failing task's malformed stdout must not replace its failure.
-    let raw = run("^mise run -q failed");
-    let failed = run("mise run failed");
-    assert!(!raw.status.success(), "{raw:?}");
-    assert_eq!(failed.status.code(), raw.status.code(), "{failed:?}");
-    for output in [raw, failed] {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    // A failing task's malformed stdout must not replace its failure. The error of a typed call
+    // has the text that was shown while the task ran, so an uncaught one shows it again.
+    for (body, shown) in [("^mise run -q failed", 1), ("mise run failed", 2)] {
+        let failed = run(body);
+        assert!(!failed.status.success(), "{failed:?}");
+        let stderr = String::from_utf8_lossy(&failed.stderr);
         assert_eq!(
             stderr.matches("task failed on purpose").count(),
-            1,
-            "{output:?}"
+            shown,
+            "{failed:?}"
         );
+        assert!(!stderr.to_lowercase().contains("yaml"), "{failed:?}");
     }
     fs::remove_dir_all(dir).unwrap();
+}
+
+const RUNS: &str = r##"
+[settings]
+experimental = true
+
+[tasks.bad]
+usage = '''output ("record<ok: bool>")"json" default=#true'''
+run = '''print --stderr "disk is full"; exit 23'''
+
+[tasks.after_bad]
+depends = ["bad"]
+usage = '''output ("record<ok: bool>")"json" default=#true'''
+run = '''print "{\"ok\":true}"'''
+
+[tasks.typed]
+file = "typed.nu"
+
+[tasks.dep]
+usage = '''output ("record<dep: bool>")"json" default=#true'''
+run = '''print --stderr "dep on stderr"; print "{\"dep\":true}"'''
+
+[tasks.after_dep]
+depends = ["dep"]
+usage = '''output ("record<ok: bool>")"json" default=#true'''
+run = '''print "{\"ok\":true}"'''
+
+[tasks.quiet_dep]
+silent = "stdout"
+run = '''print "{\"dep\":true}"'''
+
+[tasks.after_quiet_dep]
+depends = ["quiet_dep"]
+usage = '''output ("record<ok: bool>")"json" default=#true'''
+run = '''print "{\"ok\":true}"'''
+
+[tasks.fresh]
+sources = ["input"]
+outputs = ["fresh.out"]
+usage = '''output ("record<ok: bool>")"json" default=#true'''
+run = '''"x" | save --force fresh.out; print "{\"ok\":true}"'''
+
+[tasks.fresh_rows]
+sources = ["input"]
+outputs = ["rows.out"]
+usage = '''output ("record<ok: bool>")"rows" framing="jsonl" default=#true'''
+run = '''"x" | save --force rows.out; print "{\"ok\":true}"'''
+
+[tasks.fresh_after_dep]
+depends = ["dep"]
+sources = ["input"]
+outputs = ["after.out"]
+usage = '''output ("record<ok: bool>")"json" default=#true'''
+run = '''"x" | save --force after.out; print "{\"ok\":true}"'''
+
+[tasks.cached]
+sources = ["input"]
+outputs = ["cached.out"]
+cache = { enabled = true }
+usage = '''output ("record<ok: bool>")"json" default=#true'''
+run = '''"x" | save --force cached.out; print "{\"ok\":true}"'''
+
+[tasks.facade]
+depends = ["fresh"]
+
+[tasks.nothing]
+usage = '''output ("record<ok: bool>")"json" default=#true'''
+run = '''print --stderr "no result"'''
+"##;
+
+/// Mise prints one stdout for all tasks of a run and nothing for a skipped one.
+/// A typed call returns the result of the task it names, or an error that a script can read.
+#[test]
+fn a_typed_call_returns_its_own_result_or_says_why_not() {
+    for tool in ["nu", "mise"] {
+        if Command::new(tool).arg("--version").output().is_err() {
+            assert!(
+                std::env::var("CI").as_deref() != Ok("true"),
+                "missing {tool}"
+            );
+            return;
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(dir.join("input"), "1").unwrap();
+    let typed = dir.join("typed.nu");
+    fs::write(
+        &typed,
+        r#"#!/usr/bin/env nus
+#USAGE output ("record<ok: bool>")"json" default=#true
+#NUSAGE nusage-error ("record<id: int>")"NotFound"
+print --stderr "typed is broken"
+exit 9
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&typed, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut command = caller(dir, RUNS);
+    command.arg("caller.nu");
+    // Each call gives its value, or what its error says.
+    let calls = |calls: &[&str]| {
+        let list: Vec<String> = calls
+            .iter()
+            .map(|call| {
+                format!(
+                    "(try {{ {call} }} catch {{|e| $\"($e.details?.code? | default none)|($e.msg)|($e.details?.help?)\" }})"
+                )
+            })
+            .collect();
+        format!(
+            "#!/usr/bin/env nus\n[{}] | to json --raw\n",
+            list.join("\n")
+        )
+    };
+    let mut run = |list: &[&str]| -> (Vec<serde_json::Value>, String) {
+        fs::write(dir.join("caller.nu"), calls(list)).unwrap();
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{list:?}: {out:?}");
+        (
+            serde_json::from_slice(&out.stdout).unwrap(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let ok = serde_json::json!({"ok": true});
+    let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_string();
+
+    // A failure has the text of the task that failed and the exit code of the run.
+    let (results, stderr) = run(&["mise run bad", "mise run after_bad"]);
+    for result in &results {
+        let result = text(result);
+        assert!(result.starts_with("nus::exit::23|disk is full"), "{result}");
+        assert!(result.ends_with("exited with code 23"), "{result}");
+    }
+    assert_eq!(stderr.matches("disk is full").count(), 2, "{stderr}");
+    // A failure that a task with declared errors does not declare has them too.
+    #[cfg(unix)]
+    {
+        let (results, _) = run(&["mise run typed"]);
+        let result = text(&results[0]);
+        assert!(
+            result.starts_with("nus::exit::9|typed is broken"),
+            "{result}"
+        );
+    }
+
+    // A dependency that prints makes the output unreadable, and the error says which one it was.
+    let (results, stderr) = run(&[
+        "mise run after_dep",
+        "mise run after_quiet_dep",
+        "mise run dep",
+    ]);
+    let mixed = text(&results[0]);
+    assert!(
+        mixed.starts_with("nus::mise::unreadable|cannot read the result of `after_dep`"),
+        "{mixed}"
+    );
+    assert!(mixed.contains("Mise also ran `dep`"), "{mixed}");
+    assert_eq!(results[1], ok);
+    assert_eq!(results[2], serde_json::json!({"dep": true}));
+    assert_eq!(stderr.matches("dep on stderr").count(), 2, "{stderr}");
+
+    // The first run of each task gives its result.
+    let (results, _) = run(&["mise run fresh", "mise run cached", "mise run fresh_rows"]);
+    assert_eq!(results[0], ok);
+    assert_eq!(results[1], ok);
+    assert_eq!(results[2], serde_json::json!([{"ok": true}]));
+    run(&["mise run fresh_after_dep"]);
+    // Mise skips the second, and prints only the cached output again.
+    let (results, _) = run(&[
+        "mise run cached",
+        "mise run fresh",
+        "mise run facade",
+        "mise run fresh_rows",
+        "mise run fresh_after_dep",
+        "mise run --report-file own.json fresh",
+        "mise run --force fresh",
+        "mise run nothing",
+    ]);
+    assert_eq!(results[0], ok);
+    for (result, task) in
+        results[1..6]
+            .iter()
+            .zip(["fresh", "fresh", "fresh_rows", "fresh_after_dep", "fresh"])
+    {
+        let result = text(result);
+        assert!(
+            result.starts_with(&format!("nus::mise::skipped|Mise skipped `{task}`")),
+            "{result}"
+        );
+    }
+    assert!(dir.join("own.json").exists());
+    assert_eq!(results[6], ok);
+    assert!(text(&results[7]).starts_with("nus::mise::no_output|`nothing`"));
+}
+
+/// `which` searches every directory of PATH for a command that is not loaded, which takes long where some are slow, as those of Windows are under WSL.
+#[test]
+fn nushell_sources_do_not_search_path_for_the_plugin() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for entry in fs::read_dir(src).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "nu") {
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(!text.contains("which \"nus "), "{}", path.display());
+        }
+    }
 }
 
 #[cfg(unix)]

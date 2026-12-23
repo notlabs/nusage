@@ -97,15 +97,24 @@ pub(crate) fn resolve_in_env(
         }
         return Ok(task.clone());
     }
-    query_with_usage_in(target, dir, &[], env).map(|(task, _)| task)
+    query_in(target, dir, &[], env).map(|found| found.task)
 }
 
-pub(crate) fn query_with_usage_in(
+/// A task as Mise resolves it, with what `mise run` needs to know beyond its context.
+pub(crate) struct Resolved {
+    pub task: MiseTaskContext,
+    /// Its `usage` as written, before Mise parses it.
+    pub usage: Option<String>,
+    /// Whether it has an artifact cache, from which Mise prints its output again.
+    pub cached: bool,
+}
+
+pub(crate) fn query_in(
     target: &Path,
     dir: &Path,
     context: &[&str],
     env: Option<&std::collections::BTreeMap<String, String>>,
-) -> Result<(MiseTaskContext, Option<String>), Diagnostic> {
+) -> Result<Resolved, Diagnostic> {
     let name = task_name(target)?;
     let mut cmd = std::process::Command::new("mise");
     cmd.args(context)
@@ -142,13 +151,18 @@ pub(crate) fn query_with_usage_in(
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned);
+    let cached = raw["cache"]["enabled"] == true;
     let task: MiseTaskContext = serde_json::from_value(raw).map_err(|e| {
         Diagnostic::new(
             target,
             format!("invalid `mise tasks info --json` output: {e}"),
         )
     })?;
-    Ok((task, usage))
+    Ok(Resolved {
+        task,
+        usage,
+        cached,
+    })
 }
 
 pub(crate) fn activate(context: &mut MiseContext, task: MiseTaskContext) {
