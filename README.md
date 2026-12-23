@@ -386,6 +386,7 @@ If the program that PATH has first is from a package, the module is the one that
 The folders in `packages/` are the packages of this repository.
 To add one, make a folder with a `pack` task that calls `packages/pack.nu` with the module and either a script or the repository that releases the program.
 `mise run //packages/jj:pack` writes to `packages/jj/dist` what would be released.
+Every day `.github/workflows/packages.yml` packs each for the newest release of its program, and releases those that changed.
 
 ## Spec extractors
 

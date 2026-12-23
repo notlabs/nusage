@@ -1,6 +1,7 @@
 # Packages for Mise's `packslip:` backend: a program, and the Nushell module that types it. A script
 # that nus runs gets the module by calling the program, `jj log`, and `^jj` is still the program.
 # Each folder here is a package, whose `pack` task writes what is released into its `dist/`.
+# `.github/workflows/packages.yml` releases a package when its program or its module has changed.
 [_.nusage.project]
 depends_add = ["cargo:nusage"]
 
