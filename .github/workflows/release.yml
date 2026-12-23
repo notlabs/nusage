@@ -68,6 +68,8 @@ jobs:
   # What this checked commit releases, and the targets built for it: the tag release-plz made,
   # or else a prerelease of the commit, tagged here with a draft release for its binaries. A
   # commit that is itself the last release's has nothing to prerelease.
+  # A release has every target. A prerelease has the targets without a label, and those whose
+  # label is on a pull request merged since the last tag, which platforms.yml compiled too.
   plan:
     needs: tag
     if: ${{ !cancelled() && needs.tag.result == 'success' }}
@@ -75,6 +77,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: write
+      # For the labels of the pull requests.
+      pull-requests: read
     outputs:
       tag: ${{ steps.plan.outputs.tag }}
       version: ${{ steps.plan.outputs.version }}
@@ -92,19 +96,19 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASED_TAG: ${{ needs.tag.outputs.tag }}
           SHA: ${{ github.event.workflow_run.head_sha }}
-          # Releases and prereleases build all five tier-1 platform targets.
           TARGETS: |
             [
               {"target": "x86_64-unknown-linux-gnu", "os": "ubuntu-latest", "build-tool": "cargo"},
-              {"target": "aarch64-unknown-linux-gnu", "os": "ubuntu-24.04-arm", "build-tool": "cargo"},
-              {"target": "aarch64-apple-darwin", "os": "macos-15", "build-tool": "cargo"},
-              {"target": "x86_64-apple-darwin", "os": "macos-15", "build-tool": "cargo"},
-              {"target": "x86_64-pc-windows-msvc", "os": "windows-latest", "build-tool": "cargo"}
+              {"target": "aarch64-unknown-linux-gnu", "os": "ubuntu-24.04-arm", "build-tool": "cargo", "label": "arm"},
+              {"target": "aarch64-apple-darwin", "os": "macos-15", "build-tool": "cargo", "label": "macos"},
+              {"target": "x86_64-apple-darwin", "os": "macos-15", "build-tool": "cargo", "label": "macos"},
+              {"target": "x86_64-pc-windows-msvc", "os": "windows-latest", "build-tool": "cargo", "label": "windows"}
             ]
         run: |
           if [ -n "$RELEASED_TAG" ]; then
             tag=$RELEASED_TAG
             prerelease=false
+            targets=$TARGETS
           else
             last=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude 'v*-*' "$SHA")
             count=$(git rev-list --count "$last..$SHA")
@@ -115,6 +119,15 @@ jobs:
             IFS=. read -r major minor patch <<< "${last#v}"
             tag="v$major.$minor.$((patch + 1))-dev.$count"
             prerelease=true
+            # Not only the pull request of this commit: a commit that main moved past while its
+            # checks ran got no prerelease of its own.
+            previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$SHA^")
+            labels=
+            for commit in $(git rev-list --first-parent "$previous..$SHA"); do
+              labels+=$(gh api "repos/$GITHUB_REPOSITORY/commits/$commit/pulls" --jq '.[].labels[].name')$'\n'
+            done
+            targets=$(jq --arg labels "$labels" \
+              'map(select(.label | IN(null, ($labels | split("\n")[]))))' <<< "$TARGETS")
             # A rerun finds the tag and the release it made before, and builds again.
             if ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
               git tag "$tag" "$SHA"
@@ -129,7 +142,7 @@ jobs:
             echo "tag=$tag"
             echo "version=${tag#v}"
             echo "prerelease=$prerelease"
-            echo "matrix=$(jq -c . <<< "$TARGETS")"
+            echo "matrix=$(jq -c . <<< "$targets")"
           } >> "$GITHUB_OUTPUT"
 
   assets:
