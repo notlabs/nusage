@@ -1315,7 +1315,7 @@ mod tests {
         );
         assert!(
             def.contains(&format!(
-                "let __nusage_raw = ($in | run {:?})",
+                "$in | run {:?} | let __nusage_raw",
                 path.to_string_lossy()
             )),
             "{def}"

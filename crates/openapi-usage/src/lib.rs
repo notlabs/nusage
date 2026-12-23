@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use nusage_spec::emit::{
-    Node, OutputBundle, first_paragraph_line as line, kebab_case as word, parse_header,
-    render_nodes as document_text,
+    Node, OutputBundle, auth_requirements, first_paragraph_line as line, kebab_case as word,
+    parse_header, render_nodes as document_text,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -264,7 +264,11 @@ pub fn transform_with_base(
         http.push(node);
     }
 
-    let mut overlay_nodes = build_auth_requirements(&bin, &auth_specs);
+    let mut overlay_nodes = auth_requirements(
+        &bin,
+        "API",
+        auth_specs.iter().map(|auth| auth.kind.as_str()),
+    );
     let mut resolver = Resolver::new(document.clone(), base_dir.map(Path::to_path_buf));
 
     let mut schemas = BTreeMap::new();
@@ -1484,43 +1488,6 @@ fn extract_auths(doc: &Document) -> Vec<AuthSpec> {
             })
         })
         .collect()
-}
-
-fn build_auth_requirements(bin: &str, auths: &[AuthSpec]) -> Vec<Node> {
-    let prefix = bin.to_ascii_uppercase().replace('-', "_");
-    let mut needs_token = false;
-    let mut needs_basic = false;
-    for auth in auths {
-        match auth.kind.as_str() {
-            "bearer" | "header" | "query" => needs_token = true,
-            "basic" => needs_basic = true,
-            _ => {}
-        }
-    }
-    let mut nodes = Vec::new();
-    if needs_token {
-        nodes.push(
-            Node::new("nusage-require")
-                .arg(format!("credential:{bin}"))
-                .prop("env", format!("{prefix}_TOKEN"))
-                .flag("secret")
-                .prop("help", format!("{bin} API authentication token")),
-        );
-    }
-    if needs_basic {
-        let cap = if needs_token {
-            format!("credential:{bin}:basic")
-        } else {
-            format!("credential:{bin}")
-        };
-        nodes.push(
-            Node::new("nusage-require")
-                .arg(cap)
-                .prop("env", format!("{prefix}_USER"))
-                .prop("help", format!("{bin} API basic authentication username")),
-        );
-    }
-    nodes
 }
 
 fn unique_command_name(base: String, method: &str, used: &mut BTreeSet<String>) -> String {

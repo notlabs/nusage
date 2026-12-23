@@ -33,7 +33,7 @@ export def "db targets" []: nothing -> list<string> {
         args: {}
         flags: {}
     }
-    let __nusage_raw = ($in | run "../mycli/db/targets.nu")
+    $in | run "../mycli/db/targets.nu" | let __nusage_raw
     (do { let __nusage_val = (if ($__nusage_raw | describe) == "string" { $__nusage_raw | from nuon } else { $__nusage_raw }); (do { let __nusage_typed: list<string> = $__nusage_val; $__nusage_typed }) })
 }
 

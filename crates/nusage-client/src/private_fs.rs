@@ -66,6 +66,8 @@ mod imp {
         .union(Mode::RWXG)
         .union(Mode::RWXO);
 
+    pub(super) const SUPPORTED: bool = true;
+
     fn io_err(kind: ErrorKind, msg: impl Into<String>) -> Error {
         Error::Io(std::io::Error::new(kind, msg.into()))
     }
@@ -680,6 +682,8 @@ mod imp {
     use super::TempFileGuard;
     use crate::Error;
 
+    pub(super) const SUPPORTED: bool = false;
+
     fn unsupported_private_fs(op: &str, path: &Path) -> Error {
         Error::Io(std::io::Error::new(
             ErrorKind::Unsupported,
@@ -728,6 +732,10 @@ mod imp {
         ))
     }
 }
+
+/// Whether private files can be made on this platform.
+/// Where not, making, writing and reading one all fail.
+pub(crate) const SUPPORTED: bool = imp::SUPPORTED;
 
 /// Ensure `dir` exists as a verified private managed directory (no symlinks, owner-only `0700` on Unix; fails closed on unsupported platforms).
 pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), Error> {

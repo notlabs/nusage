@@ -18,6 +18,6 @@ export def main [
         args: {name: $name}
         flags: {loud: $loud, times: $times}
     }
-    let __nusage_raw = ($in | run "../script.nu")
+    $in | run "../script.nu" | let __nusage_raw
     (do { let __nusage_val = (if ($__nusage_raw | describe) == "string" { $__nusage_raw | from nuon } else { $__nusage_raw }); (do { let __nusage_typed: record<cmd: list<string>, args: record<name: string>, flags: record<loud: bool, times: int>> = $__nusage_val; $__nusage_typed }) })
 }

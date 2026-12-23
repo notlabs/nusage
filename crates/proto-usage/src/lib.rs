@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 
 use nusage_client::ClientPool;
 use nusage_spec::emit::{
-    Node, OutputBundle, kebab_case, one_line, parse_headers, render_nodes, unique_name,
+    Node, OutputBundle, auth_requirements, kebab_case, one_line, parse_headers, render_nodes,
+    unique_name,
 };
 use prost::Message;
 use prost_reflect::{DescriptorPool, FieldDescriptor, FileDescriptor, Kind, MessageDescriptor};
@@ -227,7 +228,7 @@ pub fn transform_pool(pool: &DescriptorPool, options: &Options) -> Result<Transf
         }
     }
 
-    let mut overlay_nodes = build_auth_requirements(&bin, &options.auths);
+    let mut overlay_nodes = auth_requirements(&bin, "gRPC", &options.auths);
     let mut schemas = BTreeMap::new();
     let mut used_service_cmds = BTreeSet::new();
 
@@ -404,47 +405,6 @@ fn method_effect(method: &prost_reflect::MethodDescriptor) -> (&'static str, &'s
         Some(2) => ("write", "write"),
         _ => ("write", "mutate"),
     }
-}
-
-fn build_auth_requirements(bin: &str, auths: &[String]) -> Vec<Node> {
-    let prefix = bin.to_ascii_uppercase().replace('-', "_");
-    let mut nodes = Vec::new();
-    for auth in auths {
-        if let Some((kind, param)) = auth.split_once(':') {
-            if kind.eq_ignore_ascii_case("header") {
-                nodes.push(
-                    Node::new("nusage-require")
-                        .arg("credential")
-                        .prop("name", param)
-                        .prop("env", format!("{prefix}_TOKEN")),
-                );
-            }
-        } else if auth.eq_ignore_ascii_case("bearer") {
-            let env = format!("{prefix}_TOKEN");
-            nodes.push(
-                Node::new("nusage-require")
-                    .arg("credential")
-                    .prop("name", &env)
-                    .prop("env", &env),
-            );
-        } else if auth.eq_ignore_ascii_case("basic") {
-            let user_env = format!("{prefix}_USER");
-            let pass_env = format!("{prefix}_PASSWORD");
-            nodes.push(
-                Node::new("nusage-require")
-                    .arg("credential")
-                    .prop("name", &user_env)
-                    .prop("env", &user_env),
-            );
-            nodes.push(
-                Node::new("nusage-require")
-                    .arg("credential")
-                    .prop("name", &pass_env)
-                    .prop("env", &pass_env),
-            );
-        }
-    }
-    nodes
 }
 
 fn source_comment(file: &FileDescriptor, path: &[i32]) -> Option<String> {
@@ -1094,7 +1054,9 @@ mod tests {
         assert!(out.spec.contains("effect=\"read\""), "{}", out.spec);
         let overlay = out.overlay.as_deref().expect("overlay");
         assert!(
-            overlay.contains("nusage-require \"credential\" name=\"CATALOG_TOKEN\""),
+            overlay.contains(
+                r#"nusage-require "credential:catalog" env="CATALOG_TOKEN" secret=#true help="catalog gRPC authentication token""#
+            ),
             "{overlay}"
         );
         assert!(
