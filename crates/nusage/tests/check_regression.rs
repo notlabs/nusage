@@ -399,3 +399,79 @@ fn nus_check_and_inspect_share_error_and_output_diagnostics() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn nus_check_resolves_what_nu_loads_at_startup() {
+    let dir = temp_dir("startup-context");
+    let nus = env!("CARGO_BIN_EXE_nus");
+    let check = |name: &str, body: &str| {
+        let script = dir.join(name);
+        fs::write(&script, format!("#!/usr/bin/env nus\n{body}\n")).unwrap();
+        let out = Command::new(nus)
+            .arg("check")
+            .arg(&script)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // The standard library, and the commands `nu` adds from `nu-cmd-extra`.
+    for (name, body) in [
+        (
+            "std_assert.nu",
+            "use std/assert\nassert equal 1 1\nassert true",
+        ),
+        ("std_log.nu", "use std/log\nlog info \"ready\""),
+        ("std_rfc.nu", "use std-rfc/iter\n[1 2] | iter only"),
+        (
+            "format_pattern.nu",
+            "[[name size]; [a 1]] | format pattern \"{name}: {size}\"",
+        ),
+    ] {
+        let (ok, stderr) = check(name, body);
+        assert!(
+            ok,
+            "{name} runs in nu, so it must pass nus check:\n{stderr}"
+        );
+    }
+
+    // Resolving the modules must not hide mistakes in how a script uses them.
+    for (name, body) in [
+        ("std_missing.nu", "use std/no-such-module"),
+        ("std_misuse.nu", "use std/assert\nassert equal 1"),
+        ("format_misuse.nu", "[[name]; [a]] | format pattern"),
+    ] {
+        let (ok, stderr) = check(name, body);
+        assert!(!ok, "{name} must fail nus check");
+        assert!(stderr.contains("nu_parse_error"), "{stderr}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn subcommand_handlers_can_use_the_standard_library() {
+    let dir = temp_dir("std-handlers");
+    let script = dir.join("tool.nu");
+    fs::write(
+        &script,
+        "#!/usr/bin/env nus\n#USAGE subcommand_required #true\n#USAGE cmd \"show\"\nuse std/assert\nexport def show [usage: record] { assert true; \"shown\" }\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .arg(&script)
+        .arg("show")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "shown");
+
+    let _ = fs::remove_dir_all(&dir);
+}

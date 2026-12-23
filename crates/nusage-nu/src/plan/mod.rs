@@ -15,7 +15,7 @@ use nu_protocol::engine::{EngineState, StateWorkingSet};
 use nu_protocol::{DeclId, Span, Value, VarId};
 use nusage_spec::EffectKind;
 
-use crate::check::{ENGINE, host_record};
+use crate::check::{ENGINE, STD_ENGINE, host_record};
 pub use catalog::{Classification, EffectCatalog, classify_effects};
 pub use errors::{check_script_errors, check_script_errors_with_header};
 pub use outputs::{ExitReturn, ResultLiteral, collect_exit_returns};
@@ -751,7 +751,7 @@ impl<'a> ParsedProgram<'a> {
 
 /// Build an `EngineState` configured with `PWD` and `NU_LIB_DIRS` for native `use` resolution.
 pub(crate) fn build_engine(file: Option<&Path>, nu_lib_dirs: &[PathBuf]) -> EngineState {
-    let mut engine_state = ENGINE.clone();
+    let mut engine_state = STD_ENGINE.clone();
     let dir = file
         .and_then(|f| f.parent())
         .and_then(|d| std::path::absolute(d).ok())
