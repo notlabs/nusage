@@ -2,7 +2,8 @@ import { assert, describe, it } from "@effect/vitest"
 import { NodeServices } from "@effect/platform-node"
 import { Effect, FileSystem, Path, Stream } from "effect"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
-import { join } from "node:path"
+import { delimiter, join } from "node:path"
+import { pathToFileURL } from "node:url"
 import { Nus } from "@notlabs/nusage"
 import { CannotGenerate, modules } from "@notlabs/nusage/generate"
 import { command, layer, scripts } from "./support.ts"
@@ -67,7 +68,7 @@ export const call = ${name}({ id: "a1", times: 2 }).pipe(
         })
       )
 
-      const { code, output } = yield* run(join(here, "node_modules/.bin/tsc"), ["-p", directory, "--pretty", "false"])
+      const { code, output } = yield* run(process.execPath, [join(here, "node_modules/typescript/bin/tsc"), "-p", directory, "--pretty", "false"])
       assert.notStrictEqual(code, 0)
       const errors = output.split("\n").filter((line) => line.includes("error TS"))
       const files = errors.map((line) => /([\w-]+)\.ts\(/.exec(line)?.[1])
@@ -163,14 +164,14 @@ if $usage.args.name == "nobody" {
           MISE_CEILING_PATHS: path.dirname(directory),
           MISE_CONFIG_DIR: path.join(directory, "config"),
           MISE_GLOBAL_CONFIG_FILE: path.join(directory, "config/mise.toml"),
-          PATH: `${path.dirname(command)}:${process.env["PATH"]}`
+          PATH: `${path.dirname(command)}${delimiter}${process.env["PATH"]}`
         }
       })
       const out = yield* fs.makeTempDirectoryScoped({ directory: path.join(here, "test"), prefix: ".callers-" })
       const [module] = yield* Effect.provide(modules({ tasks: ["greet"], out }), inProject)
       assert.strictEqual(module?.file, "greet.ts")
       yield* fs.writeFileString(path.join(out, "greet.ts"), module!.source)
-      const { greet } = yield* Effect.promise(() => import(path.join(out, "greet.ts")))
+      const { greet } = yield* Effect.promise(() => import(pathToFileURL(path.join(out, "greet.ts")).href))
       const call = (name: string): Effect.Effect<unknown, { readonly _tag: string; readonly data?: unknown }, Nus> => greet({ name })
       yield* Effect.gen(function*() {
         assert.deepStrictEqual(yield* call("Ada"), { greeting: "Hello, Ada" })
