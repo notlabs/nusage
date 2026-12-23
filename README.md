@@ -261,7 +261,9 @@ The JSON Lines stream carries a `started` event, base64 `stdout` and `stderr` ch
 A spawn failure emits only `finished`.
 On Unix the child group gets the foreground terminal for interactive reads. Keyboard Ctrl-C goes to that group. A program can handle or ignore it, and the observer reports the program's actual exit status.
 For supervised cancellation, use `--timeout-ms` or send SIGINT or SIGTERM directly to the `nus observe` process. On Unix the group gets a brief chance to handle the signal before a forced stop.
+On Windows, both this and ending the `nus observe` process stop everything that the script started at once.
 If the event reader stalls, cancellation still stops the group. The reader must resume to receive the remaining events.
+When the script ends by itself, the programs that it left running keep running. If one still holds the script's output, the observer reads on for at most `--drain-ms`.
 If a detached process keeps a pipe open after cancellation, `finished.failure.output_incomplete` is true.
 The observer preserves each stream's bytes and leaves interpretation to the consumer.
 
