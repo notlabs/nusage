@@ -3,7 +3,7 @@
 Typed Nushell commands from usage-annotated scripts, and typed wrappers from the usage specs of binaries and services.
 The command is `nus`, and so is the shebang, `#!/usr/bin/env nus`. Early development.
 
-- `crates/`: `nus` and its crates; `nus --help` for the CLI, and each crate's documentation, `cargo doc --workspace --no-deps`, for what it is.
+- `crates/`: `nus` and its crates; `nus --help` for the CLI, with its commands grouped by what they are for, and each crate's documentation, `cargo doc --workspace --no-deps`, for what it is.
 - `effect/`: [`@notlabs/nusage`](effect/README.md), the typed Effect client: scripts as TypeScript functions, and forms for tasks.
 - `mergiraf/`: Mergiraf, the structural merge tool `jj resolve` runs here, built with patches that teach it Nushell.
 
@@ -188,6 +188,7 @@ A script's spec is its `#USAGE` header, or the hidden `.<filename>.usage.kdl` be
 Type annotations such as `arg (int)"<n>"` are kept from the header and the sidecar, not from included or mounted specs, where the value stays a string.
 
 `nus inspect script.nu | from json` gives the calls the analyzer resolves and its findings without running the script, as `crates/nusage/schemas/inspection.schema.json` describes.
+It leaves out syntax errors and undeclared `$usage` fields. Use `nus check` to find out whether a script is correct.
 It takes a `--context` file, or `--context-json`, as `nus model` does.
 
 ### Edit and resume a draft
@@ -271,7 +272,7 @@ Parsing or planning a local command works even when a sibling needs a Mise templ
 `plan --strict` reports unsupported work when a supplied value needs live task conversion or dynamic choice validation.
 
 Pass `--context-json` with `templates`, `task_types` or `mount_outputs` to supply those facts.
-For example, `nus parse --context-json '{"mount_outputs":{"list-tasks":"cmd build"}}' tool.nu -- build` supplies the output of `mount run="list-tasks"`.
+For example, `nus explain --context-json '{"mount_outputs":{"list-tasks":"cmd build"}}' tool.nu -- build` supplies the output of `mount run="list-tasks"`.
 Usage keys each output by the exact `run` string and requires all nested outputs inside a supplied spec.
 Live execution lets Usage resolve mounts along the selected path with its prefix flags.
 Whole-tree generation and `nus spec` can run providers.

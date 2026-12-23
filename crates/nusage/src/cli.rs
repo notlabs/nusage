@@ -39,47 +39,101 @@ fn mise_output_schema() -> String {
 /// The path is the calling script's, not the working directory's: `./x.nu` is the script beside it, wherever it runs from.
 /// `^./x.nu` is the plain external, which returns text.
 #[derive(Cli)]
-#[usage(name = "nus", bin = "nus", version)]
+#[usage(
+    name = "nus",
+    bin = "nus",
+    version,
+    usage = "Usage: nus <SCRIPT> [ARGS]...\n       nus <COMMAND>",
+    subcommand_help_heading = "Help"
+)]
 pub struct Nusage {
     #[usage(subcommand)]
     pub command: Commands,
 }
 
+/// Every command, in the sections `nus --help` lists them in.
+///
+/// A `help_heading` names a command's section, and the one `display_order` in a section places the section and puts its command first.
+///
+/// These names are an interface: modules already generated, extracted specs, saved shell and tool configuration, Pitchfork daemons and the planner's effect catalog all use them.
+/// So a command that is not for people is hidden, and never renamed or removed.
 #[derive(Subcommands)]
 #[usage(run)]
 pub enum Commands {
-    Generate(Generate),
-    Spec(Spec),
-    Model(Model),
-    Check(Check),
-    Overlay(Overlay),
-    MergeKdl(MergeKdl),
-    Lsp(Lsp),
+    #[usage(help_heading = "Run a script", display_order = 1)]
     Nu(Nu),
-    Activate(Activate),
-    Modules(Modules),
-    MiseContext(MiseContext),
-    MiseOutput(MiseOutput),
-    Parse(Parse),
-    Explain(Explain),
+    #[usage(help_heading = "Run a script")]
     Observe(Observe),
-    Prelude(Prelude),
+
+    #[usage(help_heading = "About a script", display_order = 2)]
+    Model(Model),
+    #[usage(help_heading = "About a script")]
+    Check(Check),
+    #[usage(help_heading = "About a script")]
     Inspect(Inspect),
-    Search(Search),
+
+    #[usage(help_heading = "About one call of a script", display_order = 3)]
+    Explain(Explain),
+    #[usage(help_heading = "About one call of a script")]
     Plan(Plan),
-    Validate(Validate),
-    SchemaValue(SchemaValue),
-    Extract(crate::extract::Extract),
-    Plugin(crate::plugin_cmd::Plugin),
-    Bridge(crate::cli_clients::Bridge),
-    Rpc(crate::cli_clients::Rpc),
-    Ws(crate::cli_clients::Ws),
+    #[usage(help_heading = "About one call of a script")]
+    Search(Search),
+
+    #[usage(help_heading = "Call another service", display_order = 4)]
     Mcp(crate::cli_clients::Mcp),
-    Proto(crate::cli_clients::Proto),
+    #[usage(help_heading = "Call another service")]
+    Rpc(crate::cli_clients::Rpc),
+    #[usage(help_heading = "Call another service")]
     Grpc(crate::cli_clients::Grpc),
+    #[usage(help_heading = "Call another service")]
+    Ws(crate::cli_clients::Ws),
+    #[usage(help_heading = "Call another service")]
+    Proto(crate::cli_clients::Proto),
+
+    #[usage(help_heading = "Make typed commands from a spec", display_order = 5)]
+    Extract(crate::extract::Extract),
+    #[usage(help_heading = "Make typed commands from a spec")]
+    Generate(Generate),
+    #[usage(help_heading = "Make typed commands from a spec")]
+    Spec(Spec),
+    #[usage(help_heading = "Make typed commands from a spec")]
+    Overlay(Overlay),
+    #[usage(help_heading = "Make typed commands from a spec")]
+    MergeKdl(MergeKdl),
+    #[usage(help_heading = "Make typed commands from a spec")]
+    Validate(Validate),
+
+    #[usage(help_heading = "Set up a shell or editor", display_order = 6)]
+    Activate(Activate),
+    #[usage(help_heading = "Set up a shell or editor")]
+    Lsp(Lsp),
+    #[usage(help_heading = "Set up a shell or editor")]
+    Plugin(crate::plugin_cmd::Plugin),
+
+    // `explain` answers this for people. This prints the record itself, with its Nushell types.
+    #[usage(hide)]
+    Parse(Parse),
+    // Called by scripts and modules that declare schemas.
+    #[usage(hide)]
+    SchemaValue(SchemaValue),
+    // For an editor or a linter to call.
+    #[usage(hide)]
+    Prelude(Prelude),
+    // Called by the Nushell activation.
+    #[usage(hide)]
+    Modules(Modules),
+    // Called by the Nushell activation.
+    #[usage(hide)]
+    MiseOutput(MiseOutput),
+    // Called by generated modules.
+    #[usage(hide)]
+    MiseContext(MiseContext),
+    // Started by Pitchfork.
+    #[usage(hide)]
+    Bridge(crate::cli_clients::Bridge),
 }
 
-/// Write the module for a script, a tree of scripts, or a usage spec of a binary
+/// Write the typed Nushell module for a script, a tree of scripts or a usage spec
 ///
 /// A script's interface is the `#USAGE` header at the top of the file.
 /// A directory's `mod.nu` is the root. A script `x.nu` declares the subcommand `x`.
@@ -152,9 +206,10 @@ impl Run for Generate {
     }
 }
 
-/// Print the assembled usage spec of a script or a tree, as KDL
+/// Print the usage spec of a script or a tree as KDL, for any usage tool
 ///
 /// The tree's per-file headers merged into one spec, which every usage tool can read.
+/// Unlike `model`, this runs the commands a `mount run=` names, since their output is part of the spec.
 #[derive(Args)]
 #[usage(output("text", framing = "text", media_type = "text/plain", default))]
 pub struct Spec {
@@ -176,7 +231,9 @@ impl Run for Spec {
     }
 }
 
-/// Print the command model of a script, tree, spec or public Mise task as NUON or JSON
+/// Show what a script accepts and returns: its commands, parameters, types and outputs
+///
+/// The command model of a script, tree, spec or public Mise task, as NUON or JSON.
 ///
 /// Each parameter carries its effective Usage declaration in `usage`.
 /// A flag's `usage.required` governs presence and `usage.arg.required` governs its value.
@@ -254,7 +311,7 @@ impl Run for Model {
     }
 }
 
-/// Check a generated module against its spec or check a script's handlers, calls and typed errors
+/// Check that a script is correct, or that a generated module matches its spec
 ///
 /// With two paths (`source` and `module`), every command the spec shows must be a definition with the spec's positionals, flags and completers, named as `generate` names them, with its description once.
 /// With one script or directory, check the header, handler coverage and signatures, calls, and typed-error (`nusage-error`) match exhaustiveness and propagation rules.
@@ -302,7 +359,7 @@ impl Run for Check {
     }
 }
 
-/// Print an overlay declaring a framed output for every command that has a switch
+/// Print an overlay that declares the output a switch such as `--json` selects
 ///
 /// For a binary whose spec declares no `output` but whose commands share a switch that selects one, such as `--json`: every command with the switch gets `output <framing> framing=<framing> select=<switch>`, so its wrapper asks for and decodes that output.
 /// Save it and pass it to `generate --overlay`; a second overlay adds the types.
@@ -336,8 +393,9 @@ impl Run for Overlay {
     }
 }
 
-/// Three-way merge Usage KDL without running commands from the specs
+/// Merge two edits of a usage spec, given their common ancestor
 ///
+/// The merge reads KDL only and runs no command a spec names.
 /// Print the result or write it to --out.
 /// Conflicting edits and invalid documents fail before writing anything, so jj can leave the file unresolved.
 #[derive(Args)]
@@ -375,7 +433,7 @@ impl Run for MergeKdl {
     }
 }
 
-/// Hold JSON documents to a JSON Schema
+/// Check JSON documents against a JSON Schema
 ///
 /// The schema is held to its metaschema first, then each document to the schema; `-` is standard input, and no document holds the schema alone.
 /// Every finding is a line, `<document>:<path>: <what>`, and any finding is exit code 1; a check that did not run, for a schema or document that cannot be read or a schema its metaschema refuses, is exit code 2.
@@ -569,7 +627,9 @@ impl InvocationInput {
     }
 }
 
-/// Explain argument tokens, origins and validation as JSON without running the script or task
+/// Show what one call would receive: each value, where it came from and what is wrong
+///
+/// The argument tokens, origins and validation, as JSON, without running the script or task.
 ///
 /// Put the draft arguments after `--`.
 /// A report can describe invalid input, so check `valid` before using `usage`.
@@ -658,7 +718,9 @@ impl Run for Explain {
     }
 }
 
-/// Execute a script, `.kdl` wrapper target, or Mise task and stream JSON Lines events.
+/// Run a script, wrapper or Mise task and stream its output as JSON Lines events
+///
+/// A wrapper is named by its `.kdl` spec file.
 ///
 /// Pass the target's arguments after `--`.
 /// The process inherits stdin unless `--stdin-null` is set. Output chunks are base64 encoded.
@@ -844,9 +906,10 @@ impl Run for Observe {
     }
 }
 
-/// Inspect a script's resolved calls and findings as JSON, without running it
+/// List the scripts a script calls and what handles each of its commands, as JSON
 ///
-/// The same analysis as the interpreter and language server.
+/// The same analysis as the interpreter and language server, without running the script.
+/// It does not say whether a script is correct: a syntax error or an undeclared `$usage` field is a finding of `check` only.
 /// Calls are resolved command shadows, not a complete dependency graph; paths are absolute and finding spans are UTF-8 byte offsets.
 /// Header and call findings remain structured data in the result.
 #[derive(Args)]
@@ -891,7 +954,9 @@ impl Run for Inspect {
     }
 }
 
-/// Statically audit effects, capability requirements, external authorities, mise tools, and `@const` purity, and partially evaluate a script into its tri-state `Analysis` and canonical residual Nushell program
+/// Show what one call would do: its effects, what it requires and the program left to run
+///
+/// Statically audits effects, capability requirements, external authorities, mise tools, and `@const` purity, and partially evaluates a script into its tri-state `Analysis` and canonical residual Nushell program.
 ///
 /// Combines Phase A (AST-based effect/requirement/authority/tool-graph audit using `.usage.kdl` `nusage-effect`, `nusage-require`, `nusage-input`, and `nusage-error` metadata) with Phase B (invocation-time partial evaluation folding concrete arguments and stripping dead branches).
 /// Put the script's concrete CLI arguments after `--`, supply structured bindings with `--args-json`, supply an explicit pipeline value (including `null`) with `--input-json`, or supply an authoritative host `MiseContext` via `--context` / `--context-json`.
@@ -1082,7 +1147,9 @@ pub(crate) fn facts(json: Option<&str>) -> Result<crate::SpecContext, String> {
         .map(|ctx| ctx.unwrap_or_default().spec_context())
 }
 
-/// Search a trusted task type's suggestions as NUON. This explicitly runs its Nu search export.
+/// List the values a task type suggests for an argument, by running its search
+///
+/// The suggestions of a trusted task type, as NUON, from its Nu `search` export.
 #[derive(Args)]
 #[usage(output("nuon", media_type = "application/nuon", default))]
 pub struct Search {
@@ -1138,7 +1205,7 @@ impl Run for Lsp {
     }
 }
 
-/// Run as `nu`, with nusage
+/// Run a script or command with `nu`'s own flags, or stand in for `nu`
 ///
 /// The arguments are Nushell's, flags included, read by Nushell's own command line.
 /// `nus nu [flags] -c <script> [-- <args>...]` and `nus nu [flags] <script.nu> [args...]` run the script as `nus <script>` does, a shebang or none, in a Nushell with those flags: `$usage` from its `#USAGE` header, `$mise` in a Mise task, and its declared input, output and errors.

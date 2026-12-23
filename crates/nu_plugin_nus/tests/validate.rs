@@ -46,7 +46,7 @@ fn the_signature_is_the_clis() {
     // The CLI's words: its positionals, its flags, its description.
     assert_eq!(
         signature.description,
-        "Hold JSON documents to a JSON Schema"
+        "Check JSON documents against a JSON Schema"
     );
     assert_eq!(signature.optional_positional[0].name, "schema");
     assert_eq!(
