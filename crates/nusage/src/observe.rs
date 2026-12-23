@@ -12,7 +12,7 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use nusage_model::{Execution, Framing, ParamKind};
-use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
+use process_wrap::tokio::{ChildWrapper, CommandWrap};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufWriter, Stdout},
@@ -22,6 +22,8 @@ use tokio::{
 
 #[cfg(unix)]
 mod terminal;
+#[cfg(windows)]
+mod windows;
 
 /// The version of the events `nus observe` prints, `schema_version` in `observe-event.schema.json`: raised whenever a reader of the last one could misread the next.
 /// `started` and `finished` carry it, so the first event always does: one that fails to start has no other.
@@ -445,13 +447,28 @@ fn cancellation(timeout_ms: Option<u64>) -> io::Result<impl Future<Output = Canc
     })
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn observe(mut command: CommandWrap, options: Options, kind: TargetKind) -> io::Result<i32> {
+fn observe(command: CommandWrap, options: Options, kind: TargetKind) -> io::Result<i32> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let observed = runtime.block_on(run_to_end(command, options, kind));
+    // On Windows a thread blocks on each read of a pipe, and dropping the runtime would wait for it.
+    // A program that the script left running can hold the pipe open for as long as it runs.
+    runtime.shutdown_background();
+    observed
+}
+
+async fn run_to_end(
+    mut command: CommandWrap,
+    options: Options,
+    kind: TargetKind,
+) -> io::Result<i32> {
     let cancel = cancellation(options.timeout_ms)?;
-    command.wrap(KillOnDrop);
+    let sink = EventSink::new();
     #[cfg(unix)]
     {
         use std::io::IsTerminal;
+        command.wrap(process_wrap::tokio::KillOnDrop);
         // Mise puts a task in a process group of its own, which no signal to the observed one reaches.
         // It does not where it leads a session, nor for a task that reads the terminal, which a new session would lose.
         let reads_terminal = !options.stdin_null && io::stdin().is_terminal();
@@ -461,9 +478,15 @@ async fn observe(mut command: CommandWrap, options: Options, kind: TargetKind) -
             command.wrap(process_wrap::tokio::ProcessGroup::leader());
         }
     }
+    // `KillOnDrop` would have the child's job stop what the script left running, too.
     #[cfg(windows)]
-    command.wrap(process_wrap::tokio::JobObject);
-    let sink = EventSink::new();
+    let _job = {
+        command.wrap(process_wrap::tokio::JobObject);
+        match windows::keep_output().and_then(|()| windows::EndsWithObserver::new()) {
+            Ok(job) => job,
+            Err(error) => return failed(sink, "spawn", error).await,
+        }
+    };
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => return failed(sink, "spawn", error).await,
@@ -507,6 +530,14 @@ async fn kill_and_wait(child: &mut dyn ChildWrapper) -> io::Result<ExitStatus> {
     if let Err(error) = child.start_kill() {
         return child.try_wait()?.ok_or(error);
     }
+    child.wait().await
+}
+
+/// Wait for the script alone.
+/// A job's own `wait` is for all that runs in it, so for what the script left running as well.
+async fn exited(child: &mut dyn ChildWrapper) -> io::Result<ExitStatus> {
+    #[cfg(windows)]
+    let child = child.inner_mut();
     child.wait().await
 }
 
@@ -554,8 +585,22 @@ async fn forward(
             break status;
         }
         let (event, bytes, total) = tokio::select! {
-            status = async { child.wait().await }, if stopped.is_none() => {
+            status = exited(child), if stopped.is_none() => {
                 stopped = Some(status?);
+                // Ctrl-C reaches the script as well on Windows, and can end it before it is seen here.
+                #[cfg(windows)]
+                {
+                    if cancelled.is_none() {
+                        cancelled = tokio::select! {
+                            biased;
+                            reason = &mut cancel => Some(reason),
+                            () = std::future::ready(()) => None,
+                        };
+                    }
+                    if cancelled.is_some() {
+                        kill_and_wait(child).await?;
+                    }
+                }
                 #[cfg(unix)]
                 {
                     terminal = None;

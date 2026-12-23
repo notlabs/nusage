@@ -824,6 +824,100 @@ fn normal_exit_with_detached_grandchild_finishes_within_drain_limit() {
     assert!(finished["failure"].is_null(), "{finished}");
 }
 
+/// A script that starts a program for half a minute, which does not hold its output, and prints that program's ID.
+#[cfg(windows)]
+const LEAVES_ONE: &str = r#"print (^powershell -NoProfile -Command "(Start-Process ping -ArgumentList '-n 30 127.0.0.1' -WindowStyle Hidden -PassThru).Id" | str trim)"#;
+
+#[cfg(windows)]
+fn runs(pid: &str) -> bool {
+    let listed = Command::new("tasklist")
+        .args(["/NH", "/FO", "CSV", "/FI", &format!("PID eq {pid}")])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&listed.stdout).contains(&format!("\"{pid}\""))
+}
+
+#[cfg(windows)]
+#[test]
+fn what_a_script_leaves_running_neither_holds_the_observer_nor_ends_with_it() {
+    use std::time::{Duration, Instant};
+    let Some((_dir, mut cmd)) = project("left", LEAVES_ONE) else {
+        return;
+    };
+    let before = Instant::now();
+    let out = cmd.arg("run.nu").output().unwrap();
+    let elapsed = before.elapsed();
+    let events = events(&out.stdout);
+    let pid = String::from_utf8(stream(&events, "stdout")).unwrap();
+    let left = runs(pid.trim());
+    let _ = Command::new("taskkill")
+        .args(["/F", "/PID", pid.trim()])
+        .output();
+    assert!(elapsed < Duration::from_secs(20), "waited: {elapsed:?}");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(events.last().unwrap()["reason"], "exited");
+    assert!(left, "stopped what the script left running");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_program_that_holds_the_output_delays_the_observer_by_the_drain_limit_alone() {
+    use std::time::{Duration, Instant};
+    let Some((_dir, mut cmd)) = project(
+        "left-pipe",
+        r#"^cmd /c "start /b ping -n 20 127.0.0.1"; print done"#,
+    ) else {
+        return;
+    };
+    let before = Instant::now();
+    let out = cmd.args(["--drain-ms", "100", "run.nu"]).output().unwrap();
+    let elapsed = before.elapsed();
+    assert!(elapsed < Duration::from_secs(12), "waited: {elapsed:?}");
+    assert!(out.status.success(), "{out:?}");
+    let events = events(&out.stdout);
+    let stdout = String::from_utf8(stream(&events, "stdout")).unwrap();
+    assert!(stdout.contains("done"), "{stdout:?}");
+    assert_eq!(events.last().unwrap()["output_incomplete"], true);
+}
+
+#[cfg(windows)]
+#[test]
+fn stopping_the_observer_stops_all_that_the_script_started() {
+    use std::{
+        io::{BufRead, BufReader},
+        thread::sleep,
+        time::Duration,
+    };
+    for kill in [true, false] {
+        let body = format!("{LEAVES_ONE}\nsleep 30sec");
+        let Some((_dir, mut cmd)) = project("stop", &body) else {
+            return;
+        };
+        let mut child = cmd
+            .args(["--timeout-ms", "12000", "run.nu"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut events = BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap());
+        let script = events.next().unwrap()["pid"].to_string();
+        let printed = events.next().unwrap();
+        let left = String::from_utf8(stream(&[printed], "stdout")).unwrap();
+        let left = left.trim();
+        assert!(runs(&script) && runs(left));
+        if kill {
+            child.kill().unwrap();
+        }
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(if kill { 1 } else { 124 }));
+        // Windows stops them on its own once the observer is gone.
+        sleep(Duration::from_secs(1));
+        assert!(!runs(&script), "the script runs on, killed: {kill}");
+        assert!(!runs(left), "what it started runs on, killed: {kill}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_slow_reader_gets_all_that_the_script_printed() {

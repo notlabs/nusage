@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use nusage_client::ClientPool;
 use nusage_client::mcp::McpTarget;
 pub use nusage_spec::emit::kebab_case;
-use nusage_spec::emit::{Node, OutputBundle, one_line, parse_headers, render_nodes, unique_name};
+use nusage_spec::emit::{
+    Node, OutputBundle, auth_requirements, one_line, parse_headers, render_nodes, unique_name,
+};
 use rmcp::model::{Prompt, Resource, ResourceTemplate, Tool, ToolAnnotations};
 use serde::Deserialize;
 use serde_json::Value;
@@ -294,7 +296,7 @@ pub fn transform(catalog: &Catalog, options: &Options) -> Result<Transformed, Er
         }
     }
 
-    let mut overlay_nodes = build_auth_requirements(&bin, &options.auths);
+    let mut overlay_nodes = auth_requirements(&bin, "MCP", &options.auths);
     let mut schemas = BTreeMap::new();
 
     for (cmd_name, tool) in tool_command_names(&catalog.tools) {
@@ -570,47 +572,6 @@ fn shell_double_quote(s: &str) -> String {
     }
     out.push('"');
     out
-}
-
-fn build_auth_requirements(bin: &str, auths: &[String]) -> Vec<Node> {
-    let prefix = bin.to_ascii_uppercase().replace('-', "_");
-    let mut nodes = Vec::new();
-    for auth in auths {
-        if let Some((kind, param)) = auth.split_once(':') {
-            if kind.eq_ignore_ascii_case("header") {
-                nodes.push(
-                    Node::new("nusage-require")
-                        .arg("credential")
-                        .prop("name", param)
-                        .prop("env", format!("{prefix}_TOKEN")),
-                );
-            }
-        } else if auth.eq_ignore_ascii_case("bearer") {
-            let env = format!("{prefix}_TOKEN");
-            nodes.push(
-                Node::new("nusage-require")
-                    .arg("credential")
-                    .prop("name", &env)
-                    .prop("env", &env),
-            );
-        } else if auth.eq_ignore_ascii_case("basic") {
-            let user_env = format!("{prefix}_USER");
-            let pass_env = format!("{prefix}_PASSWORD");
-            nodes.push(
-                Node::new("nusage-require")
-                    .arg("credential")
-                    .prop("name", &user_env)
-                    .prop("env", &user_env),
-            );
-            nodes.push(
-                Node::new("nusage-require")
-                    .arg("credential")
-                    .prop("name", &pass_env)
-                    .prop("env", &pass_env),
-            );
-        }
-    }
-    nodes
 }
 
 fn build_tool_nodes(
@@ -1462,7 +1423,9 @@ mod tests {
         // Overlay maps auth + openWorldHint/idempotentHint/readOnlyHint.
         let overlay = out.overlay.as_deref().expect("overlay");
         assert!(
-            overlay.contains("nusage-require \"credential\" name=\"BROWSER_TOKEN\""),
+            overlay.contains(
+                r#"nusage-require "credential:browser" env="BROWSER_TOKEN" secret=#true help="browser MCP authentication token""#
+            ),
             "{overlay}"
         );
         assert!(

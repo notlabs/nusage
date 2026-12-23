@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use nusage_spec::emit::{
-    Node, OutputBundle, kebab_case, one_line, parse_header, render_nodes,
+    Node, OutputBundle, auth_requirements, kebab_case, one_line, parse_header, render_nodes,
     unique_name as unique_flag_name,
 };
 use serde::Deserialize;
@@ -397,7 +397,7 @@ pub fn transform(document: &Value, options: &Options) -> Result<Transformed, Err
 
     spec_nodes.extend(tree.into_nodes());
 
-    let mut overlay_nodes = build_auth_requirements(&bin, &options.auths);
+    let mut overlay_nodes = auth_requirements(&bin, "RPC", &options.auths);
     if has_overlay_cmds {
         overlay_nodes.extend(overlay_tree.into_nodes());
     }
@@ -412,47 +412,6 @@ pub fn transform(document: &Value, options: &Options) -> Result<Transformed, Err
         errors_overlay,
         schemas,
     })
-}
-
-fn build_auth_requirements(bin: &str, auths: &[String]) -> Vec<Node> {
-    let prefix = bin.to_ascii_uppercase().replace('-', "_");
-    let mut needs_token = false;
-    let mut needs_basic = false;
-    for auth in auths {
-        let kind = auth
-            .split_once(':')
-            .map(|(k, _)| k)
-            .unwrap_or(auth.as_str());
-        match kind {
-            "bearer" | "header" | "query" => needs_token = true,
-            "basic" => needs_basic = true,
-            _ => {}
-        }
-    }
-    let mut nodes = Vec::new();
-    if needs_token {
-        nodes.push(
-            Node::new("nusage-require")
-                .arg(format!("credential:{bin}"))
-                .prop("env", format!("{prefix}_TOKEN"))
-                .flag("secret")
-                .prop("help", format!("{bin} RPC authentication token")),
-        );
-    }
-    if needs_basic {
-        let cap = if needs_token {
-            format!("credential:{bin}:basic")
-        } else {
-            format!("credential:{bin}")
-        };
-        nodes.push(
-            Node::new("nusage-require")
-                .arg(cap)
-                .prop("env", format!("{prefix}_USER"))
-                .prop("help", format!("{bin} RPC basic authentication username")),
-        );
-    }
-    nodes
 }
 
 /// Normalize `x-nusage-effect` into canonical Usage `effect=` and `(nusage-effect, authority)`.

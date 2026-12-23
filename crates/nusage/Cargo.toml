@@ -38,6 +38,10 @@ nuon.workspace = true
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32", features = ["process", "signal", "term"] }
 
+[target.'cfg(windows)'.dependencies]
+filedescriptor = "0.8"
+win32job = "2.1"
+
 [dev-dependencies]
 openapi-usage = { path = "../openapi-usage" }
 tempfile = "3"

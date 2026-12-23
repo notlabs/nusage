@@ -30,8 +30,8 @@ use crate::exchange::BridgePeer;
 use crate::jsonrpc::{Framing, Target as RpcTarget};
 use crate::mcp::McpTarget;
 use crate::private_fs::{
-    TempFileGuard, create_private_file_in_subdir, ensure_private_dir, is_verified_non_symlink_dir,
-    read_verified_private_file_in_subdir, unique_json_name,
+    self, TempFileGuard, create_private_file_in_subdir, ensure_private_dir,
+    is_verified_non_symlink_dir, read_verified_private_file_in_subdir, unique_json_name,
 };
 use crate::ws::WsKey;
 
@@ -41,7 +41,7 @@ const DEFAULT_BRIDGE_START_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SupervisorMode {
     /// Use a bridge that is already running, or have Pitchfork start one.
-    /// Fall back to the in-process pool when there is no bridge and the supervisor is not running.
+    /// Fall back to the in-process pool when there is no bridge and the supervisor is not running, or where bridges can't run.
     Auto,
     /// Like [`Self::Auto`], but fail instead of falling back.
     /// Starting, listing and closing bridges needs the supervisor to run.
@@ -61,6 +61,15 @@ impl SupervisorMode {
             "inprocess" | "in-process" | "none" | "off" | "local" => Self::InProcess,
             "pitchfork" | "always" | "require" => Self::Pitchfork,
             _ => Self::Auto,
+        }
+    }
+
+    /// The mode to go by, given whether private files can be made here, which every bridge needs.
+    /// Without them, [`Self::Auto`] keeps sessions in-process, and [`Self::Pitchfork`] is left to fail, as it was asked for.
+    pub(crate) fn given(self, private_files: bool) -> Self {
+        match self {
+            Self::Auto if !private_files => Self::InProcess,
+            mode => mode,
         }
     }
 }
@@ -361,7 +370,7 @@ impl PitchforkSupervisor {
 
     /// Resolve whether Pitchfork supervision should be used under `mode`.
     pub fn should_use(&self, mode: SupervisorMode) -> Result<bool, Error> {
-        match mode {
+        match mode.given(private_fs::SUPPORTED) {
             SupervisorMode::InProcess => Ok(false),
             SupervisorMode::Auto => Ok(self.is_available()),
             SupervisorMode::Pitchfork => {
@@ -1206,6 +1215,58 @@ fn fnv1a_hex(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_running_pitchfork_is_used_unasked_only_where_bridges_can_run() {
+        use SupervisorMode::{Auto, InProcess, Pitchfork};
+        assert_eq!(Auto.given(true), Auto);
+        assert_eq!(Auto.given(false), InProcess);
+        assert_eq!(Pitchfork.given(false), Pitchfork);
+
+        // Both succeed whatever they are asked, so also when asked whether the supervisor runs.
+        let dir = std::env::temp_dir().join(format!("nusage-unasked-{}", std::process::id()));
+        let running = if cfg!(windows) {
+            std::fs::create_dir_all(&dir).unwrap();
+            let running = dir.join("pitchfork.cmd");
+            std::fs::write(&running, "@exit /b 0\r\n").unwrap();
+            running
+        } else {
+            PathBuf::from("true")
+        };
+        let supervisor =
+            PitchforkSupervisor::new(dir.join("state"), "nusage-test", "5m", "nus".into())
+                .with_pitchfork_bin(running);
+        let pool = |mode| crate::ClientPool::with_supervisor(supervisor.clone(), mode).unwrap();
+        let uses = |mode| {
+            let pool = pool(mode);
+            [
+                pool.uses_pitchfork().unwrap(),
+                pool.block_on(pool.uses_pitchfork_async()).unwrap(),
+                supervisor.should_use(mode).unwrap(),
+            ]
+        };
+        assert_eq!(uses(Auto), [private_fs::SUPPORTED; 3]);
+        assert_eq!(uses(Pitchfork), [true; 3]);
+        assert_eq!(uses(InProcess), [false; 3]);
+
+        // Who asks for Pitchfork where bridges can't run is told so.
+        if !private_fs::SUPPORTED {
+            let target = RpcTarget::Stdio {
+                command: "nus".into(),
+                args: Vec::new(),
+                framing: Framing::Ndjson,
+            };
+            let pool = pool(Pitchfork);
+            let error = pool
+                .block_on(pool.rpc_call(&target, "ping", serde_json::Value::Null))
+                .unwrap_err();
+            assert!(
+                matches!(&error, Error::Io(io) if io.kind() == std::io::ErrorKind::Unsupported),
+                "{error:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn daemon_name_and_cli_argv_are_stable_and_cwd_scoped_for_stdio() {

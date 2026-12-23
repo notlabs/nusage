@@ -250,7 +250,7 @@ impl ClientPool {
             proto: proto.clone(),
             grpc: grpc::GrpcPool::new(proto),
             supervisor,
-            supervisor_mode,
+            supervisor_mode: supervisor_mode.given(private_fs::SUPPORTED),
             pitchfork_ready: Arc::new(Mutex::new(None)),
             pitchfork_probe_ttl: DEFAULT_PITCHFORK_PROBE_TTL,
             bridges: Arc::default(),
