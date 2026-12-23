@@ -21,6 +21,12 @@ const isRunning = (pid: number) => {
   }
 }
 
+/** Whether a killed group goes. Each process needs a turn on a core to exit, and then someone to reap it. */
+const isGone = Effect.fnUntraced(function*(group: number) {
+  for (let left = 200; left > 0 && isRunning(-group); left--) yield* Effect.sleep("10 millis")
+  return !isRunning(-group)
+})
+
 describe("reports", () => {
   it.live("decode as the schemas nus publishes", () =>
     Effect.gen(function*() {
@@ -229,7 +235,7 @@ describe("observe", () => {
         assert.isTrue(isRunning(group) && isRunning(-group))
         yield* Fiber.interrupt(observing)
         assert.isFalse(isRunning(group), "the script is still running")
-        assert.isFalse(isRunning(-group), "something the script started is still running")
+        assert.isTrue(yield* isGone(group), "something the script started is still running")
       }).pipe(Effect.provide(layer())))
   }
 
