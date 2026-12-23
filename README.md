@@ -126,7 +126,8 @@ Other requirements, such as `tool:git`, are not checked when the script runs.
 
 Read a credential from `$env`, as in `$env.CATALOG_TOKEN`.
 A parameter with a secret as its `env=` is an error, because other users of the machine can list the values of parameters while a script runs.
-That holds for a variable that a `credential:` requirement names, a key in `#MISE secrets=[…]`, and one that `#MISE env=` composes from a secret.
+That holds for a variable that a `credential:` requirement names, a key in `#MISE secrets=[…]`, and one that `#MISE env=` composes from a secret, encrypts with age or marks `redact = true`.
+A variable that is no secret is required the same way, as `env:REGION`, and a parameter can take it.
 
 `nus plan` lists every requirement, including those of called scripts, without running the script.
 Pass `--capability credential:catalog` to mark one as supplied.

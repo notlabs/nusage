@@ -17,7 +17,7 @@ use crate::header::{Header, HeaderNode, mise_directives};
 use crate::require::{CommandRequirements, effective_requirements};
 use crate::{CommandPath, Diagnostic};
 
-/// The variables a script's Mise task puts a secret in: the keys in `secrets`, and each `env` value composed from one.
+/// The variables a script's Mise task puts a secret in: the keys in `secrets`, and each `env` value that is one.
 pub(crate) fn granted(source: &str) -> BTreeSet<String> {
     let Some((task, _)) = mise_directives(source) else {
         return BTreeSet::new();
@@ -33,15 +33,26 @@ pub(crate) fn granted(source: &str) -> BTreeSet<String> {
         .and_then(toml::Value::as_table)
         .into_iter()
         .flatten()
-        .filter(|(_, value)| {
-            value.as_str().is_some_and(|text| {
-                text.split("{{")
-                    .skip(1)
-                    .any(|reference| reference.trim_start().starts_with("secrets."))
-            })
-        })
+        .filter(|(_, value)| is_secret(value))
         .map(|(name, _)| name.clone());
     listed.chain(composed).collect()
+}
+
+/// Whether Mise keeps an `env` value out of the task's output: one composed from a secret, encrypted with age or marked `redact`.
+fn is_secret(value: &toml::Value) -> bool {
+    let composed = |value: &toml::Value| {
+        value.as_str().is_some_and(|text| {
+            text.split("{{")
+                .skip(1)
+                .any(|reference| reference.trim_start().starts_with("secrets."))
+        })
+    };
+    let age = value.get("age");
+    let redact = value
+        .get("redact")
+        .or_else(|| age?.get("redact"))
+        .and_then(toml::Value::as_bool);
+    composed(value) || value.get("value").is_some_and(composed) || redact.unwrap_or(age.is_some())
 }
 
 /// Refuse a parameter of `cmd`, or of a command below it, that takes its value from a variable with a secret in it.
@@ -157,6 +168,13 @@ mod tests {
                 "#MISE env={KEY=\"postgres://app:{{ secrets.PASSWORD }}@db\"}",
                 3,
             ),
+            (
+                "#MISE env={KEY={value=\"{{ secrets.PASSWORD }}@db\", tools=true}}",
+                3,
+            ),
+            ("#MISE env={KEY={age=\"YWdl\"}}", 3),
+            ("#MISE env={KEY={required=\"Set KEY\", redact=true}}", 3),
+            ("#MISE env.KEY.age={value=\"YWdl\", redact=true}", 3),
             ("#NUSAGE nusage-require \"credential:db\" env=\"KEY\"", 3),
         ] {
             let why = read(&format!("{secret}\n{flag}")).unwrap_err();
@@ -168,10 +186,14 @@ mod tests {
             read(&format!("{secret}\n#USAGE flag \"--key <k>\"")).unwrap();
         }
         read(flag).unwrap();
-        read(&format!(
-            "#MISE env={{KEY=\"plain\"}}\n#NUSAGE nusage-require \"env:KEY\"\n{flag}"
-        ))
-        .unwrap();
+        for plain in [
+            "#MISE env={KEY=\"plain\"}",
+            "#MISE env={KEY={required=\"Set KEY\"}}",
+            "#MISE env={KEY={age=\"YWdl\", redact=false}}",
+            "#NUSAGE nusage-require \"env:KEY\"",
+        ] {
+            read(&format!("{plain}\n{flag}")).unwrap();
+        }
     }
 
     #[test]
