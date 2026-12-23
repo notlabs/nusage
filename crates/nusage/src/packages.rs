@@ -71,15 +71,29 @@ fn declared(root: &Path) -> BTreeMap<String, PathBuf> {
 
 /// Where the install has a resource: in the archive it unpacked, or among the release's other files.
 fn file(root: &Path, resource: &Value) -> Option<PathBuf> {
-    let (dir, name) = match (resource["archive"].as_str(), resource["asset"].as_str()) {
+    let archived = resource["archive"].as_str();
+    let (dir, name) = match (archived, resource["asset"].as_str()) {
         (Some(path), _) => (root.to_path_buf(), path),
         (None, Some(name)) => (root.join(ASSETS), name),
         (None, None) => return None,
     };
-    Path::new(name)
-        .components()
+    let mut parts = Path::new(name).components();
+    if !parts
+        .clone()
         .all(|part| matches!(part, Component::Normal(_)))
-        .then(|| dir.join(name))
+    {
+        return None;
+    }
+    let file = dir.join(name);
+    // Mise unpacks an archive without the one folder that holds all of it, and the manifest's path starts with that folder.
+    if archived.is_some() && !file.is_file() {
+        parts.next();
+        let unpacked = dir.join(parts.as_path());
+        if unpacked.is_file() {
+            return Some(unpacked);
+        }
+    }
+    Some(file)
 }
 
 /// Whether PATH's `dir` has a program `name`.
@@ -92,10 +106,11 @@ fn has_program(dir: &Path, name: &str) -> bool {
     };
     suffixes.iter().any(|suffix| {
         let file = dir.join(format!("{name}{suffix}"));
-        file.is_file()
+        crate::plugin_cmd::is_executable_file(&file)
             && (name == "mise"
-                || std::fs::canonicalize(&file)
-                    .is_ok_and(|real| real.file_stem() != Some(OsStr::new("mise"))))
+                || std::fs::canonicalize(&file).is_ok_and(|real| {
+                    real.file_stem() != Some(OsStr::new("mise")) && !crate::nu::mises(&real)
+                }))
     })
 }
 
@@ -117,10 +132,16 @@ mod tests {
         std::fs::write(file, text).unwrap();
     }
 
+    fn program(file: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        write(file, "");
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     /// An install of a release that has the program `greet` and declares these resources; the directory it has on PATH.
     fn install(root: &Path, resources: Value) -> PathBuf {
         let bins = root.join(BINS);
-        write(&bins.join("greet"), "");
+        program(&bins.join("greet"));
         let manifest = json!({"predicate": {"version": "1.0.0", "resources": resources}});
         write(&root.join(MANIFEST), &manifest.to_string());
         bins
@@ -149,14 +170,23 @@ mod tests {
         assert_eq!(found.len(), 1);
         // Another `greet` that comes first is what `^greet` runs, and the module describes a different one.
         let other = dir.join("other");
-        write(&other.join("greet"), "");
+        program(&other.join("greet"));
         assert!(modules(&joined(&[&other, &one])).is_empty());
+        // A file that is not a program is passed over, as `^greet` passes it over.
+        let data = dir.join("data");
+        write(&data.join("greet"), "");
+        assert_eq!(modules(&joined(&[&data, &one])), found);
         // Mise's shim starts the package's.
-        let shims = dir.join("shims");
-        write(&dir.join("mise"), "");
+        let shims = dir.join("links/shims");
+        program(&dir.join("mise"));
         std::fs::create_dir_all(&shims).unwrap();
         std::os::unix::fs::symlink(dir.join("mise"), shims.join("greet")).unwrap();
         assert_eq!(modules(&joined(&[&shims, &one])), found);
+        // So does one that is a copy of its launcher, as on Windows.
+        let copies = dir.join("copies/shims");
+        program(&copies.join("greet"));
+        write(&copies.join(".mode"), "exe");
+        assert_eq!(modules(&joined(&[&copies, &one])), found);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -168,6 +198,16 @@ mod tests {
         assert_eq!(
             modules(&joined(&[&bins]))["greet"],
             dir.join("archive/lib/greet.nu").to_string_lossy()
+        );
+        // Mise leaves out the one folder that an archive has at its top, and the manifest names it.
+        let folder =
+            json!([{"kind": KIND, "name": "greet", "archive": "greet-1.0.0/lib/greet.nu"}]);
+        let root = dir.join("folder");
+        let bins = install(&root, folder);
+        write(&root.join("lib/greet.nu"), "");
+        assert_eq!(
+            modules(&joined(&[&bins]))["greet"],
+            root.join("lib/greet.nu").to_string_lossy()
         );
         // The file this platform's install has, of those the release declares.
         let each = json!([

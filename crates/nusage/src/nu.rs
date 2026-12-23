@@ -225,7 +225,7 @@ pub(crate) fn real_nu_from_path(path: Option<&str>) -> PathBuf {
 /// Whether a program is a wrapper or shim of mise's that no link gives away.
 /// On Windows they are copies of one launcher, or hard links to mise, named for the command they stand for.
 /// So their directory tells, as it tells mise: the one it keeps for `[wrappers]`, or a `shims` with the `.mode` that it writes beside the shims there.
-fn mises(program: &Path) -> bool {
+pub(crate) fn mises(program: &Path) -> bool {
     program.parent().is_some_and(|dir| {
         dir.ends_with("command-wrappers/bin")
             || (dir.ends_with("shims") && dir.join(".mode").is_file())
