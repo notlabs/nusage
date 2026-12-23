@@ -7,6 +7,7 @@
 
 mod calls;
 mod check;
+mod entry;
 mod literal;
 pub mod plan;
 mod printer;
@@ -19,6 +20,7 @@ pub use check::{
     main_takes_arg, reserved_variable, script_bindings, script_bindings_at,
     script_bindings_at_with_lib_dirs, signatures, task_exports,
 };
+pub use entry::{ScriptEntry, script_entry_at};
 pub use literal::{Value, check_default, default_text, nuon, try_default_text, try_nuon};
 pub use printer::{print, print_line};
 pub use syntax::*;

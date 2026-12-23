@@ -117,7 +117,8 @@ Other programs tell the outcomes apart by exit code.
 | `a1` | 0 | The value inside `Ok`, on stdout |
 | `nope` | 3 | `{"_tag":"Err","error":{"_tag":"NotFound","data":{"id":"nope"}}}` on stderr |
 | No `<id>`, or `CATALOG_TOKEN` is not set | 2 | What to supply, on stderr |
-| Fails in a way it doesn't declare | 1 | Nushell's error, on stderr |
+| A program it runs fails, and it doesn't catch that | The program's | What the program printed, on stderr |
+| Fails in another way it doesn't declare | 1 | Nushell's error, on stderr |
 
 A requirement with `env=`, or one written `env:NAME`, is checked after the arguments and before the script runs.
 A script called by another is checked when it is called, and the caller fails with exit 1.
@@ -323,7 +324,7 @@ When a call gives no result, it fails and `$err.details.code` says why:
   For YAML and TOML, a declared schema with `"additionalProperties": false` turns the mix into an error.
 - A skipped task with `cache = { enabled = true }`, which is experimental in Mise, returns the result of its last run.
 - `$err.details.code | parse "nus::exit::{code}"` reads the exit code.
-  Left uncaught, a failed run exits with 1 instead.
+  A `nus` script that leaves a failed run uncaught exits with that code.
 - At a prompt, the task keeps the terminal for its colors and progress bars.
   A failed run is then Nushell's own error, with `$err.exit_code`.
   A task with declared errors can't keep the terminal, because its error arrives on stderr.
@@ -377,7 +378,8 @@ Call them as you would call the CLI:
 - `nus check` reports a misspelled command, such as `jj stauts`, in a script.
   Write `^jj` to call a command that the spec doesn't have.
 - When a command with decoded output fails, the caught error's `msg` is what the CLI printed to stderr.
-  Its `details.code` has the exit code, as in `nus::exit::23`. An uncaught one exits with 1.
+  Its `details.code` has the exit code, as in `nus::exit::23`.
+  A `nus` script that doesn't catch it exits with that code, and plain `nu` exits with 1.
   At a prompt, the CLI keeps the terminal instead, and the error is Nushell's own.
 - A text command keeps the terminal for its colors, pager and prompts, so its error text is shown but not caught.
   The same goes for JSON Lines without a schema, which are decoded as they arrive.

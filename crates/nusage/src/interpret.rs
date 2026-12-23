@@ -220,47 +220,46 @@ impl Target<'_> {
         }
     }
 
+    /// The entry `handler` names, or nothing for a script whose text rules out a `main`, unless it is `needed` anyway.
+    fn entry(
+        &self,
+        handler: Option<&str>,
+        needed: bool,
+    ) -> Result<Option<nusage_nu::ScriptEntry>, Diagnostic> {
+        let (path, source) = match self {
+            Self::File { run, source, .. } => (run.as_path(), source),
+            Self::Inline { anchor, source } => (*anchor, source),
+        };
+        let may_have_main = handler.is_none()
+            && ["main", "source", "use", "run", "overlay"]
+                .iter()
+                .any(|word| source.contains(word));
+        (needed || may_have_main)
+            .then(|| nusage_nu::script_entry_at(path, source, handler))
+            .transpose()
+            .map_err(|err| Diagnostic::new(self.diagnostic_path(), err.to_string()))
+    }
+
     fn invocation_parts(
         &self,
         handler: Option<&str>,
+        entry: Option<&nusage_nu::ScriptEntry>,
         stdin_var: Option<&str>,
     ) -> Result<(Vec<nusage_nu::Stmt>, nusage_nu::Expr), Diagnostic> {
-        let diag = self.diagnostic_path();
+        let has_main = entry.is_some_and(|entry| entry.bindings.has_main);
+        let main_takes_arg = entry.is_some_and(|entry| entry.bindings.main_takes_arg);
         match self {
-            Self::File { run, source, .. } => {
-                let takes_arg = if handler.is_some()
-                    || (!source.contains("main")
-                        && !source.contains("source")
-                        && !source.contains("use")
-                        && !source.contains("run")
-                        && !source.contains("overlay"))
-                {
-                    false
-                } else {
-                    nusage_nu::script_bindings_at(run, source)
-                        .map_err(|err| Diagnostic::new(diag, err.to_string()))?
-                        .main_takes_arg
-                };
-                crate::calls::invocation_parts(
-                    run.to_string_lossy().into_owned(),
-                    handler,
-                    takes_arg,
-                    stdin_var,
-                )
-                .map_err(|why| Diagnostic::new(diag, why.to_string()))
-            }
+            Self::File { run, .. } => crate::calls::invocation_parts(
+                run.to_string_lossy().into_owned(),
+                handler,
+                main_takes_arg,
+                stdin_var,
+            ),
             Self::Inline { source, .. } => {
-                let bindings = nusage_nu::script_bindings(source);
-                inline_invocation_parts(
-                    source,
-                    handler,
-                    bindings.has_main,
-                    bindings.main_takes_arg,
-                    stdin_var,
-                )
-                .map_err(|why| Diagnostic::new(diag, why.to_string()))
+                inline_invocation_parts(source, handler, has_main, main_takes_arg, stdin_var)
             }
         }
+        .map_err(|why| Diagnostic::new(self.diagnostic_path(), why.to_string()))
     }
 }
 
@@ -457,6 +456,7 @@ fn execute(
         command.as_ref(),
         output_contract.as_ref(),
         has_stdin,
+        flags,
     )?);
     nu.args(flags);
     // The script's `$in` is standard input when something is piped in (a pipe, regular file,
@@ -691,10 +691,21 @@ fn program(
     command: Option<&Command>,
     output_contract: Option<&OutputContract>,
     has_stdin: bool,
+    flags: &[String],
 ) -> Result<String, Diagnostic> {
     let diag = target.diagnostic_path();
     let mut code = String::new();
-    let prepared = target.definitions(texts, host)?;
+    let mut prepared = target.definitions(texts, host)?;
+    let handler = command.and_then(|cmd| cmd.execution.handler());
+    let entry = target.entry(
+        handler,
+        prepared.needs_mise_output || !prepared.definitions.is_empty(),
+    )?;
+    let handles_uncaught =
+        !prepared.definitions.is_empty() || entry.is_some_and(|entry| entry.reports_exit_codes);
+    if handles_uncaught {
+        prepared.definitions.push_str(include_str!("uncaught.nu"));
+    }
     if prepared.needs_mise_output {
         let exe = std::env::current_exe().map_err(|why| Diagnostic::new(diag, why.to_string()))?;
         code.push_str(&crate::mise_output::module(&exe));
@@ -727,8 +738,17 @@ fn program(
         emit_input_boundary(&mut code, diag, cmd, input)?;
         stdin_var = Some("__nusage_in");
     }
-    let (mut stmts, run_expr) =
-        target.invocation_parts(command.and_then(|cmd| cmd.execution.handler()), stdin_var)?;
+    let (preamble, mut run_expr) = target.invocation_parts(handler, entry.as_ref(), stdin_var)?;
+    // `$in` is empty inside a `try`, which hands its input to its first command instead.
+    let mut piped = "";
+    if handles_uncaught
+        && stdin_var == Some("in")
+        && let nusage_nu::Expr::Pipeline(elements) = &mut run_expr
+    {
+        elements.remove(0);
+        piped = "$in | ";
+    }
+    let mut stmts = Vec::new();
     if let Some(cmd) = command {
         let runner = crate::script_contract::SchemaRunner::runtime();
         let enforced = crate::script_contract::output_stmts(
@@ -743,12 +763,37 @@ fn program(
     } else {
         stmts.push(nusage_nu::Stmt::Pipeline(vec![run_expr]));
     }
-    let rendered = nusage_nu::print(&nusage_nu::Module {
-        preamble: stmts,
-        items: Vec::new(),
-    });
-    code.push_str(rendered.trim());
-    code.push('\n');
+    // A result that no output contract collects is printed inside the `try`, so that a slow list
+    // still shows as it arrives. Flags may change how Nushell prints it, so then it is left to that.
+    if handles_uncaught
+        && entry.is_some_and(|entry| !entry.keeps_stdout)
+        && flags
+            .iter()
+            .all(|flag| ["-n", "--no-config-file", "--stdin"].contains(&flag.as_str()))
+        && let [nusage_nu::Stmt::Pipeline(elements)] = stmts.as_mut_slice()
+    {
+        elements.push(nusage_nu::Expr::Raw("__nus_show".to_string()));
+    }
+    let render = |preamble| {
+        let module = nusage_nu::Module {
+            preamble,
+            items: Vec::new(),
+        };
+        nusage_nu::print(&module).trim().to_string()
+    };
+    if handles_uncaught {
+        if !preamble.is_empty() {
+            code.push_str(&render(preamble));
+            code.push('\n');
+        }
+        code.push_str(&format!(
+            "{piped}try {{\n{}\n}} catch {{|error| __nus_uncaught $error }}\n",
+            render(stmts)
+        ));
+    } else {
+        code.push_str(&render(preamble.into_iter().chain(stmts).collect()));
+        code.push('\n');
+    }
     Ok(code)
 }
 
@@ -1530,6 +1575,7 @@ mod tests {
             Some(&sel.command),
             sel.output.as_ref(),
             true,
+            &bare(),
         )
         .unwrap();
         assert!(code.contains("let usage: record = "), "{code}");
@@ -1581,6 +1627,7 @@ mod tests {
             Some(&sel.command),
             sel.output.as_ref(),
             false,
+            &bare(),
         )
         .unwrap();
         assert!(code.contains("main $usage"), "{code}");
@@ -1603,6 +1650,7 @@ mod tests {
             Some(&sel.command),
             sel.output.as_ref(),
             false,
+            &bare(),
         )
         .unwrap();
         assert!(code.contains("hi $usage"), "{code}");
