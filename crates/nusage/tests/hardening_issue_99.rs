@@ -1046,8 +1046,10 @@ env_name = "staging"
 usage = 'output "json" framing="json" default=#true'
 run = '''print '{{"ok":true}}' '''
 
+# On Windows, mise runs a file by the shell of `task_config` unless the task has its own.
 [tasks.pipe_kv]
 file = "pipe_kv.nu"
+shell = "nus"
 
 [tasks.yaml_out]
 usage = 'output "yaml" media_type="application/yaml" default=#true'
@@ -1079,6 +1081,7 @@ run = 'print "{{at: 0}}"'
 
 [tasks.err_script]
 file = "err_script.nu"
+shell = "nus"
 
 [tasks.leaf_fmt]
 usage = '''

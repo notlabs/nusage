@@ -571,8 +571,12 @@ mergiraf merge a.toml b.toml c.toml -o out.toml
         Some("review:file:task")
     );
     assert_eq!(
-        rep_file_by_path.call.helper_script.as_deref(),
-        Some(helper.to_string_lossy().as_ref())
+        rep_file_by_path
+            .call
+            .helper_script
+            .as_deref()
+            .map(std::path::Path::new),
+        Some(helper.as_path())
     );
 
     let _ = std::fs::remove_dir_all(&dir);
