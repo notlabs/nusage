@@ -200,6 +200,53 @@ pub fn render_nodes(nodes: &[Node]) -> String {
     out
 }
 
+/// What the authentication of a client needs from the environment, where the generated module reads it: `<BIN>_TOKEN`, or `<BIN>_USER` and `<BIN>_PASSWORD`.
+/// Each scheme is written as `--auth` takes it: `bearer`, `basic`, `header:<Name>` or `query:<Name>`.
+/// `api` is what the help calls the service.
+pub fn auth_requirements(
+    bin: &str,
+    api: &str,
+    schemes: impl IntoIterator<Item = impl AsRef<str>>,
+) -> Vec<Node> {
+    let (mut token, mut basic) = (false, false);
+    for scheme in schemes {
+        let scheme = scheme.as_ref();
+        let kind = scheme.split_once(':').map_or(scheme, |(kind, _)| kind);
+        match kind.to_ascii_lowercase().as_str() {
+            "bearer" | "header" | "query" => token = true,
+            "basic" => basic = true,
+            _ => {}
+        }
+    }
+    let prefix = bin.to_ascii_uppercase().replace('-', "_");
+    let require = |capability: String, variable: &str, secret: bool, help: &str| {
+        let node = Node::new("nusage-require")
+            .arg(capability)
+            .prop("env", format!("{prefix}_{variable}"));
+        let node = if secret { node.flag("secret") } else { node };
+        node.prop("help", format!("{bin} {api} {help}"))
+    };
+    let mut nodes = Vec::new();
+    if token {
+        let help = "authentication token";
+        nodes.push(require(format!("credential:{bin}"), "TOKEN", true, help));
+    }
+    if basic {
+        // Each has a capability of its own, as a second requirement of the same one replaces the first.
+        let user = if token {
+            format!("credential:{bin}:basic")
+        } else {
+            format!("credential:{bin}")
+        };
+        let password = format!("credential:{bin}:password");
+        let help = "basic authentication username";
+        nodes.push(require(user, "USER", false, help));
+        let help = "basic authentication password";
+        nodes.push(require(password, "PASSWORD", true, help));
+    }
+    nodes
+}
+
 /// Format a string as a double-quoted KDL v2 string literal.
 pub fn kdl_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -424,6 +471,32 @@ mod tests {
                 "}\n",
             )
         );
+    }
+
+    #[test]
+    fn authentication_requires_each_variable_that_a_client_reads() {
+        let token = r#"nusage-require "credential:my-api" env="MY_API_TOKEN" secret=#true help="my-api API authentication token""#;
+        let user = |capability: &str| {
+            format!(
+                r#"nusage-require "{capability}" env="MY_API_USER" help="my-api API basic authentication username""#
+            )
+        };
+        let password = r#"nusage-require "credential:my-api:password" env="MY_API_PASSWORD" secret=#true help="my-api API basic authentication password""#;
+        let lines = |schemes: &[&str]| {
+            let text = render_nodes(&auth_requirements("my-api", "API", schemes));
+            text.lines().map(str::to_string).collect::<Vec<_>>()
+        };
+        for scheme in ["bearer", "Bearer", "header:X-Key", "query:key"] {
+            assert_eq!(lines(&[scheme]), [token], "{scheme}");
+        }
+        let alone = user("credential:my-api");
+        assert_eq!(lines(&["basic"]), [alone.as_str(), password]);
+        let beside = user("credential:my-api:basic");
+        assert_eq!(
+            lines(&["basic", "bearer", "header:X-Key"]),
+            [token, beside.as_str(), password]
+        );
+        assert!(lines(&[]).is_empty());
     }
 
     #[test]

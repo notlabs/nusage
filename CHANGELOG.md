@@ -38,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On Windows, `nus observe` ends when the script does, as on Linux. It used to wait for every program that the script left running. Those keep running now. A timeout, Ctrl-C and ending the observer still stop everything that the script started.
 - On Windows, `nus` starts Nushell in a Mise environment with `[wrappers.nu]`. It used to start the wrapper that Mise makes for it, which fails outside of the project.
 - `nus generate` accepts what `nus extract mcp` and `nus extract proto` write with `--auth`. It used to fail with "unknown property `name`". Tokens and passwords are marked as secrets.
+- Generated OpenAPI, GraphQL and OpenRPC clients with basic authentication also list the variable of the password as a requirement, marked as a secret. They used to list only the one of the username.
 - A script that declares errors or a typed output no longer waits for its input to be closed when it does not read it. The same goes for a script that calls one, and for generated modules once you generate them again.
 - On Windows, calls to a stdio server, such as `nus rpc call`, no longer fail while Pitchfork runs. `nus` keeps the session in its own process there, as it cannot make the private files that a bridge needs. `NUSAGE_SUPERVISOR=pitchfork` still fails.
 
