@@ -219,7 +219,8 @@ jobs:
           subject-path: ${{ steps.upload.outputs.tar || steps.upload.outputs.zip }}
 
   # The typed Effect client, packed from the same commit: an archive that npm, pnpm and the
-  # others install by its URL.
+  # others install by its URL. It has a release of its own, since on a platform without a build
+  # Mise would install any other archive in the release as `nus`.
   client:
     needs: plan
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.tag != '' }}
@@ -260,19 +261,27 @@ jobs:
         env:
           VERSION: ${{ needs.plan.outputs.version }}
       - run: mise run --skip-tools //effect:pack
-      - run: gh release upload "$TAG" effect/notlabs-nusage-*.tgz --repo "$GITHUB_REPOSITORY" --clobber
+      # Not the repository's latest release, which stays the one of `nus`. A rerun finds the
+      # release it made before.
+      - run: |
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$(git rev-parse HEAD)" \
+              --latest=false --prerelease="$PRERELEASE" --title "client $VERSION" \
+              --notes "The Effect client for nus $VERSION."
+          fi
+          gh release upload "$TAG" effect/notlabs-nusage-*.tgz --repo "$GITHUB_REPOSITORY" --clobber
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.plan.outputs.tag }}
+          TAG: client/${{ needs.plan.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          PRERELEASE: ${{ needs.plan.outputs.prerelease }}
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         if: ${{ !github.event.repository.private }}
         with:
           subject-path: effect/notlabs-nusage-*.tgz
 
-  # A client that fails does not hold the binaries back: its job, run again, adds the archive to
-  # the published release.
   publish:
-    needs: [plan, assets, client]
+    needs: [plan, assets]
     if: ${{ !cancelled() && needs.assets.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
