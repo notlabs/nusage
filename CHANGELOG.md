@@ -24,7 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A generated CLI with subcommands passes what it doesn't define to the real tool, such as `jj --version` or an alias from the user's config. `nus check` still reports a misspelled command in a script.
 - When a generated CLI command with decoded output fails, the caught error's message is what the tool printed to stderr, and `$err.details.code` has the exit code, as in `nus::exit::23`. Left uncaught, it now exits with 1 instead of the tool's exit code.
-- The same goes for `mise run` of a task with a declared output. Its stderr still shows while it runs.
+- The same goes for `mise run` of a task with a declared output, other than text. Its stderr still shows while it runs.
+- At a prompt, both keep the terminal for colors and progress bars, and fail with Nushell's own error.
 - Generated modules have to be written again to get these changes. `nus check <spec> <module>` reports a module without its aliases.
 - A missing mount output in `nus explain` now produces a pending diagnostic. Check `valid` in the report before using the binding.
 - Built-in `nus` commands and aliases take precedence over local filenames. Use an explicit path to run a script with the same name.

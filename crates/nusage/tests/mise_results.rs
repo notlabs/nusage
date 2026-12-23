@@ -452,6 +452,16 @@ exit 9
     assert!(dir.join("own.json").exists());
     assert_eq!(results[6], ok);
     assert!(text(&results[7]).starts_with("nus::mise::no_output|`nothing`"));
+
+    // At a prompt the task keeps the terminal, so the text is shown once and the error is Nushell's.
+    let (results, stderr) = run(&[r#"
+        ^nus mise-output --module | save wrapper.nu
+        ^$nu.current-exe -n -i -c 'source wrapper.nu
+            [(mise run dep) (try { mise run bad } catch {|e| $e.exit_code })] | to json --raw'
+        | from json
+    "#]);
+    assert_eq!(results[0], serde_json::json!([{"dep": true}, 23]));
+    assert_eq!(stderr.matches("disk is full").count(), 1, "{stderr}");
 }
 
 /// `which` searches every directory of PATH for a command that is not loaded, which takes long where some are slow, as those of Windows are under WSL.

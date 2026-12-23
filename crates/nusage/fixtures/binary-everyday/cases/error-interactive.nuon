@@ -1,0 +1,7 @@
+# At a prompt the binary keeps the terminal, so the error is Nushell's own, with the exit code.
+{
+    cmd: [log],
+    interactive: true,
+    invoke: "try { repo log -r nope } catch {|e| $e.exit_code }",
+    output: 3,
+}

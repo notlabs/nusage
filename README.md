@@ -297,9 +297,9 @@ A dependencies-only task can bind successfully while its execution graph remains
 In a `nus` script or a shell with `nus activate nu`, a single `mise run` can return structured data directly.
 For a catalog declaring a selectable YAML output, use `mise run catalog | where kind == setting`.
 The wrapper respects explicit formats, asks Usage to check any added selector and lets Mise run the graph once.
-Untyped tasks and multi-task invocations pass through. Use `^mise run` for raw output.
+Untyped tasks, text outputs and multi-task invocations pass through. Use `^mise run` for raw output.
 
-When a task with a declared output gives no result, the call fails and `$err.details.code` says why:
+When a call gives no result, it fails and `$err.details.code` says why:
 
 | Code | Meaning |
 | --- | --- |
@@ -308,11 +308,17 @@ When a task with a declared output gives no result, the call fails and `$err.det
 | `nus::mise::no_output` | The task printed nothing |
 | `nus::mise::unreadable` | The output can't be read, and Mise also ran other tasks |
 
-- Mise prints the stdout of a task and its dependencies together, so a dependency that prints makes the result unreadable.
-  Let it print to stderr, or give it `silent = "stdout"`.
+- Mise prints the stdout of a task and its dependencies together.
+  Mixed JSON, NUON or XML can't be read, which is an error.
+  **Mixed YAML, TOML or rows can be read, so the result silently includes the dependency's data.**
+  A task that prints nothing also returns what its dependency printed.
+  Let the dependency print to stderr, or give it `silent = "stdout"`.
   If the dependencies already ran, `mise run --skip-deps` runs only the task itself.
 - A skipped task with `cache = { enabled = true }`, which is experimental in Mise, returns the result of its last run.
-- Left uncaught, a failed run exits with 1 instead of the task's exit code.
+- `$err.details.code | parse "nus::exit::{code}"` reads the exit code.
+  Left uncaught, a failed run exits with 1 instead.
+- At a prompt, the task keeps the terminal for its colors and progress bars.
+  A failed run is then Nushell's own error, with `$err.exit_code`.
 
 ### Subcommands
 
@@ -364,6 +370,7 @@ Call them as you would call the CLI:
   Write `^jj` to call a command that the spec doesn't have.
 - When a command with decoded output fails, the caught error's `msg` is what the CLI printed to stderr.
   Its `details.code` has the exit code, as in `nus::exit::23`. An uncaught one exits with 1.
+  At a prompt, the CLI keeps the terminal instead, and the error is Nushell's own.
 - A text command keeps the terminal for its colors, pager and prompts, so its error text is shown but not caught.
   The same goes for JSON Lines without a schema, which are decoded as they arrive.
 
