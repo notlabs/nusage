@@ -65,6 +65,30 @@ def "nus base" [service: string, base]: nothing -> string {
     $base | str trim --right --char "/"
 }
 
+# How long a request to the service may take, from connecting to the last byte of the answer:
+# `$env.<SERVICE>_TIMEOUT` when set, else 30 seconds. It is a duration or its text, or a number of
+# seconds; `0sec` is no limit, which is `null` here.
+def "nus timeout" [service: string]: nothing -> oneof<duration, nothing> {
+    let name = $"($service | str uppercase | str replace --all "-" "_")_TIMEOUT"
+    let given = $env | get --optional $name | default --empty 30sec | into string
+    let limit = try {
+        # `into duration` would read a number as nanoseconds.
+        try {
+            ($given | into float) * 1sec
+        } catch {
+            $given | into duration
+        }
+    } catch {
+        -1sec
+    }
+    if $limit < 0sec {
+        error make --unspanned {
+            msg: $"$env.($name) is `($given)`; set a duration such as `2min`, or `0sec` for no limit"
+        }
+    }
+    if $limit > 0sec { $limit }
+}
+
 # A record's fields that have a value, each as a query or header carries it: a list as a
 # list of words, anything else as one word. Only `null` is omitted, preserving explicit
 # boolean `false` values while unset switches pass `null`.
@@ -80,10 +104,13 @@ def "nus given" []: record -> record {
 }
 
 # Execute an HTTP request and return `{status, body, url, method}` without raising on non-2xx
-# status codes. Shared by `nus request` and `nus request-raw`.
+# status codes. Shared by `nus request` and `nus request-raw`. A request that gets no complete
+# answer within `nus timeout` is an error. `url` is for messages: it has neither the query nor the
+# user of the base URL, as either may hold a credential.
 def "nus http-send" [request: record]: nothing -> record<status: int, body: any, url: string, method: string> {
     let prefix = $request.service | str uppercase | str replace --all "-" "_"
     let base = nus base $request.service $request.base
+    let limit = nus timeout $request.service
     let path = $request.params | transpose name value | reduce --fold $request.path {|param, path|
         $path | str replace --all $"{($param.name)}" ($param.value | nus word | url encode --all)
     }
@@ -115,7 +142,7 @@ def "nus http-send" [request: record]: nothing -> record<status: int, body: any,
             [$"($c.name)=($c.value)"]
         }
     } | flatten | str join "; "
-    let base_headers = ($request.headers | nus given)
+    let base_headers = $request.headers | nus given
     let base_headers = if ($cookies | is-empty) {
         $base_headers
     } else if "Cookie" in $base_headers {
@@ -130,57 +157,103 @@ def "nus http-send" [request: record]: nothing -> record<status: int, body: any,
     } else {
         $"($base)($path)?($query | url build-query)"
     }
+    let shown = $"($base | str replace --regex "^([^/]*//)?.*@" "$1***@")($path)"
     let body = $request.body? | default null
-    let response = if $body == null {
-        match $request.method {
-            "get" => (http get --full --allow-errors --raw --headers $headers $url)
-            "delete" => (http delete --full --allow-errors --raw --headers $headers $url)
-            "post" => (http post --full --allow-errors --raw --headers $headers $url "")
-            "put" => (http put --full --allow-errors --raw --headers $headers $url "")
-            "patch" => (http patch --full --allow-errors --raw --headers $headers $url "")
-            "head" => (http head --full --allow-errors --headers $headers $url)
-            "options" => (http options --full --allow-errors --headers $headers $url)
-            "trace" => (
-                if (which curl | is-not-empty) {
-                    let hdr_args = $headers | transpose k v | each {|h| ["-H" $"($h.k): ($h.v)"] } | flatten
-                    let marker = "__NUS_HTTP_STATUS__:"
-                    let res = (^curl -sS -X TRACE ...$hdr_args -w $"\n($marker)%{http_code}" $url | complete)
-                    if $res.exit_code != 0 {
-                        error make --unspanned { msg: $"TRACE ($url) failed: ($res.stderr)" }
+    let started = date now
+    let response = try {
+        if $body == null {
+            match $request.method {
+                "get" => (
+                    http get --full --allow-errors --raw --max-time $limit --headers $headers $url
+                )
+                "delete" => (
+                    http delete --full --allow-errors --raw --max-time $limit --headers $headers $url
+                )
+                "post" => (
+                    http post --full --allow-errors --raw --max-time $limit --headers $headers $url ""
+                )
+                "put" => (
+                    http put --full --allow-errors --raw --max-time $limit --headers $headers $url ""
+                )
+                "patch" => (
+                    http patch --full --allow-errors --raw --max-time $limit --headers $headers $url ""
+                )
+                "head" => (
+                    http head --full --allow-errors --max-time $limit --headers $headers $url
+                )
+                "options" => (
+                    http options --full --allow-errors --max-time $limit --headers $headers $url
+                )
+                "trace" => (
+                    if (which curl | is-not-empty) {
+                        let hdr_args = $headers | transpose k v | each {|h| ["-H" $"($h.k): ($h.v)"] } | flatten
+                        let marker = "__NUS_HTTP_STATUS__:"
+                        # Below a millisecond, which curl would take for no limit, it is one.
+                        let seconds = if $limit == null { 0 } else { [($limit / 1sec) 0.001] | math max }
+                        let res = (^curl -sS --max-time $seconds -X TRACE ...$hdr_args -w $"\n($marker)%{http_code}" $url | complete)
+                        if $res.exit_code != 0 {
+                            {status: null, error: ($res.stderr | str trim), body: null}
+                        } else {
+                            let parts = $res.stdout | split row $"\n($marker)"
+                            let status = $parts | last | str trim | into int
+                            let body_text = $parts | slice 0..-2 | str join $"\n($marker)"
+                            {status: $status, body: $body_text}
+                        }
+                    } else {
+                        nus unsent $request.method
                     }
-                    let parts = $res.stdout | split row $"\n($marker)"
-                    let status = $parts | last | str trim | into int
-                    let body_text = $parts | slice 0..-2 | str join $"\n($marker)"
-                    {status: $status, body: $body_text}
-                } else {
-                    nus unsent $request.method
-                }
-            )
-            _ => (nus unsent $request.method)
+                )
+                _ => (nus unsent $request.method)
+            }
+        } else {
+            let data = $body
+            let media = $request.media
+            match $request.method {
+                "delete" => (
+                    http delete --full --allow-errors --raw --max-time $limit --headers $headers --content-type $media --data $data $url
+                )
+                "post" => (
+                    http post --full --allow-errors --raw --max-time $limit --headers $headers --content-type $media $url $data
+                )
+                "put" => (
+                    http put --full --allow-errors --raw --max-time $limit --headers $headers --content-type $media $url $data
+                )
+                "patch" => (
+                    http patch --full --allow-errors --raw --max-time $limit --headers $headers --content-type $media $url $data
+                )
+                _ => (nus unsent $request.method)
+            }
         }
-    } else {
-        let data = $body
-        let media = $request.media
-        match $request.method {
-            "delete" => (
-                http delete --full --allow-errors --raw --headers $headers --content-type $media --data $data $url
-            )
-            "post" => (
-                http post --full --allow-errors --raw --headers $headers --content-type $media $url $data
-            )
-            "put" => (
-                http put --full --allow-errors --raw --headers $headers --content-type $media $url $data
-            )
-            "patch" => (
-                http patch --full --allow-errors --raw --headers $headers --content-type $media $url $data
-            )
-            _ => (nus unsent $request.method)
+    } catch {|err|
+        # The first label says what is wrong. Another may quote the URL with its query.
+        let what = [
+            ($err.msg | str trim --char ".")
+            $err.details.labels.0?.text?
+        ]
+        {
+            status: null
+            error: ($what | compact | str join ": ")
+            body: null
         }
+    }
+    # Without an answer the status is null. An answer that breaks off keeps its status, and its body
+    # is null, or what had arrived with an `error` beside it: neither is the whole body. One that has
+    # no body to break off can also give null, when its headers say how that body would be encoded.
+    let bodyless = $request.method == "head" or $response.status in [204 304]
+    if $response.status == null or $response.error? != null or ($response.body == null and not $bodyless) {
+        let why = if $limit != null and (date now) - $started >= $limit {
+            $"no complete answer within ($limit); set $env.($prefix)_TIMEOUT to allow more time, or to `0sec` for no limit"
+        } else if $response.status != null {
+            $"the answer broke off after status ($response.status)"
+        } else {
+            $response.error
+        }
+        error make --unspanned {msg: $"($request.method | str uppercase) ($shown) failed: ($why)"}
     }
     {
         status: $response.status
-        body: ($response.body? | default "")
-        url: $url
+        body: ($response.body | default "")
+        url: $shown
         method: $request.method
     }
 }

@@ -404,6 +404,30 @@ To pass flags through to a child command, spread its arguments, as in `mise run 
 Pass the extracted `.usage.kdl` and sidecar to `nus generate <name>.usage.kdl --protocol <name>.<ext>.kdl --out <name>.nu` to build the typed Nushell wrapper module.
 Standalone `openapi-usage`, `graphql-usage`, `openrpc-usage`, `mcp-usage` and `proto-usage` binaries remain available as thin wrappers over the same library entrypoints.
 
+### Generated HTTP clients
+
+A client from an OpenAPI schema reads its settings from the environment.
+Each name starts with the service in upper case, as `PETSTORE_URL` does for `petstore`.
+
+| Variable | What it sets |
+| --- | --- |
+| `<SERVICE>_URL` | Where the service is, instead of the address in the schema |
+| `<SERVICE>_TOKEN` | The bearer token or API key |
+| `<SERVICE>_USER`, `<SERVICE>_PASSWORD` | Basic authentication |
+| `<SERVICE>_TIMEOUT` | How long a request may take, `30sec` by default |
+
+A `-` in the name of the service becomes `_`, so `pet-store` has `PET_STORE_URL`.
+
+The time limit runs from connecting to the last byte of the answer.
+It is a Nushell duration such as `10min`, or a number of seconds.
+Set a longer one for a large download, or `0sec` for a call that stays open:
+
+```nu
+with-env {PETSTORE_TIMEOUT: 0sec} { petstore watch-pets }
+```
+
+A request that gets no complete answer in that time, or loses its connection, is an error.
+
 ## Nushell plugin
 
 Release archives ship `nus` and `nu_plugin_nus` together for Linux (`x86_64`, `aarch64`) and Windows (`x86_64`).
