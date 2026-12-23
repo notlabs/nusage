@@ -24,6 +24,10 @@ fn exit(ran: Result<i32, impl std::fmt::Display>) -> ! {
 
 fn main() {
     let argv: Vec<String> = std::env::args().collect();
+    #[cfg(unix)]
+    if argv.first().map(String::as_str) == Some(nusage::WITNESS) {
+        exit(nusage::witness());
+    }
     // `nus nu ...`: the arguments are Nushell's, flags and all, for no parser of ours.
     if argv.get(1).map(String::as_str) == Some("nu") {
         exit(nusage::nu(&argv[2..]));

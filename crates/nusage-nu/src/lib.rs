@@ -20,5 +20,5 @@ pub use check::{
     script_bindings_at_with_lib_dirs, signatures, task_exports,
 };
 pub use literal::{Value, check_default, default_text, nuon, try_default_text, try_nuon};
-pub use printer::{print, print_line};
+pub use printer::{one_line, print, print_line};
 pub use syntax::*;

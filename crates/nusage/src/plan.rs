@@ -853,6 +853,7 @@ pub(crate) fn plan_with_draft_in(
             .find(|c| c.path == target)
             .ok_or_else(|| Diagnostic::new(script, format!("unknown bound command '{target}'")))?;
         selected = Some(crate::interpret::Selected {
+            name: crate::interpret::called(&tree.bin, &command),
             command,
             input: assembled.input(&target),
             output: None,
@@ -1350,8 +1351,10 @@ fn collect_script_preludes(
         crate::calls::Purpose::Plan,
     )
     .unwrap_or_default();
-    let parse_source = if !implicit_mods.is_empty() || !shadow_defs.is_empty() {
+    let steps = crate::trace::step_outline(source);
+    let parse_source = if !implicit_mods.is_empty() || !shadow_defs.is_empty() || steps.is_some() {
         let mut parts: Vec<String> = crate::modules::uses(&implicit_mods);
+        parts.extend(steps);
         let printed_defs: Vec<String> = shadow_defs.iter().map(nusage_nu::print_line).collect();
         if printed_defs.iter().any(|d| d.contains("__nus_mise")) {
             parts.push("let __nus_mise = $mise".into());

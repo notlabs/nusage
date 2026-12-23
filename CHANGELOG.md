@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nus check` reports a repeatable flag given twice, because Nushell keeps only the last value.
 - Pass `--mise` to `nus model`, `explain` and `plan` for a task that shares its name with a file, and `--context` to `nus inspect`.
 - `nus plan` counts the secrets that Mise grants a task as supplied, for its script and the scripts that one calls. The report has them in `provided_capabilities`, as `env:NAME`.
+- Trace scripts and the requests of generated HTTP clients with OpenTelemetry. Set `OTEL_EXPORTER_OTLP_ENDPOINT` to turn it on. Each run of a script is a span with its exit code, and each request is one with its method, route and status. The values of arguments, headers, bodies and queries are never recorded.
+- Put a step of a script in the trace with `with-span "jj log" { jj log }`.
+- A generated HTTP client passes the trace in `TRACEPARENT` on to the service, in the `traceparent` header. Generate the client again to get this and its spans. Set `OTEL_PROPAGATORS=none` to leave the header out.
 - `nus check` finds a flag or argument whose `env=` names a secret that a task gets in `mise.toml`. It lists the Mise tasks for that, once, and only if a parameter has an `env=`.
 
 ### Changed

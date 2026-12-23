@@ -27,6 +27,7 @@ pub fn module(tree: &CommandTree, spec: Option<CompletionSpec>) -> Result<Module
     })?;
     let mut items = vec![
         Item::Verbatim(HELPERS.to_string()),
+        Item::Verbatim(crate::trace::SPAN.to_string()),
         Item::Verbatim(REQUEST.to_string()),
     ];
     if tree.commands.iter().any(Command::has_errors) {
