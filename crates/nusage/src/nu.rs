@@ -195,9 +195,9 @@ fn elsewhere(flag: &str) -> bool {
     matches!(flag, "help" | "version" | "lsp" | "dap" | "mcp") || flag.starts_with("ide-")
 }
 
-/// The `nu` to run: the first on PATH that is Nushell, a file named `nu` once its links are followed, and not this program.
+/// The `nu` to run: the first on PATH that is Nushell, a file named `nu` once its links are followed, and neither this program nor [`mises`].
 /// A shim or wrapper is a link to another program, such as a version manager's, and may lead back here, so it is passed over.
-/// A wrapper that takes its own directory off PATH for the command it starts, as mise's does, leaves none to pass.
+/// A wrapper that takes its own directory off PATH for the command it starts leaves none to pass.
 /// Should one that does not look so lead back here, [`RAN`] stops the loop.
 pub fn real_nu() -> PathBuf {
     real_nu_from_path(None)
@@ -217,9 +217,19 @@ pub(crate) fn real_nu_from_path(path: Option<&str>) -> PathBuf {
                 return false;
             };
             let nushell = target.file_stem() == Some(OsStr::new("nu"));
-            target.is_file() && nushell && Some(&target) != here.as_ref()
+            target.is_file() && nushell && Some(&target) != here.as_ref() && !mises(&target)
         })
         .unwrap_or_else(|| PathBuf::from(name))
+}
+
+/// Whether a program is a wrapper or shim of mise's that no link gives away.
+/// On Windows they are copies of one launcher, or hard links to mise, named for the command they stand for.
+/// So their directory tells, as it tells mise: the one it keeps for `[wrappers]`, or a `shims` with the `.mode` that it writes beside the shims there.
+fn mises(program: &Path) -> bool {
+    program.parent().is_some_and(|dir| {
+        dir.ends_with("command-wrappers/bin")
+            || (dir.ends_with("shims") && dir.join(".mode").is_file())
+    })
 }
 
 /// A program on PATH.
@@ -467,6 +477,30 @@ mod tests {
         ] {
             assert_eq!(asked(&words(line)), Asked::Nushell, "{line}");
         }
+    }
+
+    #[test]
+    fn a_copy_that_mise_made_is_not_nushell() {
+        let temp = tempfile::tempdir().unwrap();
+        let nu = |dir: &str| {
+            let dir = temp.path().join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let nu = dir.join(format!("nu{}", std::env::consts::EXE_SUFFIX));
+            std::fs::write(&nu, "").unwrap();
+            nu
+        };
+        let first = |programs: &[&PathBuf]| {
+            let dirs = programs.iter().map(|program| program.parent().unwrap());
+            real_nu_from_path(std::env::join_paths(dirs).unwrap().to_str())
+        };
+        let wrapper = nu("mise/command-wrappers/bin");
+        let shim = nu("mise/shims");
+        std::fs::write(shim.with_file_name(".mode"), "exe").unwrap();
+        let nushell = nu("mise/installs/nu/0.118.0");
+        assert_eq!(first(&[&wrapper, &shim, &nushell]), nushell);
+        // Another version manager's shims, or a directory that is only called that.
+        let other = nu("other/shims");
+        assert_eq!(first(&[&wrapper, &other, &nushell]), other);
     }
 
     /// The spec is the Nushell nusage is built against: its version is that of the Nushell crates in Cargo.lock, and where the `nu` on PATH is that version, its flags are the ones `nu --help` lists, each taking a value as it does there.
