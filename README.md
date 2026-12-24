@@ -526,6 +526,8 @@ Requests can be part of a trace. See [Trace scripts and requests](#trace-scripts
 Release archives ship `nus` and `nu_plugin_nus` together, and each platform has its own series of releases.
 Those for Linux `x86_64` are named like `v0.3.0`. The others have the platform in front, as in `windows-x64/v0.3.0`: `linux-arm64`, `macos-arm64`, `macos-x64` or `windows-x64`.
 [`share/nusage.toml`](share/nusage.toml) has the Mise entry that installs the newest version built for the platform.
+It leaves prereleases out. To get them too, set `nusage_prerelease = "true"` in the `[vars]` of the config that includes it.
+Mise holds a new version back for 24 hours. To get it at once, add `github:notlabs/nusage` to Mise's `minimum_release_age_excludes` setting.
 A `-dev` prerelease is always built for Linux `x86_64`, and for the others only when a change in it was made for that platform, so their newest one can be older.
 Register the companion plugin with Nushell after installation:
 
