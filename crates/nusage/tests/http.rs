@@ -388,6 +388,94 @@ fn an_error_names_the_query_parameters_and_hides_every_value() {
     }
 }
 
+#[test]
+fn an_error_hides_what_the_base_url_and_the_path_may_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let import = keyed(dir.path());
+    for (base, shown) in [
+        (
+            "http://localhost:port/v1?base=Secret",
+            "http://localhost:port/v1?base=***&api_key=***",
+        ),
+        (
+            "http://localhost:port/v1?Secret",
+            "http://localhost:port/v1?***&api_key=***",
+        ),
+        (
+            "http://localhost:port/v1?base=Sec@Secret",
+            "http://***@/pets?session=***&api_key=***",
+        ),
+        (
+            "http://localhost:port/v1#Secret",
+            "http://localhost:port/v1",
+        ),
+        (
+            "http://usr:Pass\nSecret@localhost:port",
+            "http://***@localhost:port/pets?session=***&api_key=***",
+        ),
+        (
+            "http://usr:Pa?Secret@localhost:port",
+            "http://***@/pets?session=***&api_key=***",
+        ),
+    ] {
+        let env = [("KEYED_URL", base), ("KEYED_TOKEN", "Secret")];
+        let call = format!("{import}; keyed get --session Secret");
+        let Some((message, _)) = failure("", &env, &call) else {
+            return;
+        };
+        assert!(
+            message.contains(&format!("GET {shown} failed: ")),
+            "{base}: {message}"
+        );
+        for secret in ["Secret", "usr", "Pa"] {
+            assert!(!message.contains(secret), "{base}: {message}");
+        }
+    }
+    // A path can have a query of its own, or an `@`.
+    let code = format!(
+        "source {}
+['/pets?filter=Secret' '/users/@me?limit=Secret'] | each {{|path| $\"http://ana:Secret@host($path)\" | nus shown-url http://ana:Secret@host }} | to nuon",
+        nuon_string(&petstore().to_string_lossy())
+    );
+    let output = run_with("", &[], &code).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        r#"["http://***@host/pets?filter=***", "http://***@host/users/@me?limit=***"]"#,
+        "{stderr}"
+    );
+}
+
+/// curl takes brackets in a URL for a pattern, and quotes the whole URL when they are none.
+#[test]
+fn a_trace_request_takes_brackets_in_its_url_and_names_no_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let import = keyed(dir.path());
+    let address = answer(vec![|stream| {
+        stream
+            .write_all(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 4\r\nConnection: close\r\n\r\nNope",
+            )
+            .unwrap();
+    }]);
+    let url = address.replace("http://", "http://ana:passw0rd@") + "/v[beta]";
+    let env = [("KEYED_URL", &*url), ("KEYED_TOKEN", "t0ken")];
+    let code = format!("{import}; keyed trace --session s3ssion");
+    let Some((message, _)) = failure("", &env, &code) else {
+        return;
+    };
+    let shown = address.replace("http://", "http://***@");
+    assert!(
+        message.contains(&format!(
+            "TRACE {shown}/v[beta]/pets?session=***&api_key=*** answered 403\nNope\n"
+        )),
+        "{message}"
+    );
+    for secret in ["t0ken", "passw0rd", "s3ssion"] {
+        assert!(!message.contains(secret), "{message}");
+    }
+}
+
 /// Nushell asks for a compressed body, and finds none where the server names the encoding but the answer has no body.
 #[test]
 fn an_answer_without_a_body_is_complete() {

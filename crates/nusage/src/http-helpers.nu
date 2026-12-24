@@ -92,10 +92,22 @@ def "nus request-attributes" [request: record, base: string, status: oneof<int, 
     }
 }
 
+# The requested URL as a message may show it: without the login in its base, the value of any query
+# parameter, or a fragment. Only the base can hold a login, as a path may have an `@` of its own.
+# With an `@` after a `?` or `#`, where the login ends is unclear, so nothing of the base is left.
+def "nus shown-url" [base: string]: string -> string {
+    let shown = $base
+    | str replace --regex '(?s)^(\w+://)?.*[?#].*@.*' "$1***@"
+    | str replace --regex '(?s)^(\w+://)?.*@' "$1***@"
+    let parts = $in | str replace $base $shown | split row "#" | first | split row --number 2 "?"
+    # A name ends at its `=`. Text without one, or with the path of the request in it, is a value.
+    let query = $parts.1? | default "" | split row "&" | str replace --regex '(?s)^([^=/?]+=)?.*' "$1***"
+    if ($parts.1? | is-empty) { $parts.0 } else { $"($parts.0)?($query | str join '&')" }
+}
+
 # Execute an HTTP request and return `{status, body, url, method}` without raising on non-2xx
 # status codes. Shared by `nus request` and `nus request-raw`. A request that gets no complete
-# answer within `nus timeout` is an error. `url` is for messages: of the query it has only the
-# names, and it lacks the user of the base URL, as either may hold a credential.
+# answer within `nus timeout` is an error. `url` is what `nus shown-url` gives.
 def "nus http-send" [request: record]: nothing -> record<status: int, body: any, url: string, method: string> {
     let prefix = $request.service | str uppercase | str replace --all "-" "_"
     let base = nus base $request.service $request.base
@@ -147,12 +159,7 @@ def "nus http-send" [request: record]: nothing -> record<status: int, body: any,
     } else {
         $"($base)($path)?($query | url build-query)"
     }
-    # In the encoded query, an `=` or `&` is never part of a value.
-    let names = $query | url build-query | str replace --all --regex "=[^&]*" "=***"
-    let shown = [
-        $"($base | str replace --regex "^([^/]*//)?.*@" "$1***@")($path)"
-        $names
-    ] | compact --empty | str join "?"
+    let shown = $url | nus shown-url $base
     let body = $request.body? | default null
     let started = date now
     let response = try {
@@ -185,9 +192,13 @@ def "nus http-send" [request: record]: nothing -> record<status: int, body: any,
                         let marker = "__NUS_HTTP_STATUS__:"
                         # Below a millisecond, which curl would take for no limit, it is one.
                         let seconds = if $limit == null { 0 } else { [($limit / 1sec) 0.001] | math max }
-                        let res = (^curl -sS --max-time $seconds -X TRACE ...$hdr_args -w $"\n($marker)%{http_code}" $url | complete)
+                        let res = (^curl -sS --globoff --max-time $seconds -X TRACE ...$hdr_args -w $"\n($marker)%{http_code}" $url | complete)
                         if $res.exit_code != 0 {
-                            {status: null, error: ($res.stderr | str trim), body: null}
+                            {
+                                status: null
+                                error: ($res.stderr | str trim | str replace --all $url $shown)
+                                body: null
+                            }
                         } else {
                             let parts = $res.stdout | split row $"\n($marker)"
                             let status = $parts | last | str trim | into int
