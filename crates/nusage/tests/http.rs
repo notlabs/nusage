@@ -281,20 +281,23 @@ fn every_method_has_the_time_limit_and_its_error_names_no_credentials() {
         ("KEYED_TIMEOUT", "200ms"),
     ];
     let calls = METHODS
-        .map(|method| (method, format!("keyed {method} --session s3ssion")))
+        .map(|method| {
+            let call = format!("keyed {method} --session s3ssion");
+            (method, call, "session=***&api_key=***")
+        })
         .into_iter()
         .chain(["delete", "post", "put", "patch"].map(|method| {
             let call = format!("{{name: s3ssion}} | keyed send-{method}");
-            (method, call)
+            (method, call, "api_key=***")
         }));
-    for (method, call) in calls {
+    for (method, call, query) in calls {
         let Some((message, _)) = failure("", &env, &format!("{import}; {call}")) else {
             return;
         };
         let sent = method.to_uppercase();
         assert!(
             message.contains(&format!(
-                "{sent} http://***@{address}/v1/pets failed: no complete answer within 200ms"
+                "{sent} http://***@{address}/v1/pets?{query} failed: no complete answer within 200ms"
             )),
             "{call}: {message}"
         );
@@ -318,7 +321,9 @@ fn a_url_that_nushell_refuses_is_named_without_credentials() {
             return;
         };
         assert!(
-            message.contains(&format!("GET {shown}/pets failed: Unsupported input: ")),
+            message.contains(&format!(
+                "GET {shown}/pets?api_key=*** failed: Unsupported input: "
+            )),
             "{message}"
         );
         for secret in ["t0ken", "w0rd"] {
@@ -346,11 +351,40 @@ fn the_error_of_a_refused_request_names_no_credentials() {
     };
     let shown = address.replace("http://", "http://***@");
     assert!(
-        message.contains(&format!("GET {shown}/pets answered 403\nNope\n")),
+        message.contains(&format!(
+            "GET {shown}/pets?session=***&api_key=*** answered 403\nNope\n"
+        )),
         "{message}"
     );
     for secret in ["t0ken", "passw0rd", "s3ssion"] {
         assert!(!message.contains(secret), "{message}");
+    }
+}
+
+#[test]
+fn an_error_names_the_query_parameters_and_hides_every_value() {
+    for (flags, sent, shown) in [
+        (
+            r#"--limit 25 --tags ["a&limit=b" "c=***d" "é f"]"#,
+            "?limit=25&tags=a%26limit%3Db&tags=c%3D***d&tags=%C3%A9+f",
+            "?limit=***&tags=***&tags=***&tags=***",
+        ),
+        (r#"--tags [""]"#, "?tags=", "?tags=***"),
+        ("", "", ""),
+        // Nushell sends the `?` of a query that an empty list leaves empty.
+        ("--tags []", "?", ""),
+    ] {
+        let (url, server) = serve(vec![(404, "Nope")]);
+        let call = format!("petstore list-pets {flags}");
+        let Some((message, _)) = failure(&url, &[], &call) else {
+            return;
+        };
+        let seen = server.join().unwrap();
+        assert_eq!(seen[0].line, format!("GET /pets{sent} HTTP/1.1"));
+        assert!(
+            message.contains(&format!("GET {url}/pets{shown} answered 404\nNope\n")),
+            "{call}: {message}"
+        );
     }
 }
 

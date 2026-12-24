@@ -44,6 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - While Pitchfork is not running, `sessions` and `close` of `nus mcp`, `nus rpc` and `nus ws` also cover the bridges that still run.
 - `nus rpc notify` without a bridge waits up to two seconds for the server to act on the message, instead of killing it at once.
 - A request of a generated HTTP client may take 30 seconds, including the download of the answer. Set `<SERVICE>_TIMEOUT` to change that, for example `PETSTORE_TIMEOUT=10min`, or to `0sec` for no limit. Generate the client again to get this and the fixes of HTTP clients below.
+- The errors of a generated HTTP client name the query parameters that were sent and hide every value, as in `GET https://api.example.com/pets?owner=***&limit=*** answered 400`. Generate the client again to get this.
 
 ### Fixed
 
@@ -63,7 +64,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On Windows, calls to a stdio server, such as `nus rpc call`, no longer fail while Pitchfork runs. `nus` keeps the session in its own process there, as it cannot make the private files that a bridge needs. `NUSAGE_SUPERVISOR=pitchfork` still fails.
 - A request of a generated HTTP client that gets no answer fails with the method, the URL and the reason, instead of hanging or failing with "Type mismatch".
 - An answer that breaks off is an error in a generated HTTP client. It used to pass for an empty one.
-- The errors of a generated HTTP client no longer show the query of the URL, which holds the token of a service with `query` authentication, or a user and password in `<SERVICE>_URL`.
+- The errors of a generated HTTP client no longer show the values in the query of the URL, which include the token of a service with `query` authentication, or a user and password in `<SERVICE>_URL`.
 
 ## [0.2.0](https://github.com/notlabs/nusage/compare/v0.1.1...v0.2.0) - 2026-12-17
 

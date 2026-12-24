@@ -94,8 +94,8 @@ def "nus request-attributes" [request: record, base: string, status: oneof<int, 
 
 # Execute an HTTP request and return `{status, body, url, method}` without raising on non-2xx
 # status codes. Shared by `nus request` and `nus request-raw`. A request that gets no complete
-# answer within `nus timeout` is an error. `url` is for messages: it has neither the query nor the
-# user of the base URL, as either may hold a credential.
+# answer within `nus timeout` is an error. `url` is for messages: of the query it has only the
+# names, and it lacks the user of the base URL, as either may hold a credential.
 def "nus http-send" [request: record]: nothing -> record<status: int, body: any, url: string, method: string> {
     let prefix = $request.service | str uppercase | str replace --all "-" "_"
     let base = nus base $request.service $request.base
@@ -147,7 +147,12 @@ def "nus http-send" [request: record]: nothing -> record<status: int, body: any,
     } else {
         $"($base)($path)?($query | url build-query)"
     }
-    let shown = $"($base | str replace --regex "^([^/]*//)?.*@" "$1***@")($path)"
+    # In the encoded query, an `=` or `&` is never part of a value.
+    let names = $query | url build-query | str replace --all --regex "=[^&]*" "=***"
+    let shown = [
+        $"($base | str replace --regex "^([^/]*//)?.*@" "$1***@")($path)"
+        $names
+    ] | compact --empty | str join "?"
     let body = $request.body? | default null
     let started = date now
     let response = try {
