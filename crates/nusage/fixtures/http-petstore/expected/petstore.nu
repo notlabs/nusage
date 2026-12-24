@@ -695,9 +695,8 @@ def "nus unmet" [
         return {what: $"must be of type ($types | str join ' or ')", types: $types}
     }
 
-    # Nushell takes numbers for equal that are close, but `<` and `>` only have those that differ. So
-    # of two equal ones, only whole numbers are certain.
-    let same = {|a, b| $a == $b and ([$a $b] | describe) == "list<int>" }
+    # Nushell takes close numbers for equal, so `<` and `>` are certain, and `<=` and `>=` are not.
+    let same = {|a, b| ($a | into string) == ($b | into string) }
     let limits = [
         [name of what fails];
         [minimum [integer number] "must be at least" {|limit| ($in | math min) < $limit }]

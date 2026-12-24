@@ -759,7 +759,11 @@ impl Context<'_> {
                                 format!("`{path}`: the schema of the request body: {why}"),
                             )
                         })?;
-                        Some(required_columns(&shape.ty).map_err(|why| {
+                        let mut read_only = BTreeSet::new();
+                        if let Ok(schema) = serde_json::from_str(schema) {
+                            read_only_fields(&schema, &schema, &mut read_only);
+                        }
+                        Some(required_columns(&shape.ty, &read_only).map_err(|why| {
                             Diagnostic::new(
                                 &header.path,
                                 format!("`{path}`: the type of the request body: {why}"),
@@ -837,7 +841,7 @@ impl Context<'_> {
                             format!("`{path}`: the schema of the request body: {why}"),
                         )
                     })?;
-                    Some(required_columns(&shape.ty).map_err(|why| {
+                    Some(required_columns(&shape.ty, &BTreeSet::new()).map_err(|why| {
                         Diagnostic::new(
                             &header.path,
                             format!("`{path}`: the type of the request body: {why}"),
@@ -2405,8 +2409,8 @@ fn lower_input(
                 "has a JSON schema, so framing cannot be `text`".to_string()
             ));
         }
-        let req_ty =
-            required_columns(&shape.ty).map_err(|why| at(format!("the schema type: {why}")))?;
+        let req_ty = required_columns(&shape.ty, &BTreeSet::new())
+            .map_err(|why| at(format!("the schema type: {why}")))?;
         match framing {
             Framing::Jsonl => NuType(format!("list<{}>", req_ty.as_str())),
             _ => req_ty,
@@ -2891,7 +2895,8 @@ pub fn value_from_text(text: &str, ty: &NuType) -> Result<Value, String> {
 
 /// The type with the optional columns of its record, or of its table's rows (recursively across nested records, tables, lists, and unions), left out: what a schema requires of an input.
 /// Nushell holds a record to every field its type names and lets it carry more, so a caller passes the optional properties it has and none it does not; the fields a schema does not require are `oneof<T, nothing>` in the shape.
-fn required_columns(ty: &NuType) -> Result<NuType, String> {
+/// Those in `read_only` are left out as well.
+fn required_columns(ty: &NuType, read_only: &BTreeSet<String>) -> Result<NuType, String> {
     fn is_optional(column: &Type) -> bool {
         matches!(
             column,
@@ -2899,34 +2904,72 @@ fn required_columns(ty: &NuType) -> Result<NuType, String> {
         )
     }
 
-    fn narrow(ty: &Type) -> Type {
+    fn narrow(ty: &Type, read_only: &BTreeSet<String>) -> Type {
         match ty {
             Type::Record(columns) => Type::Record(
                 columns
                     .iter()
-                    .filter(|(_, column)| !is_optional(column))
-                    .map(|(name, column)| (name.clone(), narrow(column)))
+                    .filter(|(name, column)| !is_optional(column) && !read_only.contains(name))
+                    .map(|(name, column)| (name.clone(), narrow(column, read_only)))
                     .collect(),
             ),
             Type::Table(columns) => Type::Table(
                 columns
                     .iter()
-                    .filter(|(_, column)| !is_optional(column))
-                    .map(|(name, column)| (name.clone(), narrow(column)))
+                    .filter(|(name, column)| !is_optional(column) && !read_only.contains(name))
+                    .map(|(name, column)| (name.clone(), narrow(column, read_only)))
                     .collect(),
             ),
-            Type::List(inner) => Type::List(Box::new(narrow(inner))),
-            Type::OneOf(members) => Type::OneOf(members.iter().map(narrow).collect()),
+            Type::List(inner) => Type::List(Box::new(narrow(inner, read_only))),
+            Type::OneOf(members) => Type::OneOf(
+                members
+                    .iter()
+                    .map(|member| narrow(member, read_only))
+                    .collect(),
+            ),
             other => other.clone(),
         }
     }
 
     let parsed = parse_type(ty)?;
-    let narrowed = narrow(&parsed);
+    let narrowed = narrow(&parsed, read_only);
     if narrowed == parsed {
         return Ok(ty.clone());
     }
     Ok(NuType(narrowed.to_string()))
+}
+
+/// The names of the fields that a schema has as `readOnly` in any place, which OpenAPI asks for in answers only.
+/// The type of a body names none of them, as it only has to let every valid body in: `nus checked-body` holds each field to its place.
+fn read_only_fields(
+    schema: &serde_json::Value,
+    root: &serde_json::Value,
+    names: &mut BTreeSet<String>,
+) {
+    /// `depth` ends a definition that comes back to itself.
+    fn read_only(field: &serde_json::Value, root: &serde_json::Value, depth: usize) -> bool {
+        let target = field["$ref"]
+            .as_str()
+            .and_then(|reference| root.pointer(reference.strip_prefix('#')?));
+        let several = field["allOf"].as_array().into_iter().flatten();
+        field["readOnly"] == true
+            || (depth > 0
+                && several
+                    .chain(target)
+                    .any(|part| read_only(part, root, depth - 1)))
+    }
+    for (name, field) in schema["properties"].as_object().into_iter().flatten() {
+        if read_only(field, root, 4) {
+            names.insert(name.clone());
+        }
+    }
+    let members = schema
+        .as_object()
+        .into_iter()
+        .flat_map(|object| object.values());
+    for member in members.chain(schema.as_array().into_iter().flatten()) {
+        read_only_fields(member, root, names);
+    }
 }
 
 /// The type a signature reads from the annotation: nu-parser keeps its type parser private, so the annotation is parsed as the type of a parameter.
@@ -3744,7 +3787,7 @@ cmd "get" {
         let input = NuType(
             "record<id: int, opt: oneof<string, nothing>, meta: record<req: string, skip: oneof<int, nothing>>, items: list<record<k: string, v: oneof<bool, nothing>>>, rows: table<a: int, b: oneof<string, nothing>>, choice: oneof<record<x: int, y: oneof<int, nothing>>, string>>".into(),
         );
-        let narrowed = required_columns(&input).unwrap();
+        let narrowed = required_columns(&input, &BTreeSet::new()).unwrap();
         assert_eq!(
             narrowed.as_str(),
             "record<id: int, meta: record<req: string>, items: list<record<k: string>>, rows: table<a: int>, choice: oneof<record<x: int>, string>>"

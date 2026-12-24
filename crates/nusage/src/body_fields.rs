@@ -73,7 +73,9 @@ impl<'a> Reader<'a> {
                 name
             };
             let kind = self.kind(&field.schema);
-            let required = if field.required { ", required" } else { "" };
+            // OpenAPI asks for a `readOnly` field in answers only.
+            let required = field.required && !self.read_only(&field.schema, &mut Vec::new());
+            let required = if required { ", required" } else { "" };
             lines.push(format!("{}{name}: {kind}{required}", "  ".repeat(level)));
             self.list(&field.schema, &seen, level + 1, depth, lines);
         }
@@ -161,14 +163,20 @@ impl<'a> Reader<'a> {
                 );
             }
             for keyword in ["anyOf", "oneOf"] {
-                // Those without fields, such as null, leave the ones of the others as they are.
                 let mut records: Vec<Fields> = Vec::new();
                 for alternative in members(part, keyword) {
                     let mut followed = here.clone();
-                    records.push(self.fields(alternative, &mut followed));
+                    let fields = self.fields(alternative, &mut followed);
                     seen.extend(followed);
+                    // One of another type, such as null, says nothing about the fields of a record.
+                    let other = self
+                        .parts(alternative, &mut Vec::new())
+                        .iter()
+                        .any(|part| !may_be_record(part));
+                    if !(other && fields.is_empty()) {
+                        records.push(fields);
+                    }
                 }
-                records.retain(|fields| !fields.is_empty());
                 let mut either = Fields::new();
                 for (name, field) in records.iter().flatten() {
                     let required = records.iter().all(|fields| {
@@ -195,6 +203,17 @@ impl<'a> Reader<'a> {
             }
         }
         fields
+    }
+
+    /// Whether any of what holds here, also in an alternative, is `readOnly`.
+    fn read_only(&self, schema: &Value, seen: &mut Vec<String>) -> bool {
+        self.parts(schema, seen).into_iter().any(|part| {
+            part.get("readOnly") == Some(&Value::Bool(true))
+                || ["anyOf", "oneOf"]
+                    .into_iter()
+                    .flat_map(|keyword| members(part, keyword))
+                    .any(|alternative| self.read_only(alternative, seen))
+        })
     }
 
     /// The allowed values, when the schema has a list of them.
@@ -246,6 +265,15 @@ fn members<'s>(schema: &'s Map<String, Value>, keyword: &str) -> std::slice::Ite
     match schema.get(keyword) {
         Some(Value::Array(members)) => members.iter(),
         _ => [].iter(),
+    }
+}
+
+/// Whether the type that a schema names, if it does, has records.
+fn may_be_record(schema: &Map<String, Value>) -> bool {
+    match schema.get("type") {
+        None => true,
+        Some(Value::Array(several)) => several.iter().any(|ty| ty == "object"),
+        Some(only) => only == "object",
     }
 }
 
@@ -325,6 +353,37 @@ mod tests {
         assert_eq!(
             listed(schema),
             "Body: record\n  model: string\n  size: oneof<string, nothing>, one of \"s\", \"m\", null\n  \"with\\nbreak\": any"
+        );
+    }
+
+    #[test]
+    fn a_field_is_required_only_where_every_record_has_to_have_it() {
+        let named = json!({ "type": "object", "required": ["a"], "properties": { "a": { "type": "integer" } } });
+        let either = |other: Value| listed(json!({ "anyOf": [named, other] }));
+        assert_eq!(
+            either(json!({ "type": "null" })),
+            "Body: oneof<record, nothing>\n  a: int, required"
+        );
+        for other in [json!({ "type": "object" }), json!({ "required": ["b"] })] {
+            let listed = either(other);
+            assert!(listed.ends_with("\n  a: int"), "{listed}");
+        }
+    }
+
+    #[test]
+    fn a_read_only_field_is_not_required() {
+        let schema = json!({
+            "$defs": {
+                "Base": { "type": "object", "required": ["id", "at", "name"], "properties": {
+                    "id": { "type": "integer" }, "at": { "$ref": "#/$defs/At" }, "name": { "type": "string" }
+                } },
+                "At": { "type": "string", "readOnly": true }
+            },
+            "allOf": [{ "$ref": "#/$defs/Base" }, { "properties": { "id": { "readOnly": true } } }]
+        });
+        assert_eq!(
+            listed(schema),
+            "Body: record\n  id: int\n  at: string\n  name: string, required"
         );
     }
 

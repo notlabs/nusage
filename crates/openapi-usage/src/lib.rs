@@ -667,10 +667,8 @@ impl Command {
                             match media_type.get("schema") {
                                 Some(raw_schema) => {
                                     let file = format!("schemas/{name}.body.schema.json");
-                                    let mut bundled =
+                                    let bundled =
                                         resolver.bundle(body_file.as_deref(), at, raw_schema)?;
-                                    let whole = bundled.clone();
-                                    without_required_read_only(&mut bundled, &[], &whole);
                                     schemas.push((file.clone(), bundled));
                                     Some(file)
                                 }
@@ -1262,63 +1260,6 @@ impl Resolver {
         }
         Ok(())
     }
-}
-
-/// Take the `readOnly` fields of a request body out of `required`, which OpenAPI applies to them in answers only, where JSON Schema makes no difference.
-/// `above` has the ones that the schemas around this one in an `allOf` have.
-fn without_required_read_only(schema: &mut Value, above: &[String], root: &Value) {
-    match schema {
-        Value::Object(_) => {
-            let mut read_only = above.to_vec();
-            for part in all_of(schema, root) {
-                let fields = part.get("properties").and_then(Value::as_object);
-                let fields = fields.into_iter().flatten().filter(|(_, field)| {
-                    all_of(field, root)
-                        .iter()
-                        .any(|part| part.get("readOnly") == Some(&Value::Bool(true)))
-                });
-                read_only.extend(fields.map(|(name, _)| name.clone()));
-            }
-            for (keyword, member) in schema.as_object_mut().into_iter().flatten() {
-                match (keyword.as_str(), member) {
-                    ("required", Value::Array(required)) => {
-                        required.retain(|name| !read_only.iter().any(|known| name == known));
-                    }
-                    ("allOf", Value::Array(parts)) => {
-                        for part in parts {
-                            without_required_read_only(part, &read_only, root);
-                        }
-                    }
-                    (_, member) => without_required_read_only(member, &[], root),
-                }
-            }
-        }
-        Value::Array(members) => {
-            for member in members {
-                without_required_read_only(member, &[], root);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// The schemas that hold where `schema` does: itself and what its `$ref` and `allOf` name in turn, each once.
-fn all_of<'a>(schema: &'a Value, root: &'a Value) -> Vec<&'a Value> {
-    let mut parts = vec![schema];
-    let mut seen = BTreeSet::new();
-    let mut at = 0;
-    while let Some(part) = parts.get(at).copied() {
-        at += 1;
-        let several = part.get("allOf").and_then(Value::as_array);
-        parts.extend(several.into_iter().flatten());
-        let reference = part.get("$ref").and_then(Value::as_str);
-        if let Some(pointer) = reference.and_then(|reference| reference.strip_prefix('#'))
-            && seen.insert(pointer)
-        {
-            parts.extend(root.pointer(pointer));
-        }
-    }
-    parts
 }
 
 fn decode_pointer_segment(seg: &str) -> String {

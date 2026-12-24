@@ -978,7 +978,10 @@ fn a_field_that_the_schema_does_not_list_is_sent_with_a_hint() {
         })
     );
     // One hint for each of the two, and none for the second call.
-    let hints: Vec<&str> = stderr.lines().collect();
+    let hints: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("hint:"))
+        .collect();
     assert_eq!(
         hints,
         [
@@ -1005,7 +1008,13 @@ fn a_checked_body_is_sent_as_it_was() {
     });
     // Without a type or fields, the input is `any`, so it may be text.
     let untyped = serde_json::json!({ "maxItems": 3 });
+    // The service sets the `id`, so neither the type nor the check asks for it.
+    let read_only = serde_json::json!({ "allOf": [
+        { "type": "object", "required": ["id"], "properties": { "id": { "type": "integer" } } },
+        { "properties": { "id": { "readOnly": true } } }
+    ] });
     let cases = [
+        (read_only, "{}"),
         (
             typed.clone(),
             "{at: 2026-10-28T21:31:02+02:00, wait: 5sec, data: 0x[ff 00], size: 1kB, ratio: 1.0, tag: null}",
@@ -1085,9 +1094,11 @@ fn only_json_with_a_schema_is_checked() {
     assert!(!module.contains("nus checked-body"), "{module}");
 }
 
-/// Every schema here against every body, in one Nushell: the check in the module refuses what the validator of `nus validate` does.
+/// Every schema here against every body, in one Nushell.
+/// The check never refuses what the validator of `nus validate` accepts.
+/// Of the schemas that it reads as a whole, it also refuses everything that the validator does.
 #[test]
-fn the_check_of_a_body_agrees_with_the_validator() {
+fn the_check_refuses_no_body_that_the_validator_accepts() {
     use serde_json::json;
     let pet = json!({
         "$defs": {
@@ -1108,7 +1119,7 @@ fn the_check_of_a_body_agrees_with_the_validator() {
         },
         "$ref": "#/$defs/Pet"
     });
-    let schemas = [
+    let read = [
         json!({ "type": "string" }),
         json!({ "type": ["integer", "null"] }),
         json!({ "type": "number", "minimum": 1, "exclusiveMaximum": 2 }),
@@ -1130,10 +1141,30 @@ fn the_check_of_a_body_agrees_with_the_validator() {
         json!({ "type": "array", "items": { "anyOf": [{ "type": "null" }, { "type": "integer" }, { "required": ["a"], "type": "object" }] } }),
         json!({ "oneOf": [{ "type": "object" }, { "type": "array" }] }),
         json!({ "allOf": [{ "required": ["a"] }, { "properties": { "a": { "type": "integer" } } }], "type": "object" }),
+        json!({ "allOf": [{ "properties": { "a": {} } }, { "additionalProperties": false }] }),
+        json!({ "properties": { "a": {} }, "patternProperties": { "^k": {} }, "additionalProperties": false }),
+        json!({ "exclusiveMinimum": 0 }),
+        json!({ "items": { "anyOf": [
+            { "properties": { "kind": { "const": "cat" }, "lives": { "type": "integer" } }, "required": ["kind"] },
+            { "properties": { "kind": { "const": "dog" }, "lives": { "type": "null" } }, "required": ["kind"] }
+        ] } }),
         json!(true),
         json!({}),
         pet,
     ];
+    let left = [
+        json!({ "additionalProperties": true, "unevaluatedProperties": false }),
+        json!({ "properties": { "a": {} }, "unevaluatedProperties": false }),
+        json!({ "not": { "type": "object" }, "multipleOf": 2, "uniqueItems": true, "minProperties": 2 }),
+        json!({ "oneOf": [{ "type": "integer" }, { "type": "number" }] }),
+        json!({ "type": "object", "required": ["a"], "properties": { "a": { "readOnly": true } } }),
+        // Nushell reads these patterns in another way.
+        json!({ "pattern": r"^[^\w]$" }),
+        json!({ "pattern": "^[a&&b]+$" }),
+    ];
+    let schemas: Vec<_> = read.iter().chain(&left).collect();
+    // Nushell takes these for 0.
+    let close = [json!(1e-16), json!(-1e-16)];
     let bodies = [
         json!(null),
         json!(true),
@@ -1148,6 +1179,10 @@ fn the_check_of_a_body_agrees_with_the_validator() {
         json!("ab"),
         json!("abcd"),
         json!("ééé"),
+        json!("é"),
+        json!("a&b"),
+        close[0].clone(),
+        close[1].clone(),
         json!([]),
         json!([1]),
         json!([1, 2.0]),
@@ -1169,12 +1204,14 @@ fn the_check_of_a_body_agrees_with_the_validator() {
         json!({ "kind": "bird" }),
         json!({ "kind": "dog", "friend": { "kind": "cat", "lives": 1 } }),
         json!({ "kind": "dog", "friend": { "kind": "cat", "lives": null } }),
+        json!([{ "kind": "cat", "lives": 1 }, { "kind": "dog", "lives": null }, { "kind": "cat", "lives": 2 }]),
+        json!([{ "kind": "cat", "lives": null }, { "kind": "dog", "lives": null }, { "kind": "cat", "lives": 2 }]),
     ];
     let dir = tempfile::tempdir().unwrap();
     let cases = dir.path().join("cases.json");
     std::fs::write(
         &cases,
-        json!({ "schemas": schemas[..], "bodies": bodies[..] }).to_string(),
+        json!({ "schemas": schemas, "bodies": bodies[..] }).to_string(),
     )
     .unwrap();
     let helpers = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/http-body-helpers.nu");
@@ -1200,18 +1237,22 @@ $cases.schemas | each {{|schema|
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     let accepted: Vec<Vec<bool>> = serde_json::from_slice(&output.stdout).unwrap();
-    for (schema, accepted) in schemas.iter().zip(&accepted) {
+    for (index, (schema, accepted)) in schemas.iter().zip(&accepted).enumerate() {
         // The validator doesn't end on a schema that comes back to itself, so say what a reader of it would.
         let validator = schema
             .get("$defs")
             .is_none()
             .then(|| nushell_schema::validate::Schema::new(schema).unwrap());
         for (body, accepted) in bodies.iter().zip(accepted) {
-            let expected = match &validator {
+            let valid = match &validator {
                 Some(validator) => validator.is_valid(body),
                 None => is_pet(body),
             };
-            assert_eq!(*accepted, expected, "{body} for {schema}: {stderr}");
+            if valid {
+                assert!(accepted, "refused {body} for {schema}: {stderr}");
+            } else if index < read.len() && !close.contains(body) {
+                assert!(!accepted, "accepted {body} for {schema}: {stderr}");
+            }
         }
     }
 }
@@ -1224,15 +1265,22 @@ fn is_pet(body: &serde_json::Value) -> bool {
     }
 }
 
-/// The generator refuses such a reference only where it reads one, which isn't in `patternProperties`.
+/// Neither does the validator, so these aren't in the table above.
 #[test]
-fn a_reference_that_cannot_be_followed_refuses_nothing() {
+fn what_the_check_cannot_read_refuses_nothing() {
     let helpers = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/http-body-helpers.nu");
     let code = format!(
         r###"source {}
-for ref in ["#here" "other.json" "#/$defs/None"] {{
-    let schema = {{type: object, patternProperties: {{"^a": {{"$ref": $ref}}}}}}
-    {{a: 1}} | nus checked-body ($schema | to json) | ignore
+for schema in [
+    {{properties: {{a: {{"$ref": "#here"}}}}}}
+    {{properties: {{a: {{"$ref": "other.json"}}}}}}
+    {{properties: {{a: {{"$ref": "#/$defs/None"}}}}}}
+    {{patternProperties: {{"^prefix[^]$": {{type: integer}}}}}}
+    {{patternProperties: {{"^prefix[^]$": {{}}}}, additionalProperties: false}}
+    {{patternProperties: {{"^prefix[^]$": {{}}}}, additionalProperties: {{type: integer}}}}
+    {{properties: {{a: {{pattern: "^prefix[^]$"}}}}}}
+] {{
+    {{a: x}} | nus checked-body ($schema | to json) | ignore
 }}"###,
         nuon_string(&helpers.to_string_lossy()),
     );
@@ -1241,7 +1289,6 @@ for ref in ["#here" "other.json" "#/$defs/None"] {{
     };
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
-    assert_eq!(stderr, "");
 }
 
 #[test]

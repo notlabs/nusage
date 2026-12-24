@@ -534,7 +534,14 @@ The error names the field and what the schema allows, and never the value, becau
 A field that the schema doesn't list is sent, with a hint on stderr in case it is a typing error.
 It is refused only where the schema has `additionalProperties: false`.
 `help firewall patch-rule` lists the fields of the body, with their types and allowed values.
-The check leaves `format` and `not` to the service, and takes a value that fits several alternatives of a `oneOf`.
+
+The check refuses only what is certainly wrong.
+It reads types, required fields, `enum`, `const`, the limits of numbers, the lengths of text and lists, and `pattern`.
+In `anyOf` and `oneOf`, one fitting alternative is enough.
+Everything else in a schema, such as `format`, `not` or `uniqueItems`, is left to the service.
+A required field that is `readOnly` may be missing, because the service sets it.
+Bytes are sent unchecked.
+Nushell's `http` takes them for types such as `application/merge-patch+json`, but not for `application/json`.
 
 Requests can be part of a trace. See [Trace scripts and requests](#trace-scripts-and-requests).
 
