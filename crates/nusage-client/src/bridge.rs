@@ -592,7 +592,11 @@ impl McpBridgeState {
 fn service_err_to_mcp(err: rmcp::ServiceError) -> ErrorData {
     match err {
         rmcp::ServiceError::McpError(data) => data,
-        other => ErrorData::new(ErrorCode::INTERNAL_ERROR, other.to_string(), None),
+        other => ErrorData::new(
+            ErrorCode::INTERNAL_ERROR,
+            crate::mcp::service_message(other),
+            None,
+        ),
     }
 }
 
@@ -741,7 +745,7 @@ async fn connect_mcp_upstream(
             handler
                 .serve(transport)
                 .await
-                .map_err(|e| Error::Mcp(format!("MCP HTTP initialize failed: {e}")))
+                .map_err(crate::mcp::http_init_error)
         }
         McpTarget::WebMcp { .. } => Err(Error::Invalid(
             "use `start_webmcp` (`--kind webmcp`) for WebMCP targets".into(),

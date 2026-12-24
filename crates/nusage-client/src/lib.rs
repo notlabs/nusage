@@ -51,6 +51,45 @@ const LOOPBACK_CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_PITCHFORK_PROBE_TTL: Duration = Duration::from_secs(5);
 
+/// Show the same parts of a service URL as `nus shown-url`, even when the URL is malformed.
+/// A password can contain a slash or another `@`, so a parsed host alone cannot tell us where the login ends.
+fn shown_url(url: &str) -> String {
+    let mut shown = String::new();
+    let rest = if let Some((login, rest)) = url.rsplit_once('@') {
+        if let Some((scheme, _)) = login.split_once("://")
+            && scheme.chars().all(|c| c.is_alphanumeric() || c == '_')
+        {
+            shown.push_str(scheme);
+            shown.push_str("://");
+        }
+        shown.push_str("***");
+        if login.contains(['?', '#']) {
+            return shown;
+        }
+        shown.push('@');
+        rest
+    } else {
+        url
+    };
+    let rest = rest.split_once('#').map_or(rest, |(base, _)| base);
+    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+    shown.push_str(path);
+    if !query.is_empty() {
+        for (index, field) in query.split('&').enumerate() {
+            shown.push(if index == 0 { '?' } else { '&' });
+            if let Some((name, _)) = field.split_once('=')
+                && !name.is_empty()
+                && !name.contains(['/', '?'])
+            {
+                shown.push_str(name);
+                shown.push('=');
+            }
+            shown.push_str("***");
+        }
+    }
+    shown
+}
+
 /// What every HTTP client here has in common: a limit on connecting, and no redirects, so that credentials stay with the server they are for.
 ///
 /// Limit the time of a whole request on the request itself, since health checks and long streams share a client.
@@ -1050,6 +1089,38 @@ impl ClientPool {
         } else {
             let local = self.mcp.close(filter).await;
             Ok(self.close_unsupervised(&["mcp", "webmcp"], filter).await + local)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shown_urls_hide_credentials_even_in_invalid_endpoints() {
+        for (url, shown) in [
+            ("https://host/path", "https://host/path"),
+            ("http://login:s3cret@host/rpc", "http://***@host/rpc"),
+            ("http://login:s3/cret@host", "http://***@host"),
+            ("http://login:s3@cret@host", "http://***@host"),
+            ("http://login:s3?cret@host", "http://***"),
+            ("http://login:s3#cret@host", "http://***"),
+            ("login:s3cret@host:bad", "***@host:bad"),
+            (
+                "ws://[::1]:8000/?key=s3cret#s3cret",
+                "ws://[::1]:8000/?key=***",
+            ),
+            ("https://host/path#s3cret", "https://host/path"),
+            (
+                "http://host/?key=s3cret&empty=&s3cret&key=x=y",
+                "http://host/?key=***&empty=***&***&key=***",
+            ),
+            ("http://host/?s3cret/path?key=s3cret", "http://host/?***"),
+            ("http://host/?key=s3cret@host", "http://***"),
+            ("host?s3cret@host", "***"),
+        ] {
+            assert_eq!(shown_url(url), shown, "{url}");
         }
     }
 }

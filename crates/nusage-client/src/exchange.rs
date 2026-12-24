@@ -203,7 +203,7 @@ pub(crate) async fn exchange(
 ) -> Result<Reply, Failure> {
     let failed = |error: reqwest::Error| Failure {
         fate: fate_of_error(&error),
-        error: describe(error.to_string()),
+        error: describe(error.without_url().to_string()),
     };
     let response = request.send().await.map_err(failed)?;
     let status = response.status();

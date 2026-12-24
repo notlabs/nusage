@@ -78,7 +78,7 @@ impl WsConnection {
                         std::io::ErrorKind::TimedOut,
                         format!(
                             "timed out connecting to WebSocket `{}` after {connect_timeout:?}",
-                            key.url
+                            crate::shown_url(&key.url)
                         ),
                     ))
                 })?
@@ -488,6 +488,32 @@ impl WsPool {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn a_websocket_timeout_hides_credentials() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let key = WsKey {
+            url: format!("ws://{addr}/events?key=s3cret"),
+            headers: BTreeMap::new(),
+        };
+        let limit = Duration::from_millis(50);
+        let ws = WsConnection::connect(&key, limit, 1).await.err().unwrap();
+        let rpc = crate::jsonrpc::RpcPool::new()
+            .with_connect_timeout(limit)
+            .connect(&crate::jsonrpc::Target::ws(&key.url, key.headers))
+            .await
+            .err()
+            .unwrap();
+        for error in [ws, rpc] {
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("ws://{addr}/events?key=***")),
+                "{message}"
+            );
+            assert!(!message.contains("s3cret"), "{message}");
+        }
+    }
 
     #[tokio::test]
     async fn ws_connection_close_is_bounded_when_sink_mutex_is_held() {

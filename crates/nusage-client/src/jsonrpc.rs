@@ -333,7 +333,8 @@ impl RpcConnection {
             Error::Io(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!(
-                    "timed out connecting to JSON-RPC WebSocket `{url}` after {connect_timeout:?}"
+                    "timed out connecting to JSON-RPC WebSocket `{}` after {connect_timeout:?}",
+                    crate::shown_url(url)
                 ),
             ))
         })?
@@ -1350,10 +1351,18 @@ impl HttpPeer<'_> {
         if let Some(timeout) = timeout {
             request = request.timeout(timeout);
         }
-        let reply = exchange(request, kind, Error::Http).await?;
+        let reply = exchange(request, kind, |reason| match self {
+            Self::Named { .. } => Error::Http(format!(
+                "{method} {} failed: {reason}",
+                crate::shown_url(&url)
+            )),
+            Self::Bridge(_) => Error::Http(reason),
+        })
+        .await?;
         if !reply.status.is_success() {
             return Err(reply.failure(Error::Http(format!(
-                "{method} {url} answered {}: {}",
+                "{method} {} answered {}: {}",
+                crate::shown_url(&url),
                 reply.status,
                 reply.text()
             ))));

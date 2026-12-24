@@ -444,6 +444,49 @@ fn protocol_posts_send_credentials_but_never_print_them() {
     }
 }
 
+// Generated event commands delegate to the Rust client even when ordinary calls use Nu.
+#[test]
+fn rpc_wait_event_hides_credentials_on_refusal_and_disconnect() {
+    let (url, server) = serve(vec![(401, "Nope")]);
+    let lost = answer(vec![|_| {}]);
+    for (base, reason) in [
+        (&url, "answered 401 Unauthorized: Nope"),
+        (&lost, "failed: error sending request"),
+    ] {
+        let host = base.strip_prefix("http://").unwrap();
+        let target = format!("http://login:s3cret@{host}/rpc?key=s3cret#s3cret");
+        let out = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .env("NUSAGE_SUPERVISOR", "inprocess")
+            .args([
+                "rpc",
+                "wait-event",
+                "--transport",
+                "http",
+                "--target",
+                &target,
+                "--method",
+                "tick",
+                "--timeout-ms",
+                "200",
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        for text in [String::from_utf8_lossy(&out.stdout), stderr.clone()] {
+            assert!(
+                !text.contains("login") && !text.contains("s3cret"),
+                "{text}"
+            );
+        }
+        assert!(
+            stderr.contains(&format!("POST http://***@{host}/rpc?key=*** {reason}")),
+            "{stderr}"
+        );
+    }
+    server.join().unwrap();
+}
+
 const METHODS: [&str; 8] = [
     "get", "delete", "post", "put", "patch", "head", "options", "trace",
 ];
