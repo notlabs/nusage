@@ -1554,7 +1554,10 @@ mod tests {
     fn inline_script_headers_work_without_shebang_or_sidecar() {
         let dir = dir_of("inline-header");
         let sidecar = dir.join(".<inline>.usage.kdl");
-        fs::write(&sidecar, "flag \"--from-sidecar\"\n").unwrap();
+        // Windows has no such file name.
+        if cfg!(unix) {
+            fs::write(&sidecar, "flag \"--from-sidecar\"\n").unwrap();
+        }
 
         // Line 1 `#MISE extends` without a shebang is detected.
         assert_eq!(

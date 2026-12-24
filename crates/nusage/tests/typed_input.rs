@@ -698,6 +698,9 @@ $in.x
                 let _ = symlink(&nu_exe, test_bin.join("nu"));
             }
         }
+        // `mise run` leaves its own installs out of a task's PATH, so `nu` is here too.
+        #[cfg(windows)]
+        std::fs::copy(&nu_exe, test_bin.join("nu.exe")).unwrap();
         let mut path_entries = vec![test_bin, nus_exe.parent().unwrap().to_path_buf()];
         if let Some(nu_dir) = nu_exe.parent().filter(|p| !p.as_os_str().is_empty()) {
             path_entries.push(nu_dir.to_path_buf());

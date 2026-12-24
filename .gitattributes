@@ -1,0 +1,2 @@
+# The generated modules that the tests compare have LF, as `nus` writes them, on Windows too.
+* text=auto eol=lf

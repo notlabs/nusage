@@ -11,10 +11,11 @@ use std::time::{Duration, Instant};
 use serde_json::{Value as Json, json};
 
 fn caller() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("fixtures/script-calls/script.nu")
-        .canonicalize()
-        .unwrap()
+    // Not `canonicalize`, whose `\\?\` paths on Windows are not what an editor sends.
+    std::path::absolute(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/script-calls/script.nu"),
+    )
+    .unwrap()
 }
 
 fn uri(path: &Path) -> String {

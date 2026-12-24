@@ -2223,7 +2223,7 @@ mod tests {
     #[test]
     fn semantic_tokens_range_delta_and_pull_diagnostics_filter_line_0() {
         let mut state = State::default();
-        let path = PathBuf::from("/tmp/nusage-lsp-tokens.nu");
+        let path = std::env::temp_dir().join("nusage-lsp-tokens.nu");
         let uri = file_uri(&path);
         let src = "#!/usr/bin/env nus\n#USAGE arg \"<x>\"\n$usage.args.x\n";
 
@@ -2416,7 +2416,7 @@ mod tests {
             nu_supports_pull_diagnostics: true,
             ..State::default()
         };
-        let path = PathBuf::from("/tmp/nusage-lsp-diag-baseline.nu");
+        let path = std::env::temp_dir().join("nusage-lsp-diag-baseline.nu");
         let uri = file_uri(&path);
         let src = "#!/usr/bin/env nus\n#USAGE arg \"<x>\"\n$usage.args.x\n";
 

@@ -2230,7 +2230,7 @@ mod tests {
 
     #[test]
     fn assemble_spec_text_honors_texts_for_includes_and_cmd_includes() {
-        let dir = PathBuf::from("/virtual-nusage-spec-texts");
+        let dir = std::path::absolute("/virtual-nusage-spec-texts").unwrap();
         let main = dir.join("tool.usage.kdl");
         let shared = dir.join("shared.kdl");
         let inc_cmd = dir.join("sub.kdl");
