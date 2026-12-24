@@ -1031,7 +1031,7 @@ impl<'a> Writer<'a> {
                 self.facts,
                 self.host,
                 self.cache.as_deref_mut(),
-                self.purpose != Purpose::Check,
+                self.purpose == Purpose::Run,
             )
         } else {
             Calls::default()

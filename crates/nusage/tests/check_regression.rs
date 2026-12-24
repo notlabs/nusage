@@ -926,7 +926,7 @@ usage = 'flag (int)"--count <n>" default="2"'
     );
 
     // 7. Checking a script that calls a script with a `mount` (even combined with `#MISE extends`)
-    //    must never execute the mount command.
+    //    must never execute the mount command, and neither must a plan, however deep the call is.
     let mount_marker = single.join("mount-ran");
     let mount_cmd = format!("touch '{}'", mount_marker.display());
     let mounted = single.join(".mise/tasks/mounted.nu");
@@ -958,6 +958,20 @@ usage = 'flag (int)"--count <n>" default="2"'
     );
     let mounted_err = String::from_utf8_lossy(&mounted_out.stderr);
     assert!(mounted_err.contains("unresolved mount"), "{mounted_err}");
+
+    let outer = single.join(".mise/tasks/outer.nu");
+    write_exec(&outer, "#!/usr/bin/env nus\n./caller_mounted.nu\n");
+    for script in [&caller_mounted, &outer] {
+        let planned = mise_cmd(&single, &single, &["plan", script.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(planned.status.success(), "{planned:?}");
+        assert!(
+            !mount_marker.exists(),
+            "nus plan must never execute a mount command: {}",
+            script.display()
+        );
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

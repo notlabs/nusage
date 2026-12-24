@@ -174,7 +174,7 @@ fn prepare_with_host(
             facts,
             host,
             cache.as_deref_mut(),
-            purpose != calls::Purpose::Check,
+            purpose == calls::Purpose::Run,
         )
     } else {
         Calls::default()

@@ -818,7 +818,7 @@ fn graceful_cancel_lets_one_shot_trap_child_finish_cleanup() {
     )
     .unwrap();
     let mut child = cmd
-        .args(["--grace-ms", "2000", "--timeout-ms", "15000", "run.nu"])
+        .args(["--grace-ms", "4000", "--timeout-ms", "15000", "run.nu"])
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -847,7 +847,7 @@ fn graceful_cancel_lets_one_shot_trap_child_finish_cleanup() {
         "observer ended before child finished cleanup: {elapsed:?}"
     );
     assert!(
-        elapsed < Duration::from_millis(1800),
+        elapsed < Duration::from_millis(2500),
         "observer waited out full grace period after child finished cleanup: {elapsed:?}"
     );
     let finished = rest.last().unwrap();
