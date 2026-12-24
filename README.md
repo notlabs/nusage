@@ -523,7 +523,6 @@ A request that gets no complete answer in that time, or loses its connection, is
 The error names the request and says why it failed.
 The URL in an error shows query parameter names and hides their values, the login and the fragment, as in `GraphQL POST https://***@api.example.com/graphql?key=*** answered 401`.
 The client leaves out request headers but includes the service's own error message, which may repeat values it received.
-Generate the client again to get these changes.
 
 An OpenAPI client checks a JSON body against its schema before sending anything.
 This needs neither `nus` nor its plugin.
