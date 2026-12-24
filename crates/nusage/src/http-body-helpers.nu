@@ -64,11 +64,18 @@ def "nus body-findings" [
             if $unmet != null {
                 $found ++= [{at: $at, what: $"($named) ($unmet.what)", refused: true, types: $unmet.types}]
             }
-            if $part.items? != null and array in $types {
-                let from = $part.prefixItems? | default [] | length
-                let items = $place.values | nus only $types [array] | each { skip $from } | flatten
-                $places ++= [{values: $items, at: $"($at)[]", schemas: [$part.items], seen: [], hints: $place.hints}]
-            }
+        }
+
+        let about = $all.parts | where items? != null
+        if array in $types and ($about | is-not-empty) {
+            let from = $about | each { $in.prefixItems? | default [] | length } | math max
+            let items = $place.values | nus only $types [array] | each { skip $from } | flatten
+            let either = nus schema-parts $place.schemas $root [] --alternatives
+            | get parts
+            | where items? != null
+            # An alternative may list more of what is in the items.
+            let hints = $place.hints and ($either | length) == ($about | length)
+            $places ++= [{values: $items, at: $"($at)[]", schemas: ($about | get items), seen: [], hints: $hints}]
         }
 
         if object in $types {

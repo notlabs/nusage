@@ -1079,7 +1079,16 @@ fn a_field_that_the_schema_does_not_list_is_sent_with_a_hint() {
         dir.path(),
         &patch_plain(json_body(serde_json::json!({
             "allOf": [
-                { "type": "object", "properties": { "disabled": { "type": "boolean" } } },
+                { "type": "object", "properties": {
+                    "disabled": { "type": "boolean" },
+                    // Below, another schema and an alternative list more of the items.
+                    "rows": { "items": { "properties": { "id": {} } } },
+                    "lines": {
+                        "items": { "properties": { "id": {} } },
+                        "anyOf": [{ "items": { "properties": { "note": {} } } }, { "maxItems": 1 }]
+                    }
+                } },
+                { "properties": { "rows": { "items": { "properties": { "note": {} } } } } },
                 // An alternative lists another field of the `owner`.
                 { "properties": { "owner": { "properties": { "id": {} } } }, "anyOf": [
                     { "properties": { "owner": { "properties": { "note": {} } } } },
@@ -1095,7 +1104,10 @@ fn a_field_that_the_schema_does_not_list_is_sent_with_a_hint() {
             ]
         }))),
     );
-    let sent = "{disabeld: true, labels: {any: s3cret}, size: {large: 1, unknown: s3cret}, owner: {id: 1, note: s3cret}}";
+    let sent = "{
+        disabeld: true, labels: {any: s3cret}, size: {large: 1, unknown: s3cret}, owner: {id: 1, note: s3cret},
+        rows: [{id: 1, note: s3cret, unlisted: s3cret}], lines: [{id: 1, note: s3cret}]
+    }";
     let (url, server) = serve(vec![(200, ""), (200, "")]);
     let code = format!(
         "{import}; {sent} | example patch-plain 1; {{disabled: true, size: {{large: 1}}}} | example patch-plain 1; null"
@@ -1110,10 +1122,11 @@ fn a_field_that_the_schema_does_not_list_is_sent_with_a_hint() {
         serde_json::from_str::<serde_json::Value>(&seen[0].body).unwrap(),
         serde_json::json!({
             "disabeld": true, "labels": { "any": "s3cret" }, "size": { "large": 1, "unknown": "s3cret" },
-            "owner": { "id": 1, "note": "s3cret" }
+            "owner": { "id": 1, "note": "s3cret" },
+            "rows": [{ "id": 1, "note": "s3cret", "unlisted": "s3cret" }], "lines": [{ "id": 1, "note": "s3cret" }]
         })
     );
-    // One hint for each of the two, and none for the second call.
+    // One hint for each of the three, and none for the second call.
     let hints: Vec<&str> = stderr
         .lines()
         .filter(|line| line.starts_with("hint:"))
@@ -1123,6 +1136,7 @@ fn a_field_that_the_schema_does_not_list_is_sent_with_a_hint() {
         [
             "hint: the schema of the body does not list the field `disabeld`. Did you mean `disabled`?",
             "hint: the schema of the body does not list the field `size.unknown`",
+            "hint: the schema of the body does not list the field `rows[].unlisted`",
         ]
     );
 }
