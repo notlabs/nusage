@@ -488,3 +488,144 @@ fn rejects_external_ref_path_traversal_and_absolute_or_uri_refs() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Three operations on two paths with two tags, one of which can't be read, and two that would share a name.
+fn shop() -> serde_json::Value {
+    let ok = serde_json::json!({ "200": { "description": "ok" } });
+    serde_json::json!({
+        "openapi": "3.1.0",
+        "info": { "title": "Shop", "version": "1.0.0" },
+        "paths": {
+            "/pets": {
+                "get": { "operationId": "list", "tags": ["pets"], "responses": ok },
+                "post": { "operationId": "addPet", "tags": ["pets", "admin"], "responses": ok }
+            },
+            "/pets/{id}/toys": {
+                "get": { "operationId": "listToys", "tags": ["toys"], "responses": ok }
+            },
+            "/petshops": {
+                "post": { "operationId": "list", "tags": ["admin"], "responses": ok }
+            },
+            "/broken": {
+                "get": { "operationId": "broken", "tags": ["broken"], "responses": { "200": {
+                    "description": "ok",
+                    "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Gone" } } }
+                } } }
+            }
+        }
+    })
+}
+
+fn commands(paths: &[&str], tags: &[&str]) -> Result<Vec<String>, openapi_usage::Error> {
+    let options = Options {
+        paths: paths.iter().map(|path| path.to_string()).collect(),
+        tags: tags.iter().map(|tag| tag.to_string()).collect(),
+        ..Default::default()
+    };
+    let transformed = transform(&shop(), &options)?;
+    let named = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter_map(|line| line.strip_prefix("cmd ")?.split_whitespace().next())
+            .map(|name| name.trim_matches('"').to_string())
+            .collect()
+    };
+    let commands = named(&transformed.spec);
+    // The mapping and the overlay have the same commands as the spec.
+    assert_eq!(commands, named(&transformed.http));
+    assert_eq!(commands, named(transformed.overlay.as_deref().unwrap()));
+    Ok(commands)
+}
+
+#[test]
+fn a_part_of_the_document_is_chosen_by_path_and_tag() {
+    // A path is the operations on it and below it, and not those on `/petshops`.
+    assert_eq!(
+        commands(&["/pets"], &[]).unwrap(),
+        ["list", "add-pet", "list-toys"]
+    );
+    assert_eq!(commands(&["/pets/{id}/"], &[]).unwrap(), ["list-toys"]);
+    assert_eq!(commands(&[], &["toys"]).unwrap(), ["list-toys"]);
+    assert_eq!(
+        commands(&[], &["toys", "pets"]).unwrap(),
+        ["list", "add-pet", "list-toys"]
+    );
+    // Together, they are what both choose.
+    assert_eq!(commands(&["/pets"], &["admin"]).unwrap(), ["add-pet"]);
+    // A command has the name that it has in the whole client, where this one is the second `list`.
+    assert_eq!(commands(&["/petshops"], &[]).unwrap(), ["list-post"]);
+}
+
+#[test]
+fn a_choice_that_finds_nothing_is_an_error() {
+    for (paths, tags, says) in [
+        (
+            &["/pets", "/pet"][..],
+            &[][..],
+            "no operation has a path at or below `/pet`",
+        ),
+        (
+            &[],
+            &["pet"],
+            "no operation has the tag `pet`; the document has `pets`, `admin`, `toys`, `broken`",
+        ),
+        (
+            &["/petshops"],
+            &["toys"],
+            "no operation has both a chosen path and a chosen tag",
+        ),
+    ] {
+        let err = commands(paths, tags).unwrap_err().to_string();
+        assert_eq!(err, says);
+    }
+    // Without a choice, the operation that can't be read is an error.
+    assert!(commands(&[], &[]).is_err());
+}
+
+/// OpenAPI asks for a required field that is `readOnly` in answers only.
+#[test]
+fn a_body_does_not_have_to_have_its_read_only_fields() {
+    let content = serde_json::json!({ "application/json": { "schema": { "$ref": "#/components/schemas/Pet" } } });
+    let doc = serde_json::json!({
+        "openapi": "3.0.3",
+        "info": { "title": "Shop", "version": "1.0.0" },
+        "components": { "schemas": { "Id": { "type": "integer", "readOnly": true }, "Tagged": {
+            "allOf": [{ "$ref": "#/components/schemas/Pet" }, { "required": ["id", "tag"] }]
+        }, "Pet": {
+            "type": "object",
+            "required": ["id", "name", "owner"],
+            "properties": {
+                "tagged": { "$ref": "#/components/schemas/Tagged" },
+                "id": { "$ref": "#/components/schemas/Id" },
+                "name": { "type": "string" },
+                "owner": {
+                    "type": "object",
+                    "required": ["id"],
+                    "properties": { "id": { "type": "integer", "readOnly": true } }
+                }
+            }
+        } } },
+        "paths": { "/pets": { "post": {
+            "operationId": "addPet",
+            "requestBody": { "required": true, "content": content },
+            "responses": { "200": { "description": "ok", "content": content } }
+        } } }
+    });
+    let schemas = transform(&doc, &Options::default()).unwrap().schemas;
+    let pet = |file: &str| &schemas[file]["$defs"]["Pet"];
+    let body = pet("schemas/add-pet.body.schema.json");
+    assert_eq!(body["required"], serde_json::json!(["name", "owner"]));
+    assert_eq!(
+        body["properties"]["owner"]["required"],
+        serde_json::json!([])
+    );
+    let body = &schemas["schemas/add-pet.body.schema.json"]["$defs"];
+    let tagged = &body["Tagged"]["allOf"][1]["required"];
+    assert_eq!(*tagged, serde_json::json!(["tag"]));
+    // It may have them, though.
+    assert_eq!(body["Id"]["type"], "integer");
+    let answer = pet("schemas/add-pet.schema.json");
+    assert_eq!(
+        answer["required"],
+        serde_json::json!(["id", "name", "owner"])
+    );
+}

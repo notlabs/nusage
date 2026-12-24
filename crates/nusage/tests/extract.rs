@@ -151,6 +151,31 @@ fn nus_extract_openapi_writes_bundle_and_generates_module() {
 }
 
 #[test]
+fn nus_extract_openapi_takes_the_chosen_operations_only() {
+    let extract = |choice: &[&str]| {
+        Command::new(nus())
+            .args(["extract", "openapi", petstore_path().to_str().unwrap()])
+            .args(choice)
+            .output()
+            .unwrap()
+    };
+    let output = extract(&["--path", "/pets/{petId}"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let spec = String::from_utf8(output.stdout).unwrap();
+    assert!(spec.contains("show-pet-by-id"), "{spec}");
+    assert!(!spec.contains("list-pets"), "{spec}");
+
+    let output = extract(&["--path", "/pets", "--tag", "store"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("no operation has the tag `store`; the document has no tags"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn nus_extract_graphql_writes_bundle_and_generates_module() {
     let dir = temp_dir("graphql");
     let sdl = dir.join("api.graphql");
