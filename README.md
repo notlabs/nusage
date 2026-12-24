@@ -474,8 +474,23 @@ With `prerelease = true`, `0.48.0` is the newest of them.
 Without `minimum_release_age = "0s"`, Mise passes over releases from the last 24 hours.
 
 `nus` finds a module by its command.
-If the program that PATH has first is from a package, the module is the one that the package's Packslip manifest declares as a resource of the kind `nu-module` with the name of the command.
+It looks along `PATH`, passing over Mise's shims and wrappers and scripts whose first line names `nus` as the interpreter.
+If the first program left is from a package, the module is the one that the package's Packslip manifest declares as a resource of the kind `nu-module` with the name of the command.
+Any other program, including a `nu` or `sh` script, hides the package's module.
 `NUS_MODULES` names a module by its path and comes before the installed ones, for example to try one that isn't released: `$env.NUS_MODULES = "{jj: '/path/to/jj.nu'}"`.
+
+Suppose the package's `greet hello [sun moon]` runs `^greet 'sun,moon'` and returns a record with a `message` field.
+Put this `greet` script in the first folder on `PATH`.
+The module still types the call, and `^greet` runs the script with `sun,moon` bound to `name` by its `#USAGE`.
+Before calling `greet hello` itself, the script drops that first folder so `^greet` runs the packaged program instead of starting the script again.
+
+```nu
+#!/usr/bin/env nus
+#USAGE arg "<name>"
+$env.PATH = ($env.PATH | skip 1)
+let reply = greet hello [$usage.args.name]
+$"wrapped ($reply.message)"
+```
 
 The folders in `packages/` are the packages of this repository.
 To add one, make a folder with a `pack` task that calls `packages/pack.nu` with the module and either a script or the repository that releases the program.

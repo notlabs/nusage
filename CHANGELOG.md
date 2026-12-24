@@ -52,6 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A `nus` script ahead of a package's program on `PATH` no longer hides its typed commands from scripts or its module from `nus modules`.
 - Errors from GraphQL, JSON-RPC (including event commands), WebSocket, gRPC and MCP hide logins, query values and fragments in service URLs.
   Generated GraphQL and JSON-RPC calls over HTTP now report lost connections and incomplete answers and have a 30-second limit.
   Set `<SERVICE>_TIMEOUT` to allow longer calls or to `0sec` for no limit.
