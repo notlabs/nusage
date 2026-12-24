@@ -10,7 +10,7 @@ $env.JJ_CONFIG = $dir | path join config.toml
 # An alias takes the place of a keyword in a template, so the typed commands can't use keywords.
 {
     user: {name: Test, email: test@example.com}
-    template-aliases: ([name root current_workspace target source path conflict file_type executable]
+    template-aliases: ([name root current_workspace target source path conflict conflict_side_count file_type executable]
         | each {|name| {$name: '"alias"'} } | into record)
 } | to toml | save $env.JJ_CONFIG
 let repo = $dir | path join repo
@@ -25,7 +25,7 @@ let change = jj log --revision '@' | first
     description: $change.description
     text: (^jj log --no-graph --revision '@' --template description)
     bookmarks: (jj bookmark list | length)
-    workspace: (jj workspace list | get 0.name)
+    workspace: (jj workspace list | first | update target { get description })
     changed: (jj diff | get target)
 }
 | to json
@@ -33,7 +33,7 @@ let change = jj log --revision '@' | first
 | save ($dir | path join calls.nu)
 cd $repo
 let called = ^nus ($dir | path join calls.nu) | from json
-assert equal $called {description: "the change\n", text: "the change", bookmarks: 0, workspace: default, changed: [new.txt]}
+assert equal $called {description: "the change\n", text: "the change", bookmarks: 0, workspace: {name: default, root: $repo, current: true, target: "the change\n"}, changed: [new.txt]}
 
 # Two sides that change the same file, and an executable one beside it.
 "" | save run.sh
