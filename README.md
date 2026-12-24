@@ -531,8 +531,8 @@ The error names the field and what the schema allows, and never the value, becau
 # `disabled` must be one of "no", "yes"
 ```
 
-A field that the schema doesn't list is sent, with a hint on stderr in case it is a typing error.
-It is refused only where the schema has `additionalProperties: false`.
+A field that the schema says nothing about is sent, with a hint on stderr in case it is a typing error.
+`additionalProperties` and `patternProperties` count too: where they forbid the field or ask for another type, it is refused.
 `help firewall patch-rule` lists the fields of the body, with their types and allowed values.
 
 The check refuses only what is certainly wrong.
@@ -540,6 +540,7 @@ It reads types, required fields, `enum`, `const`, the limits of numbers, the len
 In `anyOf` and `oneOf`, one fitting alternative is enough.
 Everything else in a schema, such as `format`, `not` or `uniqueItems`, is left to the service.
 A required field that is `readOnly` may be missing, because the service sets it.
+This goes by name: with one `readOnly` field `id` in the schema, no other `id` in it is required either.
 Bytes are sent unchecked.
 Nushell's `http` takes them for types such as `application/merge-patch+json`, but not for `application/json`.
 

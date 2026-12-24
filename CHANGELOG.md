@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Trace scripts and the requests of generated HTTP clients with OpenTelemetry. Set `OTEL_EXPORTER_OTLP_ENDPOINT` to turn it on. Each run of a script is a span with its exit code, and each request is one with its method, route and status. The values of arguments, headers, bodies and queries are never recorded.
 - Put a step of a script in the trace with `with-span "jj log" { jj log }`.
 - A generated HTTP client passes the trace in `TRACEPARENT` on to the service, in the `traceparent` header. Generate the client again to get this and its spans. Set `OTEL_PROPAGATORS=none` to leave the header out.
-- A generated HTTP client checks a JSON body against its schema before it sends anything. The error names the field and the allowed values, and never the value. A field that the schema doesn't list is sent, with a hint on stderr. It needs neither `nus` nor its plugin. Generate the client again to get this.
+- A generated HTTP client checks a JSON body against its schema before it sends anything. The error names the field and the allowed values, and never the value. A field that the schema says nothing about is sent, with a hint on stderr. It needs neither `nus` nor its plugin. Generate the client again to get this.
 - `help` of a generated HTTP client's command lists the fields of the body, also the optional ones, with their types and allowed values.
 - Limit `nus extract openapi` to some operations with `--path /pets` or `--tag pets`.
 - `nus check` finds a flag or argument whose `env=` names a secret that a task gets in `mise.toml`. It lists the Mise tasks for that, once, and only if a parameter has an `env=`.

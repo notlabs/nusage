@@ -1008,13 +1008,7 @@ fn a_checked_body_is_sent_as_it_was() {
     });
     // Without a type or fields, the input is `any`, so it may be text.
     let untyped = serde_json::json!({ "maxItems": 3 });
-    // The service sets the `id`, so neither the type nor the check asks for it.
-    let read_only = serde_json::json!({ "allOf": [
-        { "type": "object", "required": ["id"], "properties": { "id": { "type": "integer" } } },
-        { "properties": { "id": { "readOnly": true } } }
-    ] });
     let cases = [
-        (read_only, "{}"),
         (
             typed.clone(),
             "{at: 2026-10-28T21:31:02+02:00, wait: 5sec, data: 0x[ff 00], size: 1kB, ratio: 1.0, tag: null}",
@@ -1058,6 +1052,98 @@ fn a_checked_body_is_sent_as_it_was() {
             sent.push(server.join().unwrap().remove(0).body);
         }
         assert_eq!(sent[0], sent[1], "{body}");
+    }
+}
+
+/// OpenAPI asks for a `readOnly` field in answers only, wherever the schema of the body says that it is one.
+/// The signature, the help and the check have to agree on that, and still ask for `name`.
+#[test]
+fn a_body_may_leave_out_what_is_read_only() {
+    use serde_json::json;
+    let base = |id: serde_json::Value| {
+        json!({
+            "type": "object",
+            "required": ["id", "name"],
+            "properties": { "id": id, "name": { "type": "string" } }
+        })
+    };
+    let helpers = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/http-body-helpers.nu");
+    let marked = json!({ "properties": { "id": { "readOnly": true } } });
+    let schemas = [
+        base(json!({ "type": "integer", "readOnly": true })),
+        base(json!({ "oneOf": [
+            { "type": "integer", "readOnly": true },
+            { "type": "string", "readOnly": true }
+        ] })),
+        base(json!({ "$ref": "#/components/schemas/Id" })),
+        json!({ "allOf": [{ "$ref": "#/components/schemas/Base" }, marked] }),
+        json!({
+            "type": "object",
+            "required": ["meta"],
+            "properties": { "meta": { "$ref": "#/components/schemas/Base" } },
+            "anyOf": [
+                { "properties": { "meta": marked } },
+                { "properties": { "note": { "type": "string" } } }
+            ]
+        }),
+    ];
+    for schema in schemas {
+        let (sent, refused, says) = if schema["properties"]["meta"].is_null() {
+            ("{name: a}", r#"{"id": 1}"#, "`name` is required")
+        } else {
+            (
+                "{meta: {name: a}}",
+                r#"{"meta": {"id": 1}}"#,
+                "`meta.name` is required",
+            )
+        };
+        let mut doc = patch_plain(json_body(schema.clone()));
+        doc["components"] = json!({ "schemas": {
+            "Base": base(json!({ "type": "integer" })),
+            "Id": { "type": "integer", "readOnly": true }
+        } });
+        *doc.pointer_mut("/paths/~1plain~1{id}/patch/responses/200")
+            .unwrap() = json!({ "description": "ok", "content": json_body(schema.clone()) });
+        let dir = tempfile::tempdir().unwrap();
+        let (module, import) = example(dir.path(), &doc);
+        let (url, server) = serve(vec![(200, "{}")]);
+        let signature = module
+            .lines()
+            .find(|line| line.contains("]: ") && line.contains("name: "));
+        let (takes, gives) = signature.unwrap().split_once(" -> ").unwrap();
+        assert!(
+            takes.contains("name: string") && !takes.contains("id: "),
+            "{schema}: {takes}"
+        );
+        assert!(gives.contains("id: "), "{schema}: {gives}");
+
+        // The signature already refuses a body without `name`, so call the check by itself for that.
+        let check = module
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("let body = $in | "));
+        let code = format!(
+            "{import}; source {}; {sent} | example patch-plain 1 | ignore; help example patch-plain | print; try {{ '{refused}' | {} }} catch {{|err| print $err.msg }}",
+            nuon_string(&helpers.to_string_lossy()),
+            check.unwrap()
+        );
+        let Some(output) = run_alone(&url, &code) else {
+            return;
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{schema}: {stderr}");
+        assert_eq!(server.join().unwrap().len(), 1, "{schema}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains(says), "{schema}: {stdout}");
+        let required = |field: &str| {
+            let line = stdout
+                .lines()
+                .find(|line| line.trim_start().starts_with(field));
+            line.unwrap().ends_with(", required")
+        };
+        assert!(
+            required("name: ") && !required("id: "),
+            "{schema}: {stdout}"
+        );
     }
 }
 
@@ -1157,7 +1243,8 @@ fn the_check_refuses_no_body_that_the_validator_accepts() {
         json!({ "properties": { "a": {} }, "unevaluatedProperties": false }),
         json!({ "not": { "type": "object" }, "multipleOf": 2, "uniqueItems": true, "minProperties": 2 }),
         json!({ "oneOf": [{ "type": "integer" }, { "type": "number" }] }),
-        json!({ "type": "object", "required": ["a"], "properties": { "a": { "readOnly": true } } }),
+        // Nushell reads both this and one less as the same float.
+        json!({ "exclusiveMaximum": 18446744073709551615_u64 }),
         // Nushell reads these patterns in another way.
         json!({ "pattern": r"^[^\w]$" }),
         json!({ "pattern": "^[a&&b]+$" }),
@@ -1183,6 +1270,7 @@ fn the_check_refuses_no_body_that_the_validator_accepts() {
         json!("a&b"),
         close[0].clone(),
         close[1].clone(),
+        json!(18446744073709551614_u64),
         json!([]),
         json!([1]),
         json!([1, 2.0]),

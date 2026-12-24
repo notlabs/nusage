@@ -1,6 +1,8 @@
 //! What a request body may hold, as the help of the command that sends it lists it: every field with its type, its allowed values and whether it is required.
 //! The input type of the command names the required fields only, because a Nushell record type has no optional ones.
 
+use std::collections::BTreeSet;
+
 use serde_json::{Map, Value, json};
 
 /// How long the list may be with the fields of nested records, which are left out level by level, from the innermost, until it is no longer than this.
@@ -35,14 +37,14 @@ pub fn body_fields(schema: &Value) -> Vec<String> {
     listed
 }
 
-/// What a schema says about one field.
-struct Field {
-    schema: Value,
-    required: bool,
+/// What a schema says about a record.
+#[derive(Default)]
+struct Record {
+    /// The schemas of the fields by their names, in the order of the schema.
+    fields: Vec<(String, Value)>,
+    /// The names of the required fields, which another schema for the same record may list.
+    required: BTreeSet<String>,
 }
-
-/// The fields by their names, in the order of the schema.
-type Fields = Vec<(String, Field)>;
 
 struct Reader<'a> {
     root: &'a Value,
@@ -65,19 +67,22 @@ impl<'a> Reader<'a> {
             return;
         }
         let mut seen = seen.to_vec();
-        for (name, field) in self.fields(schema, &mut seen) {
+        let record = self.record(schema, &mut seen);
+        for (name, field) in record.fields {
+            let required = if record.required.contains(&name) {
+                ", required"
+            } else {
+                ""
+            };
             // A name of several lines would end the comment.
             let name = if name.contains(char::is_control) {
                 Value::String(name).to_string()
             } else {
                 name
             };
-            let kind = self.kind(&field.schema);
-            // OpenAPI asks for a `readOnly` field in answers only.
-            let required = field.required && !self.read_only(&field.schema, &mut Vec::new());
-            let required = if required { ", required" } else { "" };
+            let kind = self.kind(&field);
             lines.push(format!("{}{name}: {kind}{required}", "  ".repeat(level)));
-            self.list(&field.schema, &seen, level + 1, depth, lines);
+            self.list(&field, &seen, level + 1, depth, lines);
         }
     }
 
@@ -92,7 +97,10 @@ impl<'a> Reader<'a> {
         if let Ok(shape) = nushell_schema::shape_of(&bare) {
             ty = shape.ty.0;
         }
-        self.defs = bare.get_mut("$defs").map(Value::take);
+        // A schema that is only `true` or `false` has not taken them.
+        if let Some(defs) = bare.get_mut("$defs") {
+            self.defs = Some(defs.take());
+        }
 
         let mut each = "";
         let mut values = self.values(schema, &mut Vec::new());
@@ -139,81 +147,51 @@ impl<'a> Reader<'a> {
         parts
     }
 
-    /// The fields of a record, or of the records in a list.
-    fn fields(&self, schema: &Value, seen: &mut Vec<String>) -> Fields {
-        let mut fields = Fields::new();
+    /// What is said about a record, or about the records in a list.
+    fn record(&self, schema: &Value, seen: &mut Vec<String>) -> Record {
+        let mut record = Record::default();
         let parts = self.parts(schema, seen);
         let here = seen.clone();
         for part in &parts {
-            for (name, schema) in part
-                .get("properties")
-                .and_then(Value::as_object)
-                .into_iter()
-                .flatten()
-            {
-                let schema = schema.clone();
-                add(
-                    &mut fields,
-                    name,
-                    Field {
-                        schema,
-                        required: false,
-                    },
-                    "allOf",
-                );
+            let fields = part.get("properties").and_then(Value::as_object);
+            for (name, field) in fields.into_iter().flatten() {
+                record.add(name, field.clone(), "allOf");
             }
+            let required = members(part, "required").filter_map(Value::as_str);
+            record.required.extend(required.map(String::from));
             for keyword in ["anyOf", "oneOf"] {
-                let mut records: Vec<Fields> = Vec::new();
+                let mut records: Vec<Record> = Vec::new();
                 for alternative in members(part, keyword) {
                     let mut followed = here.clone();
-                    let fields = self.fields(alternative, &mut followed);
+                    let record = self.record(alternative, &mut followed);
                     seen.extend(followed);
                     // One of another type, such as null, says nothing about the fields of a record.
                     let other = self
                         .parts(alternative, &mut Vec::new())
                         .iter()
                         .any(|part| !may_be_record(part));
-                    if !(other && fields.is_empty()) {
-                        records.push(fields);
+                    if !(other && record.fields.is_empty()) {
+                        records.push(record);
                     }
                 }
-                let mut either = Fields::new();
-                for (name, field) in records.iter().flatten() {
-                    let required = records.iter().all(|fields| {
-                        fields
-                            .iter()
-                            .any(|(known, field)| known == name && field.required)
-                    });
-                    let schema = field.schema.clone();
-                    add(&mut either, name, Field { schema, required }, "anyOf");
+                let mut either = Record {
+                    required: records
+                        .iter()
+                        .map(|record| record.required.clone())
+                        .reduce(|all, required| &all & &required)
+                        .unwrap_or_default(),
+                    ..Record::default()
+                };
+                for (name, field) in records.into_iter().flat_map(|record| record.fields) {
+                    either.add(&name, field, "anyOf");
                 }
-                for (name, field) in either {
-                    add(&mut fields, &name, field, "allOf");
-                }
+                record.extend(either);
             }
             if let Some(items) = part.get("items") {
-                for (name, field) in self.fields(items, seen) {
-                    add(&mut fields, &name, field, "allOf");
-                }
+                record.extend(self.record(items, seen));
             }
         }
-        for name in parts.iter().flat_map(|part| members(part, "required")) {
-            if let Some((_, field)) = fields.iter_mut().find(|(known, _)| name == known) {
-                field.required = true;
-            }
-        }
-        fields
-    }
-
-    /// Whether any of what holds here, also in an alternative, is `readOnly`.
-    fn read_only(&self, schema: &Value, seen: &mut Vec<String>) -> bool {
-        self.parts(schema, seen).into_iter().any(|part| {
-            part.get("readOnly") == Some(&Value::Bool(true))
-                || ["anyOf", "oneOf"]
-                    .into_iter()
-                    .flat_map(|keyword| members(part, keyword))
-                    .any(|alternative| self.read_only(alternative, seen))
-        })
+        record
     }
 
     /// The allowed values, when the schema has a list of them.
@@ -249,14 +227,21 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Add what a schema says about a field to what others said: all of it with `allOf`, and either with `anyOf`.
-fn add(fields: &mut Fields, name: &str, field: Field, keyword: &str) {
-    match fields.iter_mut().find(|(known, _)| known == name) {
-        None => fields.push((name.to_string(), field)),
-        Some((_, known)) => {
-            known.schema = json!({ keyword: [known.schema.take(), field.schema] });
-            known.required |= field.required;
+impl Record {
+    /// Add what a schema says about a field to what others said: all of it with `allOf`, and either with `anyOf`.
+    fn add(&mut self, name: &str, field: Value, keyword: &str) {
+        match self.fields.iter_mut().find(|(known, _)| known == name) {
+            None => self.fields.push((name.to_string(), field)),
+            Some((_, known)) => *known = json!({ keyword: [known.take(), field] }),
         }
+    }
+
+    /// Add what holds for the same record.
+    fn extend(&mut self, other: Record) {
+        for (name, field) in other.fields {
+            self.add(&name, field, "allOf");
+        }
+        self.required.extend(other.required);
     }
 }
 
@@ -368,23 +353,28 @@ mod tests {
             let listed = either(other);
             assert!(listed.ends_with("\n  a: int"), "{listed}");
         }
-    }
-
-    #[test]
-    fn a_read_only_field_is_not_required() {
+        // The record itself has the field, and every alternative asks for it.
         let schema = json!({
-            "$defs": {
-                "Base": { "type": "object", "required": ["id", "at", "name"], "properties": {
-                    "id": { "type": "integer" }, "at": { "$ref": "#/$defs/At" }, "name": { "type": "string" }
-                } },
-                "At": { "type": "string", "readOnly": true }
-            },
-            "allOf": [{ "$ref": "#/$defs/Base" }, { "properties": { "id": { "readOnly": true } } }]
+            "type": "object",
+            "properties": { "name": { "type": "string" }, "note": { "type": "string" } },
+            "anyOf": [
+                { "required": ["name", "mode"], "properties": { "mode": { "const": "a" } } },
+                { "required": ["mode", "name", "note"], "properties": { "mode": { "const": "b" } } }
+            ]
         });
         assert_eq!(
             listed(schema),
-            "Body: record\n  id: int\n  at: string\n  name: string, required"
+            "Body: record\n  name: string, required\n  note: string\n  mode: string, one of \"a\", \"b\", required"
         );
+    }
+
+    #[test]
+    fn a_field_that_may_be_anything_changes_no_other() {
+        let schema = json!({
+            "$defs": { "Size": { "type": "integer" } },
+            "properties": { "free": true, "size": { "$ref": "#/$defs/Size" } }
+        });
+        assert_eq!(listed(schema), "Body: record\n  free: any\n  size: int");
     }
 
     #[test]

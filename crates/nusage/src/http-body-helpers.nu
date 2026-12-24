@@ -46,10 +46,9 @@ def "nus body-findings" [
     root: any
     seen: list<string> = [] # The references that led here from the same place.
     depth: int = 0          # The unions around these values.
-    around: list<any> = []  # The schemas with those unions, which hold at the same place.
 ]: nothing -> table {
     mut found = []
-    mut places = [{values: $values, at: $at, schemas: $schemas, seen: $seen, around: $around, hints: ($depth == 0)}]
+    mut places = [{values: $values, at: $at, schemas: $schemas, seen: $seen, hints: ($depth == 0)}]
     while ($places | is-not-empty) {
         let place = $places | first
         $places = $places | skip 1
@@ -59,7 +58,6 @@ def "nus body-findings" [
         let below = if $at == "" { "" } else { $"($at)." }
         let all = nus schema-parts $place.schemas $root $place.seen
         let types = nus json-types $place.values
-        let around = $place.schemas ++ $place.around
 
         for part in $all.parts {
             let unmet = nus unmet $place.values $types $part
@@ -69,23 +67,20 @@ def "nus body-findings" [
             if $part.items? != null and array in $types {
                 let from = $part.prefixItems? | default [] | length
                 let items = $place.values | nus only $types [array] | each { skip $from } | flatten
-                $places ++= [{values: $items, at: $"($at)[]", schemas: [$part.items], seen: [], around: [], hints: true}]
+                $places ++= [{values: $items, at: $"($at)[]", schemas: [$part.items], seen: [], hints: true}]
             }
         }
 
         if object in $types {
             let records = $place.values | nus only $types [object]
-            let known = nus schema-parts $around $root [] --alternatives | get parts
-            let listed = $known | each { $in.properties? | default {} | columns } | flatten | uniq
             for name in ($all.parts | each { $in.required? | default [] } | flatten | uniq) {
-                if ($records | all {|record| $record has $name }) { continue }
-                # OpenAPI asks for a `readOnly` field in answers only.
-                let about = $known | each {|part| nus field-schemas $part $name } | flatten
-                let about = nus schema-parts $about $root [] --alternatives | get parts
-                if ($about | any { $in.readOnly? == true }) { continue }
-                let what = $"`($below)($name)` is required"
-                $found ++= [{at: $"($below)($name)", what: $what, refused: true, types: null}]
+                if ($records | any {|record| $record not-has $name }) {
+                    let what = $"`($below)($name)` is required"
+                    $found ++= [{at: $"($below)($name)", what: $what, refused: true, types: null}]
+                }
             }
+            let known = nus schema-parts $place.schemas $root [] --alternatives | get parts
+            let listed = $known | each { $in.properties? | default {} | columns } | flatten | uniq
             for field in ($records | columns) {
                 let name = $"($below)($field)"
                 let about = $all.parts | each {|part| nus field-schemas $part $field } | flatten
@@ -96,7 +91,7 @@ def "nus body-findings" [
                     } catch {
                         $records | where {|record| $record has $field } | get $field
                     }
-                    $places ++= [{values: $given, at: $name, schemas: $about, seen: [], around: [], hints: true}]
+                    $places ++= [{values: $given, at: $name, schemas: $about, seen: [], hints: true}]
                 } else if ($known | any {|part| nus field-schemas $part $field | is-not-empty }) {
                     # One of the alternatives lists it.
                 } else if $place.hints and ($listed | is-not-empty) {
@@ -117,7 +112,7 @@ def "nus body-findings" [
             # Values that look alike most likely fit the same alternative.
             for alike in ($place.values | group-by --to-table { describe } | get items) {
                 let tried = $branches | each {|branch|
-                    {findings: (nus body-findings $alike $at [$branch] $root $all.seen ($depth + 1) $around)}
+                    {findings: (nus body-findings $alike $at [$branch] $root $all.seen ($depth + 1))}
                 }
                 let fits = $tried | where {|branch| $branch.findings | all { not $in.refused } }
                 let distinct = $alike | uniq
@@ -145,7 +140,7 @@ def "nus body-findings" [
                     } | get items
                     let split = if ($split | length) > 1 { $split } else { $distinct | each { [$in] } }
                     let union = [{anyOf: $branches}]
-                    let again = {at: $at, schemas: $union, seen: $all.seen, around: $around, hints: false}
+                    let again = {at: $at, schemas: $union, seen: $all.seen, hints: false}
                     $places ++= $split | each {|values| {values: $values, ...$again} }
                 } else {
                     # An alternative of another type says nothing about this value.
@@ -306,7 +301,8 @@ def "nus unmet" [
     }
 
     # Nushell takes close numbers for equal, so `<` and `>` are certain, and `<=` and `>=` are not.
-    let same = {|a, b| ($a | into string) == ($b | into string) }
+    # From 2^53 on, different whole numbers can be the same float.
+    let same = {|a, b| ($a | into string) == ($b | into string) and ($a | math abs) < 2 ** 53 }
     let limits = [
         [name of what fails];
         [minimum [integer number] "must be at least" {|limit| ($in | math min) < $limit }]
