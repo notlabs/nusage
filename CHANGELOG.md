@@ -69,6 +69,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A request of a generated HTTP client that gets no answer fails with the method, the URL and the reason, instead of hanging or failing with "Type mismatch".
 - An answer that breaks off is an error in a generated HTTP client. It used to pass for an empty one.
 - The errors of a generated HTTP client no longer show the values in the query of the URL, which include the token of a service with `query` authentication, or a user and password in `<SERVICE>_URL`.
+- When Nushell is configured in Mise with `[wrappers.nu]` but not yet installed, `nus nu` and `#!/usr/bin/env nus` scripts now pass through to Mise's shim so Mise installs Nushell and runs it instead of failing with a loop error.
 
 ## [0.2.0](https://github.com/notlabs/nusage/compare/v0.1.1...v0.2.0) - 2026-12-17
 
