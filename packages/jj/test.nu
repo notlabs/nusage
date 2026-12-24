@@ -27,6 +27,26 @@ let change = jj log --revision '@' | first
 cd $repo
 let called = ^nus ($dir | path join calls.nu) | from json
 assert equal $called {description: "the change\n", text: "the change", bookmarks: 0, workspace: default, changed: [new.txt]}
+
+# Two sides that change the same file, and an executable one beside it.
+"" | save run.sh
+^jj --quiet file chmod x run.sh
+for side in [left right] {
+    ^jj --quiet new --message $side 'subject(exact:"the change")'
+    $side | save --force new.txt
+}
+^jj --quiet new 'subject(exact:left)' 'subject(exact:right)'
+"#!/usr/bin/env nus
+{all: (jj file list), conflicts: (jj file list | where conflict | get path)} | to json
+"
+| save ($dir | path join files.nu)
+let files = ^nus ($dir | path join files.nu) | from json
+assert equal $files.conflicts [new.txt]
+assert equal $files.all [
+    [path conflict conflict_side_count file_type executable];
+    [new.txt true 2 conflict false]
+    [run.sh false 1 file true]
+]
 cd $env.FILE_PWD
 
 # A typed command passes its own `--template`, which it leaves out of its options. It has to leave
