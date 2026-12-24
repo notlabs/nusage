@@ -1080,6 +1080,11 @@ fn a_field_that_the_schema_does_not_list_is_sent_with_a_hint() {
         &patch_plain(json_body(serde_json::json!({
             "allOf": [
                 { "type": "object", "properties": { "disabled": { "type": "boolean" } } },
+                // An alternative lists another field of the `owner`.
+                { "properties": { "owner": { "properties": { "id": {} } } }, "anyOf": [
+                    { "properties": { "owner": { "properties": { "note": {} } } } },
+                    { "properties": { "other": {} } }
+                ] },
                 { "properties": {
                     "labels": { "type": "object", "additionalProperties": { "type": "string" } },
                     "size": { "oneOf": [
@@ -1090,7 +1095,7 @@ fn a_field_that_the_schema_does_not_list_is_sent_with_a_hint() {
             ]
         }))),
     );
-    let sent = "{disabeld: true, labels: {any: s3cret}, size: {large: 1, unknown: s3cret}}";
+    let sent = "{disabeld: true, labels: {any: s3cret}, size: {large: 1, unknown: s3cret}, owner: {id: 1, note: s3cret}}";
     let (url, server) = serve(vec![(200, ""), (200, "")]);
     let code = format!(
         "{import}; {sent} | example patch-plain 1; {{disabled: true, size: {{large: 1}}}} | example patch-plain 1; null"
@@ -1104,7 +1109,8 @@ fn a_field_that_the_schema_does_not_list_is_sent_with_a_hint() {
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&seen[0].body).unwrap(),
         serde_json::json!({
-            "disabeld": true, "labels": { "any": "s3cret" }, "size": { "large": 1, "unknown": "s3cret" }
+            "disabeld": true, "labels": { "any": "s3cret" }, "size": { "large": 1, "unknown": "s3cret" },
+            "owner": { "id": 1, "note": "s3cret" }
         })
     );
     // One hint for each of the two, and none for the second call.
@@ -1136,9 +1142,16 @@ fn a_checked_body_is_sent_as_it_was() {
             "ids": { "type": "array", "items": { "type": "integer" } }
         }
     });
+    // The signature leaves a field that may be null to the check, which takes a date as text too.
+    let nullable = serde_json::json!({
+        "type": "object",
+        "required": ["at"],
+        "properties": { "at": { "type": "string", "format": "date-time", "nullable": true } }
+    });
     // Without a type or fields, the input is `any`, so it may be text.
     let untyped = serde_json::json!({ "maxItems": 3 });
     let cases = [
+        (nullable, r#"{at: "2026-10-28T21:31:02+02:00"}"#),
         (
             typed.clone(),
             "{at: 2026-10-28T21:31:02+02:00, wait: 5sec, data: 0x[ff 00], size: 1kB, ratio: 1.0, tag: null}",
@@ -1199,7 +1212,12 @@ fn a_body_may_leave_out_what_is_read_only() {
     };
     let helpers = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/http-body-helpers.nu");
     let marked = json!({ "properties": { "id": { "readOnly": true } } });
+    // One that is optional for everyone, and has no type.
+    let mut optional = base(json!({}));
+    optional["required"] = json!(["name"]);
     let schemas = [
+        optional,
+        base(json!({ "readOnly": true })),
         base(json!({ "type": "integer", "readOnly": true })),
         base(json!({ "oneOf": [
             { "type": "integer", "readOnly": true },
@@ -1261,6 +1279,7 @@ fn a_body_may_leave_out_what_is_read_only() {
         };
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{schema}: {stderr}");
+        assert!(!stderr.contains("hint:"), "{schema}: {stderr}");
         assert_eq!(server.join().unwrap().len(), 1, "{schema}");
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert!(stdout.contains(says), "{schema}: {stdout}");

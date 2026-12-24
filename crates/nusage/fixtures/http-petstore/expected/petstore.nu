@@ -476,7 +476,7 @@ def "nus body-findings" [
             if $part.items? != null and array in $types {
                 let from = $part.prefixItems? | default [] | length
                 let items = $place.values | nus only $types [array] | each { skip $from } | flatten
-                $places ++= [{values: $items, at: $"($at)[]", schemas: [$part.items], seen: [], hints: true}]
+                $places ++= [{values: $items, at: $"($at)[]", schemas: [$part.items], seen: [], hints: $place.hints}]
             }
         }
 
@@ -493,6 +493,7 @@ def "nus body-findings" [
             for field in ($records | columns) {
                 let name = $"($below)($field)"
                 let about = $all.parts | each {|part| nus field-schemas $part $field } | flatten
+                let either = $known | each {|part| nus field-schemas $part $field } | flatten
                 if ($about | is-not-empty) {
                     # Without the field in one of them, `get` fails.
                     let given = try {
@@ -500,8 +501,10 @@ def "nus body-findings" [
                     } catch {
                         $records | where {|record| $record has $field } | get $field
                     }
-                    $places ++= [{values: $given, at: $name, schemas: $about, seen: [], hints: true}]
-                } else if ($known | any {|part| nus field-schemas $part $field | is-not-empty }) {
+                    # An alternative may list more of what is in the field.
+                    let hints = $place.hints and ($either | length) == ($about | length)
+                    $places ++= [{values: $given, at: $name, schemas: $about, seen: [], hints: $hints}]
+                } else if ($either | is-not-empty) {
                     # One of the alternatives lists it.
                 } else if $place.hints and ($listed | is-not-empty) {
                     let near = $listed | sort-by { str distance $field } | first

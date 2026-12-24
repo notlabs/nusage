@@ -234,10 +234,23 @@ pub fn shape(schema: &str) -> Result<Shape, Error> {
     shape_of(&root)
 }
 
+/// The type of a value that is passed on, from the schema given as JSON text.
+/// It names the required properties only: Nushell holds a record to every field its type names and lets it carry more, so a caller passes the optional ones it has.
+/// One that may be null is left out as well.
+pub fn input_type(schema: &str) -> Result<NuType, Error> {
+    let root: Json = serde_json::from_str(schema).map_err(|err| Error::Json(err.to_string()))?;
+    read(&root, true).map(|shape| shape.ty)
+}
+
 /// The shape of the schema.
 pub fn shape_of(schema: &Json) -> Result<Shape, Error> {
+    read(schema, false)
+}
+
+fn read(schema: &Json, input: bool) -> Result<Shape, Error> {
     let mut reader = Reader {
         root: schema,
+        input,
         fills: Vec::new(),
         conversions: Vec::new(),
         refs: Vec::new(),
@@ -252,6 +265,8 @@ pub fn shape_of(schema: &Json) -> Result<Shape, Error> {
 
 struct Reader<'a> {
     root: &'a Json,
+    /// Whether the type leaves out the properties that are optional or may be null.
+    input: bool,
     fills: Vec<Fill>,
     conversions: Vec<Conversion>,
     /// The `$ref`s being followed, to stop at a cycle.
@@ -1361,8 +1376,10 @@ impl Reader<'_> {
                 }
                 let ty = self.node(property, &field)?;
                 if !optional {
-                    columns.push(format!("{}: {ty}", column(name)));
-                } else if filled {
+                    if !(self.input && may_be_null(&ty)) {
+                        columns.push(format!("{}: {ty}", column(name)));
+                    }
+                } else if filled && !self.input {
                     let ty = oneof(vec![ty, "nothing".to_string()]);
                     columns.push(format!("{}: {ty}", column(name)));
                 }
@@ -1733,6 +1750,13 @@ fn oneof(members: Vec<String>) -> String {
     }
 }
 
+/// Whether a type is a `oneof<…>` with `nothing`.
+fn may_be_null(ty: &str) -> bool {
+    ty.strip_prefix("oneof<")
+        .and_then(|rest| rest.strip_suffix('>'))
+        .is_some_and(|inner| split_top_level(inner).iter().any(|part| part == "nothing"))
+}
+
 /// The members of a `oneof<…>` body, split at the commas outside any nested `<…>`.
 fn split_top_level(inner: &str) -> Vec<String> {
     let mut parts = Vec::new();
@@ -1870,6 +1894,23 @@ mod tests {
             "record<rows: table<id: int, note: oneof<string, nothing>>>"
         );
         assert_eq!(tabled.fills, vec![fill(&["rows", "note"], &[], &[1])]);
+    }
+
+    #[test]
+    fn the_type_of_an_input_names_what_has_to_be_there() {
+        let schema = r#"{"type": "object", "required": ["id", "tag", "meta", "rows", "choice"], "properties": {
+            "id": {},
+            "free": {},
+            "opt": {"type": "string"},
+            "tag": {"type": ["string", "null"]},
+            "meta": {"type": "object", "required": ["req"], "properties": {"req": {"type": "string"}, "skip": true}},
+            "rows": {"type": "array", "items": {"type": "object", "required": ["a"], "properties": {"a": {"type": "integer"}, "b": {}}}},
+            "choice": {"anyOf": [{"type": "object", "required": ["x"], "properties": {"x": {"type": "integer"}, "y": {}}}, {"type": "string"}]}
+        }}"#;
+        assert_eq!(
+            input_type(schema).unwrap().0,
+            "record<id: any, meta: record<req: string>, rows: table<a: int>, choice: oneof<record<x: int>, string>>"
+        );
     }
 
     #[test]

@@ -533,6 +533,7 @@ The error names the field and what the schema allows, and never the value, becau
 
 A field that the schema says nothing about is sent, with a hint on stderr in case it is a typing error.
 `additionalProperties` and `patternProperties` count too: where they forbid the field or ask for another type, it is refused.
+Records nested in an alternative of `anyOf` or `oneOf` get no hints.
 `help firewall patch-rule` lists the fields of the body, with their types and allowed values.
 
 The check refuses only what is certainly wrong.

@@ -70,6 +70,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A script that declares errors or a typed output no longer waits for its input to be closed when it does not read it. The same goes for a script that calls one, and for generated modules once you generate them again.
 - On Windows, calls to a stdio server, such as `nus rpc call`, no longer fail while Pitchfork runs. `nus` keeps the session in its own process there, as it cannot make the private files that a bridge needs. `NUSAGE_SUPERVISOR=pitchfork` still fails.
 - A generated HTTP client no longer asks for the `readOnly` fields of a body, which OpenAPI requires in answers only.
+- The input type of a script or of a generated client no longer asks for an optional field that has no type in the schema.
 - A request of a generated HTTP client that gets no answer fails with the method, the URL and the reason, instead of hanging or failing with "Type mismatch".
 - An answer that breaks off is an error in a generated HTTP client. It used to pass for an empty one.
 - The URL in the errors of a generated HTTP client hides the values in the query, which include the token of a service with `query` authentication, and a user and password in `<SERVICE>_URL`.
