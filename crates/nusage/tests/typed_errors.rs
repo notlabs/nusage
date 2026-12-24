@@ -459,6 +459,7 @@ cmd "get-item" {
     std::fs::write(
         &http_path,
         r#"base "http://127.0.0.1:1"
+auth "query" name="api_key"
 cmd "get-item" method="get" path="/items/{id}" {
     path "id" arg="id"
 }
@@ -498,17 +499,18 @@ cmd "get-item" method="get" path="/items/{id}" {
 let ok_res = (items get-item a1)
 let nf_res = (items get-item missing)
 let bad_err_raised = (try {{ items get-item broken; false }} catch {{ true }})
-let undeclared_500_raised = (try {{ items get-item crash; false }} catch {{ true }})
+let undeclared_500 = (try {{ items get-item crash; null }} catch {{|err| $err | select msg rendered }})
 {{
     ok_res: $ok_res,
     nf_res: $nf_res,
     bad_err_raised: $bad_err_raised,
-    undeclared_500_raised: $undeclared_500_raised,
+    undeclared_500: $undeclared_500,
 }} | to json -r
 "#,
         mod_lit = mod_path.to_string_lossy()
     );
-    let out = run_nu(&script, &[], &[("ITEMS_URL", &url)]);
+    let env = [("ITEMS_URL", &*url), ("ITEMS_TOKEN", "t0ken")];
+    let out = run_nu(&script, &[], &env);
     assert!(
         out.status.success(),
         "stdout: {}\nstderr: {}",
@@ -526,7 +528,14 @@ let undeclared_500_raised = (try {{ items get-item crash; false }} catch {{ true
         json!({"_tag": "Err", "error": {"_tag": "NotFound", "data": {"code": "ITEM_404", "detail": "no such item"}}})
     );
     assert_eq!(parsed["bad_err_raised"], json!(true));
-    assert_eq!(parsed["undeclared_500_raised"], json!(true));
+    let undeclared = &parsed["undeclared_500"];
+    assert_eq!(
+        undeclared["msg"],
+        json!(format!(
+            "GET {url}/items/crash?api_key=*** answered undeclared status 500\n{{\"error\":\"boom\"}}"
+        ))
+    );
+    assert!(!undeclared.to_string().contains("t0ken"), "{undeclared}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

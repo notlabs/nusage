@@ -48,6 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - While Pitchfork is not running, `sessions` and `close` of `nus mcp`, `nus rpc` and `nus ws` also cover the bridges that still run.
 - `nus rpc notify` without a bridge waits up to two seconds for the server to act on the message, instead of killing it at once.
 - A request of a generated HTTP client may take 30 seconds, including the download of the answer. Set `<SERVICE>_TIMEOUT` to change that, for example `PETSTORE_TIMEOUT=10min`, or to `0sec` for no limit. Generate the client again to get this and the fixes of HTTP clients below.
+- The URL in the errors of a generated HTTP client names the query parameters that were sent and hides their values, as in `GET https://api.example.com/pets?owner=***&limit=*** answered 400`. Generate the client again to get this.
 
 ### Fixed
 
@@ -71,7 +72,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A generated HTTP client no longer asks for the `readOnly` fields of a body, which OpenAPI requires in answers only.
 - A request of a generated HTTP client that gets no answer fails with the method, the URL and the reason, instead of hanging or failing with "Type mismatch".
 - An answer that breaks off is an error in a generated HTTP client. It used to pass for an empty one.
-- The errors of a generated HTTP client no longer show the query of the URL, which holds the token of a service with `query` authentication, or a user and password in `<SERVICE>_URL`.
+- The URL in the errors of a generated HTTP client hides the values in the query, which include the token of a service with `query` authentication, and a user and password in `<SERVICE>_URL`.
 - When Nushell is configured in Mise with `[wrappers.nu]` but not yet installed, `nus nu` and `#!/usr/bin/env nus` scripts now pass through to Mise's shim so Mise installs Nushell and runs it instead of failing with a loop error.
 
 ## [0.2.0](https://github.com/notlabs/nusage/compare/v0.1.1...v0.2.0) - 2026-12-17

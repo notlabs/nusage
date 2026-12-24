@@ -281,20 +281,23 @@ fn every_method_has_the_time_limit_and_its_error_names_no_credentials() {
         ("KEYED_TIMEOUT", "200ms"),
     ];
     let calls = METHODS
-        .map(|method| (method, format!("keyed {method} --session s3ssion")))
+        .map(|method| {
+            let call = format!("keyed {method} --session s3ssion");
+            (method, call, "session=***&api_key=***")
+        })
         .into_iter()
         .chain(["delete", "post", "put", "patch"].map(|method| {
             let call = format!("{{name: s3ssion}} | keyed send-{method}");
-            (method, call)
+            (method, call, "api_key=***")
         }));
-    for (method, call) in calls {
+    for (method, call, query) in calls {
         let Some((message, _)) = failure("", &env, &format!("{import}; {call}")) else {
             return;
         };
         let sent = method.to_uppercase();
         assert!(
             message.contains(&format!(
-                "{sent} http://***@{address}/v1/pets failed: no complete answer within 200ms"
+                "{sent} http://***@{address}/v1/pets?{query} failed: no complete answer within 200ms"
             )),
             "{call}: {message}"
         );
@@ -318,7 +321,9 @@ fn a_url_that_nushell_refuses_is_named_without_credentials() {
             return;
         };
         assert!(
-            message.contains(&format!("GET {shown}/pets failed: Unsupported input: ")),
+            message.contains(&format!(
+                "GET {shown}/pets?api_key=*** failed: Unsupported input: "
+            )),
             "{message}"
         );
         for secret in ["t0ken", "w0rd"] {
@@ -346,11 +351,136 @@ fn the_error_of_a_refused_request_names_no_credentials() {
     };
     let shown = address.replace("http://", "http://***@");
     assert!(
-        message.contains(&format!("GET {shown}/pets answered 403\nNope\n")),
+        message.contains(&format!(
+            "GET {shown}/pets?session=***&api_key=*** answered 403\nNope\n"
+        )),
         "{message}"
     );
     for secret in ["t0ken", "passw0rd", "s3ssion"] {
         assert!(!message.contains(secret), "{message}");
+    }
+}
+
+#[test]
+fn an_error_names_the_query_parameters_and_hides_every_value() {
+    for (flags, sent, shown) in [
+        (
+            r#"--limit 25 --tags ["a&limit=b" "c=***d" "é f"]"#,
+            "?limit=25&tags=a%26limit%3Db&tags=c%3D***d&tags=%C3%A9+f",
+            "?limit=***&tags=***&tags=***&tags=***",
+        ),
+        (r#"--tags [""]"#, "?tags=", "?tags=***"),
+        ("", "", ""),
+        // Nushell sends the `?` of a query that an empty list leaves empty.
+        ("--tags []", "?", ""),
+    ] {
+        let (url, server) = serve(vec![(404, "Nope")]);
+        let call = format!("petstore list-pets {flags}");
+        let Some((message, _)) = failure(&url, &[], &call) else {
+            return;
+        };
+        let seen = server.join().unwrap();
+        assert_eq!(seen[0].line, format!("GET /pets{sent} HTTP/1.1"));
+        assert!(
+            message.contains(&format!("GET {url}/pets{shown} answered 404\nNope\n")),
+            "{call}: {message}"
+        );
+    }
+}
+
+#[test]
+fn an_error_hides_what_the_base_url_and_the_path_may_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let import = keyed(dir.path());
+    for (base, shown) in [
+        (
+            "http://localhost:port/v1?base=Secret",
+            "http://localhost:port/v1?base=***&api_key=***",
+        ),
+        (
+            "http://localhost:port/v1?Secret",
+            "http://localhost:port/v1?***&api_key=***",
+        ),
+        ("http://localhost:port/v1?base=Sec@Secret", "http://***"),
+        (
+            "http://localhost:port/v1#Secret",
+            "http://localhost:port/v1",
+        ),
+        (
+            "http://usr:Pass\nSecret@localhost:port",
+            "http://***@localhost:port/pets?session=***&api_key=***",
+        ),
+        ("http://usr:Pa?Secret@localhost:port", "http://***"),
+    ] {
+        let env = [("KEYED_URL", base), ("KEYED_TOKEN", "Secret")];
+        let call = format!("{import}; keyed get --session Secret");
+        let Some((message, _)) = failure("", &env, &call) else {
+            return;
+        };
+        assert!(
+            message.contains(&format!("GET {shown} failed: ")),
+            "{base}: {message}"
+        );
+        for secret in ["Secret", "usr", "Pa"] {
+            assert!(!message.contains(secret), "{base}: {message}");
+        }
+    }
+    // A path can have a query of its own, or an `@`.
+    let code = format!(
+        "source {}
+['/pets?filter=Secret' '/users/@me?limit=Secret'] | each {{|path| $\"http://ana:Secret@host($path)\" | nus shown-url http://ana:Secret@host }} | to nuon",
+        nuon_string(&petstore().to_string_lossy())
+    );
+    let output = run_with("", &[], &code).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        r#"["http://***@host/pets?filter=***", "http://***@host/users/@me?limit=***"]"#,
+        "{stderr}"
+    );
+}
+
+/// curl takes brackets in a URL for a pattern, and what it prints can hold the whole request.
+#[test]
+fn a_trace_request_takes_brackets_in_its_url_and_shows_nothing_that_curl_prints() {
+    let dir = tempfile::tempdir().unwrap();
+    let import = keyed(dir.path());
+    std::fs::write(dir.path().join(".curlrc"), "verbose\nstderr = \"-\"\n").unwrap();
+    let address = answer(vec![
+        |stream| {
+            stream
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 4\r\nConnection: close\r\n\r\nNope",
+                )
+                .unwrap();
+        },
+        |_| {},
+    ]);
+    let url = address.replace("http://", "http://ana:passw0rd@") + "/v[beta]";
+    let home = dir.path().to_string_lossy();
+    let env = [
+        ("KEYED_URL", &*url),
+        ("KEYED_TOKEN", "t0ken"),
+        ("CURL_HOME", &*home),
+    ];
+    let code = format!("{import}; keyed trace --session s3ssion");
+    let shown = address.replace("http://", "http://***@");
+    for outcome in [
+        "answered 403\nNope\n",
+        "failed: curl ended with exit code 52",
+    ] {
+        let Some((message, _)) = failure("", &env, &code) else {
+            return;
+        };
+        assert!(
+            message.contains(&format!(
+                "TRACE {shown}/v[beta]/pets?session=***&api_key=*** {outcome}"
+            )),
+            "{message}"
+        );
+        for secret in ["t0ken", "passw0rd", "s3ssion"] {
+            assert!(!message.contains(secret), "{message}");
+        }
     }
 }
 
