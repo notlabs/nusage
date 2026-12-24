@@ -36,8 +36,9 @@ def "nus checked-body" [schema: string]: any -> any {
 # lists. The items of a list are checked together, field by field, so that a long list is a matter
 # for Nushell's own commands and not for a loop.
 #
-# `oneOf` is read as `anyOf`, because the alternatives in OpenAPI documents often overlap. What is
-# not read here, such as `format` and `not`, is left to the service.
+# Only what is certain is refused. What is not read here, such as `format` and `not`, is left to the
+# service, and `oneOf` is read as `anyOf`, because the alternatives in OpenAPI documents often
+# overlap.
 def "nus body-findings" [
     values: list<any>
     at: string
@@ -45,9 +46,10 @@ def "nus body-findings" [
     root: any
     seen: list<string> = [] # The references that led here from the same place.
     depth: int = 0          # The unions around these values.
+    around: list<any> = []  # The schemas with those unions, which hold at the same place.
 ]: nothing -> table {
     mut found = []
-    mut places = [{values: $values, at: $at, schemas: $schemas, seen: $seen, hints: ($depth == 0)}]
+    mut places = [{values: $values, at: $at, schemas: $schemas, seen: $seen, around: $around, hints: ($depth == 0)}]
     while ($places | is-not-empty) {
         let place = $places | first
         $places = $places | skip 1
@@ -57,6 +59,7 @@ def "nus body-findings" [
         let below = if $at == "" { "" } else { $"($at)." }
         let all = nus schema-parts $place.schemas $root $place.seen
         let types = nus json-types $place.values
+        let around = $place.schemas ++ $place.around
 
         for part in $all.parts {
             let unmet = nus unmet $place.values $types $part
@@ -66,22 +69,22 @@ def "nus body-findings" [
             if $part.items? != null and array in $types {
                 let from = $part.prefixItems? | default [] | length
                 let items = $place.values | nus only $types [array] | each { skip $from } | flatten
-                $places ++= [{values: $items, at: $"($at)[]", schemas: [$part.items], seen: [], hints: true}]
+                $places ++= [{values: $items, at: $"($at)[]", schemas: [$part.items], seen: [], around: [], hints: true}]
             }
         }
 
         if object in $types {
             let records = $place.values | nus only $types [object]
-            for name in ($all.parts | each { $in.required? | default [] } | flatten | uniq) {
-                if ($records | any {|record| $record not-has $name }) {
-                    let what = $"`($below)($name)` is required"
-                    $found ++= [{at: $"($below)($name)", what: $what, refused: true, types: null}]
-                }
-            }
-            let known = nus schema-parts $place.schemas $root [] --alternatives | get parts
+            let known = nus schema-parts $around $root [] --alternatives | get parts
             let listed = $known | each { $in.properties? | default {} | columns } | flatten | uniq
-            let closed = $all.parts | any {|part|
-                $part.additionalProperties? == false or $part.unevaluatedProperties? == false
+            for name in ($all.parts | each { $in.required? | default [] } | flatten | uniq) {
+                if ($records | all {|record| $record has $name }) { continue }
+                # OpenAPI asks for a `readOnly` field in answers only.
+                let about = $known | each {|part| nus field-schemas $part $name } | flatten
+                let about = nus schema-parts $about $root [] --alternatives | get parts
+                if ($about | any { $in.readOnly? == true }) { continue }
+                let what = $"`($below)($name)` is required"
+                $found ++= [{at: $"($below)($name)", what: $what, refused: true, types: null}]
             }
             for field in ($records | columns) {
                 let name = $"($below)($field)"
@@ -93,13 +96,9 @@ def "nus body-findings" [
                     } catch {
                         $records | where {|record| $record has $field } | get $field
                     }
-                    $places ++= [{values: $given, at: $name, schemas: $about, seen: [], hints: true}]
+                    $places ++= [{values: $given, at: $name, schemas: $about, seen: [], around: [], hints: true}]
                 } else if ($known | any {|part| nus field-schemas $part $field | is-not-empty }) {
                     # One of the alternatives lists it.
-                } else if $closed {
-                    let only = $listed | each { $"`($in)`" } | str join ", "
-                    let what = $"`($name)` is not allowed(if $only != "" { $", only ($only)" })"
-                    $found ++= [{at: $name, what: $what, refused: true, types: null}]
                 } else if $place.hints and ($listed | is-not-empty) {
                     let near = $listed | sort-by { str distance $field } | first
                     let meant = if ($near | str distance $field) <= ($field | str length) / 2 {
@@ -118,17 +117,36 @@ def "nus body-findings" [
             # Values that look alike most likely fit the same alternative.
             for alike in ($place.values | group-by --to-table { describe } | get items) {
                 let tried = $branches | each {|branch|
-                    {findings: (nus body-findings $alike $at [$branch] $root $all.seen ($depth + 1))}
+                    {findings: (nus body-findings $alike $at [$branch] $root $all.seen ($depth + 1) $around)}
                 }
                 let fits = $tried | where {|branch| $branch.findings | all { not $in.refused } }
                 let distinct = $alike | uniq
                 if ($fits | is-not-empty) {
                     $found ++= $fits | first | get findings
                 } else if ($distinct | length) > 1 {
-                    let union = [{anyOf: $branches}]
-                    $places ++= $distinct | each {|value|
-                        {values: [$value], at: $at, schemas: $union, seen: $all.seen, hints: false}
+                    # Those with the same values in the fields that tell the alternatives apart are
+                    # still checked together, and one by one only if that fails as well.
+                    let telling = nus schema-parts $branches $root $all.seen --alternatives
+                    | get parts
+                    | each { $in.properties? | default {} | transpose name schema }
+                    | flatten
+                    | where {|field|
+                        nus schema-parts [$field.schema] $root []
+                        | get parts
+                        | any { $in has const or $in has enum }
                     }
+                    | get name
+                    | uniq
+                    let split = $distinct | group-by --to-table {|value|
+                        match $value {
+                            {} => ($telling | each {|name| $value | get --optional $name } | to nuon)
+                            _ => ""
+                        }
+                    } | get items
+                    let split = if ($split | length) > 1 { $split } else { $distinct | each { [$in] } }
+                    let union = [{anyOf: $branches}]
+                    let again = {at: $at, schemas: $union, seen: $all.seen, around: $around, hints: false}
+                    $places ++= $split | each {|values| {values: $values, ...$again} }
                 } else {
                     # An alternative of another type says nothing about this value.
                     let typed = $tried | where {|branch|
@@ -167,9 +185,8 @@ def "nus schema-parts" [
     while ($rest | is-not-empty) {
         let next = $rest | first
         $rest = $rest | skip 1
-        if $next == true { continue }
-        # `false` allows no value.
-        let part = if $next == false { {enum: []} } else { $next }
+        # `false` allows no value, and `true` any.
+        let part = match $next { false => {enum: []}, {} => $next, _ => { continue } }
         $parts ++= [$part]
         $rest ++= $part.allOf? | default []
         if $alternatives { $rest ++= ($part.anyOf? | default []) ++ ($part.oneOf? | default []) }
@@ -196,18 +213,32 @@ def "nus schema-parts" [
 }
 
 # What a schema says about a field: its entry in `properties` and those in `patternProperties` that
-# match its name, or else `additionalProperties`, unless that only allows or forbids it.
+# match its name, or else `additionalProperties`, unless that only allows it. Where it is uncertain
+# whether a pattern matches, `additionalProperties` may not be about the field.
 def "nus field-schemas" [schema: record, field: string]: nothing -> list<any> {
     let named = $schema.properties? | default {}
     let own = if $named has $field { [($named | get $field)] } else { [] }
-    let matched = $schema.patternProperties? | default {} | transpose pattern schema | where {|entry|
-        try { $field =~ $entry.pattern } catch { true }
+    let patterns = $schema.patternProperties? | default {} | transpose pattern schema | each {|entry|
+        {schema: $entry.schema, matches: (nus matches $field $entry.pattern)}
     }
-    let own = $own ++ ($matched | each { $in.schema })
+    let own = $own ++ ($patterns | where matches == true | each { $in.schema })
+    if ($own | is-not-empty) or ($patterns | any { $in.matches == null }) { return $own }
     match $schema.additionalProperties? {
-        {} if ($own | is-empty) => [$schema.additionalProperties]
-        _ => $own
+        {} => [$schema.additionalProperties]
+        false => [{enum: [], only: ($named | columns)}]
+        _ => []
     }
+}
+
+# Whether a pattern matches a text, or null when that is uncertain: JSON Schema has the regular
+# expressions of JavaScript, and Nushell reads some of them in another way or not at all.
+def "nus matches" [text: string, pattern: string]: nothing -> oneof<bool, nothing> {
+    # Other escapes, brackets and `&&`, `--` or `~~` in a class, an open repetition and flags.
+    let differs = '\\[^DSWdnrstw\W]|\\[\[\]<>]|\[\^?\]|\[[^\]]*\[|&&|--|~~|\{,|\(\?[^:=!]'
+    # Outside ASCII, a class such as `\w` and the dot have other characters.
+    let ascii = $text =~ '^[ -~]*$'
+    if $pattern =~ $differs or (not $ascii and $pattern =~ '\\[DSWdsw]|\.') { return null }
+    try { $text =~ $pattern } catch { null }
 }
 
 # The types that JSON Schema has for `values`, each once. A number without a fraction is an integer.
@@ -251,7 +282,10 @@ def "nus unmet" [
     let allowed = if $schema has const { [$schema.const] } else { $schema.enum? }
     if $allowed != null and ($values | uniq | any {|value| $value not-in $allowed }) {
         let what = match ($allowed | each { to json --raw }) {
-            [] => "is not allowed"
+            [] => (match $schema.only? {
+                null | [] => "is not allowed"
+                $names => $"is not allowed, only ($names | each { $"`($in)`" } | str join ', ')"
+            })
             [$one] => $"must be ($one)"
             $several => $"must be one of ($several | str join ', ')"
         }
@@ -271,15 +305,18 @@ def "nus unmet" [
         return {what: $"must be of type ($types | str join ' or ')", types: $types}
     }
 
+    # Nushell takes numbers for equal that are close, but `<` and `>` only have those that differ. So
+    # of two equal ones, only whole numbers are certain.
+    let same = {|a, b| $a == $b and ([$a $b] | describe) == "list<int>" }
     let limits = [
         [name of what fails];
         [minimum [integer number] "must be at least" {|limit| ($in | math min) < $limit }]
         [maximum [integer number] "must be at most" {|limit| ($in | math max) > $limit }]
-        [exclusiveMinimum [integer number] "must be more than" {|limit| ($in | math min) <= $limit }]
-        [exclusiveMaximum [integer number] "must be less than" {|limit| ($in | math max) >= $limit }]
+        [exclusiveMinimum [integer number] "must be more than" {|limit| $in | math min | $in < $limit or (do $same $in $limit) }]
+        [exclusiveMaximum [integer number] "must be less than" {|limit| $in | math max | $in > $limit or (do $same $in $limit) }]
         [minLength [string] "must have a length of at least" {|limit| ($in | str length --chars | math min) < $limit }]
         [maxLength [string] "must have a length of at most" {|limit| ($in | str length --chars | math max) > $limit }]
-        [pattern [string] "must match" {|limit| $in | any { $in !~ $limit } }]
+        [pattern [string] "must match" {|limit| $in | any {|text| $text !~ $limit and (nus matches $text $limit) == false } }]
         [minItems [array] "must have a length of at least" {|limit| ($in | each { length } | math min) < $limit }]
         [maxItems [array] "must have a length of at most" {|limit| ($in | each { length } | math max) > $limit }]
     ]
