@@ -19,5 +19,5 @@ pub mod validate;
 
 pub use shape::{
     Conversion, CountedError, Error, Fill, NuType, Shape, Step, UNITS_OF_DATETIME,
-    UNITS_OF_DURATION, UNITS_OF_FILESIZE, shape, shape_of,
+    UNITS_OF_DURATION, UNITS_OF_FILESIZE, input_type, shape, shape_of,
 };

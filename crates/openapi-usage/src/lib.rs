@@ -47,6 +47,12 @@ pub struct CliArgs {
     /// Extract non-2xx, 4XX/5XX, and default responses into `<name>.errors.overlay.kdl`
     #[usage(long)]
     pub typed_errors: bool,
+    /// Only the operations at or below this path of the document, such as `/pets` (repeatable)
+    #[usage(long)]
+    pub path: Vec<String>,
+    /// Only the operations with this tag (repeatable); with `--path`, those that match both
+    #[usage(long)]
+    pub tag: Vec<String>,
 }
 
 impl CliArgs {
@@ -128,6 +134,8 @@ pub fn extract_from_args(args: &CliArgs) -> Result<Transformed, String> {
         name: args.name.clone(),
         bin: args.bin.clone(),
         typed_errors: args.typed_errors,
+        paths: args.path.clone(),
+        tags: args.tag.clone(),
     };
     transform_with_base(&document, base_dir.as_deref(), &options).map_err(|err| err.to_string())
 }
@@ -141,6 +149,12 @@ pub struct Options {
     pub bin: Option<String>,
     /// Extract non-2xx, `4XX`/`5XX`, and `default` responses into [`Transformed::errors_overlay`].
     pub typed_errors: bool,
+    /// Only the operations at or below one of these paths, as the document writes them: `/pets` has `/pets/{id}` below it, and not `/petshops`.
+    /// Every path when empty.
+    pub paths: Vec<String>,
+    /// Only the operations with one of these tags, and with [`paths`](Self::paths) only those that match both.
+    /// Every operation when empty.
+    pub tags: Vec<String>,
 }
 
 /// The spec, HTTP mapping, overlays, and bundled JSON Schemas.
@@ -200,6 +214,9 @@ pub enum Error {
         /// The reference as written.
         reference: String,
     },
+    /// A path or a tag of [`Options`] that chooses no operation, or a combination that does not.
+    #[error("no operation has {0}")]
+    Choice(String),
     /// An operation that cannot be read.
     #[error("{at}: {what}")]
     Operation {
@@ -274,6 +291,7 @@ pub fn transform_with_base(
     let mut schemas = BTreeMap::new();
     let mut error_nodes: Vec<Node> = Vec::new();
     let mut used_names: BTreeSet<String> = BTreeSet::new();
+    let mut choice = Choice::new(options);
 
     for (path, raw_item) in &doc.paths {
         let (resolved_item, item_file) = resolver.deref_chain(None, raw_item, path)?;
@@ -299,6 +317,10 @@ pub fn transform_with_base(
                 method,
                 &mut used_names,
             );
+            // Named first, so that a command has the same name in every client of the document.
+            if !choice.has(path, &operation.tags) {
+                continue;
+            }
             let command = Command::read(
                 &mut resolver,
                 item_file.as_deref(),
@@ -326,6 +348,8 @@ pub fn transform_with_base(
         }
     }
 
+    choice.check()?;
+
     Ok(Transformed {
         name,
         spec: document_text(&spec),
@@ -334,6 +358,73 @@ pub fn transform_with_base(
         errors_overlay: (!error_nodes.is_empty()).then(|| document_text(&error_nodes)),
         schemas,
     })
+}
+
+/// The operations that [`Options::paths`] and [`Options::tags`] choose, and what has been chosen so far.
+struct Choice<'a> {
+    options: &'a Options,
+    paths: BTreeSet<&'a str>,
+    /// Every tag of the document, in its order.
+    tags: Vec<String>,
+    any: bool,
+}
+
+impl<'a> Choice<'a> {
+    fn new(options: &'a Options) -> Self {
+        Choice {
+            options,
+            paths: BTreeSet::new(),
+            tags: Vec::new(),
+            any: false,
+        }
+    }
+
+    fn has(&mut self, path: &str, tags: &[String]) -> bool {
+        let Options {
+            paths, tags: named, ..
+        } = self.options;
+        let above: Vec<&str> = paths
+            .iter()
+            .map(String::as_str)
+            .filter(|above| {
+                path.strip_prefix(above.trim_end_matches('/'))
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+            .collect();
+        for tag in tags {
+            if !self.tags.contains(tag) {
+                self.tags.push(tag.clone());
+            }
+        }
+        let chosen = (paths.is_empty() || !above.is_empty())
+            && (named.is_empty() || tags.iter().any(|tag| named.contains(tag)));
+        self.paths.extend(above);
+        self.any |= chosen;
+        chosen
+    }
+
+    /// Whether each path and tag has an operation, as one without is most likely misspelled.
+    fn check(self) -> Result<(), Error> {
+        let Options { paths, tags, .. } = self.options;
+        if let Some(path) = paths
+            .iter()
+            .find(|path| !self.paths.contains(path.as_str()))
+        {
+            return Err(Error::Choice(format!("a path at or below `{path}`")));
+        }
+        if let Some(tag) = tags.iter().find(|tag| !self.tags.contains(tag)) {
+            let known: Vec<String> = self.tags.iter().map(|tag| format!("`{tag}`")).collect();
+            let known = match known.as_slice() {
+                [] => "the document has no tags".to_string(),
+                known => format!("the document has {}", known.join(", ")),
+            };
+            return Err(Error::Choice(format!("the tag `{tag}`; {known}")));
+        }
+        if !self.any && !(paths.is_empty() && tags.is_empty()) {
+            return Err(Error::Choice("both a chosen path and a chosen tag".into()));
+        }
+        Ok(())
+    }
 }
 
 const METHODS: &[&str] = &[
@@ -397,6 +488,8 @@ struct Operation {
     summary: Option<String>,
     #[serde(default)]
     description: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
     #[serde(default)]
     parameters: Vec<Value>,
     #[serde(default, rename = "requestBody")]
@@ -1620,6 +1713,7 @@ mod tests {
             operation_id: None,
             summary: None,
             description: None,
+            tags: Vec::new(),
             parameters: Vec::new(),
             request_body: None,
             responses: Map::new(),

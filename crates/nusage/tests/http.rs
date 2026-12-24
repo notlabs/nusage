@@ -950,3 +950,668 @@ cmd "me" method="get" path="/me" {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The module for an OpenAPI document, named `example`, and the import that brings its commands into scope.
+fn example(dir: &Path, doc: &serde_json::Value) -> (String, String) {
+    let options = openapi_usage::Options {
+        name: Some("example".into()),
+        ..Default::default()
+    };
+    let transformed = openapi_usage::transform(doc, &options).unwrap();
+    transformed.write_to(dir).unwrap();
+    let module = dir.join("example.nu");
+    let text = nusage::generate_with(
+        &dir.join("example.usage.kdl"),
+        Some(&module),
+        &[],
+        Some(&dir.join("example.http.kdl")),
+    )
+    .unwrap();
+    std::fs::write(&module, &text).unwrap();
+    let import = format!("use {} *", nuon_string(&module.to_string_lossy()));
+    (text, import)
+}
+
+/// A document with one operation, `patchPlain`, whose body has this content.
+fn patch_plain(content: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "openapi": "3.0.3",
+        "info": { "title": "Example", "version": "1.0.0" },
+        "paths": { "/plain/{id}": { "patch": {
+            "operationId": "patchPlain",
+            "summary": "Change a plain",
+            "parameters": [
+                { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+            ],
+            "requestBody": { "content": content },
+            "responses": { "200": { "description": "ok" } }
+        } } }
+    })
+}
+
+fn json_body(schema: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({ "application/json": { "schema": schema } })
+}
+
+/// `code` run by the `nu` on PATH, which itself has an empty PATH, so there is no `nus`, and no plugin.
+fn run_alone(url: &str, code: &str) -> Option<std::process::Output> {
+    let found = run_with("", &[], "$nu.current-exe")?;
+    let nu = String::from_utf8(found.stdout).unwrap();
+    let output = Command::new(nu.trim())
+        .args(["-n", "-c", code])
+        .env("PATH", "")
+        .env("EXAMPLE_URL", url)
+        .output()
+        .unwrap();
+    Some(output)
+}
+
+#[test]
+fn a_body_that_its_schema_refuses_is_not_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, import) = example(
+        dir.path(),
+        &patch_plain(json_body(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "disabled": { "type": "string", "enum": ["no", "yes"] },
+                "password": { "type": "string", "minLength": 12 },
+                "owner": {
+                    "type": "object",
+                    "required": ["id"],
+                    "additionalProperties": false,
+                    "properties": { "id": { "type": "integer" } }
+                },
+                "rules": { "type": "array", "items": {
+                    "type": "object",
+                    "properties": { "port": { "type": "integer", "nullable": true, "maximum": 65535 } }
+                } }
+            }
+        }))),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    for (body, says) in [
+        (
+            "{disabled: s3cret}",
+            r#"`disabled` must be one of "no", "yes""#,
+        ),
+        (
+            r#"{password: "s3cret"}"#,
+            "`password` must have a length of at least 12",
+        ),
+        (
+            "{owner: {name: s3cret}}",
+            "`owner.id` is required\n`owner.name` is not allowed, only `id`",
+        ),
+        (
+            "{rules: [{port: 1} {port: null} {port: s3cret}]}",
+            "`rules[].port` must be of type int or null",
+        ),
+        (
+            "{rules: [{port: 90210}]}",
+            "`rules[].port` must be at most 65535",
+        ),
+        ("{rules: s3cret}", "`rules` must be of type list"),
+    ] {
+        let code = format!(
+            "{import}; try {{ {body} | example patch-plain 1 }} catch {{|err| print --stderr $err.msg $err.rendered; exit 1 }}"
+        );
+        let Some(output) = run_alone(&url, &code) else {
+            return;
+        };
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{body}: {message}");
+        assert!(message.contains(says), "{body}: {message}");
+        for value in ["s3cret", "90210"] {
+            assert!(!message.contains(value), "{body}: {message}");
+        }
+        let err = listener.accept().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{body}");
+    }
+}
+
+#[test]
+fn a_field_that_the_schema_does_not_list_is_sent_with_a_hint() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, import) = example(
+        dir.path(),
+        &patch_plain(json_body(serde_json::json!({
+            "allOf": [
+                { "type": "object", "properties": {
+                    "disabled": { "type": "boolean" },
+                    // Below, another schema and an alternative list more of the items.
+                    "rows": { "items": { "properties": { "id": {} } } },
+                    "lines": {
+                        "items": { "properties": { "id": {} } },
+                        "anyOf": [{ "items": { "properties": { "note": {} } } }, { "maxItems": 1 }]
+                    }
+                } },
+                { "properties": { "rows": { "items": { "properties": { "note": {} }, "required": ["kind"] } } } },
+                // An alternative lists another field of the `owner`.
+                { "properties": { "owner": { "properties": { "id": {} } } }, "anyOf": [
+                    { "properties": { "owner": { "properties": { "note": {} } } } },
+                    { "properties": { "other": {} } }
+                ] },
+                { "properties": {
+                    "labels": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "size": { "oneOf": [
+                        { "type": "object", "properties": { "small": { "type": "integer" } } },
+                        { "type": "object", "properties": { "large": { "type": "integer" } } }
+                    ] }
+                } }
+            ]
+        }))),
+    );
+    let sent = "{
+        disabeld: true, labels: {any: s3cret}, size: {large: 1, unknown: s3cret}, owner: {id: 1, note: s3cret},
+        rows: [{id: 1, note: s3cret, kind: s3cret, unlisted: s3cret}], lines: [{id: 1, note: s3cret}]
+    }";
+    let (url, server) = serve(vec![(200, ""), (200, "")]);
+    let code = format!(
+        "{import}; {sent} | example patch-plain 1; {{disabled: true, size: {{large: 1}}}} | example patch-plain 1; null"
+    );
+    let Some(output) = run_alone(&url, &code) else {
+        return;
+    };
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    let seen = server.join().unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&seen[0].body).unwrap(),
+        serde_json::json!({
+            "disabeld": true, "labels": { "any": "s3cret" }, "size": { "large": 1, "unknown": "s3cret" },
+            "owner": { "id": 1, "note": "s3cret" },
+            "rows": [{ "id": 1, "note": "s3cret", "kind": "s3cret", "unlisted": "s3cret" }],
+            "lines": [{ "id": 1, "note": "s3cret" }]
+        })
+    );
+    // One hint for each of the three, and none for the second call.
+    let hints: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("hint:"))
+        .collect();
+    assert_eq!(
+        hints,
+        [
+            "hint: the schema of the body does not list the field `disabeld`. Did you mean `disabled`?",
+            "hint: the schema of the body does not list the field `size.unknown`",
+            "hint: the schema of the body does not list the field `rows[].unlisted`",
+        ]
+    );
+}
+
+/// The request is the one that a client without the schema sends.
+#[test]
+fn a_checked_body_is_sent_as_it_was() {
+    let typed = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "at": { "type": "string", "format": "date-time" },
+            "wait": { "type": "string", "format": "duration" },
+            "data": { "type": "string", "format": "byte" },
+            "size": { "type": "integer" },
+            "ratio": { "type": "number" },
+            "tag": { "type": "string", "nullable": true },
+            "ids": { "type": "array", "items": { "type": "integer" } }
+        }
+    });
+    // The signature leaves a field that may be null to the check, which takes a date as text too.
+    let nullable = serde_json::json!({
+        "type": "object",
+        "required": ["at"],
+        "properties": { "at": { "type": "string", "format": "date-time", "nullable": true } }
+    });
+    // Without a type or fields, the input is `any`, so it may be text.
+    let untyped = serde_json::json!({ "maxItems": 3 });
+    let cases = [
+        (nullable, r#"{at: "2026-10-28T21:31:02+02:00"}"#),
+        (
+            typed.clone(),
+            "{at: 2026-10-28T21:31:02+02:00, wait: 5sec, data: 0x[ff 00], size: 1kB, ratio: 1.0, tag: null}",
+        ),
+        (
+            typed.clone(),
+            "{ratio: 2, ids: [1 2.0 3], other: {z: 1, a: [null]}}",
+        ),
+        (typed.clone(), "{}"),
+        (
+            untyped.clone(),
+            r#"'{"size": 18446744073709551615,  "ratio": 1e2, "at": "soon"}'"#,
+        ),
+        (untyped.clone(), "'not JSON'"),
+        (untyped.clone(), "[[a b]; [1 2]]"),
+        (untyped.clone(), "null"),
+        (untyped, "0x[7b 22 61 22 3a 31 7d]"),
+    ];
+    for (schema, body) in cases {
+        // `http` sends bytes only as a type that it doesn't know.
+        let media = if body.starts_with("0x") {
+            "application/merge-patch+json"
+        } else {
+            "application/json"
+        };
+        let mut sent = Vec::new();
+        for (content, checked) in [
+            (serde_json::json!({ media: { "schema": schema } }), true),
+            (serde_json::json!({ media: {} }), false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (module, import) = example(dir.path(), &patch_plain(content));
+            assert_eq!(module.contains("| nus checked-body"), checked, "{module}");
+            let (url, server) = serve(vec![(200, "")]);
+            let code = format!("{import}; {body} | example patch-plain 1");
+            let Some(output) = run_alone(&url, &code) else {
+                return;
+            };
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{body}: {stderr}");
+            sent.push(server.join().unwrap().remove(0).body);
+        }
+        assert_eq!(sent[0], sent[1], "{body}");
+    }
+}
+
+/// OpenAPI asks for a `readOnly` field in answers only, wherever the schema of the body says that it is one.
+/// The signature, the help and the check have to agree on that, and still ask for `name`.
+#[test]
+fn a_body_may_leave_out_what_is_read_only() {
+    use serde_json::json;
+    let base = |id: serde_json::Value| {
+        json!({
+            "type": "object",
+            "required": ["id", "name"],
+            "properties": { "id": id, "name": { "type": "string" } }
+        })
+    };
+    let helpers = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/http-body-helpers.nu");
+    let marked = json!({ "properties": { "id": { "readOnly": true } } });
+    // One that is optional for everyone, and has no type.
+    let mut optional = base(json!({}));
+    optional["required"] = json!(["name"]);
+    let schemas = [
+        optional,
+        base(json!({ "readOnly": true })),
+        base(json!({ "type": "integer", "readOnly": true })),
+        base(json!({ "oneOf": [
+            { "type": "integer", "readOnly": true },
+            { "type": "string", "readOnly": true }
+        ] })),
+        base(json!({ "$ref": "#/components/schemas/Id" })),
+        json!({ "allOf": [{ "$ref": "#/components/schemas/Base" }, marked] }),
+        json!({
+            "type": "object",
+            "required": ["meta"],
+            "properties": { "meta": { "$ref": "#/components/schemas/Base" } },
+            "anyOf": [
+                { "properties": { "meta": marked } },
+                { "properties": { "note": { "type": "string" } } }
+            ]
+        }),
+    ];
+    for schema in schemas {
+        let (sent, refused, says) = if schema["properties"]["meta"].is_null() {
+            ("{name: a}", r#"{"id": 1}"#, "`name` is required")
+        } else {
+            (
+                "{meta: {name: a}}",
+                r#"{"meta": {"id": 1}}"#,
+                "`meta.name` is required",
+            )
+        };
+        let mut doc = patch_plain(json_body(schema.clone()));
+        doc["components"] = json!({ "schemas": {
+            "Base": base(json!({ "type": "integer" })),
+            "Id": { "type": "integer", "readOnly": true }
+        } });
+        *doc.pointer_mut("/paths/~1plain~1{id}/patch/responses/200")
+            .unwrap() = json!({ "description": "ok", "content": json_body(schema.clone()) });
+        let dir = tempfile::tempdir().unwrap();
+        let (module, import) = example(dir.path(), &doc);
+        let (url, server) = serve(vec![(200, "{}")]);
+        let signature = module
+            .lines()
+            .find(|line| line.contains("]: ") && line.contains("name: "));
+        let (takes, gives) = signature.unwrap().split_once(" -> ").unwrap();
+        assert!(
+            takes.contains("name: string") && !takes.contains("id: "),
+            "{schema}: {takes}"
+        );
+        assert!(gives.contains("id: "), "{schema}: {gives}");
+
+        // The signature already refuses a body without `name`, so call the check by itself for that.
+        let check = module
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("let body = $in | "));
+        let code = format!(
+            "{import}; source {}; {sent} | example patch-plain 1 | ignore; help example patch-plain | print; try {{ '{refused}' | {} }} catch {{|err| print $err.msg }}",
+            nuon_string(&helpers.to_string_lossy()),
+            check.unwrap()
+        );
+        let Some(output) = run_alone(&url, &code) else {
+            return;
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{schema}: {stderr}");
+        assert!(!stderr.contains("hint:"), "{schema}: {stderr}");
+        assert_eq!(server.join().unwrap().len(), 1, "{schema}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains(says), "{schema}: {stdout}");
+        let required = |field: &str| {
+            let line = stdout
+                .lines()
+                .find(|line| line.trim_start().starts_with(field));
+            line.unwrap().ends_with(", required")
+        };
+        assert!(
+            required("name: ") && !required("id: "),
+            "{schema}: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn only_json_with_a_schema_is_checked() {
+    let schema =
+        serde_json::json!({ "type": "object", "properties": { "a": { "type": "integer" } } });
+    let form = serde_json::json!({ "application/x-www-form-urlencoded": { "schema": schema } });
+    let none = serde_json::json!({ "application/json": {} });
+    let merge = serde_json::json!({ "application/merge-patch+json": { "schema": schema } });
+    for (content, checked) in [(form, false), (none, false), (merge, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (module, _) = example(dir.path(), &patch_plain(content.clone()));
+        assert_eq!(
+            module.contains("nus checked-body"),
+            checked,
+            "{content}: {module}"
+        );
+    }
+    // A mapping written by hand can have a schema for a body that isn't JSON.
+    let dir = tempfile::tempdir().unwrap();
+    let (spec, http) = (
+        dir.path().join("a.usage.kdl"),
+        dir.path().join("a.http.kdl"),
+    );
+    std::fs::write(dir.path().join("a.json"), schema.to_string()).unwrap();
+    std::fs::write(&spec, "name \"a\"\nbin \"a\"\ncmd \"send\"\n").unwrap();
+    std::fs::write(
+        &http,
+        "cmd \"send\" method=\"post\" path=\"/\" { body \"application/x-www-form-urlencoded\" schema=\"a.json\"; }\n",
+    )
+    .unwrap();
+    let module = nusage::generate_with(&spec, None, &[], Some(&http)).unwrap();
+    assert!(!module.contains("nus checked-body"), "{module}");
+}
+
+/// Every schema here against every body, in one Nushell.
+/// The check never refuses what the validator of `nus validate` accepts.
+/// Of the schemas that it reads as a whole, it also refuses everything that the validator does.
+#[test]
+fn the_check_refuses_no_body_that_the_validator_accepts() {
+    use serde_json::json;
+    let pet = json!({
+        "$defs": {
+            "Pet": {
+                "type": "object",
+                "required": ["kind"],
+                "properties": { "kind": { "type": "string" } },
+                "anyOf": [{ "$ref": "#/$defs/Cat" }, { "$ref": "#/$defs/a~1b" }]
+            },
+            "Cat": { "allOf": [
+                { "$ref": "#/$defs/Pet" },
+                { "properties": { "kind": { "const": "cat" }, "lives": { "type": "integer" } } }
+            ] },
+            "a/b": { "allOf": [
+                { "$ref": "#/$defs/Pet" },
+                { "properties": { "kind": { "enum": ["dog"] }, "friend": { "$ref": "#/$defs/Pet" } } }
+            ] }
+        },
+        "$ref": "#/$defs/Pet"
+    });
+    let read = [
+        json!({ "type": "string" }),
+        json!({ "type": ["integer", "null"] }),
+        json!({ "type": "number", "minimum": 1, "exclusiveMaximum": 2 }),
+        json!({ "exclusiveMinimum": 1, "maximum": 2.5 }),
+        json!({ "type": "string", "minLength": 2, "maxLength": 3 }),
+        json!({ "type": "string", "pattern": "^[a-c]+$" }),
+        json!({ "enum": ["a", 1, null, { "a": 1 }] }),
+        json!({ "const": 1.0 }),
+        json!({ "type": "array", "items": { "type": "integer" } }),
+        json!({ "type": "array", "minItems": 1, "maxItems": 2 }),
+        json!({ "prefixItems": [{}, {}], "items": { "type": "string" } }),
+        json!({ "items": { "type": "array", "items": { "type": "string" } } }),
+        json!({ "type": "object", "required": ["a"] }),
+        json!({ "type": "object", "additionalProperties": false, "properties": { "a": true } }),
+        json!({ "properties": { "a": { "type": "integer" }, "b": false } }),
+        json!({ "additionalProperties": { "type": "integer" } }),
+        json!({ "patternProperties": { "^a": { "type": "integer" } }, "additionalProperties": { "type": "string" } }),
+        json!({ "anyOf": [{ "type": "integer" }, { "type": "string", "enum": ["a", "b"] }] }),
+        json!({ "type": "array", "items": { "anyOf": [{ "type": "null" }, { "type": "integer" }, { "required": ["a"], "type": "object" }] } }),
+        json!({ "oneOf": [{ "type": "object" }, { "type": "array" }] }),
+        json!({ "allOf": [{ "required": ["a"] }, { "properties": { "a": { "type": "integer" } } }], "type": "object" }),
+        json!({ "allOf": [{ "properties": { "a": {} } }, { "additionalProperties": false }] }),
+        json!({ "properties": { "a": {} }, "patternProperties": { "^k": {} }, "additionalProperties": false }),
+        json!({ "exclusiveMinimum": 0 }),
+        json!({ "items": { "anyOf": [
+            { "properties": { "kind": { "const": "cat" }, "lives": { "type": "integer" } }, "required": ["kind"] },
+            { "properties": { "kind": { "const": "dog" }, "lives": { "type": "null" } }, "required": ["kind"] }
+        ] } }),
+        json!(true),
+        json!({}),
+        pet,
+    ];
+    let left = [
+        json!({ "additionalProperties": true, "unevaluatedProperties": false }),
+        json!({ "properties": { "a": {} }, "unevaluatedProperties": false }),
+        json!({ "not": { "type": "object" }, "multipleOf": 2, "uniqueItems": true, "minProperties": 2 }),
+        json!({ "oneOf": [{ "type": "integer" }, { "type": "number" }] }),
+        // Nushell reads both this and one less as the same float.
+        json!({ "exclusiveMaximum": 18446744073709551615_u64 }),
+        // Nushell reads these patterns in another way.
+        json!({ "pattern": r"^[^\w]$" }),
+        json!({ "pattern": "^[a&&b]+$" }),
+    ];
+    let schemas: Vec<_> = read.iter().chain(&left).collect();
+    // Nushell takes these for 0.
+    let close = [json!(1e-16), json!(-1e-16)];
+    let bodies = [
+        json!(null),
+        json!(true),
+        json!(0),
+        json!(1),
+        json!(1.0),
+        json!(1.5),
+        json!(2),
+        json!(2.5),
+        json!(""),
+        json!("a"),
+        json!("ab"),
+        json!("abcd"),
+        json!("ééé"),
+        json!("é"),
+        json!("a&b"),
+        close[0].clone(),
+        close[1].clone(),
+        json!(18446744073709551614_u64),
+        json!([]),
+        json!([1]),
+        json!([1, 2.0]),
+        json!([1, "a", "b"]),
+        json!([null, 1, { "a": 1 }]),
+        json!([{ "b": 1 }, { "a": 1 }]),
+        json!([["a"], []]),
+        json!([["a"], [1]]),
+        json!({}),
+        json!({ "a": 1 }),
+        json!({ "a": null }),
+        json!({ "a": "1" }),
+        json!({ "b": 1 }),
+        json!({ "a": 1, "b": 1 }),
+        json!({ "ab": 1, "c": "x" }),
+        json!({ "kind": "cat", "lives": 9 }),
+        json!({ "kind": "cat", "lives": "9" }),
+        json!({ "kind": "dog", "lives": "9" }),
+        json!({ "kind": "bird" }),
+        json!({ "kind": "dog", "friend": { "kind": "cat", "lives": 1 } }),
+        json!({ "kind": "dog", "friend": { "kind": "cat", "lives": null } }),
+        json!([{ "kind": "cat", "lives": 1 }, { "kind": "dog", "lives": null }, { "kind": "cat", "lives": 2 }]),
+        json!([{ "kind": "cat", "lives": null }, { "kind": "dog", "lives": null }, { "kind": "cat", "lives": 2 }]),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let cases = dir.path().join("cases.json");
+    std::fs::write(
+        &cases,
+        json!({ "schemas": schemas, "bodies": bodies[..] }).to_string(),
+    )
+    .unwrap();
+    let helpers = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/http-body-helpers.nu");
+    let code = format!(
+        "source {}
+let cases = open {}
+$cases.schemas | each {{|schema|
+    let schema = $schema | to json --raw
+    # As text, so that a null is a body as well.
+    $cases.bodies | each {{|body|
+        try {{ $body | to json --raw | nus checked-body $schema | ignore; true }} catch {{|err|
+            if $err.msg !~ '^the body does not match its schema' {{ error make $err }}
+            false
+        }}
+    }}
+}} | to json --raw",
+        nuon_string(&helpers.to_string_lossy()),
+        nuon_string(&cases.to_string_lossy()),
+    );
+    let Some(output) = run_with("", &[], &code) else {
+        return;
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let accepted: Vec<Vec<bool>> = serde_json::from_slice(&output.stdout).unwrap();
+    for (index, (schema, accepted)) in schemas.iter().zip(&accepted).enumerate() {
+        // The validator doesn't end on a schema that comes back to itself, so say what a reader of it would.
+        let validator = schema
+            .get("$defs")
+            .is_none()
+            .then(|| nushell_schema::validate::Schema::new(schema).unwrap());
+        for (body, accepted) in bodies.iter().zip(accepted) {
+            let valid = match &validator {
+                Some(validator) => validator.is_valid(body),
+                None => is_pet(body),
+            };
+            if valid {
+                assert!(accepted, "refused {body} for {schema}: {stderr}");
+            } else if index < read.len() && !close.contains(body) {
+                assert!(!accepted, "accepted {body} for {schema}: {stderr}");
+            }
+        }
+    }
+}
+
+fn is_pet(body: &serde_json::Value) -> bool {
+    match body.get("kind").and_then(|kind| kind.as_str()) {
+        Some("cat") => body.get("lives").is_none_or(serde_json::Value::is_i64),
+        Some("dog") => body.get("friend").is_none_or(is_pet),
+        _ => false,
+    }
+}
+
+/// Neither does the validator, so these aren't in the table above.
+#[test]
+fn what_the_check_cannot_read_refuses_nothing() {
+    let helpers = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/http-body-helpers.nu");
+    let code = format!(
+        r###"source {}
+for schema in [
+    {{properties: {{a: {{"$ref": "#here"}}}}}}
+    {{properties: {{a: {{"$ref": "other.json"}}}}}}
+    {{properties: {{a: {{"$ref": "#/$defs/None"}}}}}}
+    {{patternProperties: {{"^prefix[^]$": {{type: integer}}}}}}
+    {{patternProperties: {{"^prefix[^]$": {{}}}}, additionalProperties: false}}
+    {{patternProperties: {{"^prefix[^]$": {{}}}}, additionalProperties: {{type: integer}}}}
+    {{properties: {{a: {{pattern: "^prefix[^]$"}}}}}}
+] {{
+    {{a: x}} | nus checked-body ($schema | to json) | ignore
+}}"###,
+        nuon_string(&helpers.to_string_lossy()),
+    );
+    let Some(output) = run_with("", &[], &code) else {
+        return;
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+}
+
+#[test]
+fn help_lists_the_fields_of_the_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, import) = example(
+        dir.path(),
+        &patch_plain(json_body(serde_json::json!({
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "name": { "type": "string" },
+                "disabled": { "type": "string", "enum": ["no", "yes"] },
+                "priority": { "type": "integer", "enum": [1, 2], "nullable": true },
+                "owner": { "nullable": true, "allOf": [
+                    { "type": "object", "properties": { "id": { "type": "integer" } }, "required": ["id"] }
+                ] },
+                "rules": { "type": "array", "items": {
+                    "type": "object", "properties": { "action": { "enum": ["allow", "deny"] } }
+                } },
+                "since": { "type": "string", "format": "date-time" }
+            }
+        }))),
+    );
+    let code = format!("{import}; help example patch-plain");
+    let Some(output) = run_alone("", &code) else {
+        return;
+    };
+    let help = String::from_utf8(output.stdout).unwrap();
+    let fields = r#"
+Body: record
+  name: string, required
+  disabled: string, one of "no", "yes"
+  priority: oneof<int, nothing>, one of 1, 2, null
+  owner: oneof<record, nothing>
+    id: int, required
+  rules: list<record>
+    action: string, one of "allow", "deny"
+  since: datetime
+"#;
+    assert!(help.contains("Change a plain"), "{help}");
+    assert!(help.contains(fields), "{help}");
+}
+
+#[test]
+fn a_bare_operation_is_described_by_its_request_and_may_have_a_parameter_named_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = patch_plain(json_body(
+        serde_json::json!({ "type": "object", "properties": { "a": { "type": "integer" } } }),
+    ));
+    let operation = doc.pointer_mut("/paths/~1plain~1{id}/patch").unwrap();
+    operation.as_object_mut().unwrap().remove("summary");
+    operation["parameters"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({ "name": "body", "in": "query", "schema": { "type": "string" } }));
+    let (_, import) = example(dir.path(), &doc);
+    let (url, server) = serve(vec![(200, "")]);
+    let code = format!(
+        "{import}; {{a: 1}} | example patch-plain 1 --body full | ignore; help example patch-plain"
+    );
+    let Some(output) = run_alone(&url, &code) else {
+        return;
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let seen = server.join().unwrap().remove(0);
+    let body: serde_json::Value = serde_json::from_str(&seen.body).unwrap();
+    assert_eq!(body, serde_json::json!({ "a": 1 }));
+    assert!(seen.line.contains("/plain/1?body=full"), "{}", seen.line);
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(help.starts_with("PATCH /plain/{id}\n"), "{help}");
+    assert!(help.contains("\nBody: record\n  a: int\n"), "{help}");
+}

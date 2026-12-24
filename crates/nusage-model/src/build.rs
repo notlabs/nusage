@@ -752,25 +752,18 @@ impl Context<'_> {
         let body = match &mapped.body {
             Some(body) => {
                 let ty = match &body.schema {
-                    Some(schema) => {
-                        let shape = nushell_schema::shape(schema).map_err(|why| {
-                            Diagnostic::new(
-                                &header.path,
-                                format!("`{path}`: the schema of the request body: {why}"),
-                            )
-                        })?;
-                        Some(required_columns(&shape.ty).map_err(|why| {
-                            Diagnostic::new(
-                                &header.path,
-                                format!("`{path}`: the type of the request body: {why}"),
-                            )
-                        })?)
-                    }
+                    Some(schema) => Some(nushell_schema::input_type(schema).map_err(|why| {
+                        Diagnostic::new(
+                            &header.path,
+                            format!("`{path}`: the schema of the request body: {why}"),
+                        )
+                    })?),
                     None => None,
                 };
                 Some(Body {
                     media: body.media.clone(),
                     ty,
+                    schema: body.schema.clone(),
                     required: body.required,
                 })
             }
@@ -830,16 +823,10 @@ impl Context<'_> {
             };
             let ty = match &body.schema {
                 Some(schema) => {
-                    let shape = nushell_schema::shape(schema).map_err(|why| {
+                    Some(nushell_schema::input_type(schema).map_err(|why| {
                         Diagnostic::new(
                             &header.path,
                             format!("`{path}`: the schema of the request body: {why}"),
-                        )
-                    })?;
-                    Some(required_columns(&shape.ty).map_err(|why| {
-                        Diagnostic::new(
-                            &header.path,
-                            format!("`{path}`: the type of the request body: {why}"),
                         )
                     })?)
                 }
@@ -2398,14 +2385,14 @@ fn lower_input(
         .map(nushell_schema::shape)
         .transpose()
         .map_err(|why| at(format!("the schema: {why}")))?;
-    let ty = if let Some(shape) = &shape {
+    let ty = if let Some(schema) = &spec.schema {
         if framing == Framing::Text {
             return Err(at(
                 "has a JSON schema, so framing cannot be `text`".to_string()
             ));
         }
         let req_ty =
-            required_columns(&shape.ty).map_err(|why| at(format!("the schema type: {why}")))?;
+            nushell_schema::input_type(schema).map_err(|why| at(format!("the schema: {why}")))?;
         match framing {
             Framing::Jsonl => NuType(format!("list<{}>", req_ty.as_str())),
             _ => req_ty,
@@ -2886,46 +2873,6 @@ pub fn value_from_text(text: &str, ty: &NuType) -> Result<Value, String> {
         return Err(format!("expected {expected}, got {}", value.get_type()));
     }
     Ok(value)
-}
-
-/// The type with the optional columns of its record, or of its table's rows (recursively across nested records, tables, lists, and unions), left out: what a schema requires of an input.
-/// Nushell holds a record to every field its type names and lets it carry more, so a caller passes the optional properties it has and none it does not; the fields a schema does not require are `oneof<T, nothing>` in the shape.
-fn required_columns(ty: &NuType) -> Result<NuType, String> {
-    fn is_optional(column: &Type) -> bool {
-        matches!(
-            column,
-            Type::OneOf(members) if members.iter().any(|member| *member == Type::Nothing)
-        )
-    }
-
-    fn narrow(ty: &Type) -> Type {
-        match ty {
-            Type::Record(columns) => Type::Record(
-                columns
-                    .iter()
-                    .filter(|(_, column)| !is_optional(column))
-                    .map(|(name, column)| (name.clone(), narrow(column)))
-                    .collect(),
-            ),
-            Type::Table(columns) => Type::Table(
-                columns
-                    .iter()
-                    .filter(|(_, column)| !is_optional(column))
-                    .map(|(name, column)| (name.clone(), narrow(column)))
-                    .collect(),
-            ),
-            Type::List(inner) => Type::List(Box::new(narrow(inner))),
-            Type::OneOf(members) => Type::OneOf(members.iter().map(narrow).collect()),
-            other => other.clone(),
-        }
-    }
-
-    let parsed = parse_type(ty)?;
-    let narrowed = narrow(&parsed);
-    if narrowed == parsed {
-        return Ok(ty.clone());
-    }
-    Ok(NuType(narrowed.to_string()))
 }
 
 /// The type a signature reads from the annotation: nu-parser keeps its type parser private, so the annotation is parsed as the type of a parameter.
@@ -3735,18 +3682,6 @@ cmd "get" {
         assert_eq!(
             flag_node(&hdr, &parsed_flag, true).and_then(|n| n.value_type()),
             Some("float")
-        );
-    }
-
-    #[test]
-    fn required_columns_narrows_nested_records_tables_lists_and_unions() {
-        let input = NuType(
-            "record<id: int, opt: oneof<string, nothing>, meta: record<req: string, skip: oneof<int, nothing>>, items: list<record<k: string, v: oneof<bool, nothing>>>, rows: table<a: int, b: oneof<string, nothing>>, choice: oneof<record<x: int, y: oneof<int, nothing>>, string>>".into(),
-        );
-        let narrowed = required_columns(&input).unwrap();
-        assert_eq!(
-            narrowed.as_str(),
-            "record<id: int, meta: record<req: string>, items: list<record<k: string>>, rows: table<a: int>, choice: oneof<record<x: int>, string>>"
         );
     }
 

@@ -1,6 +1,6 @@
 //! The HTTP target: one `export def` per command of a service described by a spec with an HTTP mapping beside it.
 //! The commands are named as a binary's are, `<name> <command>` with `main` for the root, so `use <name>.nu *` names them as the spec does.
-//! A wrapper's body hands `nus request` what the mapping says the call sends, the path parameters, query and headers from its typed parameters and the body from its input, and decodes the response as a binary wrapper decodes an output, with the same helper and the same hold to the schema when decoding fails.
+//! A wrapper's body hands `nus request` what the mapping says the call sends, the path parameters, query and headers from its typed parameters and the body from its input, a JSON one held to its schema first, and decodes the response as a binary wrapper decodes an output, with the same helper and the same hold to the schema when decoding fails.
 //! The root says where the service is.
 
 use nusage_model::{
@@ -13,12 +13,15 @@ use crate::binary::{
     CompletionSpec, DECODED, HELPERS, RESULT_HELPERS, call, decode_stages, defect_expr, err_record,
     err_value_expr, needs_decoded, needs_result_helpers, ok_record, ok_value_expr, spec_completer,
 };
+use crate::body_fields::body_fields;
 use crate::common::{Target, aliases, attr_usage_alias, doc_of, nu_params, usage_attrs};
 
 /// The helpers that make a request, carried by every service module.
 const REQUEST: &str = include_str!("http-helpers.nu");
 /// Structured status+body request helper carried when any command declares `nusage-error`.
 const REQUEST_RAW: &str = include_str!("http-result-helpers.nu");
+/// The check of a body, carried when any command sends JSON with a schema.
+const CHECKED_BODY: &str = include_str!("http-body-helpers.nu");
 
 /// The module for a service: the helpers, then a wrapper per command.
 pub fn module(tree: &CommandTree, spec: Option<CompletionSpec>) -> Result<Module, SyntaxError> {
@@ -32,6 +35,13 @@ pub fn module(tree: &CommandTree, spec: Option<CompletionSpec>) -> Result<Module
     ];
     if tree.commands.iter().any(Command::has_errors) {
         items.push(Item::Verbatim(REQUEST_RAW.to_string()));
+    }
+    let sends_checked = |command: &Command| match &command.execution {
+        Execution::Request(request) => json_schema(request).is_some(),
+        _ => false,
+    };
+    if tree.commands.iter().any(sends_checked) {
+        items.push(Item::Verbatim(CHECKED_BODY.to_string()));
     }
     if let Some(spec) = spec {
         items.push(Item::Verbatim(spec_completer(&tree.bin, spec)));
@@ -53,6 +63,14 @@ pub fn module(tree: &CommandTree, spec: Option<CompletionSpec>) -> Result<Module
         preamble: vec![attr_usage_alias()?],
         items,
     })
+}
+
+/// The schema that the body of a request is held to: the one of a JSON body, `application/json` or a `+json` type.
+fn json_schema(request: &Request) -> Option<&str> {
+    let body = request.body.as_ref()?;
+    let media = body.media.split(';').next()?.trim().to_ascii_lowercase();
+    let json = media == "application/json" || media.ends_with("+json");
+    body.schema.as_deref().filter(|_| json)
 }
 
 fn wrapper(tree: &CommandTree, service: &Service, command: &Command) -> Result<Def, SyntaxError> {
@@ -122,21 +140,55 @@ fn wrapper(tree: &CommandTree, service: &Service, command: &Command) -> Result<D
         None if command.structured.is_some() => Type::new("any")?,
         None => Type::new("string")?,
     };
+    let schema = match json_schema(request) {
+        Some(schema) => Some(
+            serde_json::from_str::<serde_json::Value>(schema)
+                .map_err(|err| SyntaxError(format!("the schema of the request body: {err}")))?,
+        ),
+        None => None,
+    };
+    let mut doc = doc_of(command);
+    if let Some(schema) = &schema {
+        // The first paragraph is the description, so there has to be one.
+        if doc.is_empty() {
+            let method = request.method.to_uppercase();
+            doc.push(vec![format!("{method} {}", request.path)]);
+        }
+        doc.push(body_fields(schema));
+    }
+    // A `let` does not pass the wrapper's input on, so the body is bound before the response is.
+    // One with a schema is held to it there, before anything is sent.
+    let mut stmts = Vec::new();
+    let mut carried = Ident::new("in")?;
+    let binds_response = command.has_errors()
+        || command
+            .structured
+            .as_ref()
+            .is_some_and(|structured| structured.schema.is_some());
+    if schema.is_some() || (request.body.is_some() && binds_response) {
+        let input = Expr::Var(carried);
+        let value = match &schema {
+            Some(schema) => {
+                let check = call("nus checked-body", vec![Expr::Str(schema.to_string())])?;
+                Expr::Pipeline(vec![input, check])
+            }
+            None => input,
+        };
+        // Not the name of a parameter, which the request carries as well.
+        let mut name = "body".to_string();
+        while request.params.iter().any(|wire| wire.var == name) {
+            name.push('_');
+        }
+        carried = Ident::new(name)?;
+        stmts.push(Stmt::Let {
+            name: carried.clone(),
+            value,
+        });
+    }
     // When `nusage-error` variants are declared, capture status + body via `nus request-raw` so
     // 2xx becomes `Ok`, declared statuses become `Err`, and undeclared statuses or schema
     // mismatches raise a `Defect` (`error make`).
-    let body = if command.has_errors() {
-        let mut stmts = Vec::new();
-        let carried = if request.body.is_some() {
-            let bound = Ident::new("body")?;
-            stmts.push(Stmt::Let {
-                name: bound.clone(),
-                value: Expr::Var(Ident::new("in")?),
-            });
-            bound
-        } else {
-            Ident::new("in")?
-        };
+    if command.has_errors() {
         let resp = Ident::new("resp")?;
         stmts.push(Stmt::Let {
             name: resp.clone(),
@@ -205,10 +257,14 @@ fn wrapper(tree: &CommandTree, service: &Service, command: &Command) -> Result<D
             }),
             arms,
         }]));
-        stmts
     } else {
-        // Then the decoding, as a binary wrapper's. A decoded output binds the response first,
-        // and a `let` does not pass the wrapper's input on, so the body is bound before it.
+        let run = call(
+            "nus request",
+            vec![request_record(
+                tree, service, command, base, request, carried,
+            )?],
+        )?;
+        // Then the decoding, as a binary wrapper's.
         match &command.structured {
             Some(structured) if structured.schema.is_some() => {
                 let schema: serde_json::Value =
@@ -223,74 +279,31 @@ fn wrapper(tree: &CommandTree, service: &Service, command: &Command) -> Result<D
                 if structured.framing == nusage_model::Framing::Jsonl {
                     args.push(Expr::Str("--lines".into()));
                 }
-                let mut body = Vec::new();
-                let carried = if request.body.is_some() {
-                    let bound = Ident::new("body")?;
-                    body.push(Stmt::Let {
-                        name: bound.clone(),
-                        value: Expr::Var(Ident::new("in")?),
-                    });
-                    bound
-                } else {
-                    Ident::new("in")?
-                };
-                let run = call(
-                    "nus request",
-                    vec![request_record(
-                        tree, service, command, base, request, carried,
-                    )?],
-                )?;
-                body.push(Stmt::Let {
+                stmts.push(Stmt::Let {
                     name: text,
                     value: run,
                 });
-                body.push(Stmt::Pipeline(vec![call("nus decoded", args)?]));
-                body
+                stmts.push(Stmt::Pipeline(vec![call("nus decoded", args)?]));
             }
             Some(structured) => {
-                let run = call(
-                    "nus request",
-                    vec![request_record(
-                        tree,
-                        service,
-                        command,
-                        base,
-                        request,
-                        Ident::new("in")?,
-                    )?],
-                )?;
                 let mut stages = vec![run];
                 stages.extend(decode_stages(structured)?);
-                vec![Stmt::Pipeline(stages)]
+                stmts.push(Stmt::Pipeline(stages));
             }
-            None => {
-                let run = call(
-                    "nus request",
-                    vec![request_record(
-                        tree,
-                        service,
-                        command,
-                        base,
-                        request,
-                        Ident::new("in")?,
-                    )?],
-                )?;
-                if output.as_str() == "binary" {
-                    vec![Stmt::Pipeline(vec![run, call("into binary", vec![])?])]
-                } else {
-                    vec![Stmt::Pipeline(vec![run])]
-                }
+            None if output.as_str() == "binary" => {
+                stmts.push(Stmt::Pipeline(vec![run, call("into binary", vec![])?]));
             }
+            None => stmts.push(Stmt::Pipeline(vec![run])),
         }
-    };
+    }
     Ok(Def {
         export: true,
-        doc: doc_of(command),
+        doc,
         attrs: usage_attrs(command)?,
         name: CommandName::new(name)?,
         params: Params::new(params)?,
         io: Some((input, output)),
-        body,
+        body: stmts,
     })
 }
 

@@ -20,10 +20,11 @@
 //! A `body` names the media type, the schema file beside the mapping when the body has one, and whether the call must send one.
 //! An `auth` is `bearer`, `basic`, or `header` or `query` with the `name=` the key goes under.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
+use serde_json::{Map, Value};
 use usage::kdl::{KdlDocument, KdlNode};
 
 use crate::{CommandPath, Diagnostic};
@@ -81,6 +82,7 @@ pub struct Body {
     /// The media type: `application/json`.
     pub media: String,
     /// The body's JSON Schema, as text, read from the file the mapping names.
+    /// It requires no `readOnly` field, because OpenAPI asks for those in answers only.
     pub schema: Option<String>,
     /// Whether the call must send one.
     pub required: bool,
@@ -186,7 +188,7 @@ fn read_cmd(
                             .parent()
                             .unwrap_or_else(|| Path::new("."))
                             .join(&relative);
-                        Some(fs::read_to_string(&schema_file).map_err(|err| {
+                        let schema = fs::read_to_string(&schema_file).map_err(|err| {
                             at(
                                 child,
                                 format!(
@@ -194,7 +196,8 @@ fn read_cmd(
                                     schema_file.display()
                                 ),
                             )
-                        })?)
+                        })?;
+                        Some(without_read_only(schema))
                     }
                     None => None,
                 };
@@ -301,8 +304,85 @@ pub(crate) fn read_schema_file(
     })
 }
 
+/// A schema whose `required` lists have none of the fields that are `readOnly` anywhere in it.
+/// It goes by their names, because which schemas hold for one record is often spread over several.
+/// So a field of the same name elsewhere isn't required either, and the service decides on that.
+fn without_read_only(text: String) -> String {
+    // What is wrong with a schema that can't be read is for its reader to say.
+    let Ok(root) = serde_json::from_str::<Value>(&text) else {
+        return text;
+    };
+    let mut names = BTreeSet::new();
+    let mut schema = root.clone();
+    every_schema(&mut schema, &mut |schema| {
+        let fields = schema.get("properties").and_then(Value::as_object);
+        for (name, field) in fields.into_iter().flatten() {
+            if is_read_only(field, &root) {
+                names.insert(name.clone());
+            }
+        }
+    });
+    if names.is_empty() {
+        return text;
+    }
+    every_schema(&mut schema, &mut |schema| {
+        if let Some(Value::Array(required)) = schema.get_mut("required") {
+            required.retain(|name| !name.as_str().is_some_and(|name| names.contains(name)));
+        }
+    });
+    schema.to_string()
+}
+
+/// Whether a schema, or any that it refers to or combines, is `readOnly`.
+fn is_read_only(schema: &Value, root: &Value) -> bool {
+    let mut parts = vec![schema];
+    let mut seen = BTreeSet::new();
+    while let Some(part) = parts.pop() {
+        if part["readOnly"] == true {
+            return true;
+        }
+        for keyword in ["allOf", "anyOf", "oneOf"] {
+            parts.extend(part[keyword].as_array().into_iter().flatten());
+        }
+        if let Some(pointer) = part["$ref"].as_str().and_then(|it| it.strip_prefix('#'))
+            && seen.insert(pointer)
+        {
+            parts.extend(root.pointer(pointer));
+        }
+    }
+    false
+}
+
+/// Call `each` with a schema and with all the schemas in it.
+fn every_schema(schema: &mut Value, each: &mut dyn FnMut(&mut Map<String, Value>)) {
+    let Value::Object(object) = schema else {
+        return;
+    };
+    each(object);
+    for (keyword, member) in object {
+        match (keyword.as_str(), member) {
+            // Values, which may look like a schema.
+            ("const" | "default" | "enum" | "example" | "examples", _) => {}
+            (
+                "$defs" | "definitions" | "dependentSchemas" | "patternProperties" | "properties",
+                Value::Object(named),
+            ) => named
+                .values_mut()
+                .for_each(|schema| every_schema(schema, each)),
+            (_, Value::Array(several)) => {
+                several
+                    .iter_mut()
+                    .for_each(|schema| every_schema(schema, each));
+            }
+            (_, member) => every_schema(member, each),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     fn written(name: &str, text: &str) -> std::path::PathBuf {
@@ -423,5 +503,36 @@ cmd "admin" {
         assert_eq!(list.params[0].name, "session");
         assert_eq!(list.params[0].param, "session");
         std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_body_requires_no_read_only_field() {
+        let requires = |schema: Value| {
+            let schema = without_read_only(schema.to_string());
+            serde_json::from_str::<Value>(&schema).unwrap()
+        };
+        // Named like keywords, and a value that looks like a schema.
+        let schema = json!({
+            "properties": {
+                "id": { "readOnly": true },
+                "const": { "required": ["id", "name"] },
+                "required": { "enum": [{ "required": ["id"] }] }
+            },
+            "required": ["id", "const"]
+        });
+        assert_eq!(
+            requires(schema),
+            json!({
+                "properties": {
+                    "id": { "readOnly": true },
+                    "const": { "required": ["name"] },
+                    "required": { "enum": [{ "required": ["id"] }] }
+                },
+                "required": ["const"]
+            })
+        );
+        // The text of any other schema stays as it is.
+        let other = r#"{ "required": ["id"] }"#;
+        assert_eq!(without_read_only(other.into()), other);
     }
 }
