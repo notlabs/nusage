@@ -374,7 +374,8 @@ pub(crate) fn analyze_with_cache_in_env(
     };
     let usage_start = line.len();
     let mut handlers = Vec::new();
-    let (resolved_commands, header) = match command_of(script, &texts, facts, &mut handlers) {
+    let (resolved_commands, header) = match command_of(script, &texts, spec_context, &mut handlers)
+    {
         Ok((command, alone, owned)) => {
             // A script that runs commands its spec declares below its own reads a different
             // `$usage` for each, which `cmd` says: no one command's arguments are its type.
@@ -580,7 +581,7 @@ fn read(script: &Path) -> Result<String, Diagnostic> {
 fn command_of(
     script: &Path,
     texts: &Texts,
-    spec_context: &SpecContext,
+    spec_context: Option<&SpecContext>,
     views: &mut Vec<nusage_model::HandlerView>,
 ) -> Result<(Command, bool, Vec<Command>), Diagnostic> {
     let (root, path) = calls::place_in_tree_in(script, texts)?;

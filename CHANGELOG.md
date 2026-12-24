@@ -65,6 +65,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An answer that breaks off is an error in a generated HTTP client. It used to pass for an empty one.
 - The errors of a generated HTTP client no longer show the query of the URL, which holds the token of a service with `query` authentication, or a user and password in `<SERVICE>_URL`.
 - A script beside or below a plain Nushell `mod.nu` runs and passes `nus check` instead of failing with a missing-shebang error.
+- `nus check` resolves `#MISE extends` templates and Mise task types when no `--context-json` is supplied, instead of rejecting them as unresolved.
 
 ## [0.2.0](https://github.com/notlabs/nusage/compare/v0.1.1...v0.2.0) - 2026-12-17
 

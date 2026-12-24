@@ -288,15 +288,21 @@ impl Run for Check {
     type Output = Result<(), String>;
 
     fn run(self) -> Self::Output {
-        let context = facts(self.context_json.as_deref())?;
+        let context = optional_facts(self.context_json.as_deref())?;
         match self.module {
             Some(module) => {
                 let mapping = self.protocol.as_deref().or(self.http.as_deref());
-                crate::check_with_context(&self.source, &self.overlay, mapping, &module, &context)
-                    .map_err(|e| e.to_string())
+                crate::check_with_context(
+                    &self.source,
+                    &self.overlay,
+                    mapping,
+                    &module,
+                    context.as_ref(),
+                )
+                .map_err(|e| e.to_string())
             }
             None => {
-                crate::check_script_with_context(&self.source, &self.spec, None, Some(&context))
+                crate::check_script_with_context(&self.source, &self.spec, None, context.as_ref())
                     .map_err(|e| e.to_string())
             }
         }
@@ -1077,10 +1083,14 @@ pub(crate) fn read_context(
     }
 }
 
-pub(crate) fn facts(json: Option<&str>) -> Result<crate::SpecContext, String> {
+pub(crate) fn optional_facts(json: Option<&str>) -> Result<Option<crate::SpecContext>, String> {
     json.map(crate::parse_context_json)
         .transpose()
-        .map(|ctx| ctx.unwrap_or_default().spec_context())
+        .map(|ctx| ctx.map(|ctx| ctx.spec_context()))
+}
+
+pub(crate) fn facts(json: Option<&str>) -> Result<crate::SpecContext, String> {
+    optional_facts(json).map(Option::unwrap_or_default)
 }
 
 /// Search a trusted task type's suggestions as NUON. This explicitly runs its Nu search export.

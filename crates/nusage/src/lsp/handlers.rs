@@ -672,7 +672,7 @@ pub(super) fn compute_dot_completion(
             &base,
             &path,
             &texts,
-            &crate::SpecContext::default(),
+            Some(&crate::SpecContext::default()),
             &mut views,
         );
         if let Some(items) = complete(views.iter(), &doc_view, offset, true, encoding) {

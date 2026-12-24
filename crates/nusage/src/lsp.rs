@@ -261,6 +261,7 @@ fn run_editor_work(work: Box<EditorWork>) -> CompletedWork {
             early_to_editor,
         } => {
             let mut cache_guard = cache.lock().expect("analysis cache");
+            let offline = crate::SpecContext::default();
             let primary_out = primary.map(|target| {
                 let analysis = prelude::analyze_with_cache(
                     &target.path,
@@ -268,7 +269,7 @@ fn run_editor_work(work: Box<EditorWork>) -> CompletedWork {
                     &texts,
                     &specs,
                     None,
-                    None,
+                    Some(&offline),
                     Some(&mut cache_guard),
                 )
                 .ok();
@@ -288,7 +289,7 @@ fn run_editor_work(work: Box<EditorWork>) -> CompletedWork {
                     &texts,
                     &specs,
                     None,
-                    None,
+                    Some(&offline),
                     Some(&mut cache_guard),
                 )
                 .ok();

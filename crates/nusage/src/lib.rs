@@ -164,7 +164,7 @@ pub fn check(
     http: Option<&Path>,
     module: &Path,
 ) -> Result<(), Diagnostic> {
-    check_with_context(source, overlays, http, module, &SpecContext::default())
+    check_with_context(source, overlays, http, module, None)
 }
 
 fn check_with_context(
@@ -172,9 +172,31 @@ fn check_with_context(
     overlays: &[PathBuf],
     http: Option<&Path>,
     module: &Path,
-    context: &SpecContext,
+    context: Option<&SpecContext>,
 ) -> Result<(), Diagnostic> {
-    let assembled = declarations(source, overlays, http, context)?;
+    let assembled = if context.is_none()
+        && http.is_none()
+        && overlays.is_empty()
+        && source.extension().and_then(|e| e.to_str()) != Some("kdl")
+    {
+        let (assembled, _, host_err) = declare_with_mise(
+            source,
+            &nusage_model::CommandPath::root(),
+            &nusage_spec::Texts::new(),
+            None,
+        )?;
+        if let Some(err) = host_err {
+            return Err(err);
+        }
+        assembled
+    } else {
+        declarations(
+            source,
+            overlays,
+            http,
+            context.unwrap_or(&SpecContext::default()),
+        )?
+    };
     if let Some(need) = assembled.unresolved.first() {
         return Err(need.diagnostic());
     }
@@ -251,7 +273,7 @@ pub fn check_script_with_context(
     }
 
     // Supplied facts stand for the host, so Mise isn't asked.
-    if spec_context.is_none_or(SpecContext::is_empty) {
+    if spec_context.is_none() {
         failures.extend(granted::check(&abs));
     }
 
@@ -341,7 +363,7 @@ fn check_script_file(
                 &root,
                 &path,
                 &nusage_spec::Texts::new(),
-                spec_context.unwrap_or(&SpecContext::default()),
+                spec_context,
                 &mut Vec::new(),
             )?;
         }
@@ -430,27 +452,72 @@ fn declarations(
     assemble(source, overlays, protocol)
 }
 
+/// Read declarations for `root`, resolving missing Mise templates and task types when no explicit context was supplied.
+fn declare_with_mise(
+    root: &Path,
+    requested: &nusage_model::CommandPath,
+    texts: &nusage_spec::Texts,
+    explicit: Option<&SpecContext>,
+) -> Result<(nusage_spec::Assembled, SpecContext, Option<Diagnostic>), Diagnostic> {
+    let mut facts = explicit.cloned().unwrap_or_default();
+    let mut host = mise_host::Resolver::default();
+    loop {
+        let assembled = nusage_spec::declare_in(root, texts, &facts)?;
+        if explicit.is_none() {
+            let needs: Vec<_> = assembled
+                .unresolved
+                .iter()
+                .filter(|need| {
+                    need.kind != nusage_spec::DependencyKind::Mount
+                        && (requested.words().starts_with(need.command.words())
+                            || need.command.words().starts_with(requested.words()))
+                })
+                .collect();
+            if !needs.is_empty() {
+                let before = (facts.templates.len(), facts.task_types.len());
+                match host.supply(root, &mut facts, &needs) {
+                    Ok(()) => {
+                        if (facts.templates.len(), facts.task_types.len()) != before {
+                            continue;
+                        }
+                    }
+                    Err(err) => return Ok((assembled, facts, Some(err))),
+                }
+            }
+        }
+        return Ok((assembled, facts, None));
+    }
+}
+
 /// Check local declarations even when provider facts are missing.
 /// A file inside a tree needs its own subtree and inherited declarations.
 fn declared(
     root: &Path,
     requested: &nusage_model::CommandPath,
     texts: &nusage_spec::Texts,
-    facts: &SpecContext,
+    facts: Option<&SpecContext>,
     views: &mut Vec<nusage_model::HandlerView>,
 ) -> Result<nusage_model::CommandTree, Diagnostic> {
-    let assembled = nusage_spec::declare_in(root, texts, facts)?;
-    let model = nusage_model::model_with_handlers(&assembled, Some(facts), texts, views);
-    let mut errors = model.as_ref().err().cloned().into_iter().chain(
-        assembled
-            .unresolved
-            .iter()
-            .filter(|need| {
-                requested.words().starts_with(need.command.words())
-                    || need.command.words().starts_with(requested.words())
-            })
-            .map(nusage_spec::Dependency::diagnostic),
-    );
+    let (assembled, facts, host_err) = declare_with_mise(root, requested, texts, facts)?;
+    let model = nusage_model::model_with_handlers(&assembled, Some(&facts), texts, views);
+    let has_host_err = host_err.is_some();
+    let mut errors = model
+        .as_ref()
+        .err()
+        .cloned()
+        .into_iter()
+        .chain(host_err)
+        .chain(
+            assembled
+                .unresolved
+                .iter()
+                .filter(|need| {
+                    (!has_host_err || need.kind == nusage_spec::DependencyKind::Mount)
+                        && (requested.words().starts_with(need.command.words())
+                            || need.command.words().starts_with(requested.words()))
+                })
+                .map(nusage_spec::Dependency::diagnostic),
+        );
     if let Some(mut error) = errors.next() {
         for other in errors {
             error.message.push_str(&format!("\n{other}"));

@@ -622,3 +622,208 @@ fn script_beside_or_below_plain_mod_nu_runs_and_checks() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn nus_check_resolves_mise_extends_and_task_types_when_unresolved() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if Command::new("mise").arg("--version").output().is_err() {
+        assert_ne!(std::env::var("CI").as_deref(), Ok("true"), "missing mise");
+        return;
+    }
+
+    let dir = temp_dir("mise-extends");
+    let nus = env!("CARGO_BIN_EXE_nus");
+    let mise_cmd = |root: &std::path::Path, cwd: &std::path::Path, args: &[&str]| {
+        let home = root.join(".home");
+        fs::create_dir_all(&home).unwrap();
+        let mut cmd = Command::new(nus);
+        cmd.current_dir(cwd)
+            .args(args)
+            .env("HOME", &home)
+            .env("MISE_DATA_DIR", root.join(".mise-data"))
+            .env("MISE_STATE_DIR", root.join(".mise-state"))
+            .env("MISE_CACHE_DIR", root.join(".mise-cache"))
+            .env("MISE_CONFIG_DIR", root.join(".mise-config"))
+            .env(
+                "MISE_GLOBAL_CONFIG_FILE",
+                root.join(".mise-config/config.toml"),
+            )
+            .env("XDG_CONFIG_HOME", root.join(".xdg-config"))
+            .env("XDG_DATA_HOME", root.join(".xdg-data"))
+            .env("XDG_STATE_HOME", root.join(".xdg-state"))
+            .env("XDG_CACHE_HOME", root.join(".xdg-cache"))
+            .env("MISE_TRUSTED_CONFIG_PATHS", root)
+            .env("MISE_CEILING_PATHS", root.parent().unwrap_or(root))
+            .env_remove("MISE_ENV");
+        for (name, _) in std::env::vars_os() {
+            let name = name.to_string_lossy();
+            if name.starts_with("MISE_TASK_")
+                || name.starts_with("NUS_")
+                || name.starts_with("__MISE_")
+            {
+                cmd.env_remove(&*name);
+            }
+        }
+        cmd
+    };
+    let write_exec = |path: &std::path::Path, text: &str| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+
+    // 1. Template and task type declared in the same `mise.toml`.
+    let single = dir.join("single");
+    fs::create_dir_all(&single).unwrap();
+    fs::write(
+        single.join("mise.toml"),
+        r#"[task_templates.base]
+usage = 'flag (int)"--count <n>" default="1"'
+
+[tasks."demo:item"]
+file = "item.nu"
+"#,
+    )
+    .unwrap();
+    write_exec(
+        &single.join("item.nu"),
+        "#!/usr/bin/env nus\nexport def parse [raw: string]: nothing -> record<id: string> { {id: $raw} }\n",
+    );
+    let hello = single.join(".mise/tasks/hello.nu");
+    write_exec(
+        &hello,
+        "#!/usr/bin/env nus\n#MISE extends=\"base\"\n#USAGE arg \"<name>\"\n$\"($usage.args.name): ($usage.flags.count + 1)\"\n",
+    );
+    let typed = single.join(".mise/tasks/typed.nu");
+    write_exec(
+        &typed,
+        "#!/usr/bin/env nus\n#USAGE flag (demo:item)\"--item <id>\" default=\"a\"\n$usage.flags.item.id\n",
+    );
+
+    for target in [&hello, &typed] {
+        let out = mise_cmd(&single, &single, &["check", target.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "nus check must resolve Mise template/task type for {}:\n{}",
+            target.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Closed `$usage` checking still catches typos after resolving the template.
+    let typo = single.join(".mise/tasks/typo.nu");
+    write_exec(
+        &typo,
+        "#!/usr/bin/env nus\n#MISE extends=\"base\"\n$usage.flags.nonexistent\n",
+    );
+    let typo_out = mise_cmd(&single, &single, &["check", typo.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!typo_out.status.success(), "typo must still fail nus check");
+    assert!(
+        String::from_utf8_lossy(&typo_out.stderr).contains("$usage.flags.nonexistent"),
+        "{}",
+        String::from_utf8_lossy(&typo_out.stderr)
+    );
+
+    // 2. With `--context-json`, stay offline and strict.
+    let offline = mise_cmd(
+        &single,
+        &single,
+        &[
+            "check",
+            "--context-json",
+            r#"{"usage_env": {}}"#,
+            hello.to_str().unwrap(),
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(
+        !offline.status.success(),
+        "--context-json without template must stay strict and fail"
+    );
+    let offline_err = String::from_utf8_lossy(&offline.stderr);
+    assert!(
+        offline_err.contains("unresolved") && offline_err.contains("base"),
+        "{offline_err}"
+    );
+
+    // 3. Without Mise on PATH, `#MISE extends` still fails.
+    let no_mise = mise_cmd(&single, &single, &["check", hello.to_str().unwrap()])
+        .env("PATH", single.join("no-such-bin"))
+        .output()
+        .unwrap();
+    assert!(
+        !no_mise.status.success(),
+        "missing mise must still fail nus check on #MISE extends"
+    );
+    let no_mise_err = String::from_utf8_lossy(&no_mise.stderr);
+    assert!(no_mise_err.contains("base"), "{no_mise_err}");
+
+    // 4. A script with no unresolved templates or task types must not start Mise at all.
+    let spy_bin = single.join("spy-bin");
+    let spy_log = single.join("mise-started");
+    write_exec(
+        &spy_bin.join("mise"),
+        &format!("#!/bin/sh\necho ran > {:?}\nexit 99\n", spy_log),
+    );
+    let standalone = single.join("standalone.nu");
+    write_exec(
+        &standalone,
+        "#!/usr/bin/env nus\n#USAGE arg \"<name>\"\n$usage.args.name\n",
+    );
+    let spy_out = mise_cmd(&single, &single, &["check", standalone.to_str().unwrap()])
+        .env("PATH", &spy_bin)
+        .output()
+        .unwrap();
+    assert!(
+        spy_out.status.success(),
+        "script without extends/task types must pass without starting mise:\n{}",
+        String::from_utf8_lossy(&spy_out.stderr)
+    );
+    assert!(
+        !spy_log.exists(),
+        "script without extends/task types must never invoke mise"
+    );
+
+    // 5. Template declared in a parent config of a Mise monorepo.
+    let mono = dir.join("mono");
+    fs::create_dir_all(mono.join("packages/app")).unwrap();
+    fs::write(
+        mono.join("mise.toml"),
+        r#"monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*"]
+
+[task_templates.base]
+usage = 'flag (int)"--count <n>" default="2"'
+"#,
+    )
+    .unwrap();
+    fs::write(
+        mono.join("packages/app/mise.toml"),
+        "[task_config]\nincludes = [\".mise/tasks\"]\n",
+    )
+    .unwrap();
+    let mono_hello = mono.join("packages/app/.mise/tasks/hello.nu");
+    write_exec(
+        &mono_hello,
+        "#!/usr/bin/env nus\n#MISE extends=\"base\"\n#USAGE arg \"<name>\"\n$\"($usage.args.name): ($usage.flags.count + 1)\"\n",
+    );
+    let mono_out = mise_cmd(&mono, &mono, &["check", mono_hello.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        mono_out.status.success(),
+        "nus check must resolve parent monorepo template:\n{}",
+        String::from_utf8_lossy(&mono_out.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
