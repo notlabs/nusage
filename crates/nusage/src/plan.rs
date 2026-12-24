@@ -1320,6 +1320,7 @@ fn collect_script_preludes(
         explicit_spec_ctx,
         &mut host,
         None,
+        false,
     );
     let mut shadow_targets: Vec<PathBuf> = Vec::new();
     for shadow in &scanned.shadows {

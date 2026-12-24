@@ -127,6 +127,7 @@ fn prepare(
         caller_env,
         nu_lib_dirs,
         cache,
+        calls::Purpose::Run,
     )
 }
 
@@ -140,6 +141,7 @@ fn prepare_with_host(
     caller_env: Option<&std::collections::BTreeMap<String, String>>,
     nu_lib_dirs: Option<&[PathBuf]>,
     mut cache: Option<&mut CallsCache>,
+    purpose: calls::Purpose,
 ) -> Result<Prepared, Diagnostic> {
     let context = match caller_env {
         Some(env) => modules::Context::from_env_map(env),
@@ -172,6 +174,7 @@ fn prepare_with_host(
             facts,
             host,
             cache.as_deref_mut(),
+            purpose == calls::Purpose::Run,
         )
     } else {
         Calls::default()
@@ -188,7 +191,7 @@ fn prepare_with_host(
         &mut needs_mise_output,
         nu_lib_dirs,
         cache,
-        calls::Purpose::Run,
+        purpose,
     )?;
     Ok(Prepared {
         modules,
@@ -298,6 +301,29 @@ pub fn analyze_with_cache(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn analyze_with_host(
+    script: &Path,
+    source: &str,
+    texts: &Texts,
+    specs: &[PathBuf],
+    explicit_nu_lib_dirs: Option<&[PathBuf]>,
+    spec_context: Option<&SpecContext>,
+    host: &mut crate::mise_host::Resolver,
+) -> Result<Analysis, Diagnostic> {
+    analyze_with_cache_in_env_and_host(
+        script,
+        source,
+        texts,
+        specs,
+        explicit_nu_lib_dirs,
+        spec_context,
+        None,
+        None,
+        host,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn analyze_with_cache_in_env(
     script: &Path,
     source: &str,
@@ -306,7 +332,33 @@ pub(crate) fn analyze_with_cache_in_env(
     explicit_nu_lib_dirs: Option<&[PathBuf]>,
     spec_context: Option<&SpecContext>,
     caller_env: Option<&std::collections::BTreeMap<String, String>>,
+    cache: Option<&mut AnalysisCache>,
+) -> Result<Analysis, Diagnostic> {
+    let mut host = crate::mise_host::Resolver::default();
+    analyze_with_cache_in_env_and_host(
+        script,
+        source,
+        texts,
+        specs,
+        explicit_nu_lib_dirs,
+        spec_context,
+        caller_env,
+        cache,
+        &mut host,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_with_cache_in_env_and_host(
+    script: &Path,
+    source: &str,
+    texts: &Texts,
+    specs: &[PathBuf],
+    explicit_nu_lib_dirs: Option<&[PathBuf]>,
+    spec_context: Option<&SpecContext>,
+    caller_env: Option<&std::collections::BTreeMap<String, String>>,
     mut cache: Option<&mut AnalysisCache>,
+    host: &mut crate::mise_host::Resolver,
 ) -> Result<Analysis, Diagnostic> {
     if !calls::names_nusage(source) {
         return Err(Diagnostic::new(
@@ -338,16 +390,16 @@ pub(crate) fn analyze_with_cache_in_env(
     // holds as NUON, so a harness can hold a record to the type, as the fixtures' does.
     let value = "($env.NUS_USAGE? | default \"{}\" | from nuon)";
     // The modules the script's calls get come first, as the interpreter gives them.
-    let empty = SpecContext::default();
-    let facts = spec_context.unwrap_or(&empty);
-    let (mut line, calls, defs, modules) = match prepare(
+    let (mut line, calls, defs, modules) = match prepare_with_host(
         script,
         source,
         &texts,
-        Some(facts),
+        spec_context,
+        host,
         caller_env,
         Some(&nu_lib_dirs),
         cache.as_deref_mut().map(|c| &mut c.calls),
+        calls::Purpose::Check,
     ) {
         Ok(prepared) => (
             modules::uses(&prepared.modules)
@@ -374,23 +426,24 @@ pub(crate) fn analyze_with_cache_in_env(
     };
     let usage_start = line.len();
     let mut handlers = Vec::new();
-    let (resolved_commands, header) = match command_of(script, &texts, facts, &mut handlers) {
-        Ok((command, alone, owned)) => {
-            // A script that runs commands its spec declares below its own reads a different
-            // `$usage` for each, which `cmd` says: no one command's arguments are its type.
-            let ty = if alone {
-                usage_type(&command)
-            } else {
-                "record<cmd: list<string>, args: record, flags: record>".to_string()
-            };
-            line.push_str(&format!("let usage: {ty} = {value}"));
-            (Some((command, alone, owned)), None)
-        }
-        Err(err) => {
-            line.push_str(&format!("let usage = {value}"));
-            (None, Some(err))
-        }
-    };
+    let (resolved_commands, header) =
+        match command_of(script, &texts, spec_context, host, &mut handlers) {
+            Ok((command, alone, owned)) => {
+                // A script that runs commands its spec declares below its own reads a different
+                // `$usage` for each, which `cmd` says: no one command's arguments are its type.
+                let ty = if alone {
+                    usage_type(&command)
+                } else {
+                    "record<cmd: list<string>, args: record, flags: record>".to_string()
+                };
+                line.push_str(&format!("let usage: {ty} = {value}"));
+                (Some((command, alone, owned)), None)
+            }
+            Err(err) => {
+                line.push_str(&format!("let usage = {value}"));
+                (None, Some(err))
+            }
+        };
     let usage_span = usage_start..line.len();
     // Checking a file needs the lexical shape alone. Never embed live host data in the editor.
     line.push_str(
@@ -545,7 +598,17 @@ pub(crate) fn runtime_with(
     texts: &Texts,
     host: &mut crate::mise_host::Resolver,
 ) -> Result<RuntimePrepared, Diagnostic> {
-    let prepared = prepare_with_host(script, source, texts, None, host, None, None, None)?;
+    let prepared = prepare_with_host(
+        script,
+        source,
+        texts,
+        None,
+        host,
+        None,
+        None,
+        None,
+        calls::Purpose::Run,
+    )?;
     Ok(RuntimePrepared {
         needs_mise_output: prepared.needs_mise_output,
         definitions: prepared.print(),
@@ -580,11 +643,12 @@ fn read(script: &Path) -> Result<String, Diagnostic> {
 fn command_of(
     script: &Path,
     texts: &Texts,
-    spec_context: &SpecContext,
+    spec_context: Option<&SpecContext>,
+    host: &mut crate::mise_host::Resolver,
     views: &mut Vec<nusage_model::HandlerView>,
 ) -> Result<(Command, bool, Vec<Command>), Diagnostic> {
-    let (root, path) = calls::place_in_tree(script)?;
-    let tree = crate::declared(&root, &path, texts, spec_context, views)?;
+    let (root, path) = calls::place_in_tree_in(script, texts)?;
+    let tree = crate::declared_with_host(&root, &path, texts, spec_context, host, views)?;
     let commands = tree.commands;
     let command = commands
         .iter()

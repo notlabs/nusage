@@ -405,3 +405,73 @@ fn a_check_does_not_need_mise() {
     let out = untrusted("reads.nu");
     assert_eq!((out.status.code(), stderr(&out)), (Some(0), String::new()));
 }
+
+#[test]
+fn a_check_refuses_a_secret_parameter_inherited_from_a_template() {
+    let Some(project) = Project::new(&[
+        (
+            "mise.toml",
+            r#"
+[task_templates.base]
+usage = 'flag "--token <t>" env="SECRET_KEY"'
+
+[tasks.secret_task]
+file = "secret_task.nu"
+extends = "base"
+secrets = ["SECRET_KEY"]
+
+[tasks.plain_task]
+file = "plain_task.nu"
+extends = "base"
+"#,
+        ),
+        (
+            "secret_task.nu",
+            "#!/usr/bin/env nus\n#MISE extends=\"base\"\n$usage.flags.token? | default \"\" | str length\n",
+        ),
+        (
+            "plain_task.nu",
+            "#!/usr/bin/env nus\n#MISE extends=\"base\"\n$usage.flags.token? | default \"\" | str length\n",
+        ),
+    ]) else {
+        return;
+    };
+    let dir = project.0.path();
+    let home = dir.join(".home");
+    std::fs::create_dir_all(&home).unwrap();
+    let check_isolated = |target: &str| {
+        project
+            .command(&["check", target])
+            .env("HOME", &home)
+            .env("MISE_DATA_DIR", dir.join(".mise-data"))
+            .env("MISE_CACHE_DIR", dir.join(".mise-cache"))
+            .env_remove("SECRET_KEY")
+            .output()
+            .unwrap()
+    };
+
+    let refused = check_isolated("secret_task.nu");
+    let refused_err = stderr(&refused);
+    assert!(
+        !refused.status.success(),
+        "secret parameter inherited from template must be refused"
+    );
+    for expected in [
+        "--token <t>",
+        "`SECRET_KEY`",
+        "`secret_task`",
+        "$env.SECRET_KEY",
+    ] {
+        assert!(
+            refused_err.contains(expected),
+            "expected {expected:?} in: {refused_err}"
+        );
+    }
+
+    let accepted = check_isolated("plain_task.nu");
+    assert!(
+        accepted.status.success(),
+        "task extending template without SECRET_KEY grant must pass: {}",
+        stderr(&accepted)
+    );
+}

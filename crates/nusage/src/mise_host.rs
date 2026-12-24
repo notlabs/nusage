@@ -337,28 +337,20 @@ pub(crate) struct GrantedTask {
     pub script: PathBuf,
 }
 
-/// The active tasks that run a file with secrets, from one `mise tasks ls`.
-/// Without Mise there are none. The error says why Mise could not list them.
-///
-/// Mise alone knows what a `run` command starts, so a task that has one is not here.
-pub(crate) fn granted_tasks(dir: &Path) -> Result<Vec<GrantedTask>, String> {
-    let tasks = match query_mise_tasks(dir, None) {
-        MiseTasksQuery::Ok(tasks) => tasks,
-        MiseTasksQuery::Unavailable => return Ok(Vec::new()),
-        MiseTasksQuery::Failed(why) => return Err(why),
-    };
-    Ok(tasks
-        .into_iter()
+/// Filter a Mise task listing down to active file tasks that are granted secrets.
+fn granted_tasks_from(dir: &Path, tasks: &[MiseListedTask]) -> Vec<GrantedTask> {
+    tasks
+        .iter()
         .filter(|task| !task.secrets.is_empty())
         .filter_map(|task| {
-            let script = resolve_task_file(&task, Some(dir))?;
+            let script = resolve_task_file(task, Some(dir))?;
             Some(GrantedTask {
-                name: task.name,
-                secrets: task.secrets,
+                name: task.name.clone(),
+                secrets: task.secrets.clone(),
                 script,
             })
         })
-        .collect())
+        .collect()
 }
 
 fn resolve_task_file(task: &MiseListedTask, fallback_dir: Option<&Path>) -> Option<PathBuf> {
@@ -540,7 +532,7 @@ fn collect_extends_in(path: &Path, texts: &Texts, out: &mut Vec<(PathBuf, String
             {
                 out.push((entry, tpl, line));
             }
-        } else if entry.is_dir() && entry.join("mod.nu").is_file() {
+        } else if entry.is_dir() && crate::calls::is_command_tree_in(&entry, texts) {
             collect_extends_in(&entry, texts, out);
         }
     }
@@ -938,6 +930,23 @@ pub(crate) struct Resolver {
 }
 
 impl Resolver {
+    /// The active tasks that run a file with secrets, reusing this resolver's cached `mise tasks ls` per canonical directory.
+    /// Without Mise there are none; an error says why Mise could not list them.
+    pub(crate) fn granted_tasks(&mut self, dir: &Path) -> Result<Vec<GrantedTask>, String> {
+        let key = discovery_dir(dir);
+        if let Some(tasks) = self.cached.get(&key) {
+            return Ok(granted_tasks_from(dir, tasks));
+        }
+        let tasks = match query_mise_tasks(dir, None) {
+            MiseTasksQuery::Ok(tasks) => tasks,
+            MiseTasksQuery::Unavailable => return Ok(Vec::new()),
+            MiseTasksQuery::Failed(why) => return Err(why),
+        };
+        let granted = granted_tasks_from(dir, &tasks);
+        self.cached.insert(key, tasks);
+        Ok(granted)
+    }
+
     pub(crate) fn supply(
         &mut self,
         root: &Path,
@@ -1027,7 +1036,7 @@ pub(crate) fn assemble_for_command(
     let mut deferred = BTreeSet::new();
     if !requested.is_root() {
         for (file, _, _) in &refs {
-            let (_, path) = crate::calls::place_in_tree(file)?;
+            let (_, path) = crate::calls::place_in_tree_in(file, texts)?;
             if !requested.words().starts_with(path.words())
                 && !path.words().starts_with(requested.words())
             {

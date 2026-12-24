@@ -434,14 +434,9 @@ pub(crate) fn read_subcommand_header_in(
     context: Option<&SpecContext>,
 ) -> Result<Option<ScriptHeader>, Diagnostic> {
     let source = script_text(path, texts)?;
-    // Plain Nu modules are discovered through `use`. Only scripts declare
-    // commands by their filename. Still diagnose a misplaced Usage header.
-    if !source.starts_with("#!")
-        && !source
-            .lines()
-            .any(|line| header_line(line).is_some() || nusage_header_line(line).is_some())
-        && sidecar(path, texts).is_none()
-    {
+    // Plain Nu modules and non-`nus` scripts are discovered through `use`.
+    // Only `nus` scripts or files declaring a usage interface become subcommands by filename.
+    if !names_nusage(&source) && !declares_usage(path, &source, texts) {
         return Ok(None);
     }
     read_source(
@@ -458,6 +453,16 @@ pub(crate) fn read_subcommand_header_in(
         },
     )
     .map(Some)
+}
+
+/// Whether a script's text opens with a shebang naming nusage.
+pub fn names_nusage(source: &str) -> bool {
+    source.lines().next().is_some_and(|line| {
+        line.strip_prefix("#!").is_some_and(|line| {
+            line.split_whitespace()
+                .any(|word| word == "nus" || word.ends_with("/nus"))
+        })
+    })
 }
 
 /// Whether a script declares anything of its own: `#USAGE` or `#NUSAGE` header lines, `#MISE extends`, or the sidecar beside it, a shebang or none.

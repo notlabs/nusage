@@ -134,7 +134,7 @@ fn declarations(
             "a wrapper requires a KDL spec file",
         ));
     }
-    crate::declarations(source, overlays, mapping, facts)
+    crate::declarations(source, overlays, mapping, Some(facts))
 }
 
 /// Resolve the same declarations for the generated signature and the editable CLI.

@@ -11,9 +11,9 @@ use crate::args::OutputArgs;
 use crate::effect::{CommandEffects, EffectSpec};
 use crate::errors::{CommandErrors, ErrorSpec};
 use crate::header::{
-    collect_extra_headers, declaration_header, declaration_inline_header, doc_has_includes,
-    header_node, inline_includes_in_doc, is_nusage_extension_node, read_subcommand_header_in,
-    script_text, strip_decodes,
+    collect_extra_headers, declaration_header, declaration_inline_header, declares_usage,
+    doc_has_includes, header_node, inline_includes_in_doc, is_nusage_extension_node, names_nusage,
+    read_subcommand_header_in, script_text, strip_decodes,
 };
 use crate::input::{CommandInputs, InputSpec};
 use crate::mise::SpecContext;
@@ -970,6 +970,19 @@ struct LiftedScriptMeta<'a> {
     errors: &'a mut CommandErrors,
 }
 
+/// Whether `dir` is a nusage command tree: it holds a `mod.nu` whose shebang names `nus` or that declares a usage interface (including a sidecar or a header missing its shebang).
+pub fn is_command_tree_in(dir: &Path, texts: &Texts) -> bool {
+    let mod_nu = dir.join("mod.nu");
+    let source = match texts.get(&mod_nu) {
+        Some(text) => std::borrow::Cow::Borrowed(text.as_str()),
+        None => match fs::read_to_string(&mod_nu) {
+            Ok(text) => std::borrow::Cow::Owned(text),
+            Err(_) => return false,
+        },
+    };
+    names_nusage(&source) || declares_usage(&mod_nu, &source, texts)
+}
+
 /// Discover script commands alongside declarations owned by the group.
 /// Plain Nu modules are resolved by Nu's `export use`.
 fn children(
@@ -992,7 +1005,7 @@ fn children(
                 continue;
             }
             entry.clone()
-        } else if entry.is_dir() && entry.join("mod.nu").is_file() {
+        } else if entry.is_dir() && is_command_tree_in(&entry, texts) {
             entry.join("mod.nu")
         } else {
             continue;
