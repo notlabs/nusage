@@ -296,12 +296,16 @@ def "nus http-send" [request: record]: nothing -> record<status: int, body: any,
                         let marker = "__NUS_HTTP_STATUS__:"
                         # Below a millisecond, which curl would take for no limit, it is one.
                         let seconds = if $limit == null { 0 } else { [($limit / 1sec) 0.001] | math max }
-                        let res = (^curl -sS --globoff --max-time $seconds -X TRACE ...$hdr_args -w $"\n($marker)%{http_code}" $url | complete)
+                        # `-q`, which has to come first, leaves out the user's `.curlrc`, as the
+                        # other methods do. What curl prints about a failure can hold the URL and
+                        # the headers, so only its exit code is passed on.
+                        let res = (^curl -q -s --globoff --max-time $seconds -X TRACE ...$hdr_args -w $"\n($marker)%{http_code}" $url | complete)
                         if $res.exit_code != 0 {
                             {
                                 status: null
-                                error: ($res.stderr | str trim | str replace --all $url $shown)
+                                error: $"curl ended with exit code ($res.exit_code), which `man curl` explains"
                                 body: null
+                                late: ($res.exit_code == 28)
                             }
                         } else {
                             let parts = $res.stdout | split row $"\n($marker)"
@@ -353,7 +357,7 @@ def "nus http-send" [request: record]: nothing -> record<status: int, body: any,
     # off, so it is an error too.
     let bodyless = $request.method == "head" or $response.status in [204 304]
     let broken = $response.status == null or $response.error? != null or ($response.body == null and not $bodyless)
-    let late = $broken and $limit != null and (date now) - $started >= $limit
+    let late = $broken and $limit != null and ($response.late? == true or (date now) - $started >= $limit)
     let failed = if $late {
         "timeout"
     } else if $broken {

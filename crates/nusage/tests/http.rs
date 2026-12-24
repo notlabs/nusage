@@ -446,33 +446,47 @@ fn an_error_hides_what_the_base_url_and_the_path_may_hold() {
     );
 }
 
-/// curl takes brackets in a URL for a pattern, and quotes the whole URL when they are none.
+/// curl takes brackets in a URL for a pattern, and what it prints can hold the whole request.
 #[test]
-fn a_trace_request_takes_brackets_in_its_url_and_names_no_credentials() {
+fn a_trace_request_takes_brackets_in_its_url_and_shows_nothing_that_curl_prints() {
     let dir = tempfile::tempdir().unwrap();
     let import = keyed(dir.path());
-    let address = answer(vec![|stream| {
-        stream
-            .write_all(
-                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 4\r\nConnection: close\r\n\r\nNope",
-            )
-            .unwrap();
-    }]);
+    std::fs::write(dir.path().join(".curlrc"), "verbose\n").unwrap();
+    let address = answer(vec![
+        |stream| {
+            stream
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 4\r\nConnection: close\r\n\r\nNope",
+                )
+                .unwrap();
+        },
+        |_| {},
+    ]);
     let url = address.replace("http://", "http://ana:passw0rd@") + "/v[beta]";
-    let env = [("KEYED_URL", &*url), ("KEYED_TOKEN", "t0ken")];
+    let home = dir.path().to_string_lossy();
+    let env = [
+        ("KEYED_URL", &*url),
+        ("KEYED_TOKEN", "t0ken"),
+        ("CURL_HOME", &*home),
+    ];
     let code = format!("{import}; keyed trace --session s3ssion");
-    let Some((message, _)) = failure("", &env, &code) else {
-        return;
-    };
     let shown = address.replace("http://", "http://***@");
-    assert!(
-        message.contains(&format!(
-            "TRACE {shown}/v[beta]/pets?session=***&api_key=*** answered 403\nNope\n"
-        )),
-        "{message}"
-    );
-    for secret in ["t0ken", "passw0rd", "s3ssion"] {
-        assert!(!message.contains(secret), "{message}");
+    for outcome in [
+        "answered 403\nNope\n",
+        "failed: curl ended with exit code 52",
+    ] {
+        let Some((message, _)) = failure("", &env, &code) else {
+            return;
+        };
+        assert!(
+            message.contains(&format!(
+                "TRACE {shown}/v[beta]/pets?session=***&api_key=*** {outcome}"
+            )),
+            "{message}"
+        );
+        for secret in ["t0ken", "passw0rd", "s3ssion"] {
+            assert!(!message.contains(secret), "{message}");
+        }
     }
 }
 
