@@ -506,22 +506,12 @@ fn resolve(dir: &Path, word: &str) -> PathBuf {
     out
 }
 
+pub(crate) use nusage_spec::is_command_tree_in;
+pub use nusage_spec::names_nusage;
+
 /// Whether the file is a script run by nusage: its shebang names it.
 pub fn is_nusage_script(path: &Path) -> bool {
     std::fs::read_to_string(path).is_ok_and(|source| names_nusage(&source))
-}
-
-/// Whether `dir` is a nusage command tree: it holds a `mod.nu` whose shebang names `nus` or that declares a usage interface (including a sidecar or a header missing its shebang).
-pub(crate) fn is_command_tree_in(dir: &Path, texts: &Texts) -> bool {
-    let mod_nu = dir.join("mod.nu");
-    let source = match texts.get(&mod_nu) {
-        Some(text) => std::borrow::Cow::Borrowed(text.as_str()),
-        None => match std::fs::read_to_string(&mod_nu) {
-            Ok(text) => std::borrow::Cow::Owned(text),
-            Err(_) => return false,
-        },
-    };
-    names_nusage(&source) || nusage_spec::declares_usage(&mod_nu, &source, texts)
 }
 
 /// [`is_command_tree_in`], reading from disk.
@@ -532,16 +522,6 @@ pub(crate) fn is_command_tree(dir: &Path) -> bool {
 /// A plain module may implement a command declared in its parent.
 pub(crate) fn has_script_parent(path: &Path) -> bool {
     path.parent().is_some_and(is_command_tree)
-}
-
-/// Whether a script's text opens with a shebang naming nusage.
-pub fn names_nusage(source: &str) -> bool {
-    source.lines().next().is_some_and(|line| {
-        line.strip_prefix("#!").is_some_and(|line| {
-            line.split_whitespace()
-                .any(|word| word == "nus" || word.ends_with("/nus"))
-        })
-    })
 }
 
 /// [`is_nusage_script`], for the text `texts` holds for the file when it holds one.

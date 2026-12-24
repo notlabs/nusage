@@ -518,7 +518,7 @@ fn script_beside_or_below_plain_mod_nu_runs_and_checks() {
     .unwrap();
     fs::write(
         ancestor.join("tree/helpers/mod.nu"),
-        "export def fmt [s: string] { $s | str upcase }\n",
+        "export def fmt [s: string] { $s | str uppercase }\n",
     )
     .unwrap();
     let sub = ancestor.join("tree/say.nu");
@@ -619,6 +619,72 @@ fn script_beside_or_below_plain_mod_nu_runs_and_checks() {
             "expected shebang diagnostic for {args:?}, got:\n{stderr}"
         );
     }
+
+    // 5. A `helpers/mod.nu` with `#!/usr/bin/env nu` (not `nus` and no usage declaration)
+    //    is not a command tree to either the spec assembler or `place_in_tree`.
+    let nu_shebang_tree = dir.join("nu-shebang-tree");
+    fs::create_dir_all(nu_shebang_tree.join("helpers")).unwrap();
+    let root_mod = nu_shebang_tree.join("mod.nu");
+    fs::write(
+        &root_mod,
+        "#!/usr/bin/env nus\n#USAGE subcommand_required #true\n#USAGE flag \"--loud\" global=#true\n",
+    )
+    .unwrap();
+    fs::write(
+        nu_shebang_tree.join("helpers/mod.nu"),
+        "#!/usr/bin/env nu\n",
+    )
+    .unwrap();
+    let helper_sub = nu_shebang_tree.join("helpers/sub.nu");
+    fs::write(
+        &helper_sub,
+        "#!/usr/bin/env nus\n#USAGE flag \"--local\"\n$usage.flags.local\n",
+    )
+    .unwrap();
+
+    let via_root = Command::new(nus)
+        .arg(&root_mod)
+        .args(["helpers", "sub", "--loud"])
+        .output()
+        .unwrap();
+    assert!(
+        !via_root.status.success(),
+        "assembler must not treat #!/usr/bin/env nu helpers/mod.nu as a subcommand group:\n{}",
+        String::from_utf8_lossy(&via_root.stdout)
+    );
+    let via_sub_loud = Command::new(nus)
+        .arg(&helper_sub)
+        .arg("--loud")
+        .output()
+        .unwrap();
+    assert!(
+        !via_sub_loud.status.success(),
+        "place_in_tree must not inherit --loud through #!/usr/bin/env nu helpers/mod.nu"
+    );
+    let via_sub_local = Command::new(nus)
+        .arg(&helper_sub)
+        .arg("--local")
+        .output()
+        .unwrap();
+    assert!(
+        via_sub_local.status.success(),
+        "standalone subcommand under #!/usr/bin/env nu helpers/mod.nu must run:\n{}",
+        String::from_utf8_lossy(&via_sub_local.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&via_sub_local.stdout).trim(),
+        "true"
+    );
+    let checked_nu_tree = Command::new(nus)
+        .args(["check"])
+        .arg(&nu_shebang_tree)
+        .output()
+        .unwrap();
+    assert!(
+        checked_nu_tree.status.success(),
+        "nus check <tree> must ignore #!/usr/bin/env nu helpers/mod.nu:\n{}",
+        String::from_utf8_lossy(&checked_nu_tree.stderr)
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
