@@ -401,10 +401,7 @@ fn an_error_hides_what_the_base_url_and_the_path_may_hold() {
             "http://localhost:port/v1?Secret",
             "http://localhost:port/v1?***&api_key=***",
         ),
-        (
-            "http://localhost:port/v1?base=Sec@Secret",
-            "http://***@/pets?session=***&api_key=***",
-        ),
+        ("http://localhost:port/v1?base=Sec@Secret", "http://***"),
         (
             "http://localhost:port/v1#Secret",
             "http://localhost:port/v1",
@@ -413,10 +410,7 @@ fn an_error_hides_what_the_base_url_and_the_path_may_hold() {
             "http://usr:Pass\nSecret@localhost:port",
             "http://***@localhost:port/pets?session=***&api_key=***",
         ),
-        (
-            "http://usr:Pa?Secret@localhost:port",
-            "http://***@/pets?session=***&api_key=***",
-        ),
+        ("http://usr:Pa?Secret@localhost:port", "http://***"),
     ] {
         let env = [("KEYED_URL", base), ("KEYED_TOKEN", "Secret")];
         let call = format!("{import}; keyed get --session Secret");
@@ -451,7 +445,7 @@ fn an_error_hides_what_the_base_url_and_the_path_may_hold() {
 fn a_trace_request_takes_brackets_in_its_url_and_shows_nothing_that_curl_prints() {
     let dir = tempfile::tempdir().unwrap();
     let import = keyed(dir.path());
-    std::fs::write(dir.path().join(".curlrc"), "verbose\n").unwrap();
+    std::fs::write(dir.path().join(".curlrc"), "verbose\nstderr = \"-\"\n").unwrap();
     let address = answer(vec![
         |stream| {
             stream

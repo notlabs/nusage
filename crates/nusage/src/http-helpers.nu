@@ -94,11 +94,10 @@ def "nus request-attributes" [request: record, base: string, status: oneof<int, 
 
 # The requested URL as a message may show it: without the login in its base, the value of any query
 # parameter, or a fragment. Only the base can hold a login, as a path may have an `@` of its own.
-# With an `@` after a `?` or `#`, where the login ends is unclear, so nothing of the base is left.
+# With an `@` after a `?` or `#`, where the login ends is unclear, so only the scheme is left.
 def "nus shown-url" [base: string]: string -> string {
-    let shown = $base
-    | str replace --regex '(?s)^(\w+://)?.*[?#].*@.*' "$1***@"
-    | str replace --regex '(?s)^(\w+://)?.*@' "$1***@"
+    if $base =~ '(?s)[?#].*@' { return ($base | str replace --regex '(?s)^(\w+://)?.*' "$1***") }
+    let shown = $base | str replace --regex '(?s)^(\w+://)?.*@' "$1***@"
     let parts = $in | str replace $base $shown | split row "#" | first | split row --number 2 "?"
     # A name ends at its `=`. Text without one, or with the path of the request in it, is a value.
     let query = $parts.1? | default "" | split row "&" | str replace --regex '(?s)^([^=/?]+=)?.*' "$1***"
@@ -195,7 +194,7 @@ def "nus http-send" [request: record]: nothing -> record<status: int, body: any,
                         # `-q`, which has to come first, leaves out the user's `.curlrc`, as the
                         # other methods do. What curl prints about a failure can hold the URL and
                         # the headers, so only its exit code is passed on.
-                        let res = (^curl -q -s --globoff --max-time $seconds -X TRACE ...$hdr_args -w $"\n($marker)%{http_code}" $url | complete)
+                        let res = (^curl -q -s --globoff --connect-timeout $seconds --max-time $seconds -X TRACE ...$hdr_args -w $"\n($marker)%{http_code}" $url | complete)
                         if $res.exit_code != 0 {
                             {
                                 status: null
