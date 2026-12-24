@@ -1272,12 +1272,12 @@ fn without_required_read_only(schema: &mut Value, above: &[String], root: &Value
             let mut read_only = above.to_vec();
             for part in all_of(schema, root) {
                 let fields = part.get("properties").and_then(Value::as_object);
-                read_only.extend(fields.into_iter().flatten().filter_map(|(name, field)| {
+                let fields = fields.into_iter().flatten().filter(|(_, field)| {
                     all_of(field, root)
                         .iter()
                         .any(|part| part.get("readOnly") == Some(&Value::Bool(true)))
-                        .then(|| name.clone())
-                }));
+                });
+                read_only.extend(fields.map(|(name, _)| name.clone()));
             }
             for (keyword, member) in schema.as_object_mut().into_iter().flatten() {
                 match (keyword.as_str(), member) {
