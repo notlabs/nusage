@@ -1,0 +1,289 @@
+# A JSON body as it came, once it is held to its schema: what the schema refuses is an error, and a
+# field that it doesn't list is a hint on stderr. Both name the field and what the schema allows,
+# and never the value, as a body may hold a password.
+#
+# The module checks by itself, because its caller may have neither `nus` nor its plugin, and
+# starting `nus` can take longer than the request.
+def "nus checked-body" [schema: string]: any -> any {
+    let body = $in
+    # The body as `http` sends it: text that is JSON is the body itself. A null is no body, bytes
+    # go out as they are, and what doesn't become JSON is for `http` to refuse.
+    let sent = try {
+        match ($body | describe) {
+            "nothing" | "binary" => []
+            "string" => [(try { $body | from json --strict } catch { $body })]
+            _ => [($body | to json --raw | from json)]
+        }
+    } catch {
+        []
+    }
+    let root = $schema | from json
+    let findings = nus body-findings $sent "" [$root] $root | uniq
+    for hint in ($findings | where not refused) {
+        print --stderr $"hint: ($hint.what)"
+    }
+    let refused = $findings | where refused | get what
+    if ($refused | is-not-empty) {
+        error make --unspanned {
+            msg: $"the body does not match its schema, so nothing was sent\n($refused | str join (char nl))"
+        }
+    }
+    $body
+}
+
+# What `schemas`, which all hold at the place `at` of a body, find in the `values` that stand there:
+# a row for each thing they refuse, and one with `refused: false` for each field that none of them
+# lists. The items of a list are checked together, field by field, so that a long list is a matter
+# for Nushell's own commands and not for a loop.
+#
+# `oneOf` is read as `anyOf`, because the alternatives in OpenAPI documents often overlap. What is
+# not read here, such as `format` and `not`, is left to the service.
+def "nus body-findings" [
+    values: list<any>
+    at: string
+    schemas: list<any>
+    root: any
+    seen: list<string> = [] # The references that led here from the same place.
+    depth: int = 0          # The unions around these values.
+]: nothing -> table {
+    mut found = []
+    mut places = [{values: $values, at: $at, schemas: $schemas, seen: $seen, hints: ($depth == 0)}]
+    while ($places | is-not-empty) {
+        let place = $places | first
+        $places = $places | skip 1
+        if ($place.values | is-empty) { continue }
+        let at = $place.at
+        let named = if $at == "" { "the body" } else { $"`($at)`" }
+        let below = if $at == "" { "" } else { $"($at)." }
+        let all = nus schema-parts $place.schemas $root $place.seen
+        let types = nus json-types $place.values
+
+        for part in $all.parts {
+            let unmet = nus unmet $place.values $types $part
+            if $unmet != null {
+                $found ++= [{at: $at, what: $"($named) ($unmet.what)", refused: true, types: $unmet.types}]
+            }
+            if $part.items? != null and array in $types {
+                let from = $part.prefixItems? | default [] | length
+                let items = $place.values | nus only $types [array] | each { skip $from } | flatten
+                $places ++= [{values: $items, at: $"($at)[]", schemas: [$part.items], seen: [], hints: true}]
+            }
+        }
+
+        if object in $types {
+            let records = $place.values | nus only $types [object]
+            for name in ($all.parts | each { $in.required? | default [] } | flatten | uniq) {
+                if ($records | any {|record| $record not-has $name }) {
+                    let what = $"`($below)($name)` is required"
+                    $found ++= [{at: $"($below)($name)", what: $what, refused: true, types: null}]
+                }
+            }
+            let known = nus schema-parts $place.schemas $root [] --alternatives | get parts
+            let listed = $known | each { $in.properties? | default {} | columns } | flatten | uniq
+            let closed = $all.parts | any {|part|
+                $part.additionalProperties? == false or $part.unevaluatedProperties? == false
+            }
+            for field in ($records | columns) {
+                let name = $"($below)($field)"
+                let about = $all.parts | each {|part| nus field-schemas $part $field } | flatten
+                if ($about | is-not-empty) {
+                    # Without the field in one of them, `get` fails.
+                    let given = try {
+                        $records | get $field
+                    } catch {
+                        $records | where {|record| $record has $field } | get $field
+                    }
+                    $places ++= [{values: $given, at: $name, schemas: $about, seen: [], hints: true}]
+                } else if ($known | any {|part| nus field-schemas $part $field | is-not-empty }) {
+                    # One of the alternatives lists it.
+                } else if $closed {
+                    let only = $listed | each { $"`($in)`" } | str join ", "
+                    let what = $"`($name)` is not allowed(if $only != "" { $", only ($only)" })"
+                    $found ++= [{at: $name, what: $what, refused: true, types: null}]
+                } else if $place.hints and ($listed | is-not-empty) {
+                    let near = $listed | sort-by { str distance $field } | first
+                    let meant = if ($near | str distance $field) <= ($field | str length) / 2 {
+                        $". Did you mean `($near)`?"
+                    }
+                    let what = $"the schema of the body does not list the field `($name)`($meant)"
+                    $found ++= [{at: $name, what: $what, refused: false, types: null}]
+                }
+            }
+        }
+
+        # Nushell allows 50 calls inside each other. What is in more unions than this is left to the
+        # service.
+        if $depth == 20 { continue }
+        for branches in ($all.parts | each { [$in.anyOf? $in.oneOf?] } | flatten | compact) {
+            # Values that look alike most likely fit the same alternative.
+            for alike in ($place.values | group-by --to-table { describe } | get items) {
+                let tried = $branches | each {|branch|
+                    {findings: (nus body-findings $alike $at [$branch] $root $all.seen ($depth + 1))}
+                }
+                let fits = $tried | where {|branch| $branch.findings | all { not $in.refused } }
+                let distinct = $alike | uniq
+                if ($fits | is-not-empty) {
+                    $found ++= $fits | first | get findings
+                } else if ($distinct | length) > 1 {
+                    let union = [{anyOf: $branches}]
+                    $places ++= $distinct | each {|value|
+                        {values: [$value], at: $at, schemas: $union, seen: $all.seen, hints: false}
+                    }
+                } else {
+                    # An alternative of another type says nothing about this value.
+                    let typed = $tried | where {|branch|
+                        $branch.findings | all { $in.types == null or $in.at != $at }
+                    }
+                    let types = if ($typed | is-empty) {
+                        $tried.findings | flatten | where at == $at | get types | flatten | uniq
+                    }
+                    let what = if $types != null {
+                        $"($named) must be of type ($types | str join ' or ')"
+                    } else {
+                        $typed
+                        | each { $in.findings | where refused | get what | uniq | str join " and " }
+                        | uniq
+                        | str join ", or "
+                    }
+                    $found ++= [{at: $at, what: $what, refused: true, types: $types}]
+                }
+            }
+        }
+    }
+    $found
+}
+
+# The schemas that hold where `schemas` do: these, what their `$ref` and `allOf` name in turn, and
+# with `--alternatives` what `anyOf` and `oneOf` do. A reference in `seen` adds nothing again.
+def "nus schema-parts" [
+    schemas: list<any>
+    root: any
+    seen: list<string>
+    --alternatives
+]: nothing -> record<parts: list<any>, seen: list<string>> {
+    mut parts = []
+    mut seen = $seen
+    mut rest = $schemas
+    while ($rest | is-not-empty) {
+        let next = $rest | first
+        $rest = $rest | skip 1
+        if $next == true { continue }
+        # `false` allows no value.
+        let part = if $next == false { {enum: []} } else { $next }
+        $parts ++= [$part]
+        $rest ++= $part.allOf? | default []
+        if $alternatives { $rest ++= ($part.anyOf? | default []) ++ ($part.oneOf? | default []) }
+        let ref = $part."$ref"?
+        if $ref != null and $ref not-in $seen {
+            $seen ++= [$ref]
+            let path = $ref
+            | split row "/"
+            | skip 1
+            | url decode
+            | str replace --all "~1" "/"
+            | str replace --all "~0" "~"
+            $rest ++= [(
+                $path | reduce --fold $root {|key, node|
+                    match $node { [..] => ($node | get ($key | into int)), _ => ($node | get $key) }
+                }
+            )]
+        }
+    }
+    {parts: $parts, seen: $seen}
+}
+
+# What a schema says about a field: its entry in `properties` and those in `patternProperties` that
+# match its name, or else `additionalProperties`, unless that only allows or forbids it.
+def "nus field-schemas" [schema: record, field: string]: nothing -> list<any> {
+    let named = $schema.properties? | default {}
+    let own = if $named has $field { [($named | get $field)] } else { [] }
+    let matched = $schema.patternProperties? | default {} | transpose pattern schema | where {|entry|
+        try { $field =~ $entry.pattern } catch { true }
+    }
+    let own = $own ++ ($matched | each { $in.schema })
+    match $schema.additionalProperties? {
+        {} if ($own | is-empty) => [$schema.additionalProperties]
+        _ => $own
+    }
+}
+
+# The types that JSON Schema has for `values`, each once. A number without a fraction is an integer.
+def "nus json-types" [values: list<any>]: nothing -> list<string> {
+    match ($values | describe) {
+        "list<string>" => [string]
+        "list<int>" => [integer]
+        "list<bool>" => [boolean]
+        $table if ($table | str starts-with table) => [object]
+        _ => (
+            $values | each {|value|
+                match $value {
+                    null => "null"
+                    {} => "object"
+                    [..] => "array"
+                    _ => (match ($value | describe) {
+                        "string" => "string"
+                        "bool" => "boolean"
+                        _ => (if $value mod 1 == 0 { "integer" } else { "number" })
+                    })
+                }
+            } | uniq
+        )
+    }
+}
+
+# The values of the types `wanted`, among values of `types`.
+def "nus only" [types: list<string>, wanted: list<string>]: list<any> -> list<any> {
+    let values = $in
+    if ($types | all { $in in $wanted }) { return $values }
+    $values | where {|value| nus json-types [$value] | first | $in in $wanted }
+}
+
+# What a schema asks of a value itself, by its type, allowed values and limits, where one of
+# `values` doesn't have it, and `types` when it is the type. Null when they all have it.
+def "nus unmet" [
+    values: list<any>
+    given: list<string> # The JSON types of the values.
+    schema: record
+]: nothing -> oneof<record, nothing> {
+    let allowed = if $schema has const { [$schema.const] } else { $schema.enum? }
+    if $allowed != null and ($values | uniq | any {|value| $value not-in $allowed }) {
+        let what = match ($allowed | each { to json --raw }) {
+            [] => "is not allowed"
+            [$one] => $"must be ($one)"
+            $several => $"must be one of ($several | str join ', ')"
+        }
+        return {what: $what, types: null}
+    }
+
+    let types = [$schema.type?] | flatten | compact
+    # The input type asks for Nushell's own value where the schema has a duration, bytes or a date
+    # in another type, and `http` sends those as numbers, a list of numbers and text.
+    let accepted = $types
+    | append (if number in $types or $schema.format? == duration { "integer" })
+    | append (if $schema.contentEncoding? != null { "array" })
+    | append (if $schema.x-nu?.type? == datetime { "string" })
+    if ($types | is-not-empty) and ($given | any { $in not-in $accepted }) {
+        let names = {integer: int, boolean: bool, array: list, object: record}
+        let types = $types | each {|type| $names | get --optional $type | default $type }
+        return {what: $"must be of type ($types | str join ' or ')", types: $types}
+    }
+
+    let limits = [
+        [name of what fails];
+        [minimum [integer number] "must be at least" {|limit| ($in | math min) < $limit }]
+        [maximum [integer number] "must be at most" {|limit| ($in | math max) > $limit }]
+        [exclusiveMinimum [integer number] "must be more than" {|limit| ($in | math min) <= $limit }]
+        [exclusiveMaximum [integer number] "must be less than" {|limit| ($in | math max) >= $limit }]
+        [minLength [string] "must have a length of at least" {|limit| ($in | str length --chars | math min) < $limit }]
+        [maxLength [string] "must have a length of at most" {|limit| ($in | str length --chars | math max) > $limit }]
+        [pattern [string] "must match" {|limit| $in | any { $in !~ $limit } }]
+        [minItems [array] "must have a length of at least" {|limit| ($in | each { length } | math min) < $limit }]
+        [maxItems [array] "must have a length of at most" {|limit| ($in | each { length } | math max) > $limit }]
+    ]
+    for limit in ($limits | where {|limit| $schema has $limit.name and ($given | any { $in in $limit.of }) }) {
+        let bound = $schema | get $limit.name
+        # A pattern that Nushell can't read refuses nothing.
+        let fails = try { $values | nus only $given $limit.of | do $limit.fails $bound } catch { false }
+        if $fails { return {what: $"($limit.what) ($bound)", types: null} }
+    }
+}

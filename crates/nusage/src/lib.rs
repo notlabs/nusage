@@ -7,6 +7,7 @@
 mod activate;
 mod binary;
 mod binding;
+mod body_fields;
 mod calls;
 pub mod cli;
 pub mod cli_clients;

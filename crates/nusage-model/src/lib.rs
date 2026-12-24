@@ -191,6 +191,10 @@ pub struct Body {
     pub media: String,
     /// The input type its schema declares, the record of the properties the schema requires (a caller passes what it has, and Nushell holds a record to the fields its type names), or `None` without a schema.
     pub ty: Option<NuType>,
+    /// The JSON Schema itself, as text, which says more than the type: the optional properties and the allowed values.
+    /// The reports have the type alone.
+    #[serde(skip)]
+    pub schema: Option<String>,
     /// Whether the call must send one; otherwise the input may be nothing.
     pub required: bool,
 }

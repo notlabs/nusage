@@ -771,6 +771,7 @@ impl Context<'_> {
                 Some(Body {
                     media: body.media.clone(),
                     ty,
+                    schema: body.schema.clone(),
                     required: body.required,
                 })
             }

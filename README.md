@@ -487,6 +487,8 @@ Every day `.github/workflows/packages.yml` packs each for the newest release of 
 `nus extract` converts API schemas and live endpoints into canonical Usage specs, protocol sidecars, overlays and Draft 2020-12 JSON Schemas:
 
 - `nus extract openapi <file|--url ...> -o <dir>` writes `.usage.kdl`, `.http.kdl`, overlays and schemas (pass `--typed-errors` for non-2xx error contracts).
+  For a client of some operations only, pass `--path /pets` for those at or below a path, or `--tag pets` for those with a tag.
+  Repeat either for more. Together they take what matches both.
 - `nus extract graphql <file|--url ...> -o <dir>` writes `.usage.kdl`, `.graphql.kdl`, overlay and schemas from SDL, introspection JSON or a live endpoint.
 - `nus extract openrpc <file|--url ...> -o <dir>` writes `.usage.kdl`, `.rpc.kdl`, overlays and schemas from OpenRPC 1.x or Chrome DevTools Protocol descriptors.
 - `nus extract mcp <snapshot|--from-json ...|--command ...|--url ...|--webmcp ...> -o <dir>` writes `.usage.kdl`, `.mcp.kdl`, overlay and schemas.
@@ -518,6 +520,21 @@ with-env {PETSTORE_TIMEOUT: 10min} { petstore list-pets }
 ```
 
 A request that gets no complete answer in that time, or loses its connection, is an error.
+
+A JSON body is checked against its schema before anything is sent.
+This needs neither `nus` nor its plugin.
+The error names the field and what the schema allows, and never the value, because a body can hold a password:
+
+```nu
+{disabled: "maybe"} | firewall patch-rule 1
+# the body does not match its schema, so nothing was sent
+# `disabled` must be one of "no", "yes"
+```
+
+A field that the schema doesn't list is sent, with a hint on stderr in case it is a typing error.
+It is refused only where the schema has `additionalProperties: false`.
+`help firewall patch-rule` lists the fields of the body, with their types and allowed values.
+The check leaves `format` and `not` to the service, and takes a value that fits several alternatives of a `oneOf`.
 
 Requests can be part of a trace. See [Trace scripts and requests](#trace-scripts-and-requests).
 
