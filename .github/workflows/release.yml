@@ -138,14 +138,27 @@ jobs:
             echo "prerelease=$prerelease"
             echo "platforms=$platforms"
           } >> "$GITHUB_OUTPUT"
+      # Each build runs at the tag of its own release. The tags are made here, as the builds can wait
+      # hours for a runner: GitHub refuses the workflow's token a tag on a commit whose workflows
+      # main has since changed.
       - if: steps.plan.outputs.tag != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ steps.plan.outputs.tag }}
           PLATFORMS: ${{ steps.plan.outputs.platforms }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           for platform in $PLATFORMS; do
-            gh workflow run build.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" -f platform="$platform"
+            tag=$TAG
+            if [ "$platform" != linux-x64 ]; then
+              tag=$platform/$TAG
+              # A rerun finds the tag it made before.
+              if ! gh api "repos/$GH_REPO/git/ref/tags/$tag" >/dev/null 2>&1; then
+                gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$SHA"
+              fi
+            fi
+            gh workflow run build.yml --ref "$tag"
           done
 
   # The typed Effect client, packed from the same commit: an archive that npm, pnpm and the
