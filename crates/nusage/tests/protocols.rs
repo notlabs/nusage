@@ -108,6 +108,8 @@ cmd "session prompt" method="session/prompt" param_structure="by-name" {
     let module = nusage::generate_with(&spec, None, &[], Some(&sidecar)).unwrap();
     assert!(module.contains(r#"export def "acp session prompt""#));
     assert!(module.contains("nus rpc-invoke"));
+    assert!(!module.contains("http post"));
+    assert!(!module.contains("nus timeout"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

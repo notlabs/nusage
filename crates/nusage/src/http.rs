@@ -16,7 +16,9 @@ use crate::binary::{
 use crate::body_fields::body_fields;
 use crate::common::{Target, aliases, attr_usage_alias, doc_of, nu_params, usage_attrs};
 
-/// The helpers that make a request, carried by every service module.
+/// Time limits and diagnostics shared with the protocols that send HTTP requests.
+pub(crate) const TRANSPORT: &str = include_str!("http-transport.nu");
+/// The helpers that make a request, carried by every HTTP service module.
 const REQUEST: &str = include_str!("http-helpers.nu");
 /// Structured status+body request helper carried when any command declares `nusage-error`.
 const REQUEST_RAW: &str = include_str!("http-result-helpers.nu");
@@ -31,6 +33,7 @@ pub fn module(tree: &CommandTree, spec: Option<CompletionSpec>) -> Result<Module
     let mut items = vec![
         Item::Verbatim(HELPERS.to_string()),
         Item::Verbatim(crate::trace::SPAN.to_string()),
+        Item::Verbatim(TRANSPORT.to_string()),
         Item::Verbatim(REQUEST.to_string()),
     ];
     if tree.commands.iter().any(Command::has_errors) {

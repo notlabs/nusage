@@ -52,6 +52,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Generated GraphQL and JSON-RPC clients over HTTP hide logins, query values and fragments in error URLs and report lost connections and incomplete answers.
+  Requests now have a 30-second limit.
+  Set `<SERVICE>_TIMEOUT` to allow longer calls or to `0sec` for no limit.
+  Generate the client again to get these changes.
 - `mise run` in a script fails when Mise skips a task with a declared output, instead of returning `null`. With `cache = { enabled = true }` on the task, it returns the cached result.
 - When a dependency's output makes the result of `mise run` unreadable, the error names the other tasks that ran and says how to keep their output apart.
 - When the output of `mise run` doesn't fit its schema, the caught error says what is wrong, instead of only printing it.

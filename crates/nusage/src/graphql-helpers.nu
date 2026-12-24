@@ -2,11 +2,6 @@
 def "nus graphql-send" [req: record]: nothing -> record {
     let base_url = nus protocol-endpoint $req.service $req.endpoint "GraphQL"
     let creds = nus protocol-auth $req.service ($req.auth? | default [])
-    let url = if ($creds.query | is-empty) {
-        $base_url
-    } else {
-        $"($base_url)?($creds.query | url build-query)"
-    }
     let query = if ($req.raw? | default false) {
         $req.query
     } else {
@@ -68,13 +63,8 @@ def "nus graphql-send" [req: record]: nothing -> record {
     } else {
         $base_payload
     }
-    let response = http post --full --allow-errors --raw --content-type "application/json" --headers $creds.headers $url ($payload | to json -r)
-    if $response.status >= 400 {
-        error make --unspanned {
-            msg: $"GraphQL POST ($url) answered ($response.status)\n($response.body)"
-        }
-    }
-    {url: $url, parsed: ($response.body | from json)}
+    let response = nus protocol-post GraphQL $req.service $base_url $creds $payload
+    {url: $response.url, parsed: ($response.body | from json)}
 }
 
 # Execute a GraphQL operation over HTTP POST and return the selected payload as compact JSON text.

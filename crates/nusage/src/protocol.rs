@@ -19,11 +19,16 @@ use crate::binary::{
     ok_value_expr, spec_completer,
 };
 use crate::common::{Target, aliases, attr_usage_alias, doc_of, nu_params, relative, usage_attrs};
+use crate::http::TRANSPORT;
 
 const PROTOCOL_HELPERS: &str = include_str!("protocol-helpers.nu");
+const PROTOCOL_POST: &str = include_str!("protocol-post.nu");
 const GRAPHQL_HELPERS: &str = include_str!("graphql-helpers.nu");
 const GRAPHQL_RESULT_HELPERS: &str = include_str!("graphql-result-helpers.nu");
 const RPC_HELPERS: &str = include_str!("rpc-helpers.nu");
+const RPC_BRIDGE_HELPERS: &str = include_str!("rpc-bridge-helpers.nu");
+const RPC_HTTP_HELPERS: &str = include_str!("rpc-http-helpers.nu");
+const RPC_HTTP_RESULT_HELPERS: &str = include_str!("rpc-http-result-helpers.nu");
 const RPC_RESULT_HELPERS: &str = include_str!("rpc-result-helpers.nu");
 const MCP_HELPERS: &str = include_str!("mcp-helpers.nu");
 const MCP_RESULT_HELPERS: &str = include_str!("mcp-result-helpers.nu");
@@ -44,15 +49,23 @@ pub fn module(
         items.push(Item::Verbatim(spec_completer(&tree.bin, spec)));
     }
     items.push(Item::Verbatim(PROTOCOL_HELPERS.to_string()));
-    items.push(Item::Verbatim(
-        match proto {
-            ProtocolService::Graphql { .. } => GRAPHQL_HELPERS,
-            ProtocolService::Rpc { .. } => RPC_HELPERS,
-            ProtocolService::Mcp { .. } => MCP_HELPERS,
-            ProtocolService::Grpc { .. } => GRPC_HELPERS,
-        }
-        .to_string(),
-    ));
+    let (helpers, result_helpers): (&[&str], &str) = match proto {
+        ProtocolService::Graphql { .. } => (
+            &[TRANSPORT, PROTOCOL_POST, GRAPHQL_HELPERS],
+            GRAPHQL_RESULT_HELPERS,
+        ),
+        ProtocolService::Rpc {
+            transport: RpcTransport::Http,
+            ..
+        } => (
+            &[TRANSPORT, PROTOCOL_POST, RPC_HTTP_HELPERS, RPC_HELPERS],
+            RPC_HTTP_RESULT_HELPERS,
+        ),
+        ProtocolService::Rpc { .. } => (&[RPC_BRIDGE_HELPERS, RPC_HELPERS], RPC_RESULT_HELPERS),
+        ProtocolService::Mcp { .. } => (&[MCP_HELPERS], MCP_RESULT_HELPERS),
+        ProtocolService::Grpc { .. } => (&[GRPC_HELPERS], GRPC_RESULT_HELPERS),
+    };
+    items.extend(helpers.iter().map(|text| Item::Verbatim(text.to_string())));
     if let ProtocolService::Grpc {
         descriptor: Some(desc),
         ..
@@ -65,20 +78,7 @@ pub fn module(
         )));
     }
     if tree.commands.iter().any(Command::has_errors) {
-        match proto {
-            ProtocolService::Graphql { .. } => {
-                items.push(Item::Verbatim(GRAPHQL_RESULT_HELPERS.to_string()))
-            }
-            ProtocolService::Rpc { .. } => {
-                items.push(Item::Verbatim(RPC_RESULT_HELPERS.to_string()))
-            }
-            ProtocolService::Mcp { .. } => {
-                items.push(Item::Verbatim(MCP_RESULT_HELPERS.to_string()))
-            }
-            ProtocolService::Grpc { .. } => {
-                items.push(Item::Verbatim(GRPC_RESULT_HELPERS.to_string()))
-            }
-        }
+        items.push(Item::Verbatim(result_helpers.to_string()));
     }
     if needs_decoded(tree) {
         items.push(Item::Verbatim(DECODED.to_string()));
@@ -384,7 +384,7 @@ fn wrapper(
                 arms.push((
                     "$code".to_string(),
                     defect_expr(&format!(
-                        r#"$"GraphQL error ($code) in {op_label}: ($gql_err | get --optional message | default ($gql_err | to json -r))""#
+                        r#"$"GraphQL error ($code) in {op_label} from ($outcome.url): ($gql_err | get --optional message | default ($gql_err | to json -r))""#
                     ))?,
                 ));
                 let err_branch = Expr::Block(vec![
@@ -571,10 +571,15 @@ fn wrapper(
                     arms.push((code.to_string(), err_record(&variant.tag, data)));
                 }
                 let method_label = escape_nu_interp(&rpc_call.method);
+                let source = if *transport == RpcTransport::Http {
+                    " from ($outcome.url)"
+                } else {
+                    ""
+                };
                 arms.push((
                     "$code".to_string(),
                     defect_expr(&format!(
-                        r#"$"JSON-RPC error ($code) in {method_label}: ($rpc_err | get --optional message | default ($rpc_err | to json -r))""#
+                        r#"$"JSON-RPC error ($code) in {method_label}{source}: ($rpc_err | get --optional message | default ($rpc_err | to json -r))""#
                     ))?,
                 ));
                 let err_branch = Expr::Block(vec![
