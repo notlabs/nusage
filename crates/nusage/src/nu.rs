@@ -228,24 +228,12 @@ pub(crate) fn resolve_nu_in(
     cwd: Option<&Path>,
     env: Option<&BTreeMap<String, String>>,
 ) -> io::Result<PathBuf> {
-    let path_env = match env {
-        Some(vars) => vars
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
-            .map(|(_, v)| OsString::from(v)),
-        None => std::env::var_os("PATH"),
-    };
+    // Match `real_nu_from_path`: an explicit environment without PATH falls back to this process's PATH.
+    let path_env = env_var_os(env, "PATH").or_else(|| std::env::var_os("PATH"));
     if let Some(found) = find_nu_on_path(path_env.as_deref()) {
         return Ok(found);
     }
-    let resolving = match env {
-        Some(vars) => vars
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(RESOLVING))
-            .is_some_and(|(_, v)| !v.is_empty()),
-        None => std::env::var_os(RESOLVING).is_some_and(|v| !v.is_empty()),
-    };
-    if resolving {
+    if env_var_os(env, RESOLVING).is_some_and(|v| !v.is_empty()) {
         return Err(io::Error::other(
             "Nushell is not installed yet while Mise is resolving `nu`",
         ));
@@ -253,7 +241,17 @@ pub(crate) fn resolve_nu_in(
     let Some(mise) = on_path_in("mise", path_env.as_deref()) else {
         return Ok(PathBuf::from(nu_exe_name()));
     };
-    resolve_nu_via_mise(&mise, cwd, env)
+    resolve_nu_via_mise(&mise, cwd, env, path_env.as_deref())
+}
+
+fn env_var_os(env: Option<&BTreeMap<String, String>>, key: &str) -> Option<OsString> {
+    match env {
+        Some(vars) => vars
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| OsString::from(v)),
+        None => std::env::var_os(key),
+    }
 }
 
 fn nu_exe_name() -> String {
@@ -294,7 +292,11 @@ struct MiseStatus {
 #[derive(serde::Deserialize)]
 struct MiseConfigFile {
     #[serde(default)]
+    path: String,
+    #[serde(default)]
     global: bool,
+    #[serde(default)]
+    loaded: bool,
     #[serde(default)]
     untrusted: Option<String>,
 }
@@ -308,40 +310,102 @@ struct MiseStatusTool {
     version: String,
     #[serde(default)]
     installed: bool,
+    #[serde(default)]
+    source: String,
 }
 
-fn mise_command(
-    mise: &Path,
-    cwd: Option<&Path>,
-    env: Option<&BTreeMap<String, String>>,
-) -> Command {
-    let mut cmd = Command::new(mise);
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
+struct MiseCtx<'a> {
+    mise: &'a Path,
+    cwd: Option<&'a Path>,
+    env: Option<&'a BTreeMap<String, String>>,
+    path_fallback: Option<&'a OsStr>,
+    ignored: Vec<PathBuf>,
+}
+
+impl<'a> MiseCtx<'a> {
+    fn cmd(&self) -> Command {
+        let mut cmd = Command::new(self.mise);
+        if let Some(dir) = self.cwd {
+            cmd.current_dir(dir);
+        }
+        if let Some(vars) = self.env {
+            cmd.env_clear().envs(vars);
+            if !vars.keys().any(|k| k.eq_ignore_ascii_case("PATH"))
+                && let Some(path) = self.path_fallback
+            {
+                cmd.env("PATH", path);
+            }
+        }
+        // Never loop if Mise invokes `nu`, never prompt or auto-trust, never fail on unset `[env]`, and never consume caller stdin.
+        cmd.env(RESOLVING, "1")
+            .env("MISE_PROMPT", "0")
+            .env("MISE_YES", "0")
+            .env("MISE_NO_ENV", "1")
+            .stdin(Stdio::null());
+        if !self.ignored.is_empty() {
+            let mut paths: Vec<PathBuf> = env_var_os(self.env, "MISE_IGNORED_CONFIG_PATHS")
+                .as_deref()
+                .map(|raw| std::env::split_paths(raw).collect())
+                .unwrap_or_default();
+            for path in &self.ignored {
+                if !paths.contains(path) {
+                    paths.push(path.clone());
+                }
+            }
+            if let Ok(joined) = std::env::join_paths(&paths) {
+                cmd.env("MISE_IGNORED_CONFIG_PATHS", joined);
+            }
+        }
+        cmd
     }
-    if let Some(vars) = env {
-        cmd.env_clear().envs(vars);
+
+    fn output(&self, args: &[&str]) -> io::Result<std::process::Output> {
+        self.cmd()
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
     }
-    // Never loop if Mise invokes `nu`, never prompt interactively, never auto-trust via `--yes`, and never consume caller stdin.
-    cmd.env(RESOLVING, "1")
-        .env("MISE_PROMPT", "0")
-        .env("MISE_YES", "0")
-        .stdin(Stdio::null());
-    cmd
+
+    fn ignore_config(&mut self, raw: &str, norm: &Path) {
+        for p in [PathBuf::from(raw), norm.to_path_buf()] {
+            if !self.ignored.contains(&p) {
+                self.ignored.push(p);
+            }
+        }
+    }
 }
 
 fn resolve_nu_via_mise(
     mise: &Path,
     cwd: Option<&Path>,
     env: Option<&BTreeMap<String, String>>,
+    path_fallback: Option<&OsStr>,
 ) -> io::Result<PathBuf> {
-    // `mise status --json` is read-only and offline: it reports active tools, installed state, and any untrusted config without trusting anything.
-    let status_out = match mise_command(mise, cwd, env)
-        .args(["status", "--json"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-    {
+    let mut ctx = MiseCtx {
+        mise,
+        cwd,
+        env,
+        path_fallback,
+        ignored: Vec::new(),
+    };
+    let here = std::env::current_exe().and_then(std::fs::canonicalize).ok();
+    // Single-call path when `nu` is already installed in Mise and just not on PATH.
+    match ctx.output(&["which", "nu"]) {
+        Ok(out) if out.status.success() => {
+            let path = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+            if is_real_nu(&path, here.as_deref()) {
+                return Ok(path);
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(PathBuf::from(nu_exe_name()));
+        }
+        _ => {}
+    }
+
+    // `mise status --json` is read-only and offline: it reports active tools, installed state, and untrusted configs without trusting anything.
+    let status_out = match ctx.output(&["status", "--json"]) {
         Ok(out) => out,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             return Ok(PathBuf::from(nu_exe_name()));
@@ -358,14 +422,14 @@ fn resolve_nu_via_mise(
     }
     let status: MiseStatus = serde_json::from_slice(&status_out.stdout)
         .map_err(|err| io::Error::other(format!("invalid `mise status --json` output: {err}")))?;
-    if let Some(untrusted) = status
-        .config_files
-        .iter()
-        .find_map(|file| file.untrusted.as_deref())
-    {
-        return Err(io::Error::other(untrusted));
-    }
     let Some(tool) = status.tools.iter().find(|tool| tool.name == "nu") else {
+        if let Some(untrusted) = status
+            .config_files
+            .iter()
+            .find_map(|file| file.untrusted.as_deref())
+        {
+            return Err(io::Error::other(untrusted));
+        }
         return Ok(PathBuf::from(nu_exe_name()));
     };
     let version = if !tool.version.is_empty() {
@@ -375,26 +439,55 @@ fn resolve_nu_via_mise(
     } else {
         "nu"
     };
+
+    // Ignore untrusted project configs on follow-up Mise calls so global and trusted project configs keep working without ever trusting a config for the user.
+    let home = home_dir(env);
+    let untrusted_loaded =
+        collect_untrusted_project_configs(&mut ctx, &status.config_files, home.as_deref());
+
     if tool.installed {
-        return mise_which_nu(mise, cwd, env, version);
+        let out = ctx.output(&["which", "nu"]).map_err(|err| {
+            io::Error::other(format!(
+                "Nushell {version} is configured in Mise but `mise which nu` could not start ({err}); run `mise install nu`"
+            ))
+        })?;
+        if !out.status.success() {
+            let detail = concise_mise_error(&out.stderr);
+            return Err(io::Error::other(if detail.is_empty() {
+                format!(
+                    "Nushell {version} is configured in Mise but `mise which nu` did not find it; run `mise install nu`"
+                )
+            } else {
+                format!(
+                    "Nushell {version} is configured in Mise but `mise which nu` failed ({detail}); run `mise install nu`"
+                )
+            }));
+        }
+        return validate_mise_nu_path(&out.stdout, version, here.as_deref());
     }
 
-    // `mise exec` honors `auto_install`, `exec_auto_install`, and `auto_install_disable_tools` natively, but not `not_found_auto_install`, which governs shims and command wrappers.
-    if not_found_auto_install_disabled(mise, cwd, env) {
+    let source_norm = normalize_mise_path(&tool.source, home.as_deref());
+    if !tool.source.is_empty() && untrusted_loaded.contains(&source_norm) {
         return Err(io::Error::other(format!(
-            "Nushell {version} is configured in Mise but not installed, and Mise auto-install is disabled (`not_found_auto_install = false`); run `mise install nu`"
+            "Nushell {version} is configured in untrusted Mise config `{}`; trust it or run `mise install nu`",
+            tool.source
         )));
     }
 
-    // `mise exec` implicitly records trust for every non-global config directory it loads, even plain `[tools]` files that `mise status` reports as loaded.
-    // When a project config is not already trusted, run in safe mode so Mise never trusts a config on the user's behalf.
-    let has_project_config = status.config_files.iter().any(|file| !file.global);
-    let safe_mode = has_project_config && has_untrusted_config(mise, cwd, env);
-    let mut exec = mise_command(mise, cwd, env);
-    if safe_mode {
-        exec.env("MISE_SAFE", "1");
+    // `mise exec` honors `auto_install`, `exec_auto_install`, and `auto_install_disable_tools` natively, but not `not_found_auto_install`, which governs shims and command wrappers.
+    if ctx
+        .output(&["settings", "get", "not_found_auto_install"])
+        .is_ok_and(|out| {
+            out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "false"
+        })
+    {
+        return Err(io::Error::other(format!(
+            "Nushell {version} is configured in Mise but not installed, and Mise auto-install is disabled; run `mise install nu`"
+        )));
     }
-    let out = exec
+
+    let out = ctx
+        .cmd()
         .args(["exec", "--no-deps", "nu", "--"])
         .arg(mise)
         .args(["which", "nu"])
@@ -411,83 +504,80 @@ fn resolve_nu_via_mise(
             "Nushell {version} is configured in Mise but could not be installed; run `mise install nu`"
         )));
     }
-    validate_mise_nu_path(&out.stdout, version)
+    validate_mise_nu_path(&out.stdout, version, here.as_deref())
 }
 
-fn not_found_auto_install_disabled(
-    mise: &Path,
-    cwd: Option<&Path>,
-    env: Option<&BTreeMap<String, String>>,
-) -> bool {
-    let Ok(out) = mise_command(mise, cwd, env)
-        .args(["settings", "get", "not_found_auto_install"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-    else {
-        return false;
+fn home_dir(env: Option<&BTreeMap<String, String>>) -> Option<PathBuf> {
+    env_var_os(env, "HOME")
+        .or_else(|| env_var_os(env, "USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn normalize_mise_path(raw: &str, home: Option<&Path>) -> PathBuf {
+    let expanded = match home {
+        Some(h) if raw == "~" => h.to_path_buf(),
+        Some(h) => match raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+            Some(rest) => h.join(rest),
+            None => PathBuf::from(raw),
+        },
+        None => PathBuf::from(raw),
     };
-    out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "false"
+    std::fs::canonicalize(&expanded).unwrap_or(expanded)
 }
 
-fn has_untrusted_config(
-    mise: &Path,
-    cwd: Option<&Path>,
-    env: Option<&BTreeMap<String, String>>,
-) -> bool {
-    let Ok(out) = mise_command(mise, cwd, env)
-        .args(["trust", "--show"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-    else {
-        return true;
-    };
-    if !out.status.success() {
-        return true;
+fn collect_untrusted_project_configs(
+    ctx: &mut MiseCtx<'_>,
+    config_files: &[MiseConfigFile],
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut untrusted_loaded = Vec::new();
+    for file in config_files
+        .iter()
+        .filter(|f| !f.global && f.untrusted.is_some() && !f.path.is_empty())
+    {
+        let norm = normalize_mise_path(&file.path, home);
+        ctx.ignore_config(&file.path, &norm);
     }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .any(|line| !line.ends_with(": trusted"))
-}
-
-fn mise_which_nu(
-    mise: &Path,
-    cwd: Option<&Path>,
-    env: Option<&BTreeMap<String, String>>,
-    version: &str,
-) -> io::Result<PathBuf> {
-    let out = mise_command(mise, cwd, env)
-        .args(["which", "nu"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|err| {
-            io::Error::other(format!(
-                "Nushell {version} is configured in Mise but `mise which nu` could not start ({err}); run `mise install nu`"
-            ))
-        })?;
-    if !out.status.success() {
-        let detail = concise_mise_error(&out.stderr);
-        return Err(io::Error::other(if detail.is_empty() {
-            format!(
-                "Nushell {version} is configured in Mise but `mise which nu` did not find it; run `mise install nu`"
-            )
-        } else {
-            format!(
-                "Nushell {version} is configured in Mise but `mise which nu` failed ({detail}); run `mise install nu`"
-            )
-        }));
+    let loaded_project: Vec<&MiseConfigFile> = config_files
+        .iter()
+        .filter(|f| !f.global && f.loaded && !f.path.is_empty())
+        .collect();
+    if loaded_project.is_empty() {
+        return untrusted_loaded;
     }
-    validate_mise_nu_path(&out.stdout, version)
+    let trust_roots: Option<Vec<(PathBuf, bool)>> = ctx
+        .output(&["trust", "--show"])
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter_map(|line| line.rsplit_once(": "))
+                .map(|(dir, state)| (normalize_mise_path(dir, home), state == "trusted"))
+                .collect()
+        });
+    for file in loaded_project {
+        let norm = normalize_mise_path(&file.path, home);
+        let trusted = trust_roots.as_ref().is_some_and(|roots| {
+            roots
+                .iter()
+                .filter(|(root, _)| norm.starts_with(root))
+                .max_by_key(|(root, _)| root.components().count())
+                .is_some_and(|(_, trusted)| *trusted)
+        });
+        if !trusted {
+            ctx.ignore_config(&file.path, &norm);
+            untrusted_loaded.push(norm);
+        }
+    }
+    untrusted_loaded
 }
 
-fn validate_mise_nu_path(stdout: &[u8], version: &str) -> io::Result<PathBuf> {
+fn validate_mise_nu_path(stdout: &[u8], version: &str, here: Option<&Path>) -> io::Result<PathBuf> {
     let path = PathBuf::from(String::from_utf8_lossy(stdout).trim());
-    let here = std::env::current_exe().and_then(std::fs::canonicalize).ok();
-    if is_real_nu(&path, here.as_deref()) {
+    if is_real_nu(&path, here) {
         Ok(path)
     } else {
         Err(io::Error::other(format!(
@@ -884,5 +974,27 @@ mod tests {
         env.insert(RESOLVING.to_string(), "1".to_string());
         let err = resolve_nu_in(None, Some(&env)).unwrap_err();
         assert!(err.to_string().contains("Mise is resolving"), "{err}");
+    }
+
+    #[test]
+    fn resolve_nu_in_without_path_falls_back_to_process_path() {
+        let env = BTreeMap::new();
+        let expected = real_nu();
+        if expected.is_file() {
+            assert_eq!(resolve_nu_in(None, Some(&env)).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn normalize_mise_path_expands_home_tilde() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(temp.path()).unwrap();
+        let proj = home.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let file = proj.join("mise.toml");
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(normalize_mise_path("~", Some(&home)), home);
+        assert_eq!(normalize_mise_path("~/proj", Some(&home)), proj);
+        assert_eq!(normalize_mise_path("~/proj/mise.toml", Some(&home)), file);
     }
 }
