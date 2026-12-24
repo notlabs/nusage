@@ -36,6 +36,11 @@ impl Route {
         self
     }
 
+    /// Prevent live `mount` commands from running while inspecting a script's shadows.
+    pub(crate) fn offline_mounts(&mut self) {
+        self.live = false;
+    }
+
     pub fn parser(&self) -> Parser<'_> {
         if self.live {
             Parser::new(&self.assembled.spec)

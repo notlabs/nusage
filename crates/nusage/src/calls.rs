@@ -346,10 +346,11 @@ pub fn scan_with_options(
         None => nusage_nu::script_calls(source, path),
     };
     let mut host = crate::mise_host::Resolver::default();
-    scan_from_calls(path, source, &parsed, texts, facts, &mut host, cache)
+    scan_from_calls(path, source, &parsed, texts, facts, &mut host, cache, true)
 }
 
 /// Scans script calls in `path`, reusing already-parsed [`ScriptCall`]s, a shared [`crate::mise_host::Resolver`], and an optional [`CallsCache`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn scan_from_calls(
     path: &Path,
     source: &str,
@@ -358,6 +359,7 @@ pub(crate) fn scan_from_calls(
     facts: Option<&SpecContext>,
     host: &mut crate::mise_host::Resolver,
     mut cache: Option<&mut CallsCache>,
+    allow_mounts: bool,
 ) -> Calls {
     let mut calls = Calls::default();
     let dir = path.parent().unwrap_or(Path::new(""));
@@ -407,7 +409,15 @@ pub(crate) fn scan_from_calls(
         let has_leading_flag = trailing
             .first()
             .is_some_and(|word| word.starts_with('-') && word != "-");
-        match commands_of(&target, &trailing, texts, facts, host, cache.as_deref_mut()) {
+        match commands_of(
+            &target,
+            &trailing,
+            texts,
+            facts,
+            host,
+            cache.as_deref_mut(),
+            allow_mounts,
+        ) {
             Ok((commands, deps)) => {
                 calls.dependencies.extend(deps);
                 let has_subcommand = commands.iter().any(|(subwords, _)| !subwords.is_empty());
@@ -533,7 +543,7 @@ fn runs_with_nusage(path: &Path, texts: &Texts) -> bool {
 }
 
 /// The command the script is in its tree, and the commands below it, each with the words that select it after the script, plus tracked dependency paths (sidecars, included `.kdl` files, and re-exported handler files).
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn commands_of(
     script: &Path,
     trailing: &[String],
@@ -541,6 +551,7 @@ fn commands_of(
     facts: Option<&SpecContext>,
     host: &mut crate::mise_host::Resolver,
     cache: Option<&mut CallsCache>,
+    allow_mounts: bool,
 ) -> Result<(Vec<(Vec<String>, Command)>, BTreeSet<PathBuf>), Diagnostic> {
     let (root, path) = place_in_tree_in(script, texts)?;
     let can_cache = facts.is_none_or(|f| {
@@ -570,6 +581,9 @@ fn commands_of(
     let prefix = extract_subcommand_prefix(&root, &path, trailing, texts, facts);
     let mut route =
         crate::route::select_with_host(&root, &path, &prefix, texts, facts, facts.is_none(), host)?;
+    if !allow_mounts {
+        route.offline_mounts();
+    }
     let mut views = Vec::new();
     let tree = route.shadows(texts, &mut views)?;
     let dependencies = collect_route_dependencies(&route, &tree, &views, texts);
@@ -905,10 +919,12 @@ pub fn script_body(command: &Command, paths: Paths, texts: &Texts) -> Result<Vec
     Writer::new(paths, texts, None, None, &mut host, None, None).body(command)
 }
 
-/// Whether definitions are written to run, or for a plan to read.
+/// Whether definitions are written to run, check, or for a plan to read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Purpose {
     Run,
+    /// A check resolves Mise templates and task types when no explicit context is supplied, but never executes `mount` commands and surfaces findings from nested scripts.
+    Check,
     /// A plan lists what a called script requires. It has no use for the check that the script has it.
     Plan,
 }
@@ -979,7 +995,7 @@ impl<'a> Writer<'a> {
         }
         let mut body = Vec::new();
         let steps = match self.purpose {
-            Purpose::Run => crate::trace::step_definitions(&source),
+            Purpose::Run | Purpose::Check => crate::trace::step_definitions(&source),
             Purpose::Plan => crate::trace::step_outline(&source),
         };
         body.extend(steps.map(|steps| Stmt::Pipeline(vec![Expr::Raw(steps)])));
@@ -1015,13 +1031,14 @@ impl<'a> Writer<'a> {
                 self.facts,
                 self.host,
                 self.cache.as_deref_mut(),
+                self.purpose != Purpose::Check,
             )
         } else {
             Calls::default()
         };
         self.dependencies
             .extend(nested.dependencies.iter().cloned());
-        if self.facts.is_some()
+        if (self.facts.is_some() || self.purpose == Purpose::Check)
             && let Some(finding) = nested.findings.first()
         {
             return Err(Unwritten::Syntax(SyntaxError(format!(
@@ -1111,7 +1128,7 @@ impl<'a> Writer<'a> {
             Paths::Absolute => crate::script_contract::SchemaRunner::runtime(),
             Paths::From(_) => crate::script_contract::SchemaRunner::Portable,
         };
-        if self.purpose == Purpose::Run {
+        if matches!(self.purpose, Purpose::Run | Purpose::Check) {
             body.splice(0..0, crate::script_contract::requirement_stmts(command));
         }
         let (input_capture, input_check, input_var) =

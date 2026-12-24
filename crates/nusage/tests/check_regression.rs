@@ -891,5 +891,73 @@ usage = 'flag (int)"--count <n>" default="2"'
         String::from_utf8_lossy(&mono_out.stderr)
     );
 
+    // 6. Calling a script that uses `#MISE extends` or a Mise task type passes `nus check`,
+    //    and invalid flags against the resolved callee signature are caught.
+    let caller_ext = single.join(".mise/tasks/caller_ext.nu");
+    write_exec(&caller_ext, "#!/usr/bin/env nus\n./hello.nu hi --count 2\n");
+    let caller_typed = single.join(".mise/tasks/caller_typed.nu");
+    write_exec(&caller_typed, "#!/usr/bin/env nus\n./typed.nu --item a\n");
+    for caller in [&caller_ext, &caller_typed] {
+        let out = mise_cmd(&single, &single, &["check", caller.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "nus check must resolve Mise template/task type in called script {}:\n{}",
+            caller.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let caller_bad_flag = single.join(".mise/tasks/caller_bad_flag.nu");
+    write_exec(
+        &caller_bad_flag,
+        "#!/usr/bin/env nus\n./hello.nu hi --bogus\n",
+    );
+    let bad_flag_out = mise_cmd(
+        &single,
+        &single,
+        &["check", caller_bad_flag.to_str().unwrap()],
+    )
+    .output()
+    .unwrap();
+    assert!(
+        !bad_flag_out.status.success(),
+        "nus check must still reject unknown flags on resolved callee"
+    );
+
+    // 7. Checking a script that calls a script with a `mount` (even combined with `#MISE extends`)
+    //    must never execute the mount command.
+    let mount_marker = single.join("mount-ran");
+    let mount_cmd = format!("touch '{}'", mount_marker.display());
+    let mounted = single.join(".mise/tasks/mounted.nu");
+    write_exec(
+        &mounted,
+        &format!(
+            "#!/usr/bin/env nus\n#MISE extends=\"base\"\n#USAGE cmd tasks {{ mount run={mount_cmd:?} }}\n$usage\n"
+        ),
+    );
+    let caller_mounted = single.join(".mise/tasks/caller_mounted.nu");
+    write_exec(
+        &caller_mounted,
+        "#!/usr/bin/env nus\n./mounted.nu tasks list\n",
+    );
+    let mounted_out = mise_cmd(
+        &single,
+        &single,
+        &["check", caller_mounted.to_str().unwrap()],
+    )
+    .output()
+    .unwrap();
+    assert!(
+        !mount_marker.exists(),
+        "nus check must never execute a mount command on a called script"
+    );
+    assert!(
+        !mounted_out.status.success(),
+        "nus check on caller of unresolved mount must fail without executing it"
+    );
+    let mounted_err = String::from_utf8_lossy(&mounted_out.stderr);
+    assert!(mounted_err.contains("unresolved mount"), "{mounted_err}");
+
     let _ = fs::remove_dir_all(&dir);
 }

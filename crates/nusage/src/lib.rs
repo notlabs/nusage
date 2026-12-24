@@ -174,29 +174,7 @@ fn check_with_context(
     module: &Path,
     context: Option<&SpecContext>,
 ) -> Result<(), Diagnostic> {
-    let assembled = if context.is_none()
-        && http.is_none()
-        && overlays.is_empty()
-        && source.extension().and_then(|e| e.to_str()) != Some("kdl")
-    {
-        let (assembled, _, host_err) = declare_with_mise(
-            source,
-            &nusage_model::CommandPath::root(),
-            &nusage_spec::Texts::new(),
-            None,
-        )?;
-        if let Some(err) = host_err {
-            return Err(err);
-        }
-        assembled
-    } else {
-        declarations(
-            source,
-            overlays,
-            http,
-            context.unwrap_or(&SpecContext::default()),
-        )?
-    };
+    let assembled = declarations(source, overlays, http, context)?;
     if let Some(need) = assembled.unresolved.first() {
         return Err(need.diagnostic());
     }
@@ -265,16 +243,17 @@ pub fn check_script_with_context(
         vec![abs.clone()]
     };
 
+    let mut host = mise_host::Resolver::default();
     let mut failures: Vec<Diagnostic> = Vec::new();
     for target in &targets {
-        if let Err(diag) = check_script_file(target, specs, &nu_lib_dirs, spec_context) {
+        if let Err(diag) = check_script_file(target, specs, &nu_lib_dirs, spec_context, &mut host) {
             failures.push(diag);
         }
     }
 
     // Supplied facts stand for the host, so Mise isn't asked.
     if spec_context.is_none() {
-        failures.extend(granted::check(&abs));
+        failures.extend(granted::check_with_host(&abs, &mut host));
     }
 
     match failures.len() {
@@ -317,19 +296,21 @@ fn check_script_file(
     specs: &[PathBuf],
     nu_lib_dirs: &[PathBuf],
     spec_context: Option<&nusage_spec::SpecContext>,
+    host: &mut mise_host::Resolver,
 ) -> Result<(), Diagnostic> {
     let source = std::fs::read_to_string(abs)
         .map_err(|err| Diagnostic::new(abs, format!("cannot read: {err}")))?;
 
     let mut findings: Vec<String> = Vec::new();
     let error_diags = if calls::names_nusage(&source) {
-        let analysis = prelude::analyze_with_context(
+        let analysis = prelude::analyze_with_host(
             abs,
             &source,
             &nusage_spec::Texts::new(),
             specs,
             Some(nu_lib_dirs),
             spec_context,
+            host,
         )?;
         let header_failed = analysis.header.is_some();
         let modules_failed = analysis.modules.is_some();
@@ -359,11 +340,12 @@ fn check_script_file(
     } else {
         if calls::has_script_parent(abs) {
             let (root, path) = calls::place_in_tree(abs)?;
-            declared(
+            declared_with_host(
                 &root,
                 &path,
                 &nusage_spec::Texts::new(),
                 spec_context,
+                host,
                 &mut Vec::new(),
             )?;
         }
@@ -441,26 +423,37 @@ fn declarations(
     source: &Path,
     overlays: &[PathBuf],
     protocol: Option<&Path>,
-    context: &SpecContext,
+    context: Option<&SpecContext>,
 ) -> Result<nusage_spec::Assembled, Diagnostic> {
     if protocol.is_none()
         && overlays.is_empty()
         && source.extension().and_then(|e| e.to_str()) != Some("kdl")
     {
-        return nusage_spec::declare_in(source, &nusage_spec::Texts::new(), context);
+        let mut host = mise_host::Resolver::default();
+        let (assembled, _, host_err) = declare_with_mise(
+            source,
+            &nusage_model::CommandPath::root(),
+            &nusage_spec::Texts::new(),
+            context,
+            &mut host,
+        )?;
+        if let Some(err) = host_err {
+            return Err(err);
+        }
+        return Ok(assembled);
     }
     assemble(source, overlays, protocol)
 }
 
 /// Read declarations for `root`, resolving missing Mise templates and task types when no explicit context was supplied.
-fn declare_with_mise(
+pub(crate) fn declare_with_mise(
     root: &Path,
     requested: &nusage_model::CommandPath,
     texts: &nusage_spec::Texts,
     explicit: Option<&SpecContext>,
+    host: &mut mise_host::Resolver,
 ) -> Result<(nusage_spec::Assembled, SpecContext, Option<Diagnostic>), Diagnostic> {
     let mut facts = explicit.cloned().unwrap_or_default();
-    let mut host = mise_host::Resolver::default();
     loop {
         let assembled = nusage_spec::declare_in(root, texts, &facts)?;
         if explicit.is_none() {
@@ -498,7 +491,19 @@ fn declared(
     facts: Option<&SpecContext>,
     views: &mut Vec<nusage_model::HandlerView>,
 ) -> Result<nusage_model::CommandTree, Diagnostic> {
-    let (assembled, facts, host_err) = declare_with_mise(root, requested, texts, facts)?;
+    let mut host = mise_host::Resolver::default();
+    declared_with_host(root, requested, texts, facts, &mut host, views)
+}
+
+fn declared_with_host(
+    root: &Path,
+    requested: &nusage_model::CommandPath,
+    texts: &nusage_spec::Texts,
+    facts: Option<&SpecContext>,
+    host: &mut mise_host::Resolver,
+    views: &mut Vec<nusage_model::HandlerView>,
+) -> Result<nusage_model::CommandTree, Diagnostic> {
+    let (assembled, facts, host_err) = declare_with_mise(root, requested, texts, facts, host)?;
     let model = nusage_model::model_with_handlers(&assembled, Some(&facts), texts, views);
     let has_host_err = host_err.is_some();
     let mut errors = model
@@ -629,7 +634,7 @@ fn model_value_with_context(
     let assembled = if source.extension().is_some_and(|ext| ext == "kdl") && source.is_file() {
         explain::wrapper::model_declarations(source, overlays, http, context)?
     } else {
-        declarations(source, overlays, http, context)?
+        declarations(source, overlays, http, Some(context))?
     };
     nusage_model::model_with_context(&assembled, Some(context))?.document(source, false)
 }
