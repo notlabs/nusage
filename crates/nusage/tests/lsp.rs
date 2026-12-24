@@ -635,6 +635,27 @@ fn a_nu_another_one_ran_runs() {
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "inner");
+
+    // With real Nushell on PATH, `exec nus nu` from a plain `nu` stops with the loop error rather than forwarding a `#USAGE` script unread.
+    #[cfg(unix)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("hello.nu");
+        std::fs::write(&script, "#USAGE arg \"<who>\"\n$\"hi ($usage.args.who)\"\n").unwrap();
+        let cmd = format!(
+            "exec '{}' nu -n '{}' ada",
+            env!("CARGO_BIN_EXE_nus"),
+            script.display()
+        );
+        let out = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args(["nu", "-n", "-c", &cmd])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("leads back to `nus nu`"), "{out:?}");
+        assert!(!err.contains("$usage"), "{out:?}");
+    }
 }
 
 /// A package of its own for a test: the module `greet`, typed, and its record.
