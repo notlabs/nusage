@@ -312,7 +312,8 @@ pub(crate) fn run(prepared: Prepared, options: Options) -> Result<(), String> {
             (command, TargetKind::Wrapper)
         }
         Prepared::ProtocolWrapper { code, pass_stdin } => {
-            let mut command = Command::new(crate::nu::real_nu());
+            let nu_bin = crate::nu::resolve_nu().map_err(|e| e.to_string())?;
+            let mut command = Command::new(nu_bin);
             command.arg("-n");
             if pass_stdin {
                 command.arg("--stdin");

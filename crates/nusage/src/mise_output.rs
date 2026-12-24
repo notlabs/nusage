@@ -749,7 +749,8 @@ fn decode_text_as_json(format: &str, text: &str) -> Result<Value, String> {
                 ""
             };
             let script = format!("from {format}{infer} | to json --raw");
-            let mut child = Process::new(crate::nu::real_nu())
+            let nu_bin = crate::nu::resolve_nu().map_err(|e| e.to_string())?;
+            let mut child = Process::new(nu_bin)
                 .args(["-n", "--stdin", "-c", &script])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
