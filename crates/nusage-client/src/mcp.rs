@@ -431,7 +431,7 @@ async fn serve_transport(
             handler
                 .serve(transport)
                 .await
-                .map_err(|e| Error::Mcp(format!("MCP HTTP initialize failed: {e}")))
+                .map_err(http_init_error)
         }
         McpTarget::WebMcp { .. } => Err(Error::Mcp(
             "WebMCP targets require a WebMCP bridge (start Pitchfork or `nus bridge --kind webmcp`)"
@@ -549,16 +549,22 @@ impl McpPool {
             .body(encode_form_urlencoded(&form))
             .send()
             .await
-            .map_err(|e| Error::Http(format!("OAuth2 refresh `{}`: {e}", cfg.token_url)))?;
+            .map_err(|e| {
+                Error::Http(format!(
+                    "OAuth2 refresh `{}`: {}",
+                    crate::shown_url(&cfg.token_url),
+                    e.without_url()
+                ))
+            })?;
         let status = resp.status();
         let body = resp
             .text()
             .await
-            .map_err(|e| Error::Http(format!("OAuth2 refresh body: {e}")))?;
+            .map_err(|e| Error::Http(format!("OAuth2 refresh body: {}", e.without_url())))?;
         if !status.is_success() {
             return Err(Error::Http(format!(
                 "OAuth2 refresh `{}` answered {status}: {body}",
-                cfg.token_url
+                crate::shown_url(&cfg.token_url)
             )));
         }
         let json: Value = serde_json::from_str(&body)?;
@@ -607,12 +613,12 @@ impl McpPool {
                             handler
                                 .serve(fresh_transport)
                                 .await
-                                .map_err(|e| Error::Mcp(format!("MCP HTTP initialize failed: {e}")))
+                                .map_err(http_init_error)
                         } else {
-                            Err(Error::Mcp(format!("MCP HTTP initialize failed: {err}")))
+                            Err(http_init_error(err))
                         }
                     }
-                    Err(err) => Err(Error::Mcp(format!("MCP HTTP initialize failed: {err}"))),
+                    Err(err) => Err(http_init_error(err)),
                 }
             }
             _ => serve_transport(target, self.cwd.as_deref(), handler, None).await,
@@ -1222,6 +1228,50 @@ pub(crate) fn complete_params(
     CompleteRequestParams::new(reference, ArgumentInfo::new(arg_name, prefix))
 }
 
+// rmcp wraps the reqwest error in both initialization and later calls.
+// Wait until after the OAuth and retry decisions, which need the original error.
+fn transport_message(error: DynamicTransportError) -> String {
+    let http = match error
+        .error
+        .downcast::<StreamableHttpError<reqwest::Error>>()
+    {
+        Ok(http) => *http,
+        Err(other) => return other.to_string(),
+    };
+    match http {
+        StreamableHttpError::Client(request) => {
+            let url = request.url().map(|url| crate::shown_url(url.as_str()));
+            let reason = request.without_url();
+            match url {
+                Some(url) => format!("{url}: {reason}"),
+                None => reason.to_string(),
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
+pub(crate) fn http_init_error(err: rmcp::service::ClientInitializeError) -> Error {
+    let reason = match err {
+        rmcp::service::ClientInitializeError::TransportError { error, context } => {
+            format!("{} when {context}", transport_message(error))
+        }
+        other => other.to_string(),
+    };
+    Error::Mcp(format!("MCP HTTP initialize failed: {reason}"))
+}
+
+pub(crate) fn service_message(err: rmcp::ServiceError) -> String {
+    match err {
+        rmcp::ServiceError::TransportSend(error)
+            if error.error.is::<StreamableHttpError<reqwest::Error>>() =>
+        {
+            transport_message(error)
+        }
+        other => other.to_string(),
+    }
+}
+
 pub(crate) fn map_mcp_service_error(op: &str, err: rmcp::ServiceError) -> Error {
     match err {
         rmcp::ServiceError::McpError(data) => Error::Rpc {
@@ -1229,7 +1279,7 @@ pub(crate) fn map_mcp_service_error(op: &str, err: rmcp::ServiceError) -> Error 
             message: format!("{op}: {}", data.message),
             data: data.data,
         },
-        other => Error::Mcp(format!("{op} failed: {other}")),
+        other => Error::Mcp(format!("{op} failed: {}", service_message(other))),
     }
 }
 
@@ -1400,6 +1450,24 @@ fn percent_encode_form(input: &str, out: &mut String) {
 mod tests {
     use super::*;
     use rmcp::transport::streamable_http_client::{AuthRequiredError, HttpStatusError};
+
+    #[tokio::test]
+    async fn mcp_transport_errors_hide_credentials() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let target = McpTarget::Http {
+            url: format!("http://{addr}/mcp?key=s3cret"),
+            headers: BTreeMap::new(),
+        };
+        tokio::spawn(async move { drop(listener.accept().await.unwrap()) });
+        let error = McpPool::new().introspect(&target).await.err().unwrap();
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("http://{addr}/mcp?key=***")),
+            "{message}"
+        );
+        assert!(!message.contains("s3cret"), "{message}");
+    }
 
     #[test]
     fn introspected_rejects_empty_json_object() {

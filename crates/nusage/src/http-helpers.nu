@@ -11,33 +11,6 @@ def "nus base" [service: string, base]: nothing -> string {
     $base | str trim --right --char "/"
 }
 
-# How long a request to the service may take, from connecting to the last byte of the answer:
-# `$env.<SERVICE>_TIMEOUT` when set, else 30 seconds. It is a duration or its text, or a number of
-# seconds; `0sec` is no limit, which is `null` here.
-def "nus timeout" [service: string]: nothing -> oneof<duration, nothing> {
-    let name = $"($service | str uppercase | str replace --all "-" "_")_TIMEOUT"
-    let given = $env | get --optional $name | default --empty 30sec | into string
-    let limit = try {
-        # `into duration` would read a number as nanoseconds.
-        match (
-            try {
-                $given | into float
-            }
-        ) {
-            null => ($given | into duration)
-            $seconds => ($seconds * 1sec)
-        }
-    } catch {
-        -1sec
-    }
-    if $limit < 0sec {
-        error make --unspanned {
-            msg: $"$env.($name) is `($given)`; set a duration such as `2min`, or `0sec` for no limit"
-        }
-    }
-    if $limit > 0sec { $limit }
-}
-
 # A record's fields that have a value, each as a query or header carries it: a list as a
 # list of words, anything else as one word. Only `null` is omitted, preserving explicit
 # boolean `false` values while unset switches pass `null`.
@@ -90,18 +63,6 @@ def "nus request-attributes" [request: record, base: string, status: oneof<int, 
         server.port: $port
         http.response.status_code: $status
     }
-}
-
-# The requested URL as a message may show it: without the login in its base, the value of any query
-# parameter, or a fragment. Only the base can hold a login, as a path may have an `@` of its own.
-# With an `@` after a `?` or `#`, where the login ends is unclear, so only the scheme is left.
-def "nus shown-url" [base: string]: string -> string {
-    if $base =~ '(?s)[?#].*@' { return ($base | str replace --regex '(?s)^(\w+://)?.*' "$1***") }
-    let shown = $base | str replace --regex '(?s)^(\w+://)?.*@' "$1***@"
-    let parts = $in | str replace $base $shown | split row "#" | first | split row --number 2 "?"
-    # A name ends at its `=`. Text without one, or with the path of the request in it, is a value.
-    let query = $parts.1? | default "" | split row "&" | str replace --regex '(?s)^([^=/?]+=)?.*' "$1***"
-    if ($parts.1? | is-empty) { $parts.0 } else { $"($parts.0)?($query | str join '&')" }
 }
 
 # Execute an HTTP request and return `{status, body, url, method}` without raising on non-2xx
@@ -234,44 +195,19 @@ def "nus http-send" [request: record]: nothing -> record<status: int, body: any,
             }
         }
     } catch {|err|
-        # The first label says what is wrong. Another may quote the URL with its query.
-        let what = [
-            ($err.msg | str trim --char ".")
-            $err.details.labels.0?.text?
-        ]
-        {
-            status: null
-            error: ($what | compact | str join ": ")
-            body: null
-        }
+        nus http-error $err
     }
-    # Without an answer the status is null. An answer that breaks off keeps its status, and its body
-    # is null, or what had arrived with an `error` beside it: neither is the whole body. One that has
-    # no body to break off can also give null, when its headers say how that body would be encoded.
-    # An empty body with another status that is sent as compressed looks the same as one that breaks
-    # off, so it is an error too.
-    let bodyless = $request.method == "head" or $response.status in [204 304]
-    let broken = $response.status == null or $response.error? != null or ($response.body == null and not $bodyless)
-    let late = $broken and $limit != null and ($response.late? == true or (date now) - $started >= $limit)
-    let failed = if $late {
-        "timeout"
-    } else if $broken {
-        "transport"
+    let failure = nus http-failure $response $request.method $prefix $started $limit
+    let failed = if $failure != null {
+        $failure.kind
     } else if $response.status >= 400 {
         $response.status | into string
     }
     nus span end $span $"($request.method | str uppercase) ($request.path)" client (
         nus request-attributes $request $base $response.status
     ) $failed
-    if $broken {
-        let why = if $late {
-            $"no complete answer within ($limit); set $env.($prefix)_TIMEOUT to allow more time, or to `0sec` for no limit"
-        } else if $response.status != null {
-            $"the answer broke off after status ($response.status)"
-        } else {
-            $response.error
-        }
-        error make --unspanned {msg: $"($request.method | str uppercase) ($shown) failed: ($why)"}
+    if $failure != null {
+        error make --unspanned {msg: $"($request.method | str uppercase) ($shown) failed: ($failure.reason)"}
     }
     {
         status: $response.status

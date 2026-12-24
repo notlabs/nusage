@@ -1,4 +1,4 @@
-//! The petstore module, generated from the fixture's spec and HTTP mapping, against a server of the test's own: what each wrapper sends, and the typed value it returns.
+//! Generated clients against a server of the test's own, including what each wrapper sends and what it returns.
 //! Nushell runs the module, so without `nu` on PATH the test is skipped, except in CI, where it fails.
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -26,6 +26,13 @@ impl Seen {
 
 /// A server answering `replies` in order, one connection each, and what it saw.
 fn serve(replies: Vec<(u16, &'static str)>) -> (String, std::thread::JoinHandle<Vec<Seen>>) {
+    serve_after(Duration::ZERO, replies)
+}
+
+fn serve_after(
+    delay: Duration,
+    replies: Vec<(u16, &'static str)>,
+) -> (String, std::thread::JoinHandle<Vec<Seen>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let handle = std::thread::spawn(move || {
@@ -63,6 +70,7 @@ fn serve(replies: Vec<(u16, &'static str)>) -> (String, std::thread::JoinHandle<
                 "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
+            std::thread::sleep(delay);
             reader.get_mut().write_all(response.as_bytes()).unwrap();
         }
         seen
@@ -77,6 +85,22 @@ fn run(url: &str, code: &str) -> Option<std::process::Output> {
 
 /// [`run`], with these variables as well.
 fn run_with(url: &str, env: &[(&str, &str)], code: &str) -> Option<std::process::Output> {
+    let script = format!(
+        "use {} *\n{code}",
+        nuon_string(&petstore().to_string_lossy())
+    );
+    Some(
+        nu()?
+            .arg(script)
+            .env("PETSTORE_URL", url)
+            .env("PETSTORE_TOKEN", "s3cret")
+            .envs(env.iter().copied())
+            .output()
+            .unwrap(),
+    )
+}
+
+fn nu() -> Option<Command> {
     if Command::new("nu").arg("--version").output().is_err() {
         assert!(
             std::env::var("CI").as_deref() != Ok("true"),
@@ -85,19 +109,9 @@ fn run_with(url: &str, env: &[(&str, &str)], code: &str) -> Option<std::process:
         eprintln!("skipped: nu is not on PATH");
         return None;
     }
-    let script = format!(
-        "use {} *\n{code}",
-        nuon_string(&petstore().to_string_lossy())
-    );
-    Some(
-        Command::new("nu")
-            .args(["-n", "-c", &script])
-            .env("PETSTORE_URL", url)
-            .env("PETSTORE_TOKEN", "s3cret")
-            .envs(env.iter().copied())
-            .output()
-            .unwrap(),
-    )
+    let mut command = Command::new("nu");
+    command.args(["-n", "-c"]);
+    Some(command)
 }
 
 fn petstore() -> PathBuf {
@@ -262,6 +276,215 @@ fn keyed(dir: &Path) -> String {
     let text = nusage::generate_with(&spec_file, Some(&module), &[], Some(&http_file)).unwrap();
     std::fs::write(&module, text).unwrap();
     format!("use {} *", nuon_string(&module.to_string_lossy()))
+}
+
+/// The same call with and without a declared error takes different paths through the generated module.
+fn protocol_client(dir: &Path, protocol: &str, auth: &str, declared: bool) -> String {
+    let (ext, mapping, matcher) = match protocol {
+        "GraphQL" => (
+            "graphql",
+            r#"cmd "read" operation="query" field="item" { document "query { item }"; }"#,
+            r#"graphql_code="MISSING""#,
+        ),
+        "JSON-RPC" => (
+            "rpc",
+            "transport \"http\"\ncmd \"read\" method=\"item\"",
+            "rpc_code=-32001",
+        ),
+        _ => unreachable!(),
+    };
+    let spec = dir.join("items.usage.kdl");
+    let sidecar = dir.join(format!("items.{ext}.kdl"));
+    let module = dir.join("items.nu");
+    std::fs::write(
+        &spec,
+        r#"name "items"
+bin "items"
+cmd "read" { output "json" framing="json" default=#true; }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &sidecar,
+        format!("auth \"{auth}\" name=\"key\"\n{mapping}\n"),
+    )
+    .unwrap();
+    let mut overlays = Vec::new();
+    if declared {
+        let overlay = dir.join("items.overlay.kdl");
+        std::fs::write(
+            &overlay,
+            format!("cmd \"read\" {{ nusage-error \"Missing\" {matcher}; }}\n"),
+        )
+        .unwrap();
+        overlays.push(overlay);
+    }
+    let text = nusage::generate_with(&spec, Some(&module), &overlays, Some(&sidecar)).unwrap();
+    std::fs::write(&module, text).unwrap();
+    format!("use {} *", nuon_string(&module.to_string_lossy()))
+}
+
+#[test]
+fn protocol_posts_send_credentials_but_never_print_them() {
+    let dir = tempfile::tempdir().unwrap();
+    for (protocol, success, error) in [
+        (
+            "GraphQL",
+            r#"{"data":{"item":7}}"#,
+            r#"{"errors":[{"message":"Denied","extensions":{"code":"DENIED"}}]}"#,
+        ),
+        (
+            "JSON-RPC",
+            r#"{"jsonrpc":"2.0","id":1,"result":7}"#,
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"Denied"}}"#,
+        ),
+    ] {
+        for declared in [false, true] {
+            for auth in ["query", "header"] {
+                let Some(mut nu) = nu() else { return };
+                let import = protocol_client(dir.path(), protocol, auth, declared);
+                let case = format!("{protocol}, {auth}, declared={declared}");
+                nu.arg(format!(
+                    "{import}\ntry {{ items read | to json -r }} catch {{|err| print --stderr $err.msg $err.rendered; exit 1 }}"
+                )).env("ITEMS_TOKEN", "s3cret");
+                let (path, shown_path, sent_path) = match (auth, declared) {
+                    ("query", false) => ("/api", "/api?key=***", "/api?key=s3cret"),
+                    ("query", true) => (
+                        "/api?page=s3cret#s3cret",
+                        "/api?page=***&key=***",
+                        "/api?page=s3cret&key=s3cret",
+                    ),
+                    _ => (
+                        "/api?page=s3cret#s3cret",
+                        "/api?page=***",
+                        "/api?page=s3cret",
+                    ),
+                };
+                let mut call = |base: &str, timeout: &str, ok: bool| {
+                    let url = base.replace("http://", "http://login:s3cret@");
+                    let output = nu
+                        .env("ITEMS_URL", format!("{url}{path}"))
+                        .env("ITEMS_TIMEOUT", timeout)
+                        .output()
+                        .unwrap();
+                    let stdout = String::from_utf8(output.stdout).unwrap();
+                    let stderr = String::from_utf8(output.stderr).unwrap();
+                    for secret in ["login", "s3cret"] {
+                        assert!(
+                            !stdout.contains(secret) && !stderr.contains(secret),
+                            "{case}: {stdout} {stderr}"
+                        );
+                    }
+                    assert_eq!(output.status.success(), ok, "{case}: {stdout} {stderr}");
+                    if ok {
+                        return stdout;
+                    }
+                    let shown = base.replace("http://", "http://***@");
+                    assert!(
+                        stderr.contains(&format!("{protocol} "))
+                            && stderr.contains(&format!("{shown}{shown_path}")),
+                        "{case}: {stderr}"
+                    );
+                    stderr
+                };
+                let (url, server) = serve(vec![(401, "Nope"), (200, error)]);
+                let refused = call(&url, "2sec", false);
+                assert!(refused.contains("answered 401\nNope"), "{case}: {refused}");
+                let denied = call(&url, "2sec", false);
+                assert!(denied.contains("Denied"), "{case}: {denied}");
+                server.join().unwrap();
+
+                // A closed port may refuse the connection or leave it waiting.
+                let closed = call(&url, "100ms", false);
+                assert!(
+                    closed.contains("failed: transport error")
+                        || closed.contains("failed: no complete answer within 100ms"),
+                    "{case}: {closed}"
+                );
+
+                // The same server delay would exceed the short limit below.
+                let (url, server) = serve_after(Duration::from_millis(200), vec![(200, success)]);
+                let result = call(&url, "0sec", true);
+                let expected = if declared {
+                    r#"{"_tag":"Ok","value":7}"#
+                } else {
+                    "7"
+                };
+                assert_eq!(result.trim(), expected, "{case}");
+                let requests = server.join().unwrap();
+                assert_eq!(requests[0].line, format!("POST {sent_path} HTTP/1.1"));
+                if auth == "header" {
+                    assert_eq!(requests[0].header("key"), Some("s3cret"));
+                }
+
+                let lost = answer(vec![|_| {}]);
+                let cut = answer(vec![|stream| {
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{")
+                        .unwrap();
+                }]);
+                for (base, reason) in [
+                    ("http://localhost:bad", "failed: Unsupported input: "),
+                    (&lost, "failed: transport error"),
+                    (&cut, "failed: the answer broke off after status 200"),
+                ] {
+                    let message = call(base, "2sec", false);
+                    assert!(message.contains(reason), "{case}: {message}");
+                }
+                let stalled = answer(vec![|_| std::thread::sleep(Duration::from_secs(2))]);
+                let message = call(&stalled, "100ms", false);
+                assert!(
+                    message.contains(
+                        "failed: no complete answer within 100ms; set $env.ITEMS_TIMEOUT"
+                    ),
+                    "{case}: {message}"
+                );
+            }
+        }
+    }
+}
+
+// Generated event commands delegate to the Rust client even when ordinary calls use Nu.
+#[test]
+fn rpc_wait_event_hides_credentials_on_refusal_and_disconnect() {
+    let (url, server) = serve(vec![(401, "Nope")]);
+    let lost = answer(vec![|_| {}]);
+    for (base, reason) in [
+        (&url, "answered 401 Unauthorized: Nope"),
+        (&lost, "failed: error sending request"),
+    ] {
+        let host = base.strip_prefix("http://").unwrap();
+        let target = format!("http://login:s3cret@{host}/rpc?key=s3cret#s3cret");
+        let out = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .env("NUSAGE_SUPERVISOR", "inprocess")
+            .args([
+                "rpc",
+                "wait-event",
+                "--transport",
+                "http",
+                "--target",
+                &target,
+                "--method",
+                "tick",
+                "--timeout-ms",
+                "200",
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        for text in [String::from_utf8_lossy(&out.stdout), stderr.clone()] {
+            assert!(
+                !text.contains("login") && !text.contains("s3cret"),
+                "{text}"
+            );
+        }
+        assert!(
+            stderr.contains(&format!("POST http://***@{host}/rpc?key=*** {reason}")),
+            "{stderr}"
+        );
+    }
+    server.join().unwrap();
 }
 
 const METHODS: [&str; 8] = [

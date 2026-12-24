@@ -1,5 +1,5 @@
 # Execute a GraphQL operation returning `{ok: true, result: <json-text>}` or
-# `{ok: false, error: {code, message, extensions}}` so wrappers declaring `nusage-error`
+# `{ok: false, url, error: {code, message, extensions}}` so wrappers declaring `nusage-error`
 # variants can match `extensions.code` while HTTP/transport failures remain Defects.
 def "nus graphql-outcome" [req: record]: nothing -> record {
     let sent = nus graphql-send $req
@@ -16,6 +16,7 @@ def "nus graphql-outcome" [req: record]: nothing -> record {
         let message = $first | get --optional message | default ($first | to json -r)
         return {
             ok: false
+            url: $sent.url
             error: {code: $code, message: $message, extensions: $ext}
         }
     }

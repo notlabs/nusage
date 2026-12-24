@@ -499,7 +499,7 @@ Standalone `openapi-usage`, `graphql-usage`, `openrpc-usage`, `mcp-usage` and `p
 
 ### Generated HTTP clients
 
-A client from an OpenAPI schema reads its settings from the environment.
+Generated OpenAPI, GraphQL and JSON-RPC clients that send requests over HTTP read these settings from the environment.
 Each name starts with the service in upper case, as `PETSTORE_URL` does for `petstore`.
 
 | Variable | What it sets |
@@ -520,8 +520,11 @@ with-env {PETSTORE_TIMEOUT: 10min} { petstore list-pets }
 ```
 
 A request that gets no complete answer in that time, or loses its connection, is an error.
+The error names the request and says why it failed.
+The URL in an error shows query parameter names and hides their values, the login and the fragment, as in `GraphQL POST https://***@api.example.com/graphql?key=*** answered 401`.
+The client leaves out request headers but includes the service's own error message, which may repeat values it received.
 
-A JSON body is checked against its schema before anything is sent.
+An OpenAPI client checks a JSON body against its schema before sending anything.
 This needs neither `nus` nor its plugin.
 The error names the field and what the schema allows, and never the value, because a body can hold a password:
 
@@ -545,7 +548,8 @@ This goes by name: with one `readOnly` field `id` in the schema, no other `id` i
 Bytes are sent unchecked.
 Nushell's `http` takes them for types such as `application/merge-patch+json`, but not for `application/json`.
 
-Requests can be part of a trace. See [Trace scripts and requests](#trace-scripts-and-requests).
+OpenAPI requests can be part of a trace.
+See [Trace scripts and requests](#trace-scripts-and-requests).
 
 ## Nushell plugin
 

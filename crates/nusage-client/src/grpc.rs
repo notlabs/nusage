@@ -386,7 +386,12 @@ impl GrpcPool {
             return Ok(ch.clone());
         }
         let mut ep = Endpoint::from_shared(endpoint.to_string())
-            .map_err(|e| Error::Grpc(format!("invalid endpoint `{endpoint}`: {e}")))?
+            .map_err(|e| {
+                Error::Grpc(format!(
+                    "invalid endpoint `{}`: {e}",
+                    crate::shown_url(endpoint)
+                ))
+            })?
             .connect_timeout(self.connect_timeout);
         if let Some(req_timeout) = self.request_timeout {
             ep = ep.timeout(req_timeout);
@@ -394,7 +399,7 @@ impl GrpcPool {
         let ch = ep
             .connect()
             .await
-            .map_err(|e| Error::Grpc(format!("connect `{endpoint}`: {e}")))?;
+            .map_err(|e| Error::Grpc(format!("connect `{}`: {e}", crate::shown_url(endpoint))))?;
         map.insert(key, ch.clone());
         Ok(ch)
     }
@@ -1203,6 +1208,21 @@ async fn recv_reflection_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_invalid_endpoint_hides_credentials() {
+        let pool = GrpcPool::new(ProtoCache::new());
+        let message = pool
+            .channel("http://login:s3cret@bad host/api?key=s3cret")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("invalid endpoint `http://***@bad host/api?key=***`"),
+            "{message}"
+        );
+        assert!(!message.contains("s3cret"), "{message}");
+    }
 
     #[test]
     fn reflection_list_services_encodes_oneof_tag_even_for_empty_string() {
