@@ -448,6 +448,68 @@ fn a_call_gets_the_module_of_an_installed_package() {
     std::fs::remove_dir_all(install).unwrap();
 }
 
+#[test]
+#[cfg(unix)]
+fn a_nus_script_on_path_wraps_a_typed_call_and_can_make_one_itself() {
+    let dir = scripts(&[
+        (".mise-bins/greet", "#!/bin/sh\necho \"hello $1\"\n"),
+        (
+            ".mise-packslip.json",
+            r#"{"predicate": {"resources": [{"kind": "nu-module", "name": "greet", "asset": "greet.nu"}]}}"#,
+        ),
+        (
+            ".mise-packslip/assets/greet.nu",
+            r#"export def "greet hello" [names: list<string>]: nothing -> record<message: string> {
+    {message: (^greet ($names | str join ',') | str trim)}
+}
+"#,
+        ),
+        (
+            "wrapper/greet",
+            r#"#!/usr/bin/env nus
+#USAGE arg "<name>"
+$env.PATH = ($env.PATH | skip 1)
+let reply = greet hello [$usage.args.name]
+$"wrapped ($reply.message)"
+"#,
+        ),
+        (
+            "calls.nu",
+            "#!/usr/bin/env nus\n(greet hello [sun moon]).message\n",
+        ),
+    ]);
+    let nus = Path::new(env!("CARGO_BIN_EXE_nus"));
+    let mut paths = vec![
+        dir.join("wrapper"),
+        dir.join(".mise-bins"),
+        nus.parent().unwrap().to_owned(),
+    ];
+    paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let path = std::env::join_paths(paths).unwrap();
+    let vars = [("PATH", path.into_string().unwrap())];
+    let Some(called) = nus_with(&dir, "calls.nu", &[], None, &vars) else {
+        return;
+    };
+    assert!(called.status.success(), "{called:?}");
+    assert_eq!(stdout(&called), "wrapped hello sun,moon");
+
+    let listed = Command::new(nus)
+        .arg("modules")
+        .envs(vars)
+        .env_remove("NUS_MODULES")
+        .env_remove("NUS_TOOLS")
+        .output()
+        .unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    assert!(
+        stdout(&listed).contains(".mise-packslip/assets/greet.nu"),
+        "{listed:?}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn number_package(version: &str) -> (PathBuf, [(&'static str, String); 2]) {
     let package = scripts(&[
         (

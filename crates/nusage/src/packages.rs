@@ -1,10 +1,11 @@
 //! The modules of the packages Mise installed, which nothing has to list.
 //!
 //! A Packslip release declares a Nushell module as a resource of the kind `nu-module`, named by the first word of its commands, beside the program of that name.
-//! Mise puts the program on PATH in the package's own `.mise-bins`, and keeps the release's manifest and files beside that directory, so the module found is always the one released with the program that `^jj` runs.
+//! Mise puts the program on PATH in the package's own `.mise-bins`, and keeps the release's manifest and files beside that directory.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
@@ -18,7 +19,7 @@ const MANIFEST: &str = ".mise-packslip.json";
 /// Where Mise puts the files a release has apart from its archives, in the install.
 const ASSETS: &str = ".mise-packslip/assets";
 
-/// The modules of the packages on `path`, by their first word: those whose program is the one that PATH runs for that word.
+/// The modules of the packages on `path`, by their first word, passing over wrappers.
 /// A module that its release declares and the install does not have is among them, for its caller to report.
 pub fn modules(path: &str) -> BTreeMap<String, String> {
     let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
@@ -32,8 +33,13 @@ pub fn modules(path: &str) -> BTreeMap<String, String> {
             continue;
         };
         for (word, file) in declared(root) {
-            let first =
-                has_program(dir, &word) && !dirs[..at].iter().any(|d| has_program(d, &word));
+            // A nus script can wrap the typed call and make one itself.
+            let first = !found.contains_key(&word)
+                && program_in(dir, &word).is_some()
+                && dirs[..at]
+                    .iter()
+                    .filter_map(|d| program_in(d, &word))
+                    .all(|path| nus_script(&path));
             if first {
                 found.insert(word, file.to_string_lossy().into_owned());
             }
@@ -96,22 +102,37 @@ fn file(root: &Path, resource: &Value) -> Option<PathBuf> {
     Some(file)
 }
 
-/// Whether PATH's `dir` has a program `name`.
+/// The program `name` in PATH's `dir`, if any.
 /// Mise's own shims and wrappers do not count, as they start the program that comes after them.
-fn has_program(dir: &Path, name: &str) -> bool {
+fn program_in(dir: &Path, name: &str) -> Option<PathBuf> {
     let suffixes: &[&str] = if cfg!(windows) {
         &[".exe", ".cmd", ".bat", ""]
     } else {
         &[""]
     };
-    suffixes.iter().any(|suffix| {
-        let file = dir.join(format!("{name}{suffix}"));
-        crate::plugin_cmd::is_executable_file(&file)
-            && (name == "mise"
-                || std::fs::canonicalize(&file).is_ok_and(|real| {
-                    real.file_stem() != Some(OsStr::new("mise")) && !crate::nu::mises(&real)
-                }))
-    })
+    suffixes
+        .iter()
+        .map(|suffix| dir.join(format!("{name}{suffix}")))
+        .find(|file| {
+            crate::plugin_cmd::is_executable_file(file)
+                && (name == "mise"
+                    || std::fs::canonicalize(file).is_ok_and(|real| {
+                        real.file_stem() != Some(OsStr::new("mise")) && !crate::nu::mises(&real)
+                    }))
+        })
+}
+
+fn nus_script(path: &Path) -> bool {
+    // A binary may have no newline.
+    // Never treat a truncated interpreter name as `nus`.
+    const LIMIT: usize = 4096;
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut line = String::new();
+    BufReader::new(file.take(LIMIT as u64))
+        .read_line(&mut line)
+        .is_ok_and(|n| n < LIMIT && crate::calls::names_nusage(&line))
 }
 
 #[cfg(all(test, unix))]
@@ -188,6 +209,41 @@ mod tests {
         write(&copies.join(".mode"), "exe");
         assert_eq!(modules(&joined(&[&copies, &one])), found);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_nus_script_leaves_the_next_program_to_choose_the_module() {
+        let dir = scratch("script");
+        let bins = install(
+            &dir.join("package"),
+            json!([
+                {"kind": KIND, "name": "greet", "asset": "greet.nu"}
+            ]),
+        );
+        let wrapper = dir.join("wrapper");
+        let script = dir.join("wrap.nu");
+        program(&script);
+        write(&script, "#!/usr/bin/env nus\n");
+        std::fs::create_dir_all(&wrapper).unwrap();
+        std::os::unix::fs::symlink(&script, wrapper.join("greet")).unwrap();
+        let found = modules(&joined(&[&bins]));
+        assert_eq!(modules(&joined(&[&wrapper, &bins])), found);
+
+        let other = dir.join("other");
+        let greet = other.join("greet");
+        write(&greet, "#!/bin/sh\n");
+        assert_eq!(modules(&joined(&[&wrapper, &other, &bins])), found);
+        program(&greet);
+        for contents in [
+            b"#!/bin/sh\n".as_slice(),
+            b"#!/usr/bin/env nu\n",
+            b"\x7fELF\xff",
+        ] {
+            std::fs::write(&greet, contents).unwrap();
+            assert!(modules(&joined(&[&other, &bins])).is_empty());
+            assert!(modules(&joined(&[&wrapper, &other, &bins])).is_empty());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
