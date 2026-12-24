@@ -24,7 +24,7 @@ mod lsp;
 mod mise_host;
 mod mise_output;
 mod modules;
-pub mod nu;
+mod nu;
 mod observe;
 mod packages;
 mod plan;
