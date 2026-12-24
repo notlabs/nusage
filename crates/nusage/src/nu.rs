@@ -223,7 +223,8 @@ fn elsewhere(flag: &str) -> bool {
 
 /// The `nu` to run: the first on PATH that is Nushell, a file named `nu` once its links are followed, and neither this program nor [`mises`].
 /// A shim or wrapper is a link to another program, such as a version manager's, and may lead back here, so it is passed over.
-/// With no Nushell on PATH it is the bare `nu`, which can be Mise's shim and install the one that is missing. Should it lead back here, [`RAN`] tells what to do.
+/// With no Nushell on PATH it is the bare `nu`, which can be Mise's shim and install the one that is missing.
+/// Should it lead back here, [`RAN`] tells what to do.
 pub fn real_nu() -> PathBuf {
     real_nu_from_path(None)
 }
