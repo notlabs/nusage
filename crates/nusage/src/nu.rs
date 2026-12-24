@@ -14,7 +14,8 @@ use usage::parse::TokenRole;
 pub const SERVING: &str = "NUS_LSP";
 
 /// Set on the `nu` this runs, to this process's id.
-/// Should that `nu` lead back here, through a shim or wrapper [`real_nu`] did not see for one, the `nus nu` it reaches is this same process, as a wrapper that execs on unix leaves it, and it stops instead of going round for ever.
+/// When no Nushell is on PATH, [`real_nu`] returns the bare `nu` so Mise's shim can install a missing Nushell and run it.
+/// If a command wrapper brings this same process back to `nus nu` once, it marks the second pass and hands the arguments straight on to `nu` so the shim skips the active wrapper and installs Nushell; a second return stops with an error instead of going round for ever.
 /// A `nu` that Nushell starts in turn is a process of its own, and runs; a script nusage runs has the mark hidden, so it may also `exec` one.
 pub(crate) const RAN: &str = "NUS_NU_PID";
 
@@ -32,10 +33,18 @@ const LAYER: &[(&str, &str)] = &[
 
 /// Run as `nu` with these arguments; the exit code is what ran's.
 pub fn run(args: &[String]) -> io::Result<i32> {
-    if std::env::var(RAN).is_ok_and(|ran| ran == std::process::id().to_string()) {
-        return Err(io::Error::other(
-            "the `nu` on PATH leads back to `nus nu`: there is no Nushell past it",
-        ));
+    let pid = std::process::id().to_string();
+    let again = format!("{pid}:2");
+    match std::env::var(RAN).ok().as_deref() {
+        Some(ran) if ran == again => {
+            return Err(io::Error::other(
+                "the `nu` on PATH leads back to `nus nu`: there is no Nushell past it",
+            ));
+        }
+        Some(ran) if ran == pid => {
+            return replace_with(Command::new(real_nu()).env(RAN, again).args(args));
+        }
+        _ => {}
     }
     let failed = |why: crate::Diagnostic| io::Error::other(why.to_string());
     let ran = match asked(args) {
@@ -197,8 +206,8 @@ fn elsewhere(flag: &str) -> bool {
 
 /// The `nu` to run: the first on PATH that is Nushell, a file named `nu` once its links are followed, and neither this program nor [`mises`].
 /// A shim or wrapper is a link to another program, such as a version manager's, and may lead back here, so it is passed over.
-/// A wrapper that takes its own directory off PATH for the command it starts leaves none to pass.
-/// Should one that does not look so lead back here, [`RAN`] stops the loop.
+/// When no Nushell is found, this returns the bare `nu`, so Mise's shim can install a missing Nushell and run it.
+/// Should a wrapper lead back here on the first try, [`RAN`] lets one pass through so the active wrapper is skipped, and stops any further loop.
 pub fn real_nu() -> PathBuf {
     real_nu_from_path(None)
 }
