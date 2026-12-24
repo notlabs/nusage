@@ -497,6 +497,7 @@ def "nus body-findings" [
             }
             let known = nus schema-parts $place.schemas $root [] --alternatives | get parts
             let listed = $known | each { $in.properties? | default {} | columns } | flatten | uniq
+            let asked = $known | each { $in.required? | default [] } | flatten | uniq
             for field in ($records | columns) {
                 let name = $"($below)($field)"
                 let about = $all.parts | each {|part| nus field-schemas $part $field } | flatten
@@ -511,8 +512,8 @@ def "nus body-findings" [
                     # An alternative may list more of what is in the field.
                     let hints = $place.hints and ($either | length) == ($about | length)
                     $places ++= [{values: $given, at: $name, schemas: $about, seen: [], hints: $hints}]
-                } else if ($either | is-not-empty) {
-                    # One of the alternatives lists it.
+                } else if ($either | is-not-empty) or $field in $asked {
+                    # One of the alternatives lists it, or a schema only asks for it.
                 } else if $place.hints and ($listed | is-not-empty) {
                     let near = $listed | sort-by { str distance $field } | first
                     let meant = if ($near | str distance $field) <= ($field | str length) / 2 {

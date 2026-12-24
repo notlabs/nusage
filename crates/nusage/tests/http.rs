@@ -1088,7 +1088,7 @@ fn a_field_that_the_schema_does_not_list_is_sent_with_a_hint() {
                         "anyOf": [{ "items": { "properties": { "note": {} } } }, { "maxItems": 1 }]
                     }
                 } },
-                { "properties": { "rows": { "items": { "properties": { "note": {} } } } } },
+                { "properties": { "rows": { "items": { "properties": { "note": {} }, "required": ["kind"] } } } },
                 // An alternative lists another field of the `owner`.
                 { "properties": { "owner": { "properties": { "id": {} } } }, "anyOf": [
                     { "properties": { "owner": { "properties": { "note": {} } } } },
@@ -1106,7 +1106,7 @@ fn a_field_that_the_schema_does_not_list_is_sent_with_a_hint() {
     );
     let sent = "{
         disabeld: true, labels: {any: s3cret}, size: {large: 1, unknown: s3cret}, owner: {id: 1, note: s3cret},
-        rows: [{id: 1, note: s3cret, unlisted: s3cret}], lines: [{id: 1, note: s3cret}]
+        rows: [{id: 1, note: s3cret, kind: s3cret, unlisted: s3cret}], lines: [{id: 1, note: s3cret}]
     }";
     let (url, server) = serve(vec![(200, ""), (200, "")]);
     let code = format!(
@@ -1123,7 +1123,8 @@ fn a_field_that_the_schema_does_not_list_is_sent_with_a_hint() {
         serde_json::json!({
             "disabeld": true, "labels": { "any": "s3cret" }, "size": { "large": 1, "unknown": "s3cret" },
             "owner": { "id": 1, "note": "s3cret" },
-            "rows": [{ "id": 1, "note": "s3cret", "unlisted": "s3cret" }], "lines": [{ "id": 1, "note": "s3cret" }]
+            "rows": [{ "id": 1, "note": "s3cret", "kind": "s3cret", "unlisted": "s3cret" }],
+            "lines": [{ "id": 1, "note": "s3cret" }]
         })
     );
     // One hint for each of the three, and none for the second call.
