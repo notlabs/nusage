@@ -9,6 +9,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+const NUS: &str = env!("CARGO_BIN_EXE_nus");
 const TIMEOUT: Duration = Duration::from_secs(120);
 
 fn exe(name: &str) -> String {
@@ -47,7 +48,7 @@ fn tools() -> Option<(&'static Path, &'static Path)> {
     let (nu, mise) = TOOLS
         .get_or_init(|| Some((real_tool("nu")?, real_tool("mise")?)))
         .as_ref()?;
-    Some((nu.as_path(), mise.as_path()))
+    Some((nu, mise))
 }
 
 fn nu_config(file: &Path, version: &str) -> String {
@@ -66,9 +67,9 @@ fn nu_config(file: &Path, version: &str) -> String {
         }
         acc
     });
+    let nu = exe("nu");
     format!(
-        "[tool_alias]\nnu = \"http:nu\"\n[tools.nu]\nversion = \"{version}\"\nurl = \"{url}\"\nbin = \"{}\"\n[wrappers.nu]\ncommand = \"nus\"\nargs = [\"nu\"]\n",
-        exe("nu"),
+        "[tool_alias]\nnu = \"http:nu\"\n[tools.nu]\nversion = \"{version}\"\nurl = \"{url}\"\nbin = \"{nu}\"\n[wrappers.nu]\ncommand = \"nus\"\nargs = [\"nu\"]\n"
     )
 }
 
@@ -84,6 +85,7 @@ fn link_exe(src: &Path, dst: &Path) {
 struct Sandbox {
     _tmp: tempfile::TempDir,
     root: PathBuf,
+    mise_bin: PathBuf,
 }
 
 impl Sandbox {
@@ -93,12 +95,11 @@ impl Sandbox {
             .tempdir()
             .unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap_or_else(|_| tmp.path().to_path_buf());
-        for d in [
-            "project", "home", "data", "state", "cache", "config", "tmp", "mise-bin",
-        ] {
+        for d in ["project", "home", "config", "mise-bin"] {
             fs::create_dir_all(root.join(d)).unwrap();
         }
-        link_exe(mise, &root.join("mise-bin").join(exe("mise")));
+        let mise_bin = root.join("mise-bin").join(exe("mise"));
+        link_exe(mise, &mise_bin);
         #[cfg(windows)]
         if let Some(s) = mise
             .parent()
@@ -107,33 +108,42 @@ impl Sandbox {
         {
             link_exe(&s, &root.join("mise-bin/mise-shim.exe"));
         }
-        Self { _tmp: tmp, root }
+        Self {
+            _tmp: tmp,
+            root,
+            mise_bin,
+        }
     }
 
-    fn p(&self, rel: &str) -> PathBuf {
-        self.root.join(rel)
+    fn with_project_nu(mise: &Path, nu: &Path, version: &str) -> Self {
+        let sb = Self::new(mise);
+        fs::write(sb.root.join("project/mise.toml"), nu_config(nu, version)).unwrap();
+        assert!(
+            run(
+                sb.cmd(&sb.mise_bin, "project", true).arg("reshim"),
+                "reshim"
+            )
+            .status
+            .success()
+        );
+        sb
     }
 
     fn path(&self) -> OsString {
         let nu = exe("nu");
         let mut dirs = vec![
-            self.p("data/command-wrappers/bin"),
-            self.p("data/shims"),
-            Path::new(env!("CARGO_BIN_EXE_nus"))
-                .parent()
-                .unwrap()
-                .to_path_buf(),
-            self.p("mise-bin"),
+            self.root.join("data/command-wrappers/bin"),
+            self.root.join("data/shims"),
+            Path::new(NUS).parent().unwrap().to_path_buf(),
+            self.root.join("mise-bin"),
         ];
-        if let Some(raw) = std::env::var_os("PATH") {
-            for d in std::env::split_paths(&raw) {
-                if !d.join(&nu).is_file()
-                    && !d.ends_with("shims")
-                    && !d.ends_with("command-wrappers/bin")
-                    && !dirs.contains(&d)
-                {
-                    dirs.push(d);
-                }
+        for d in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+            if !d.join(&nu).is_file()
+                && !d.ends_with("shims")
+                && !d.ends_with("command-wrappers/bin")
+                && !dirs.contains(&d)
+            {
+                dirs.push(d);
             }
         }
         std::env::join_paths(dirs).unwrap()
@@ -143,24 +153,20 @@ impl Sandbox {
         let mut c = Command::new(bin);
         for (k, _) in std::env::vars_os() {
             let s = k.to_string_lossy();
-            if s.starts_with("MISE_")
-                || s.starts_with("__MISE_")
-                || s.starts_with("NUS_")
-                || s == "CI"
-                || s == "GITHUB_ACTIONS"
+            if matches!(s.as_ref(), "CI" | "GITHUB_ACTIONS")
+                || ["MISE_", "__MISE_", "NUS_", "OTEL_"]
+                    .iter()
+                    .any(|p| s.starts_with(p))
             {
                 c.env_remove(&k);
             }
         }
-        c.current_dir(self.p(cwd)).env("PATH", self.path());
+        c.current_dir(self.root.join(cwd)).env("PATH", self.path());
         for (k, v) in [
             ("HOME", "home"),
             ("USERPROFILE", "home"),
             ("LOCALAPPDATA", "localappdata"),
-            ("XDG_CONFIG_HOME", "xdg-config"),
             ("XDG_CACHE_HOME", "xdg-cache"),
-            ("XDG_DATA_HOME", "xdg-data"),
-            ("XDG_STATE_HOME", "xdg-state"),
             ("MISE_DATA_DIR", "data"),
             ("MISE_STATE_DIR", "state"),
             ("MISE_CACHE_DIR", "cache"),
@@ -168,26 +174,13 @@ impl Sandbox {
             ("MISE_GLOBAL_CONFIG_FILE", "config/config.toml"),
             ("MISE_TMP_DIR", "tmp"),
         ] {
-            c.env(k, self.p(v));
+            c.env(k, self.root.join(v));
         }
         c.env("MISE_CEILING_PATHS", &self.root);
         if trusted {
-            c.env("MISE_TRUSTED_CONFIG_PATHS", self.p("project"));
+            c.env("MISE_TRUSTED_CONFIG_PATHS", self.root.join("project"));
         }
         c
-    }
-
-    fn nus(&self, trusted: bool) -> Command {
-        self.cmd(env!("CARGO_BIN_EXE_nus"), "project", trusted)
-    }
-
-    fn mise(&self, cwd: &str, trusted: bool) -> Command {
-        self.cmd(self.p("mise-bin").join(exe("mise")), cwd, trusted)
-    }
-
-    fn reshim(&self, cwd: &str, trusted: bool) {
-        let out = run(self.mise(cwd, trusted).arg("reshim"), "reshim");
-        assert!(out.status.success(), "{out:?}");
     }
 }
 
@@ -209,10 +202,8 @@ fn run(cmd: &mut Command, label: &str) -> Output {
             buf
         })
     };
-    let (out, err) = (
-        drain(Box::new(child.stdout.take().unwrap())),
-        drain(Box::new(child.stderr.take().unwrap())),
-    );
+    let out = drain(Box::new(child.stdout.take().unwrap()));
+    let err = drain(Box::new(child.stderr.take().unwrap()));
     let deadline = Instant::now() + TIMEOUT;
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -221,11 +212,7 @@ fn run(cmd: &mut Command, label: &str) -> Output {
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!(
-                "{label} timed out:\nstdout: {}\nstderr: {}",
-                text(&out.join().unwrap_or_default()),
-                text(&err.join().unwrap_or_default())
-            );
+            panic!("{label} timed out after {TIMEOUT:?}");
         }
         std::thread::sleep(Duration::from_millis(25));
     };
@@ -241,21 +228,18 @@ fn run(cmd: &mut Command, label: &str) -> Output {
 fn nus_nu_and_shebang_script_install_missing_nu() {
     let Some((nu, mise)) = tools() else { return };
 
-    let sb = Sandbox::new(mise);
-    fs::write(sb.p("project/mise.toml"), nu_config(nu, "0.118.0")).unwrap();
-    sb.reshim("project", true);
-    let out = run(sb.nus(true).args(["nu", "-n", "-c", "1 + 2"]), "nus nu -c");
-    assert!(
-        out.status.success()
-            && text(&out.stdout) == "3"
-            && sb.p("data/installs/nu/0.118.0").exists(),
-        "{out:?}"
+    let sb = Sandbox::with_project_nu(mise, nu, "0.118.0");
+    let out = run(
+        sb.cmd(NUS, "project", true)
+            .args(["nu", "-n", "-c", "1 + 2"]),
+        "nus nu -c",
     );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(text(&out.stdout), "3");
+    assert!(sb.root.join("data/installs/nu/0.118.0").exists());
 
-    let sb = Sandbox::new(mise);
-    fs::write(sb.p("project/mise.toml"), nu_config(nu, "0.118.0")).unwrap();
-    sb.reshim("project", true);
-    let script = sb.p("project/hello.nu");
+    let sb = Sandbox::with_project_nu(mise, nu, "0.118.0");
+    let script = sb.root.join("project/hello.nu");
     fs::write(
         &script,
         "#!/usr/bin/env nus\n#USAGE arg \"<who>\"\n$\"hi ($usage.args.who)\"\n",
@@ -271,17 +255,14 @@ fn nus_nu_and_shebang_script_install_missing_nu() {
     };
     #[cfg(not(unix))]
     let mut cmd = {
-        let mut c = sb.nus(true);
+        let mut c = sb.cmd(NUS, "project", true);
         c.arg(&script).arg("ada");
         c
     };
     let out = run(&mut cmd, "shebang");
-    assert!(
-        out.status.success()
-            && text(&out.stdout) == "hi ada"
-            && sb.p("data/installs/nu/0.118.0").exists(),
-        "{out:?}"
-    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(text(&out.stdout), "hi ada");
+    assert!(sb.root.join("data/installs/nu/0.118.0").exists());
 }
 
 /// Raising the configured `nu` version while an older version is installed installs the new version and runs it.
@@ -289,50 +270,55 @@ fn nus_nu_and_shebang_script_install_missing_nu() {
 fn raised_nu_version_installs_over_older_installed_version() {
     let Some((nu, mise)) = tools() else { return };
     let sb = Sandbox::new(mise);
-    let old = sb.p("old-nu-standin");
+    let old = sb.root.join("old-nu-standin");
     fs::write(&old, "#!/bin/sh\necho old\n").unwrap();
-    fs::write(sb.p("project/mise.toml"), nu_config(&old, "0.117.0")).unwrap();
+    fs::write(
+        sb.root.join("project/mise.toml"),
+        nu_config(&old, "0.117.0"),
+    )
+    .unwrap();
     assert!(
         run(
-            sb.mise("project", true).args(["install", "nu"]),
-            "install 0.117"
+            sb.cmd(&sb.mise_bin, "project", true)
+                .args(["install", "nu"]),
+            "install"
         )
         .status
         .success()
     );
-    sb.reshim("project", true);
-    assert!(sb.p("data/installs/nu/0.117.0").exists());
-
-    fs::write(sb.p("project/mise.toml"), nu_config(nu, "0.118.0")).unwrap();
-    let out = run(sb.nus(true).args(["nu", "-n", "-c", "1 + 2"]), "after bump");
     assert!(
-        out.status.success()
-            && text(&out.stdout) == "3"
-            && sb.p("data/installs/nu/0.118.0").exists(),
-        "{out:?}"
+        run(
+            sb.cmd(&sb.mise_bin, "project", true).arg("reshim"),
+            "reshim"
+        )
+        .status
+        .success()
     );
+
+    fs::write(sb.root.join("project/mise.toml"), nu_config(nu, "0.118.0")).unwrap();
+    let out = run(
+        sb.cmd(NUS, "project", true)
+            .args(["nu", "-n", "-c", "1 + 2"]),
+        "bump",
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(text(&out.stdout), "3");
+    assert!(sb.root.join("data/installs/nu/0.118.0").exists());
 }
 
 /// With auto-install disabled, `nus nu` exits non-zero, names the missing version on stderr, and writes nothing to stdout.
 #[test]
 fn auto_install_disabled_reports_missing_version_without_stdout() {
     let Some((nu, mise)) = tools() else { return };
-    let sb = Sandbox::new(mise);
-    fs::write(sb.p("project/mise.toml"), nu_config(nu, "0.118.0")).unwrap();
-    sb.reshim("project", true);
-    let out = run(
-        sb.nus(true)
-            .env("MISE_AUTO_INSTALL", "0")
-            .args(["nu", "-n", "-c", "1 + 2"]),
-        "auto_install off",
-    );
-    assert!(
-        !out.status.success()
-            && text(&out.stdout).is_empty()
-            && text(&out.stderr).contains("0.118.0"),
-        "{out:?}"
-    );
-    assert!(!sb.p("data/installs/nu/0.118.0").exists());
+    let sb = Sandbox::with_project_nu(mise, nu, "0.118.0");
+    let mut cmd = sb.cmd(NUS, "project", true);
+    cmd.env("MISE_AUTO_INSTALL", "0")
+        .args(["nu", "-n", "-c", "1 + 2"]);
+    let out = run(&mut cmd, "auto_install off");
+    assert!(!out.status.success(), "{out:?}");
+    assert!(text(&out.stdout).is_empty(), "{out:?}");
+    assert!(text(&out.stderr).contains("0.118.0"), "{out:?}");
+    assert!(!sb.root.join("data/installs/nu/0.118.0").exists());
 }
 
 /// Installing global `nu` inside an untrusted plain `[tools]` project leaves that project untrusted.
@@ -340,17 +326,28 @@ fn auto_install_disabled_reports_missing_version_without_stdout() {
 fn untrusted_plain_project_stays_untrusted() {
     let Some((nu, mise)) = tools() else { return };
     let sb = Sandbox::new(mise);
-    fs::write(sb.p("config/config.toml"), nu_config(nu, "0.118.0")).unwrap();
-    fs::write(sb.p("project/mise.toml"), "[tools]\nnode = \"24.0.0\"\n").unwrap();
-    sb.reshim("home", false);
-    let out = run(
-        sb.nus(false).args(["nu", "-n", "-c", "1 + 2"]),
-        "untrusted plain",
+    fs::write(sb.root.join("config/config.toml"), nu_config(nu, "0.118.0")).unwrap();
+    fs::write(
+        sb.root.join("project/mise.toml"),
+        "[tools]\nnode = \"24.0.0\"\n",
+    )
+    .unwrap();
+    assert!(
+        run(sb.cmd(&sb.mise_bin, "home", false).arg("reshim"), "reshim")
+            .status
+            .success()
     );
-    assert!(out.status.success() && text(&out.stdout) == "3", "{out:?}");
+    let out = run(
+        sb.cmd(NUS, "project", false)
+            .args(["nu", "-n", "-c", "1 + 2"]),
+        "untrusted",
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(text(&out.stdout), "3");
     let trust = run(
-        sb.mise("project", false).args(["trust", "--show"]),
-        "trust --show",
+        sb.cmd(&sb.mise_bin, "project", false)
+            .args(["trust", "--show"]),
+        "trust",
     );
     assert!(text(&trust.stdout).contains("untrusted"), "{trust:?}");
 }
