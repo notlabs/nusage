@@ -52,6 +52,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When the output of `mise run` doesn't fit its schema, the caught error says what is wrong, instead of only printing it.
 - Input piped to `mise run` in a script reaches the task.
 - Scripts no longer search `PATH` for the plugin, which was slow under WSL.
+- A script beside or below a plain Nushell `mod.nu` runs and passes `nus check` instead of failing with a missing-shebang error.
+- `nus check` resolves `#MISE extends` templates and Mise task types when no `--context-json` is supplied, instead of rejecting them as unresolved.
+- `nus plan` no longer runs the `mount` command of a script that the planned one calls.
 - In the plugin, `nus ws recv`, `nus rpc events` and `nus rpc wait-event` accept their number flags, such as `--count` and `--limit`. They used to fail with "Can't convert to int".
 - On Windows, `nus` and `nus observe` pass on the exit code of a script unchanged. A crash, such as an access violation, used to count as a success with exit code 0, and every code above 255 became 255.
 - On Windows, `nus observe` ends when the script does, as on Linux. It used to wait for every program that the script left running. Those keep running now. A timeout, Ctrl-C and ending the observer still stop everything that the script started.
@@ -64,8 +67,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A request of a generated HTTP client that gets no answer fails with the method, the URL and the reason, instead of hanging or failing with "Type mismatch".
 - An answer that breaks off is an error in a generated HTTP client. It used to pass for an empty one.
 - The errors of a generated HTTP client no longer show the query of the URL, which holds the token of a service with `query` authentication, or a user and password in `<SERVICE>_URL`.
-- A script beside or below a plain Nushell `mod.nu` runs and passes `nus check` instead of failing with a missing-shebang error.
-- `nus check` resolves `#MISE extends` templates and Mise task types when no `--context-json` is supplied, instead of rejecting them as unresolved.
 
 ## [0.2.0](https://github.com/notlabs/nusage/compare/v0.1.1...v0.2.0) - 2026-12-17
 
