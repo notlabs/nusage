@@ -265,6 +265,27 @@ fn nus_nu_and_shebang_script_install_missing_nu() {
     assert!(sb.root.join("data/installs/nu/0.118.0").exists());
 }
 
+/// The pass that lets Mise's shim install `nu` is for that call alone: the installed Nushell can't `exec` a `nus nu` that skips nusage.
+#[cfg(unix)]
+#[test]
+fn an_installed_nu_does_not_keep_the_pass() {
+    let Some((nu, mise)) = tools() else { return };
+    let sb = Sandbox::with_project_nu(mise, nu, "0.118.0");
+    fs::write(
+        sb.root.join("project/required.nu"),
+        "#USAGE arg \"<who>\"\nprint \"body ran\"\n",
+    )
+    .unwrap();
+    let out = run(
+        sb.cmd("nu", "project", true)
+            .args(["-n", "-c", "exec nus nu -n required.nu"]),
+        "exec from the installed nu",
+    );
+    assert!(sb.root.join("data/installs/nu/0.118.0").exists());
+    assert!(!text(&out.stdout).contains("body ran"), "{out:?}");
+    assert!(!out.status.success(), "{out:?}");
+}
+
 /// Raising the configured `nu` version while an older version is installed installs the new version and runs it.
 #[test]
 fn raised_nu_version_installs_over_older_installed_version() {

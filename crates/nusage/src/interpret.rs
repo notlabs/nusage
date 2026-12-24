@@ -479,7 +479,7 @@ fn execute(
     }
     nu.arg("-c").arg(code);
     crate::trace::begin(&mut nu, &name);
-    crate::nu::replace_with(&mut nu).map_err(|err| {
+    crate::nu::become_nushell(&mut nu).map_err(|err| {
         Diagnostic::new(
             diag,
             format!("cannot run the `nu` on PATH, which nusage runs scripts in: {err}"),

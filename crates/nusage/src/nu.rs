@@ -4,6 +4,7 @@
 //! The arguments are read by Nushell's own command line, as a usage spec, so Nushell's flags are told from a script's.
 
 use std::ffi::OsStr;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,9 +14,9 @@ use usage::parse::TokenRole;
 /// Set for the `nu` a language server of nusage's starts: that one is Nushell's own.
 pub const SERVING: &str = "NUS_LSP";
 
-/// Set on the `nu` this runs, to this process's id, or `<pid>:shim` when [`real_nu`] found no Nushell on PATH and fell back to the bare `nu`.
-/// When a command wrapper brings this same process back to `nus nu` with `<pid>:shim`, it hands the arguments straight on to `nu` marked with `<pid>`, so Mise's shim skips the active wrapper and installs a missing Nushell.
-/// Any return with `<pid>` — from a real Nushell that `exec`s `nus nu`, or a wrapper that loops — stops with an error instead of going round for ever.
+/// Set on the `nu` this runs, to this process's id, or to its [`pass`] when [`real_nu`] found no Nushell on PATH and fell back to the bare `nu`.
+/// When a command wrapper brings that same call back to `nus nu`, the arguments go straight on to `nu`, marked with the id, so Mise's shim skips the active wrapper and installs a missing Nushell.
+/// Any other return, from a Nushell that `exec`s `nus nu` or a wrapper that loops, stops with an error instead of going round for ever.
 /// A `nu` that Nushell starts in turn is a process of its own, and runs; a script nusage runs has the mark hidden, so it may also `exec` one.
 pub(crate) const RAN: &str = "NUS_NU_PID";
 
@@ -35,13 +36,13 @@ const LAYER: &[(&str, &str)] = &[
 pub fn run(args: &[String]) -> io::Result<i32> {
     let pid = std::process::id().to_string();
     match std::env::var(RAN).ok().as_deref() {
-        Some(ran) if ran == pid => {
+        Some(ran) if ran == pass(args) => {
+            return replace_with(Command::new(real_nu()).env(RAN, pid).args(args));
+        }
+        Some(ran) if ran.split(':').next() == Some(pid.as_str()) => {
             return Err(io::Error::other(
                 "the `nu` on PATH leads back to `nus nu`: there is no Nushell past it",
             ));
-        }
-        Some(ran) if ran == format!("{pid}:shim") => {
-            return replace_with(Command::new(real_nu()).env(RAN, pid).args(args));
         }
         _ => {}
     }
@@ -64,7 +65,7 @@ pub fn run(args: &[String]) -> io::Result<i32> {
     };
     match ran {
         Some(code) => Ok(code),
-        None => replace_with(nushell().args(args)),
+        None => become_nushell(nushell().args(args)),
     }
 }
 
@@ -80,19 +81,28 @@ fn serve(rest: &[String]) -> io::Result<i32> {
     }
 }
 
-/// The [`real_nu`] to become, marked with [`RAN`].
+/// The [`real_nu`] to become with [`become_nushell`], once it has its arguments.
 pub(crate) fn nushell() -> Command {
-    let pid = std::process::id();
-    let (program, mark) = match find_nu_on_path(None) {
-        Some(found) => (found, pid.to_string()),
-        None => (
-            PathBuf::from(format!("nu{}", std::env::consts::EXE_SUFFIX)),
-            format!("{pid}:shim"),
-        ),
+    Command::new(real_nu())
+}
+
+/// Become this [`nushell`], marked with [`RAN`].
+pub(crate) fn become_nushell(nu: &mut Command) -> io::Result<i32> {
+    let mark = if Path::new(nu.get_program()).is_absolute() {
+        std::process::id().to_string()
+    } else {
+        pass(nu.get_args())
     };
-    let mut nu = Command::new(program);
-    nu.env(RAN, mark);
-    nu
+    replace_with(nu.env(RAN, mark))
+}
+
+/// The value of [`RAN`] for the bare `nu` with these arguments, good for that one call.
+fn pass(args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> String {
+    let mut hash = DefaultHasher::new();
+    for arg in args {
+        arg.as_ref().hash(&mut hash);
+    }
+    format!("{}:{:x}", std::process::id(), hash.finish())
 }
 
 /// Nushell's own command line, as a usage spec.
@@ -213,18 +223,12 @@ fn elsewhere(flag: &str) -> bool {
 
 /// The `nu` to run: the first on PATH that is Nushell, a file named `nu` once its links are followed, and neither this program nor [`mises`].
 /// A shim or wrapper is a link to another program, such as a version manager's, and may lead back here, so it is passed over.
-/// When no Nushell is found, this returns the bare `nu`, so Mise's shim can install a missing Nushell and run it.
-/// In that fallback case [`RAN`] lets one wrapper pass through so the active wrapper is skipped, and stops any further loop.
+/// With no Nushell on PATH it is the bare `nu`, which can be Mise's shim and install the one that is missing. Should it lead back here, [`RAN`] tells what to do.
 pub fn real_nu() -> PathBuf {
     real_nu_from_path(None)
 }
 
 pub(crate) fn real_nu_from_path(path: Option<&str>) -> PathBuf {
-    find_nu_on_path(path)
-        .unwrap_or_else(|| PathBuf::from(format!("nu{}", std::env::consts::EXE_SUFFIX)))
-}
-
-fn find_nu_on_path(path: Option<&str>) -> Option<PathBuf> {
     let here = std::env::current_exe().and_then(std::fs::canonicalize).ok();
     let name = format!("nu{}", std::env::consts::EXE_SUFFIX);
     let raw = path
@@ -240,6 +244,7 @@ fn find_nu_on_path(path: Option<&str>) -> Option<PathBuf> {
             let nushell = target.file_stem() == Some(OsStr::new("nu"));
             target.is_file() && nushell && Some(&target) != here.as_ref() && !mises(&target)
         })
+        .unwrap_or_else(|| PathBuf::from(name))
 }
 
 /// Whether a program is a wrapper or shim of mise's that no link gives away.
