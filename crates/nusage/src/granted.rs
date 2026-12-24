@@ -10,15 +10,15 @@
 
 use std::path::{Path, PathBuf};
 
-use nusage_spec::{Diagnostic, SpecContext, Texts};
+use nusage_spec::{Diagnostic, Texts};
 
 use crate::calls::place_in_tree;
-use crate::mise_host::{discovery_dir, granted_tasks};
+use crate::mise_host::{Resolver, discovery_dir};
 
 /// What is wrong with the parameters of the script or the tree of scripts at `target`.
 ///
 /// A check doesn't need Mise: without it there are no tasks, and if it can't list them, as with a config that is not trusted, a warning says so.
-pub(crate) fn check(target: &Path) -> Vec<Diagnostic> {
+pub(crate) fn check_with_host(target: &Path, host: &mut Resolver) -> Vec<Diagnostic> {
     let script = if target.is_dir() {
         target.join("mod.nu")
     } else {
@@ -28,7 +28,7 @@ pub(crate) fn check(target: &Path) -> Vec<Diagnostic> {
     let Ok((root, path)) = place_in_tree(&script) else {
         return Vec::new();
     };
-    let Ok(assembled) = nusage_spec::declare_in(&root, &Texts::new(), &SpecContext::default())
+    let Ok((assembled, _, _)) = crate::declare_with_mise(&root, &path, &Texts::new(), None, host)
     else {
         return Vec::new();
     };
@@ -37,7 +37,7 @@ pub(crate) fn check(target: &Path) -> Vec<Diagnostic> {
     if parameters.is_empty() {
         return Vec::new();
     }
-    let tasks = match granted_tasks(&discovery_dir(target)) {
+    let tasks = match host.granted_tasks(&discovery_dir(target)) {
         Ok(tasks) => tasks,
         Err(why) => {
             eprintln!(

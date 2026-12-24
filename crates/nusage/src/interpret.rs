@@ -93,7 +93,7 @@ fn route_with_host(
     texts: &Texts,
     host: &mut crate::mise_host::Resolver,
 ) -> Result<(Parsed, PathBuf, Option<Selected>), Diagnostic> {
-    let (root, path) = crate::calls::place_in_tree(script)?;
+    let (root, path) = crate::calls::place_in_tree_in(script, texts)?;
     let mut route =
         crate::route::select_with_host(&root, &path, args, texts, context, run_choices, host)?
             .for_binding();

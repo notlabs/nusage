@@ -1,30 +1,28 @@
 name: build
 
-# Builds nusage for one platform at a version's tag and publishes it. Each platform has its own
-# series of releases, so none waits for another, and each installs the newest version built for
-# it. Linux x86_64 has the version's own release, `v0.3.0`, and the others have one named after
-# the platform, as in `windows-x64/v0.3.0`. `share/nusage.toml` lists the series.
+# Builds nusage for one platform and publishes it. Each platform has its own series of releases,
+# so none waits for another, and each installs the newest version built for it. Linux x86_64 has
+# the version's own release, `v0.3.0`, and the others have one named after the platform, as in
+# `windows-x64/v0.3.0`. `share/nusage.toml` lists the series.
 #
-# release.yml starts this for the platforms of a new version. To build one for another platform:
-# `gh workflow run build --ref v0.3.0 -f platform=windows-x64`
+# It runs at the tag of the release it makes. An attestation names the tag of its run, and Mise
+# only installs an archive if that is the tag of the archive's release.
 #
-# It runs at the tag, so the source that an attestation names is the one that was built. What
-# is published is built from the checkout alone, with no cache.
-run-name: ${{ inputs.platform }} ${{ github.ref_name }}
+# release.yml tags the platforms of a new version and starts this for each. To build a version
+# for another platform:
+# `git push origin 'v0.3.0^{}:refs/tags/windows-x64/v0.3.0'`
+# `gh workflow run build --ref windows-x64/v0.3.0`
+#
+# What is published is built from the checkout alone, with no cache.
+run-name: ${{ github.ref_name }}
 
 on:
   workflow_dispatch:
-    inputs:
-      platform:
-        description: The platform to build for, by mise's name for it
-        type: choice
-        required: true
-        options: [linux-x64, linux-arm64, macos-arm64, macos-x64, windows-x64]
 
 permissions: {}
 
 concurrency:
-  group: build-${{ inputs.platform }}-${{ github.ref }}
+  group: build-${{ github.ref }}
 
 env:
   MBX_DISABLE: "1"
@@ -35,16 +33,13 @@ env:
   NUSAGE_GRAPH_ACTIVE: "1"
 
 jobs:
-  # The release, as a draft, and its tag. They come before the build, which can wait hours for a
-  # runner: GitHub refuses the workflow's token a tag on a commit whose workflows main has since
-  # changed.
+  # The release, as a draft.
   draft:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: write
     outputs:
-      tag: ${{ steps.draft.outputs.tag }}
       version: ${{ steps.draft.outputs.version }}
       prerelease: ${{ steps.draft.outputs.prerelease }}
       os: ${{ steps.draft.outputs.os }}
@@ -54,38 +49,35 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          PLATFORM: ${{ inputs.platform }}
         run: |
-          if [[ $GITHUB_REF != refs/tags/v* ]]; then
-            echo "::error::$GITHUB_REF is not the tag of a version. Start this with --ref v<version>."
+          if [[ ! $GITHUB_REF =~ ^refs/tags/(([^/]+)/)?v([0-9][^/]*)$ ]]; then
+            echo "::error::$GITHUB_REF is not the tag of a version. Start this with --ref v<version> or <platform>/v<version>."
             exit 1
           fi
-          case $PLATFORM in
+          tag=$GITHUB_REF_NAME
+          platform=${BASH_REMATCH[2]:-linux-x64}
+          version=${BASH_REMATCH[3]}
+          case $platform in
             linux-x64) os=ubuntu-latest target=x86_64-unknown-linux-gnu ;;
             linux-arm64) os=ubuntu-24.04-arm target=aarch64-unknown-linux-gnu ;;
             macos-arm64) os=macos-15 target=aarch64-apple-darwin ;;
             macos-x64) os=macos-15 target=x86_64-apple-darwin ;;
             windows-x64) os=windows-latest target=x86_64-pc-windows-msvc ;;
+            *)
+              echo "::error::nusage isn't built for $platform"
+              exit 1
+              ;;
           esac
-          version=${GITHUB_REF_NAME#v}
           prerelease=false
           if [[ $version == *-* ]]; then prerelease=true; fi
-          tag=$GITHUB_REF_NAME
-          if [ "$PLATFORM" != linux-x64 ]; then
-            tag=$PLATFORM/$GITHUB_REF_NAME
-            # A rerun finds the tag and the release it made before, and builds again.
-            if ! gh api "repos/$GH_REPO/git/ref/tags/$tag" >/dev/null 2>&1; then
-              gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA"
-            fi
-          fi
-          # release-plz has drafted the release of a version that is not a prerelease.
+          # release-plz has drafted the release of a version that is not a prerelease. A rerun finds
+          # the one it made before, and builds again.
           if ! gh release view "$tag" >/dev/null 2>&1; then
             gh release create "$tag" --verify-tag --draft --prerelease="$prerelease" \
-              --title "$version for $PLATFORM" \
-              --notes "nusage $version for $PLATFORM, built from $GITHUB_SHA."
+              --title "$version for $platform" \
+              --notes "nusage $version for $platform, built from $GITHUB_SHA."
           fi
           {
-            echo "tag=$tag"
             echo "version=$version"
             echo "prerelease=$prerelease"
             echo "os=$os"
@@ -146,7 +138,7 @@ jobs:
           archive: nus-v${{ needs.draft.outputs.version }}-$target
           checksum: sha256
           locked: true
-          ref: refs/tags/${{ needs.draft.outputs.tag }}
+          ref: ${{ github.ref }}
           token: ${{ secrets.GITHUB_TOKEN }}
       # Attestations for a private repository need GitHub Enterprise Cloud.
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -159,7 +151,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.draft.outputs.tag }}
+          TAG: ${{ github.ref_name }}
         run: |
           if [[ $TAG == v* ]]; then
             gh release edit "$TAG" --draft=false

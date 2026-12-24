@@ -749,7 +749,7 @@ fn graceful_cancel_reaps_immediately_without_waiting_out_grace() {
     };
     let Some((_dir, mut cmd)) = project(
         "grace-fast",
-        r#"exec sh -c 'trap "echo bye; exit 0" TERM; echo ready; sleep 20 & wait'"#,
+        r#"exec sh -c 'trap "echo bye; exit 0" TERM; sh -c "echo ready; exec sleep 20" & wait'"#,
     ) else {
         return;
     };
@@ -789,6 +789,71 @@ fn graceful_cancel_reaps_immediately_without_waiting_out_grace() {
     );
     assert_eq!(finished["output_incomplete"], false);
     assert_eq!(finished["failure"]["output_incomplete"], false);
+    let out_text = String::from_utf8(stream(&rest, "stdout")).unwrap();
+    assert!(out_text.contains("bye"), "{out_text:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn graceful_cancel_lets_one_shot_trap_child_finish_cleanup() {
+    use nix::{
+        sys::signal::{Signal, kill},
+        unistd::Pid,
+    };
+    use std::{
+        io::{BufRead, BufReader},
+        time::{Duration, Instant},
+    };
+    // A descendant whose SIGTERM handler resets to the default disposition (`trap - TERM`)
+    // and runs an unshielded cleanup command must finish within the grace period.
+    let Some((dir, mut cmd)) = project(
+        "grace-one-shot-cleanup",
+        r#"exec sh -c 'sh ./worker.sh </dev/null >/dev/null 2>&1 & while [ ! -f worker.ready ]; do sleep 0.01; done; trap "echo bye; exit 0" TERM; sh -c "echo ready; exec sleep 20" & wait'"#,
+    ) else {
+        return;
+    };
+    fs::write(
+        dir.path().join("worker.sh"),
+        "trap 'trap - TERM; sleep 0.3; echo cleaned > cleaned.txt; exit 0' TERM\nsh -c ': > worker.ready; exec sleep 20' &\nwait\n",
+    )
+    .unwrap();
+    let mut child = cmd
+        .args(["--grace-ms", "4000", "--timeout-ms", "15000", "run.nu"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap());
+    assert_eq!(reader.next().unwrap()["event"], "started");
+    let first_out = reader.next().unwrap();
+    assert_eq!(first_out["event"], "stdout", "{first_out}");
+
+    let before = Instant::now();
+    kill(Pid::from_raw(child.id() as i32), Signal::SIGTERM).unwrap();
+    let rest: Vec<Value> = reader.collect();
+    let elapsed = before.elapsed();
+    assert_eq!(child.wait().unwrap().code(), Some(143));
+
+    assert_eq!(
+        fs::read_to_string(dir.path().join("cleaned.txt"))
+            .unwrap_or_default()
+            .trim(),
+        "cleaned",
+        "child with one-shot SIGTERM handler must finish cleanup within the grace period"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(250),
+        "observer ended before child finished cleanup: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(2500),
+        "observer waited out full grace period after child finished cleanup: {elapsed:?}"
+    );
+    let finished = rest.last().unwrap();
+    assert_eq!(finished["event"], "finished");
+    assert_eq!(finished["reason"], "terminate");
+    assert!(finished["signal"].is_null(), "{finished}");
     let out_text = String::from_utf8(stream(&rest, "stdout")).unwrap();
     assert!(out_text.contains("bye"), "{out_text:?}");
 }

@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Put a step of a script in the trace with `with-span "jj log" { jj log }`.
 - A generated HTTP client passes the trace in `TRACEPARENT` on to the service, in the `traceparent` header. Generate the client again to get this and its spans. Set `OTEL_PROPAGATORS=none` to leave the header out.
 - `nus check` finds a flag or argument whose `env=` names a secret that a task gets in `mise.toml`. It lists the Mise tasks for that, once, and only if a parameter has an `env=`.
+- Set `nusage_prerelease = "true"` in the `[vars]` of a Mise config that includes `share/nusage.toml` to install `-dev` prereleases too.
 - Scripts get the typed commands of an installed package without naming its module in `NUS_MODULES`. A package is a program and its Nushell module, released with Packslip for Mise. The first is `jj`.
 
 ### Changed
@@ -53,6 +54,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When the output of `mise run` doesn't fit its schema, the caught error says what is wrong, instead of only printing it.
 - Input piped to `mise run` in a script reaches the task.
 - Scripts no longer search `PATH` for the plugin, which was slow under WSL.
+- A script beside or below a plain Nushell `mod.nu` runs and passes `nus check` instead of failing with a missing-shebang error.
+- `nus check` resolves `#MISE extends` templates and Mise task types when no `--context-json` is supplied, instead of rejecting them as unresolved.
+- `nus plan` no longer runs the `mount` command of a script that the planned one calls.
 - In the plugin, `nus ws recv`, `nus rpc events` and `nus rpc wait-event` accept their number flags, such as `--count` and `--limit`. They used to fail with "Can't convert to int".
 - On Windows, `nus` and `nus observe` pass on the exit code of a script unchanged. A crash, such as an access violation, used to count as a success with exit code 0, and every code above 255 became 255.
 - On Windows, `nus observe` ends when the script does, as on Linux. It used to wait for every program that the script left running. Those keep running now. A timeout, Ctrl-C and ending the observer still stop everything that the script started.

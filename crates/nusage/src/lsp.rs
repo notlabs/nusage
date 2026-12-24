@@ -261,6 +261,7 @@ fn run_editor_work(work: Box<EditorWork>) -> CompletedWork {
             early_to_editor,
         } => {
             let mut cache_guard = cache.lock().expect("analysis cache");
+            let offline = crate::SpecContext::default();
             let primary_out = primary.map(|target| {
                 let analysis = prelude::analyze_with_cache(
                     &target.path,
@@ -268,7 +269,7 @@ fn run_editor_work(work: Box<EditorWork>) -> CompletedWork {
                     &texts,
                     &specs,
                     None,
-                    None,
+                    Some(&offline),
                     Some(&mut cache_guard),
                 )
                 .ok();
@@ -288,7 +289,7 @@ fn run_editor_work(work: Box<EditorWork>) -> CompletedWork {
                     &texts,
                     &specs,
                     None,
-                    None,
+                    Some(&offline),
                     Some(&mut cache_guard),
                 )
                 .ok();
@@ -2223,7 +2224,7 @@ mod tests {
     #[test]
     fn semantic_tokens_range_delta_and_pull_diagnostics_filter_line_0() {
         let mut state = State::default();
-        let path = PathBuf::from("/tmp/nusage-lsp-tokens.nu");
+        let path = std::env::temp_dir().join("nusage-lsp-tokens.nu");
         let uri = file_uri(&path);
         let src = "#!/usr/bin/env nus\n#USAGE arg \"<x>\"\n$usage.args.x\n";
 
@@ -2416,7 +2417,7 @@ mod tests {
             nu_supports_pull_diagnostics: true,
             ..State::default()
         };
-        let path = PathBuf::from("/tmp/nusage-lsp-diag-baseline.nu");
+        let path = std::env::temp_dir().join("nusage-lsp-diag-baseline.nu");
         let uri = file_uri(&path);
         let src = "#!/usr/bin/env nus\n#USAGE arg \"<x>\"\n$usage.args.x\n";
 

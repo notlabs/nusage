@@ -664,7 +664,7 @@ pub(super) fn compute_dot_completion(
         }
 
         // Fallback: header changed or no cached handler views yet; call `crate::declared` ONLY for this single owning root.
-        let Ok((base, path)) = crate::calls::place_in_tree(&candidate.root_path) else {
+        let Ok((base, path)) = crate::calls::place_in_tree_in(&candidate.root_path, &texts) else {
             continue;
         };
         let mut views = Vec::new();
@@ -672,7 +672,7 @@ pub(super) fn compute_dot_completion(
             &base,
             &path,
             &texts,
-            &crate::SpecContext::default(),
+            Some(&crate::SpecContext::default()),
             &mut views,
         );
         if let Some(items) = complete(views.iter(), &doc_view, offset, true, encoding) {

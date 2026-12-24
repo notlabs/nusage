@@ -29,7 +29,7 @@ fn branch_resume_plan_and_submit_only_after_rechecking() {
 #USAGE arg "<name>"
 #USAGE flag (int)"--times <n>" default="1"
 #USAGE flag "--theme <theme>" env="NUS_REPORT_THEME"
-$usage.args.name | save --raw --append "{}"
+$usage.args.name | save --raw --append '{}'
 "#,
         dir.join("effect").display()
     );

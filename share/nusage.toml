@@ -1,6 +1,8 @@
 # After changing this release, run `mise run usage:sync` to refresh both Cargo locks and Mise.
 [vars]
 nusage_usage_version = "7.6.0"
+# A config that includes this file can set it to "true" to get `-dev` prereleases too.
+nusage_prerelease = "false"
 
 # The released nusage, with what it runs: `nus nu` and the language server start `nu`, and
 # a generated module's completions run `usage`. Releases ship both `nus` and
@@ -8,11 +10,11 @@ nusage_usage_version = "7.6.0"
 # Each platform has its own series of releases, and gets the newest version built for it.
 [tools]
 "github:notlabs/nusage" = [
-  { version = "latest", version_prefix = "v", os = ["linux/x64"] },
-  { version = "latest", version_prefix = "linux-arm64/v", os = ["linux/arm64"] },
-  { version = "latest", version_prefix = "macos-arm64/v", os = ["macos/arm64"] },
-  { version = "latest", version_prefix = "macos-x64/v", os = ["macos/x64"] },
-  { version = "latest", version_prefix = "windows-x64/v", os = ["windows/x64"] },
+  { version = "latest", version_prefix = "v", prerelease = "{{ vars.nusage_prerelease }}", os = ["linux/x64"] },
+  { version = "latest", version_prefix = "linux-arm64/v", prerelease = "{{ vars.nusage_prerelease }}", os = ["linux/arm64"] },
+  { version = "latest", version_prefix = "macos-arm64/v", prerelease = "{{ vars.nusage_prerelease }}", os = ["macos/arm64"] },
+  { version = "latest", version_prefix = "macos-x64/v", prerelease = "{{ vars.nusage_prerelease }}", os = ["macos/x64"] },
+  { version = "latest", version_prefix = "windows-x64/v", prerelease = "{{ vars.nusage_prerelease }}", os = ["windows/x64"] },
 ]
 nu = "0.118.0"
 usage = "{{ vars.nusage_usage_version }}"

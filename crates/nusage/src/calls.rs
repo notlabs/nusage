@@ -159,7 +159,7 @@ fn entry_fingerprint(
     }
     let mut files = BTreeSet::new();
     if root.is_dir() {
-        collect_tree_files(root, &mut files);
+        collect_tree_files(root, texts, &mut files);
         for open_path in texts.keys() {
             if open_path.starts_with(root) {
                 files.insert(open_path.clone());
@@ -255,7 +255,7 @@ fn collect_route_dependencies(
     deps
 }
 
-fn collect_tree_files(dir: &Path, out: &mut BTreeSet<PathBuf>) {
+fn collect_tree_files(dir: &Path, texts: &Texts, out: &mut BTreeSet<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -266,8 +266,8 @@ fn collect_tree_files(dir: &Path, out: &mut BTreeSet<PathBuf>) {
             if name.ends_with(".nu") || name.ends_with(".usage.kdl") {
                 out.insert(path);
             }
-        } else if path.is_dir() && path.join("mod.nu").is_file() {
-            collect_tree_files(&path, out);
+        } else if path.is_dir() && is_command_tree_in(&path, texts) {
+            collect_tree_files(&path, texts, out);
         }
     }
 }
@@ -346,10 +346,11 @@ pub fn scan_with_options(
         None => nusage_nu::script_calls(source, path),
     };
     let mut host = crate::mise_host::Resolver::default();
-    scan_from_calls(path, source, &parsed, texts, facts, &mut host, cache)
+    scan_from_calls(path, source, &parsed, texts, facts, &mut host, cache, true)
 }
 
 /// Scans script calls in `path`, reusing already-parsed [`ScriptCall`]s, a shared [`crate::mise_host::Resolver`], and an optional [`CallsCache`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn scan_from_calls(
     path: &Path,
     source: &str,
@@ -358,6 +359,7 @@ pub(crate) fn scan_from_calls(
     facts: Option<&SpecContext>,
     host: &mut crate::mise_host::Resolver,
     mut cache: Option<&mut CallsCache>,
+    allow_mounts: bool,
 ) -> Calls {
     let mut calls = Calls::default();
     let dir = path.parent().unwrap_or(Path::new(""));
@@ -407,7 +409,15 @@ pub(crate) fn scan_from_calls(
         let has_leading_flag = trailing
             .first()
             .is_some_and(|word| word.starts_with('-') && word != "-");
-        match commands_of(&target, &trailing, texts, facts, host, cache.as_deref_mut()) {
+        match commands_of(
+            &target,
+            &trailing,
+            texts,
+            facts,
+            host,
+            cache.as_deref_mut(),
+            allow_mounts,
+        ) {
             Ok((commands, deps)) => {
                 calls.dependencies.extend(deps);
                 let has_subcommand = commands.iter().any(|(subwords, _)| !subwords.is_empty());
@@ -506,25 +516,22 @@ fn resolve(dir: &Path, word: &str) -> PathBuf {
     out
 }
 
+pub(crate) use nusage_spec::is_command_tree_in;
+pub use nusage_spec::names_nusage;
+
 /// Whether the file is a script run by nusage: its shebang names it.
 pub fn is_nusage_script(path: &Path) -> bool {
     std::fs::read_to_string(path).is_ok_and(|source| names_nusage(&source))
 }
 
-/// A plain module may implement a command declared in its parent.
-pub(crate) fn has_script_parent(path: &Path) -> bool {
-    path.parent()
-        .is_some_and(|dir| is_nusage_script(&dir.join("mod.nu")))
+/// [`is_command_tree_in`], reading from disk.
+pub(crate) fn is_command_tree(dir: &Path) -> bool {
+    is_command_tree_in(dir, &Texts::new())
 }
 
-/// Whether a script's text opens with a shebang naming nusage.
-pub fn names_nusage(source: &str) -> bool {
-    source.lines().next().is_some_and(|line| {
-        line.strip_prefix("#!").is_some_and(|line| {
-            line.split_whitespace()
-                .any(|word| word == "nus" || word.ends_with("/nus"))
-        })
-    })
+/// A plain module may implement a command declared in its parent.
+pub(crate) fn has_script_parent(path: &Path) -> bool {
+    path.parent().is_some_and(is_command_tree)
 }
 
 /// [`is_nusage_script`], for the text `texts` holds for the file when it holds one.
@@ -536,7 +543,7 @@ fn runs_with_nusage(path: &Path, texts: &Texts) -> bool {
 }
 
 /// The command the script is in its tree, and the commands below it, each with the words that select it after the script, plus tracked dependency paths (sidecars, included `.kdl` files, and re-exported handler files).
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn commands_of(
     script: &Path,
     trailing: &[String],
@@ -544,8 +551,9 @@ fn commands_of(
     facts: Option<&SpecContext>,
     host: &mut crate::mise_host::Resolver,
     cache: Option<&mut CallsCache>,
+    allow_mounts: bool,
 ) -> Result<(Vec<(Vec<String>, Command)>, BTreeSet<PathBuf>), Diagnostic> {
-    let (root, path) = place_in_tree(script)?;
+    let (root, path) = place_in_tree_in(script, texts)?;
     let can_cache = facts.is_none_or(|f| {
         f.usage_env.is_none()
             && f.mount_outputs.is_empty()
@@ -573,6 +581,9 @@ fn commands_of(
     let prefix = extract_subcommand_prefix(&root, &path, trailing, texts, facts);
     let mut route =
         crate::route::select_with_host(&root, &path, &prefix, texts, facts, facts.is_none(), host)?;
+    if !allow_mounts {
+        route.offline_mounts();
+    }
     let mut views = Vec::new();
     let tree = route.shadows(texts, &mut views)?;
     let dependencies = collect_route_dependencies(&route, &tree, &views, texts);
@@ -723,17 +734,25 @@ fn flag_takes_value(
     false
 }
 
-/// Where the script stands: the root of the tree it belongs to and its path in it, or the script itself and the root path when no `mod.nu` lies beside it.
-/// The tree's root is the outermost directory that has a `mod.nu` in each directory down to the script's.
+/// Where the script stands: the root of the tree it belongs to and its path in it, or the script itself and the root path when no command-tree `mod.nu` lies beside it.
+/// The tree's root is the outermost directory that forms a command tree in each directory down to the script's.
 pub fn place_in_tree(script: &Path) -> Result<(PathBuf, CommandPath), Diagnostic> {
+    place_in_tree_in(script, &Texts::new())
+}
+
+/// [`place_in_tree`], reading unsaved editor buffers from `texts` when present.
+pub(crate) fn place_in_tree_in(
+    script: &Path,
+    texts: &Texts,
+) -> Result<(PathBuf, CommandPath), Diagnostic> {
     let script = std::path::absolute(script)
         .map_err(|err| Diagnostic::new(script, format!("cannot resolve: {err}")))?;
-    let Some(mut dir) = script.parent().filter(|dir| dir.join("mod.nu").is_file()) else {
+    let Some(mut dir) = script.parent().filter(|dir| is_command_tree_in(dir, texts)) else {
         return Ok((script, CommandPath::root()));
     };
     while let Some(parent) = dir
         .parent()
-        .filter(|parent| parent.join("mod.nu").is_file())
+        .filter(|parent| is_command_tree_in(parent, texts))
     {
         dir = parent;
     }
@@ -900,10 +919,12 @@ pub fn script_body(command: &Command, paths: Paths, texts: &Texts) -> Result<Vec
     Writer::new(paths, texts, None, None, &mut host, None, None).body(command)
 }
 
-/// Whether definitions are written to run, or for a plan to read.
+/// Whether definitions are written to run, check, or for a plan to read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Purpose {
     Run,
+    /// A check resolves Mise templates and task types when no explicit context is supplied, but never executes `mount` commands and surfaces findings from nested scripts.
+    Check,
     /// A plan lists what a called script requires. It has no use for the check that the script has it.
     Plan,
 }
@@ -974,7 +995,7 @@ impl<'a> Writer<'a> {
         }
         let mut body = Vec::new();
         let steps = match self.purpose {
-            Purpose::Run => crate::trace::step_definitions(&source),
+            Purpose::Run | Purpose::Check => crate::trace::step_definitions(&source),
             Purpose::Plan => crate::trace::step_outline(&source),
         };
         body.extend(steps.map(|steps| Stmt::Pipeline(vec![Expr::Raw(steps)])));
@@ -1010,13 +1031,14 @@ impl<'a> Writer<'a> {
                 self.facts,
                 self.host,
                 self.cache.as_deref_mut(),
+                self.purpose == Purpose::Run,
             )
         } else {
             Calls::default()
         };
         self.dependencies
             .extend(nested.dependencies.iter().cloned());
-        if self.facts.is_some()
+        if (self.facts.is_some() || self.purpose == Purpose::Check)
             && let Some(finding) = nested.findings.first()
         {
             return Err(Unwritten::Syntax(SyntaxError(format!(
@@ -1106,7 +1128,7 @@ impl<'a> Writer<'a> {
             Paths::Absolute => crate::script_contract::SchemaRunner::runtime(),
             Paths::From(_) => crate::script_contract::SchemaRunner::Portable,
         };
-        if self.purpose == Purpose::Run {
+        if matches!(self.purpose, Purpose::Run | Purpose::Check) {
             body.splice(0..0, crate::script_contract::requirement_stmts(command));
         }
         let (input_capture, input_check, input_var) =
@@ -1226,10 +1248,12 @@ mod tests {
     #[test]
     fn paths_are_the_callers() {
         let dir = Path::new("/a/b");
-        assert_eq!(resolve(dir, "./x.nu"), Path::new("/a/b/x.nu"));
-        assert_eq!(resolve(dir, "x.nu"), Path::new("/a/b/x.nu"));
-        assert_eq!(resolve(dir, "../c/./x.nu"), Path::new("/a/c/x.nu"));
-        assert_eq!(resolve(dir, "/d/x.nu"), Path::new("/d/x.nu"));
+        // On Windows, with the drive.
+        let absolute = |path| std::path::absolute(path).unwrap();
+        assert_eq!(resolve(dir, "./x.nu"), absolute("/a/b/x.nu"));
+        assert_eq!(resolve(dir, "x.nu"), absolute("/a/b/x.nu"));
+        assert_eq!(resolve(dir, "../c/./x.nu"), absolute("/a/c/x.nu"));
+        assert_eq!(resolve(dir, "/d/x.nu"), absolute("/d/x.nu"));
     }
 
     #[test]
@@ -1349,7 +1373,7 @@ mod tests {
         // `a.nu`'s own `./b.nu` is its sibling, defined where only its run sees it.
         let inner = format!(
             "def \"./b.nu\" [] {{ let usage = {{ cmd: [] args: {{}} flags: {{}} }}; $in | run {:?} }}",
-            dir.join("a/b.nu").to_string_lossy()
+            dir.join("a").join("b.nu").to_string_lossy()
         );
         assert!(a.contains(&inner), "{a}");
         std::fs::remove_dir_all(dir).unwrap();
@@ -1641,6 +1665,40 @@ mod tests {
             cache.commands.is_empty(),
             "invalidate_path on dependency must prune dependent cache entry"
         );
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn command_tree_predicate_distinguishes_plain_mod_nu_from_trees() {
+        let dir = scripts(&[
+            ("plain/mod.nu", "export def greet [] { \"hi\" }\n"),
+            ("plain/script.nu", "#!/usr/bin/env nus\n\"hi\"\n"),
+            (
+                "nu_shebang/mod.nu",
+                "#!/usr/bin/env nu\nexport def f [] { 1 }\n",
+            ),
+            ("nus_shebang/mod.nu", "#!/usr/bin/env nus\n"),
+            ("sidecar/mod.nu", "export def f [] { 1 }\n"),
+            ("sidecar/.mod.nu.usage.kdl", "subcommand_required #true\n"),
+            ("missing_shebang/mod.nu", "#USAGE flag \"--loud\"\n"),
+        ]);
+        assert!(!is_command_tree(&dir.join("plain")));
+        assert!(!is_command_tree(&dir.join("nu_shebang")));
+        assert!(is_command_tree(&dir.join("nus_shebang")));
+        assert!(is_command_tree(&dir.join("sidecar")));
+        assert!(is_command_tree(&dir.join("missing_shebang")));
+
+        let (root, path) = place_in_tree(&dir.join("plain/script.nu")).unwrap();
+        assert_eq!(root, dir.join("plain/script.nu"));
+        assert_eq!(path, CommandPath::root());
+
+        // Unsaved editor text turning a plain `mod.nu` into a tree is honored by `place_in_tree_in`.
+        let mut texts = Texts::new();
+        texts.insert(dir.join("plain/mod.nu"), "#!/usr/bin/env nus\n".into());
+        let (root, path) = place_in_tree_in(&dir.join("plain/script.nu"), &texts).unwrap();
+        assert_eq!(root, dir.join("plain"));
+        assert_eq!(path, CommandPath::root().child("script"));
 
         std::fs::remove_dir_all(dir).unwrap();
     }

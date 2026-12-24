@@ -2135,7 +2135,8 @@ cmd "custom" effect="read" {
         fs::create_dir_all(&dir).unwrap();
 
         let marker = dir.join("mount-ran");
-        let cmd = format!("touch {}", marker.display());
+        // A `\` would start an escape in the spec.
+        let cmd = format!("touch {}", marker.display()).replace('\\', "/");
         let kdl_spec = dir.join("mounted.usage.kdl");
         fs::write(
             &kdl_spec,
