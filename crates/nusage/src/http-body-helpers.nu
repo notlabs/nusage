@@ -174,7 +174,8 @@ def "nus schema-parts" [
         $rest ++= $part.allOf? | default []
         if $alternatives { $rest ++= ($part.anyOf? | default []) ++ ($part.oneOf? | default []) }
         let ref = $part."$ref"?
-        if $ref != null and $ref not-in $seen {
+        # One to another file or to an anchor is left to the service.
+        if $ref != null and $ref not-in $seen and ($ref == "#" or ($ref | str starts-with "#/")) {
             $seen ++= [$ref]
             let path = $ref
             | split row "/"
@@ -182,11 +183,13 @@ def "nus schema-parts" [
             | url decode
             | str replace --all "~1" "/"
             | str replace --all "~0" "~"
-            $rest ++= [(
-                $path | reduce --fold $root {|key, node|
+            $rest ++= try {
+                [($path | reduce --fold $root {|key, node|
                     match $node { [..] => ($node | get ($key | into int)), _ => ($node | get $key) }
-                }
-            )]
+                })]
+            } catch {
+                []
+            }
         }
     }
     {parts: $parts, seen: $seen}

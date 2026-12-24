@@ -1224,6 +1224,26 @@ fn is_pet(body: &serde_json::Value) -> bool {
     }
 }
 
+/// The generator refuses such a reference only where it reads one, which isn't in `patternProperties`.
+#[test]
+fn a_reference_that_cannot_be_followed_refuses_nothing() {
+    let helpers = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/http-body-helpers.nu");
+    let code = format!(
+        r###"source {}
+for ref in ["#here" "other.json" "#/$defs/None"] {{
+    let schema = {{type: object, patternProperties: {{"^a": {{"$ref": $ref}}}}}}
+    {{a: 1}} | nus checked-body ($schema | to json) | ignore
+}}"###,
+        nuon_string(&helpers.to_string_lossy()),
+    );
+    let Some(output) = run_with("", &[], &code) else {
+        return;
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(stderr, "");
+}
+
 #[test]
 fn help_lists_the_fields_of_the_body() {
     let dir = tempfile::tempdir().unwrap();
