@@ -7,11 +7,18 @@ $env.NUS_MODULES = {
 let dir = mktemp --directory
 # Nothing of the user's: neither their configuration nor their identity.
 $env.JJ_CONFIG = $dir | path join config.toml
-"user = {name = 'Test', email = 'test@example.com'}\n" | save $env.JJ_CONFIG
+# An alias takes the place of a keyword in a template, so the typed commands can't use keywords.
+{
+    user: {name: Test, email: test@example.com}
+    template-aliases: ([name root current_workspace target source path conflict file_type executable]
+        | each {|name| {$name: '"alias"'} } | into record)
+} | to toml | save $env.JJ_CONFIG
 let repo = $dir | path join repo
 ^jj --quiet git init $repo
 ^jj --quiet --repository $repo describe --message "the change"
 "" | save ($repo | path join new.txt)
+# Whatever the user's Git ignores.
+^jj --quiet --repository $repo file track --include-ignored root:new.txt
 "#!/usr/bin/env nus
 let change = jj log --revision '@' | first
 {
@@ -30,6 +37,7 @@ assert equal $called {description: "the change\n", text: "the change", bookmarks
 
 # Two sides that change the same file, and an executable one beside it.
 "" | save run.sh
+^jj --quiet file track --include-ignored run.sh
 ^jj --quiet file chmod x run.sh
 for side in [left right] {
     ^jj --quiet new --message $side 'subject(exact:"the change")'
