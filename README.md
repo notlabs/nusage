@@ -47,10 +47,6 @@ $"hello ($usage.flags.target) from ($mise.task.name)"
 
 Without `-n`, `shell = "nus nu -c"` has Nushell load what `nu -c` loads, its registered plugins among them.
 
-When no Nushell is on PATH and Mise has `nu` configured, `nus` asks Mise to install or locate it before starting Nushell, keeping stdout untouched for `--mcp`, `--lsp` and piped scripts.
-Mise's auto-install settings and config trust apply as usual, and `nus` never trusts a config file on the user's behalf.
-When Mise cannot or may not install it, `nus` exits non-zero and names the missing version and `mise install nu`.
-
 ### Repeated clauses
 
 ```nu

@@ -29,8 +29,7 @@ pub fn serve(args: &[String]) -> io::Result<i32> {
 
 /// Like [`serve`], pre-loading additional `.usage.kdl` spec files into the static error catalog.
 pub fn serve_with_specs(args: &[String], specs: &[PathBuf]) -> io::Result<i32> {
-    let nu_bin = crate::nu::resolve_nu()?;
-    let mut nu = Command::new(nu_bin)
+    let mut nu = Command::new(crate::nu::real_nu())
         .arg("--lsp")
         .args(args)
         .env(crate::nu::SERVING, "1")

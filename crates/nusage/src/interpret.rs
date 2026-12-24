@@ -450,7 +450,7 @@ fn execute(
         );
         return Ok(2);
     }
-    let mut nu = crate::nu::nushell().map_err(|err| Diagnostic::new(diag, err.to_string()))?;
+    let mut nu = crate::nu::nushell();
     let mise = crate::mise_host::task_binding().map_err(|msg| Diagnostic::new(diag, msg))?;
     // Nushell is reached, so the script may `exec` a `nus nu` of its own.
     let mut code = format!("hide-env --ignore-errors {}\n", crate::nu::RAN);
@@ -568,7 +568,14 @@ if ($rows | each {{|row| $row.id }} | uniq | length) != ($rows | length) {{
 }}
 $rows | to nuon"#
     );
-    let nu_bin = crate::nu::resolve_nu_in(cwd, env).map_err(|err| err.to_string())?;
+    let nu_bin = match env.and_then(|vars| {
+        vars.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .map(|(_, v)| v.as_str())
+    }) {
+        Some(path) => crate::nu::real_nu_from_path(Some(path)),
+        None => crate::nu::real_nu(),
+    };
     let mut cmd = Process::new(nu_bin);
     cmd.args(["-n", "-c", &code]);
     if let Some(dir) = cwd {

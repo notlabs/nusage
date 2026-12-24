@@ -51,11 +51,7 @@ impl PluginRegister {
             current_exe.as_deref(),
             path_env.as_deref(),
         )?;
-        let nu_bin = if self.print {
-            crate::nu::real_nu()
-        } else {
-            crate::nu::resolve_nu().map_err(|err| err.to_string())?
-        };
+        let nu_bin = crate::nu::real_nu();
         let argv = registration_argv(&plugin_path, self.plugin_config.as_deref());
 
         if self.print {

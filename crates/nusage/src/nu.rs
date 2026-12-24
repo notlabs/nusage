@@ -3,11 +3,10 @@
 //! An interactive shell has its packages from `nus activate nu`, as overlays that follow the working directory ([`crate::activate`]).
 //! The arguments are read by Nushell's own command line, as a usage spec, so Nushell's flags are told from a script's.
 
-use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use usage::parse::TokenRole;
 
@@ -18,9 +17,6 @@ pub const SERVING: &str = "NUS_LSP";
 /// Should that `nu` lead back here, through a shim or wrapper [`real_nu`] did not see for one, the `nus nu` it reaches is this same process, as a wrapper that execs on unix leaves it, and it stops instead of going round for ever.
 /// A `nu` that Nushell starts in turn is a process of its own, and runs; a script nusage runs has the mark hidden, so it may also `exec` one.
 pub(crate) const RAN: &str = "NUS_NU_PID";
-
-/// Set on Mise processes started while resolving or installing Nushell, so a hook, template, shim, or wrapper that starts `nu` stops instead of calling Mise again.
-const RESOLVING: &str = "NUS_NU_MISE";
 
 /// nusage's layer for kakehashi: the queries it adds, by path under the layer.
 const LAYER: &[(&str, &str)] = &[
@@ -60,7 +56,7 @@ pub fn run(args: &[String]) -> io::Result<i32> {
     };
     match ran {
         Some(code) => Ok(code),
-        None => replace_with(nushell()?.args(args)),
+        None => replace_with(nushell().args(args)),
     }
 }
 
@@ -69,8 +65,6 @@ fn serve(rest: &[String]) -> io::Result<i32> {
     let nusage = std::env::current_exe()?;
     match on_path("kakehashi") {
         Some(kakehashi) => {
-            // Resolve or install Nushell before handing the process over to kakehashi.
-            let _ = resolve_nu()?;
             let config = layer(&nusage, rest)?;
             replace_with(Command::new(kakehashi).arg("--config-file").arg(config))
         }
@@ -78,11 +72,11 @@ fn serve(rest: &[String]) -> io::Result<i32> {
     }
 }
 
-/// The [`resolve_nu`] to become, marked with [`RAN`].
-pub(crate) fn nushell() -> io::Result<Command> {
-    let mut nu = Command::new(resolve_nu()?);
+/// The [`real_nu`] to become, marked with [`RAN`].
+pub(crate) fn nushell() -> Command {
+    let mut nu = Command::new(real_nu());
     nu.env(RAN, std::process::id().to_string());
-    Ok(nu)
+    nu
 }
 
 /// Nushell's own command line, as a usage spec.
@@ -210,304 +204,22 @@ pub fn real_nu() -> PathBuf {
 }
 
 pub(crate) fn real_nu_from_path(path: Option<&str>) -> PathBuf {
-    let raw = path
-        .map(OsString::from)
-        .or_else(|| std::env::var_os("PATH"));
-    find_nu_on_path(raw.as_deref()).unwrap_or_else(|| PathBuf::from(nu_exe_name()))
-}
-
-/// The `nu` to run, asking Mise to locate or install a configured `nu` when none is on PATH.
-/// When a real Nushell is already on PATH, Mise is never started.
-/// Without Mise, or without `nu` in Mise's configuration, this falls back to the bare `nu` name so callers keep their existing errors and behaviour.
-pub(crate) fn resolve_nu() -> io::Result<PathBuf> {
-    resolve_nu_in(None, None)
-}
-
-/// [`resolve_nu`], in an explicit working directory and environment when supplied.
-pub(crate) fn resolve_nu_in(
-    cwd: Option<&Path>,
-    env: Option<&BTreeMap<String, String>>,
-) -> io::Result<PathBuf> {
-    let path_env = match env {
-        Some(vars) => vars
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
-            .map(|(_, v)| OsString::from(v)),
-        None => std::env::var_os("PATH"),
-    };
-    if let Some(found) = find_nu_on_path(path_env.as_deref()) {
-        return Ok(found);
-    }
-    let resolving = match env {
-        Some(vars) => vars
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(RESOLVING))
-            .is_some_and(|(_, v)| !v.is_empty()),
-        None => std::env::var_os(RESOLVING).is_some_and(|v| !v.is_empty()),
-    };
-    if resolving {
-        return Err(io::Error::other(
-            "Nushell is not installed yet while Mise is resolving `nu`",
-        ));
-    }
-    let Some(mise) = on_path_in("mise", path_env.as_deref()) else {
-        return Ok(PathBuf::from(nu_exe_name()));
-    };
-    resolve_nu_via_mise(&mise, cwd, env)
-}
-
-fn nu_exe_name() -> String {
-    format!("nu{}", std::env::consts::EXE_SUFFIX)
-}
-
-fn is_real_nu(candidate: &Path, here: Option<&Path>) -> bool {
-    let Ok(target) = std::fs::canonicalize(candidate) else {
-        return false;
-    };
-    let nushell = target.file_stem().is_some_and(|stem| {
-        if cfg!(windows) {
-            stem.eq_ignore_ascii_case("nu")
-        } else {
-            stem == OsStr::new("nu")
-        }
-    });
-    target.is_file() && nushell && Some(target.as_path()) != here && !mises(&target)
-}
-
-fn find_nu_on_path(path: Option<&OsStr>) -> Option<PathBuf> {
     let here = std::env::current_exe().and_then(std::fs::canonicalize).ok();
-    let name = nu_exe_name();
-    path.into_iter()
+    let name = format!("nu{}", std::env::consts::EXE_SUFFIX);
+    let raw = path
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"));
+    raw.iter()
         .flat_map(std::env::split_paths)
         .map(|dir| dir.join(&name))
-        .find(|candidate| is_real_nu(candidate, here.as_deref()))
-}
-
-#[derive(serde::Deserialize)]
-struct MiseStatus {
-    #[serde(default)]
-    config_files: Vec<MiseConfigFile>,
-    #[serde(default)]
-    tools: Vec<MiseStatusTool>,
-}
-
-#[derive(serde::Deserialize)]
-struct MiseConfigFile {
-    #[serde(default)]
-    global: bool,
-    #[serde(default)]
-    untrusted: Option<String>,
-}
-
-#[derive(serde::Deserialize)]
-struct MiseStatusTool {
-    name: String,
-    #[serde(default)]
-    request: String,
-    #[serde(default)]
-    version: String,
-    #[serde(default)]
-    installed: bool,
-}
-
-fn mise_command(
-    mise: &Path,
-    cwd: Option<&Path>,
-    env: Option<&BTreeMap<String, String>>,
-) -> Command {
-    let mut cmd = Command::new(mise);
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    if let Some(vars) = env {
-        cmd.env_clear().envs(vars);
-    }
-    // Never loop if Mise invokes `nu`, never prompt interactively, never auto-trust via `--yes`, and never consume caller stdin.
-    cmd.env(RESOLVING, "1")
-        .env("MISE_PROMPT", "0")
-        .env("MISE_YES", "0")
-        .stdin(Stdio::null());
-    cmd
-}
-
-fn resolve_nu_via_mise(
-    mise: &Path,
-    cwd: Option<&Path>,
-    env: Option<&BTreeMap<String, String>>,
-) -> io::Result<PathBuf> {
-    // `mise status --json` is read-only and offline: it reports active tools, installed state, and any untrusted config without trusting anything.
-    let status_out = match mise_command(mise, cwd, env)
-        .args(["status", "--json"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-    {
-        Ok(out) => out,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Ok(PathBuf::from(nu_exe_name()));
-        }
-        Err(err) => return Err(io::Error::other(format!("cannot run `mise`: {err}"))),
-    };
-    if !status_out.status.success() {
-        let detail = concise_mise_error(&status_out.stderr);
-        return Err(io::Error::other(if detail.is_empty() {
-            format!("`mise status --json` failed ({})", status_out.status)
-        } else {
-            detail
-        }));
-    }
-    let status: MiseStatus = serde_json::from_slice(&status_out.stdout)
-        .map_err(|err| io::Error::other(format!("invalid `mise status --json` output: {err}")))?;
-    if let Some(untrusted) = status
-        .config_files
-        .iter()
-        .find_map(|file| file.untrusted.as_deref())
-    {
-        return Err(io::Error::other(untrusted));
-    }
-    let Some(tool) = status.tools.iter().find(|tool| tool.name == "nu") else {
-        return Ok(PathBuf::from(nu_exe_name()));
-    };
-    let version = if !tool.version.is_empty() {
-        tool.version.as_str()
-    } else if !tool.request.is_empty() {
-        tool.request.as_str()
-    } else {
-        "nu"
-    };
-    if tool.installed {
-        return mise_which_nu(mise, cwd, env, version);
-    }
-
-    // `mise exec` honors `auto_install`, `exec_auto_install`, and `auto_install_disable_tools` natively, but not `not_found_auto_install`, which governs shims and command wrappers.
-    if not_found_auto_install_disabled(mise, cwd, env) {
-        return Err(io::Error::other(format!(
-            "Nushell {version} is configured in Mise but not installed, and Mise auto-install is disabled (`not_found_auto_install = false`); run `mise install nu`"
-        )));
-    }
-
-    // `mise exec` implicitly records trust for every non-global config directory it loads, even plain `[tools]` files that `mise status` reports as loaded.
-    // When a project config is not already trusted, run in safe mode so Mise never trusts a config on the user's behalf.
-    let has_project_config = status.config_files.iter().any(|file| !file.global);
-    let safe_mode = has_project_config && has_untrusted_config(mise, cwd, env);
-    let mut exec = mise_command(mise, cwd, env);
-    if safe_mode {
-        exec.env("MISE_SAFE", "1");
-    }
-    let out = exec
-        .args(["exec", "--no-deps", "nu", "--"])
-        .arg(mise)
-        .args(["which", "nu"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .output()
-        .map_err(|err| {
-            io::Error::other(format!(
-                "Nushell {version} is configured in Mise but `mise exec` could not start ({err}); run `mise install nu`"
-            ))
-        })?;
-    if !out.status.success() {
-        return Err(io::Error::other(format!(
-            "Nushell {version} is configured in Mise but could not be installed; run `mise install nu`"
-        )));
-    }
-    validate_mise_nu_path(&out.stdout, version)
-}
-
-fn not_found_auto_install_disabled(
-    mise: &Path,
-    cwd: Option<&Path>,
-    env: Option<&BTreeMap<String, String>>,
-) -> bool {
-    let Ok(out) = mise_command(mise, cwd, env)
-        .args(["settings", "get", "not_found_auto_install"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-    else {
-        return false;
-    };
-    out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "false"
-}
-
-fn has_untrusted_config(
-    mise: &Path,
-    cwd: Option<&Path>,
-    env: Option<&BTreeMap<String, String>>,
-) -> bool {
-    let Ok(out) = mise_command(mise, cwd, env)
-        .args(["trust", "--show"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-    else {
-        return true;
-    };
-    if !out.status.success() {
-        return true;
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .any(|line| !line.ends_with(": trusted"))
-}
-
-fn mise_which_nu(
-    mise: &Path,
-    cwd: Option<&Path>,
-    env: Option<&BTreeMap<String, String>>,
-    version: &str,
-) -> io::Result<PathBuf> {
-    let out = mise_command(mise, cwd, env)
-        .args(["which", "nu"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|err| {
-            io::Error::other(format!(
-                "Nushell {version} is configured in Mise but `mise which nu` could not start ({err}); run `mise install nu`"
-            ))
-        })?;
-    if !out.status.success() {
-        let detail = concise_mise_error(&out.stderr);
-        return Err(io::Error::other(if detail.is_empty() {
-            format!(
-                "Nushell {version} is configured in Mise but `mise which nu` did not find it; run `mise install nu`"
-            )
-        } else {
-            format!(
-                "Nushell {version} is configured in Mise but `mise which nu` failed ({detail}); run `mise install nu`"
-            )
-        }));
-    }
-    validate_mise_nu_path(&out.stdout, version)
-}
-
-fn validate_mise_nu_path(stdout: &[u8], version: &str) -> io::Result<PathBuf> {
-    let path = PathBuf::from(String::from_utf8_lossy(stdout).trim());
-    let here = std::env::current_exe().and_then(std::fs::canonicalize).ok();
-    if is_real_nu(&path, here.as_deref()) {
-        Ok(path)
-    } else {
-        Err(io::Error::other(format!(
-            "Mise resolved `nu` ({version}) to `{}`, which is not a Nushell executable; run `mise install nu`",
-            path.display()
-        )))
-    }
-}
-
-fn concise_mise_error(stderr: &[u8]) -> String {
-    String::from_utf8_lossy(stderr)
-        .lines()
-        .map(str::trim)
-        .filter(|line| {
-            !line.is_empty()
-                && !line.starts_with("mise ERROR Version:")
-                && !line.starts_with("mise ERROR Run with --verbose")
+        .find(|candidate| {
+            let Ok(target) = std::fs::canonicalize(candidate) else {
+                return false;
+            };
+            let nushell = target.file_stem() == Some(OsStr::new("nu"));
+            target.is_file() && nushell && Some(&target) != here.as_ref() && !mises(&target)
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .unwrap_or_else(|| PathBuf::from(name))
 }
 
 /// Whether a program is a wrapper or shim of mise's that no link gives away.
@@ -522,15 +234,12 @@ pub(crate) fn mises(program: &Path) -> bool {
 
 /// A program on PATH.
 fn on_path(program: &str) -> Option<PathBuf> {
-    on_path_in(program, std::env::var_os("PATH").as_deref())
-}
-
-fn on_path_in(program: &str, path: Option<&OsStr>) -> Option<PathBuf> {
     let name = format!("{program}{}", std::env::consts::EXE_SUFFIX);
-    path.into_iter()
+    std::env::var_os("PATH")
+        .iter()
         .flat_map(std::env::split_paths)
         .map(|dir| dir.join(&name))
-        .find(|candidate| crate::plugin_cmd::is_executable_file(candidate))
+        .find(|candidate| candidate.is_file())
 }
 
 /// Write nusage's layer for kakehashi where it can be read, and return its configuration file: the queries that inject a script's header and its `run=` scripts, and the configuration that bridges a script to `nus lsp` with Nushell's other arguments.
@@ -864,25 +573,5 @@ mod tests {
             "{config}"
         );
         assert!(config.contains(r#"searchPaths = [".", "${KAKEHASHI_DATA_DIR}"]"#));
-    }
-
-    #[test]
-    fn mise_error_formatting_drops_version_boilerplate() {
-        let err = concise_mise_error(
-            b"mise ERROR Config files in /proj/mise.toml are not trusted.\nTrust them with `mise trust`.\nmise ERROR Version: 2026.12.16 linux-x64\nmise ERROR Run with --verbose or MISE_VERBOSE=1 for more information\n",
-        );
-        assert!(err.contains("not trusted"), "{err}");
-        assert!(err.contains("mise trust"), "{err}");
-        assert!(!err.contains("Version:"), "{err}");
-        assert!(!err.contains("--verbose"), "{err}");
-    }
-
-    #[test]
-    fn resolving_guard_stops_nested_mise_lookup() {
-        let mut env = BTreeMap::new();
-        env.insert("PATH".to_string(), String::new());
-        env.insert(RESOLVING.to_string(), "1".to_string());
-        let err = resolve_nu_in(None, Some(&env)).unwrap_err();
-        assert!(err.to_string().contains("Mise is resolving"), "{err}");
     }
 }
