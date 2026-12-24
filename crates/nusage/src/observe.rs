@@ -345,6 +345,18 @@ enum Cancellation {
     Timeout,
 }
 
+#[cfg(unix)]
+impl Cancellation {
+    fn signal(self) -> nix::sys::signal::Signal {
+        use nix::sys::signal::Signal;
+        match self {
+            Self::Interrupt => Signal::SIGINT,
+            Self::Terminate | Self::Timeout => Signal::SIGTERM,
+            Self::Hangup => Signal::SIGHUP,
+        }
+    }
+}
+
 const SIGNAL_GRACE: Duration = Duration::from_millis(250);
 const DRAIN_LIMIT: Duration = Duration::from_millis(250);
 const GROUP_PROBE_INTERVAL: Duration = Duration::from_millis(10);
@@ -370,13 +382,15 @@ fn group_exists(_pgid: Option<u32>) -> bool {
 }
 
 #[cfg(unix)]
-fn kill_group(pgid: Option<u32>) {
+fn signal_group(pgid: Option<u32>, signal: nix::sys::signal::Signal) {
     if let Some(pgid) = pgid.and_then(|id| i32::try_from(id).ok()) {
-        let _ = nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(pgid),
-            nix::sys::signal::Signal::SIGKILL,
-        );
+        let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), signal);
     }
+}
+
+#[cfg(unix)]
+fn kill_group(pgid: Option<u32>) {
+    signal_group(pgid, nix::sys::signal::Signal::SIGKILL);
 }
 
 #[cfg(not(unix))]
@@ -568,6 +582,8 @@ async fn forward(
     let mut deadline = pin!(sleep(Duration::ZERO));
     let mut deadline_active = false;
     let mut group_kill_pending = false;
+    #[cfg(unix)]
+    let mut group_resignal: Option<Cancellation> = None;
     let mut group_probe = pin!(sleep(Duration::ZERO));
     let mut stopped = None;
     let (mut out, mut err) = ([0; 8192], [0; 8192]);
@@ -605,6 +621,10 @@ async fn forward(
                 }
                 if cancelled.is_some() && group_exists(pgid) {
                     group_kill_pending = true;
+                    #[cfg(unix)]
+                    {
+                        group_resignal = cancelled;
+                    }
                     if !deadline_active {
                         deadline.set(sleep(options.grace()));
                         deadline_active = true;
@@ -622,9 +642,20 @@ async fn forward(
             }
             _ = &mut group_probe, if group_kill_pending => {
                 if group_exists(pgid) {
+                    // A child forked right as the first signal arrived may still have been before
+                    // `exec` and missed it; re-send the graceful signal once after the leader exits
+                    // so it terminates promptly while children handling the signal keep their grace.
+                    #[cfg(unix)]
+                    if let Some(reason) = group_resignal.take() {
+                        signal_group(pgid, reason.signal());
+                    }
                     group_probe.set(sleep(GROUP_PROBE_INTERVAL));
                 } else {
                     group_kill_pending = false;
+                    #[cfg(unix)]
+                    {
+                        group_resignal = None;
+                    }
                     if drained {
                         deadline_active = false;
                     } else {
@@ -638,7 +669,6 @@ async fn forward(
                 cancelled = Some(reason);
                 #[cfg(unix)]
                 {
-                    use tokio::signal::unix::SignalKind;
                     // A previous wait may have reaped the leader. Avoid sending
                     // a signal to a group ID that could already be reused.
                     if child.id().is_none() {
@@ -650,12 +680,7 @@ async fn forward(
                         }
                         continue;
                     }
-                    let signal = match reason {
-                        Cancellation::Interrupt => SignalKind::interrupt(),
-                        Cancellation::Terminate | Cancellation::Timeout => SignalKind::terminate(),
-                        Cancellation::Hangup => SignalKind::hangup(),
-                    };
-                    if child.signal(signal.as_raw_value()).is_ok() {
+                    if child.signal(reason.signal() as i32).is_ok() {
                         deadline.set(sleep(options.grace()));
                         deadline_active = true;
                         continue;
@@ -670,6 +695,10 @@ async fn forward(
                 if group_kill_pending {
                     kill_group(pgid);
                     group_kill_pending = false;
+                    #[cfg(unix)]
+                    {
+                        group_resignal = None;
+                    }
                     if drained {
                         deadline_active = false;
                     } else {
