@@ -158,31 +158,55 @@ impl RunningBridge {
 /// Tracks last request activity for idle timeout expiry.
 #[derive(Clone)]
 struct ActivityTracker {
-    started: Instant,
-    last_activity_ms: Arc<AtomicU64>,
+    activity: Arc<std::sync::Mutex<Activity>>,
     idle_timeout: Option<Duration>,
     cancel: CancellationToken,
+}
+
+struct Activity {
+    active: usize,
+    last_finished: Instant,
+}
+
+impl Activity {
+    fn idle(&self) -> Duration {
+        if self.active == 0 {
+            self.last_finished.elapsed()
+        } else {
+            Duration::ZERO
+        }
+    }
+}
+
+struct ActiveRequest(Arc<std::sync::Mutex<Activity>>);
+
+impl Drop for ActiveRequest {
+    fn drop(&mut self) {
+        let mut activity = self.0.lock().unwrap();
+        activity.last_finished = Instant::now();
+        activity.active -= 1;
+    }
 }
 
 impl ActivityTracker {
     fn new(idle_timeout: Option<Duration>, cancel: CancellationToken) -> Self {
         Self {
-            started: Instant::now(),
-            last_activity_ms: Arc::new(AtomicU64::new(0)),
+            activity: Arc::new(std::sync::Mutex::new(Activity {
+                active: 0,
+                last_finished: Instant::now(),
+            })),
             idle_timeout,
             cancel,
         }
     }
 
-    fn touch(&self) {
-        let now = self.started.elapsed().as_millis() as u64;
-        self.last_activity_ms.store(now, Ordering::Relaxed);
+    fn begin(&self) -> ActiveRequest {
+        self.activity.lock().unwrap().active += 1;
+        ActiveRequest(self.activity.clone())
     }
 
     fn idle_ms(&self) -> u64 {
-        let now = self.started.elapsed().as_millis() as u64;
-        let last = self.last_activity_ms.load(Ordering::Relaxed);
-        now.saturating_sub(last)
+        self.activity.lock().unwrap().idle().as_millis() as u64
     }
 
     fn spawn_watchdog(&self) {
@@ -200,7 +224,8 @@ impl ActivityTracker {
                 tokio::select! {
                     _ = tracker.cancel.cancelled() => break,
                     _ = interval.tick() => {
-                        if Duration::from_millis(tracker.idle_ms()) >= limit {
+                        let activity = tracker.activity.lock().unwrap();
+                        if activity.idle() >= limit {
                             tracker.cancel.cancel();
                             break;
                         }
@@ -282,9 +307,25 @@ async fn refuse_without_upstream<S: BridgeState>(
     req: Request,
     next: Next,
 ) -> Response {
+    let active = state.tracker().begin();
     let cancel = &state.tracker().cancel;
     if !cancel.is_cancelled() && state.upstream_alive().await {
-        return next.run(req).await;
+        let response = next.run(req).await;
+        // rmcp can start an SSE response before the handler finishes.
+        if response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ty| ty.starts_with("text/event-stream"))
+        {
+            use futures_util::StreamExt;
+            return response.map(|body| {
+                axum::body::Body::from_stream(body.into_data_stream().inspect(move |_| {
+                    let _keep_alive = &active;
+                }))
+            });
+        }
+        return response;
     }
     cancel.cancel();
     (
@@ -635,7 +676,6 @@ impl ServerHandler for McpProxyHandler {
         request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        self.state.tracker.touch();
         if request.as_ref().and_then(|p| p.cursor.as_ref()).is_none() {
             let tools = self.state.list_tools_cached().await?;
             return Ok(ListToolsResult::with_all_items(tools));
@@ -650,7 +690,6 @@ impl ServerHandler for McpProxyHandler {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        self.state.tracker.touch();
         self.state
             .run_upstream(self.state.upstream.call_tool_once(request))
             .await
@@ -661,7 +700,6 @@ impl ServerHandler for McpProxyHandler {
         request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
-        self.state.tracker.touch();
         if request.as_ref().and_then(|p| p.cursor.as_ref()).is_none() {
             let resources = self.state.list_resources_cached().await?;
             return Ok(ListResourcesResult::with_all_items(resources));
@@ -676,7 +714,6 @@ impl ServerHandler for McpProxyHandler {
         request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, ErrorData> {
-        self.state.tracker.touch();
         self.state
             .run_list(self.state.upstream.list_resource_templates(request))
             .await
@@ -687,7 +724,6 @@ impl ServerHandler for McpProxyHandler {
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
-        self.state.tracker.touch();
         self.state
             .run_upstream(self.state.upstream.read_resource_once(request))
             .await
@@ -698,7 +734,6 @@ impl ServerHandler for McpProxyHandler {
         request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, ErrorData> {
-        self.state.tracker.touch();
         if request.as_ref().and_then(|p| p.cursor.as_ref()).is_none() {
             let prompts = self.state.list_prompts_cached().await?;
             return Ok(ListPromptsResult::with_all_items(prompts));
@@ -713,7 +748,6 @@ impl ServerHandler for McpProxyHandler {
         request: GetPromptRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<GetPromptResponse, ErrorData> {
-        self.state.tracker.touch();
         let res = self
             .state
             .run_upstream(self.state.upstream.get_prompt(request))
@@ -726,7 +760,6 @@ impl ServerHandler for McpProxyHandler {
         request: CompleteRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CompleteResult, ErrorData> {
-        self.state.tracker.touch();
         self.state
             .run_upstream(self.state.upstream.complete(request))
             .await
@@ -790,7 +823,6 @@ async fn mcp_health(State(state): State<McpBridgeState>) -> Response {
 }
 
 async fn mcp_usage_kdl(State(state): State<McpBridgeState>) -> Response {
-    state.tracker.touch();
     let res = tokio::select! {
         biased;
         _ = state.tracker.cancel.cancelled() => {
@@ -837,7 +869,6 @@ struct BridgeCatalogPayload {
 }
 
 async fn mcp_catalog(State(state): State<McpBridgeState>) -> Response {
-    state.tracker.touch();
     let res = tokio::select! {
         biased;
         _ = state.tracker.cancel.cancelled() => {
@@ -1254,7 +1285,6 @@ impl ServerHandler for WebMcpProxyHandler {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        self.state.tracker.touch();
         let tools = self.state.active_tools().await;
         Ok(ListToolsResult::with_all_items(tools))
     }
@@ -1264,7 +1294,6 @@ impl ServerHandler for WebMcpProxyHandler {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        self.state.tracker.touch();
         let Some(entry) = self.state.lookup_tool(request.name.as_ref()).await else {
             return Err(ErrorData::new(
                 ErrorCode::INVALID_PARAMS,
@@ -1410,7 +1439,6 @@ async fn webmcp_health(State(state): State<WebMcpState>) -> Response {
 }
 
 async fn webmcp_usage_kdl(State(state): State<WebMcpState>) -> Response {
-    state.tracker.touch();
     let kdl = state.usage_kdl().await;
     (
         StatusCode::OK,
@@ -1424,7 +1452,6 @@ async fn webmcp_usage_kdl(State(state): State<WebMcpState>) -> Response {
 }
 
 async fn webmcp_catalog(State(state): State<WebMcpState>) -> Response {
-    state.tracker.touch();
     let cat = state.introspected().await;
     Json(BridgeCatalogPayload {
         nusage_bridge: "webmcp".to_string(),
@@ -1757,7 +1784,6 @@ async fn rpc_health(State(state): State<RpcBridgeState>) -> Response {
 }
 
 async fn rpc_dispatch(State(state): State<RpcBridgeState>, Json(body): Json<Value>) -> Response {
-    state.tracker.touch();
     let Some(method) = body.get("method").and_then(Value::as_str) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -1831,7 +1857,6 @@ async fn rpc_dispatch(State(state): State<RpcBridgeState>, Json(body): Json<Valu
 }
 
 async fn rpc_stream(State(state): State<RpcBridgeState>, Json(body): Json<Value>) -> Response {
-    state.tracker.touch();
     let Some(method) = body.get("method").and_then(Value::as_str) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -1888,7 +1913,6 @@ async fn rpc_stream(State(state): State<RpcBridgeState>, Json(body): Json<Value>
 }
 
 async fn rpc_events(State(state): State<RpcBridgeState>, Query(q): Query<EventsQuery>) -> Response {
-    state.tracker.touch();
     match state
         .pool
         .events_since(
@@ -1913,7 +1937,6 @@ async fn rpc_wait_event(
     State(state): State<RpcBridgeState>,
     Json(req): Json<WaitEventBody>,
 ) -> Response {
-    state.tracker.touch();
     let wait_res = tokio::select! {
         res = state.pool.wait_event(
             &state.target,
@@ -2136,7 +2159,6 @@ async fn ws_health(State(state): State<WsBridgeState>) -> Response {
 }
 
 async fn ws_send(State(state): State<WsBridgeState>, Json(req): Json<WsSendRequest>) -> Response {
-    state.tracker.touch();
     let res = if let Some(text) = req.text {
         tokio::select! {
             res = state.pool.send_text(&state.key, text) => res,
@@ -2189,7 +2211,6 @@ async fn ws_send(State(state): State<WsBridgeState>, Json(req): Json<WsSendReque
 }
 
 async fn ws_recv(State(state): State<WsBridgeState>, Json(req): Json<WsRecvRequest>) -> Response {
-    state.tracker.touch();
     let recv_res = tokio::select! {
         res = state.pool.recv(&state.key, req.count.max(1), req.timeout_ms) => res,
         _ = state.tracker.cancel.cancelled() => {

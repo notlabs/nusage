@@ -3048,7 +3048,8 @@ fn ws_bridge_multi_frame_recv_honors_per_frame_timeout_across_total_duration() {
             },
             BridgeConfig {
                 listen: "127.0.0.1:0".into(),
-                idle_timeout: Some(Duration::from_secs(60)),
+                // The bridge must stay alive for the full receive, even across idle checks.
+                idle_timeout: Some(Duration::from_secs(3)),
                 endpoint_file: None,
                 handle_signals: false,
                 require_auth: true,
