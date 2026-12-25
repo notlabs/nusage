@@ -35,7 +35,7 @@ use crate::bridge::{
 use crate::exchange::{BridgePeer, Failure, Fate, Replay, while_responsive};
 use crate::jsonrpc::{HttpPeer, RpcEvent, RpcStreamItem, StreamedCall, Target as RpcTarget};
 use crate::mcp::{
-    Introspected, McpEvent, McpTarget, call_tool_params, complete_params, get_prompt_params,
+    Introspected, McpTarget, call_tool_params, complete_params, get_prompt_params,
     tool_result_to_json,
 };
 use crate::pitchfork::{
@@ -237,7 +237,6 @@ pub struct ClientPool {
     pub supervisor: PitchforkSupervisor,
     supervisor_mode: SupervisorMode,
     pitchfork_ready: Arc<Mutex<Option<(Instant, bool)>>>,
-    pitchfork_probe_ttl: Duration,
     /// The bridges that last answered, by daemon name.
     bridges: Arc<Mutex<HashMap<String, Arc<BridgeEndpoint>>>>,
     cwd: Option<PathBuf>,
@@ -293,7 +292,6 @@ impl ClientPool {
             supervisor,
             supervisor_mode: supervisor_mode.given(private_fs::SUPPORTED),
             pitchfork_ready: Arc::new(Mutex::new(None)),
-            pitchfork_probe_ttl: DEFAULT_PITCHFORK_PROBE_TTL,
             bridges: Arc::default(),
             cwd: None,
         }
@@ -304,19 +302,6 @@ impl ClientPool {
         self.rpc.close(None).await;
         self.ws.close(None).await;
         self.mcp.close(None).await;
-    }
-
-    /// Override how long Pitchfork supervisor availability probe results are cached before re-checking.
-    pub fn with_pitchfork_probe_ttl(mut self, ttl: Duration) -> Self {
-        self.pitchfork_probe_ttl = ttl;
-        self
-    }
-
-    /// Clear the cached Pitchfork supervisor availability probe so the next call re-checks immediately.
-    pub fn invalidate_pitchfork_cache(&self) {
-        if let Ok(mut guard) = self.pitchfork_ready.lock() {
-            *guard = None;
-        }
     }
 
     /// Return a lightweight handle sharing the same pools/runtime but scoped to `cwd` for CWD-sensitive stdio bridges and in-process stdio pools (used by `nu_plugin_nus` when the shell changes directories).
@@ -336,7 +321,7 @@ impl ClientPool {
     fn cached_pitchfork_ready(&self) -> Option<bool> {
         let guard = self.pitchfork_ready.lock().ok()?;
         let (checked_at, ready) = (*guard)?;
-        (checked_at.elapsed() < self.pitchfork_probe_ttl).then_some(ready)
+        (checked_at.elapsed() < DEFAULT_PITCHFORK_PROBE_TTL).then_some(ready)
     }
 
     fn store_pitchfork_ready(&self, ready: bool) {
@@ -950,15 +935,6 @@ impl ClientPool {
             Some(templates) => Ok(templates),
             None => self.mcp.list_resource_templates(target).await,
         }
-    }
-
-    /// Read buffered MCP client notifications (`progress`, `log`, `list_changed`, `resource_updated`) observed on an active in-process MCP session.
-    /// A bridge keeps those of its session to itself.
-    pub async fn mcp_events(&self, target: &McpTarget) -> Result<Vec<McpEvent>, Error> {
-        if self.mcp_bridge(target).is_some() && self.uses_pitchfork_async().await? {
-            return Ok(Vec::new());
-        }
-        Ok(self.mcp.events(target).await)
     }
 
     pub async fn mcp_read_resource(&self, target: &McpTarget, uri: &str) -> Result<Value, Error> {

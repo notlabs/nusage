@@ -2372,16 +2372,6 @@ pub async fn ws_bridge_send_text(
     Ok(ws_send_through(&peer, &WsSendRequest::text(text)).await?)
 }
 
-/// Send a binary frame through a running WebSocket bridge (`POST <url>/ws/send`).
-pub async fn ws_bridge_send_binary(
-    bridge_url: &str,
-    token: Option<&str>,
-    bytes: Vec<u8>,
-) -> Result<(), Error> {
-    let peer = BridgePeer::confirmed(bridge_url, token);
-    Ok(ws_send_through(&peer, &WsSendRequest::binary(&bytes)).await?)
-}
-
 pub(crate) async fn ws_send_through(
     peer: &BridgePeer<'_>,
     frame: &WsSendRequest,

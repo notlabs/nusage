@@ -575,17 +575,6 @@ impl RpcConnection {
         })?
     }
 
-    /// Send a JSON-RPC request and capture all server notifications emitted while it runs.
-    pub async fn request_streaming(
-        &self,
-        method: &str,
-        params: Value,
-        session_id: Option<&str>,
-    ) -> Result<StreamedCall, Error> {
-        self.request_streaming_with_timeout(method, params, session_id, self.request_timeout)
-            .await
-    }
-
     /// Send a JSON-RPC request and capture all server notifications emitted while it runs, bounded by an explicit optional timeout.
     pub async fn request_streaming_with_timeout(
         &self,
@@ -1002,18 +991,6 @@ impl RpcPool {
     pub fn with_cwd(&self, cwd: Option<PathBuf>) -> Self {
         let mut cloned = self.clone();
         cloned.cwd = cwd;
-        cloned
-    }
-
-    /// Return a lightweight handle sharing the same session pool with custom connect/request timeouts.
-    pub fn with_timeouts(
-        &self,
-        connect_timeout: Duration,
-        request_timeout: Option<Duration>,
-    ) -> Self {
-        let mut cloned = self.clone();
-        cloned.connect_timeout = connect_timeout;
-        cloned.request_timeout = request_timeout;
         cloned
     }
 

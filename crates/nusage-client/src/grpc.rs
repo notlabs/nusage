@@ -359,18 +359,6 @@ impl GrpcPool {
         }
     }
 
-    /// Return a lightweight handle sharing the same caches with custom connect/request timeouts.
-    pub fn with_timeouts(
-        &self,
-        connect_timeout: Duration,
-        request_timeout: Option<Duration>,
-    ) -> Self {
-        let mut cloned = self.clone();
-        cloned.connect_timeout = connect_timeout;
-        cloned.request_timeout = request_timeout;
-        cloned
-    }
-
     /// Return a lightweight handle sharing the same caches with a custom connect timeout.
     pub fn with_connect_timeout(&self, connect_timeout: Duration) -> Self {
         let mut cloned = self.clone();
